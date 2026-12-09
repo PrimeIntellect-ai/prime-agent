@@ -20,6 +20,18 @@ use sha2::Sha256;
 #[cfg(unix)]
 use crate::platform::private_fs;
 
+/// The pinned-parent resolution root: `Path::parent()` answers an EMPTY
+/// path for a single-component name (`kernel-state.dill`), which would
+/// otherwise resolve as a missing directory (and read as an absent
+/// snapshot); normalize it to the current directory so single-component
+/// relative payload, sidecar, and key names keep working.
+fn parent_root(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// The MAC key's leaf name inside the agent state directory.
 pub const SNAPSHOT_MAC_KEY_NAME: &str = "snapshot-mac.key";
 /// The key length: 32 bytes of system entropy, the full HMAC-SHA256 key size.
@@ -182,9 +194,7 @@ fn write_sidecar_atomically(payload_path: &Path, mac: &str) -> io::Result<()> {
     );
     #[cfg(unix)]
     {
-        let parent = sidecar
-            .parent()
-            .ok_or_else(|| io::Error::other("mac sidecar path has no parent directory"))?;
+        let parent = parent_root(&sidecar);
         let leaf = sidecar
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
@@ -282,9 +292,7 @@ pub(crate) fn authenticate_snapshot_if_present(
 fn read_key(path: &Path) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
     #[cfg(unix)]
     {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("snapshot mac key path has no parent directory"))?;
+        let parent = parent_root(path);
         let leaf = path
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
@@ -371,9 +379,7 @@ fn verify_key_fd(file: &std::fs::File) -> io::Result<()> {
 /// name absent (never partial), and concurrent first-use publishers all
 /// answer the one key that won.
 fn publish_new_key(path: &Path) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("snapshot mac key path has no parent directory"))?;
+    let parent = parent_root(path);
     let leaf = path
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
@@ -529,9 +535,7 @@ fn read_regular_file_capped(
 ) -> io::Result<Option<(Vec<u8>, PinnedPayloadStat)>> {
     #[cfg(unix)]
     let file = {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other(format!("{label} path has no parent directory")))?;
+        let parent = parent_root(path);
         let leaf = path
             .file_name()
             .and_then(std::ffi::OsStr::to_str)
@@ -971,6 +975,53 @@ mod tests {
             std::fs::metadata(&key_path).expect("key metadata").len(),
             SNAPSHOT_MAC_KEY_BYTES as u64
         );
+    }
+
+    #[test]
+    fn a_single_component_parent_resolves_to_the_current_directory() {
+        assert_eq!(
+            parent_root(Path::new("kernel-state.dill")),
+            Path::new("."),
+            "a single-component name's parent is the current directory, never an empty path"
+        );
+        assert_eq!(
+            parent_root(Path::new("artifacts/kernel-state.dill")),
+            Path::new("artifacts")
+        );
+        assert_eq!(
+            parent_root(Path::new("//kernel-state.dill")),
+            Path::new("/")
+        );
+    }
+
+    /// Serializes the cwd-dependent test below against any other test that
+    /// might observe the process working directory.
+    static CWD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_single_component_relative_payload_signs_and_authenticates() {
+        fn single_component_roundtrip() -> io::Result<()> {
+            let key_path = PathBuf::from("mac.key");
+            let payload_path = PathBuf::from("kernel-state.dill");
+            std::fs::write(&payload_path, b"payload bytes").expect("payload");
+            write_snapshot_mac(&key_path, "session-a", &payload_path, TEST_PAYLOAD_CAP)
+                .expect("a single-component relative payload signs");
+            assert!(
+                Path::new("kernel-state.dill.mac").exists(),
+                "the sidecar lands next to the payload"
+            );
+            authenticate_snapshot(&key_path, "session-a", &payload_path, TEST_PAYLOAD_CAP)
+                .map(|_verified| ())
+        }
+        let _guard = CWD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempdir();
+        let previous = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(dir.path()).expect("chdir");
+        let outcome = single_component_roundtrip();
+        std::env::set_current_dir(previous).expect("restore cwd");
+        outcome.expect("single-component relative paths keep working");
     }
 
     #[test]
