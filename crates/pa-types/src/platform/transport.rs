@@ -48,6 +48,7 @@ impl TransportListener for tokio::net::UnixListener {
     fn accept(&self) -> AcceptFuture<'_> {
         Box::pin(async move {
             let (stream, _address) = self.accept().await?;
+            ensure_same_user_accepted_peer(std::os::fd::AsFd::as_fd(&stream))?;
             Ok(Box::new(stream) as Box<dyn TransportStream>)
         })
     }
@@ -140,16 +141,77 @@ impl UnixSocketAddress {
     }
 }
 
+/// Verify that a Unix socket's parent directory is a real directory (not a
+/// symlink) owned by the current effective user and not group/world-writable.
+///
+/// # Errors
+///
+/// Returns `PermissionDenied` when `dir` is a symlink, not a directory, owned
+/// by another user, or group/world-writable, or the underlying `lstat` error.
+#[cfg(unix)]
+pub fn verify_socket_parent_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Socket directory is a symlink or not a directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    // SAFETY: geteuid only reads this process's effective uid.
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Socket directory {} is owned by uid {}, not the current user (uid {uid})",
+                dir.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    let mode = metadata.mode() & 0o7777;
+    if (mode & 0o022) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Socket directory {} has unsafe permissions {:04o} (must not be group- or world-writable)",
+                dir.display(),
+                mode
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Bind a listening endpoint at `path` (a socket file on Unix).
 ///
 /// # Errors
 ///
-/// Returns an error if `path` cannot become a kernel-valid socket address or the listener fails to
-/// bind.
+/// Returns an error if the parent directory is unsafe, `path` cannot become a
+/// kernel-valid socket address, the listener fails to bind, or restricting the
+/// socket to `0o600` fails.
 #[cfg(unix)]
 pub async fn bind_transport(path: &Path) -> Result<Box<dyn TransportListener>> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        verify_socket_parent_dir(parent)?;
+    }
     let address = UnixSocketAddress::new(path)?;
     let listener = tokio::net::UnixListener::bind(address.effective())?;
+    if let Err(error) =
+        std::fs::set_permissions(address.effective(), std::fs::Permissions::from_mode(0o600))
+    {
+        drop(listener);
+        let _ = std::fs::remove_file(address.effective());
+        return Err(anyhow::anyhow!(
+            "restrict bound socket {}: {error}",
+            path.display()
+        ));
+    }
     Ok(Box::new(listener))
 }
 
@@ -166,23 +228,42 @@ pub async fn connect_transport(path: &Path) -> Result<Box<dyn TransportStream>> 
     Ok(Box::new(stream))
 }
 
+#[cfg(unix)]
+fn verify_peer_uid(
+    peer_uid: libc::uid_t,
+    expected_uid: libc::uid_t,
+    description: &str,
+) -> std::io::Result<()> {
+    if peer_uid != expected_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{description} uid {peer_uid}, not the current user (uid {expected_uid})"),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a socket served by another user's process: whoever controls the
 /// socket's directory could otherwise answer as the daemon.
 #[cfg(unix)]
 fn ensure_same_user_peer(fd: std::os::fd::BorrowedFd<'_>, path: &Path) -> std::io::Result<()> {
-    let peer_uid = peer_uid(fd)?;
+    let peer = peer_uid(fd)?;
     // SAFETY: geteuid only reads this process's effective uid.
     let uid = unsafe { libc::geteuid() };
-    if peer_uid != uid {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "Socket {} is served by uid {peer_uid}, not the current user (uid {uid})",
-                path.display()
-            ),
-        ));
-    }
-    Ok(())
+    verify_peer_uid(
+        peer,
+        uid,
+        &format!("Socket {} is served by", path.display()),
+    )
+}
+
+/// Refuse an accepted Unix peer owned by another user before reading any bytes.
+#[cfg(unix)]
+fn ensure_same_user_accepted_peer(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    let peer = peer_uid(fd)?;
+    // SAFETY: geteuid only reads this process's effective uid.
+    let uid = unsafe { libc::geteuid() };
+    verify_peer_uid(peer, uid, "Rejected daemon connection from")
 }
 
 #[cfg(target_os = "linux")]
@@ -433,6 +514,7 @@ mod tests {
     /// A directory whose full path length is exactly `target` bytes; falls
     /// back to `/tmp` when the ambient `TMPDIR` is already too deep.
     fn dir_of_exact_len(tag: &str, target: usize) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let tag = format!("pa-transport-sun-path-{tag}");
         let base = std::env::temp_dir().join(&tag);
         let base = if base.as_os_str().len() + 21 <= target {
@@ -452,6 +534,8 @@ mod tests {
         dir = dir.join("d".repeat(pad));
         assert_eq!(dir.as_os_str().len(), target);
         std::fs::create_dir_all(&dir).expect("create deep dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict deep dir");
         dir
     }
 
@@ -526,6 +610,74 @@ mod tests {
             .err()
             .expect("no short address exists");
         assert!(error.to_string().contains("exceeds"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_peer_uid_accepts_matching_and_rejects_mismatched_uid() {
+        verify_peer_uid(1000, 1000, "Rejected daemon connection from")
+            .expect("same uid must be accepted");
+        let error = verify_peer_uid(2000, 1000, "Rejected daemon connection from")
+            .expect_err("different uid must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("2000"));
+        assert!(error.to_string().contains("1000"));
+    }
+
+    #[tokio::test]
+    async fn accept_authenticates_same_user_peer_and_restricts_socket_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = dir_of_exact_len("peer-auth", 64);
+        let socket = dir.join("daemon.sock");
+        let _ = std::fs::remove_file(&socket);
+
+        let listener = bind_transport(&socket).await.expect("bind");
+        let mode = std::fs::symlink_metadata(&socket)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "bound socket must be restricted to 0600");
+
+        let connect_path = socket.clone();
+        let client_task =
+            tokio::spawn(async move { connect_transport(&connect_path).await.expect("connect") });
+        let server = listener.accept().await.expect("same-user peer accepted");
+        let client = client_task.await.expect("client join");
+
+        let (_sr, mut sw) = server.split();
+        let (mut cr, _cw) = client.split();
+        sw.write_all(b"ok").await.expect("server write");
+        let mut buf = [0u8; 2];
+        cr.read_exact(&mut buf).await.expect("client read");
+        assert_eq!(&buf, b"ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bind_transport_rejects_group_or_world_writable_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = dir_of_exact_len("unsafe-parent", 64);
+        for mode in [0o775, 0o777] {
+            let unsafe_sub = dir.join(format!("mode-{mode:o}"));
+            let _ = std::fs::remove_dir_all(&unsafe_sub);
+            std::fs::create_dir(&unsafe_sub).expect("create subdir");
+            std::fs::set_permissions(&unsafe_sub, std::fs::Permissions::from_mode(mode))
+                .expect("chmod unsafe subdir");
+            let socket = unsafe_sub.join("daemon.sock");
+            let error = bind_transport(&socket)
+                .await
+                .err()
+                .expect("unsafe parent dir must be rejected");
+            assert!(
+                error.to_string().contains("unsafe permissions"),
+                "expected unsafe permissions error for mode {mode:o}: {error}"
+            );
+            assert!(!socket.exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

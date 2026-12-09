@@ -1,0 +1,1 @@
+- Authenticated every accepted Unix daemon socket connection via `SO_PEERCRED`/`getpeereid` against `geteuid()`, made `chmod 0600` on bound sockets fail-closed, and rejected symlinked, wrong-owner, or group/world-writable socket parent directories.

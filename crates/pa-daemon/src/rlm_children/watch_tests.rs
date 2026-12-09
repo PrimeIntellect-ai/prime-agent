@@ -443,10 +443,10 @@ async fn sessions_with_fake_child_subagents(
     child: FakeChild,
     child_subagents: Arc<FakeChildSubagents>,
 ) -> (SupervisorChildSessions, mpsc::UnboundedReceiver<Value>) {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-watch-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = tempfile::TempDir::new()
+        .unwrap()
+        .keep()
+        .join("rlm-watch.sock");
     let (kill_tx, kill_rx) = mpsc::unbounded_channel();
     spawn_fake_supervisor(
         socket.clone(),
@@ -802,10 +802,10 @@ async fn sessions_with_roster_peers(
     peers: Arc<std::sync::Mutex<Vec<Value>>>,
     idle_delay_ms: u64,
 ) -> (SupervisorChildSessions, mpsc::UnboundedReceiver<Value>) {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-peers-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = tempfile::TempDir::new()
+        .unwrap()
+        .keep()
+        .join("rlm-peers.sock");
     let (kill_tx, kill_rx) = mpsc::unbounded_channel();
     spawn_fake_supervisor(
         socket.clone(),
@@ -2334,10 +2334,10 @@ async fn sessions_with_independent_children(
     running: Vec<(&'static str, Arc<AtomicBool>)>,
     stalled: &'static [&'static str],
 ) -> (SupervisorChildSessions, Arc<AtomicU32>) {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-wait-any-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = tempfile::TempDir::new()
+        .unwrap()
+        .keep()
+        .join("rlm-wait-any.sock");
     let running: Vec<(String, Arc<AtomicBool>)> = running
         .into_iter()
         .map(|(id, flag)| (id.to_string(), flag))

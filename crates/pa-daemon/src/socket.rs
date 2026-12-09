@@ -76,11 +76,15 @@ async fn acquire_cleanup_lock(path: &Path) -> Result<pa_core::platform::LockDir>
 /// answers, the cleanup lock cannot be acquired, or the cleanup fails.
 #[cfg(unix)]
 pub async fn prepare_socket_path(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if parent == socket_dir() || !parent.exists() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let missing = matches!(
+            std::fs::symlink_metadata(parent),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if parent == socket_dir() || missing {
             prepare_owned_socket_dir(parent)?;
         } else {
-            crate::paths::ensure_dir(parent)?;
+            pa_types::platform::transport::verify_socket_parent_dir(parent)?;
         }
     }
     // lstat, not `Path::exists()`: a dangling symlink still blocks `bind`
@@ -261,8 +265,13 @@ pub fn cleanup_socket_path_after_close(_path: &Path, _expected_identity: Option<
 
 /// Restrict the bound socket file to its owner (Unix mode 0o600; Windows
 /// named pipes use ACLs on the pipe object instead).
-pub fn restrict_socket_path(path: &Path) {
-    let _ = pa_core::platform::perms::restrict_file(path);
+///
+/// # Errors
+///
+/// Returns an error if restricting the socket file permissions fails.
+pub fn restrict_socket_path(path: &Path) -> Result<()> {
+    pa_core::platform::perms::restrict_file(path)
+        .map_err(|error| anyhow::anyhow!("restrict daemon socket {}: {error}", path.display()))
 }
 
 /// The bind-capture gap seam (the `PA_DAEMON_EVENT_LOG` seam family): a
@@ -534,6 +543,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let deep = dir.path().join("a".repeat(80)).join("b".repeat(80));
         std::fs::create_dir_all(&deep).unwrap();
+        pa_core::platform::perms::restrict_dir(&deep).unwrap();
         let socket = deep.join("daemon.sock");
         let owner = bind_transport(&socket).await.unwrap();
         let identity = socket_identity(&socket).unwrap();
@@ -654,5 +664,47 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!socket.exists(), "stale socket file must be unlinked");
+    }
+
+    #[tokio::test]
+    async fn prepare_socket_path_validates_existing_custom_parent_dir_without_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        // Existing safe custom dir (0o755) is accepted and its permissions are NOT mutated.
+        let safe_custom = dir.path().join("custom-755");
+        std::fs::create_dir(&safe_custom).unwrap();
+        std::fs::set_permissions(&safe_custom, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let safe_socket = safe_custom.join("daemon.sock");
+        prepare_socket_path(&safe_socket).await.unwrap();
+        let safe_mode = std::fs::symlink_metadata(&safe_custom)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            safe_mode, 0o755,
+            "existing custom parent directory mode must never be mutated"
+        );
+
+        // Existing unsafe custom dir (0o777) is rejected and its permissions are NOT mutated.
+        let shared = dir.path().join("shared-777");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let socket = shared.join("daemon.sock");
+        let error = prepare_socket_path(&socket).await.unwrap_err();
+        assert!(
+            error.to_string().contains("unsafe permissions"),
+            "expected unsafe permissions rejection: {error}"
+        );
+        let shared_mode = std::fs::symlink_metadata(&shared)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            shared_mode, 0o777,
+            "rejected existing directory mode must never be mutated"
+        );
     }
 }
