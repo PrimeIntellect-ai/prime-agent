@@ -895,6 +895,9 @@ fn task_not_found(id: &Value, task_id: &str) -> Value {
 /// connect, the bind, or the minted token file write fails, and when the
 /// daemon connection closes.
 pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result<i32> {
+    // Install SIGTERM/SIGINT handlers before binding or announcing readiness so
+    // an immediate SIGTERM after the ready line cannot hit default signal death.
+    let shutdown = ShutdownSignals::install();
     let clients = super::http::Clients::new(&options.clients)?;
     let link = Arc::new(DaemonLink::connect(&options.socket_path, "a2a").await?);
     let server = Server::new(link, options.create, options.max_contexts);
@@ -934,9 +937,10 @@ pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result
         async move { server.pump_events().await }
     });
     let outcome = tokio::select! {
+        biased;
+        () = shutdown.wait() => Ok(()),
         result = serve => result,
         _ = &mut pump => Err(anyhow::anyhow!("the daemon connection closed")),
-        () = shutdown_signal() => Ok(()),
     };
     server.cancel_all().await;
     if let Some(path) = &token_file {
@@ -946,22 +950,52 @@ pub async fn run_daemon_attached_a2a_mode(options: A2aOptions) -> anyhow::Result
 }
 
 #[cfg(unix)]
-async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
-    match signal(SignalKind::terminate()) {
-        Ok(mut terminate) => tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
-        },
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
+struct ShutdownSignals {
+    terminate: Option<tokio::signal::unix::Signal>,
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn install() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        Self {
+            terminate: signal(SignalKind::terminate()).ok(),
+            interrupt: signal(SignalKind::interrupt()).ok(),
+        }
+    }
+
+    async fn wait(self) {
+        match (self.terminate, self.interrupt) {
+            (Some(mut terminate), Some(mut interrupt)) => tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            },
+            (Some(mut terminate), None) => {
+                let _ = terminate.recv().await;
+            }
+            (None, Some(mut interrupt)) => {
+                let _ = interrupt.recv().await;
+            }
+            (None, None) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn install() -> Self {
+        Self
+    }
+
+    async fn wait(self) {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Write `token` to an owner-only file (created private, never widened).

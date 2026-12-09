@@ -218,6 +218,18 @@ impl AcpChild {
     /// Read frames until one `sessionUpdate` of `kind` arrives — the
     /// observed-event readiness signal, never a timer. The frames
     /// before it are dropped.
+    fn wait_frame_in_or_after(
+        &mut self,
+        seen: &[Value],
+        timeout: Duration,
+        mut frame_matches: impl FnMut(&Value) -> bool,
+    ) -> Value {
+        if let Some(frame) = seen.iter().find(|frame| frame_matches(frame)) {
+            return frame.clone();
+        }
+        self.wait_frame(timeout, frame_matches)
+    }
+
     fn wait_update(&mut self, kind: &str, timeout: Duration) {
         self.wait_frame(timeout, |frame| {
             frame["params"]["update"]["sessionUpdate"] == kind
@@ -2868,12 +2880,12 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
         1,
         "the terminal quiescence never reported the live background job: {terminal}"
     );
-    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    let (prompt_response, prompt_notifications) = client.wait_response(prompt, TIMEOUT);
     assert_end_turn(&prompt_response);
 
     // The job finishes and its `[bash-done]` wake is consumed by the session
     // (the "notice seen" turn can only follow the notice).
-    client.wait_frame(TIMEOUT, |frame| {
+    client.wait_frame_in_or_after(&prompt_notifications, TIMEOUT, |frame| {
         frame["params"]["update"]["content"]["text"]
             .as_str()
             .is_some_and(|text| text.contains("notice seen"))
