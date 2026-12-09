@@ -276,6 +276,10 @@ impl Supervisor {
             "rlmDepth",
             "rlmMaxDepth",
             "parentSessionPath",
+            // The `--no-session` tree's shared ephemeral board path: a
+            // dropped key respawns daemon children onto their own fresh
+            // board instead of the tree's shared one.
+            "boardPath",
             "models",
             // The scripted-parent verification seam: a dropped key leaves
             // spawned children scriptless.
