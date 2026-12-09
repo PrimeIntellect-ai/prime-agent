@@ -362,7 +362,7 @@ pub async fn compact_with(
         reserve_tokens,
     );
     let assistant = summarize(model, request_messages).await?;
-    let usage = (assistant.usage.total_tokens > 0).then_some(assistant.usage);
+    let usage = super::model_usage::billed_usage(assistant.usage);
     let summary = assistant
         .content
         .iter()
@@ -630,6 +630,51 @@ mod tests {
         let entry = compaction_entry_for(&result, &details, Some("focus"), None, None);
         assert_eq!(entry.summary, "## Goal\nship it");
         assert_eq!(entry.custom_instructions.as_deref(), Some("focus"));
+    }
+
+    /// A summarizer reply with token buckets but a zero total still bills the
+    /// compaction, with the total derived from the buckets (#4500).
+    #[tokio::test]
+    async fn compact_keeps_bucket_usage_when_the_total_is_zero() {
+        let messages = vec![user("one"), user("two")];
+        let cut = CutPointResult {
+            first_kept_entry_index: 1,
+            turn_start_index: None,
+            is_split_turn: false,
+        };
+        let model: pa_types::ai::Model = serde_json::from_value(serde_json::json!({
+            "id": "m", "name": "m", "api": "openai-completions", "provider": "test",
+            "baseUrl": "http://localhost", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1000, "maxTokens": 100
+        }))
+        .unwrap();
+        let summarize: SummarizerFn = Box::new(|_model, _request| {
+            Box::pin(async move {
+                let mut reply = summary_assistant("## Goal\nship it");
+                reply.usage.input = 10;
+                reply.usage.output = 5;
+                Ok(reply)
+            })
+        });
+        let result = compact_with(
+            CompactRequest {
+                messages: &messages,
+                cut: &cut,
+                first_kept_entry_id: "e1",
+                tokens_before: 1_000,
+                custom_instructions: None,
+                previous_summary: None,
+                recent_state_anchor: None,
+                reserve_tokens: 1_000,
+                model,
+            },
+            summarize,
+        )
+        .await
+        .unwrap();
+        let usage = result.usage.expect("the bucket usage is billed");
+        assert_eq!((usage.input, usage.output, usage.total_tokens), (10, 5, 15));
     }
 
     /// The turn-prefix request never carries the checkpoint prompt, a
