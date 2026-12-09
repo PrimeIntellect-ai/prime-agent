@@ -37,6 +37,8 @@ pub struct RestoreResult {
     pub restored: Vec<String>,
     /// Names present in the snapshot that failed to revive, with a short reason.
     pub failed: Vec<SnapshotSkip>,
+    /// The host-side refusal or runtime load failure, when one happened.
+    pub load_error: Option<String>,
     pub path: PathBuf,
 }
 
@@ -54,6 +56,15 @@ pub fn manifest_path_in(artifact_dir: impl AsRef<Path>) -> PathBuf {
         .join(format!("{KERNEL_STATE_BASENAME}.json"))
 }
 
+/// Absolute path to the HMAC-SHA256 sidecar within a session's artifact
+/// directory: the owner-only MAC that authenticates the payload before the
+/// kernel ever unpickles it.
+pub fn mac_path_in(artifact_dir: impl AsRef<Path>) -> PathBuf {
+    artifact_dir
+        .as_ref()
+        .join(format!("{KERNEL_STATE_BASENAME}.dill.mac"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +78,10 @@ mod tests {
         assert_eq!(
             manifest_path_in("/tmp/art"),
             PathBuf::from("/tmp/art/kernel-state.json")
+        );
+        assert_eq!(
+            mac_path_in("/tmp/art"),
+            PathBuf::from("/tmp/art/kernel-state.dill.mac")
         );
     }
 }

@@ -9,6 +9,8 @@ use super::{
     SNAPSHOT_EXECUTION_TIMEOUT_MS,
 };
 
+use crate::kernel::snapshot_mac;
+
 /// The runtime snapshot writer's reason for a name above the per-variable cap: such a skipped name
 /// is a live over-cap survivor unless the same capture also pruned it.
 const OVER_CAP_SKIP_REASON: &str = "exceeds per-variable snapshot size cap";
@@ -89,6 +91,7 @@ impl Inner {
                     capture_sequence,
                 )
                 .await;
+                self.commit_snapshot_mac(&cfg).await;
                 Some(committed)
             }
             // A failed capture leaves the memo describing the last successful
@@ -205,6 +208,86 @@ impl Inner {
         // previous memo untouched: wiping would cost a redundant re-dump.
     }
 
+    /// Commit the MAC sidecar for a just-committed capture (best-effort):
+    /// the payload is already durable, so a MAC failure is a diagnostic, and
+    /// the next restore simply refuses the unverifiable bytes.
+    async fn commit_snapshot_mac(
+        self: &Arc<Self>,
+        cfg: &crate::kernel::shared::KernelSnapshotConfig,
+    ) {
+        let Some(key_path) = self
+            .options
+            .snapshot_mac_key
+            .clone()
+            .or_else(snapshot_mac::default_key_path)
+        else {
+            self.append_diagnostic(
+                "state snapshot mac not written: no agent state directory for the key",
+            );
+            return;
+        };
+        let payload_path = cfg.path.clone();
+        let session_id = self.options.session_id.clone().unwrap_or_default();
+        let inner = Arc::clone(self);
+        let written = tokio::task::spawn_blocking(move || {
+            // One lock across the payload read and the sidecar write: a
+            // concurrent capture's replacement can never pair with this
+            // capture's older MAC.
+            let _guard = inner
+                .snapshot_mac_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !payload_path.exists() {
+                // The runtime committed no payload file (e.g. a test double
+                // answering the request without writing): nothing to MAC.
+                return Ok(());
+            }
+            snapshot_mac::write_snapshot_mac(&key_path, &session_id, &payload_path)
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.append_diagnostic(&format!("state snapshot mac write failed: {error}"));
+            }
+            Err(error) => {
+                self.append_diagnostic(&format!("state snapshot mac write join failed: {error}"));
+            }
+        }
+    }
+
+    /// The restore-side gate: `Some(detail)` refuses the load (fail closed)
+    /// before the kernel ever sees the bytes; `None` authenticates.
+    async fn authenticate_snapshot_payload(
+        self: &Arc<Self>,
+        cfg: &crate::kernel::shared::KernelSnapshotConfig,
+    ) -> Option<String> {
+        // No resolvable key location is itself a refusal: verification that
+        // cannot run must never read as verification that passed.
+        let Some(key_path) = self
+            .options
+            .snapshot_mac_key
+            .clone()
+            .or_else(snapshot_mac::default_key_path)
+        else {
+            return Some("no snapshot mac key location resolved".to_string());
+        };
+        let payload_path = cfg.path.clone();
+        let session_id = self.options.session_id.clone().unwrap_or_default();
+        // Off the executor: a stalled artifacts filesystem must not wedge the
+        // async worker during startup or recovery (same discipline as the
+        // manifest stat probe).
+        let verdict = tokio::task::spawn_blocking(move || {
+            snapshot_mac::authenticate_snapshot(&key_path, &session_id, &payload_path)
+        })
+        .await;
+        match verdict {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(format!("mac verification join failed: {error}")),
+        }
+    }
+
     /// Revive a previously snapshotted namespace. `None` when no snapshot is configured or the
     /// restore failed; every restore is bounded so a wedged kernel cannot stall `start()`.
     pub(crate) async fn perform_restore(
@@ -222,6 +305,28 @@ impl Inner {
                 .await
                 .ok();
             lock(&self.guarded).restored_manifest_stat = stat;
+        }
+        // Fail closed: the kernel unpickles whatever bytes the payload holds,
+        // so a payload that does not authenticate against this installation's
+        // key (bound to this session and the exact bytes) never reaches it —
+        // an untrusted session bundle opens a clean kernel instead.
+        if cfg.path.exists() {
+            let verdict = self.authenticate_snapshot_payload(&cfg).await;
+            if let Some(detail) = verdict {
+                self.append_diagnostic(&format!("state restore refused: {detail}"));
+                {
+                    let mut g = lock(&self.guarded);
+                    // Never arm the post-restore snapshot skip over refused
+                    // bytes: the next capture is welcome to replace them.
+                    g.restored_manifest_stat = None;
+                }
+                return Some(RestoreResult {
+                    restored: Vec::new(),
+                    failed: Vec::new(),
+                    load_error: Some(snapshot_mac::REFUSAL_REASON.to_string()),
+                    path: cfg.path.clone(),
+                });
+            }
         }
         let request = Request::Restore {
             path: cfg.path.to_string_lossy().to_string(),
@@ -275,6 +380,7 @@ impl Inner {
                 Some(RestoreResult {
                     restored: as_string_array(r.done_fields.as_ref().expect("checked"), "restored"),
                     failed,
+                    load_error: None,
                     path: cfg.path,
                 })
             }

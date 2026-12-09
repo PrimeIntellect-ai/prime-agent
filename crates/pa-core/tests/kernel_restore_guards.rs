@@ -49,6 +49,23 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
+/// The MAC key path for a test's artifact dir: a sibling file, never inside
+/// the artifact dir (the production layout keeps it in the agent dir).
+fn mac_key_for(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!(
+        "{}.snapshot-mac.key",
+        dir.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// Write a payload + matching MAC sidecar so a hand-written fixture reaches
+/// the runtime's reader (the host-side gate refuses unauthenticated bytes).
+fn authenticate_payload(session_id: &str, payload: &Path) {
+    let key = mac_key_for(payload.parent().expect("payload parent"));
+    pa_core::kernel::snapshot_mac::write_snapshot_mac(&key, session_id, payload)
+        .expect("write snapshot mac");
+}
+
 /// Options with a snapshot dir; `None` (skip) when no kernel interpreter is
 /// available. `debounce_ms` shortens the auto-snapshot window in tests.
 fn test_options(
@@ -70,6 +87,7 @@ fn test_options(
             max_variable_bytes: None,
             debounce_ms,
         }),
+        snapshot_mac_key: snapshot_dir.map(mac_key_for),
         bootstrap_code: Some(build_rlm_bootstrap_code(&[], false)),
         stderr_log_path: None,
         on_background_work_settled: None,
@@ -250,6 +268,7 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_debounced_snapshot
     // An unloadable payload takes the same failed-restore branch as a
     // timeout: nothing the kernel can do makes it load.
     std::fs::write(&snapshot_path, b"not-a-snapshot").expect("write bad payload");
+    authenticate_payload("restore-guards-test", &snapshot_path);
 
     let Some(reader_options) = test_options(Some(dir.path()), Some(50)) else {
         return;
@@ -331,6 +350,7 @@ async fn partial_restore_keeps_the_fuller_on_disk_payload_through_the_dispose_fl
     payload.extend(v2_record("good", good_blob));
     payload.extend(v2_record("bad", bad_blob));
     std::fs::write(&snapshot_path, &payload).expect("write v2 payload");
+    authenticate_payload("restore-guards-test", &snapshot_path);
 
     let Some(options) = test_options(Some(dir.path()), Some(50)) else {
         return;
@@ -371,6 +391,7 @@ async fn failed_restore_keeps_the_on_disk_payload_through_the_dispose_flush() {
     let snapshot_path = snapshot_path_in(dir.path());
     let manifest_path = manifest_path_in(dir.path());
     std::fs::write(&snapshot_path, b"not-a-snapshot").expect("write bad payload");
+    authenticate_payload("restore-guards-test", &snapshot_path);
 
     let Some(options) = test_options(Some(dir.path()), Some(50)) else {
         return;
@@ -411,6 +432,7 @@ async fn zero_debounce_after_a_failed_restore_still_cannot_clobber_the_payload()
     let snapshot_path = snapshot_path_in(dir.path());
     let manifest_path = manifest_path_in(dir.path());
     std::fs::write(&snapshot_path, b"not-a-snapshot").expect("write bad payload");
+    authenticate_payload("restore-guards-test", &snapshot_path);
 
     // A zero debounce schedules the auto-snapshot for the first scheduler tick after the bootstrap
     // settles — before the skip arm's production order (bootstrap, then mark) can install it. The

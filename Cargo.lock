@@ -1607,6 +1607,7 @@ dependencies = [
  "getrandom 0.4.3",
  "globset",
  "hex",
+ "hmac",
  "ignore",
  "libc",
  "nix",

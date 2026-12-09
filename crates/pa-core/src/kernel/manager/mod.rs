@@ -478,6 +478,10 @@ pub(crate) struct Inner {
     rebootstrap_memo: Mutex<Option<Arc<MemoSlot>>>,
     flush_memo: Mutex<Option<Arc<MemoSlot>>>,
     snapshot_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes snapshot MAC sidecar writes (read payload + write sidecar
+    /// under one lock) so two overlapping captures can never leave a sidecar
+    /// describing bytes a later commit already replaced.
+    snapshot_mac_lock: std::sync::Mutex<()>,
     /// A capture that failed stays owed (the usual cause is a detached
     /// cell holding the kernel): the cell's settle (any status, kernel
     /// alive) retries it, so the last settled namespace cannot stay
@@ -644,6 +648,7 @@ impl ReplKernelManager {
             rebootstrap_memo: Mutex::new(None),
             flush_memo: Mutex::new(None),
             snapshot_timer: Mutex::new(None),
+            snapshot_mac_lock: std::sync::Mutex::new(()),
             snapshot_owed: std::sync::atomic::AtomicBool::new(false),
             stderr_closed: Notify::new(),
             stderr_closed_flag: AtomicBool::new(false),

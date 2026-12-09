@@ -161,6 +161,7 @@ fn test_options() -> Option<pa_core::kernel::shared::KernelManagerOptions> {
         on_background_work_settled: None,
         pending_detached_completions: None,
         snapshot: None,
+        snapshot_mac_key: None,
         bootstrap_code: Some(pa_core::kernel::bootstrap::build_rlm_bootstrap_code(
             &[],
             false,
