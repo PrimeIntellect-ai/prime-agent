@@ -132,6 +132,18 @@ pub(crate) struct PinnedPayloadStat {
     file_id: (u64, u64),
 }
 
+/// What a MAC commit may sign: the exact file a completed capture left
+/// (`Captured`), nothing at all when the capture's identity could not be
+/// verified (`Unverified` — fail closed), or explicitly provided fixture
+/// bytes (`Fixture` — the test/fixture signing path, still bound by the
+/// publish-window identity checks).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MacAnchor {
+    Fixture,
+    Unverified,
+    Captured(PinnedPayloadStat),
+}
+
 /// The payload path's current identity: taken with `symlink_metadata`, so a
 /// symlinked swap is an immediate mismatch (never a follow into possibly
 /// wedged foreign storage) and the pinned descriptor's identity can be
@@ -168,8 +180,14 @@ pub fn write_snapshot_mac(
     payload_path: &Path,
     max_payload_bytes: u64,
 ) -> io::Result<()> {
-    write_snapshot_mac_pinned(key_path, session_id, payload_path, max_payload_bytes, None)
-        .map(|_| ())
+    write_snapshot_mac_pinned(
+        key_path,
+        session_id,
+        payload_path,
+        max_payload_bytes,
+        MacAnchor::Fixture,
+    )
+    .map(|_| ())
 }
 
 /// The capture-side MAC commit: like [`write_snapshot_mac`], but answers the
@@ -183,14 +201,14 @@ pub(crate) fn commit_snapshot_mac(
     session_id: &str,
     payload_path: &Path,
     max_payload_bytes: u64,
-    expected_identity: Option<PinnedPayloadStat>,
+    anchor: MacAnchor,
 ) -> io::Result<Option<PinnedPayloadStat>> {
     write_snapshot_mac_pinned(
         key_path,
         session_id,
         payload_path,
         max_payload_bytes,
-        expected_identity,
+        anchor,
     )
 }
 
@@ -199,7 +217,7 @@ fn write_snapshot_mac_pinned(
     session_id: &str,
     payload_path: &Path,
     max_payload_bytes: u64,
-    expected_identity: Option<PinnedPayloadStat>,
+    anchor: MacAnchor,
 ) -> io::Result<Option<PinnedPayloadStat>> {
     let key = load_or_create_key(key_path)?;
     let Some((payload, stat)) =
@@ -207,13 +225,24 @@ fn write_snapshot_mac_pinned(
     else {
         return Ok(None);
     };
-    // The anchor: the file identity the kernel's completed capture left at
-    // the payload path. A MAC commit — including the dispose flush's owed
-    // retry, which follows no fresh capture — signs only those bytes; a
-    // swap that landed after the capture refuses before anything is signed.
-    if let Some(expected) = expected_identity {
-        if stat != expected {
-            return Err(io::Error::other("payload was replaced after the capture"));
+    // The anchor: what this commit may sign. `Captured` names the exact
+    // file the kernel's completed capture left — including the dispose
+    // flush's owed retry, which follows no fresh capture — so a swap that
+    // landed after the capture refuses before anything is signed. A
+    // capture whose identity could not be verified (`Unverified`) signs
+    // nothing: a failed identity stat must never open the gate for
+    // whatever regular file happens to sit at the path.
+    match anchor {
+        MacAnchor::Fixture => {}
+        MacAnchor::Unverified => {
+            return Err(io::Error::other(
+                "no verifiable payload anchor for the mac commit",
+            ));
+        }
+        MacAnchor::Captured(expected) => {
+            if stat != expected {
+                return Err(io::Error::other("payload was replaced after the capture"));
+            }
         }
     }
     let mac = compute_mac_hex(&key, session_id, &payload)?;
