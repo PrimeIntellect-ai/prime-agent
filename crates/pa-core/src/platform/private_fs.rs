@@ -20,16 +20,39 @@ pub fn open_dir_no_follow(path: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Resolve every symlink in `path` (the ambient agent state directory or
+/// artifact root may itself be a symlinked path the host chose) and open the
+/// resolved directory: a legitimately symlinked installation keeps working,
+/// while the leaf operations against the returned descriptor
+/// ([`open_read_at`], [`create_new_private_at`]) still refuse a symlink.
+///
+/// # Errors
+///
+/// Returns the resolution or open error (a missing path answers `NotFound`,
+/// a symlink loop `ELOOP`).
+#[cfg(unix)]
+pub fn open_dir_resolved(path: &Path) -> io::Result<File> {
+    let resolved = std::fs::canonicalize(path)?;
+    open_dir_no_follow(&resolved)
+}
+
 /// # Errors
 ///
 /// Returns the open error (a missing leaf answers `NotFound`, a
 /// symlinked leaf `ELOOP`).
+///
+/// The open is nonblocking (`O_NONBLOCK`): a FIFO planted at the leaf is
+/// refused by the caller's descriptor-type check instead of blocking the
+/// open indefinitely waiting for a writer; a regular file is unaffected.
 #[cfg(unix)]
 pub fn open_read_at(parent: &File, leaf: &str) -> io::Result<File> {
     open_at(
         parent,
         leaf,
-        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_NOFOLLOW
+            | nix::fcntl::OFlag::O_NONBLOCK
+            | nix::fcntl::OFlag::O_CLOEXEC,
     )
 }
 

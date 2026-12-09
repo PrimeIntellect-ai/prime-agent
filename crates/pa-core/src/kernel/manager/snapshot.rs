@@ -83,15 +83,21 @@ impl Inner {
                     g.capture_sequence += 1;
                     g.capture_sequence
                 };
+                // The MAC commits BEFORE the freshness memo arms, and the
+                // memo's payload witness is the SAME pinned descriptor whose
+                // bytes were MAC'd: a transient MAC failure leaves the capture
+                // un-memoized (the next snapshot_state() retries it instead of
+                // replaying a sidecar-less payload), and a writer swapping the
+                // artifact path after the capture cannot get different bytes
+                // signed while keeping the memo armed.
+                let mac_stats = self.commit_snapshot_mac(&cfg).await;
                 self.record_capture_freshness(
-                    &cfg,
                     &committed,
                     user_executions_before,
                     epoch_before,
                     capture_sequence,
-                )
-                .await;
-                self.commit_snapshot_mac(&cfg).await;
+                    mac_stats,
+                );
                 Some(committed)
             }
             // A failed capture leaves the memo describing the last successful
@@ -170,18 +176,21 @@ impl Inner {
 
     /// Arm the freshness memo with a committed capture: the namespace stays provably unchanged
     /// until the next settled USER execution or an external payload replacement.
-    async fn record_capture_freshness(
+    ///
+    /// The witness stat pair comes from the MAC commit — the payload stat is
+    /// the pinned descriptor's own identity over the exact bytes that were
+    /// signed. The memo arms ONLY when the MAC committed with both stats
+    /// present and the epoch unmoved: a stalled, failed, or missing MAC never
+    /// memoizes, so the next capture retries the sidecar instead of replaying
+    /// a payload nothing vouches for.
+    fn record_capture_freshness(
         self: &Arc<Self>,
-        cfg: &crate::kernel::shared::KernelSnapshotConfig,
         result: &SnapshotResult,
         user_executions: u64,
         epoch: u64,
         capture_sequence: u64,
+        mac_stats: Option<(Option<ManifestStat>, Option<ManifestStat>)>,
     ) {
-        // The stat pair is the witness artifact. The memo arms ONLY with both stats present and the
-        // epoch unmoved — a stalled, contended, or missing read never memoizes.
-        let (payload_stat, manifest_stat) =
-            stats_after_commit(&self.freshness_stat_probe, cfg).await;
         let live_over_cap = result.skipped.iter().any(|skip| {
             skip.reason == OVER_CAP_SKIP_REASON
                 && !result
@@ -190,31 +199,37 @@ impl Inner {
                     .is_some_and(|pruned| pruned.contains(&skip.name))
         });
         let mut g = lock(&self.guarded);
-        if payload_stat.is_some()
-            && manifest_stat.is_some()
-            && g.freshness_epoch == epoch
-            && g.capture_sequence == capture_sequence
-        {
-            g.capture_freshness = Some(CaptureFreshness {
-                user_executions,
-                epoch,
-                payload_stat,
-                manifest_stat,
-                result: result.clone(),
-                live_over_cap,
-            });
+        if let Some((payload_stat, manifest_stat)) = mac_stats {
+            if payload_stat.is_some()
+                && manifest_stat.is_some()
+                && g.freshness_epoch == epoch
+                && g.capture_sequence == capture_sequence
+            {
+                g.capture_freshness = Some(CaptureFreshness {
+                    user_executions,
+                    epoch,
+                    payload_stat,
+                    manifest_stat,
+                    result: result.clone(),
+                    live_over_cap,
+                });
+            }
         }
         // A missing stat pair or an epoch move never arms and leaves any
         // previous memo untouched: wiping would cost a redundant re-dump.
     }
 
-    /// Commit the MAC sidecar for a just-committed capture (best-effort):
-    /// the payload is already durable, so a MAC failure is a diagnostic, and
-    /// the next restore simply refuses the unverifiable bytes.
+    /// Commit the MAC sidecar for a just-committed capture (best-effort)
+    /// and answer the freshness witness stats: the payload stat comes from
+    /// the SAME pinned descriptor whose bytes were MAC'd — never a later
+    /// re-open of the writable artifact path — and the manifest stat from
+    /// the manifest path. `None` when the MAC could not commit (a
+    /// diagnostic is appended; the freshness memo must not arm over a
+    /// sidecar-less payload, so the next capture retries).
     async fn commit_snapshot_mac(
         self: &Arc<Self>,
         cfg: &crate::kernel::shared::KernelSnapshotConfig,
-    ) {
+    ) -> Option<(Option<ManifestStat>, Option<ManifestStat>)> {
         let Some(key_path) = self
             .options
             .snapshot_mac_key
@@ -224,34 +239,46 @@ impl Inner {
             self.append_diagnostic(
                 "state snapshot mac not written: no agent state directory for the key",
             );
-            return;
+            return None;
         };
         let payload_path = cfg.path.clone();
+        let manifest_path = cfg.manifest_path.clone();
+        let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let session_id = self.options.session_id.clone().unwrap_or_default();
         let inner = Arc::clone(self);
         let written = tokio::task::spawn_blocking(move || {
-            // One lock across the payload read and the sidecar write: a
+            // One lock across the pinned payload read and the sidecar write: a
             // concurrent capture's replacement can never pair with this
             // capture's older MAC.
             let _guard = inner
                 .snapshot_mac_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !payload_path.exists() {
-                // The runtime committed no payload file (e.g. a test double
-                // answering the request without writing): nothing to MAC.
-                return Ok(());
-            }
-            snapshot_mac::write_snapshot_mac(&key_path, &session_id, &payload_path)
+            let payload_stat = snapshot_mac::commit_snapshot_mac(
+                &key_path,
+                &session_id,
+                &payload_path,
+                max_payload_bytes,
+            )?;
+            let manifest_stat = manifest_stat_of(&manifest_path);
+            std::io::Result::Ok((payload_stat, manifest_stat))
         })
         .await;
         match written {
-            Ok(Ok(())) => {}
+            Ok(Ok((payload_stat, manifest_stat))) => Some((
+                payload_stat.map(|stat| ManifestStat {
+                    mtime: stat.modified,
+                    size: stat.len,
+                }),
+                manifest_stat,
+            )),
             Ok(Err(error)) => {
                 self.append_diagnostic(&format!("state snapshot mac write failed: {error}"));
+                None
             }
             Err(error) => {
                 self.append_diagnostic(&format!("state snapshot mac write join failed: {error}"));
+                None
             }
         }
     }
@@ -271,11 +298,16 @@ impl Inner {
             .or_else(snapshot_mac::default_key_path);
         let payload_path = cfg.path.clone();
         let session_id = self.options.session_id.clone().unwrap_or_default();
+        // The reader enforces the SAME effective limit the capture signed
+        // under, so a payload the kernel accepted above the default cap
+        // stays restorable when `max_bytes` permits it.
+        let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let verdict = tokio::task::spawn_blocking(move || {
             snapshot_mac::authenticate_snapshot_if_present(
                 key_path.as_deref(),
                 &session_id,
                 &payload_path,
+                max_payload_bytes,
             )
         })
         .await;
@@ -295,6 +327,7 @@ impl Inner {
         {
             let mut g = lock(&self.guarded);
             g.restored_manifest_stat = None;
+            g.restore_failure = Some(snapshot_mac::REFUSAL_REASON.to_string());
         }
         RestoreResult {
             restored: Vec::new(),
@@ -302,6 +335,43 @@ impl Inner {
             load_error: Some(snapshot_mac::REFUSAL_REASON.to_string()),
             path,
         }
+    }
+
+    /// A staging failure is NOT an authentication refusal: the on-disk payload
+    /// VERIFIED, so it stays the fresher copy of the namespace. Arm exactly
+    /// the guards a failed runtime restore arms — the dispose flush and the
+    /// debounced auto-snapshot must not overwrite it, and the manifest stat
+    /// stays armed so a later successful restore can still skip over it —
+    /// and answer with the staging detail, never the whole-load refusal
+    /// reason (which would misreport a full or unusable temp directory as an
+    /// untrusted bundle).
+    fn defer_restore_over_verified_payload(
+        self: &Arc<Self>,
+        detail: &str,
+        path: std::path::PathBuf,
+        protocol_repair: bool,
+    ) -> RestoreResult {
+        self.append_diagnostic(&format!("state restore deferred: {detail}"));
+        {
+            let mut g = lock(&self.guarded);
+            g.restore_failure = Some(detail.to_string());
+            if !protocol_repair {
+                g.pending_restore = true;
+                g.restore_incomplete = true;
+                g.restore_boot_hold = Some(g.completed_executions);
+            }
+        }
+        RestoreResult {
+            restored: Vec::new(),
+            failed: Vec::new(),
+            load_error: Some(detail.to_string()),
+            path,
+        }
+    }
+
+    /// The host-side failure of the last restore attempt, if one happened.
+    pub(crate) fn restore_failure(&self) -> Option<String> {
+        lock(&self.guarded).restore_failure.clone()
     }
 
     /// Revive a previously snapshotted namespace. `None` when no snapshot is configured or the
@@ -356,15 +426,17 @@ impl Inner {
             match tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)).await {
                 Ok(Ok(staging)) => staging,
                 Ok(Err(error)) => {
-                    return Some(self.refuse_restore(
+                    return Some(self.defer_restore_over_verified_payload(
                         &format!("snapshot staging failed: {error}"),
                         cfg.path.clone(),
+                        protocol_repair,
                     ));
                 }
                 Err(error) => {
-                    return Some(self.refuse_restore(
+                    return Some(self.defer_restore_over_verified_payload(
                         &format!("snapshot staging join failed: {error}"),
                         cfg.path.clone(),
+                        protocol_repair,
                     ));
                 }
             };
@@ -391,6 +463,12 @@ impl Inner {
                 }),
             )
             .await;
+        {
+            // The attempt reached the runtime: any earlier refusal no longer
+            // describes this boot's restore state.
+            let mut g = lock(&self.guarded);
+            g.restore_failure = None;
+        }
         if !protocol_repair {
             // Suppress the debounced auto-snapshot the following bootstrap schedules
             // until the skip arm or a user cell takes over.
@@ -426,6 +504,7 @@ impl Inner {
                 })
             }
             Ok(r) => {
+                let reason = describe_failure(&r.result);
                 self.append_diagnostic(&format!(
                     "state restore {}: {}",
                     if r.result.status == ExecuteStatus::Aborted {
@@ -433,8 +512,11 @@ impl Inner {
                     } else {
                         "failed"
                     },
-                    describe_failure(&r.result),
+                    reason,
                 ));
+                if r.result.status != ExecuteStatus::Aborted {
+                    lock(&self.guarded).restore_failure = Some(reason);
+                }
                 // The namespace never got the saved state, so the on-disk
                 // payload must stay the fresher copy.
                 if !protocol_repair {
@@ -695,6 +777,7 @@ fn as_reason_array(fields: &Value, key: &str) -> Vec<SnapshotSkip> {
 /// request points here, never back at the (swappable) original payload path.
 /// Dropping the guard removes the staged file and its directory, on success,
 /// error, or cancel alike.
+#[derive(Debug)]
 struct StagedSnapshot {
     dir: std::path::PathBuf,
 }
@@ -717,16 +800,48 @@ impl Drop for StagedSnapshot {
 /// so a swap or removal of the original payload path after authentication
 /// cannot reach it.
 fn stage_verified_snapshot(bytes: &[u8]) -> std::io::Result<StagedSnapshot> {
-    use std::io::Write;
     let dir = std::env::temp_dir().join(format!(
         "prime-agent-kernel-restore-{}",
         uuid::Uuid::new_v4().simple()
     ));
+    stage_verified_snapshot_at(dir, bytes)
+}
+
+/// The staging step proper over a caller-chosen directory (the production
+/// name is unguessable; tests choose colliding names to exercise failures).
+/// The cleanup guard owns the directory from the FIRST fallible step after
+/// its creation: any staging I/O failure — open, create, write, sync —
+/// removes the staging tree instead of leaving a partial directory behind.
+/// A directory left by a crashed stage is reused rather than refused; a
+/// leftover payload file inside it still fails closed at the exclusive
+/// create below.
+fn stage_verified_snapshot_at(
+    dir: std::path::PathBuf,
+    bytes: &[u8],
+) -> std::io::Result<StagedSnapshot> {
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)
+    };
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir(&dir);
+    if let Err(error) = created {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    // Armed before the fallible I/O: every error exit below (and a dropped
+    // future holding this value) removes the directory.
+    let staged = StagedSnapshot { dir };
+    stage_payload_in(&staged, bytes).map(|()| staged)
+}
+
+fn stage_payload_in(staged: &StagedSnapshot, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let handle = crate::platform::private_fs::open_dir_no_follow(&dir)?;
+        let handle = crate::platform::private_fs::open_dir_no_follow(&staged.dir)?;
         let mut file =
             crate::platform::private_fs::create_new_private_at(&handle, "kernel-state.dill")?;
         file.write_all(bytes)?;
@@ -734,21 +849,23 @@ fn stage_verified_snapshot(bytes: &[u8]) -> std::io::Result<StagedSnapshot> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir(&dir)?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(dir.join("kernel-state.dill"))?;
+            .open(staged.payload_path())?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    Ok(StagedSnapshot { dir })
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kernel::snapshot_mac;
+
+    /// The payload cap the manager-side fixtures sign and verify under.
+    const TEST_PAYLOAD_CAP: u64 = 1024 * 1024;
 
     fn committed_payload(
         dir: &std::path::Path,
@@ -758,7 +875,8 @@ mod tests {
         let payload_path = dir.join("kernel-state.dill");
         std::fs::write(&payload_path, payload).expect("write payload");
         let key_path = dir.join("mac.key");
-        snapshot_mac::write_snapshot_mac(&key_path, session_id, &payload_path).expect("write mac");
+        snapshot_mac::write_snapshot_mac(&key_path, session_id, &payload_path, TEST_PAYLOAD_CAP)
+            .expect("write mac");
         payload_path
     }
 
@@ -768,8 +886,13 @@ mod tests {
         let key_path = dir.path().join("mac.key");
         let payload_path = committed_payload(dir.path(), "session-a", b"authenticated bytes");
         // Authentication reads and verifies the payload once...
-        let verified = snapshot_mac::authenticate_snapshot(&key_path, "session-a", &payload_path)
-            .expect("a locally captured snapshot passes verification");
+        let verified = snapshot_mac::authenticate_snapshot(
+            &key_path,
+            "session-a",
+            &payload_path,
+            TEST_PAYLOAD_CAP,
+        )
+        .expect("a locally captured snapshot passes verification");
         // ...and the original path is then swapped and removed out from
         // under the restore.
         std::fs::write(&payload_path, b"attacker bytes").expect("swap payload");
@@ -812,5 +935,42 @@ mod tests {
         drop(staged);
         assert!(!payload_path.exists(), "drop must remove the staged file");
         assert!(!dir.exists(), "drop must remove the staging directory");
+    }
+
+    #[test]
+    fn a_staging_failure_removes_the_staging_directory() {
+        let root = tempfile::tempdir().expect("root");
+        let dir = root.path().join("prime-agent-kernel-restore-collided");
+        std::fs::create_dir(&dir).expect("pre-created staging directory");
+        std::fs::write(dir.join("kernel-state.dill"), b"leftover").expect("leftover payload");
+        // The exclusive payload create refuses the leftover file — the same
+        // class of in-directory failure as a full or unusable staging area —
+        // and the cleanup guard must remove the whole staging directory.
+        let error = stage_verified_snapshot_at(dir.clone(), b"payload bytes")
+            .expect_err("the exclusive create refuses the leftover payload");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "the failure is the exclusive create: {error}"
+        );
+        assert!(
+            !dir.exists(),
+            "a failed stage must remove the staging directory, not leak it"
+        );
+    }
+
+    #[test]
+    fn a_crashed_empty_staging_directory_is_reused() {
+        let root = tempfile::tempdir().expect("root");
+        let dir = root.path().join("prime-agent-kernel-restore-orphan");
+        std::fs::create_dir(&dir).expect("crash orphan directory");
+        let staged = stage_verified_snapshot_at(dir.clone(), b"payload bytes")
+            .expect("an empty orphan directory self-heals");
+        assert_eq!(
+            std::fs::read(staged.payload_path()).expect("staged payload"),
+            b"payload bytes"
+        );
+        drop(staged);
+        assert!(!dir.exists());
     }
 }
