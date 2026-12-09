@@ -349,11 +349,9 @@ where
                 }
             },
         };
-        if let Err(error) = decoder.push_checked(&chunk) {
-            return Attempt::Fault(proto_fault(&error, method, &url));
-        }
+        let mut rest = chunk.as_slice();
         loop {
-            let frame = match decoder.next_frame() {
+            let frame = match decoder.feed_checked(&mut rest) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(error) => return Attempt::Fault(proto_fault(&error, method, &url)),

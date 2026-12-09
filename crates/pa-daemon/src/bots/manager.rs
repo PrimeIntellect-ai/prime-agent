@@ -4321,14 +4321,16 @@ fn child_record(
 
 /// A registry record rebuilt from a live sandbox's labels. `None` for an
 /// id this daemon could never safely name a file or URL by.
-fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> Option<BotRecord> {
+pub(super) fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> Option<BotRecord> {
     if !super::is_valid_bot_id(bot_id) {
         return None;
     }
     let now = now_ms();
     Some(BotRecord {
         bot_id: bot_id.to_string(),
-        name: sandbox.name.clone(),
+        // A platform-supplied name is guest-adjacent: it never reaches a
+        // log or an error format with control characters.
+        name: super::scrub_name(&sandbox.name),
         owner_session_id: label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"))
             .unwrap_or_default(),
         owner_active_session_id: None,

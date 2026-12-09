@@ -124,6 +124,16 @@ pub fn scrub_controls(text: &str) -> String {
         .collect()
 }
 
+/// Strip every control character from a bot name, including `\n` and
+/// `\t`: unlike [`scrub_controls`], which keeps the line breaks
+/// multiline stderr needs, a name is a single-line identifier. Registry
+/// loads, writes, and rebuilds apply it, so a stored or rebuilt name can
+/// never carry a control character into a daemon log or error format.
+#[must_use]
+pub fn scrub_name(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 /// The label that names one bot.
 #[must_use]
 pub fn bot_label(bot_id: &str) -> String {

@@ -20,7 +20,9 @@ use super::platform::{
     PlatformResult,
 };
 use super::version::{self, GUEST_VERSION_SCRIPT, INSTALL_SCRIPT};
-use super::{bot_label, owner_label, BotManager, BotRefresh, BotSpec, BotStatus, BOT_LABEL};
+use super::{
+    bot_label, owner_label, BotManager, BotRecord, BotRefresh, BotSpec, BotStatus, BOT_LABEL,
+};
 
 #[derive(Default)]
 pub(crate) struct FakeState {
@@ -6435,6 +6437,56 @@ fn a_legacy_registry_load_scrubs_control_characters_in_names() {
     assert!(!name.contains('\x1b'), "ESC leaked: {name:?}");
     assert!(!name.contains('\x07'), "BEL leaked: {name:?}");
     assert!(name.contains("name"), "{name:?}");
+}
+
+#[test]
+fn registry_writes_and_reloads_strip_every_control_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = super::registry::BotRegistry::load(dir.path()).unwrap();
+    let dirty = "bad\nline\ttab\x1b]52;c;x\x07name";
+    // Only the control characters strip; the printable OSC run stays.
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let record = BotRecord {
+        bot_id: bot_id.clone(),
+        name: dirty.into(),
+        owner_session_id: "owner-1".into(),
+        status: BotStatus::Stopped,
+        created_at: 1_i64,
+        ..BotRecord::default()
+    };
+    registry.put(record).unwrap();
+    assert_eq!(registry.get(&bot_id).unwrap().name, "badlinetab]52;c;xname");
+
+    registry
+        .put_all(vec![BotRecord {
+            bot_id: bot_id.clone(),
+            name: dirty.into(),
+            owner_session_id: "owner-1".into(),
+            status: BotStatus::Stopped,
+            created_at: 1_i64,
+            ..BotRecord::default()
+        }])
+        .unwrap();
+    assert_eq!(registry.get(&bot_id).unwrap().name, "badlinetab]52;c;xname");
+
+    // The scrubbed name is what survives the round trip through disk.
+    let reloaded = super::registry::BotRegistry::load(dir.path()).unwrap();
+    assert_eq!(reloaded.get(&bot_id).unwrap().name, "badlinetab]52;c;xname");
+}
+
+#[test]
+fn a_rebuilt_record_strips_every_control_character_from_the_name() {
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let sandbox = BotSandbox {
+        status: BotStatus::Running,
+        id: format!("sb-{}", uuid::Uuid::new_v4().simple()),
+        name: "bad\nline\ttab\x1b]52;c;x\x07name".into(),
+        labels: Vec::new(),
+        created_at: String::new(),
+        error_message: None,
+    };
+    let record = super::manager::rebuilt_record(&bot_id, &sandbox).unwrap();
+    assert_eq!(record.name, "badlinetab]52;c;xname");
 }
 
 #[tokio::test]

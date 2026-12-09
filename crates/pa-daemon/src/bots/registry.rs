@@ -205,7 +205,7 @@ impl BotRegistry {
         // names; scrub them once at load so they never survive an
         // upgrade into a path, a label, or an error format.
         for record in file.bots.values_mut() {
-            record.name = super::scrub_controls(&record.name);
+            record.name = super::scrub_name(&record.name);
         }
         Ok(Self { path, file })
     }
@@ -224,7 +224,9 @@ impl BotRegistry {
     ///
     /// # Errors
     /// Returns an error when the file cannot be written.
-    pub fn put(&mut self, record: BotRecord) -> Result<()> {
+    pub fn put(&mut self, mut record: BotRecord) -> Result<()> {
+        // No path into the file carries a control character in a name.
+        record.name = super::scrub_name(&record.name);
         self.file.bots.insert(record.bot_id.clone(), record);
         self.save()
     }
@@ -237,7 +239,8 @@ impl BotRegistry {
         if records.is_empty() {
             return Ok(());
         }
-        for record in records {
+        for mut record in records {
+            record.name = super::scrub_name(&record.name);
             self.file.bots.insert(record.bot_id.clone(), record);
         }
         self.save()

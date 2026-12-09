@@ -423,64 +423,50 @@ impl ConnectFrameDecoder {
         self.buffer.extend_from_slice(chunk);
     }
 
-    /// The pending frame's declared payload length, read from the
-    /// buffered prefix plus the chunk, as soon as all five header bytes
-    /// are available.
-    fn pending_length(&self, chunk: &[u8]) -> Option<usize> {
-        let buffered = self.buffer.len().min(5);
-        let mut header = [0_u8; 5];
-        header[..buffered].copy_from_slice(&self.buffer[..buffered]);
-        let take = (5 - buffered).min(chunk.len());
-        header[buffered..buffered + take].copy_from_slice(&chunk[..take]);
-        if buffered + take < 5 {
-            return None;
-        }
-        Some(u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize)
-    }
-
-    /// Reject a chunk whose pending frame declares an oversized length,
-    /// before any payload byte is buffered.
+    /// Feed a response body chunk and decode the next complete frame,
+    /// advancing `chunk` past the bytes consumed. Only the bytes the
+    /// pending frame still needs are copied: the five header bytes are
+    /// inspected first — a frame declaring an oversized length fails
+    /// before any payload byte is buffered — and a completed frame is
+    /// popped before the next one starts, so the buffer never holds more
+    /// than one header plus one bounded frame however large the chunk is.
+    ///
+    /// `Ok(None)` means the chunk is exhausted with a partial frame
+    /// buffered; feed the next network chunk into the same slice.
     ///
     /// # Errors
     ///
     /// Returns [`ProtoErrorKind::OversizeFrame`] when the pending frame's
     /// declared length exceeds the bound.
-    fn check_pending_length(&self, chunk: &[u8]) -> Result<(), ProtoError> {
-        let Some(length) = self.pending_length(chunk) else {
-            return Ok(());
-        };
+    pub fn feed_checked(&mut self, chunk: &mut &[u8]) -> Result<Option<ConnectFrame>, ProtoError> {
+        if self.buffer.len() < 5 {
+            let take = (5 - self.buffer.len()).min(chunk.len());
+            self.buffer.extend_from_slice(&chunk[..take]);
+            *chunk = &chunk[take..];
+            if self.buffer.len() < 5 {
+                return Ok(None);
+            }
+        }
+        let length = u32::from_be_bytes([
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+            self.buffer[4],
+        ]) as usize;
         if length > self.max_frame_bytes {
             return Err(ProtoError::oversize_frame(format!(
                 "Connect frame of {length} bytes exceeds the {} byte limit",
                 self.max_frame_bytes
             )));
         }
-        Ok(())
-    }
-
-    /// Append a response body chunk, refusing to buffer past one bounded
-    /// frame. The pending frame's five header bytes are inspected as soon
-    /// as they are available — from the buffered prefix plus the chunk —
-    /// so a frame declaring an oversized length fails here without its
-    /// payload ever being copied, and no chunk can force the buffer past
-    /// `5 + max_frame_bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProtoErrorKind::OversizeFrame`] when the pending frame's
-    /// declared length exceeds the bound, or when the chunk would buffer
-    /// more than one header plus one bounded frame.
-    pub fn push_checked(&mut self, chunk: &[u8]) -> Result<(), ProtoError> {
-        self.check_pending_length(chunk)?;
-        if self.buffer.len() + chunk.len() > 5 + self.max_frame_bytes {
-            return Err(ProtoError::oversize_frame(format!(
-                "Connect chunk would buffer {} bytes past the {} byte frame limit",
-                self.buffer.len() + chunk.len(),
-                self.max_frame_bytes
-            )));
+        let needed = (5 + length).saturating_sub(self.buffer.len());
+        let take = needed.min(chunk.len());
+        self.buffer.extend_from_slice(&chunk[..take]);
+        *chunk = &chunk[take..];
+        if take < needed {
+            return Ok(None);
         }
-        self.buffer.extend_from_slice(chunk);
-        Ok(())
+        self.next_frame()
     }
 
     /// Pop the next complete frame, or `None` while more bytes are
@@ -609,37 +595,46 @@ mod tests {
     }
 
     #[test]
-    fn push_checked_rejects_an_oversized_header_before_buffering() {
+    fn feed_checked_rejects_an_oversized_header_before_buffering() {
         let mut decoder = ConnectFrameDecoder::new(256 * 1024).unwrap();
         // A 1 MiB chunk whose 5-byte header declares a 300 KiB frame:
         // the fault fires before any payload byte is copied.
         let mut chunk = encode_connect_frame(&vec![0_u8; 300 * 1024].into_boxed_slice(), 0);
         chunk.resize(1024 * 1024, 0);
-        let error = decoder.push_checked(&chunk).unwrap_err();
+        let mut rest = chunk.as_slice();
+        let error = decoder.feed_checked(&mut rest).unwrap_err();
         assert_eq!(error.kind(), ProtoErrorKind::OversizeFrame);
         assert!(decoder.buffered_len() <= 5);
+        // At most the five header bytes were consumed.
+        assert!(rest.len() >= 1024 * 1024 - 5);
     }
 
     #[test]
-    fn push_checked_bounds_partial_buffer_growth() {
-        let mut decoder = ConnectFrameDecoder::new(256 * 1024).unwrap();
-        // A valid header cannot smuggle a huge chunk into the buffer:
-        // only one header plus one bounded frame may be buffered.
-        let mut chunk = encode_connect_frame(&[0xaa_u8; 1024], 0);
-        chunk.resize(1024 * 1024, 0);
-        let error = decoder.push_checked(&chunk).unwrap_err();
-        assert_eq!(error.kind(), ProtoErrorKind::OversizeFrame);
-        assert!(decoder.buffered_len() <= 5);
+    fn feed_checked_decodes_coalesced_frames_without_a_false_fault() {
+        let mut decoder = ConnectFrameDecoder::new(64).unwrap();
+        // A full-bound frame arrives one byte short.
+        let first = encode_connect_frame(&[0xaa_u8; 64], 0);
+        let mut rest: &[u8] = &first[..first.len() - 1];
+        assert!(decoder.feed_checked(&mut rest).unwrap().is_none());
+        assert!(rest.is_empty());
+        assert!(decoder.buffered_len() <= 5 + 64);
 
-        // In-bounds chunks still buffer and decode through next_frame.
-        let frame = encode_connect_frame(&[0xbb, 0xcc], 0);
-        decoder.push_checked(&frame).unwrap();
+        // The final byte of that frame plus a second complete frame ride
+        // one chunk: both decode cleanly, nothing faults as oversize.
+        let second = encode_connect_frame(&[0xbb, 0xcc], 0);
+        let mut chunk = first[first.len() - 1..].to_vec();
+        chunk.extend_from_slice(&second);
+        let mut rest = chunk.as_slice();
         assert_eq!(
-            decoder.next_frame().unwrap().unwrap(),
-            ConnectFrame {
-                flags: 0,
-                payload: vec![0xbb, 0xcc]
-            }
+            decoder.feed_checked(&mut rest).unwrap().unwrap().payload,
+            vec![0xaa; 64]
         );
+        assert_eq!(
+            decoder.feed_checked(&mut rest).unwrap().unwrap().payload,
+            vec![0xbb, 0xcc]
+        );
+        assert!(decoder.feed_checked(&mut rest).unwrap().is_none());
+        assert!(rest.is_empty());
+        assert_eq!(decoder.buffered_len(), 0);
     }
 }
