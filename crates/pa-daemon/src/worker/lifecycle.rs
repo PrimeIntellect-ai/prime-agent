@@ -838,7 +838,13 @@ impl Worker {
         // The bash quiescence count and any terminal turn error ride the
         // status data as additive keys (the ACP settlement reads them; a
         // degraded status still answers).
-        let last_turn_error = self.core.lock().unwrap().last_turn_error.clone();
+        let (last_turn_error, last_user_refine_error) = {
+            let core = self.core.lock().unwrap();
+            (
+                core.last_turn_error.clone(),
+                core.last_user_refine_error.clone(),
+            )
+        };
         let mut data = serde_json::to_value(&status).unwrap_or(Value::Null);
         if let Some(object) = data.as_object_mut() {
             object.insert(
@@ -847,6 +853,9 @@ impl Worker {
             );
             if let Some(error) = last_turn_error {
                 object.insert("lastTurnError".to_string(), json!(error));
+            }
+            if let Some(error) = last_user_refine_error {
+                object.insert("lastUserRefineError".to_string(), json!(error));
             }
         }
         response_success(None, "wait_for_headless_completion", Some(data))

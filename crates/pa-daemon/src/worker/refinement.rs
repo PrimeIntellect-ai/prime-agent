@@ -34,6 +34,12 @@ pub(super) fn emit_refinement_outcome(
                     );
                 }
             }
+            {
+                let mut guard = core.lock().unwrap();
+                if guard.active_session_id == session_id && guard.generation == generation {
+                    guard.last_user_refine_error = None;
+                }
+            }
             emit_refinement_event_for_generation(
                 core,
                 events,
@@ -43,6 +49,13 @@ pub(super) fn emit_refinement_outcome(
             );
         }
         Err(error) => {
+            let message = format!("{error:#}");
+            if source == RefinementSource::User {
+                let mut guard = core.lock().unwrap();
+                if guard.active_session_id == session_id && guard.generation == generation {
+                    guard.last_user_refine_error = Some(message.clone());
+                }
+            }
             emit_refinement_event_for_generation(
                 core,
                 events,
@@ -50,7 +63,7 @@ pub(super) fn emit_refinement_outcome(
                 Some(generation),
                 json!({
                     "type": "refine_failed",
-                    "error": format!("{error:#}"),
+                    "error": message,
                     "source": source.as_str(),
                 }),
             );
