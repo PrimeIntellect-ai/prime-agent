@@ -273,6 +273,12 @@ pub trait SessionEngine: Send + Sync {
         let _ = path;
     }
 
+    /// Tell the engine which ephemeral tree-scoped swarm board path a
+    /// `--no-session` tree shares (inherited by spawned descendants).
+    fn set_board_path(&self, path: std::path::PathBuf) {
+        let _ = path;
+    }
+
     /// Capture the worker-owned durable leaf before the current prompt rows
     /// persist. Lazy engines restore model context only through this boundary;
     /// admission supplies the current rows once. This must not build a session.

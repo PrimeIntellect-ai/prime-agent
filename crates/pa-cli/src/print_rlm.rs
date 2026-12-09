@@ -53,6 +53,8 @@ pub(crate) struct InlineSessionNode {
     /// The durable session id (family addressing, the artifacts tree).
     pub(crate) session_id: String,
     pub(crate) session_file: Option<String>,
+    /// Shared ephemeral swarm board path for `--no-session` inline trees.
+    pub(crate) board_path: Option<std::path::PathBuf>,
     /// The session's directory (the spawn handle and roster rows carry it).
     pub(crate) session_dir: String,
     /// The recorded session name (children: the spawn name).
@@ -189,11 +191,17 @@ pub(crate) fn root_node(
         &options.config.cwd,
         &options.config.agent_dir,
     );
+    let session_id = session_manager.get_session_id().to_string();
+    let session_file = session_manager
+        .get_session_file()
+        .map(|path| path.display().to_string());
+    let board_path = session_file
+        .is_none()
+        .then(|| pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(&session_id));
     Arc::new(InlineSessionNode {
-        session_id: session_manager.get_session_id().to_string(),
-        session_file: session_manager
-            .get_session_file()
-            .map(|path| path.display().to_string()),
+        session_id,
+        session_file,
+        board_path,
         session_dir: session_manager.get_session_dir().display().to_string(),
         session_name: std::sync::Mutex::new(None),
         spawn_gate: tokio::sync::Mutex::new(()),
@@ -791,6 +799,9 @@ impl RlmSubagentHost for InlineHost {
                     &child_dir,
                 )
             };
+            if let Some(board_path) = &node.board_path {
+                child_manager.set_ephemeral_board_path(board_path.clone());
+            }
             child_manager
                 .append_session_info(&name)
                 .map_err(anyhow::Error::from)?;
@@ -799,6 +810,7 @@ impl RlmSubagentHost for InlineHost {
                 session_file: child_manager
                     .get_session_file()
                     .map(|path| path.display().to_string()),
+                board_path: node.board_path.clone(),
                 session_dir: child_dir.display().to_string(),
                 session_name: std::sync::Mutex::new(Some(name.clone())),
                 spawn_gate: tokio::sync::Mutex::new(()),
@@ -1637,6 +1649,31 @@ mod tests {
         assert!(
             !queued,
             "rejected delivery must not enqueue an unread message"
+        );
+    }
+
+    #[test]
+    fn no_session_root_node_assigns_ephemeral_board_path_and_persisted_root_leaves_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = run_options(dir.path());
+        let in_mem = pa_core::session::manager::SessionManager::in_memory(dir.path());
+        let ephemeral_root = root_node(&options, &in_mem, None);
+        let board = ephemeral_root
+            .board_path
+            .as_ref()
+            .expect("--no-session root must have an ephemeral board path");
+        assert!(board.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            board.file_name().and_then(std::ffi::OsStr::to_str),
+            Some(pa_core::session_engine::swarm_board::SWARM_BOARD_FILE_NAME)
+        );
+
+        let persisted =
+            pa_core::session::manager::SessionManager::persisted(dir.path(), &dir.path().join("s"));
+        let persisted_root = root_node(&options, &persisted, None);
+        assert!(
+            persisted_root.board_path.is_none(),
+            "persisted root must use the durable session-artifacts board walk"
         );
     }
 }

@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 mod collect_release;
 #[cfg(unix)]
 mod rebind;
+mod ephemeral_board;
 
 /// How the fake supervisor answers a child `kill`.
 enum FakeKill {

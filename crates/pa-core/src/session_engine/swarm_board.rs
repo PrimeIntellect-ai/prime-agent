@@ -434,6 +434,56 @@ pub fn swarm_board_path_with_header(
         .map(|dir| dir.join(SWARM_BOARD_FILE_NAME))
 }
 
+/// Ephemeral tree-scoped board path for `--no-session` trees (which have no
+/// durable session file). Keyed by a sanitized tree id inside a dedicated temp
+/// subdirectory so the board JSON, lock sidecar, and atomic write temp files
+/// stay co-located and are created lazily on first `rlm.board.*` use.
+#[must_use]
+pub fn ephemeral_swarm_board_path(tree_id: &str) -> PathBuf {
+    let safe_id: String = tree_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir_name = if safe_id.is_empty() {
+        "prime-agent-board-ephemeral".to_string()
+    } else {
+        format!("prime-agent-board-{safe_id}")
+    };
+    std::env::temp_dir()
+        .join(dir_name)
+        .join(SWARM_BOARD_FILE_NAME)
+}
+
+/// Resolve the tree's board path with `--no-session` ephemeral fallback:
+/// 1. `explicit_board_path` (a shared ephemeral board inherited across a
+///    `--no-session` tree) wins unconditionally.
+/// 2. `session_file` walks the persisted ancestor chain via [`swarm_board_path_with_header`].
+/// 3. `ephemeral_tree_id` falls back to [`ephemeral_swarm_board_path`] so
+///    standalone `--no-session` sessions still have a working board.
+#[must_use]
+pub fn resolve_board_path_with_fallback(
+    explicit_board_path: Option<PathBuf>,
+    session_file: Option<&Path>,
+    fallback_header: Option<pa_types::session::SessionHeader>,
+    ephemeral_tree_id: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_board_path {
+        return Some(explicit);
+    }
+    if let Some(file) = session_file {
+        return swarm_board_path_with_header(file, fallback_header);
+    }
+    ephemeral_tree_id
+        .filter(|id| !id.trim().is_empty())
+        .map(ephemeral_swarm_board_path)
+}
+
 // The locked file discipline
 
 /// The board's exclusive cross-process lock: an OS advisory lock
@@ -2219,5 +2269,113 @@ mod tests {
         assert!(write.is_err(), "an over-cap write must be refused");
         // The refused write never landed: the board still reads clean.
         assert!(load_board_capped(&board, tiny_cap).is_ok());
+    }
+
+    #[test]
+    fn ephemeral_swarm_board_path_sanitizes_tree_id_and_stays_under_temp_dir() {
+        let path = ephemeral_swarm_board_path("../evil/tree:id");
+        assert!(path.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            path.file_name().and_then(std::ffi::OsStr::to_str),
+            Some(SWARM_BOARD_FILE_NAME)
+        );
+        let parent_name = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap();
+        assert_eq!(parent_name, "prime-agent-board-___evil_tree_id");
+    }
+
+    #[tokio::test]
+    async fn no_session_root_and_child_share_one_ephemeral_board_via_fallback_resolver() {
+        let tree_id = format!("t0335-test-{}", uuid::Uuid::new_v4().simple());
+        let shared = ephemeral_swarm_board_path(&tree_id);
+        let shared_dir = shared.parent().unwrap().to_path_buf();
+        assert!(
+            !shared_dir.exists(),
+            "ephemeral board directory must be created lazily on first use"
+        );
+
+        let root_board = resolve_board_path_with_fallback(None, None, None, Some(&tree_id));
+        let child_board =
+            resolve_board_path_with_fallback(Some(shared.clone()), None, None, Some("child"));
+        assert_eq!(root_board.as_ref(), Some(&shared));
+        assert_eq!(child_board.as_ref(), Some(&shared));
+
+        let root_author: BoardAuthorResolver = Arc::new(|| {
+            Box::pin(async {
+                BoardAuthor {
+                    name: Some("root".to_string()),
+                    session_id: "sess-root".to_string(),
+                }
+            })
+        });
+        let child_author: BoardAuthorResolver = Arc::new(|| {
+            Box::pin(async {
+                BoardAuthor {
+                    name: Some("worker-1".to_string()),
+                    session_id: "sess-child".to_string(),
+                }
+            })
+        });
+        let mut root_handlers = HostRequestHandlers::default();
+        register_board_host_handlers(
+            root_board.as_deref(),
+            "sess-root",
+            &root_author,
+            &mut root_handlers,
+        );
+        let mut child_handlers = HostRequestHandlers::default();
+        register_board_host_handlers(
+            child_board.as_deref(),
+            "sess-child",
+            &child_author,
+            &mut child_handlers,
+        );
+
+        let root_post = root_handlers.get("rlm.board.post").unwrap();
+        root_post(crate::kernel::shared::HostRequestPayload {
+            data: json!({"topic": "eval", "message": "kickoff", "key": "status"}),
+        })
+        .await
+        .expect("root post on ephemeral board");
+        let root_claim = root_handlers.get("rlm.board.claim").unwrap();
+        let claimed = root_claim(crate::kernel::shared::HostRequestPayload {
+            data: json!({"key": "task-1", "ttl_s": 60}),
+        })
+        .await
+        .expect("root claim");
+        assert_eq!(claimed["acquired"], true);
+
+        let child_read = child_handlers.get("rlm.board.read").unwrap();
+        let read = child_read(crate::kernel::shared::HostRequestPayload {
+            data: json!({"topic": "eval"}),
+        })
+        .await
+        .expect("child read on shared ephemeral board");
+        assert_eq!(read["posts"][0]["message"], "kickoff");
+        assert_eq!(read["posts"][0]["author"], "root");
+
+        let child_claim = child_handlers.get("rlm.board.claim").unwrap();
+        let contested = child_claim(crate::kernel::shared::HostRequestPayload {
+            data: json!({"key": "task-1", "ttl_s": 60}),
+        })
+        .await
+        .expect("child contested claim");
+        assert_eq!(contested["acquired"], false);
+
+        let child_vote = child_handlers.get("rlm.board.vote").unwrap();
+        child_vote(crate::kernel::shared::HostRequestPayload {
+            data: json!({"proposal_id": "p1", "choice": "yes"}),
+        })
+        .await
+        .expect("child vote");
+
+        let counts = board_contribution_counts(&shared).expect("ephemeral board contributions");
+        assert_eq!(counts.get("sess-root"), Some(&1));
+        assert_eq!(counts.get("sess-child"), Some(&1));
+
+        let _ = std::fs::remove_dir_all(&shared_dir);
     }
 }
