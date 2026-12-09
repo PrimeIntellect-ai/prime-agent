@@ -494,6 +494,9 @@ pub(crate) struct Inner {
     /// under one lock) so two overlapping captures can never leave a sidecar
     /// describing bytes a later commit already replaced.
     snapshot_mac_lock: std::sync::Mutex<()>,
+    /// Single-flight claim for the capture-side anchor stat (see
+    /// `snapshot.rs`): a stalled stat keeps exactly one pool thread.
+    anchor_stat_probe: std::sync::atomic::AtomicBool,
     /// A capture that failed stays owed (the usual cause is a detached
     /// cell holding the kernel): the cell's settle (any status, kernel
     /// alive) retries it, so the last settled namespace cannot stay
@@ -663,6 +666,7 @@ impl ReplKernelManager {
             flush_memo: Mutex::new(None),
             snapshot_timer: Mutex::new(None),
             snapshot_mac_lock: std::sync::Mutex::new(()),
+            anchor_stat_probe: std::sync::atomic::AtomicBool::new(false),
             snapshot_owed: std::sync::atomic::AtomicBool::new(false),
             stderr_closed: Notify::new(),
             stderr_closed_flag: AtomicBool::new(false),

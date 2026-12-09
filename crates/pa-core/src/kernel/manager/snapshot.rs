@@ -89,33 +89,50 @@ impl Inner {
                     bytes: fields.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                     path: cfg.path.clone(),
                 };
-                // The MAC anchor: the file identity the kernel's completed
-                // capture left at the payload path. The stat runs OFF the
-                // executor and bounded (a stalled artifacts filesystem must
-                // not wedge the capture path), and a stat that fails or
-                // times out records an UNVERIFIED anchor — every later MAC
-                // commit (including the dispose flush's owed retry) then
-                // refuses to sign until a later capture records a verifiable
-                // one, so a failed stat can never open the gate for whatever
-                // regular file happens to sit at the path.
-                let anchor = tokio::time::timeout(
-                    MAC_COMMIT_TIMEOUT,
-                    tokio::task::spawn_blocking({
-                        let path = cfg.path.clone();
-                        move || snapshot_mac::payload_identity(&path)
-                    }),
-                )
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .and_then(std::result::Result::ok);
                 // The commit sequence: the arm may only run while no LATER capture has committed.
+                // Bumped BEFORE the anchor stat so the stat's store can be
+                // sequence-guarded (a slower earlier capture can never
+                // clobber a newer capture's anchor).
                 let capture_sequence = {
                     let mut g = lock(&self.guarded);
                     g.capture_sequence += 1;
-                    g.captured_payload_identity = Some(anchor);
                     g.capture_sequence
                 };
+                // The MAC anchor: the file identity the kernel's completed
+                // capture left at the payload path. The stat runs OFF the
+                // executor, bounded, and SINGLE-FLIGHT (a stalled stat keeps
+                // exactly one pool thread; every capture that finds the
+                // probe in flight records unverified immediately instead of
+                // piling another thread onto the stalled filesystem), and a
+                // stat that fails or times out records an UNVERIFIED anchor
+                // — every later MAC commit (including the dispose flush's
+                // owed retry) then refuses to sign until a later capture
+                // records a verifiable one, so a failed stat can never open
+                // the gate for whatever regular file happens to sit at the
+                // path.
+                let anchor = if self
+                    .anchor_stat_probe
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    None
+                } else {
+                    // A drop guard, not a trailing store: the capture
+                    // future can be dropped at ANY await, and a cancelled
+                    // probe must release the claim.
+                    let _probe = ProbeClaimGuard(&self.anchor_stat_probe);
+                    tokio::time::timeout(
+                        MAC_COMMIT_TIMEOUT,
+                        tokio::task::spawn_blocking({
+                            let path = cfg.path.clone();
+                            move || snapshot_mac::payload_identity(&path)
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .and_then(std::result::Result::ok)
+                };
+                self.record_capture_anchor(capture_sequence, anchor);
                 // The MAC commits BEFORE the freshness memo arms, and the
                 // memo's payload witness is the SAME pinned descriptor whose
                 // bytes were MAC'd: a transient MAC failure leaves the capture
@@ -423,6 +440,20 @@ impl Inner {
             failed: Vec::new(),
             load_error: Some(detail.to_string()),
             path,
+        }
+    }
+
+    /// Store the capture's MAC anchor, sequence-guarded: a slower earlier
+    /// capture's stat (or its timeout) can never clobber the anchor a newer
+    /// capture recorded — only the newest capture's sequence may write.
+    fn record_capture_anchor(
+        &self,
+        capture_sequence: u64,
+        anchor: Option<snapshot_mac::PinnedPayloadStat>,
+    ) {
+        let mut g = lock(&self.guarded);
+        if g.capture_sequence == capture_sequence {
+            g.captured_payload_identity = Some(anchor);
         }
     }
 
@@ -1146,6 +1177,40 @@ mod tests {
         assert!(
             stderr.contains("anchor"),
             "the unverified refusal is diagnosable: {stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_anchor_stat_cannot_clobber_a_newer_capture() {
+        let manager = super::super::ReplKernelManager::new(
+            crate::kernel::shared::KernelManagerOptions::default(),
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("payload"), b"newer capture").expect("payload");
+        let newer =
+            snapshot_mac::payload_identity(&dir.path().join("payload")).expect("newer anchor");
+        {
+            let mut g = lock(&manager.inner.guarded);
+            g.capture_sequence = 5;
+            g.captured_payload_identity = Some(Some(newer));
+        }
+        // A slower earlier capture (sequence 4) completes its stat late:
+        // its store must be refused, keeping capture 5's verified anchor.
+        std::fs::write(dir.path().join("older"), b"older capture").expect("payload");
+        let older =
+            snapshot_mac::payload_identity(&dir.path().join("older")).expect("older anchor");
+        manager.inner.record_capture_anchor(4, Some(older));
+        assert_eq!(
+            lock(&manager.inner.guarded).captured_payload_identity,
+            Some(Some(newer)),
+            "a late stat from an older capture must not clobber the newer anchor"
+        );
+        // The newest sequence may still record (including unverified).
+        manager.inner.record_capture_anchor(5, None);
+        assert_eq!(
+            lock(&manager.inner.guarded).captured_payload_identity,
+            Some(None),
+            "the newest capture's sequence may write the anchor"
         );
     }
 
