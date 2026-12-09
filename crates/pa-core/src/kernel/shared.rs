@@ -481,6 +481,11 @@ pub struct KernelManagerOptions {
     pub pending_detached_completions: Option<std::sync::Arc<PendingDetachedCompletions>>,
     /// Persist/revive the user namespace across kernel restarts and session resume.
     pub snapshot: Option<KernelSnapshotConfig>,
+    /// Owner-only HMAC key authenticating snapshot payloads (see
+    /// [`crate::kernel::snapshot_mac`]); `None` resolves to
+    /// `<agent_dir>/snapshot-mac.key`. Snapshots whose MAC does not verify
+    /// against this key are refused before the kernel unpickles them.
+    pub snapshot_mac_key: Option<std::path::PathBuf>,
     /// Runtime bootstrap re-run on a protocol-repaired kernel so live handles (rlm, bash, skills) exist again.
     pub bootstrap_code: Option<String>,
     /// File receiving the kernel process's stderr, rotated once at each spawn.

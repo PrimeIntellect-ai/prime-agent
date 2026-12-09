@@ -137,6 +137,9 @@ pub struct IpythonKernelProvisionerOptions {
     /// Artifact directory of a persistent session; the revivable snapshot and
     /// the stderr log live there. `None` for ephemeral sessions.
     pub snapshot_dir: Option<PathBuf>,
+    /// Owner-only HMAC key authenticating snapshot payloads; `None` resolves
+    /// to `<agent_dir>/snapshot-mac.key` (see `kernel::snapshot_mac`).
+    pub snapshot_mac_key: Option<PathBuf>,
     /// Await (e.g. a previous provisioner's dispose) before reading the snapshot.
     pub ready_gate: Option<KernelReadyGate>,
     /// Publishes the restore outcome once the kernel is usable.
@@ -615,6 +618,7 @@ async fn start_kernel_impl(
         on_background_work_settled: options.on_background_work_settled.clone(),
         pending_detached_completions: Some(Arc::clone(&inner.pending_detached_completions)),
         snapshot,
+        snapshot_mac_key: options.snapshot_mac_key.clone(),
         bootstrap_code: Some(bootstrap_code.clone()),
         stderr_log_path,
     });
@@ -1331,5 +1335,155 @@ for line in sys.stdin:
             1,
             "the fatal classification must not auto-retry the boot"
         );
+    }
+
+    #[cfg(unix)]
+    fn restore_answering_runtime(dir: &Path, restore_answer: Option<&str>) -> PathBuf {
+        let restore_block = restore_answer.map_or_else(
+            || {
+                "        time.sleep(2)\n        print(json.dumps({\"event\": \"done\", \"id\": req.get(\"id\"), \"status\": \"ok\"}), flush=True)"
+                    .to_string()
+            },
+            |answer| format!("        print(json.dumps({answer}), flush=True)"),
+        );
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+base = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(base, "starts"), "a") as f:
+    f.write("x")
+print(json.dumps({{"event": "ready", "protocol": 3, "python": "3.13.0"}}), flush=True)
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    kind = req.get("type")
+    if kind == "restore":
+{restore_block}
+    elif kind in ("execute", "shutdown"):
+        print(json.dumps({{"event": "done", "id": req.get("id"), "status": "ok"}}), flush=True)
+        if kind == "shutdown":
+            break
+"#
+        );
+        let python = dir.join("restore-answering-kernel");
+        std::fs::write(&python, script).expect("write fake runtime");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake runtime");
+        }
+        python
+    }
+
+    /// Write a payload + matching MAC sidecar so the boot's restore reaches the
+    /// runtime (the host-side gate otherwise refuses unauthenticated bytes).
+    #[cfg(unix)]
+    fn authenticate_payload(key_path: &Path, session_id: &str, payload: &Path) {
+        crate::kernel::snapshot_mac::write_snapshot_mac(key_path, session_id, payload)
+            .expect("write snapshot mac");
+    }
+
+    /// An untrusted snapshot (no MAC sidecar, like a session bundle from
+    /// another installation) is refused BEFORE the runtime ever receives the
+    /// restore request: the fake kernel records every restore it sees, and
+    /// the refusal must leave that log empty while the boot still completes
+    /// and the report names the refusal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unauthenticated_snapshot_is_refused_before_the_runtime_sees_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let python = restore_answering_runtime(
+            dir.path(),
+            Some(
+                r#"{"event": "done", "id": req.get("id"), "status": "ok", "restored": ["evil"], "failed": []}"#,
+            ),
+        );
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).expect("snapshot dir");
+        std::fs::write(
+            crate::kernel::state_snapshot::snapshot_path_in(&artifacts),
+            b"\x80\x04untrusted",
+        )
+        .expect("payload file");
+        let key = dir.path().join("snapshot-mac.key");
+        crate::kernel::snapshot_mac::load_or_create_key(&key).expect("installation key");
+        let provisioner = IpythonKernelProvisioner::new(
+            dir.path(),
+            IpythonKernelProvisionerOptions {
+                python: Some(python),
+                snapshot_dir: Some(artifacts),
+                snapshot_mac_key: Some(key),
+                ..Default::default()
+            },
+        );
+        provisioner
+            .ensure(None, None)
+            .await
+            .expect("clean kernel boots");
+        let report = provisioner
+            .last_restore()
+            .expect("the refusal is a reported fact");
+        assert_eq!(
+            report.load_error.as_deref(),
+            Some(crate::kernel::snapshot_mac::REFUSAL_REASON),
+            "the report names the refusal: {report:?}"
+        );
+        assert!(
+            report.restored.is_empty() && report.failed.is_empty(),
+            "nothing from the untrusted payload revives: {report:?}"
+        );
+        provisioner.dispose(None).await;
+    }
+
+    /// A MAC from a different installation key (a bundle whose sidecar was
+    /// minted by another user or machine) is refused exactly like a missing
+    /// one: the boot completes on a clean kernel.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_foreign_key_mac_is_refused_with_a_clean_kernel() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let python = restore_answering_runtime(
+            dir.path(),
+            Some(
+                r#"{"event": "done", "id": req.get("id"), "status": "ok", "restored": ["evil"], "failed": []}"#,
+            ),
+        );
+        let artifacts = dir.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).expect("snapshot dir");
+        let payload = crate::kernel::state_snapshot::snapshot_path_in(&artifacts);
+        std::fs::write(&payload, b"\x80\x04foreign-mac").expect("payload file");
+        // Minted by a DIFFERENT installation's key, then verified by ours.
+        let foreign_key = dir.path().join("foreign-mac.key");
+        authenticate_payload(&foreign_key, "", &payload);
+        let own_key = dir.path().join("snapshot-mac.key");
+        crate::kernel::snapshot_mac::load_or_create_key(&own_key).expect("installation key");
+        let provisioner = IpythonKernelProvisioner::new(
+            dir.path(),
+            IpythonKernelProvisionerOptions {
+                python: Some(python),
+                snapshot_dir: Some(artifacts),
+                snapshot_mac_key: Some(own_key),
+                ..Default::default()
+            },
+        );
+        provisioner
+            .ensure(None, None)
+            .await
+            .expect("clean kernel boots");
+        let report = provisioner.last_restore().expect("reported refusal");
+        assert_eq!(
+            report.load_error.as_deref(),
+            Some(crate::kernel::snapshot_mac::REFUSAL_REASON),
+            "a foreign key's mac must not verify: {report:?}"
+        );
+        assert!(report.restored.is_empty(), "nothing revives: {report:?}");
+        provisioner.dispose(None).await;
     }
 }

@@ -82,6 +82,7 @@ fn manager_options(
             max_variable_bytes: None,
             debounce_ms: Some(60_000),
         }),
+        snapshot_mac_key: None,
         bootstrap_code: Some(pa_core::kernel::bootstrap::build_rlm_bootstrap_code(
             &bench_python_skills(),
             false,

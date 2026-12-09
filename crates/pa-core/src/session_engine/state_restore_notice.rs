@@ -45,6 +45,9 @@ pub fn notice_content(result: &RestoreResult) -> String {
             "Your previous Python kernel state could not be revived; the kernel is starting fresh."
                 .to_string(),
         );
+        if let Some(error) = &result.load_error {
+            lines.push(format!("Reason: {error}."));
+        }
     } else {
         lines.push(format!(
             "Your Python kernel state was revived from your previous session. These names are available again: {}.",
@@ -95,6 +98,7 @@ pub fn notice_message(result: &RestoreResult) -> CustomMessage {
             "failedCount": result.failed.len(),
             "restoredNames": result.restored,
             "failedNames": failed_names,
+            "loadError": result.load_error,
             "cwdReset": true,
             "envReset": true,
         })),
@@ -118,6 +122,7 @@ mod tests {
                     reason: reason.to_string(),
                 })
                 .collect(),
+            load_error: None,
             path: std::path::PathBuf::from("/tmp/art/kernel-state.dill"),
         }
     }
@@ -136,6 +141,7 @@ mod tests {
                 "failedCount": 0,
                 "restoredNames": ["data", "helper"],
                 "failedNames": [],
+                "loadError": null,
                 "cwdReset": true,
                 "envReset": true,
             }))
@@ -161,6 +167,7 @@ mod tests {
                 "failedCount": 0,
                 "restoredNames": [],
                 "failedNames": [],
+                "loadError": null,
                 "cwdReset": true,
                 "envReset": true,
             }))
@@ -210,6 +217,7 @@ mod tests {
                 "failedCount": 1,
                 "restoredNames": ["alpha", "beta"],
                 "failedNames": ["sock"],
+                "loadError": null,
                 "cwdReset": true,
                 "envReset": true,
             }))
