@@ -1,6 +1,3 @@
-//! The report battery: the >2x regression gate, the report-only exempt,
-//! and the missing-baseline row.
-
 use std::collections::BTreeMap;
 
 use pa_perf::bench::{BenchCorpus, BenchResult, Scenario};

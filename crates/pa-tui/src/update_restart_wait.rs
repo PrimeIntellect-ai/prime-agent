@@ -1,38 +1,22 @@
-//! The bounded open wait through a daemon update restart (TS #2391
-//! `waitThroughDaemonUpdateRestart`):
-//! an open that arrives while the daemon prepares a restart — or while the restart takes the
-//! socket down — waits and retries against the successor instead of failing the open; only
-//! restart-transient failures stay in the loop, and a permanent failure after arming unmasked.
-
 use std::future::Future;
 
 use anyhow::{anyhow, Result};
 
 use crate::daemon_client::{is_update_restarting_rejection, RequestRejected};
 
-/// The update coordinator's worst case, the same budget attached
-/// sessions get to reconnect.
 pub(crate) const DAEMON_UPDATE_RESTART_OPEN_WAIT_MS: u64 = 240_000;
 
 pub(crate) const DAEMON_UPDATE_RESTART_OPEN_RETRY_MS: u64 = 500;
 
-/// The notice a waited-through open surfaces (TS `updateRestartWaitNotice`).
 pub(crate) const DAEMON_UPDATE_RESTART_WAIT_NOTICE: &str =
     "Waited for the Prime Agent daemon update restart to finish before opening this agent";
 
-/// True when an open failure is part of the normal update-restart
-/// window: the preparing-restart rejection, transport failures while
-/// the daemon exits and boots, and session-not-restored-yet misses;
-/// permanent failures stay false.
 pub(crate) fn is_update_restart_transient_error(error: &anyhow::Error) -> bool {
     if is_update_restarting_rejection(error) {
         return true;
     }
     error.chain().any(|cause| {
         if let Some(rejected) = cause.downcast_ref::<RequestRejected>() {
-            // A session the successor has not restored yet answers with
-            // the unknown-session refusal; one still hydrating, with
-            // the recovering rejection.
             if rejected.message.starts_with("Unknown active session: ") {
                 return true;
             }
@@ -52,8 +36,6 @@ pub(crate) fn is_update_restart_transient_error(error: &anyhow::Error) -> bool {
     })
 }
 
-/// True when the error is the open wait's deadline failure: the guidance
-/// lands on the status line, never a process exit.
 pub(crate) fn is_update_restart_deadline_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -62,9 +44,6 @@ pub(crate) fn is_update_restart_deadline_error(error: &anyhow::Error) -> bool {
     })
 }
 
-/// The TS timeout shapes: `Timed out after <n>ms connecting to ...`,
-/// `... handshake`, and `... response`. Case-insensitive (hello/connect
-/// capitalize `Timed`; the session's own requests do not).
 fn is_daemon_transport_timeout(text: &str) -> bool {
     let lowered = text.to_lowercase();
     let Some(rest) = lowered.strip_prefix("timed out after ") else {
@@ -81,7 +60,6 @@ fn is_daemon_transport_timeout(text: &str) -> bool {
         || tail.starts_with("waiting for the prime agent daemon response")
 }
 
-/// The bounded wait's failure, carrying the last error for diagnosis.
 fn update_restart_deadline_error(
     wait_ms: u64,
     last_error: Option<&anyhow::Error>,
@@ -97,11 +75,6 @@ fn update_restart_deadline_error(
     )
 }
 
-/// Run an open attempt, retrying while the daemon is in the
-/// update-restart transient state. The first preparing-restart rejection
-/// arms the wait; each attempt races the remaining budget, so an
-/// in-flight attempt cannot hold the open past the deadline. The outcome
-/// reports whether the wait armed.
 pub(crate) async fn wait_through_update_restart<F, Fut, T>(
     enabled: bool,
     wait_ms: u64,
@@ -150,24 +123,14 @@ where
     }
 }
 
-/// TS `logClientError` for the wait: the record lands in
-/// `client-errors.log` — the TUI owns stdout/stderr, so a rotating
-/// log file is the only safe sink.
 fn log_update_restart_wait(error: &anyhow::Error) {
     use std::io::Write;
-    // The synchronous filesystem write runs on a blocking thread,
-    // fire-and-forget: a stalled agent-home filesystem must never block
-    // the wait's retry loop (the select's deadline arm cannot fire
-    // while blocked).
     let line = format!(
         "[{}] Waiting for daemon update restart to finish before opening: {error:#}",
         now_iso()
     );
     tokio::task::spawn_blocking(move || {
         let write = || -> std::io::Result<()> {
-            // TS `appendRotatingLog`: the oversize log rolls to `.old`;
-            // every failure stays silent (a broken log dir must not
-            // break the open).
             const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
             let Some(agent_dir) = pa_types::platform::agent_dir() else {
                 return Ok(());
@@ -189,9 +152,6 @@ fn log_update_restart_wait(error: &anyhow::Error) {
     });
 }
 
-/// `YYYY-MM-DDTHH:MM:SS.mmmZ` — the TS `new Date().toISOString()` shape
-/// (the same algorithm as pa-daemon's util, which pa-tui cannot
-/// depend on).
 fn now_iso() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -207,8 +167,6 @@ fn now_iso() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Howard Hinnant's civil-from-days (the days-from-civil algorithm in
-/// reverse, the same one pa-tui's direct transport parses with).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -363,7 +321,6 @@ mod tests {
                 if first_attempt {
                     Err::<&'static str, anyhow::Error>(preparing_rejection())
                 } else {
-                    // An attempt that never settles (the in-flight create).
                     std::future::pending().await
                 }
             }

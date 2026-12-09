@@ -1,13 +1,6 @@
-//! The nameless-tool-call pins (#3742): a gateway that converts a model's
-//! native tool-call template can emit a `tool_calls` entry with no
-//! `function.name` (and often no `id`). Stored and replayed, that call makes
-//! strict providers reject every later request, so the stream must never let
-//! a nameless call into the final message.
-
 use super::*;
 use crate::providers::transform_messages::UNNAMED_TOOL_CALL;
 
-/// One chat-completions chunk carrying `delta`.
 fn chunk(delta: &Value) -> String {
     let chunk = json!({
         "id": "c1",
@@ -18,7 +11,6 @@ fn chunk(delta: &Value) -> String {
     format!("data: {chunk}\n\n")
 }
 
-/// The stop signal for a tool-call turn.
 const TOOLCALL_FINISH: &str = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"glm-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
 
 fn tool_call(id: &str, name: &str, arguments: &Value) -> AssistantContent {
@@ -49,9 +41,6 @@ async fn stream(chunks: &[String]) -> AssistantMessage {
 
 #[tokio::test]
 async fn a_turn_of_only_nameless_calls_keeps_going_as_unknown_tool() {
-    // The reported shape: the model's template leaks as text, and the gateway
-    // adds a tool call with neither `function.name` nor `id`. The call is named
-    // so the loop answers it with a not-found error and the model can retry.
     let message = stream(&[
         chunk(&json!({"role": "assistant", "content": "probing:"})),
         chunk(&json!({"tool_calls": [{

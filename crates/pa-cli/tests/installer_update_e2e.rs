@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,12 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! The `prime-agent update` e2e (the TS->Rust migration path): the real
-//! binary, a mocked installer-script download (a local one-shot HTTP server),
-//! and a sandboxed HOME — the launcher lands under the sandbox prefix, the
-//! success line names the new build, and the sandbox session file is
-//! byte-identical. A failing script keeps the previous install.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -24,8 +16,6 @@ use std::process::Command;
 const ENV_INSTALLER_URL: &str = "PRIME_AGENT_RUST_INSTALLER_URL";
 const ENV_PREFIX: &str = "PRIME_AGENT_RUST_PREFIX";
 
-/// The mock installer the command downloads: it installs a launcher that
-/// answers a stamped `--version` (the takeover's contract).
 const MOCK_INSTALLER: &str = r#"#!/bin/sh
 set -eu
 mkdir -p "${PRIME_AGENT_RUST_PREFIX}/bin"
@@ -34,26 +24,18 @@ chmod 0755 "${PRIME_AGENT_RUST_PREFIX}/bin/prime-agent"
 echo "installed: 9.9.9-continuous.0123456789abcdef"
 "#;
 
-/// The failing installer: it dies before touching anything.
 const FAILING_INSTALLER: &str =
     "#!/bin/sh\necho 'install-rust.sh: the artifact download failed' >&2\nexit 3\n";
 
-/// Serve `body` over one plain HTTP request; return the URL the funnel
-/// fetches.
 fn serve(body: &'static str) -> String {
     format!("{}/install-rust.sh", serve_at("/install-rust.sh", body))
 }
 
-/// Serve `body` at `path` over one plain HTTP request (any other path
-/// answers 404); return the server's base URL.
 fn serve_at(path: &'static str, body: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let address = listener.local_addr().expect("local address");
     std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            // Read the request head first (the funnel's GET carries no
-            // body): answering before the request is drained can reset
-            // the connection mid-write.
             let mut head = Vec::new();
             let mut byte = [0_u8; 1];
             while !head.ends_with(b"\r\n\r\n") {
@@ -84,11 +66,7 @@ fn serve_at(path: &'static str, body: &'static str) -> String {
     format!("http://{address}")
 }
 
-/// One sandbox: a HOME with the session store the update must preserve,
-/// and the install prefix the launcher lands under.
 struct Sandbox {
-    /// Removes the sandbox (installed binaries included) when the test ends,
-    /// passing or failing.
     _dir: tempfile::TempDir,
     root: PathBuf,
     session_file: PathBuf,
@@ -123,7 +101,6 @@ impl Sandbox {
         }
     }
 
-    /// The preserve invariant: the session store is byte-identical.
     fn assert_session_preserved(&self) {
         let observed = std::fs::read(&self.session_file).expect("session file survives");
         assert_eq!(
@@ -186,9 +163,6 @@ fn update_runs_the_downloaded_installer_and_preserves_the_session_store() {
     sandbox.assert_session_preserved();
 }
 
-/// A nightly install's `prime-agent update` fetches `install-beta.sh` from
-/// the download base (no installer override): the domain only forwards
-/// the stable `install.sh`, so nightly updates go to the bucket directly.
 #[test]
 fn a_nightly_update_fetches_install_beta_from_the_download_base() {
     let sandbox = Sandbox::new();
@@ -223,11 +197,9 @@ fn a_nightly_update_fetches_install_beta_from_the_download_base() {
     sandbox.assert_session_preserved();
 }
 
-/// A failing installer reports the error and keeps the previous install.
 #[test]
 fn a_failing_installer_keeps_the_previous_install() {
     let sandbox = Sandbox::new();
-    // A previous install exists; the funnel must leave it in place.
     std::fs::create_dir_all(sandbox.prefix.join("bin")).expect("bin dir");
     let previous = sandbox.prefix.join("bin/prime-agent");
     std::fs::write(&previous, "#!/bin/sh\necho 9.9.7-continuous.0000001\n").expect("launcher");
@@ -258,12 +230,6 @@ fn a_failing_installer_keeps_the_previous_install() {
     sandbox.assert_session_preserved();
 }
 
-/// A hermetic world for the real `install-rust.sh`: `HOME` and `TMPDIR`
-/// (the daemon sockets the installer probes) live in the sandbox, and
-/// `PATH` puts shims first — `uv` answers only `python find` (the
-/// installer's own Python), `npm` reports an empty global root — so the run
-/// never touches the network, the machine's daemons, or a global npm
-/// package.
 fn installer_env(command: &mut Command, sandbox: &Sandbox) {
     let shims = sandbox.root.join("shims");
     std::fs::create_dir_all(&shims).expect("shims dir");
@@ -300,7 +266,6 @@ fn installer_env(command: &mut Command, sandbox: &Sandbox) {
         .current_dir(&sandbox.root);
 }
 
-/// A release archive whose payload is a script answering `version`.
 fn fake_release(sandbox: &Sandbox, version: &str) -> PathBuf {
     let payload = sandbox.root.join(format!("payload-{version}"));
     std::fs::create_dir_all(&payload).expect("payload dir");
@@ -333,7 +298,6 @@ fn assert_ran(output: &std::process::Output, what: &str) -> String {
     stdout
 }
 
-/// The version the live payload's install marker records.
 fn live_version(sandbox: &Sandbox) -> String {
     let marker = std::fs::read_to_string(
         sandbox
@@ -349,15 +313,9 @@ fn live_version(sandbox: &Sandbox) -> String {
         .to_string()
 }
 
-/// On an installer install, `update --archive` and `update --rollback` run
-/// the bundled installer: the archive goes live with the replaced payload
-/// kept, `--rollback` swaps the kept payload back (keeping the one it
-/// replaces), so a second `--rollback` undoes the first; the session store
-/// is untouched throughout.
 #[test]
 fn update_archive_and_rollback_swap_installer_payloads() {
     let sandbox = Sandbox::new();
-    // This build, published as an installer payload.
     let live = sandbox.prefix.join("share/prime-agent");
     std::fs::create_dir_all(&live).expect("payload dir");
     let binary = live.join("prime-agent");
@@ -382,8 +340,6 @@ fn update_archive_and_rollback_swap_installer_payloads() {
     assert!(stdout.contains("installed 1.0.0"), "{stdout}");
     assert_eq!(live_version(&sandbox), "1.0.0");
 
-    // The archive's payload cannot run `update`: roll back with the script
-    // itself (the bundled copy is this file).
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install-rust.sh");
     let mut command = Command::new("/bin/sh");
     command.arg(&script).arg("--rollback");
@@ -408,12 +364,6 @@ fn update_archive_and_rollback_swap_installer_payloads() {
     sandbox.assert_session_preserved();
 }
 
-/// The rollback pre-flight: the installer's check mode answers the
-/// rollback question synchronously — nothing kept is its own refusal,
-/// a kept generation prints the source and exits without touching the
-/// payload (the Windows update handoff runs this exact scan before it
-/// hands the real run off, so its exit code is honest for the
-/// deterministic refusals).
 #[test]
 fn rollback_check_answers_synchronously_without_touching_the_payload() {
     let sandbox = Sandbox::new();
@@ -479,10 +429,6 @@ fn rollback_check_answers_synchronously_without_touching_the_payload() {
     sandbox.assert_session_preserved();
 }
 
-/// A mis-named archive is refused before the publish: the payload's own
-/// `--version` is the ground truth for the marker the install records
-/// (and the rollback later reports), so a name/payload mismatch would
-/// publish a lie.
 #[test]
 fn update_archive_refuses_a_misnamed_payload_version() {
     let sandbox = Sandbox::new();
@@ -531,10 +477,6 @@ fn update_archive_refuses_a_misnamed_payload_version() {
     sandbox.assert_session_preserved();
 }
 
-/// The install.ps1 slot: the Windows-native installer keeps its replaced
-/// payload at the un-suffixed `prime-agent.old` and never writes the
-/// generations record, so the CLI's rollback must fall back to that
-/// slot — a ps1-updated machine's only automated rollback path.
 #[test]
 fn update_rollback_reads_the_unsuffixed_installer_slot() {
     let sandbox = Sandbox::new();
@@ -547,8 +489,6 @@ fn update_rollback_reads_the_unsuffixed_installer_slot() {
         "install-rust.sh channel beta\nversion 9.9.9\n",
     )
     .expect("install marker");
-    // The install.ps1 era: the replaced payload sits at the un-suffixed
-    // name, and no generations record exists.
     let slot = sandbox.prefix.join("share/prime-agent.old");
     std::fs::create_dir_all(&slot).expect("slot dir");
     std::fs::write(
@@ -571,8 +511,6 @@ fn update_rollback_reads_the_unsuffixed_installer_slot() {
         "1.0.0",
         "the slot's payload is live"
     );
-    // The displaced live tree becomes a recorded generation: the machine
-    // converts to the sh bookkeeping, so the toggle keeps working.
     let record = sandbox
         .prefix
         .join("share/.prime-agent-install-generations");
@@ -583,8 +521,6 @@ fn update_rollback_reads_the_unsuffixed_installer_slot() {
     sandbox.assert_session_preserved();
 }
 
-/// A fresh installer install has nothing to roll back: the run fails with
-/// the reason and the live payload stays.
 #[test]
 fn update_rollback_without_a_kept_version_changes_nothing() {
     let sandbox = Sandbox::new();
@@ -606,8 +542,6 @@ fn update_rollback_without_a_kept_version_changes_nothing() {
     assert!(stderr.contains("nothing to roll back"), "{stderr}");
     assert_eq!(live_version(&sandbox), "9.9.9");
 
-    // A channel flag has nothing to switch in a local operation: refused
-    // before any prompt or install.
     let mut command = Command::new(&binary);
     command.args(["update", "--rollback", "--nightly"]);
     installer_env(&mut command, &sandbox);
@@ -617,8 +551,6 @@ fn update_rollback_without_a_kept_version_changes_nothing() {
     assert!(stderr.contains("do not apply to --rollback"), "{stderr}");
     assert_eq!(live_version(&sandbox), "9.9.9");
 
-    // The CLI's --force is the nightly-switch confirmation skip; the
-    // local operations refuse it instead of silently dropping it.
     let mut command = Command::new(&binary);
     command.args(["update", "--rollback", "--force"]);
     installer_env(&mut command, &sandbox);
@@ -630,12 +562,6 @@ fn update_rollback_without_a_kept_version_changes_nothing() {
     assert_eq!(live_version(&sandbox), "9.9.9");
 }
 
-/// The archive pre-flight: the installer's check mode answers the
-/// archive question synchronously — a mis-named archive is its own
-/// refusal, a good one validates and exits without publishing (the
-/// Windows update handoff runs this exact validation before it hands
-/// the real run off, so its exit code is honest for the deterministic
-/// refusals).
 #[test]
 fn archive_check_answers_synchronously_without_publishing() {
     let sandbox = Sandbox::new();
@@ -659,7 +585,6 @@ fn archive_check_answers_synchronously_without_publishing() {
             .expect("run the installer's check mode")
     };
 
-    // A mis-named archive: the payload answers 0.9.7 under a 9.9.9 name.
     let misnamed = fake_release_payload(&sandbox, "9.9.9", "0.9.7");
     let output = run_check(&misnamed);
     assert_eq!(output.status.code(), Some(1));
@@ -677,7 +602,6 @@ fn archive_check_answers_synchronously_without_publishing() {
         .collect();
     assert!(leftovers.is_empty(), "no stage dir survives: {leftovers:?}");
 
-    // A good archive: the check validates and exits without publishing.
     let good = fake_release(&sandbox, "9.9.9");
     let output = run_check(&good);
     assert!(
@@ -692,9 +616,6 @@ fn archive_check_answers_synchronously_without_publishing() {
     sandbox.assert_session_preserved();
 }
 
-/// A running daemon of this product takes the update restart: the installer
-/// runs the new payload's restart mode instead of the shutdown ladder, so the
-/// old supervisor exits and a new one greets on the same socket.
 #[test]
 fn an_installer_run_restarts_the_running_daemon() {
     let sandbox = Sandbox::new();
@@ -707,7 +628,6 @@ fn an_installer_run_restarts_the_running_daemon() {
         "install-rust.sh channel beta\nversion 9.9.9\n",
     )
     .expect("install marker");
-    // The release archive carries this build too, so the new payload can run the restart.
     let version = env!("CARGO_PKG_VERSION");
     let payload = sandbox.root.join("payload-restart");
     std::fs::create_dir_all(&payload).expect("payload dir");
@@ -730,7 +650,6 @@ fn an_installer_run_restarts_the_running_daemon() {
         .expect("run tar");
     assert!(status.success(), "tar the release");
 
-    // The daemon on the socket the launcher pins (the installer's own rule).
     let uid = String::from_utf8(Command::new("id").arg("-u").output().expect("id -u").stdout)
         .expect("utf-8 uid");
     let socket = sandbox
@@ -756,7 +675,6 @@ fn an_installer_run_restarts_the_running_daemon() {
     installer_env(&mut command, &sandbox);
     let output = command.output().expect("run the installed build");
     let new_pid = supervisor_pid_after(&socket, Some(old_pid));
-    // The installer always takes the old daemon down: restarted or stopped.
     let _ = old_daemon.wait();
     if let Some(pid) = new_pid {
         let _ = Command::new("kill").arg(pid.to_string()).status();
@@ -770,7 +688,6 @@ fn an_installer_run_restarts_the_running_daemon() {
     assert!(new_pid.is_some(), "a new supervisor greets on the socket");
 }
 
-/// The `supervisorPid` the daemon on `socket` greets with, once it differs from `previous`.
 fn supervisor_pid_after(socket: &Path, previous: Option<u64>) -> Option<u64> {
     use std::io::BufRead as _;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -799,8 +716,6 @@ fn supervisor_pid_after(socket: &Path, previous: Option<u64>) -> Option<u64> {
     None
 }
 
-/// A release archive whose payload answers `reported` under the archive
-/// name `named` (the mis-naming fixture for the check-mode test).
 fn fake_release_payload(sandbox: &Sandbox, named: &str, reported: &str) -> PathBuf {
     let payload = sandbox.root.join(format!("payload-mismatch-{named}"));
     std::fs::create_dir_all(&payload).expect("payload dir");

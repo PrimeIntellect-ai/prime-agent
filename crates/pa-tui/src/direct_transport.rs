@@ -1,10 +1,3 @@
-//! Direct worker transport: the client half of the direct-attach path.
-//! One logical daemon connection over two sockets: session-plane
-//! commands and events go straight to the session worker's socket;
-//! everything else goes to the supervisor, so a supervisor death
-//! mid-stream does not disturb an attached client. Every failure to
-//! establish the direct link degrades silently to supervisor routing.
-
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,30 +15,16 @@ use tokio::time::timeout;
 
 use crate::daemon_client::{client_event_from_value, DaemonClientEvent, Shared};
 
-/// The worker socket connect budget.
 const CONNECT_TIMEOUT_MS: u64 = 1_000;
-/// TS `waitForHello` / `authenticatePeer` budget, raised from 3s to 15s
-/// so daemons busy loading large sessions can still greet in time.
 const HELLO_TIMEOUT_MS: u64 = 15_000;
-/// The direct-worker-transport ticket request budget (with
-/// `recoverable: false`).
 pub(crate) const TICKET_TIMEOUT_MS: u64 = 5_000;
-/// The supervisor capability that enables the upgrade.
 pub(crate) const DIRECT_PEER_TRANSPORT_CAPABILITY: &str = "direct_peer_transport";
 
-/// One live direct link to a session worker.
 #[derive(Debug, Clone)]
 pub(crate) struct DirectLink {
-    /// The session the ticket was granted for.
     pub(crate) active_session_id: String,
-    /// The worker socket this link is pinned to.
     pub(crate) socket_path: String,
-    /// The serving WORKER's advertised server capabilities (its hello): the
-    /// per-session peer a capability-gated session command must consult —
-    /// the supervisor's own hello can come from a different binary that
-    /// adopted this worker.
     pub(crate) server_capabilities: Vec<String>,
-    /// Private per-connection identity; a reconnect to the same session is distinct.
     pub(crate) owner: Arc<()>,
     writer: mpsc::UnboundedSender<Vec<u8>>,
     alive: Arc<AtomicBool>,
@@ -56,20 +35,15 @@ impl DirectLink {
         self.alive.load(Ordering::SeqCst) && !self.writer.is_closed()
     }
 
-    /// Queue one encoded frame. `false` when the writer pump is gone.
     pub(crate) fn send(&self, frame: Vec<u8>) -> bool {
         self.writer.send(frame).is_ok()
     }
 
-    /// Mark the link dead; the writer pump exits after draining.
     pub(crate) fn close(&self) {
         self.alive.store(false, Ordering::SeqCst);
     }
 }
 
-/// The client's direct-transport state: the retained event-channel sender
-/// (spawning direct reader pumps needs one; `close` drops it so the UI's
-/// event channel closes with the last reader) and the live link.
 #[derive(Default)]
 pub(crate) struct DirectState {
     event_tx: std::sync::Mutex<Option<mpsc::UnboundedSender<DaemonClientEvent>>>,
@@ -84,7 +58,6 @@ impl DirectState {
         }
     }
 
-    /// The live link, when one is established.
     pub(crate) fn live_link(&self) -> Option<DirectLink> {
         self.link
             .lock()
@@ -94,37 +67,31 @@ impl DirectState {
             .cloned()
     }
 
-    /// Install a link (dropping any previous one).
     pub(crate) fn set_link(&self, link: DirectLink) {
         if let Some(previous) = self.link.lock().unwrap().replace(link) {
             previous.close();
         }
     }
 
-    /// Drop the link and keep plain supervisor routing.
     pub(crate) fn drop_link(&self) {
         if let Some(link) = self.link.lock().unwrap().take() {
             link.close();
         }
     }
 
-    /// The live link's session, when this client upgraded.
     pub(crate) fn session_id(&self) -> Option<String> {
         self.live_link().map(|link| link.active_session_id)
     }
 
-    /// The retained event sender, for spawning a direct reader pump.
     pub(crate) fn event_sender(&self) -> Option<mpsc::UnboundedSender<DaemonClientEvent>> {
         self.event_tx.lock().unwrap().clone()
     }
 
-    /// Drop the retained event sender (`close`).
     pub(crate) fn take_event_sender(&self) {
         self.event_tx.lock().unwrap().take();
     }
 }
 
-/// The authenticated identity of one direct link, echoed by `peer_auth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectPeerClaim {
     pub(crate) worker_instance_id: String,
@@ -132,8 +99,6 @@ pub(crate) struct DirectPeerClaim {
     pub(crate) purpose: String,
 }
 
-/// The ticket validation: shape, target session, freshness, and
-/// socket-filesystem identity.
 pub(crate) fn read_session_transport_ticket(
     data: &Value,
     active_session_id: &str,
@@ -166,7 +131,6 @@ pub(crate) fn read_session_transport_ticket(
     Ok(ticket)
 }
 
-/// Whether the supervisor advertises direct peer transport.
 pub(crate) fn supervisor_supports_direct(hello: &Value) -> bool {
     hello
         .get("serverCapabilities")
@@ -178,9 +142,6 @@ pub(crate) fn supervisor_supports_direct(hello: &Value) -> bool {
         })
 }
 
-/// Connect to the worker socket, complete the hello + `peer_auth`
-/// handshake, and spawn the link's writer and reader pumps; the reader
-/// resolves responses through `shared` and forwards events to `event_tx`.
 pub(crate) async fn connect_direct(
     ticket: &DaemonPeerTransportTicket,
     shared: Arc<Shared>,
@@ -195,7 +156,6 @@ pub(crate) async fn connect_direct(
     .context("failed to connect to the session worker socket")?;
     let (reader, writer) = stream.split();
 
-    // The worker greets first; then peer_auth must be the first command.
     let mut reader =
         framing::PrivateFrameReader::new(reader, framing::DEFAULT_PRIVATE_FRAME_LIMITS);
     let mut writer = writer;
@@ -245,7 +205,6 @@ pub(crate) async fn connect_direct(
     let alive = Arc::new(AtomicBool::new(true));
     let owner = Arc::new(());
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    // Writer pump: one frame at a time, exits when the link closes.
     tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
             if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
@@ -254,7 +213,6 @@ pub(crate) async fn connect_direct(
         }
         let _ = writer.shutdown().await;
     });
-    // Reader pump: responses to the shared pending map, events to the UI.
     {
         let shared = Arc::clone(&shared);
         let event_tx = event_tx.clone();
@@ -288,13 +246,7 @@ pub(crate) async fn connect_direct(
                     let _ = event_tx.send(event);
                 }
             }
-            // Only this connection's requests fail: a replacement may already
-            // have registered its own requests in the same pending map.
             shared.fail_direct_pending(&owner, "the session connection closed");
-            // An intentional close (client `close`, session switch, link
-            // replacement) marks the link dead before its writer's
-            // shutdown reaches this EOF; only an unmarked exit is the
-            // worker's own death, which arms the re-attach loop.
             if alive.swap(false, Ordering::SeqCst) {
                 let _ = event_tx.send(DaemonClientEvent::DirectLinkLost {
                     active_session_id: active_session_id.clone(),
@@ -302,9 +254,6 @@ pub(crate) async fn connect_direct(
             }
         });
     }
-    // The serving worker's own advertisement (a mixed-version daemon can
-    // adopt a live worker from an older binary, so the session-plane
-    // capability gate reads the worker's hello, not the supervisor's).
     let server_capabilities = serde_json::from_slice::<Value>(&hello.payload)
         .ok()
         .and_then(|hello| {
@@ -330,7 +279,6 @@ pub(crate) async fn connect_direct(
     })
 }
 
-/// Read frames until the `peer_auth` response lands.
 async fn read_peer_auth_response<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut framing::PrivateFrameReader<R>,
     request_id: &str,
@@ -385,9 +333,6 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
-/// ISO-8601 UTC timestamp to epoch milliseconds (the ticket `expiresAt`
-/// check). Accepts the `new Date().toISOString()` shape with optional
-/// fraction.
 fn iso_to_unix_ms(iso: &str) -> Option<u64> {
     let bytes = iso.as_bytes();
     if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
@@ -436,8 +381,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Capability filter used when the direct link stamps attach commands the
-/// way the supervisor's routed attach does (slim snapshot in the response).
 pub(crate) fn direct_attach_capabilities() -> Vec<DaemonClientCapability> {
     vec![
         "attach_snapshot".to_string(),
@@ -455,7 +398,6 @@ mod tests {
     fn ticket_json(expires_at: &str) -> (serde_json::Value, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("worker.sock");
-        // A real socket file so the identity check has something to stat.
         std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let identity = pa_types::platform::socket_identity(&socket).unwrap();
         let ticket = json!({
@@ -471,8 +413,6 @@ mod tests {
         (ticket, dir)
     }
 
-    /// Minimal scripted worker: hello, one `peer_auth` response, then the
-    /// process dies (the socket tears down like a `SIGKILLed` worker).
     async fn spawn_mock_worker(
         listener: tokio::net::UnixListener,
         close: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -573,8 +513,6 @@ mod tests {
     #[tokio::test]
     async fn intentional_close_does_not_emit_direct_link_lost() {
         let (link, mut events, _dir) = live_link_and_channel().await;
-        // A session switch marks the link dead before its EOF; the pump must not arm a re-attach
-        // for an intentional close.
         link.close();
         let event = tokio::time::timeout(Duration::from_millis(300), events.recv()).await;
         assert!(
@@ -583,9 +521,6 @@ mod tests {
         );
     }
 
-    /// Hold both real worker sockets open until all pending requests are
-    /// registered. Releasing A's EOF is the observable cancellation barrier;
-    /// no scheduler delay can move it before B's registration.
     #[tokio::test]
     async fn replaced_link_eof_only_fails_its_own_pending_requests() {
         async fn held_link(
@@ -616,7 +551,6 @@ mod tests {
         }
 
         let shared = Arc::new(Shared::default());
-        // Even reconnects to the same session need distinct ownership.
         let (a, close_a, _a_dir) = held_link(Arc::clone(&shared)).await;
         let (b, close_b, _b_dir) = held_link(Arc::clone(&shared)).await;
         assert!(!Arc::ptr_eq(&a.owner, &b.owner));
@@ -651,7 +585,6 @@ mod tests {
         }
         assert!(b_rx.await.unwrap().is_ok());
         assert!(daemon_rx.await.unwrap().is_ok());
-        // B's own EOF still fails B's requests; ownership does not mask death.
         let (b_tx, b_rx) = tokio::sync::oneshot::channel();
         shared.register_pending("direct_4".to_string(), b_tx, Some(Arc::clone(&b.owner)));
         close_b.send(()).unwrap();

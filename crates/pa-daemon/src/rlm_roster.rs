@@ -1,8 +1,3 @@
-//! Passive (non-resident) RLM children for the roster surfaces: the
-//! ledger walk that keeps historical children visible in `list --all`
-//! after their parent (or the daemon) passivates. Topology always comes
-//! from the ledger edge; the session file is display-grade.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -15,8 +10,6 @@ use crate::rlm_ledger::{
 };
 use crate::session_store::{read_session_info, SessionInfo};
 
-/// Hydration metadata fields beyond the edge (prompt, model, node ids):
-/// display-grade, never topology.
 #[derive(Debug, Clone, Default)]
 pub struct RlmChildMetadata {
     pub spawn_code: Option<String>,
@@ -24,28 +17,20 @@ pub struct RlmChildMetadata {
     pub parent_session_id: Option<String>,
 }
 
-/// One walk root: a saved or resident session file. Resident roots carry their active session id (a
-/// passive child of a resident parent reports it as `parentActiveSessionId`).
 #[derive(Debug, Clone)]
 pub struct RosterWalkRoot {
     pub session_file: PathBuf,
     pub active_session_id: Option<String>,
 }
 
-/// One walked passive child: the authoritative ledger edge plus the
-/// display-grade session info and hydration metadata.
 #[derive(Debug, Clone)]
 pub struct PassiveRlmChild {
     pub edge: RlmLedgerEdge,
     pub info: SessionInfo,
     pub metadata: RlmChildMetadata,
-    /// Set when the child's direct parent is a resident root (a chain of length one).
     pub parent_active_session_id: Option<String>,
 }
 
-/// Walk every non-resident child reachable from the roots. A ledger read
-/// error propagates (the caller decides between failing the command and
-/// degrading); unreadable child files are skipped row-less, never fatal.
 pub fn walk_passive_rlm_children(
     ledger: &RlmSpawnLedger,
     roots: &[RosterWalkRoot],
@@ -70,8 +55,6 @@ pub fn walk_passive_rlm_children(
         .iter()
         .map(|root| canonical_session_path(&root.session_file))
         .collect();
-    // Roots in order (saved first, then residents); children are visited
-    // in ledger order within each parent.
     let mut queue: Vec<PathBuf> = roots
         .iter()
         .map(|root| canonical_session_path(&root.session_file))
@@ -87,8 +70,6 @@ pub fn walk_passive_rlm_children(
             if !visited.insert(child.clone()) {
                 continue;
             }
-            // A resident child contributes no passive row: its row comes
-            // from the live registry, and it walks as its own root.
             if resident_paths.contains_key(&child) {
                 queue.push(child);
                 continue;
@@ -106,15 +87,12 @@ pub fn walk_passive_rlm_children(
                 metadata,
                 parent_active_session_id,
             });
-            // Passive children are walk roots for their own children.
             queue.push(child);
         }
     }
     Ok(walked)
 }
 
-/// Lifecycle for an off-daemon session (TS `inactiveLifecycleForSession`): explicit archived/crash
-/// markers stay archived, everything else is live once a message exists, draft otherwise.
 fn inactive_lifecycle(info: &SessionInfo) -> &'static str {
     match info.state.as_deref() {
         Some("archived" | "crash") => "archived",
@@ -123,8 +101,6 @@ fn inactive_lifecycle(info: &SessionInfo) -> &'static str {
     }
 }
 
-/// Hydration metadata for one live ledger edge: the child's display file first, then the parent's
-/// legacy registry for pre-ledger children (one registry read per parent, cached).
 pub(crate) fn rlm_child_metadata(
     edge: &RlmLedgerEdge,
     registry_cache: &mut HashMap<PathBuf, Vec<LegacyRlmSubagentEntry>>,
@@ -158,8 +134,6 @@ pub(crate) fn rlm_child_metadata(
     }
 }
 
-/// One passive child as a daemon list summary row (the inactive-session
-/// summary with the subagent identity fields merged in).
 pub fn passive_child_summary(child: &PassiveRlmChild) -> Value {
     let PassiveRlmChild {
         edge,
@@ -362,7 +336,6 @@ mod tests {
                 refine_child: false,
             })
             .unwrap();
-        // A deleted child tombstones out of the walk.
         ledger
             .append_delete(
                 "sub-3",
@@ -370,7 +343,6 @@ mod tests {
                 RlmLedgerDeleteReason::User,
             )
             .unwrap();
-        // A tombstoned edge whose child file exists still walks nothing.
         assert!(!dead.exists());
 
         let roots = vec![RosterWalkRoot {
@@ -384,8 +356,6 @@ mod tests {
         assert_eq!(walked[1].edge.child_id, "sub-2");
         assert_eq!(walked[1].edge.depth, 2);
 
-        // A resident child contributes no row but stays a walk root for
-        // its own children; a resident parent keys parentActiveSessionId.
         let roots = vec![
             RosterWalkRoot {
                 session_file: parent.clone(),

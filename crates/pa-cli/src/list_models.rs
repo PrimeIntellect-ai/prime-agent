@@ -1,10 +1,5 @@
-//! `prime-agent model list [search]`: the models catalog table — registry
-//! refresh, fuzzy search, and the columns rendered.
-
 use crate::mode::RunOptions;
 
-/// Build the registry against the agent dir, refresh entitlements, and print
-/// the catalog table; exits 0 after listing.
 pub fn run(options: &RunOptions) -> Result<i32, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -46,7 +41,6 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Guidance plus the shipped README path.
 fn no_models_available_message() -> String {
     format!(
         "No models available. Use /login to log into a provider via OAuth or API key. See:\n  {}",
@@ -96,7 +90,6 @@ fn yes_no(value: bool) -> String {
     (if value { "yes" } else { "no" }).to_string()
 }
 
-/// `1M`/`1.0M`, `128K`/`163.8K`, plain below 1K.
 fn format_token_count(count: u64) -> String {
     let count = count as f64;
     if count >= 1_000_000.0 {
@@ -118,8 +111,6 @@ fn format_token_count(count: u64) -> String {
     }
 }
 
-/// The catalog table: fixed headers, two-space gutters, and every
-/// column padded to its widest value (trailing padding included).
 fn print_table(models: &[pa_types::ai::Model]) {
     const HEADERS: [&str; 6] = [
         "provider", "model", "context", "max-out", "thinking", "images",

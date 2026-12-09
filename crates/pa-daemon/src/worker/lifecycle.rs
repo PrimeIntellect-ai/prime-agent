@@ -1,5 +1,3 @@
-//! Session lifecycle on the worker: shutdown, replacement handoff,
-//! resume, compaction triggers, and the wait-for-settled arms.
 use super::{
     json, queue_lanes, queued_bash_completion_notices, queued_cell_completion_deliveries,
     response_failure, response_success, session_snapshot, AgentSessionEngine, DaemonResponse,
@@ -11,9 +9,6 @@ use super::{
 const SHUTDOWN_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Worker {
-    /// `update_snapshot` (supervisor plane, update flow spec §8): a read-only
-    /// capture; the queue lanes persist BEFORE replying, so the reported queue
-    /// and the durable respawn state agree (`busy` is the continuation signal).
     pub(crate) fn handle_update_snapshot(&self) -> DaemonResponse {
         let (core_data, lanes, suspended) = {
             let core = self.core.lock().unwrap();
@@ -43,8 +38,6 @@ impl Worker {
             });
             (data, queue_lanes(&core), core.queued_input_suspended)
         };
-        // Journal the lanes after releasing the core lock (record paths take
-        // the locks in the opposite order).
         self.persist_queue_snapshot(
             core_data["activeSessionId"].as_str().unwrap_or_default(),
             suspended,
@@ -64,50 +57,27 @@ impl Worker {
         drop(lease);
     }
 
-    /// Graceful stop: the connection loop exits the process after
-    /// replying. The session's telemetry finalizes first.
     pub(crate) async fn handle_shutdown(&self, payload: &Value) -> DaemonResponse {
         let daemon_wide = payload.get("daemonShutdown").and_then(Value::as_bool) == Some(true);
-        // The session is closing: the continuation mint sites and their
-        // settle-hook retries bail, but unlike a kill the close KEEPS the
-        // resume entry — the scheduled jobs survive for the later wake.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.mark_session_closed();
         }
-        // Abort the side questions before anything else closes: otherwise the
-        // reattached client's pane wedges on a turn no event will ever settle.
         self.side_questions
             .abort_all_and_settle(SIDE_QUESTION_SETTLE_TIMEOUT)
             .await;
         let interrupted_turn = {
             let mut core = self.core.lock().unwrap();
-            // Every explicit cancellation also sets `abort_requested`.
             let interrupted_turn = core.busy && !core.abort_requested && !core.turn_completed;
-            // The shutdown gate closes FIRST: a racing execute_bash must see the
-            // stop before the abort runs — a claim that slipped in after the
-            // abort would register a controller nothing later cancels, and the
-            // exit leaves its child running.
             core.shutdown_requested = true;
             core.abort_requested = true;
             interrupted_turn
         };
-        // The running user bash goes with the stop: the passivation stop must
-        // never leave the user's process running after the worker exits. Each
-        // run kills its tree in its own task, so the stop waits (bounded) for
-        // the runs to settle (TS `abortBashForClose`).
         self.user_bash.abort_and_settle().await;
-        // TS `shutdown` closes through `session.abort()` -> `requestAbort()`:
-        // the in-flight turn's fetch cancels now, not at its next event.
         self.engine.abort_in_flight_turn();
         self.work_notify.notify_one();
-        // The settle + teardown must happen before the exit this reply unlocks:
-        // `std::process` exit runs no destructors, so an undisposed kernel
-        // would be orphaned (the #235 leak class).
         self.compaction.abort();
         self.tree_navigation.abort();
         self.await_session_work_settled().await;
-        // A daemon-wide shutdown that interrupted a running turn queues the
-        // continuation prompt so the next boot resumes the turn.
         let continue_turn = daemon_wide && interrupted_turn && {
             let mut core = self.core.lock().unwrap();
             let still_interrupted = !core.turn_cancelled && !core.turn_completed;
@@ -134,9 +104,6 @@ impl Worker {
                 operation: "prompt_accepted",
             });
         }
-        // The children close before the exit (an unreachable child must not
-        // block the worker's own exit); their resume entries and scheduled
-        // jobs survive.
         if let Err(error) = self
             .close_rlm_children(crate::rlm_children::ChildCloseReason::Shutdown)
             .await
@@ -148,15 +115,8 @@ impl Worker {
         }
         self.engine.end_telemetry().await;
         self.release_session_lease();
-        // The worker's quit (TS `session_shutdown` reason `quit`): the
-        // pane reporter releases its pane as the last write on the wire
-        // — awaited here so the release lands before this reply unlocks
-        // the process exit, and no late report reclaims the pane.
         let reporter = self.herdr.lock().unwrap().clone();
         reporter.release().await;
-        // The verdict is durable BEFORE the reply: the supervisor may escalate
-        // the stop as soon as the reply lands. Parked (suspended) lanes are not
-        // busy: they wait for an explicit resume.
         let busy = {
             let core = self.core.lock().unwrap();
             !core.queued_input_suspended
@@ -188,13 +148,8 @@ impl Worker {
         response_success(None, "shutdown", None)
     }
 
-    /// Wait until no turn or compaction run is in flight: the kernel dispose
-    /// must never race a live run. The caller requests the aborts first.
     pub(crate) async fn await_session_work_settled(&self) {
         loop {
-            // Register the permit before the flag check: a run settling between
-            // the two still wakes this waiter (`notify_waiters` reaches
-            // registered futures).
             let notified = self.idle_notify.notified();
             {
                 let core = self.core.lock().unwrap();
@@ -206,13 +161,7 @@ impl Worker {
         }
     }
 
-    /// The whole-runtime replacement flows retire the live session before
-    /// swapping onto the replacement file: the queued actions cancel, the runs
-    /// abort and settle, then the runtime retires and the RLM children close.
-    /// Tree moves never run this (the kernel stays warm).
     pub(crate) async fn teardown_for_replacement(&self) -> anyhow::Result<()> {
-        // Mark the session closed before the children close: the marker keeps
-        // settle retries from minting continuations into the retiring session.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.mark_session_closed();
         }
@@ -225,15 +174,10 @@ impl Worker {
         self.tree_navigation.abort();
         self.await_replacement_settled().await;
         self.engine.teardown_for_replacement().await;
-        // A close failure rethrows out of the teardown: the
-        // replacement fails with the old runtime already retired.
         self.close_rlm_children(crate::rlm_children::ChildCloseReason::Replaced)
             .await
     }
 
-    /// Close this session's supervisor-backed RLM children: every runtime
-    /// teardown that ends the session runs it, cascading to grandchildren
-    /// through each child worker's own close with the same reason.
     pub(crate) async fn close_rlm_children(
         &self,
         reason: crate::rlm_children::ChildCloseReason,
@@ -248,10 +192,6 @@ impl Worker {
         }
     }
 
-    /// Relist the bound session's ledger children (TS
-    /// `listPassiveRlmSubagents`): awaited where the identity is bound -
-    /// create, and the replacement rebind inside the gate - so the scan is
-    /// ordered with the close walk that follows a later replacement.
     pub(crate) async fn reseed_rlm_children(&self) {
         if let Some(children) = self
             .agent_engine
@@ -262,11 +202,6 @@ impl Worker {
         }
     }
 
-    /// Wait until the replacement teardown can retire the runtime: no
-    /// turn and no compaction in flight. Like the navigation settle, the
-    /// park rides a timeout backstop - the turn runner notifies the idle
-    /// notify when a run settles, but a compaction settle does not, so a
-    /// missed wake must not hang the replacement.
     async fn await_replacement_settled(&self) {
         loop {
             let busy = {
@@ -281,8 +216,6 @@ impl Worker {
             if !busy {
                 return;
             }
-            // The engine abort cancels the in-flight fetch, so the
-            // settle does not wait out a pending provider response.
             self.engine.abort_in_flight_turn();
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(50),
@@ -292,9 +225,6 @@ impl Worker {
         }
     }
 
-    /// The fresh session builds in the background, so the replacement session's
-    /// kernel prewarm fires at the replacement, not at the first turn; the
-    /// build gate deduplicates it against any racing demand seam.
     pub(crate) fn prewarm_replacement_session(&self) {
         if let Some(agent_engine) = &self.agent_engine {
             let engine = std::sync::Arc::clone(agent_engine);
@@ -307,9 +237,6 @@ impl Worker {
         }
     }
 
-    /// Rebind the worker onto the replacement session's cwd: the core's cwd
-    /// and the engine's cwd slot move onto the target's recorded directory
-    /// (nothing old observes the move).
     pub(crate) fn rebind_worker_cwd(&self, cwd: &str) {
         {
             let mut core = self
@@ -321,22 +248,12 @@ impl Worker {
         self.engine.set_cwd(std::path::PathBuf::from(cwd));
     }
 
-    /// Refresh the replacement session's derived state (TS
-    /// `refreshReplacedSessionState` on the `sessionReplaced` event): the
-    /// moved-to session's depth re-seeds the worker core and the engine's
-    /// RLM identity (a resumed subagent keeps its persisted depth). The schedule
-    /// catalog rebind runs separately (`bind_scheduled_jobs`), like the
-    /// TS dispatch handlers that call `rebindCronJobsToState` after the
-    /// runtime call.
     pub(crate) async fn refresh_replaced_session_state(&self) {
-        // The teardown closed the retired session; its successor starts live.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.clear_session_closed();
         }
         let (rlm_depth, summary, child_script) = {
             let (mut core, inputs) = self.summary_inputs();
-            // The moved-to file's persisted depth wins (the replacement
-            // carries no create-config depth).
             let rlm_depth = core
                 .store
                 .as_ref()
@@ -346,14 +263,6 @@ impl Worker {
             let child_script = core.child_script.clone();
             (rlm_depth, self.summary_locked(&core, inputs), child_script)
         };
-        // No thinking flag rides the rebind (the create command's level is
-        // already resolved on the engine), and the TS replacement runtime
-        // carries no inherited max-depth: the moved-to session's persisted
-        // chat override, the global setting, the env, or the default
-        // resolve it (`_resolveRlmMaxDepth` precedence). The harness's
-        // child engine file rides along: TS children inherit the
-        // replacement runtime's `sessionConfig`, which the runtime keeps
-        // across its swaps.
         match self
             .engine
             .configure_rlm_identity(crate::engine::RlmSessionIdentity {
@@ -364,7 +273,6 @@ impl Worker {
                 session_file: summary.session_file.clone(),
                 thinking: None,
                 child_script,
-                // A TS replacement runtime has no semantic spawn.
                 semantic_spawn: None,
                 factory_child: false,
                 refine_child: false,
@@ -378,9 +286,6 @@ impl Worker {
         }
     }
 
-    /// Bind the live session's schedule catalog: register the artifact
-    /// partition, rebind the stored jobs onto the live ids, and start (or
-    /// wake) the scheduler. Runs at create and after every replacement swap.
     pub(crate) async fn bind_scheduled_jobs(&self) -> anyhow::Result<()> {
         let binding = {
             let core = self
@@ -395,8 +300,6 @@ impl Worker {
         Ok(())
     }
 
-    /// `resume_queue`: the queue's queued work resumes (the turn runner
-    /// drains the lanes when idle); the failure string is TS-verbatim for the empty queue.
     pub(crate) fn handle_resume_queue(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("resume_queue") {
             return response;
@@ -405,17 +308,11 @@ impl Worker {
             let mut recovery = self.recovery.lock().unwrap();
             let mut core = self.core.lock().unwrap();
             let has_queued_work = !core.steering.is_empty() || !core.follow_up.is_empty();
-            // Persist only the idle parked transition. Active turns have already
-            // picked their inputs out of these lanes; rewriting that snapshot
-            // could erase their original recovery evidence. An idle compaction
-            // picks nothing, so it checkpoints like any idle resume.
             let checkpoint_idle_resume = core.queued_input_suspended && !core.busy;
             if let (true, Some(journal)) = (checkpoint_idle_resume, recovery.as_mut()) {
                 let lanes = crate::worker::queue_lanes(&core);
                 let store = core.store.as_ref();
                 let session_file = store.map(|store| store.path.to_string_lossy().to_string());
-                // Keep pickup and cancellation blocked until this transition
-                // is durable; failure leaves the live suspension unchanged.
                 if let Err(error) = journal.record_queue_checkpoint(
                     &core.active_session_id,
                     store.map_or("", crate::session_store::SessionFile::session_id),
@@ -424,7 +321,7 @@ impl Worker {
                     "queue_resumed",
                     &lanes.steering,
                     &lanes.follow_up,
-                    /*suspended*/ false,
+                    false,
                 ) {
                     eprintln!("pa-daemon: queue resume checkpoint failed: {error:#}");
                     return response_failure(
@@ -435,8 +332,6 @@ impl Worker {
                     );
                 }
             }
-            // Busy and already-resumed calls retain legacy behavior
-            // without replacing the saved admission snapshot.
             let was_suspended = core.queued_input_suspended;
             core.queued_input_suspended = false;
             (has_queued_work, was_suspended)
@@ -444,8 +339,6 @@ impl Worker {
         if was_suspended {
             let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         }
-        // Only effects run after unlock; a concurrent later abort must not have
-        // its suspension cleared again here.
         self.wake_queued_input();
         let has_queued_work = queued_at_transition || {
             let core = self.core.lock().unwrap();
@@ -457,8 +350,6 @@ impl Worker {
         response_success(None, "resume_queue", None)
     }
 
-    /// Clear the queued-input suspension and wake the turn runner so parked
-    /// lanes drain; an owed continuation re-evaluates here too.
     pub(crate) fn resume_queued_input(&self) {
         let cleared = {
             let mut core = self.core.lock().unwrap();
@@ -474,8 +365,6 @@ impl Worker {
         self.wake_queued_input();
     }
 
-    /// Wake queued work and re-evaluate owed continuations without changing
-    /// the suspension gate.
     pub(crate) fn wake_queued_input(&self) {
         self.work_notify.notify_one();
         if let Some(engine) = self.agent_engine.as_ref() {
@@ -483,8 +372,6 @@ impl Worker {
         }
     }
 
-    /// Run one compaction and answer with the TS `CompactionResult` wire shape;
-    /// skips, aborts, and failures answer with the session's error message.
     pub(crate) async fn handle_compaction(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("compact") {
             return response;
@@ -494,9 +381,6 @@ impl Worker {
             .and_then(Value::as_str)
             .map(str::to_string);
         {
-            // `compact()` aborts first, which suspends queued-input admission: the
-            // suspension outlives skip/failure/abort outcomes and is cleared below
-            // only for the didCompact + active-goal branch.
             let mut core = self.core.lock().unwrap();
             core.queued_input_suspended = true;
         }
@@ -505,13 +389,7 @@ impl Worker {
             .compaction
             .run(custom_instructions, &self.idle_notify)
             .await;
-        // The pump re-schedules on every outcome: a resume site that cleared the
-        // suspension MID-window left its item parked behind the compacting gate;
-        // without this wake the parked steer would strand forever.
         self.work_notify.notify_one();
-        // Mint the owed goal continuation only when nothing is queued;
-        // the resume site below clears the suspension gate and wakes
-        // the runner (TS `compact()` goal branch).
         let mut goal_continue_scheduled = false;
         if let crate::engine::CompactionOutcome::Compacted { .. } = &outcome {
             let goal_active = self
@@ -526,12 +404,7 @@ impl Worker {
                     !core.steering.is_empty() || !core.follow_up.is_empty()
                 };
                 if !has_queued {
-                    // The engine call blocks, so it runs on a blocking thread; a join
-                    // failure leaves the continuation un-minted (logged, never silent).
                     let engine = std::sync::Arc::clone(&self.engine);
-                    // The mint task's OWN handle, captured at the spawn: a join failure
-                    // releases exactly this handle — never the mutable mirror, which a
-                    // core rebuild may have re-swapped.
                     let mint_pending_handle = engine.goal_pending_handle();
                     let continuation = tokio::task::spawn_blocking(move || {
                         engine.mint_post_compaction_goal_continuation()
@@ -541,16 +414,12 @@ impl Worker {
                         eprintln!(
                             "pa-daemon: post-compaction goal continuation mint failed: {error}"
                         );
-                        // A join failure releases the mint's own captured
-                        // handle, so a later boundary may mint.
                         AgentSessionEngine::release_goal_continuation_handle(
                             mint_pending_handle.as_ref(),
                         );
                         None
                     });
                     if let Some(continuation) = continuation {
-                        // The state change is durable before the announcement: the mint runs
-                        // outside a turn, so the store write rides here, not the emit closure.
                         if let Some(goal) = continuation.goal_update {
                             super::persist_and_emit_goal_update(&self.core, &self.events, &goal);
                         }
@@ -571,21 +440,14 @@ impl Worker {
                                 forced_batch: false,
                             });
                         }
-                        // The admission checkpoint: the continuation is admitted while the
-                        // session is idle, so without this record a kill before the turn's
-                        // settle would park it on a plain boot.
                         self.checkpoint_queue(QueueCheckpoint::Admitted {
                             operation: "follow_up_queued",
                         });
-                        // The item's OWN handle releases at the
-                        // admission, never the mutable mirror.
                         AgentSessionEngine::release_goal_continuation_handle(
                             continuation.pending_handle.as_ref(),
                         );
                     }
                 }
-                // The resume site: clears the suspension and wakes the
-                // runner.
                 self.resume_queued_input();
                 goal_continue_scheduled = true;
             }
@@ -593,13 +455,7 @@ impl Worker {
         match outcome {
             crate::engine::CompactionOutcome::Compacted { run } => {
                 let run = *run;
-                // The compact-trigger review consumes here while the session is idle;
-                // the goal-continue branch defers to that turn's boundary instead of
-                // interleaving before it.
                 let engine = std::sync::Arc::clone(&self.engine);
-                // The round is the refinement child's spawn — fire-and-wake;
-                // the child's proposal applies when it settles (the apply
-                // emits the outcome rows and the `refine_complete` event).
                 let spawned = if goal_continue_scheduled {
                     Ok(())
                 } else {
@@ -630,10 +486,6 @@ impl Worker {
         }
     }
 
-    /// The idle park shared by `wait_for_idle` and the headless barrier:
-    /// register the permit before the flag check, or a turn that settles
-    /// between the check and the await loses its wake
-    /// (`notify_waiters` only reaches registered futures).
     pub(crate) async fn wait_until_idle(&self) {
         loop {
             let idle = self.idle_notify.notified();
@@ -655,15 +507,6 @@ impl Worker {
             && (core.steering.is_empty() && core.follow_up.is_empty() || self.input_pauses.paused())
     }
 
-    /// The idle wait, plus `waitForRlmQuiescence` (TS
-    /// `waitForHeadlessCompletion`'s strong arm over `agent-session.ts`
-    /// `waitForRlmQuiescence`): the barrier also owns descendant work - it
-    /// holds past the session's idle until every tracked child run's
-    /// settle funnel fires (after the terminal notice is delivered), and
-    /// the settle loop re-runs the idle wait, so a settled child's
-    /// terminal notice (a queued turn) drains inside the barrier exactly
-    /// like TS's "work may start at the child-settlement boundary"
-    /// re-check.
     async fn wait_until_quiescent(&self, payload: &Value) {
         let children = if payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true)
         {
@@ -828,16 +671,11 @@ impl Worker {
             return response;
         }
         self.wait_until_quiescent(payload).await;
-        // The idle wait finished, so no turn holds the accounting state;
-        // the snapshot read cannot interleave with a running turn.
         let status = self
             .engine
             .autonomous_status()
             .await
             .unwrap_or_else(pa_core::autonomous::disabled_autonomous_status);
-        // The bash quiescence count and any terminal turn error ride the
-        // status data as additive keys (the ACP settlement reads them; a
-        // degraded status still answers).
         let last_turn_error = self.core.lock().unwrap().last_turn_error.clone();
         let mut data = serde_json::to_value(&status).unwrap_or(Value::Null);
         if let Some(object) = data.as_object_mut() {
@@ -852,10 +690,6 @@ impl Worker {
         response_success(None, "wait_for_headless_completion", Some(data))
     }
 }
-/// Agents-view visibility is message-based: a resident subagent is visible
-/// before its first message; a message-less top-level session is a draft the
-/// view hides. A busy turn is live, so a mid-turn roster delta must never
-/// classify the running session as a draft.
 pub(super) fn active_lifecycle(runtime_kind: &str, messageless: bool, busy: bool) -> &'static str {
     if runtime_kind == "subagent" || !messageless || busy {
         "live"

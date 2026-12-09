@@ -1,12 +1,3 @@
-//! Convert a stored v1 spec (machine or dag form) into a machine directory.
-//!
-//! Inline prompts become `prompts/<state>.md`, transitions become `next`
-//! and `join`, and budgets become duration words. A v1 guard has no
-//! machine.toml form (a route switches on a typed enum), so a spec with
-//! guards is refused with the guard spelled out; so are harness subagent
-//! references and Python modules imported from the session's directory,
-//! which a shareable directory cannot carry.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -16,7 +7,6 @@ use crate::duration::format_duration_ms;
 use crate::load::{CONTEXT_FILE, MACHINE_FILE};
 use crate::machine::FORMAT_VERSION;
 
-/// The library fields of the machine being converted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineMeta {
     pub name: String,
@@ -25,10 +15,8 @@ pub struct MachineMeta {
     pub author: Option<String>,
 }
 
-/// One file of a converted machine directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirFile {
-    /// Relative to the machine directory.
     pub path: String,
     pub content: String,
 }
@@ -41,8 +29,6 @@ struct StateOut {
     join: Vec<String>,
 }
 
-/// Convert a v1 spec into machine directory files.
-///
 /// # Errors
 /// Returns one sentence per part of the spec that has no machine.toml form.
 pub fn convert_spec(spec: &Value, meta: &MachineMeta) -> Result<Vec<DirFile>, Vec<String>> {
@@ -113,8 +99,6 @@ pub fn convert_spec(spec: &Value, meta: &MachineMeta) -> Result<Vec<DirFile>, Ve
     Ok(files)
 }
 
-/// Unguarded transitions become `next`; a join's members each name it in
-/// `next` and the target lists them in `join`. Guards are refused.
 fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &mut Vec<String>) {
     let index: BTreeMap<String, usize> = order
         .iter()
@@ -360,8 +344,6 @@ fn convert_state(
     }
 }
 
-/// The dag form's machine shape: one state per node, entered once; a node
-/// with no dependencies is an entry; a node with several waits on a join.
 fn dag_to_machine(spec: &Value) -> Result<Value, Vec<String>> {
     let nodes = spec
         .get("nodes")
@@ -419,7 +401,6 @@ fn dag_to_machine(spec: &Value) -> Result<Value, Vec<String>> {
     Ok(Value::Object(machine))
 }
 
-/// `{name}` placeholders for declared inputs become `{{name}}`.
 fn to_machine_placeholders(prompt: &str, inputs: &[&str]) -> String {
     let mut out = String::with_capacity(prompt.len() + 16);
     let mut rest = prompt;

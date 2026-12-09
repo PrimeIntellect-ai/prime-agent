@@ -1,9 +1,3 @@
-//! Daemon wire protocol: thin adapter over `pa_types::daemon` — this
-//! module re-exports the shared wire contract and adds the daemon-side
-//! mechanics: command-envelope parsing with the TS error strings,
-//! capability sets, event meta / replay helpers, and response
-//! constructors.
-
 pub use pa_types::daemon::{
     DaemonClosingReason, DaemonCommand, DaemonCommandEnvelope as WireCommandEnvelope,
     DaemonCommandFrameType, DaemonErrorInfo, DaemonEventCursor, DaemonEventId, DaemonEventMeta,
@@ -15,19 +9,12 @@ pub use pa_types::daemon::{
 };
 use serde_json::Value;
 
-/// Minimum protocol version accepted in command envelopes (TS parity).
 pub const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION: u64 = DAEMON_PROTOCOL_VERSION;
-/// Compiled product-version fallback for library embedders. Packaged CLI
-/// processes initialize the reported version through [`configure_app_version`].
 pub const DAEMON_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static PRODUCT_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
-/// Set the packaged product version once in the composition root, before
-/// serving supervisor or worker connections. Repeating the same value is safe.
-///
 /// # Errors
-/// Returns an error if a process attempts to serve two product versions.
 pub fn configure_app_version(version: &'static str) -> anyhow::Result<()> {
     let configured = PRODUCT_VERSION.get_or_init(|| version);
     anyhow::ensure!(
@@ -37,15 +24,11 @@ pub fn configure_app_version(version: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Product version shared by daemon handshakes and update checkpoints. Library
-/// embedders without package metadata retain the compiled version fallback.
 #[must_use]
 pub(crate) fn app_version() -> &'static str {
     PRODUCT_VERSION.get().copied().unwrap_or(DAEMON_APP_VERSION)
 }
 
-/// Command types the daemon recognizes (TS `DAEMON_COMMAND_TYPES` in TS
-/// declared order, followed by the Rust-native supervisor/worker frames).
 pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "ack_result",
     "list",
@@ -175,7 +158,6 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "search_session_content",
 ];
 
-/// Parsed client command envelope.
 #[derive(Debug, Clone)]
 pub struct DaemonCommandEnvelope {
     pub id: String,
@@ -184,7 +166,6 @@ pub struct DaemonCommandEnvelope {
     pub command: DaemonCommand,
 }
 
-/// Envelope parse failure with TS-parity error strings.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum EnvelopeParseError {
     #[error("Daemon commands require protocol {0} or newer")]
@@ -202,14 +183,7 @@ impl EnvelopeParseError {
     }
 }
 
-/// Parse one JSONL command line into an envelope. Non-envelope lines are
-/// treated as bare commands (TS backward compat). Unknown command types are
-/// preserved as an error so callers can reply with the exact TS wire error.
-///
 /// # Errors
-///
-/// Returns an error when the line is not valid JSON, the envelope is
-/// malformed, the protocol is too old, or the command type is unknown.
 pub fn parse_daemon_command_line(line: &str) -> Result<DaemonCommandEnvelope, EnvelopeParseError> {
     let value: Value = serde_json::from_str(line)
         .map_err(|e| EnvelopeParseError::Invalid(format!("invalid JSON: {e}")))?;
@@ -219,7 +193,6 @@ pub fn parse_daemon_command_line(line: &str) -> Result<DaemonCommandEnvelope, En
 fn parse_daemon_command_value(
     mut value: Value,
 ) -> Result<DaemonCommandEnvelope, EnvelopeParseError> {
-    // Bare commands (no `type: "command"` envelope) are accepted directly.
     let (envelope_id, protocol, client_id, command_value) =
         if value.get("type").and_then(Value::as_str) == Some("command") {
             let obj = value.as_object_mut().ok_or_else(|| {
@@ -276,7 +249,6 @@ fn parse_daemon_command_value(
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    // Keep the tag for the error after deserialization consumes the command value.
     let type_name = type_name.to_string();
     let Ok(command) = serde_json::from_value::<DaemonCommand>(command_value) else {
         if !KNOWN_COMMAND_TYPES.contains(&type_name.as_str()) {
@@ -294,7 +266,6 @@ fn parse_daemon_command_value(
     })
 }
 
-/// Current protocol identity for this build.
 #[must_use]
 pub fn current_protocol_info() -> DaemonProtocolInfo {
     DaemonProtocolInfo {
@@ -303,7 +274,6 @@ pub fn current_protocol_info() -> DaemonProtocolInfo {
     }
 }
 
-/// TS `normalizeClientCapabilities`: filter against the supported set.
 #[must_use]
 pub fn normalize_client_capabilities(capabilities: &[String]) -> Vec<String> {
     capabilities
@@ -367,14 +337,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
         .collect()
 }
 
-/// Parse a client command line the way the TS supervisor does: only
-/// `type: "command"` envelopes are accepted; bare commands fail with the
-/// protocol error, because the supervisor has no pre-envelope clients.
-///
 /// # Errors
-///
-/// Returns an error when the line is not valid JSON, is not a
-/// `type: "command"` envelope, the protocol is too old, or the type is unknown.
 pub fn parse_supervisor_command_line(
     line: &str,
 ) -> Result<DaemonCommandEnvelope, EnvelopeParseError> {
@@ -388,14 +351,11 @@ pub fn parse_supervisor_command_line(
     parse_daemon_command_value(value)
 }
 
-/// `proc:<start_time>` identity of a process (shared platform contract).
-/// `None` when the platform has no procfs identity.
 #[must_use]
 pub fn process_start_id(pid: u32) -> Option<String> {
     pa_types::platform::process::process_start_id(pid)
 }
 
-/// Build the daemon event meta (TS `createDaemonEventMeta`).
 pub fn create_daemon_event_meta(
     active_session_id: &str,
     sequence: DaemonEventSequence,
@@ -416,7 +376,6 @@ pub fn create_daemon_event_meta(
     }
 }
 
-/// Build the daemon replay info (TS `createDaemonReplayInfo`).
 #[must_use]
 pub fn create_daemon_replay_info(
     resume_cursor: Option<&DaemonResumeCursor>,
@@ -477,8 +436,6 @@ pub fn create_daemon_replay_info(
     unavailable("event_replay_not_available")
 }
 
-/// Response constructors with the TS shape (standalone responses add the
-/// `type: "response"` tag here).
 pub fn response_success(id: Option<&str>, command: &str, data: Option<Value>) -> DaemonResponse {
     DaemonResponse {
         id: id.map(str::to_string),
@@ -490,9 +447,6 @@ pub fn response_success(id: Option<&str>, command: &str, data: Option<Value>) ->
     }
 }
 
-/// A create rejection the worker typed on the wire (`errorInfo`): the
-/// create relay answers the worker's message verbatim, never under the
-/// untyped `session worker create failed:` wrap.
 #[derive(Debug)]
 pub(crate) struct TypedCreateRejection {
     pub message: String,
@@ -523,10 +477,6 @@ pub fn response_failure(
     }
 }
 
-/// Serialize a standalone response line (`type: "response"`).
-///
-/// The key order matches the TS wire bytes: `id`, `type`, `command`,
-/// `success`, then `data` or `error`/`errorInfo`.
 #[must_use]
 pub fn response_line(response: &DaemonResponse) -> Value {
     let mut obj = serde_json::Map::new();
@@ -557,11 +507,6 @@ pub fn response_line(response: &DaemonResponse) -> Value {
     Value::Object(obj)
 }
 
-/// Serialize a standalone response line (`type: "response"`) straight to
-/// bytes: byte-identical to `serde_json::to_vec(&response_line(response))`,
-/// but the data tree is borrowed, not cloned — [`response_line`] inserts
-/// `data.clone()` into a fresh map, and at MB-class payloads the clone
-/// dominated the response path's allocations.
 #[must_use]
 pub fn response_line_bytes(response: &DaemonResponse) -> Vec<u8> {
     let mut buf = Vec::with_capacity(256);
@@ -571,8 +516,6 @@ pub fn response_line_bytes(response: &DaemonResponse) -> Vec<u8> {
     buf
 }
 
-/// Write the response line's wire bytes into `buf`: the TS key order from
-/// [`response_line`], each value serialized in place.
 fn write_response_line(buf: &mut Vec<u8>, response: &DaemonResponse) -> serde_json::Result<()> {
     buf.push(b'{');
     if let Some(id) = &response.id {
@@ -604,7 +547,6 @@ fn write_response_line(buf: &mut Vec<u8>, response: &DaemonResponse) -> serde_js
     Ok(())
 }
 
-/// Session selector carried by a command, when it has one.
 #[must_use]
 pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
     match command {
@@ -929,7 +871,6 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::DeleteSavedSession {
             active_session_id, ..
         } => active_session_id.as_deref(),
-        // Control-plane commands carry no session selector.
         DaemonCommand::List { .. }
         | DaemonCommand::ListAgentPeers { .. }
         | DaemonCommand::GetWorkerPeerTransport { .. }
@@ -1268,8 +1209,6 @@ mod tests {
         );
     }
 
-    /// The preparing-restart refusal keeps the TS plain message for old
-    /// clients and carries the typed `update_restarting` info.
     #[test]
     fn update_preparing_refusal_carries_the_typed_error_info() {
         let failure = response_failure(
@@ -1324,7 +1263,6 @@ mod tests {
                     "count": 3,
                 })),
             ),
-            // data wins over error, exactly like the reference match arms
             DaemonResponse {
                 id: Some("both".to_string()),
                 command: "attach".to_string(),
@@ -1335,7 +1273,6 @@ mod tests {
                     file_path: "/tmp/gone.jsonl".to_string(),
                 }),
             },
-            // a large tree: the size class the clone removal targets
             response_success(
                 Some("big"),
                 "get_messages",

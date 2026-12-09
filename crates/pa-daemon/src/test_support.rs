@@ -38,9 +38,6 @@ pub(crate) fn write_factory_specs(harness_dir: &std::path::Path, ids: &[&str]) {
     .unwrap();
 }
 
-/// Hold a real file read behind a FIFO until another future on the same
-/// current-thread runtime releases it. A bounded rescue makes the synchronous
-/// regression fail without hanging the process; restore the file before asserting.
 #[cfg(all(test, unix))]
 pub(crate) async fn assert_async_file_read<T>(
     path: &std::path::Path,
@@ -84,9 +81,6 @@ pub(crate) async fn assert_async_file_read<T>(
     result
 }
 
-/// Serve a real file through a FIFO and count how often it is read: every read receives the
-/// original bytes. A read after the first is served only once `finish` stays silent for a
-/// bounded window, so an extra read is counted instead of hanging the process.
 #[cfg(all(test, unix))]
 pub(crate) struct FileReadCounter {
     path: std::path::PathBuf,

@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Real-terminal e2e for the inline auth panel (the `/login` Prime
-//! Inference team picker): the login flow must NEVER take the terminal
-//! over — no alternate-screen leave, no screen clear, no mouse-tracking
-//! release — while the panel and the team picker render inline.
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -38,11 +30,8 @@ use pa_tui::provider_auth::{
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// Set only when this binary is re-executed as the product-under-test.
 const CHILD_SOCKET_ENV: &str = "PA_LOGIN_PANEL_CHILD_SOCKET";
 
-/// The child half: the real interactive loop against the parent's mock
-/// supervisor, with the scripted provider-auth hook.
 #[test]
 fn login_panel_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
@@ -56,8 +45,6 @@ fn login_panel_child_mode() {
     let _ = runtime.block_on(run_interactive(options, UiMode::Terminal));
 }
 
-/// The `/mcp`-view child half: the same loop with a scripted client-auth
-/// hook and a roster carrying the `linear` service.
 #[test]
 fn login_panel_mcp_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
@@ -71,8 +58,6 @@ fn login_panel_mcp_child_mode() {
     let _ = runtime.block_on(run_interactive(options, UiMode::Terminal));
 }
 
-/// The model-picker sign-in child: the real loop with an unsigned
-/// provider's model in the catalog and a scripted API-key login.
 #[test]
 fn model_sign_in_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
@@ -86,7 +71,6 @@ fn model_sign_in_child_mode() {
     let _ = runtime.block_on(run_interactive(options, UiMode::Terminal));
 }
 
-/// The scripted provider-auth hook: the Prime Inference row and the panel-driven login.
 struct ScriptedProviderAuth;
 
 impl ProviderAuthCommands for ScriptedProviderAuth {
@@ -165,7 +149,6 @@ impl ProviderAuthCommands for ScriptedProviderAuth {
     }
 
     fn anthropic_subscription_warning(&self) -> ProviderWarningFuture {
-        // The panel PTY e2e drives no Anthropic subscription auth.
         Box::pin(async move { None })
     }
 }
@@ -207,7 +190,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// The `/mcp` view's client-auth hook: one progress line, then the status.
 struct ScriptedClientAuth;
 
 impl pa_tui::client_auth::ClientAuthCommands for ScriptedClientAuth {
@@ -251,8 +233,6 @@ fn mcp_child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// One model from a provider the client does not count as signed in
-/// (the picker's "require sign in" discovery row).
 fn unauthenticated_catalog_model() -> pa_types::ai::Model {
     serde_json::from_value(serde_json::json!({
         "id": "glm-5.3-fast", "name": "GLM 5.3 Fast",
@@ -265,7 +245,6 @@ fn unauthenticated_catalog_model() -> pa_types::ai::Model {
     .expect("mock model deserializes")
 }
 
-/// The `zai` API-key row and a login that succeeds for any submitted key.
 struct ScriptedModelPickerAuth;
 
 impl ProviderAuthCommands for ScriptedModelPickerAuth {
@@ -277,8 +256,6 @@ impl ProviderAuthCommands for ScriptedModelPickerAuth {
             status: None,
             flow: AuthFlow::ApiKeyPrompt,
             configured: false,
-            // A working API-key login row is available (an unavailable one
-            // renders dimmed and inert).
             available: true,
         };
         Box::pin(async move { vec![row] })
@@ -294,7 +271,6 @@ impl ProviderAuthCommands for ScriptedModelPickerAuth {
         api_key: Option<&str>,
     ) -> Pin<Box<dyn std::future::Future<Output = ProviderAuthOutcome> + Send>> {
         let name = provider.name.clone();
-        // Own the borrowed key before the boxed future (no lifetime).
         let api_key = api_key.map(str::to_string);
         Box::pin(async move {
             if api_key.as_deref().is_some_and(|key| !key.is_empty()) {
@@ -326,13 +302,10 @@ impl ProviderAuthCommands for ScriptedModelPickerAuth {
     }
 
     fn anthropic_subscription_warning(&self) -> ProviderWarningFuture {
-        // The scripted picker drives no Anthropic subscription auth.
         Box::pin(async move { None })
     }
 }
 
-/// The sign-in child's options: the unauthenticated catalog, no
-/// configured providers, the scripted auth hook.
 fn model_sign_in_child_options(socket: PathBuf) -> InteractiveOptions {
     InteractiveOptions {
         model_catalog: vec![unauthenticated_catalog_model()],
@@ -343,15 +316,10 @@ fn model_sign_in_child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// The takeover signatures the login flow must never emit: alt-screen
-/// leave, screen clear, mouse release.
 const ALT_SCREEN_LEAVE: &str = "\x1b[?1049l";
 const SCREEN_CLEAR: &str = "\x1b[2J";
 const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
 
-/// The terminal-sequence e2e: `/login` drives the inline auth panel, and
-/// the byte stream shows no terminal takeover (the old flow's alt-screen
-/// leave + clear + raw stdin prompt never happen).
 #[test]
 fn prime_login_renders_the_team_picker_without_a_terminal_takeover() {
     let mut harness = LoginPanelHarness::start();
@@ -361,12 +329,8 @@ fn prime_login_renders_the_team_picker_without_a_terminal_takeover() {
     harness.write(b"/login\r");
     harness.wait_from_start("Search providers", "the provider selector panel");
 
-    // Enter selects the Prime Inference row; the window to the settled
-    // status is the takeover-free proof.
     let mark = harness.mark();
     harness.write(b"\r");
-    // The mount needle is the picker's styled subtitle: ratatui's diff
-    // skips the title's default-styled spaces, so the subtitle paints in one contiguous run.
     harness.wait_from(
         mark,
         "Choose which account pays for Prime Inference usage.",
@@ -396,7 +360,6 @@ fn prime_login_renders_the_team_picker_without_a_terminal_takeover() {
         find_subsequence(window, MOUSE_DISABLE.as_bytes()).is_none(),
         "the login never releases the mouse tracking (the old suspend bracket)"
     );
-    // The numbered stdin prompt is gone too: the flow renders in the panel.
     assert!(
         find_subsequence(window, "Enter a team number".as_bytes()).is_none(),
         "the numbered stdin prompt never prints"
@@ -405,8 +368,6 @@ fn prime_login_renders_the_team_picker_without_a_terminal_takeover() {
     harness.finish();
 }
 
-/// The `/mcp`-view login e2e: Enter on the connection row runs the login
-/// flow, and the byte stream shows the panel rendering INLINE.
 #[test]
 fn mcp_view_enter_login_renders_inline_without_a_terminal_takeover() {
     let mut harness = LoginPanelHarness::start_mcp();
@@ -416,11 +377,8 @@ fn mcp_view_enter_login_renders_inline_without_a_terminal_takeover() {
     harness.write(b"/mcp\r");
     harness.wait_from_start("Linear", "the connections view row");
 
-    // Enter runs the row's login flow; the window from here proves no takeover.
     let mark = harness.mark();
     harness.write(b"\r");
-    // Ratatui's diff paints word by word and the frame scheduler can
-    // settle a fast flow inside one frame, so the wait pins the unique word.
     harness.wait_from(mark, "Connected", "the settled login status");
 
     let window = harness.window_since(mark);
@@ -444,9 +402,6 @@ fn mcp_view_enter_login_renders_inline_without_a_terminal_takeover() {
     harness.finish();
 }
 
-/// The model-picker sign-in e2e (the operator's bug report): the unsigned
-/// provider's row stays visible ("require sign in"), selecting it routes the
-/// sign-in flow, and a successful sign-in applies the model automatically.
 #[test]
 fn model_picker_routes_the_sign_in_flow_and_applies_after_login() {
     let mut harness = LoginPanelHarness::start_model_sign_in();
@@ -472,9 +427,6 @@ fn model_picker_routes_the_sign_in_flow_and_applies_after_login() {
     harness.wait_from(mark, "Enter API key:", "the API-key prompt");
     harness.write(b"sk-fake\r");
 
-    // The sign-in applies the parked model: the login and `Model:` notes
-    // rewrite in place (TS last-wins), so the `Model:` landing is itself the
-    // proof the login succeeded (the retry fires only then).
     harness.wait_from(mark, "Model: glm-5.3-fast", "the automatic model retry");
 
     let window = harness.window_since(mark);
@@ -486,26 +438,21 @@ fn model_picker_routes_the_sign_in_flow_and_applies_after_login() {
     harness.finish();
 }
 
-/// One pty-backed product child plus the mock supervisor it attaches to.
 struct LoginPanelHarness {
     child: Child,
-    /// The mock-supervisor server thread's join handle (it exits with the child's connection).
     _server: std::thread::JoinHandle<()>,
     master: PtyReader,
 }
 
 impl LoginPanelHarness {
-    /// The `/login` child (the provider-auth hook).
     fn start() -> LoginPanelHarness {
         LoginPanelHarness::start_for("login_panel_child_mode")
     }
 
-    /// The `/mcp`-view child (the client-auth hook + the roster).
     fn start_mcp() -> LoginPanelHarness {
         LoginPanelHarness::start_for("login_panel_mcp_child_mode")
     }
 
-    /// The sign-in child (the unauthenticated catalog + the auth hook).
     fn start_model_sign_in() -> LoginPanelHarness {
         LoginPanelHarness::start_for("model_sign_in_child_mode")
     }
@@ -528,7 +475,6 @@ impl LoginPanelHarness {
         .expect("open pty");
 
         let child = spawn_child(&socket, &pty.slave, child_test);
-        // Leak the socket dir on purpose: the child needs it for the test's lifetime.
         std::mem::forget(dir);
         LoginPanelHarness {
             child,
@@ -580,7 +526,6 @@ fn slave_as_stdio(slave: &OwnedFd) -> Stdio {
     slave.try_clone().expect("clone pty slave").into()
 }
 
-/// Non-blocking reader over the pty master, collecting the child's bytes.
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -604,8 +549,6 @@ impl PtyReader {
         self.file.write_all(payload).expect("write to the pty");
     }
 
-    /// Drain the master until the needle appears since the given mark,
-    /// bounded by a generous harness deadline.
     fn wait_from(&mut self, mark: usize, needle: &str, what: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -634,7 +577,6 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// One attached session behind a mock supervisor socket (the headless e2e's frame contract).
 struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
 }
@@ -662,8 +604,6 @@ impl MockSupervisor {
                 "clientId": "mock",
             }),
         );
-        // The set_model sequence: the first switch answers with the
-        // typed refusal, the post-login retry succeeds.
         let mut set_model_count = 0usize;
         let mut line = String::new();
         loop {
@@ -706,8 +646,6 @@ impl MockSupervisor {
                 "set_model" => {
                     set_model_count += 1;
                     if set_model_count == 1 {
-                        // The typed refusal the TUI routes to the sign-in
-                        // flow (never the dead-end "Model not found").
                         write_json(
                             &mut writer,
                             &json!({
@@ -736,8 +674,6 @@ impl MockSupervisor {
                     }
                 }
                 "get_model_catalog" => {
-                    // The model stays listed (discovery), the provider
-                    // stays unconfigured (the row keeps its marking).
                     write_json(
                         &mut writer,
                         &json!({
@@ -754,7 +690,6 @@ impl MockSupervisor {
                     );
                 }
                 "get_mcp_connections" => {
-                    // One connectable OAuth service (Enter runs its login flow).
                     write_json(
                         &mut writer,
                         &json!({

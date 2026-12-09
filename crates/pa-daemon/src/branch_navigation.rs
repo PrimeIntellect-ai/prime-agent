@@ -1,8 +1,3 @@
-//! Session-tree navigation commands: the worker-side handlers for
-//! `get_session_tree`, `get_user_messages_for_forking`,
-//! `set_session_entry_label`, `navigate_tree`, `fork`, and
-//! `abort_branch_summary`; the store operations live in [`crate::session_tree`].
-
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -15,8 +10,6 @@ use crate::session_tree;
 use crate::worker::{SessionCore, Worker};
 use pa_agent::abort::AbortController;
 
-/// One completed abandoned-branch summary to persist: the text, its usage block, its
-/// file-op details, and the model the summary served on (`None` keeps the attribution).
 type PendingBranchSummary = (
     String,
     Option<Value>,
@@ -28,8 +21,6 @@ pub(crate) struct TreeNavigation {
     engine: Arc<dyn SessionEngine>,
     core: Arc<Mutex<SessionCore>>,
     idle_notify: Arc<Notify>,
-    /// The live branch-summary run's abort slot; each run replaces it, like
-    /// the TS `_branchSummaryAbortController`.
     abort: Mutex<Option<Arc<AbortController>>>,
 }
 
@@ -47,8 +38,6 @@ impl TreeNavigation {
         }
     }
 
-    /// `abort_branch_summary`: abort the live run; the TS handler always
-    /// replies success.
     pub(crate) fn abort(&self) {
         if let Some(controller) = self
             .abort
@@ -60,8 +49,6 @@ impl TreeNavigation {
         }
     }
 
-    /// `get_session_tree`: every entry in file order with its label plus the
-    /// current leaf id (TS `getFlatTree` + `getLeafId`).
     pub(crate) fn get_session_tree(&self) -> DaemonResponse {
         let core = self.core.lock().unwrap();
         match core.store.as_ref() {
@@ -82,8 +69,6 @@ impl TreeNavigation {
         }
     }
 
-    /// `get_user_messages_for_forking`: the user messages with text (TS
-    /// `getUserMessagesForForking`).
     pub(crate) fn get_user_messages_for_forking(&self) -> DaemonResponse {
         let core = self.core.lock().unwrap();
         match core.store.as_ref() {
@@ -103,8 +88,6 @@ impl TreeNavigation {
         }
     }
 
-    /// `set_session_entry_label`: persist a label change for an entry (TS
-    /// `appendLabelChange`; a missing target errors like the TS throw).
     pub(crate) fn set_session_entry_label(&self, payload: &Value) -> DaemonResponse {
         let entry_id = payload
             .get("entryId")
@@ -128,9 +111,6 @@ impl TreeNavigation {
         }
     }
 
-    /// `navigate_tree`: move the session leaf onto a tree node, optionally summarizing the
-    /// abandoned branch first (TS `_navigateTree`). A tree move is NOT a runtime replacement:
-    /// the kernel stays warm (`fork` is the only teardown flow).
     pub(crate) async fn navigate_tree(&self, payload: &Value) -> DaemonResponse {
         let target_id = payload
             .get("targetId")
@@ -146,7 +126,6 @@ impl TreeNavigation {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        // Snapshot the tree state under one lock pass; the model call below runs without it.
         let (target, old_leaf, entries, session_id) = {
             let core = self.core.lock().unwrap();
             let Some(store) = core.store.as_ref() else {
@@ -169,17 +148,13 @@ impl TreeNavigation {
             let entries = store.entries().to_vec();
             (target, old_leaf, entries, store.session_id().to_string())
         };
-        // No-op when already at the target (TS checks before pausing work).
         if Some(target_id) == old_leaf.as_deref() {
             return response_success(None, "navigate_tree", Some(json!({ "cancelled": false })));
         }
-        // A navigation interrupts the running turn first (TS
-        // `acquireQueuedWorkPause` + `waitForIdle`).
         self.wait_turn_end().await;
 
         let (new_leaf, editor_text) = navigation_point(&target);
 
-        // The abandoned-branch summary (TS `generateBranchSummary`).
         let mut summary: Option<PendingBranchSummary> = None;
         let replace_instructions =
             payload.get("replaceInstructions").and_then(Value::as_bool) == Some(true);
@@ -252,7 +227,6 @@ impl TreeNavigation {
             }
         }
 
-        // Move the leaf and persist the summary entry, then rebuild the engine context.
         let summarized = summary.is_some();
         let (branch_entries, summary_entry) = {
             let mut core = self.core.lock().unwrap();
@@ -306,8 +280,6 @@ impl TreeNavigation {
             }
             (store.branch_file_entries(), summary_entry)
         };
-        // TS `Boolean(summaryText)`: a created summary entry means the navigation rebuilt
-        // the context across a compaction-style cut; a plain move reloads faithfully.
         let goal_reload = if summarized {
             pa_core::session_engine::goal_driver::GoalBranchReload::SameTimeline
         } else {
@@ -327,9 +299,6 @@ impl TreeNavigation {
         response_success(None, "navigate_tree", Some(data))
     }
 
-    /// `fork`'s prepare phase: settle the running turn first (the branch copy reads the
-    /// store), resolve the fork point, and copy the active path into the new session file.
-    /// A failed prepare never tears the live session down.
     #[allow(clippy::result_large_err)]
     pub(crate) async fn prepare_fork(
         &self,
@@ -340,7 +309,6 @@ impl TreeNavigation {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let position = payload.get("position").and_then(Value::as_str);
-        // A fork interrupts the running turn first, like the TS replacement lease path.
         self.wait_turn_end().await;
 
         let (target_leaf, selected_text, store, cwd) = {
@@ -379,8 +347,6 @@ impl TreeNavigation {
 
         let forked = match target_leaf.as_deref() {
             None => {
-                // Fork at the root: a fresh empty session (TS `newSession` with
-                // the source as parent).
                 let mut forked = SessionFile::create(
                     &cwd,
                     store.path.to_str().map(str::to_string).as_deref(),
@@ -409,8 +375,6 @@ impl TreeNavigation {
             }
             Some(leaf_id) => {
                 if store.path.as_os_str().is_empty() {
-                    // In-memory session: the fork replaces the entries in
-                    // place (TS non-persisted `createBranchedSession`).
                     let mut forked = store;
                     if let Err(error) = forked.replace_with_branch(Some(leaf_id)) {
                         return Err(response_failure(None, "fork", &error.to_string(), None));
@@ -431,25 +395,15 @@ impl TreeNavigation {
         Ok((forked, selected_text))
     }
 
-    /// `fork`'s swap phase (TS `buildAndApplyReplacement`): the store, the engine's session
-    /// file, and the rebuilt context move onto the prepared fork file; the teardown runs
-    /// between the prepare and this swap.
     pub(crate) async fn replace_with_fork(&self, mut forked: SessionFile) -> Result<(), String> {
         let branch_entries = forked.branch_file_entries();
         let new_path = forked.path.clone();
-        // Prime the fork store's usage fold before it enters the core: the
-        // summaries the swap's roster pushes read resume from this cache
-        // and fold only the appended tail.
         let primed = new_path.clone();
         let _ =
             tokio::task::spawn_blocking(move || crate::session_store::read_session_info(&primed))
                 .await;
         let (previous, transferred) = {
             let mut core = self.core.lock().unwrap();
-            // A navigating fork replaces its source: when the prepare could not
-            // admit a distinct installation (registry at capacity), the
-            // publication takes the predecessor's slot. No fallible work sits
-            // between the transfer and the store swap.
             let mut transferred = None;
             if forked.trace_upload.is_none() {
                 transferred = core
@@ -464,21 +418,11 @@ impl TreeNavigation {
             (core.store.replace(forked), transferred)
         };
         if let Some(traces) = &transferred {
-            // The fork was rewritten before its controller existed; the
-            // pre-written file owes a delivery only after publication.
             traces.persisted(&new_path);
         }
-        // The old store's lease release flushes the window and info
-        // sidecars (megabytes for a large session): off the core lock
-        // and the runtime.
         let _ = tokio::task::spawn_blocking(move || drop(previous)).await;
         self.engine.set_session_file(new_path.clone());
-        // TS re-restores the forked session's saved model: the fork resolves to the model its
-        // own file pins (an explicit flag still wins inside).
         self.engine.restore_session_model(&new_path, None).await;
-        // A replacement flow retires the runtime first, so the rebuild parks on
-        // the fresh, unbuilt session: its first build seeds the goal state from
-        // the moved branch's own rows (TS `_loadPersistedGoalState`).
         rebuild_engine_context(
             &self.engine,
             branch_entries,
@@ -487,8 +431,6 @@ impl TreeNavigation {
         .await
     }
 
-    /// Wait until the running turn (if any) has settled (the compaction
-    /// flow's interrupt-and-settle loop).
     async fn wait_turn_end(&self) {
         loop {
             let busy = {
@@ -496,8 +438,6 @@ impl TreeNavigation {
                 if core.busy {
                     core.abort_requested = true;
                     core.turn_cancelled = true;
-                    // The interrupted turn's aborted row stays off the wire and out of the
-                    // store (TS's navigation path never surfaces one).
                     core.suppress_aborted_row = true;
                     true
                 } else {
@@ -507,8 +447,6 @@ impl TreeNavigation {
             if !busy {
                 break;
             }
-            // The interrupt-and-settle loop: the engine abort cancels the in-flight fetch now
-            // (TS `requestAbort` -> `agent.abort()`).
             self.engine.abort_in_flight_turn();
             let _ = tokio::time::timeout(
                 std::time::Duration::from_millis(50),
@@ -516,14 +454,10 @@ impl TreeNavigation {
             )
             .await;
         }
-        // The interrupted turn settled; the suppression owns only that drain window.
         self.core.lock().unwrap().suppress_aborted_row = false;
     }
 }
 
-/// Rebuild the engine's live context onto the moved branch. The engine method
-/// is synchronous and may ride its own runtime, so it runs on a blocking thread
-/// — never on the worker's async dispatcher (a `block_on` there panics).
 async fn rebuild_engine_context(
     engine: &std::sync::Arc<dyn crate::engine::SessionEngine>,
     branch_entries: Vec<pa_types::session::FileEntry>,
@@ -536,8 +470,6 @@ async fn rebuild_engine_context(
         .map_err(|error| format!("{error:#}"))
 }
 
-/// Where a navigation lands (TS `_navigateTreeUnderPause`): a user/custom message target
-/// re-enters its text with the leaf at its parent; others keep their own id.
 fn navigation_point(target: &SessionEntry) -> (Option<String>, Option<String>) {
     if let Some(text) = session_tree::user_entry_text(target) {
         return (target.parent_id.clone(), Some(text));
@@ -549,8 +481,6 @@ fn navigation_point(target: &SessionEntry) -> (Option<String>, Option<String>) {
     (Some(target.id.clone()), None)
 }
 
-/// The text of a custom-message entry (TS: string content, or the
-/// concatenated text blocks).
 fn custom_message_text(entry: &SessionEntry) -> Option<String> {
     match entry.fields.get("content") {
         Some(Value::String(text)) => Some(text.clone()),
@@ -567,46 +497,25 @@ fn custom_message_text(entry: &SessionEntry) -> Option<String> {
 }
 
 impl Worker {
-    /// `fork` (TS `AgentSessionRuntime.fork`): a whole-runtime replacement — prepare the
-    /// fork file, retire the live runtime, swap the store, prewarm the replacement.
-    /// Tree moves (`navigate_tree`) never run this teardown.
     pub(crate) async fn handle_fork(&self, payload: &Value) -> DaemonResponse {
-        // The pause spans settle and replacement: no steer admits on the
-        // branch being left.
         let _queued_work = self.hold_queued_work_pause("fork");
         let (forked, selected_text) = match self.tree_navigation.prepare_fork(payload).await {
             Ok(prepared) => prepared,
             Err(response) => return response,
         };
-        // One replacement at a time: the fork's teardown, swap, restore, and rebuild share
-        // the replacement gate with the other whole-session replacements.
         let _replacement_gate = self.replacement_gate.lock().await;
         if let Err(error) = self.teardown_for_replacement().await {
             return response_failure(None, "fork", &format!("{error:#}"), None);
         }
         match self.tree_navigation.replace_with_fork(forked).await {
             Ok(()) => {
-                // The fork is a whole-runtime replacement (TS
-                // `refreshReplacedSessionState` +
-                // `rebindCronJobsToState` after `runtime.fork`): the
-                // forked session's derived state re-seeds, and the live
-                // session's scheduled jobs rebind onto the forked
-                // session file — future restores target the fork, not the
-                // source branch.
                 self.refresh_replaced_session_state().await;
                 self.reseed_service_tier_for_replacement();
                 if let Err(error) = self.bind_scheduled_jobs().await {
                     return response_failure(None, "fork", &error.to_string(), None);
                 }
                 self.prewarm_replacement_session();
-                // The fork swap is a whole-session replacement too: the fresh summary ships
-                // immediately.
                 self.push_roster_delta();
-                // The pane reporter re-reports for the forked session
-                // (the TS replacement arm: the old instance went silent
-                // at the teardown, the successor force-publishes with
-                // its own session reference immediately — same pane, new
-                // session).
                 let (active, session_ref) = {
                     let core = self.core.lock().unwrap();
                     (core.busy, Worker::herdr_session_ref(&core))
@@ -622,10 +531,6 @@ impl Worker {
                 response_success(None, "fork", Some(data))
             }
             Err(error) => {
-                // A failed fork tore the old session down without
-                // installing the successor: the reporter goes silent (the
-                // TS `session_shutdown` non-quit arm — never release, the
-                // pane is not the worker's to free here).
                 *self.herdr.lock().unwrap() = crate::herdr::HerdrReporter::default();
                 response_failure(None, "fork", &error, None)
             }
@@ -668,8 +573,6 @@ mod trace_fork_tests {
             core.clone(),
             Arc::new(tokio::sync::Notify::new()),
         );
-        // A spare registry slot admits the fork's distinct controller at prepare
-        // time; publication must keep it attached for later writes.
         let (_, fork_consent) =
             pa_core::agent_traces::ContinuousTraceUpload::load_settings(dir.path(), &agent_dir);
         let prepared = pa_core::agent_traces::ContinuousTraceUpload::install(
@@ -735,9 +638,6 @@ mod trace_fork_tests {
             core.clone(),
             Arc::new(tokio::sync::Notify::new()),
         );
-        // At capacity the prepare-time admission is rejected (the registry
-        // bound is pa-core's, covered by its bounded-admission tests); the
-        // unhooked prepared fork is that rejection's daemon-side shape.
         let mut forked = SessionFile::create(dir.path().to_string_lossy().as_ref(), None, 0);
         forked.set_path(session_dir.join("fork.jsonl"));
         forked.rewrite().unwrap();

@@ -1,23 +1,15 @@
-//! Orphan-process journal: the runtime journals every `bash()` process group
-//! under the kernel pid into the file named by
-//! `PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL`; the host reaps those
-//! groups when a killed/crashed kernel cannot run its own shutdown hook.
-
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-/// Environment variable naming the journal file.
 pub const ORPHAN_PROCESS_JOURNAL_ENV: &str = "PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveOrphanProcess {
     pub pid: i32,
     pub kernel_pid: Option<i32>,
-    /// Missing on identity-free records: old journalsthe POSIX group-scoped kill stays best-effort
-    /// safe.
     pub process_start_id: Option<String>,
 }
 
@@ -29,8 +21,6 @@ fn journal_path() -> Option<std::path::PathBuf> {
     Some(PathBuf::from(path))
 }
 
-/// Pid-reuse identity (`proc:<starttime>`), shared with pa-daemon through
-/// `pa_types::platform::process`.
 #[must_use]
 pub fn get_process_start_id(pid: i32) -> Option<String> {
     if pid <= 0 {
@@ -39,8 +29,6 @@ pub fn get_process_start_id(pid: i32) -> Option<String> {
     pa_types::platform::process::process_start_id(pid as u32)
 }
 
-/// Record a process as active/inactive in the journal. Best-effort: process
-/// tracking must never make a successfully spawned command fail.
 pub fn record_orphan_process_state(pid: i32, active: bool) {
     let Some(path) = journal_path() else {
         return;
@@ -79,7 +67,6 @@ pub fn record_orphan_process_state(pid: i32, active: bool) {
 }
 
 fn iso8601_now() -> String {
-    // RFC3339 UTC timestamp with second precision; the field is informational.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -89,7 +76,6 @@ fn iso8601_now() -> String {
 }
 
 fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    // Howard Hinnant's civil_from_days algorithm.
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (hh, mm, ss) = (
@@ -110,9 +96,6 @@ fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (year, m, d, hh, mm, ss)
 }
 
-/// Read the still-active orphan processes a journal recorded for one owner
-/// pid — the host reads its own pid; the supervisor reads a dead worker's.
-///
 /// # Errors
 ///
 /// Returns an error when the journal file cannot be read (a missing file is an empty record).
@@ -135,7 +118,6 @@ pub fn read_active_orphan_processes(
             continue;
         }
         let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
-            // A crash can truncate only the final append.
             continue;
         };
         let valid = record["version"] == 1
@@ -160,8 +142,6 @@ pub fn read_active_orphan_processes(
     Ok(out)
 }
 
-/// True when the record's pid identity still matches the live process, so
-/// killing it cannot hit a reused pid.
 #[must_use]
 pub fn is_orphan_process_identity_current(orphan: &ActiveOrphanProcess) -> bool {
     match &orphan.process_start_id {
@@ -172,21 +152,16 @@ pub fn is_orphan_process_identity_current(orphan: &ActiveOrphanProcess) -> bool 
 
 fn should_reap(orphan: &ActiveOrphanProcess) -> bool {
     match orphan.process_start_id {
-        // Identity-free records: POSIX keeps the best-effort kill.
         None => true,
         Some(_) => is_orphan_process_identity_current(orphan),
     }
 }
 
-/// Kill a journaled orphan: its process group first (`bash()` children are
-/// group-contained), then the bare pid.
 #[must_use]
 pub fn kill_orphan_process(pid: i32) -> bool {
     crate::platform::process::kill_process_group_or_pid(pid)
 }
 
-/// Kill still-active `bash()` children journaled by the given kernel pid;
-/// sibling kernels' records are untouched.
 pub fn reap_kernel_orphan_processes(kernel_pid: i32) {
     let Some(path) = journal_path() else {
         return;
@@ -210,11 +185,6 @@ pub fn reap_kernel_orphan_processes(kernel_pid: i32) {
     }
 }
 
-/// Kill the still-active `bash()` process groups a dead worker's kernels
-/// journaled, then clear the journal (TS `recoverUncertainWorkerOperations`'
-/// orphan sweep, owner-scoped to the worker's own pid). The journal is
-/// kept only when a kill failed and every record carried an identity, so
-/// the next recovery pass can safely retry.
 pub fn reap_worker_orphan_processes(path: &Path, worker_pid: i32) {
     if worker_pid <= 0 {
         return;
@@ -246,8 +216,7 @@ mod tests {
 
     #[test]
     fn process_start_id_reads_the_platform_ladder() {
-        // Linux answers from /proc (`proc:`); macOS/BSD answer
-        // `ps:<lstart>` - the same ladder TS `getProcessStartId` walks.
+        // Linux answers from /proc; macOS/BSD answer `ps:<lstart>`.
         let id = get_process_start_id(std::process::id() as i32);
         let id = id.expect("own pid must be readable");
         assert!(id.starts_with("proc:") || id.starts_with("ps:"));
@@ -259,11 +228,6 @@ mod tests {
         assert_eq!(civil_from_unix(1_700_000_000), (2023, 11, 14, 22, 13, 20));
     }
 
-    /// The worker reap's journal-clearing rule for the records a live-reap
-    /// e2e cannot stage: a dead pid journaled identity-free (the kill is
-    /// attempted; whether it fails or hits a reused pid, a blind retry is
-    /// unsafe, so the journal is spent) and the same pid journaled with a
-    /// stale identity (the start-id check never reaps a reused pid).
     #[test]
     fn worker_reap_spends_stale_and_identity_free_records() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -291,7 +255,6 @@ mod tests {
             "recordedAt": iso8601_now(),
         });
         for record in [identity_free, stale_identity] {
-            // Separate sweeps: the reader retains only the latest row per pid.
             std::fs::write(&path, format!("{record}\n")).expect("write journal");
             let active = read_active_orphan_processes(&path, owner).expect("read journal");
             assert_eq!(active.len(), 1);

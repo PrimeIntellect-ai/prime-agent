@@ -1,6 +1,3 @@
-//! The child half of the kitty-exit self-exec harness: the child-side
-//! dispatcher, the replay fixture, the interactive surface options, the
-//! mock supervisor, and the wire helpers.
 use super::*;
 
 pub(super) fn child_run(route: &str, socket: PathBuf) {
@@ -68,9 +65,6 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                 .expect("tokio runtime");
             runtime.block_on(async move {
                 let options = child_options(socket);
-                // The CLI composition's agents-view flow: the view opens,
-                // the row's selection hands the pane to the chat, and the
-                // chat's parity exit ends the whole app.
                 let view_options = AgentsViewOptions {
                     socket_path: options.socket_path.clone(),
                     cwd: options.cwd.clone(),
@@ -148,18 +142,12 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                 panic_after_frame: true,
                 ..Default::default()
             };
-            // The panic is the point: the unwind guard's restore is the
-            // route under test. The panic escapes into libtest, which
-            // fails the child test with exit 101 — the parent asserts
-            // the restore bytes on the stream either way.
             let _ = pa_tui::app::run_app(Box::new(stream), &options, Box::new(|_text| {}));
         }
         other => panic!("unknown route {other}"),
     }
 }
 
-/// A tiny replay transcript (the replay surface needs a live session
-/// stream): two turns, then End.
 fn replay_stream() -> pa_tui::session::JsonlSessionStream {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let path = dir.path().join("replay.jsonl");
@@ -225,14 +213,8 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// One attached session behind a mock supervisor socket (the
-/// kitty-release e2e's mock: every command answers; create/attach
-/// carry the shapes the surfaces need).
 pub(super) struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
-    /// The attach snapshot's message count: the force-quit route seeds a
-    /// transcript big enough to fill the pty (the exit flush stalls
-    /// mid-write, starving the progress feed the watchdog watches).
     seed_messages: usize,
 }
 
@@ -245,10 +227,6 @@ impl MockSupervisor {
     }
 
     pub(super) fn serve(self) {
-        // One thread per connection (the real daemon's shape): a
-        // handoff parks the view's roster connection for the flow's
-        // next run while the chat it opened dials its own, so the mock
-        // must serve both at once.
         let seed_messages = self.seed_messages;
         for stream in self.listener.incoming() {
             match stream {
@@ -343,8 +321,6 @@ impl MockSupervisor {
     }
 }
 
-/// One live roster entry (a running top-level session): the view's
-/// Running row Enter opens as an attach.
 fn live_roster_entry() -> Value {
     json!({
         "status": "running",

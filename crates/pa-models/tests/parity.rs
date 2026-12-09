@@ -1,8 +1,3 @@
-//! Parity verifier: parse the real catalog payload (a byte-faithful
-//! snapshot of `prime-agent-catalog` `models/catalog.v1.json`; refresh
-//! with `scripts/generate-catalog-fixture.py`) against the strict
-//! schema and transport pinning.
-
 use pa_models::pinning::{parse_provider_model_catalog, PinnedTemplates};
 use pa_models::schema::{parse_model_catalog, InvalidEntries};
 use pa_models::transports;
@@ -22,7 +17,6 @@ fn parses_the_real_payload_with_zero_failures() {
         parsed.models.iter().map(|m| m.provider.as_str()).collect();
     assert_eq!(parsed.models.len(), 1197, "the full catalog aggregate");
     assert_eq!(providers.len(), 31, "31 providers");
-    // No entry ever carries headers from catalog data.
     assert!(parsed.models.iter().all(|model| model.headers.is_none()));
     let skipped = parse_model_catalog(&fixture(), InvalidEntries::SkipInvalid).expect("skip mode");
     assert_eq!(skipped.models.len(), 1197, "no real entry is skipped");
@@ -46,8 +40,6 @@ fn every_real_entry_survives_transport_pinning() {
 
 #[test]
 fn passes_the_packer_gates() {
-    // The build lane's gate: >= 30 distinct (provider, api, baseUrl) tuples
-    // (scripts/release/bundle_catalog.py MIN_MODEL_TRANSPORT_TUPLES).
     let parsed = parse_model_catalog(&fixture(), InvalidEntries::Reject).unwrap();
     let tuples: std::collections::HashSet<(&str, &str, &str)> = parsed
         .models

@@ -1,8 +1,3 @@
-//! The update flow's graceful-stop driver (spec §5 `Stopping`, §9 budgets,
-//! invariant I3): workers stop by an acked request and then exiting,
-//! each within its budget; a miss ABANDONS the update — the supervisor
-//! returns to `Serving` — and no session is ever killed mid-run.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,35 +7,21 @@ use pa_types::daemon::UpdateTimeoutBudget;
 
 use crate::registry::ResidentWorker;
 
-/// TS `UPDATE_RESTART_WORKER_REQUEST_TIMEOUT_MS` parity: the per-worker cap
-/// for update RPCs, always bounded by the remaining prepare deadline at the call site.
 pub(crate) const WORKER_REQUEST_TIMEOUT_MS: u64 = 90_000;
 
-/// One worker's stop verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkerStopVerdict {
-    /// The worker acked the graceful stop and exited in budget.
     Stopped,
-    /// The worker never acked (or never exited) in budget: the update is
-    /// abandoned, the session keeps running untouched.
     Refused,
 }
 
-/// The supervisor's transport to its workers, abstracted so the stop
-/// budget logic is unit-testable against a fake worker that never acks.
-///
-/// Contract (spec §9 `Stopping`): `request_shutdown` is the acked request bounded by
-/// `worker_stop_ms`; a success means a flush before replying and gets `worker_stop_extension_ms`
-/// of exit wait; `wait_exit` true when gone by the deadline.
 pub(crate) trait WorkerStopTransport {
-    /// Send the acked graceful-stop request; `Err` on timeout, disconnect, or refusal.
     fn request_shutdown(
         &self,
         resident: &Arc<ResidentWorker>,
         timeout: Duration,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
-    /// Wait until the worker's process is gone or the timeout passes (`true` = exited).
     fn wait_exit(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -48,8 +29,6 @@ pub(crate) trait WorkerStopTransport {
     ) -> impl std::future::Future<Output = bool> + Send;
 }
 
-/// Stop every resident worker gracefully, concurrently, each within its own budget (spec §9: 30 s
-/// request budget, +30 s exit window); a miss abandons the update for that verdict (never a kill).
 pub(crate) async fn stop_workers_gracefully<T: WorkerStopTransport + Sync>(
     transport: &T,
     residents: &[Arc<ResidentWorker>],
@@ -78,8 +57,6 @@ async fn stop_one<T: WorkerStopTransport + Sync>(
     {
         return WorkerStopVerdict::Refused;
     }
-    // The ack means the flush already happened; the exit window is the
-    // spec's extension budget.
     let exit_budget = Duration::from_millis(budget.worker_stop_extension_ms);
     if transport.wait_exit(resident, exit_budget).await {
         WorkerStopVerdict::Stopped
@@ -95,9 +72,6 @@ mod tests {
     use super::*;
     use serde_json::Map;
 
-    /// A fake worker: `acks[i]` decides whether the shutdown request
-    /// succeeds; `exits[i]` whether the process exits in budget. The
-    /// observed budgets are recorded for the spec-table assertions.
     #[derive(Default)]
     struct FakeWorkers {
         acks: Mutex<Vec<bool>>,
@@ -141,8 +115,6 @@ mod tests {
     }
 
     fn resident(name: &str) -> Arc<ResidentWorker> {
-        // The stop driver only reads `worker_id`; a real descriptor is
-        // needed because `ResidentWorker::new` takes one.
         let descriptor = pa_types::daemon::DaemonWorkerDescriptor {
             version: 2,
             worker_id: name.to_string(),
@@ -197,8 +169,6 @@ mod tests {
             exits: Mutex::new(vec![true, false, false]),
             ..FakeWorkers::default()
         });
-        // The fake answers per call order; give each worker its own slot by
-        // driving one resident at a time through the shared driver.
         for (expected, ack, exit) in [
             (WorkerStopVerdict::Stopped, true, true),
             (WorkerStopVerdict::Refused, true, false),
@@ -221,7 +191,6 @@ mod tests {
                     Some(&30_000_000_000)
                 );
             } else {
-                // A refused request never gets an exit window.
                 assert_eq!(fake.exit_budgets_ns.lock().unwrap().len(), 0);
             }
         }
@@ -229,8 +198,6 @@ mod tests {
 
     #[tokio::test]
     async fn no_ack_means_no_kill_and_the_verdict_names_the_worker() {
-        // The spec's slice-3 verifier: a worker that never acks is Refused
-        // (the session keeps running — nothing signals or kills).
         let fake = Arc::new(FakeWorkers {
             acks: Mutex::new(vec![false]),
             exits: Mutex::new(vec![false]),
@@ -250,7 +217,6 @@ mod tests {
 
     #[test]
     fn ts_worker_request_timeout_parity() {
-        // TS `UPDATE_RESTART_WORKER_REQUEST_TIMEOUT_MS = 90_000`.
         assert_eq!(WORKER_REQUEST_TIMEOUT_MS, 90_000);
     }
 }

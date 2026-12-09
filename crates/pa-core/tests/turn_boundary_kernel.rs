@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier: the turn-boundary host-request contract (`model.info`, `compact.*`, `refine.*`) over a
-//! REAL kernel: one turn's `ipython` cell calls the `rlm.host_request` bridge directly; the raw
-//! handler responses are asserted, then the scheduled refinement reaches the boundary seam.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -23,9 +18,6 @@ use pa_core::session_engine::turn_boundary::PendingRefine;
 use pa_core::session_engine::PromptOptions;
 use serde_json::{json, Value};
 
-/// The kernel Python with prime-agent-runtime installed (the interpreter the
-/// TS product's kernel venv bootstraps). Skipped (with a note) on machines
-/// without a live install; `PA_CORE_KERNEL_PYTHON` points at an explicit one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -50,8 +42,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Scoped process-env overrides: applied on construction, restored on drop.
-/// This binary carries exactly one live-kernel test, so nothing races.
 struct EnvOverride {
     saved: Vec<(String, Option<String>)>,
 }
@@ -83,9 +73,6 @@ impl Drop for EnvOverride {
     }
 }
 
-/// The kernel cell: the raw host requests the `refine`/`compact` skill modules
-/// issue, recorded on disk for the verifier (and printed so the tool result
-/// carries the same proof into the session transcript).
 fn harness_cell(receipt_path: &Path) -> String {
     format!(
         "import json\nfrom rlm import host_request\npayload = {{}}\npayload[\"model_info\"] = await host_request(\"model.info\", {{}})\npayload[\"compact_status\"] = await host_request(\"compact.status\", {{}})\npayload[\"refine_status_before\"] = await host_request(\"refine.status\", {{}})\npayload[\"refine_run\"] = await host_request(\"refine.run\", {{\"instructions\": \"persist the kernel round-trip contract observation\", \"global\": True}})\npayload[\"refine_status_after\"] = await host_request(\"refine.status\", {{}})\npayload[\"compact_run\"] = await host_request(\"compact.run\", {{\"instructions\": \"keep the observation\"}})\nopen({receipt_path:?}, \"w\").write(json.dumps(payload))\nprint(\"HARNESS_CELL_OK\")",
@@ -103,7 +90,6 @@ fn scripted_model() -> pa_agent::types::Model {
     .expect("faux loop model")
 }
 
-/// The registry model `model.info` reports from: input modalities included.
 fn registry_model() -> pa_types::ai::Model {
     serde_json::from_value(json!({
         "id": "faux-1", "name": "Faux", "api": "test", "provider": "faux",
@@ -127,8 +113,6 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
     std::fs::create_dir_all(&cwd).expect("project dir");
     let receipt_path = dir.path().join("harness-receipt.json");
 
-    // Hermeticity: the kernel runs on the bootstrapped kernel venv, and no
-    // ambient agent state leaks in.
     let _env = EnvOverride::apply(&[
         (
             "PRIME_AGENT_KERNEL_PYTHON",
@@ -138,16 +122,11 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         ("PRIME_API_KEY", None),
     ]);
 
-    // A persisted session: the refine handlers register only for depth-0
-    // sessions with a local harness state dir (TS `_autoRefineAllowedForSession`).
     let mut session = SessionManager::in_memory(&cwd);
     session.materialize_session_file(Some(sessions_dir));
 
     let model = scripted_model();
     let provider = std::sync::Arc::new(ScriptedProvider::new(model.clone()));
-    // One turn: the model calls the kernel cell. Then the turn settles. The scripted provider
-    // reports zero usage, but `compact.status` anchors its estimate on the last assistant usage (TS
-    // `getContextUsage`), so the tool-call turn carries a real one: 120 tokens.
     let mut steps = tool_call_turn_steps(
         &model,
         Some("running the harness cell"),
@@ -244,7 +223,6 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
     let compact_status = &payload["compact_status"];
     assert_eq!(compact_status["scheduled"], false, "{payload}");
     assert_eq!(compact_status["context_window"], 200_000, "{payload}");
-    // The usage anchor (the faux turn's 120 tokens) with nothing trailing it.
     assert_eq!(compact_status["tokens"], 120, "{payload}");
     assert_eq!(compact_status["percent"], 0.06, "{payload}");
     assert_eq!(
@@ -268,8 +246,6 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         "session is too short to compact"
     );
 
-    // The cell output entered the session transcript (the model saw the
-    // same proof the receipt carries).
     let serialized = {
         let entries = engine.session.entries().await;
         serde_json::to_string(&entries).expect("entries json")
@@ -279,9 +255,6 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         "no kernel cell output in the session rows"
     );
 
-    // The scheduled refinement reached the turn-boundary seam: the runtime
-    // consumes exactly this request after the settled turn (the daemon
-    // worker's boundary pass; unit-tested at the registry level).
     assert_eq!(
         engine.turn_boundary.take_refine().await,
         Some(PendingRefine {

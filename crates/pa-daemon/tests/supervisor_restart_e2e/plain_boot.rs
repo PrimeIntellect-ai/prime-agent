@@ -1,10 +1,5 @@
-//! The plain-boot revival regression: only journal-busy workers revive
 use super::*;
 
-/// A plain supervisor boot revives only dead workers with durable busy
-/// evidence: the idle-at-exit session's journal settled to `busy: false`
-/// (`turn_end`); the busy-at-crash session is killed mid-turn with a
-/// `busy: true` record.
 #[test]
 fn plain_boot_revives_only_journal_busy_workers() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -55,8 +50,6 @@ fn plain_boot_revives_only_journal_busy_workers() {
     let done = client.read_response("p0");
     assert_eq!(done["success"], true, "idle turn failed: {done}");
 
-    // Session 1 dies busy-at-crash: the turn holds open through its 30s
-    // scripted delay, so the kill lands mid-turn on any runner pacing.
     let script_busy = dir.path().join("journal-busy.json");
     let busy_text = "still streaming ".repeat(40);
     std::fs::write(
@@ -103,15 +96,8 @@ fn plain_boot_revives_only_journal_busy_workers() {
     let (ack, busy_turn_lines) = client.read_response_and_lines("p1");
     assert_eq!(ack["success"], true, "busy prompt failed: {ack}");
     drop(busy_turn_lines);
-    // The busy-at-crash premise is DURABLE EVIDENCE, never stream pacing:
-    // wait for the recovery journal's admission `busy: true` record BEFORE
-    // the kill, or both workers read idle-at-exit and the only-busy-revives
-    // signal is lost.
     wait_for_busy_journal_evidence(&agent_dir, &socket, &busy_session);
 
-    // Kill the workers by the supervisor's live children, not the
-    // descriptor pids: a mid-test replacement can leave the descriptor
-    // stale, and a stale-pid kill would leave the real worker streaming.
     let supervisor_pid = daemon.child.id();
     let worker_pids = child_pids_of(supervisor_pid);
     assert_eq!(
@@ -183,9 +169,6 @@ fn plain_boot_revives_only_journal_busy_workers() {
         "only the busy-at-crash session came back"
     );
 
-    // The relaunched worker replays the restored queue's turn, so the
-    // shutdown's flush barrier rides out the scripted delay: the budgets
-    // below absorb the whole stop pass, never a fixed fast exit.
     let relaunched = load_worker_descriptor(&agent_dir, &socket, &busy_session);
     client2.send_command("sd", &json!({ "type": "shutdown" }));
     let shutdown = client2.read_response("sd");

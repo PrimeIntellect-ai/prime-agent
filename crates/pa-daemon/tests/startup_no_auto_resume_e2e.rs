@@ -1,7 +1,3 @@
-//! The no-auto-resume contract e2e: a daemon boot never creates a worker
-//! for a session the user did not ask for. A schedule fires only while its
-//! session is live; due heartbeats on not-running sessions stay DORMANT,
-//! surfaced by the heartbeat catalog instead of auto-firing.
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -39,9 +35,7 @@ impl Drop for Daemon {
     }
 }
 
-/// One always-200 SSE answer per request (a wrongly-booted session would
-/// turn against it).
-fn spawn_mock(answer: &'static str) -> PathBuf /* url */ {
+fn spawn_mock(answer: &'static str) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!(
         "http://127.0.0.1:{}/v1",
@@ -115,15 +109,10 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(socket)
         .arg("--agent-dir")
         .arg(agent_dir)
-        // A resumed worker has no create-config model: it falls back to the
-        // process pair (like the TS daemon's default session config).
         .env("PRIME_AGENT_MODEL_PROVIDER", "prime-inference")
         .env("PRIME_AGENT_MODEL", "mock-1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -255,15 +244,10 @@ fn messages(client: &mut Client, id: &str, active_session_id: &str) -> String {
     serde_json::to_string(&response["data"]).expect("messages json")
 }
 
-/// A TS-era session file (the entry shapes the TypeScript product
-/// writes). `state` is the durable lifecycle status TS leaves on the file
-/// ("active" = never archived, the shape the old ungated re-arm woke).
 fn write_ts_era_session(agent_dir: &Path, session_id: &str, name: &str, state: &str) -> PathBuf {
     let sessions = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
     let path = sessions.join(format!("{session_id}.jsonl"));
-    // A user resume restores this directory; keep the fixture independent of
-    // machine-specific paths such as /work.
     let cwd = agent_dir.join("project");
     std::fs::create_dir_all(&cwd).expect("project dir");
     let lines = json_lines(vec![
@@ -299,8 +283,6 @@ fn write_ts_era_session(agent_dir: &Path, session_id: &str, name: &str, state: &
     path
 }
 
-/// The session-artifacts `scheduled-jobs.json` store shape (TS
-/// `AgentCronJobStore::forSessionArtifacts`).
 fn write_scheduled_jobs(agent_dir: &Path, session_id: &str, jobs: &[Value]) {
     let partition = agent_dir.join("session-artifacts").join(session_id);
     std::fs::create_dir_all(&partition).expect("artifacts partition");
@@ -311,8 +293,6 @@ fn write_scheduled_jobs(agent_dir: &Path, session_id: &str, jobs: &[Value]) {
     .expect("write scheduled-jobs.json");
 }
 
-/// A due-looking scheduled job row: active, `nextRunAt` in the past (a
-/// stale heartbeat whose session has not run under any daemon for days).
 fn due_job(
     job_id: &str,
     source: &str,
@@ -373,8 +353,6 @@ fn write_models_json(agent_dir: &Path, url: &Path) {
     .expect("write models.json");
 }
 
-/// The positive half: once the USER resumes the session, its schedule
-/// arms and the due heartbeat fires through the live worker's scheduler.
 #[test]
 fn a_due_scheduled_job_never_boots_its_session_at_daemon_start() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -413,8 +391,6 @@ fn a_due_scheduled_job_never_boots_its_session_at_daemon_start() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // The old re-arm woke the session within a beat of the adoption
-    // settle; hold the window open so a regression boots and fails.
     std::thread::sleep(Duration::from_secs(2));
     let listed = client.listed_sessions("l1");
     assert!(
@@ -494,7 +470,6 @@ fn a_due_scheduled_job_never_boots_its_session_at_daemon_start() {
     daemon.wait_exit();
 }
 
-/// The archived-state file (a session TS stopped on purpose) stays down and out of the catalog.
 #[test]
 fn a_stale_ts_era_heartbeat_stays_dormant_across_daemon_restarts() {
     let dir = tempfile::TempDir::new().expect("temp dir");

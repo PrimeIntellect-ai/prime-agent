@@ -14,10 +14,6 @@ const IMAGE_PLACEHOLDER: &str = "Image reading is disabled.";
 pub(crate) const IMAGES_BLOCKED_MESSAGE: &str =
     "images are disabled by settings (images.blockImages); send text only, or set images.blockImages=false";
 
-/// Gate a stream fn the session hands to a run that does not use the
-/// session's `convert_to_llm` (the side question clones the parent
-/// transcript onto an agent with the default conversion): the request's
-/// messages pass through [`without_images`] while the block is set.
 pub(crate) fn gate_stream_fn(
     settings: crate::settings::SettingsManager,
     stream_fn: pa_agent::stream::StreamFn,
@@ -42,8 +38,6 @@ fn placeholder() -> TextContent {
     }
 }
 
-/// Replace every user and tool-result image with the placeholder text;
-/// consecutive placeholders collapse to one.
 pub(crate) fn without_images(messages: Vec<Message>) -> Vec<Message> {
     messages
         .into_iter()

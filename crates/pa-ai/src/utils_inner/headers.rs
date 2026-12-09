@@ -1,7 +1,4 @@
-//! Header helpers.
-
-/// Convert a header map into a plain record with lowercase keys.
-#[allow(dead_code)] // SDK header conversion for upcoming providers
+#[allow(dead_code)]
 pub fn headers_to_record(
     headers: &std::collections::HashMap<String, String>,
 ) -> std::collections::HashMap<String, String> {

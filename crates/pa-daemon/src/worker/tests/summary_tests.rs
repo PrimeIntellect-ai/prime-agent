@@ -1,4 +1,3 @@
-//! Worker summary/wire unit tests.
 use super::*;
 
 fn inputs() -> SummaryInputs {
@@ -157,20 +156,15 @@ fn summary_lifecycle_is_message_based() {
     let mut subagent = SessionCore::test_core(None, "/tmp".to_string());
     subagent.runtime_kind = "subagent".to_string();
     assert_eq!(session_summary(&subagent, inputs()).lifecycle, "live");
-    // The busy-flip roster delta fires before the store flushes the admitted
-    // prompt; a busy turn is live at that wire moment.
     let mut busy = SessionCore::test_core(None, "/tmp".to_string());
     busy.busy = true;
     busy.running_tool_calls.insert("call-1".to_string());
-    // `isRunningTools` is the streaming gate over the in-flight tool
-    // set.
     assert!(session_summary(&busy, inputs()).is_running_tools);
     busy.running_tool_calls.clear();
     assert!(!session_summary(&busy, inputs()).is_running_tools);
     busy.running_tool_calls.insert("call-1".to_string());
     busy.busy = false;
     assert!(!session_summary(&busy, inputs()).is_running_tools);
-    // The user bash state rides the summary as its own flag.
     assert_eq!(
         session_summary(
             &busy,
@@ -235,9 +229,6 @@ fn running_subagents_keep_an_idle_session_working() {
     );
 }
 
-/// The live row's `usage` is the whole-file own-usage fold the saved
-/// row publishes, including spend before the latest compaction and the
-/// compaction's own call.
 #[test]
 fn live_summary_usage_is_the_catalog_fold() {
     let dir = std::env::temp_dir().join(format!("pa-worker-usage-{}", uuid::Uuid::new_v4()));
@@ -292,7 +283,6 @@ fn live_summary_usage_is_the_catalog_fold() {
     );
     let core = SessionCore::test_core(Some(store), "/tmp".to_string());
     let summary = session_summary(&core, inputs());
-    // The live row equals the saved row, whole-object.
     let catalog = crate::session_store::read_session_info(&path)
         .unwrap()
         .usage
@@ -302,8 +292,6 @@ fn live_summary_usage_is_the_catalog_fold() {
         json!(catalog),
         "live and catalog rows agree"
     );
-    // The whole file's own spend: the pre-cut turn + the summarizer
-    // + the kept turn, tokens folded in.
     assert_eq!(
         json!(summary.usage),
         json!({ "inputTokens": 220, "outputTokens": 22, "cost": 1.75 })
@@ -311,7 +299,6 @@ fn live_summary_usage_is_the_catalog_fold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The live row bills the turn's own spend instead of reporting nothing.
 #[test]
 fn pathless_summary_usage_folds_the_in_memory_entries() {
     let mut store = crate::session_store::SessionFile::create("/tmp", None, 0);
@@ -338,9 +325,6 @@ fn pathless_summary_usage_folds_the_in_memory_entries() {
     );
 }
 
-/// #4: a resumed session's summary counts the tool calls its file already
-/// holds, so a revived child's `toolUseCount` never resets (TS counts a
-/// run-less child's assistant tool calls).
 #[tokio::test]
 async fn a_resumed_sessions_summary_counts_its_persisted_tool_calls() {
     let dir = std::env::temp_dir().join(format!("pa-worker-tools-{}", uuid::Uuid::new_v4()));
@@ -566,8 +550,6 @@ async fn get_state_reports_owed_background_completions_on_every_read() {
     let core = worker.core.lock().unwrap();
     assert_eq!(worker.outstanding_background_jobs_locked(&core), 1);
     drop(core);
-    // The zero case: the field is present with 0, so a dropped insertion
-    // fails this assertion instead of silently returning the old shape.
     worker.core.lock().unwrap().steering.clear();
     let idle = worker.dispatch("get_state", &json!({})).await;
     assert_eq!(

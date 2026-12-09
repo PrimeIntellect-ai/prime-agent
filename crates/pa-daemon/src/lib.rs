@@ -1,21 +1,11 @@
-//! Session supervisor, worker processes, and wire protocol for Prime Agent:
-//! the supervisor spawns one worker process per active session, supervises
-//! restarts with backoff, and routes clients; sessions persist as
-//! append-only JSONL in the same layout as the TS product.
-// Stack-resident futures by design on the daemon's hot paths; boxing the
-// call sites for a lint tick is a perf regression.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at OS boundaries
-// (pid/fd/time/size) where the values are bounded by the kernel.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// The fn-length threshold is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,

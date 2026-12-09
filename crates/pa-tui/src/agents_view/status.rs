@@ -1,6 +1,3 @@
-//! The status line's presentation: the text with its tone and lifetime. One hint row
-//! at the frame's bottom, cleared after [`STATUS_MESSAGE_DURATION_MS`](Self::DURATION)
-//! — the run loop holds the expiry deadline instead of a timer.
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,22 +21,17 @@ impl StatusTone {
 pub(super) struct Status {
     text: String,
     tone: StatusTone,
-    /// Stays up until the next keypress instead of expiring.
     sticky: bool,
-    /// The expiry instant while transient; `None` while sticky.
     expires: Option<std::time::Instant>,
 }
 
 impl Status {
     const DURATION: Duration = Duration::from_millis(4500);
 
-    /// The text with its whitespace collapsed (one line, never the message's own
-    /// breaks).
     fn collapse(text: &str) -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// The tone rule: the explicit tone wins, then the `Failed` prefix, else muted.
     fn default_tone(text: &str) -> StatusTone {
         if text.starts_with("Failed") {
             StatusTone::Error
@@ -88,7 +80,6 @@ impl Status {
         self.sticky
     }
 
-    /// The expiry instant while the window is still open at `now`.
     pub(super) fn expiry(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         self.expires.filter(|at| now < *at)
     }
@@ -107,13 +98,10 @@ impl super::AgentsViewMode {
         self.status.as_ref().map(Status::text)
     }
 
-    /// The armed expiry the loop wakes at (a sticky line arms none).
     pub(super) fn status_expiry(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         self.status.as_ref().and_then(|status| status.expiry(now))
     }
 
-    /// Clear the status once its window passed at `now` (a replaced line carries
-    /// its own new deadline); report whether the frame must repaint.
     pub(super) fn expire_status(&mut self, now: std::time::Instant) -> bool {
         let expired = self
             .status
@@ -125,7 +113,6 @@ impl super::AgentsViewMode {
         expired
     }
 
-    /// A sticky line clears on any keypress (the transient timer never covered it).
     pub(super) fn clear_sticky_status(&mut self) {
         if self.status.as_ref().is_some_and(Status::is_sticky) {
             self.status = None;

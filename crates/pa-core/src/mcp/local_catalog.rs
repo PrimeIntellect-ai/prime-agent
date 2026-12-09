@@ -1,29 +1,18 @@
-//! Local user-authored MCP service sources (`mcp-services.json`, ENG-6108): the loader is
-//! deliberately narrow (no execution, no network, no credential access) and a local file can never
-//! masquerade as trusted: provenance may only claim the `user` source, review status and
-//! `setup.readiness` cannot be self-asserted, and reserved-id collisions are refused.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::catalog_schema::{McpServiceEntry, ProvenanceSource, VerificationStatus};
 
-/// Maximum accepted local source file size.
 pub const MAX_LOCAL_CATALOG_BYTES: u64 = 256 * 1024;
-/// Maximum accepted entries per local source file.
 pub const MAX_LOCAL_CATALOG_ENTRIES: usize = 50;
-/// The local read chunk (bounds how far an oversized read can go).
 const READ_CHUNK: usize = 64 * 1024;
 
-/// Validated local entries in file order (ids unique and non-reserved).
 #[derive(Debug, Clone, Default)]
 pub struct LocalCatalogLoadResult {
     pub entries: Vec<McpServiceEntry>,
-    /// The path entries were loaded from; `None` when the file is absent.
     pub path: Option<PathBuf>,
 }
 
-/// Envelope of a local source file: `version` (exactly 1) and `entries`.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalCatalogFile {
@@ -31,11 +20,6 @@ struct LocalCatalogFile {
     entries: Vec<McpServiceEntry>,
 }
 
-/// Load and validate one local service source file. A missing file is not an error and yields zero
-/// entries.
-///
-/// `reserved` maps every id this installation already owns to its label; a local entry
-/// colliding with any of them is refused.
 pub fn load_local_service_catalog(
     path: &Path,
     reserved: &HashMap<String, String>,
@@ -43,16 +27,10 @@ pub fn load_local_service_catalog(
     if !path.exists() {
         return Ok(LocalCatalogLoadResult::default());
     }
-    let metadata = std::fs::metadata(path).map_err(|_| {
-        // Vanished between the existence check and stat: treat as absent —
-        // the caller re-resolves on the next refresh.
-        String::new()
-    });
+    let metadata = std::fs::metadata(path).map_err(|_| String::new());
     let Ok(metadata) = metadata else {
         return Ok(LocalCatalogLoadResult::default());
     };
-    // Only regular files (symlinks to regular files included): FIFOs,
-    // sockets and devices are refused so a special file never hangs the read.
     if !metadata.is_file() {
         return Err(format!(
             "Local service source {} is not a regular file; directories, FIFOs and devices are refused",
@@ -100,7 +78,6 @@ pub fn load_local_service_catalog(
                 "{at} ({id}): local entries need at least one provenance record with source \"user\""
             ));
         }
-        // Review status and legacy-builtin trust cannot be self-asserted.
         if entry.legacy_builtin {
             return Err(format!(
                 "{at} ({id}): local entries cannot claim legacyBuiltin; it is reserved for Prime built-ins"
@@ -136,8 +113,6 @@ pub fn load_local_service_catalog(
     })
 }
 
-/// Bounded read: chunked until the running total exceeds `max_bytes`, so at most
-/// `max_bytes` + one chunk is ever read before an oversized file is refused.
 fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let file = std::fs::File::open(path)

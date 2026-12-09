@@ -1,7 +1,3 @@
-//! The built-in subscription providers' OAuth integration: the stored `openai-codex`, `anthropic`,
-//! `github-copilot`, and `xai` credentials refresh at their token endpoints when they expire; every
-//! other provider serves its access token until expiry.
-
 use std::sync::Arc;
 
 use pa_ai::oauth::{
@@ -11,17 +7,11 @@ use pa_ai::oauth::{
 
 use crate::auth::types::{AuthCredential, AuthStorageData};
 
-/// The Codex Subscription provider id (a wire identifier; branding
-/// never renames a provider id).
 pub const OPENAI_CODEX_PROVIDER_ID: &str = "openai-codex";
-/// The Anthropic (Claude Pro/Max) subscription provider id.
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 pub const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
-/// The xAI (Grok) subscription provider id.
 pub const XAI_PROVIDER_ID: &str = "xai";
 
-/// The AI library's oauth registry as the auth storage's default
-/// integration.
 pub struct ProviderOAuth {
     http: Arc<dyn CodexHttp>,
     provider_http: Arc<dyn ProviderHttp>,
@@ -42,7 +32,6 @@ impl ProviderOAuth {
         }
     }
 
-    /// Fixed transports (tests and embedded hosts).
     pub fn with_transports(http: Arc<dyn CodexHttp>, provider_http: Arc<dyn ProviderHttp>) -> Self {
         ProviderOAuth {
             http,
@@ -50,7 +39,6 @@ impl ProviderOAuth {
         }
     }
 
-    /// A fixed Codex transport plus the production provider transport.
     pub fn with_http(http: Arc<dyn CodexHttp>) -> Self {
         ProviderOAuth {
             http,
@@ -58,8 +46,6 @@ impl ProviderOAuth {
         }
     }
 
-    /// Refresh one expired credential off the async runtime (the
-    /// `AuthStorage` seam is synchronous by contract).
     fn refresh_blocking(
         &self,
         provider_id: &str,
@@ -123,8 +109,6 @@ impl ProviderOAuth {
                         })
                     }
                     GITHUB_COPILOT_PROVIDER_ID => {
-                        // The stored GitHub token exchanges for a fresh Copilot token; the
-                        // enterprise domain rides the credential.
                         let credentials = runtime.block_on(refresh_github_copilot_token(
                             provider_http.as_ref(),
                             &refresh_token,
@@ -161,8 +145,6 @@ impl ProviderOAuth {
                             audience_mode: None,
                         })
                     }
-                    // The match arms cover the four subscription ids;
-                    // `refresh` never dispatches another.
                     _ => Err("no token refresh for this provider".to_string()),
                 }
             })
@@ -209,8 +191,6 @@ mod tests {
 
     use super::*;
 
-    /// A scripted Codex transport (url -> response); unknown urls fail
-    /// the request.
     struct ScriptedHttp(HashMap<String, CodexHttpResponse>);
 
     impl CodexHttp for ScriptedHttp {
@@ -227,8 +207,6 @@ mod tests {
         }
     }
 
-    /// A scripted provider transport (url -> response); unknown urls
-    /// fail the request.
     struct ScriptedProviderHttp(HashMap<String, ProviderHttpResponse>);
 
     impl ProviderHttp for ScriptedProviderHttp {
@@ -246,8 +224,6 @@ mod tests {
         }
     }
 
-    /// One fake access token carrying the account id (no signature
-    /// verified, like the TS decode).
     fn account_jwt(account_id: &str) -> String {
         use base64::Engine as _;
         let segment = |value: &serde_json::Value| {
@@ -279,7 +255,6 @@ mod tests {
         }
     }
 
-    /// One expired subscription credential for a provider id.
     fn expired_credential(provider_id: &str) -> AuthCredential {
         match provider_id {
             GITHUB_COPILOT_PROVIDER_ID => AuthCredential::Oauth {
@@ -311,7 +286,6 @@ mod tests {
         }
     }
 
-    /// The scripted endpoints for the four subscription refreshes.
     fn integrations() -> std::sync::Arc<ProviderOAuth> {
         let mut codex = HashMap::new();
         codex.insert(
@@ -446,8 +420,6 @@ mod tests {
         else {
             panic!("the stored credential is OAuth");
         };
-        // The GitHub token stays the refresh source; the enterprise
-        // domain rides the credential.
         assert_eq!(refresh.as_deref(), Some("gh-old"));
         assert_eq!(enterprise_url.as_deref(), Some("company.ghe.com"));
         assert!(expires > 1, "the fresh expiry landed");
@@ -474,7 +446,6 @@ mod tests {
 
     #[test]
     fn a_failed_refresh_keeps_the_stored_credential() {
-        // Nothing scripted: the refresh fails, the stored credential stays.
         let mut auth = crate::auth::AuthStorage::in_memory_without_env(
             &{
                 let mut data = crate::auth::types::AuthStorageData::default();

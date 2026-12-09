@@ -36,7 +36,6 @@ from bundle_catalog import DEFAULT_MODEL_CATALOG_URL, fail, fetch_catalog  # noq
 
 
 def parse_aggregate(text: str) -> list:
-    """The fixture contract: the real catalog payload, aggregate-shaped."""
     catalog = json.loads(text)
     models = catalog["models"]
     if catalog.get("schemaVersion") != 1 or not isinstance(models, list) or not models:

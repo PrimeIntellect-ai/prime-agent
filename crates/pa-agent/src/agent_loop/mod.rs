@@ -1,8 +1,3 @@
-//! The low-level agent loop.
-//!
-//! The loop works with [`types::AgentMessage`] throughout and converts to LLM-bound
-//! [`types::Message`] values only at the model call boundary.
-
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
@@ -12,20 +7,13 @@ use crate::types::{
     ShouldStopAfterTurnContext, ThinkingLevel, ToolExecutionMode,
 };
 
-/// Sink receiving the loop's events. The loop awaits every emission, so
-/// listeners see events strictly in order.
 pub type AgentEventSink =
     Arc<dyn Fn(AgentEvent) -> crate::BoxFut<'static, anyhow::Result<()>> + Send + Sync>;
 
-/// `convertToLlm`: converts `AgentMessage`s to LLM-compatible `Message`s
-/// before each call. Must not fail; a returned `Err` interrupts the loop like
-/// a `throw` in the TS reference.
 pub type ConvertToLlmFn = Arc<
     dyn Fn(Vec<AgentMessage>) -> crate::BoxFut<'static, anyhow::Result<Vec<Message>>> + Send + Sync,
 >;
 
-/// AgentMessage-level transform applied before `convert_to_llm` (context
-/// pruning, external injection).
 pub type TransformContextFn = Arc<
     dyn Fn(
             Vec<AgentMessage>,
@@ -68,7 +56,6 @@ pub type GetContinuationMessagesFn = Arc<
         + Sync,
 >;
 
-/// Return `{ block: true }` to prevent execution.
 pub type BeforeToolCallFn = Arc<
     dyn Fn(
             BeforeToolCallContext,
@@ -78,7 +65,6 @@ pub type BeforeToolCallFn = Arc<
         + Sync,
 >;
 
-/// Partial override of the executed tool result.
 pub type AfterToolCallFn = Arc<
     dyn Fn(
             AfterToolCallContext,
@@ -96,10 +82,7 @@ pub struct AgentLoopConfig {
     pub max_tokens: Option<u64>,
     pub reasoning: ThinkingLevel,
     pub session_id: Option<String>,
-    /// The requested provider transport; `None` leaves it to the provider.
     pub transport: Option<crate::types::Transport>,
-    /// The requested service tier rides the loop config into every stream
-    /// request; `None` until a host supplies one.
     pub service_tier: Option<crate::types::ServiceTier>,
     pub convert_to_llm: ConvertToLlmFn,
     pub transform_context: Option<TransformContextFn>,
@@ -111,16 +94,12 @@ pub struct AgentLoopConfig {
     pub get_follow_up_messages: Option<PollMessagesFn>,
     pub get_continuation_messages: Option<GetContinuationMessagesFn>,
     pub tool_execution: ToolExecutionMode,
-    /// Heartbeat cadence for in-flight tool calls (start-side trace
-    /// visibility for long calls); defaults to a 60s tick.
     pub tool_progress: crate::types::ToolProgressCadence,
     pub before_tool_call: Option<BeforeToolCallFn>,
     pub after_tool_call: Option<AfterToolCallFn>,
 }
 
 impl AgentLoopConfig {
-    /// Config with a pass-through `convert_to_llm` (keeps user/assistant/
-    /// toolResult messages, filters everything else) and no hooks.
     pub fn new(model: Model, convert_to_llm: ConvertToLlmFn) -> Self {
         AgentLoopConfig {
             model,

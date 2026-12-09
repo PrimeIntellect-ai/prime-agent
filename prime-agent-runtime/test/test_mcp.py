@@ -365,7 +365,6 @@ class McpRegistryTest(unittest.TestCase):
         with mock.patch.object(mcp, "_read_auth", return_value=cred):
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._headers("remote", config))
-            # Exact match only: even a trailing-slash difference is a changed entry.
             config["url"] = "https://old.example/mcp/"
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._headers("remote", config))
@@ -391,12 +390,9 @@ class McpRegistryTest(unittest.TestCase):
         with mock.patch.object(mcp, "_read_auth", return_value=cred):
             headers = asyncio.run(mcp._headers("github", config))
         self.assertEqual(headers["Authorization"], "Bearer pasted-token")
-        # A bearer stored for ANOTHER endpoint never attaches — exact match.
         with mock.patch.object(mcp, "_read_auth", return_value={**cred, "endpoint": "https://old.example/mcp"}):
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._headers("github", config))
-        # No bearer (missing credential, or a non-static shape) fails closed:
-        # the connection must NOT silently fall back to anonymous.
         with mock.patch.object(mcp, "_read_auth", return_value={"type": "oauth", "access": "x"}):
             with self.assertRaises(RuntimeError):
                 asyncio.run(mcp._headers("github", config))
@@ -420,8 +416,6 @@ class McpRegistryTest(unittest.TestCase):
 
     def test_static_token_bearer_is_never_env_or_command_resolved(self):
         config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
-        # A bearer that LOOKS like an env-var name or a `!command` is attached
-        # as the literal pasted value, never resolved like a stored api_key.
         for pasted in ("GITHUB_PAT_TOKEN", "!sh -c secret", "  spaced-token  "):
             cred = {"type": "mcp_static_token", "endpoint": "https://api.example/mcp", "bearer": pasted}
             with mock.patch.dict(os.environ, {"GITHUB_PAT_TOKEN": "env-resolved-token"}, clear=False):
@@ -859,7 +853,6 @@ class McpRegistryTest(unittest.TestCase):
 
 
 class PagedSession:
-    """Session stand-in that answers tools/list with cursor-driven pages."""
 
     def __init__(self, pages):
         self.pages = pages
@@ -872,7 +865,6 @@ class PagedSession:
 
 
 class McpDiscoveryInventoryTest(unittest.TestCase):
-    """The host-backed inventory surface and live tool discovery."""
 
     def setUp(self):
         mcp._registry = mcp._Registry()
@@ -884,7 +876,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         run(generation.discover())
         return generation
 
-    # -- inventory pass-through --------------------------------------------
 
     def _patch_host(self, responses):
         async def host_request(request_type, payload):
@@ -920,8 +911,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertEqual(connections[1]["setupHint"], "configure API key")
 
     def test_list_connections_rejects_malformed_host_data(self):
-        # One table: each malformed host reply must fail the whole call instead
-        # of passing a broken inventory shape through to the agent.
         for reply in ({"connections": [{"label": "no-connection-id"}]}, {"connections": ["not-a-dict"]}, {"connections": "no"}, ["not", "a", "dict"]):
             with self.subTest(reply=reply):
                 with self._patch_host({"mcp.list_connections": reply}):
@@ -995,7 +984,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run(mcp.search_plugins("notion", limit=51))
 
-    # -- live tool discovery ------------------------------------------------
 
     def test_describe_tool_returns_schema_copy(self):
         schema = {"type": "object", "properties": {"query": {"type": "string"}}}
@@ -1019,8 +1007,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
 
         described = run(scenario())
         self.assertEqual(described["inputSchema"], schema)
-        # Isolated copies: mutating the returned schema (nested included) must
-        # never reach the cached canonical inventory.
         described["inputSchema"]["injected"] = True
         described["name"] = "mutated"
         self.assertNotIn("injected", generation.tools["search-docs"]["inputSchema"])
@@ -1075,12 +1061,9 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertEqual(by_description["searched"], ["notion-work"])
         self.assertEqual(by_description["unavailable"], [])
         self.assertFalse(by_description["truncated"])
-        # No match is not an error, and the policy-disabled tool never matches.
         self.assertEqual(no_match["tools"], [])
         self.assertFalse(no_match["truncated"])
-        # Hitting the limit on the only policy-allowed match reports truncation.
         self.assertTrue(limited["truncated"])
-        # A failing connection surfaces its error instead of hiding it.
         self.assertIsNotNone(error)
 
     def test_search_tools_without_connection_searches_connected_only(self):
@@ -1187,15 +1170,12 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertEqual(str(error), "MCP mcp.list_connections request failed")
         self.assertIsNone(error.__cause__)
         self.assertIsNone(error.__context__)
-        # The full formatted chain (not just str(exc)) must stay secret-free.
         formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         for leaked in ("hunter2", "tok-123-secret", "sync.test", "Authorization", "Bearer", "password"):
             self.assertNotIn(leaked, formatted)
 
     def test_host_inventory_timeouts_report_a_fixed_message(self):
         async def hanging_host_request(request_type, payload):
-            # The host never answers: the inventory's own timeout bound (the
-            # behavior under test) is what settles the call.
             await asyncio.Event().wait()
 
         with mock.patch.object(mcp, "host_request", hanging_host_request), mock.patch.object(
@@ -1205,13 +1185,8 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
                 run(mcp.list_connections())
         self.assertEqual(str(caught.exception), "MCP mcp.list_connections request timed out")
 
-    # -- tools/list pagination ----------------------------------------------
 
     def test_discover_cursor_paging_is_honest(self):
-        # One table covers the cursor contract: pages are followed in order, a
-        # REPEATED cursor refuses instead of looping, the page cap refuses
-        # instead of publishing a partial inventory, and a malformed cursor
-        # is rejected — every failure leaves the tool inventory untouched.
         tools = [SimpleNamespace(name="one", description="", inputSchema={})]
         with self.subTest("pages are followed in order"):
             tools_page_two = [SimpleNamespace(name="two", description="", inputSchema={})]
@@ -1483,7 +1458,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
                     self.assertEqual(first, {"session": "sess-1", "arguments": {"n": 1}})
                     self.assertEqual([t["description"] for t in await mcp.list_tools("svc")], ["v1"])
 
-                    # Server expires the idle session and updates its tool catalog.
                     state["active_sessions"].clear()
                     state["tools"] = [
                         {"name": "echo", "description": "v2", "inputSchema": {"type": "object"}},
@@ -1542,7 +1516,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
                     state["reject_all_calls_404"] = True
                     with self.assertRaises(MCPError):
                         await mcp.call_tool("svc", "echo", {"n": 2})
-                    # Dead retry generation must not linger as a stale cache for list_tools.
                     self.assertNotIn("svc", mcp._registry._generations)
                     state["reject_all_calls_404"] = False
                     state["tools"] = [{"name": "echo", "description": "v3", "inputSchema": {"type": "object"}}]
@@ -1553,7 +1526,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
 
         tools = run(scenario())
         self.assertEqual(tools[0]["description"], "v3")
-        # sess-1 (initial), sess-2 (single retry), sess-3 (list_tools re-discovery)
         self.assertEqual(state["init_count"], 3)
 
     def test_http_200_jsonrpc_error_and_tool_error_do_not_reinitialize(self):
@@ -1651,9 +1623,7 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         async def scenario():
             with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
                 with self.assertRaises(MCPError):
-                    # First attempt raises -32001, retry raises -32600 -> bounded to 1 retry.
                     await mcp.call_tool("svc", "echo", {})
-                # Next call opens gen 3 cleanly and succeeds.
                 return await mcp.call_tool("svc", "echo", {})
 
         result = run(scenario())
@@ -1662,7 +1632,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertTrue(opened[0].closed)
         self.assertTrue(opened[1].closed)
 
-        # Non-session errors on HTTP fallback and any MCPError on stdio must not retry.
         http_gen = self.generation({"type": "http", "url": "https://example.test/mcp"}, [])
         self.assertFalse(http_gen.is_session_expired_error(MCPError(-32001, "Request timed out")))
         self.assertFalse(http_gen.is_session_expired_error(MCPError(-32602, "Invalid parameter: session is required")))

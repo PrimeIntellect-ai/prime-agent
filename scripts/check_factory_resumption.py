@@ -72,9 +72,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             reason = 'stop'
         else:
             self.server.parent_requests.append(body)
-            # The probe fires on its own prompt alone: a history scan would
-            # keep matching after the prompt entered the conversation and
-            # loop the tool call.
             last = body.get('messages', [])[-1:]
             notices_probe = any(m.get('role') == 'user'
                                 and 'FACTORY_PARENT_PROBE notices' in ''.join(texts(m.get('content')))
@@ -179,10 +176,6 @@ def observe(binary, root, observed):
             observed.setdefault('timed_out_snapshots', []).extend(snapshots)
             raise AssertionError('factory did not leave running after parent turn completed')
         def parent_notice(kind):
-            # Under default frequency-based `auto` routing, low-volume factory
-            # milestones deliver inline directly to the parent session; under
-            # pull mode they land as `<harness_notice kind="inbox">` wakes and
-            # wait in the durable inbox until read.
             notice = f'[factory-progress run:{run_id}] {kind}:'
             deadline = time.monotonic() + 120
             last_probe = 0.0

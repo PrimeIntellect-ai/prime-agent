@@ -1,4 +1,3 @@
-//! Synthetic-provider regressions for summary request controls and cancellation.
 use std::time::Duration;
 
 use pa_core::session_engine::branch_summarization::{
@@ -113,13 +112,6 @@ async fn summary_respects_mandatory_thinking() {
 
 #[tokio::test]
 async fn summary_clamps_output_budget_to_the_advertised_max_tokens() {
-    // Discussion #4104: the summary budget (`0.8 x reserveTokens`, e.g.
-    // 25 600 at the default 32 000 reserve) can exceed the routed model's
-    // advertised `maxTokens` (DeepSeek models advertise 8 192; the mock
-    // here 2 048). A request asking for more than the ceiling fails
-    // provider validation with a HarnessError, so the summary request
-    // clamps its budget to the model's advertised ceiling. A lower budget
-    // is never raised, and a model declaring no ceiling is unchanged.
     let (model, request, server) = mock_summary(Reply::Complete).await;
     let summary = complete_summary_call(
         &model,
@@ -140,7 +132,6 @@ async fn summary_clamps_output_budget_to_the_advertised_max_tokens() {
     );
     assert!(server.await.unwrap());
 
-    // A budget below the ceiling reaches the wire unchanged.
     let (model, request, server) = mock_summary(Reply::Complete).await;
     complete_summary_call(
         &model,
@@ -160,7 +151,6 @@ async fn summary_clamps_output_budget_to_the_advertised_max_tokens() {
     );
     assert!(server.await.unwrap());
 
-    // A model declaring no max output leaves the budget alone.
     let (mut model, request, server) = mock_summary(Reply::Complete).await;
     model.max_tokens = 0;
     complete_summary_call(

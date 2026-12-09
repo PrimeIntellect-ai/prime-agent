@@ -1,5 +1,3 @@
-//! The RLM ledger test battery: grammar, replay, tombstone, seed, display,
-//! and usage-bucket families.
 use super::*;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -12,7 +10,6 @@ fn ledger_for(dir: &Path) -> RlmSpawnLedger {
     RlmSpawnLedger::new(dir, &dir.join("sessions"), |_| {})
 }
 
-/// A ledger over an explicit agent dir and sessions dir (the artifact tree roots there).
 fn ledger_over(agent_dir: &Path, sessions_dir: &Path) -> RlmSpawnLedger {
     RlmSpawnLedger::new(agent_dir, sessions_dir, |_| {})
 }
@@ -117,7 +114,6 @@ fn spawn_rename_delete_replay_in_order() {
     let tombstones = ledger.edges(true).unwrap();
     assert_eq!(tombstones.len(), 1);
     assert_eq!(tombstones[0].deleted, Some(RlmLedgerDeleteReason::User));
-    // The stat guard serves the same replay until the file changes.
     assert_eq!(ledger.edges(true).unwrap(), tombstones);
 }
 
@@ -151,9 +147,6 @@ fn edge_is_live_reflects_tombstones_and_files() {
     assert!(!ledger.edge_is_live("sub-1", &child_path));
     fs::write(&parent, "{}").unwrap();
     assert!(ledger.edge_is_live("sub-1", &child_path));
-    // A completed delete tombstones the edge: no resurrection, and
-    // a different edge sharing the child id (a different child
-    // path) cannot keep the deleted edge live.
     let other_child = dir.join("other.jsonl");
     fs::write(&other_child, "{}").unwrap();
     let other_path = other_child.to_string_lossy().into_owned();
@@ -183,9 +176,6 @@ fn edge_is_live_reflects_tombstones_and_files() {
     assert!(!ledger.edge_is_live("sub-none", &child_path));
 }
 
-// File changes do not invalidate the ledger's stat-identity cache. A
-// canonical path recorded at spawn can later become a symlink, so the
-// replay index alone cannot establish that no live edge matches a path.
 #[cfg(unix)]
 #[test]
 fn edge_is_live_revalidates_paths_without_a_ledger_append() {
@@ -231,8 +221,6 @@ fn edge_is_live_revalidates_paths_without_a_ledger_append() {
     symlink(&target, &child).unwrap();
     assert_eq!(file_identity(&ledger.path).unwrap(), identity);
     assert!(Arc::ptr_eq(&cached, &ledger.replay_cached().unwrap()));
-    // The query now hits the target's tombstoned index entry, but the
-    // original live edge resolves to the same path and must still count.
     assert!(ledger.edge_is_live("sub-1", &child_path));
     assert!(ledger.edge_is_live("sub-1", &target_path));
 
@@ -242,7 +230,6 @@ fn edge_is_live_revalidates_paths_without_a_ledger_append() {
     symlink(&unindexed, &child).unwrap();
     assert_eq!(file_identity(&ledger.path).unwrap(), identity);
     assert!(Arc::ptr_eq(&cached, &ledger.replay_cached().unwrap()));
-    // This query misses the index entirely after the second retarget.
     assert!(ledger.edge_is_live("sub-1", &child_path));
     assert!(ledger.edge_is_live("sub-1", &unindexed.to_string_lossy()));
     assert!(!ledger.edge_is_live("sub-1", &target_path));
@@ -252,9 +239,6 @@ fn edge_is_live_revalidates_paths_without_a_ledger_append() {
     assert!(!ledger.edge_is_live("sub-1", &target_path));
 }
 
-/// A respawned child id: the tombstoned edge at the old path stays dead,
-/// the new path's edge is live, and a later respawn on the old path's key
-/// re-lives that edge in place (the fold keeps one edge per key).
 #[test]
 fn a_respawned_child_id_on_a_new_path_is_live_and_the_old_one_is_not() {
     let dir = temp_dir("respawn");
@@ -349,8 +333,6 @@ fn a_refine_edge_folds_into_the_spawn_tree_but_never_lists() {
     );
 }
 
-/// A recorded edge path whose file moved resolves through its durable session id, and the returned
-/// edge carries the resolved path; a session with no file anywhere stays dead.
 #[test]
 fn moved_edge_paths_resolve_through_the_session_id() {
     let agent_dir = temp_dir("agent");
@@ -358,8 +340,6 @@ fn moved_edge_paths_resolve_through_the_session_id() {
     fs::create_dir_all(&sessions_dir).unwrap();
     let ledger = ledger_over(&agent_dir, &sessions_dir);
 
-    // The parent moved: recorded under an old root, now resident in
-    // the artifacts tree; the child moved into the sessions dir.
     let recorded_parent = "/old-root/sessions/sess-p.jsonl";
     let recorded_child = "/old-root/session-artifacts/sess-p/sub-1/sess-c.jsonl";
     let live_parent = agent_dir
@@ -386,8 +366,6 @@ fn moved_edge_paths_resolve_through_the_session_id() {
 
     let edges = ledger.live_edges().unwrap();
     assert_eq!(edges.len(), 1, "{edges:?}");
-    // The resolved paths are canonicalized (the sessions dir the
-    // resolver anchors to is canonical).
     let canonical = |path: &Path| -> String {
         crate::lease::canonical_session_path(path)
             .to_string_lossy()
@@ -473,11 +451,6 @@ fn the_artifact_index_updates_after_a_new_partition() {
     );
 }
 
-/// The parent-scoped live read bounds the liveness work to the opened
-/// parent's own edges: foreign edges with missing endpoints never
-/// resolve (no per-edge stats, no artifacts-tree walk), while the own
-/// edges resolve - a moved child through its session id - and a
-/// tombstoned own child is skipped before any resolution.
 #[test]
 fn live_edges_of_parent_bounds_the_liveness_work() {
     let agent_dir = temp_dir("scoped");
@@ -618,10 +591,6 @@ fn a_parent_left_in_the_archive_dir_is_a_dead_endpoint_walked_once() {
     assert_eq!(replay::ARTIFACT_SCANS.with(std::cell::Cell::get), scans + 1);
 }
 
-/// A parent that moved (recorded path gone, same stem under the sessions
-/// dir) still lists its children through the scoped read; an edge whose
-/// recorded parent merely shares the opened file's stem but resolves to
-/// another live file is not the opened parent's.
 #[test]
 fn live_edges_of_parent_follows_a_moved_parent() {
     let agent_dir = temp_dir("scoped-moved");
@@ -725,7 +694,6 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
         refine_child: false,
     });
     assert!(depth_zero.is_err());
-    // A torn tail or bad line costs that record only; later appends still land.
     let path = ledger.ledger_path().to_path_buf();
     let mut content = fs::read_to_string(&path).unwrap();
     content.push_str("{\"v\":1,\"op\":\"spawn\"}\n{\"v\":1,\"op\":\"spa");
@@ -857,8 +825,6 @@ fn display_entry_file_is_owner_only() {
         created_at: 1,
     };
     assert!(write_rlm_subagent_display(&entry).unwrap());
-    // The TS display writer creates its temp 0o600; the rename carries
-    // that mode onto the visible file.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1042,8 +1008,6 @@ fn family_edges_recheck_symlink_targets_without_a_ledger_append() {
     );
     fs::remove_file(&first).unwrap();
     symlink(&second, &first).unwrap();
-    // The retargeted child resolves to its new file; its own children,
-    // recorded under the old path's id, stay in the family.
     assert_eq!(
         family_children(),
         vec![

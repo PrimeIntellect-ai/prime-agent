@@ -1,13 +1,4 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines).
 #![allow(clippy::large_futures, clippy::too_many_lines)]
-
-//! Verifier: typed factory outputs over a REAL kernel and the full
-//! session-engine tool path. A factory child (a session created with an
-//! output contract) emits a wrong value, gets the exact field back as a
-//! `FactoryEmitError` in the same turn, emits the fixed value, and the
-//! accepted outputs (with the file port copied) land beside its session
-//! file, where the parent's executor reads them. No model call: the
-//! `ScriptedProvider` answers from the pushed turns.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -19,9 +10,6 @@ use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
 use pa_core::session_engine::PromptOptions;
 use serde_json::json;
 
-/// The kernel Python with prime-agent-runtime installed (the interpreter the
-/// TS product's kernel venv bootstraps). Skipped (with a note) on machines
-/// without a live install; `PA_CORE_KERNEL_PYTHON` points at an explicit one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -103,7 +91,6 @@ fn scripted_model() -> pa_agent::types::Model {
     .expect("faux loop model")
 }
 
-/// The registry model `model.info` reports from: input modalities included.
 fn registry_model() -> pa_types::ai::Model {
     serde_json::from_value(json!({
         "id": "faux-1", "name": "Faux", "api": "test", "provider": "faux",
@@ -251,13 +238,6 @@ async fn a_child_fixes_a_rejected_emit_in_the_same_turn() {
     );
 }
 
-/// The daemon worker's child shape: the engine session stays non-persisted
-/// (`in_memory_in_session_dir` — the worker owns the durable file), and the
-/// session file reaches the engine only as `conversation_log_path`. The
-/// factory emit handlers must still register from that path: without the
-/// fallback a daemon-worker machine child's `factory.emit` is refused as
-/// unbound from its very first turn, and
-/// its outputs never land beside its session file.
 #[allow(clippy::await_holding_lock)] // the env lock must span the async kernel flow
 #[tokio::test]
 async fn a_daemon_worker_child_emits_from_its_conversation_log_path() {
@@ -280,9 +260,6 @@ async fn a_daemon_worker_child_emits_from_its_conversation_log_path() {
         ("PRIME_AGENT_CODING_AGENT_DIR", None),
         ("PRIME_API_KEY", None),
     ]);
-    // The worker owns the durable file; the engine session is in-memory in
-    // the same directory. No materialized session file: the in-memory
-    // manager reports none.
     let session_file = sessions_dir.join("child-session.jsonl");
     std::fs::write(&session_file, "{\"type\":\"session\"}\n").expect("session file");
     let mut session = SessionManager::in_memory_in_session_dir(&cwd, &sessions_dir);

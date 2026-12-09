@@ -1,7 +1,3 @@
-//! Transcript component rendering: status rows, the user-message block,
-//! assistant messages (text, thinking, and their error rows), and the
-//! working loader line. Tool-call cards live in `crate::tool_card`.
-
 mod geometry;
 pub(crate) use geometry::{assistant_row_count, user_block_row_count};
 
@@ -11,19 +7,14 @@ use crate::width::str_width;
 use crate::{Line, Span};
 use ratatui::style::Style;
 
-/// How much detail the conversation shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detail {
-    /// `overview`: thinking hidden, tool output and edit diffs collapsed.
     Overview,
-    /// `details`: thinking visible, edit diffs expanded, tool output collapsed.
     Details,
-    /// `all`: thinking visible, edit diffs and tool output expanded.
     All,
 }
 
 impl Detail {
-    /// The Ctrl+O cycle: overview -> details -> all -> overview.
     #[must_use]
     pub fn next(self) -> Self {
         match self {
@@ -48,7 +39,6 @@ impl Detail {
         !matches!(self, Detail::Overview)
     }
 
-    /// The stored wire name (TS `ChatDetail`): "overview" | "details" | "all".
     #[must_use]
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -58,8 +48,6 @@ impl Detail {
         }
     }
 
-    /// The level for a stored wire name: an unset or unknown value reads
-    /// as the `overview` startup level (operator ruling 2026-09-28).
     #[must_use]
     pub fn from_wire_name(name: &str) -> Self {
         match name {
@@ -70,9 +58,7 @@ impl Detail {
     }
 }
 
-/// One rendered chat component.
 #[derive(Debug, Clone, PartialEq)]
-/// The style tier of a status row.
 pub enum StatusKind {
     Info,
     Warning,
@@ -176,24 +162,15 @@ pub enum MessageBlock {
     Text(String),
 }
 
-/// The working loader (TS `Loader`): spinner + activity label, or a
-/// tool-owned working message while one is set (TS `workingMessage`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkingState {
     pub activity: &'static str,
-    /// A transient message owned by the running tool (set by the python-kernel
-    /// bootstrap): replaces the activity label and the token count until the tool clears it.
     pub message: Option<String>,
-    /// Streaming direction: `true` while tokens flow down.
     pub download: bool,
     pub tokens: u64,
-    /// Whole seconds since the loader started.
     pub elapsed_secs: u64,
 }
 
-/// The live abort row's text (TS `message_end`'s aborted arm): the retry
-/// count and the working-elapsed suffix ride the client, never the wire
-/// (the rebuild path keeps the stored "Operation aborted").
 #[must_use]
 pub fn live_abort_text(retry_attempt: u32, elapsed_secs: Option<u64>) -> String {
     let elapsed_suffix = elapsed_secs
@@ -231,8 +208,6 @@ pub fn format_working_elapsed(total_secs: u64) -> String {
 impl WorkingState {
     #[must_use]
     pub fn label(&self) -> String {
-        // A tool-provided working message owns the loader line: plain
-        // "<message> <elapsed>" (TS `getWorkingLoaderMessage`).
         if let Some(message) = &self.message {
             return format!("{message} {}", format_working_elapsed(self.elapsed_secs));
         }
@@ -253,14 +228,11 @@ impl WorkingState {
     }
 }
 
-/// Spinner frames.
 pub(crate) const LOADER_FRAMES: [&str; 10] = [
     "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}",
     "\u{2807}", "\u{280f}",
 ];
 
-/// The working pulse icon frames (250ms interval): the shared "still working"
-/// marker across the agents view, the subagent tray, and tool markers.
 pub const WORKING_ICON_FRAMES: [&str; 4] = ["\u{25c7}", "\u{25c8}", "\u{25c6}", "\u{25c8}"];
 
 #[must_use]
@@ -281,8 +253,6 @@ pub(crate) fn pad_to(line: Line, width: usize, base: Style) -> Line {
     out
 }
 
-/// Render a status text (TS `Text` with paddingX=1, paddingY=0): wrapped at
-/// `width - 2`, one leading margin column, padded to the full width.
 #[must_use]
 pub fn render_text_rows(text: &str, style: Style, width: usize) -> Vec<Line> {
     if text.trim().is_empty() {
@@ -293,8 +263,6 @@ pub fn render_text_rows(text: &str, style: Style, width: usize) -> Vec<Line> {
     let row_count = wrapped.len();
     let mut out = Vec::new();
     for (index, line) in wrapped.into_iter().enumerate() {
-        // The margin keeps the default foreground. Wrapped rows keep the ANSI state open
-        // through their trailing padding, so continuation rows pad with the row style.
         let mut row: Line = vec![Span::raw(" ")];
         let styled: Line = line
             .into_iter()
@@ -314,9 +282,6 @@ pub fn render_text_rows(text: &str, style: Style, width: usize) -> Vec<Line> {
     out
 }
 
-/// The user-message block (TS `UserMessageComponent`: Box(2,1) on `userMessageBg`,
-/// markdown inside colored `userMessageText`). Prompt-highlight tokens render
-/// in their own colors (TS masks them to same-width placeholders so markdown cannot eat them).
 #[must_use]
 pub fn render_user_block(
     text: &str,
@@ -329,7 +294,6 @@ pub fn render_user_block(
     render_user_block_with_style(text, theme, &md, width)
 }
 
-/// The view supplies its session cwd through Markdown style, keeping href resolution local.
 pub(crate) fn render_user_block_with_style(
     text: &str,
     theme: &Theme,
@@ -362,8 +326,6 @@ pub(crate) fn render_user_block_with_style(
         rows.push(pad_to(row, width, bg));
     }
     rows.push(blank);
-    // Zone markers: `A` on the first block row, `B`/`C` on the last (TS
-    // `UserMessageComponent.render`).
     if let Some(first) = rows.first_mut() {
         crate::osc133::mark_start(first);
     }
@@ -373,8 +335,6 @@ pub(crate) fn render_user_block_with_style(
     rows
 }
 
-/// One assistant message: a leading spacer when a visible body exists, markdown
-/// blocks separated by spacers, and a trailing spacer before its tool calls.
 pub fn render_assistant(
     message: &AssistantMessage,
     detail: Detail,
@@ -397,7 +357,6 @@ pub fn render_assistant(
     )
 }
 
-/// Render with the owning view's session-local Markdown context.
 pub(crate) fn render_assistant_with_style(
     message: &AssistantMessage,
     detail: Detail,
@@ -420,7 +379,6 @@ pub(crate) fn render_assistant_with_style(
             }
             MessageBlock::Thinking(text) => {
                 out.extend(render_thinking_block(text, theme, md, width, cache));
-                // Thinking adds spacing only when another visible block follows.
                 if index + 1 < visible_blocks.len() {
                     out.push(spacer());
                 }
@@ -429,8 +387,6 @@ pub(crate) fn render_assistant_with_style(
     }
     if let Some(error) = &message.error {
         out.push(spacer());
-        // TS `createErrorComponent`: an error whose text ends with the
-        // login-recovery suffix renders as one merged inline line.
         let merged = crate::error_summary::format_inline_login_recovery_message(error);
         out.extend(crate::error_summary::render_collapsible_error(
             merged.as_deref().unwrap_or(error),
@@ -444,8 +400,6 @@ pub(crate) fn render_assistant_with_style(
     if geometry::trailing_space(message, has_visible_content, preceded_by_tool_activity) {
         out.push(spacer());
     }
-    // Zone markers on message bodies without tool calls (TS `AssistantMessageComponent.render`:
-    // tool-call messages return unmarked).
     if !message.has_tool_calls {
         if let Some(first) = out.first_mut() {
             crate::osc133::mark_start(first);
@@ -457,8 +411,6 @@ pub(crate) fn render_assistant_with_style(
     out
 }
 
-/// Markdown rows with TS margins: rendered at `width - 2`, one leading margin
-/// column, padded to the full width.
 pub(crate) fn render_markdown_block(
     text: &str,
     md: &crate::markdown::MarkdownStyle,
@@ -479,7 +431,6 @@ pub(crate) fn render_markdown_block(
     out
 }
 
-/// The thinking block: markdown with every style collapsed to `dim`.
 fn render_thinking_block(
     text: &str,
     theme: &Theme,
@@ -498,17 +449,13 @@ fn render_thinking_block(
     );
     let mut out = Vec::new();
     for line in rendered {
-        // The markdown margin sits outside the styled content (default fg).
         let mut row: Line = vec![Span::raw(" ")];
         row.extend(line);
-        // TS pads with unstyled spaces after the row's closing reset (see
-        // render_markdown_block); padding never carries the dim content color.
         out.push(pad_to(row, width, Style::default()));
     }
     out
 }
 
-/// The working loader rows (TS `Loader.render`: `["", spinner + message]`).
 #[must_use]
 pub fn render_loader(
     working: &WorkingState,
@@ -523,30 +470,22 @@ pub fn render_loader(
     let mut row: Line = vec![Span::styled(" ".to_string(), Style::default())];
     row.push(Span::styled(spinner.to_string(), accent));
     if !message.is_empty() {
-        // The gap between the spinner and the label is unstyled: the plain space sits
-        // between the two colored runs, so the row resets to default fg there.
         row.push(Span::raw(" ".to_string()));
         row.push(Span::styled(message, muted));
     }
     vec![spacer(), pad_to(row, width, Style::default())]
 }
 
-/// An in-flight provider auto-retry (TS `retryLoader` + `CountdownTimer`):
-/// replaces the working loader until the retry loop settles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryState {
     pub attempt: u32,
     pub max_attempts: u32,
     pub ends_at: std::time::Instant,
-    /// The provider error that started this retry.
     pub error_message: String,
-    /// Why the retry started: a quick retry counts down; a provider
-    /// failover switch names the backup the turn re-routes to.
     pub reason: RetryStartReason,
 }
 
 impl RetryState {
-    /// Whole seconds left in the countdown (never negative).
     #[must_use]
     pub fn seconds_left(&self) -> u64 {
         self.ends_at
@@ -554,9 +493,6 @@ impl RetryState {
             .as_secs()
     }
 
-    /// The loader message for this retry. SANCTIONED DIVERGENCE from the TS
-    /// `auto_retry_start` rendering (operator ruling 2026-09-23): the quick-retry line
-    /// names the ERROR too, not just the attempt.
     fn message(&self) -> String {
         match &self.reason {
             RetryStartReason::Quick => format!(
@@ -574,8 +510,6 @@ impl RetryState {
     }
 }
 
-/// The retry loader rows (TS `auto_retry_start` rendering: muted spinner +
-/// the retry message).
 #[must_use]
 pub fn render_retry(retry: &RetryState, frame: usize, theme: &Theme, width: usize) -> Vec<Line> {
     let muted = theme.fg_style(ThemeColor::Muted);
@@ -583,8 +517,6 @@ pub fn render_retry(retry: &RetryState, frame: usize, theme: &Theme, width: usiz
     let message = retry.message();
     let mut row: Line = vec![Span::styled(" ".to_string(), Style::default())];
     row.push(Span::styled(spinner.to_string(), muted));
-    // The gap between the spinner and the label is unstyled (the TS
-    // `Loader` pen reset — see `render_loader`).
     row.push(Span::raw(" ".to_string()));
     row.push(Span::styled(message, muted));
     vec![spacer(), pad_to(row, width, Style::default())]

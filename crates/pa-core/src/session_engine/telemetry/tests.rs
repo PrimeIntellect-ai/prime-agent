@@ -1,6 +1,3 @@
-//! The telemetry unit battery: the scripted run state machine, the
-//! outcome/provider/model/error categories, and the session-end finalize
-//! surface.
 use std::time::Duration;
 
 use pa_agent::stream::AssistantMessageEvent;
@@ -12,10 +9,6 @@ use pa_telemetry::{MockSink, TelemetryClient, TelemetryClientConfig};
 
 use super::*;
 
-/// Tests that resolve the env-gated switch need the three override vars
-/// cleared (the Cargo test config sets `DO_NOT_TRACK`); restore after.
-/// The env is process-wide, so these tests (and the packages env tests)
-/// serialize through the shared env lock while they hold it.
 const TELEMETRY_ENV_VARS: [&str; 3] = ["DO_NOT_TRACK", "PI_OFFLINE", "PRIME_AGENT_TELEMETRY"];
 
 struct CleanTelemetryEnv {
@@ -25,8 +18,6 @@ struct CleanTelemetryEnv {
 
 impl Default for CleanTelemetryEnv {
     fn default() -> Self {
-        // Held first: the vars may not be touched while another env test
-        // runs.
         let env_lock = crate::packages::test_support::ENV_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -47,8 +38,6 @@ impl Default for CleanTelemetryEnv {
 
 impl Drop for CleanTelemetryEnv {
     fn drop(&mut self) {
-        // The manual drop runs before the field drops: the restore lands
-        // while the env lock is still held.
         for (var, value) in self.saved.drain(..) {
             match value {
                 Some(value) => std::env::set_var(var, value),
@@ -58,7 +47,6 @@ impl Drop for CleanTelemetryEnv {
     }
 }
 
-/// Controllable clock: tests move it between emits.
 #[derive(Clone, Default)]
 struct TestClock {
     millis: Arc<std::sync::atomic::AtomicU64>,
@@ -73,8 +61,6 @@ impl TestClock {
 
 fn client_for(mock: &std::sync::Arc<MockSink>) -> TelemetryClient {
     let mut config = TelemetryClientConfig::new("install-1");
-    // Flush per event so assertions see every tracked event without an
-    // explicit flush round-trip.
     config.batch_size = 1;
     config.flush_interval = Duration::from_mins(10);
     config.sinks = vec![mock.clone() as Arc<dyn pa_telemetry::TelemetrySink>];
@@ -88,8 +74,6 @@ struct Fixture {
     mock: std::sync::Arc<MockSink>,
 }
 
-/// A subscriber fed by scripted events — the state machine without a
-/// live agent (same `handle_event` call the subscription uses).
 fn fixture() -> Fixture {
     fixture_with_clock(TestClock::default())
 }
@@ -200,7 +184,6 @@ fn tool_execution_event(tool: &str, is_error: bool) -> (AgentEvent, AgentEvent) 
     )
 }
 
-/// Wait for the telemetry worker to drain tracked events, then read.
 async fn event_properties(
     mock: &MockSink,
     name: &str,
@@ -219,8 +202,6 @@ async fn event_properties(
         .collect()
 }
 
-/// TS "emits aggregate metrics without message or tool content": one run
-/// through the full event sequence, exact counters, and no content leak.
 #[tokio::test]
 async fn emits_aggregate_metrics_without_content() {
     let fixture = fixture();
@@ -252,8 +233,6 @@ async fn emits_aggregate_metrics_without_content() {
             messages: Vec::new(),
         },
     );
-    // Deferred finalize: AgentEnd alone must not seal the run yet (the
-    // post-run compaction window stays open).
     assert!(event_properties(&fixture.mock, "agent run completed")
         .await
         .is_empty());
@@ -291,7 +270,6 @@ async fn emits_aggregate_metrics_without_content() {
     assert_eq!(run["execution_mode"], serde_json::json!("interactive"));
     assert_eq!(run["schema_version"], serde_json::json!(2));
 
-    // Privacy: no private prompt/tool/assistant text anywhere.
     let all = serde_json::to_string(&fixture.mock.events()).unwrap();
     assert!(!all.contains("private"));
     assert!(!all.contains("session-1.jsonl"));
@@ -323,7 +301,6 @@ async fn post_run_compaction_counts_into_the_open_run() {
         .await
         .is_empty());
 
-    // The scheduled compaction drains between AgentEnd and the next run.
     let telemetry = SessionTelemetry::detached(
         fixture.client.clone(),
         fixture.state.clone(),
@@ -353,7 +330,6 @@ async fn compaction_between_runs_is_not_counted() {
         fixture.state.clone(),
         "interactive".to_string(),
     );
-    // No run finalized yet (one open, ended). Finalize it, then compact.
     emit(&fixture, AgentEvent::AgentStart);
     emit(
         &fixture,
@@ -453,8 +429,6 @@ fn provider_and_model_categories() {
     assert_eq!(model_category("my-finetune"), "custom");
 }
 
-/// Tool calls fold into the run: built-in tools by name, MCP and custom
-/// tools only as aggregates, and no raw tool name rides any event.
 #[tokio::test]
 async fn tool_calls_fold_into_run_aggregates() {
     let fixture = fixture();
@@ -547,8 +521,6 @@ async fn video_attachments_count_into_session_ended() {
     assert!(!all.contains("cHJpdmF0ZS12aWRlbw") && !all.contains("video/mp4"));
 }
 
-/// Skills, RLM child usage, MCP connector use, kernel boots, and feature
-/// outcomes count into `agent session ended` instead of their own events.
 #[tokio::test]
 async fn session_counters_ride_session_ended() {
     let fixture = fixture();
@@ -578,12 +550,7 @@ async fn session_counters_ride_session_ended() {
     assert_eq!(ended["feature_goal_completed_count"], serde_json::json!(1));
 }
 
-/// `build_client` reuses the installation id a TS install wrote to
-/// `telemetry.json` (one user across both products) and mirrors events to
-/// the local JSONL file under that id.
 #[tokio::test]
-// This test's delivery task reads the same process-wide env as the assertion.
-// The current-thread runtime's task never acquires this test-only mutex.
 #[allow(clippy::await_holding_lock)]
 async fn build_client_reuses_the_ts_installation_id_and_mirrors() {
     let _env_lock = crate::packages::test_support::ENV_MUTEX
@@ -603,8 +570,6 @@ async fn build_client_reuses_the_ts_installation_id_and_mirrors() {
     assert_eq!(client.install_id(), ts_id);
     client.track("agent started", base_properties("interactive"));
     client.flush().await.unwrap();
-    // The live switch gates every sink, the mirror included: the repo's
-    // cargo env (`DO_NOT_TRACK=1`) keeps it off under `cargo test`.
     let mirror = std::fs::read_to_string(agent_dir.join("telemetry.jsonl")).ok();
     if telemetry_switch(&settings).enabled() {
         let mirror = mirror.expect("the mirror recorded the event");
@@ -729,8 +694,6 @@ fn retry_start(telemetry: &SessionTelemetry, attempt: u32, delay_ms: u64, backup
     });
 }
 
-/// One model attempt inside the current run: the attempt's start, the
-/// model call, its end.
 fn attempt(fixture: &Fixture, message: AssistantMessage) {
     emit(fixture, AgentEvent::AgentStart);
     emit(fixture, AgentEvent::TurnStart);
@@ -744,10 +707,6 @@ fn attempt(fixture: &Fixture, message: AssistantMessage) {
     );
 }
 
-/// TS one-run-per-turn: a turn that retried twice and then succeeded is
-/// exactly one `agent run completed`, with `retry_count` 2, the success
-/// outcome of the final attempt, and the failed attempts folded into the
-/// error counters.
 #[tokio::test]
 async fn retries_fold_into_one_run_that_succeeds() {
     let fixture = fixture();
@@ -791,7 +750,6 @@ async fn retries_fold_into_one_run_that_succeeds() {
     assert_eq!(run["turn_count"], serde_json::json!(3));
     assert_eq!(run["model_error_count"], serde_json::json!(2));
     assert_eq!(run["error_rate_limit_count"], serde_json::json!(2));
-    // A recovered failure keeps the turn's cost.
     assert_eq!(run["usage_complete"], serde_json::json!(true));
     assert_eq!(run["estimated_cost_usd"], serde_json::json!(0.012));
     let ended = event_properties(&fixture.mock, "agent session ended").await;
@@ -799,14 +757,11 @@ async fn retries_fold_into_one_run_that_succeeds() {
     assert_eq!(ended[0]["successful_run_count"], serde_json::json!(1));
     assert_eq!(ended[0]["failed_run_count"], serde_json::json!(0));
     assert_eq!(ended[0]["retry_count"], serde_json::json!(2));
-    // The privacy contract: no raw provider text anywhere.
     let all = serde_json::to_string(&fixture.mock.events()).unwrap();
     assert!(!all.contains("API Error"));
     assert!(!all.contains("/home/user/secret"));
 }
 
-/// A turn whose retries are exhausted is one run with the error outcome
-/// of its final attempt.
 #[tokio::test]
 async fn exhausted_retries_are_one_failed_run() {
     let fixture = fixture();
@@ -849,8 +804,6 @@ async fn exhausted_retries_are_one_failed_run() {
     assert_eq!(ended[0]["run_count"], serde_json::json!(1));
 }
 
-/// A retry whose wait is cancelled closes its run: the next user turn is
-/// a run of its own, not a continuation of the abandoned retry.
 #[tokio::test]
 async fn a_cancelled_retry_never_absorbs_the_next_turn() {
     let fixture = fixture();
@@ -930,8 +883,6 @@ async fn run_completed_v2_enrichment() {
     assert_eq!(ended[0]["terminal_outcome"], serde_json::json!("success"));
 }
 
-/// The stream-gap timing: the largest quiet stretch between model
-/// events reports on the run's timing stage.
 #[tokio::test]
 async fn stream_gap_tracks_the_largest_quiet_stretch() {
     let fixture = fixture();
@@ -958,9 +909,6 @@ async fn stream_gap_tracks_the_largest_quiet_stretch() {
     assert_eq!(runs[0]["run_to_first_text_ms"], serde_json::json!(0));
 }
 
-/// The bot-found edges, pinned: the trigger lands on run completed (the catalog lists it),
-/// an aborted run's terminal outcome is the #2117 `cancelled`, a tool failure never touches
-/// the model-failure chain, and a retry give-up never double-counts the chain.
 #[tokio::test]
 async fn bot_edges_the_trigger_lands_and_terminal_outcome_maps() {
     let fixture = fixture();
@@ -989,10 +937,6 @@ async fn bot_edges_the_trigger_lands_and_terminal_outcome_maps() {
     assert_eq!(runs[0]["terminal_outcome"], serde_json::json!("cancelled"));
 }
 
-/// End to end through the real client and the real analytics sink to a
-/// local stub endpoint: a scripted interactive session (start, one run
-/// with a tool call, end) posts TS-shaped bodies, and every legacy event
-/// carries the full TS property set in the TS vocabulary.
 #[tokio::test]
 async fn legacy_events_reach_the_analytics_endpoint_in_the_ts_shape() {
     use std::io::{Read, Write};
@@ -1026,9 +970,6 @@ async fn legacy_events_reach_the_analytics_endpoint_in_the_ts_shape() {
                             serde_json::from_slice(&request[end + 4..end + 4 + length]).unwrap();
                         let accepted = body["events"].as_array().map_or(0, Vec::len);
                         let reply = format!("{{\"accepted\":{accepted}}}");
-                        // Hand the body over before answering: the flush
-                        // returns once the reply is read, and the test
-                        // collects right after it.
                         let _ = tx.send(body);
                         let _ = write!(
                             stream,
@@ -1198,7 +1139,6 @@ async fn legacy_events_reach_the_analytics_endpoint_in_the_ts_shape() {
     assert_eq!(run["properties"]["provider_category"], "openai");
     assert_eq!(run["properties"]["model_category"], "gpt");
     assert_eq!(run["properties"]["error_category"], serde_json::Value::Null);
-    // TS sums the session's tool calls from its runs (one call, counted once).
     let ended = events
         .iter()
         .find(|event| event["name"] == "agent session ended")
@@ -1211,10 +1151,6 @@ async fn legacy_events_reach_the_analytics_endpoint_in_the_ts_shape() {
     .unwrap();
 }
 
-/// A fixture whose recording seams consult a live switch the test flips:
-/// the same shape [`install_session_telemetry`] installs from the wiring
-/// (minus the write-path epoch tracking, which the production switch
-/// registers and the zero-event-flap test exercises separately).
 fn fixture_with_switch(telemetry_enabled: Arc<dyn Fn() -> bool + Send + Sync>) -> Fixture {
     let mock = std::sync::Arc::new(MockSink::new());
     let client = client_for(&mock);
@@ -1241,9 +1177,6 @@ fn fixture_with_switch(telemetry_enabled: Arc<dyn Fn() -> bool + Send + Sync>) -
     }
 }
 
-/// The TUI counters' rule, ported to the session surface: while telemetry
-/// is off nothing counts, so turning it on later never sends what
-/// happened while it was off.
 #[tokio::test]
 async fn off_period_session_counters_never_count() {
     let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1298,9 +1231,6 @@ async fn off_period_session_counters_never_count() {
     );
 }
 
-/// The run state machine stops recording while telemetry is off: a run
-/// that happened in the off period never reports, and a later enable
-/// sends only what the on period recorded.
 #[tokio::test]
 async fn off_period_run_facts_never_send() {
     let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1311,7 +1241,6 @@ async fn off_period_run_facts_never_send() {
     let fixture = fixture_with_switch(switch);
     let assistant = assistant_message();
 
-    // A whole run while off: start, a turn, a tool call, and its end.
     fixture.clock.set(1_000);
     emit(&fixture, AgentEvent::AgentStart);
     emit(&fixture, AgentEvent::TurnStart);
@@ -1328,7 +1257,6 @@ async fn off_period_run_facts_never_send() {
         },
     );
 
-    // On again: the next run records normally.
     on.store(true, std::sync::atomic::Ordering::Relaxed);
     fixture.clock.set(2_000);
     emit(&fixture, AgentEvent::AgentStart);
@@ -1353,8 +1281,6 @@ async fn off_period_run_facts_never_send() {
     );
     telemetry.end().await.unwrap();
 
-    // One run completed: the on-period run. The off-period run never
-    // existed, and its tool call never entered the session totals.
     let runs = event_properties(&fixture.mock, "agent run completed").await;
     assert_eq!(runs.len(), 1, "only the on-period run reports");
     assert_eq!(runs[0]["turn_count"], serde_json::json!(1));
@@ -1364,12 +1290,6 @@ async fn off_period_run_facts_never_send() {
     assert_eq!(ended["tool_call_count"], serde_json::json!(0));
 }
 
-/// The recording switch resolves live: a fresh invocation reads the
-/// settings as they are now, so the turn-boundary asks (and the
-/// client's flush gate) observe a mid-session opt-out or re-enable the
-/// moment it is saved. The events between boundaries deliberately use
-/// the boundary cache; this proves only the raw switch has no cache of
-/// its own.
 #[test]
 fn recording_switch_flips_immediately_with_the_settings() {
     let _env = CleanTelemetryEnv::default();
@@ -1380,20 +1300,13 @@ fn recording_switch_flips_immediately_with_the_settings() {
     let switch = telemetry_enabled_switch(dir.path(), &agent_dir);
     assert!((switch.enabled)(), "on in settings records");
 
-    // The off lands without a cache window: nothing the seams ask
-    // after the flip may still see the pre-flip answer.
     settings.set_telemetry_enabled(false).unwrap();
     assert!(!(switch.enabled)(), "the off applies immediately");
 
-    // The re-enable lands the same way.
     settings.set_telemetry_enabled(true).unwrap();
     assert!((switch.enabled)(), "the on applies immediately too");
 }
 
-/// The opt-out is the settings write itself: no telemetry state can
-/// block it. A squatted (unwritable) install-id state — which used to
-/// fail the command — never holds the disable hostage, and the opt-out
-/// never touches (or mints) the state file.
 #[test]
 fn a_disable_lands_even_when_the_telemetry_state_is_unusable() {
     let _env = CleanTelemetryEnv::default();
@@ -1401,8 +1314,6 @@ fn a_disable_lands_even_when_the_telemetry_state_is_unusable() {
     let agent_dir = dir.path().join("agent");
     let mut settings = crate::settings::SettingsManager::create(dir.path(), &agent_dir);
     settings.set_telemetry_enabled(true).unwrap();
-    // The state path is unusable: a directory squats it (no create or
-    // rename could ever land there, for any user).
     std::fs::create_dir_all(agent_dir.join("telemetry.json")).unwrap();
 
     super::set_telemetry_enabled_text(&mut settings, &agent_dir, false).unwrap();
@@ -1417,8 +1328,6 @@ fn a_disable_lands_even_when_the_telemetry_state_is_unusable() {
     );
 }
 
-/// Opting out never mints an identity: a fresh installation with no
-/// install-id state disables without creating `telemetry.json`.
 #[test]
 fn a_disable_on_a_fresh_install_never_mints_the_install_id() {
     let _env = CleanTelemetryEnv::default();
@@ -1439,9 +1348,6 @@ fn a_disable_on_a_fresh_install_never_mints_the_install_id() {
     );
 }
 
-/// A run active when telemetry goes off is severed, not merged: its
-/// `AgentEnd` and the next run's `AgentStart` happen in the off period,
-/// and the next on-period run starts clean with only its own facts.
 #[tokio::test]
 async fn a_run_active_when_telemetry_turns_off_is_severed_not_merged() {
     let on = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1452,7 +1358,6 @@ async fn a_run_active_when_telemetry_turns_off_is_severed_not_merged() {
     let fixture = fixture_with_switch(switch);
     let assistant = assistant_message();
 
-    // Run 1 starts while on: one turn, one tool call in flight.
     fixture.clock.set(1_000);
     emit(&fixture, AgentEvent::AgentStart);
     fixture.clock.set(1_050);
@@ -1462,8 +1367,6 @@ async fn a_run_active_when_telemetry_turns_off_is_severed_not_merged() {
     fixture.clock.set(1_100);
     emit(&fixture, message_end_event(assistant.clone()));
 
-    // Telemetry goes off: run 1's tool end, its end, and the next
-    // run's start all happen in the off period.
     on.store(false, std::sync::atomic::Ordering::Relaxed);
     fixture.clock.set(1_200);
     let (_tool_start2, tool_end) = tool_execution_event("bash", false);
@@ -1478,7 +1381,6 @@ async fn a_run_active_when_telemetry_turns_off_is_severed_not_merged() {
     fixture.clock.set(1_300);
     emit(&fixture, AgentEvent::AgentStart);
 
-    // Back on: the next run reports only its own window.
     on.store(true, std::sync::atomic::Ordering::Relaxed);
     fixture.clock.set(2_000);
     emit(&fixture, AgentEvent::AgentStart);

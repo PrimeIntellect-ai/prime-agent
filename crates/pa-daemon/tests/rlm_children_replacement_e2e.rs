@@ -1,20 +1,11 @@
-//! RLM children lifecycle on parent runtime replacement (the #237 flagged
-//! TS divergence): TS `teardownForReplacement` closes the parent-linked RLM
-//! children and the replacement session's roster starts empty;
-//! `rlm.create_session` root sessions are not parent-linked and survive.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -44,8 +35,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -56,14 +45,10 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: the ambient environment exports a real one.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -76,8 +61,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -249,7 +232,6 @@ fn await_receipt(receipt: &Path) -> String {
     }
 }
 
-/// The kernel cell: spawn one RLM child through the product `rlm.spawn` surface.
 fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import json, traceback\ntry:\n    handle = await rlm.spawn(\"run the lane task\", name=\"kid\")\n    open({receipt:?}, \"w\").write(json.dumps({{\"rlm_child_id\": handle.rlm_child_id}}))\n    print(handle.rlm_child_id)\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -258,8 +240,6 @@ fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// The kernel cell: the replacement session's `rlm.list_subagents()` roster,
-/// recorded verbatim.
 fn roster_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import inspect, traceback\ntry:\n    roster = rlm.list_subagents()\n    if inspect.isawaitable(roster):\n        roster = await roster\n    open({receipt:?}, \"w\").write(repr(roster))\n    print(repr(roster))\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -268,7 +248,6 @@ fn roster_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// The probe cell: the restarted parent's roster rows, then a send to the child.
 fn probe_cell(list_receipt: &Path, send_receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import inspect, json, traceback\ntry:\n    roster = rlm.list_subagents()\n    if inspect.isawaitable(roster):\n        roster = await roster\n    rows = [[s.rlm_child_id, s.status, s.active_session_id] for s in roster]\n    open({list:?}, \"w\").write(json.dumps(rows))\n    receipt = await agent_message.send(\"boot-ping\", receiver_role=\"child\", receiver_name=\"kid\")\n    open({send:?}, \"w\").write(json.dumps(receipt))\n    print(rows, receipt)\nexcept Exception:\n    open({error:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -278,8 +257,6 @@ fn probe_cell(list_receipt: &Path, send_receipt: &Path, error_receipt: &Path) ->
     )
 }
 
-/// The kernel cell that creates one depth-0 resident root session through
-/// the product `rlm.create_session` surface.
 fn create_session_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import json, traceback\ntry:\n    handle = await rlm.create_session(\"root session task\", name=\"rootkid\")\n    open({receipt:?}, \"w\").write(json.dumps({{\"name\": handle.name}}))\n    print(handle.name)\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -288,8 +265,6 @@ fn create_session_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// One held response keeps the child's task turn running while the
-/// replacement fires, so the close lands on a live child.
 fn write_child_script(dir: &Path) -> PathBuf {
     let script = dir.join("child.json");
     std::fs::write(
@@ -323,8 +298,6 @@ fn write_parent_script(dir: &Path, first_cell: &str, probe_cell: &str) -> PathBu
     script
 }
 
-/// The create's `childScript` harness seam makes every `rlm.spawn` child a
-/// scripted worker.
 fn create_parent(
     client: &mut Client,
     dir: &Path,
@@ -447,8 +420,6 @@ fn new_session_closes_the_spawned_child_and_empties_the_roster() {
         rows.is_empty(),
         "the replacement session's roster must start empty: {rows:?}"
     );
-    // TS `closeSessionOnce("replaced")` archives the child session: its
-    // session file records it.
     let child_session_file = {
         let child_dir = agent_dir
             .join("session-artifacts")
@@ -482,8 +453,6 @@ fn new_session_closes_the_spawned_child_and_empties_the_roster() {
     );
 }
 
-/// `rlm.create_session` root sessions are NOT parent-linked, so
-/// `closeChildSessions` never matches them.
 #[test]
 fn new_session_keeps_a_created_root_session_running() {
     let Some(kernel_python) = kernel_python() else {
@@ -563,8 +532,6 @@ fn new_session_keeps_a_created_root_session_running() {
     );
 }
 
-/// A daemon restart must not lose the parent's RLM children: the
-/// reattached parent lists its child again and messaging it wakes the child.
 #[test]
 fn a_daemon_restart_relists_and_wakes_the_parents_child() {
     restart_relists_child(0, "completed");
@@ -582,10 +549,6 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // The wake oracle reads the delivered message's text in the child's
-    // session file; the default inbox route delivers a short notice with
-    // the message in the durable inbox instead, so this suite pins the
-    // direct route (the inbox route is covered by `agent_inbox_e2e`).
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "agentInbox": { "enabled": false } }).to_string(),
@@ -685,9 +648,6 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
     }
 
     if delay_ms == 0 {
-        // The completed display precedes the child's terminal-notice
-        // follow-up. Drain that notice and its parent turn before closing
-        // the idle fixture; otherwise restart correctly revives owed work.
         client.send_command(
             "completed-child-quiescent",
             &json!({
@@ -749,7 +709,6 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
         "the probe cell failed: {}",
         std::fs::read_to_string(&probe_error).unwrap_or_default()
     );
-    // (a) relisted
     let rows: Value =
         serde_json::from_str(&await_receipt(&list_receipt)).expect("list receipt json");
     assert_eq!(
@@ -765,11 +724,8 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
         ]]),
         "the restarted parent must relist its ledger child with its persisted status"
     );
-    // (b) send receipt
     let _send: Value =
         serde_json::from_str(&await_receipt(&send_receipt)).expect("send receipt json");
-    // (c) wake oracle: a restarted child may first finish its recovered
-    // turn, so the message lands by the time the child drains to idle.
     client.send_command(
         "child-idle",
         &json!({ "type": "wait_for_idle", "activeSessionId": child_session_id }),
@@ -781,7 +737,6 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
         content.contains("boot-ping"),
         "the send never woke the child into its session file: {content}"
     );
-    // (d) child runtime
     client.send_command(
         "gs",
         &json!({ "type": "get_state", "activeSessionId": child_session_id }),

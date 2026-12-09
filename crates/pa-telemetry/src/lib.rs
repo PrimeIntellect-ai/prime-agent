@@ -1,12 +1,3 @@
-//! # pa-telemetry
-//!
-//! Modular telemetry over a primitive-only property schema: non-blocking
-//! [`TelemetryClient::track`], batched [`TelemetrySink`] delivery, and the
-//! pseudonymous installation identity.
-
-// Casts narrow values that are validated or structurally bounded (millisecond
-// durations, clamped property bounds, non-negative JSON numbers); guarded
-// conversions would add panic paths the bounds guarantee away.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -29,16 +20,10 @@ mod time;
 
 static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// Set the product version stamped on every event and on outgoing requests
-/// (`prime-agent/<version>`). The binary passes its runtime version: a
-/// release restamps the packaged manifest, not the compiled-in crate
-/// version. The first call wins.
 pub fn set_version(version: &str) {
     let _ = VERSION.set(version.to_string());
 }
 
-/// The product version: the one given to [`set_version`], else the
-/// compiled-in crate version.
 #[must_use]
 pub fn version() -> &'static str {
     VERSION
@@ -88,8 +73,6 @@ mod tests {
         config.enabled = Some(Arc::new(move || switch.load(Ordering::SeqCst)));
         let client = TelemetryClient::spawn(config).unwrap();
         client.track("while off", Properties::new());
-        // The worker takes the event while off; telemetry is turned back
-        // on before any delivery pass, and that event still never sends.
         tokio::time::sleep(Duration::from_millis(50)).await;
         on.store(true, Ordering::SeqCst);
         client.track("back on", Properties::new());

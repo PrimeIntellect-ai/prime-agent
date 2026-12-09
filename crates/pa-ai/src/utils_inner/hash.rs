@@ -1,6 +1,4 @@
-//! Short deterministic hash used for tool-call id normalization (must match TS output exactly).
-
-#[allow(dead_code)] // used by tool-call id normalization in upcoming providers
+#[allow(dead_code)]
 pub fn short_hash(input: &str) -> String {
     let mut h1: u32 = 0xdead_beef;
     let mut h2: u32 = 0x41c6_ce57;
@@ -35,7 +33,6 @@ mod tests {
 
     #[test]
     fn matches_ts_reference() {
-        // Derived from running shortHash in the TS reference implementation.
         assert_eq!(short_hash(""), "k4n83c7h0j2b");
         assert_eq!(short_hash("abc"), "y0biex7f9bbh");
         assert_eq!(short_hash("call_123|item_456"), "9b5zes1cwdux1");

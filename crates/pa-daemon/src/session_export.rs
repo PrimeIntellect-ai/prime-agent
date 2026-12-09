@@ -1,8 +1,3 @@
-//! Session export commands: the worker-side handlers for `export_html` and `export_jsonl`
-//! (TS `session.exportToHtml` / `exportToJsonl`). The HTML file is built by pa-core's
-//! exporter (the embedded template plus the session data); the JSONL export is the current
-//! branch re-chained into a linear file.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,8 +8,6 @@ use crate::engine::SessionEngine;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::SessionCore;
 
-/// The `export_*` command set: the engine (system prompt), the session store
-/// (entries), the settings dirs (theme resolution), the session cwd.
 pub(crate) struct ExportCommands {
     engine: Arc<dyn SessionEngine>,
     core: Arc<Mutex<SessionCore>>,
@@ -34,8 +27,6 @@ impl ExportCommands {
         }
     }
 
-    /// `export_html`: render the session to a standalone HTML file; the
-    /// response carries the written path (TS `{ path }`).
     pub(crate) async fn export_html(&self, payload: &Value) -> DaemonResponse {
         let output_path = payload
             .get("outputPath")
@@ -48,8 +39,6 @@ impl ExportCommands {
     }
 
     async fn export_html_impl(&self, output_path: Option<&str>) -> Result<String> {
-        // The store snapshot under the core lock: the std guard is not `Send`, so the
-        // engine reads below await outside the lock.
         let (header, entries, leaf_id, session_file, theme_name) = {
             let core = self.core.lock().unwrap();
             let store = core
@@ -62,8 +51,6 @@ impl ExportCommands {
             let header = serde_json::to_value(&store.header)?;
             let header = match header {
                 Value::Object(map) => {
-                    // The export's header is the `type: "session"` file line, not just
-                    // the typed struct.
                     let mut with_type = serde_json::Map::new();
                     with_type.insert("type".to_string(), Value::String("session".to_string()));
                     with_type.extend(map);
@@ -106,8 +93,6 @@ impl ExportCommands {
         )
     }
 
-    /// The session's configured theme name (TS `settingsManager.getTheme()`)
-    /// resolved against the session's cwd and the agent dir.
     fn resolved_theme_name(&self, core: &SessionCore) -> Result<Option<String>> {
         let cwd = if core.cwd.is_empty() {
             std::env::current_dir().unwrap_or_default()
@@ -118,8 +103,6 @@ impl ExportCommands {
         Ok(settings.get_theme().map(str::to_string))
     }
 
-    /// `export_jsonl`: the current branch re-chained linearly into a JSONL
-    /// file; the response carries the resolved path (TS `{ path }`).
     pub(crate) fn export_jsonl(&self, payload: &Value) -> DaemonResponse {
         let output_path = payload
             .get("outputPath")
@@ -137,8 +120,6 @@ impl ExportCommands {
             .store
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Session is still initializing"))?;
-        // A relative (or omitted) output path lands in the daemon process
-        // cwd, like the TS `resolve` default.
         let cwd = if core.cwd.is_empty() {
             std::env::current_dir().unwrap_or_default()
         } else {
@@ -170,8 +151,6 @@ impl ExportCommands {
             "cwd": core.cwd,
         });
         let mut lines = vec![serde_json::to_string(&header)?];
-        // The branch walks root-to-leaf; parent ids re-chain linearly so
-        // the exported file resumes as one straight session.
         let mut previous: Option<String> = None;
         for entry in store.branch() {
             let mut value = serde_json::to_value(entry)?;
@@ -191,18 +170,12 @@ impl ExportCommands {
     }
 }
 
-/// The export's custom-tool renderer: resolves a tool by name against the
-/// session's live registry. The Rust tool surface carries no render functions,
-/// so the export falls back to the template's generic tool rendering.
 pub(crate) struct ExportToolRenderer<'a> {
-    /// The session's live tool registry (TS `getToolDefinition` source).
     pub tools: &'a [std::sync::Arc<dyn pa_agent::types::AgentTool>],
 }
 
 impl pa_core::export_html::ToolHtmlRenderer for ExportToolRenderer<'_> {
     fn render_call(&self, _tool_call_id: &str, tool_name: &str, _args: &Value) -> Option<String> {
-        // Registry lookup first (TS `getToolDefinition`): an unregistered tool never
-        // renders; a registered one has no render function.
         self.tools.iter().find(|tool| tool.name() == tool_name)?;
         None
     }

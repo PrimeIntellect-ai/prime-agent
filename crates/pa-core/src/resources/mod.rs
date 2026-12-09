@@ -1,8 +1,3 @@
-//! Project context files (AGENTS.md/CLAUDE.md discovery) and the resource
-//! loader: skills, prompt templates, agents files, and system-prompt
-//! sources, resolved from configured packages, settings, auto-discovery,
-//! and bundled skills through the package manager. Theme loading lives in pa-tui.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +7,6 @@ use crate::skills::{
     PromptTemplate, Skill, SkillKind, SourceScope,
 };
 
-/// AGENTS.md-family candidates, in priority order.
 const CONTEXT_FILE_CANDIDATES: [&str; 4] = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,7 +28,6 @@ fn load_context_file_from_dir(dir: &Path) -> Option<ContextFile> {
     None
 }
 
-/// Load the global (agentDir) context file first, then the nearest-to-root ancestor chain of cwd.
 #[must_use]
 pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
     let mut context_files = Vec::new();
@@ -44,7 +37,6 @@ pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFi
         context_files.push(global);
     }
 
-    // Walk cwd upward, collecting context files; root-most first in output.
     let mut ancestors = Vec::new();
     let mut current = cwd.to_path_buf();
     loop {
@@ -66,7 +58,6 @@ pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFi
     context_files
 }
 
-// Session resource resolution (package-manager `resolve()`) feeds the loader below.
 pub(crate) mod resolution;
 mod skill_status;
 
@@ -81,7 +72,6 @@ use crate::settings::SettingsManager;
 pub struct LoadedResources {
     pub skills: Vec<Skill>,
     pub skill_diagnostics: Vec<ResourceDiagnostic>,
-    /// Every discovered skill and why it is or is not in the session.
     pub skill_statuses: Vec<SkillStatus>,
     pub prompts: Vec<PromptTemplate>,
     pub agents_files: Vec<ContextFile>,
@@ -89,17 +79,12 @@ pub struct LoadedResources {
     pub append_system_prompt: Vec<String>,
 }
 
-/// Resource loading options (the TS `DefaultResourceLoaderOptions` surface, minus the theme
-/// machinery).
 #[derive(Default)]
 pub struct ResourceLoaderOptions {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
-    /// Settings manager for package resolution; loaded from disk when `None`.
     pub settings: Option<SettingsManager>,
-    /// Built-in skills directory (default: the packaged layout).
     pub bundled_skills_dir: BundledSkillsDir,
-    /// Extra force-exclude patterns for built-in skills.
     pub extra_builtin_skill_overrides: Vec<String>,
     pub additional_skill_paths: Vec<String>,
     pub additional_prompt_paths: Vec<String>,
@@ -111,7 +96,6 @@ pub struct ResourceLoaderOptions {
 }
 
 impl ResourceLoaderOptions {
-    /// Options with just the working directories set.
     pub fn new(cwd: impl Into<PathBuf>, agent_dir: impl Into<PathBuf>) -> Self {
         Self {
             cwd: cwd.into(),
@@ -121,11 +105,6 @@ impl ResourceLoaderOptions {
     }
 }
 
-/// The user's MCP gating of session resources: `-<server>/SKILL.md`
-/// overrides for the built-in integrations the user is not logged into, the
-/// enabled persistent generic servers, and the manager that decided them.
-/// MCP execution is user/global only (TS `getGlobalMcpServers`), so only the
-/// global settings count. Reads the auth store under a blocking lock.
 #[must_use]
 pub fn mcp_gating(
     global_settings: &crate::settings::Settings,
@@ -145,10 +124,6 @@ pub fn mcp_gating(
     crate::mcp::McpManager::prompt_gating(user_servers, agent_dir)
 }
 
-/// Load all session resources: package-manager resolution (configured
-/// packages, settings arrays, auto-discovery, bundled skills) feeds the
-/// enabled skill and prompt paths.
-///
 /// # Errors
 ///
 /// Error when a configured package source cannot be parsed, installed, or refreshed.
@@ -161,8 +136,6 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
 
     let mut resources = LoadedResources::default();
 
-    // Skills: bundled skills, then CLI/additional paths, then resolved paths
-    // in precedence order; name collisions resolve first-wins in load order.
     let skills_result = if options.no_skills && resolution.skill_paths.is_empty() {
         crate::skills::LoadSkillsResult {
             skills: Vec::new(),
@@ -187,9 +160,6 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
                 skill.source_info = source_info;
             }
             if skill.source_info.scope == SourceScope::Project && skill.is_python() {
-                // Project files can supply pyproject.toml and Python modules.
-                // Keep the skill's markdown text, but do not offer or prepare
-                // executable code from a repository on session startup.
                 skill.kind = SkillKind::Markdown;
                 skill.python = None;
                 demoted.push(skill.file_path.clone());
@@ -198,7 +168,6 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
         })
         .collect();
     resources.skill_diagnostics = skills_result.diagnostics;
-    // Resolution-time warnings (e.g. missing bundled skills directory).
     resources
         .skill_diagnostics
         .extend(resolution.resolved.diagnostics.clone());
@@ -224,7 +193,6 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
         &options.agent_dir.join("settings.json"),
     );
 
-    // Prompt templates: CLI paths + resolved paths, then additional paths.
     let all_prompts = if options.no_prompt_templates && resolution.prompt_paths.is_empty() {
         Vec::new()
     } else {
@@ -255,19 +223,16 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
         }
     }
 
-    // Agents files (project context).
     if !options.no_context_files {
         resources.agents_files = load_project_context_files(&options.cwd, &options.agent_dir);
     }
 
-    // System prompt: explicit source or discovered file content.
     let system_source = options.system_prompt.clone().or_else(|| {
         discover_system_prompt_file(&options.cwd, &options.agent_dir)
             .map(|p| p.to_string_lossy().to_string())
     });
     resources.system_prompt = system_source.and_then(|source| resolve_prompt_input(&source));
 
-    // Append system prompt: explicit sources or discovered file.
     let append_sources: Vec<String> = if options.append_system_prompt.is_empty() {
         discover_append_system_prompt_file(&options.cwd, &options.agent_dir)
             .map(|path| path.to_string_lossy().to_string())
@@ -309,7 +274,6 @@ fn is_local_path(path: &str) -> bool {
         || trimmed.starts_with("https://"))
 }
 
-/// Later same-name templates win? No: TS dedupe keeps the FIRST of each name.
 fn dedupe_prompts(prompts: Vec<PromptTemplate>) -> Vec<PromptTemplate> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -321,7 +285,6 @@ fn dedupe_prompts(prompts: Vec<PromptTemplate>) -> Vec<PromptTemplate> {
     out
 }
 
-/// `cwd/{CONFIG_DIR_NAME}/SYSTEM.md` then agentDir/SYSTEM.md.
 #[must_use]
 pub fn discover_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
     let project = cwd.join(crate::settings::CONFIG_DIR_NAME).join("SYSTEM.md");
@@ -335,7 +298,6 @@ pub fn discover_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathB
     None
 }
 
-/// `cwd/{CONFIG_DIR_NAME}/APPEND_SYSTEM.md` then `agentDir/APPEND_SYSTEM.md`.
 #[must_use]
 pub fn discover_append_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
     let project = cwd
@@ -640,8 +602,6 @@ mod tests {
             .any(|d| matches!(d, ResourceDiagnostic::Collision { .. })));
     }
 
-    /// A skill directory: `SKILL.md` with `frontmatter`, plus a Python
-    /// package (pyproject named `project`) when given.
     fn write_skill_dir(dir: &Path, frontmatter: &str, project: Option<&str>) -> PathBuf {
         fs::create_dir_all(dir).unwrap();
         let skill_file = dir.join("SKILL.md");
@@ -671,10 +631,6 @@ mod tests {
         }
     }
 
-    /// Every state a discovered skill can be in, from one resolution: the
-    /// bundled skill wins its name over a project copy (which keeps the
-    /// bundled Python code importable), a project skill shadows a user one,
-    /// and settings, frontmatter, and project scope each explain the rest.
     #[test]
     fn skill_statuses_explain_every_discovered_skill() {
         let tmp = tempfile::tempdir().unwrap();
@@ -682,7 +638,6 @@ mod tests {
         let agent_dir = tmp.path().join("agent");
         let bundled = tmp.path().join("bundled");
         let cwd = tmp.path().join("proj");
-        // Stop ancestor `.agents/skills` discovery inside this temp workspace.
         fs::create_dir_all(cwd.join(".git")).unwrap();
         let project_skills = cwd.join(".prime/agent/skills");
         let user_skills = agent_dir.join("skills");
@@ -782,8 +737,6 @@ mod tests {
         );
     }
 
-    /// `"skills": ["-<name>"]` in the global settings disables exactly the
-    /// bundled skill, so the user's same-named Python skill loads instead.
     #[test]
     fn the_global_settings_line_lets_a_user_skill_replace_a_bundled_one() {
         let tmp = tempfile::tempdir().unwrap();

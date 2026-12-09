@@ -1,8 +1,3 @@
-//! RPC stdio mode: headless operation with JSON commands on stdin and JSON
-//! responses and events on stdout; one connection drives one live session,
-//! stdin close settles the running turn, SIGTERM/SIGHUP exit 143/129; the
-//! in-process transport answers daemon-only surfaces with daemon-mode errors.
-
 pub mod commands;
 pub mod model_commands;
 pub mod prompt_commands;
@@ -63,28 +58,21 @@ impl LineWriter {
         Self { tx, pending }
     }
 
-    /// Queue one frame (serializeJsonLine: LF-only framing).
     pub fn write(&self, frame: Value) {
         self.pending.fetch_add(1, Ordering::SeqCst);
         let _ = self.tx.send(frame);
     }
 
-    /// Wait until the writer task has written every queued frame (the EOF
-    /// path calls this before the exit).
     pub async fn drain(&self) {
         while self.pending.load(Ordering::SeqCst) > 0 {
             tokio::task::yield_now().await;
         }
     }
 
-    /// The signal-exit drain (SIGTERM/SIGHUP): the 143/129 exit codes
-    /// must fire even against a stalled reader, so the wait is bounded.
     pub async fn drain_bounded(&self) {
         self.drain_within(std::time::Duration::from_secs(2)).await;
     }
 
-    /// Wait until the writer task has written every queued frame, giving
-    /// up once `budget` elapses (a stalled reader never wedges the command).
     pub async fn drain_within(&self, budget: std::time::Duration) {
         let deadline = std::time::Instant::now() + budget;
         while self.pending.load(Ordering::SeqCst) > 0 {
@@ -96,8 +84,6 @@ impl LineWriter {
     }
 }
 
-/// The compaction paths' frame-flush budget: the handler waits for the `compaction_start` flush
-/// before the pre-summarizer CPU span; binds only against a reader that stopped draining its pipe.
 pub(crate) const COMPACT_FRAME_FLUSH_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(50);
 
@@ -106,24 +92,16 @@ const SIGTERM_EXIT: i32 = 143;
 #[cfg(unix)]
 const SIGHUP_EXIT: i32 = 129;
 
-/// The mode's exit path. The signal paths' bounded drains already waited on the writer task, so the
-/// exit never re-acquires the stdout lock (a stalled reader holds it inside the blocked write).
 #[cfg(unix)]
 fn exit_with(code: i32) -> ! {
     std::process::exit(code);
 }
 
-/// Windows delivers no SIGTERM/SIGHUP to a console-less process, so the
-/// stdin-close settle stays the only exit path.
+/// Windows delivers no SIGTERM/SIGHUP to a console-less process.
 #[cfg(not(unix))]
 fn spawn_signal_handlers(_session: &Arc<RpcSession>, _writer: LineWriter) {}
 
-/// The async entry: serve the RPC stdio mode until stdin closes or a
-/// signal exits. Returns the process exit code.
-///
 /// # Errors
-/// Returns an error when the tokio runtime cannot be built; the transport itself never errors out
-/// of the loop (protocol failures answer on stdout).
 pub async fn run_rpc_mode(options: RpcOptions) -> anyhow::Result<i32> {
     let writer = LineWriter::spawn();
     let initial_goal = options.engine.engine.goal_state().await;
@@ -147,12 +125,7 @@ pub async fn run_rpc_mode(options: RpcOptions) -> anyhow::Result<i32> {
         model_ops: Arc::new(tokio::sync::Mutex::new(())),
         session_ops: Arc::new(tokio::sync::Mutex::new(())),
     });
-    // The background-bash completion lane: each built engine's wake
-    // kicks the queued-work pump, so an idle session runs the
-    // completion row's turn.
     commands::serve_background_bash_wakes(&state);
-    // With no create command, the FIRST `get_available_models` would pay
-    // the whole awaited refresh chain; this spawn warms the caches early.
     tokio::spawn(async move {
         let auth = pa_core::auth::AuthStorage::create(&options.agent_dir);
         let mut registry =
@@ -163,8 +136,6 @@ pub async fn run_rpc_mode(options: RpcOptions) -> anyhow::Result<i32> {
     Ok(serve_stdin(state).await)
 }
 
-/// SIGTERM exits 143, SIGHUP 129 (unix; the TS mode handles exactly this
-/// pair): abort the running turn, settle it, dispose the kernel, drain the queued frames, exit.
 #[cfg(unix)]
 fn spawn_signal_handlers(session: &Arc<RpcSession>, writer: LineWriter) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -173,16 +144,9 @@ fn spawn_signal_handlers(session: &Arc<RpcSession>, writer: LineWriter) {
     tokio::spawn(async move {
         if let Ok(mut stream) = signal(SignalKind::terminate()) {
             stream.recv().await;
-            // Fire the shutdown broadcast FIRST: a replacement mid-settle
-            // aborts and refuses, so the exit never queues behind it.
             terminate_session.fire_shutdown();
-            // Serialize with any in-flight whole-session replacement:
-            // the handle read below sees the session that is live NOW.
             let _replacement = terminate_session.replacement_lease().await;
             let engine = terminate_session.handle().await.engine.clone();
-            // Retire the queued-input pumps BEFORE the abort (idempotent
-            // with the dispose's bump): no queued row starts a turn the
-            // exit would wait out.
             terminate_session.retire_pumps();
             engine.session.agent().abort();
             terminate_session.dispose().await;
@@ -195,17 +159,9 @@ fn spawn_signal_handlers(session: &Arc<RpcSession>, writer: LineWriter) {
     tokio::spawn(async move {
         if let Ok(mut stream) = signal(SignalKind::hangup()) {
             stream.recv().await;
-            // Fire the shutdown broadcast FIRST (the settle racing this
-            // exit aborts and refuses).
             hangup_session.fire_shutdown();
-            // Serialize with any in-flight replacement (the lease holds
-            // until the exit): the abort and the dispose target the
-            // session that is live NOW.
             let _replacement = hangup_session.replacement_lease().await;
             let engine = hangup_session.handle().await.engine.clone();
-            // Retire the queued-input pumps BEFORE the abort (idempotent
-            // with the dispose's bump): no queued row starts a turn the
-            // exit would wait out.
             hangup_session.retire_pumps();
             engine.session.agent().abort();
             hangup_session.dispose().await;
@@ -215,13 +171,8 @@ fn spawn_signal_handlers(session: &Arc<RpcSession>, writer: LineWriter) {
     });
 }
 
-/// The stdin loop: parse every line, dispatch commands concurrently
-/// (prompts serialize on the stdin-order chain), and settle on EOF.
 async fn serve_stdin(state: Arc<commands::RpcState>) -> i32 {
-    // Prompt commands chain on their stdin-order predecessor: execution
-    // and response order follow the read order.
     let mut prompt_tail: Option<tokio::sync::oneshot::Receiver<()>> = None;
-    // The in-flight handlers EOF waits for (TS `pendingInputHandlers`).
     let mut pending = tokio::task::JoinSet::new();
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut line = String::new();
@@ -254,11 +205,7 @@ async fn serve_stdin(state: Arc<commands::RpcState>) -> i32 {
             }
         }
     }
-    // stdin closed: settle the in-flight handlers, wait the session
-    // idle, dispose, drain the queued frames, exit 0.
     while pending.join_next().await.is_some() {}
-    // Serialize with any in-flight queued-input pump before the settle
-    // (dispose retires the pumps; the lane ensures none is mid-delivery).
     {
         let _pump = state.queue_pump.lock().await;
         state.session.dispose().await;
@@ -267,8 +214,6 @@ async fn serve_stdin(state: Arc<commands::RpcState>) -> i32 {
     0
 }
 
-/// One command's dispatch: prompts run on the stdin-order chain and
-/// buffer connection events until their response is written; every other command runs unlocked.
 async fn dispatch_one(state: Arc<commands::RpcState>, command: RpcCommand) {
     if command.command != "prompt" {
         let response = commands::handle_command(&state, command).await;
@@ -277,8 +222,6 @@ async fn dispatch_one(state: Arc<commands::RpcState>, command: RpcCommand) {
     }
     state.session.set_prompt_response_pending(true).await;
     let response = commands::handle_command(&state, command).await;
-    // The response writes while the buffer stays armed; the flush then
-    // disarms and emits them in arrival order.
     state.writer.write(response);
     state.session.flush_connection_events().await;
 }

@@ -1,9 +1,3 @@
-//! Supervisor `send_message` arm: resolve the source and target workers,
-//! refuse self-targeting, then route `worker_deliver_message` to the
-//! target with sender info from the source session (agent origin) or the
-//! sending client (CLI origin); a non-resident target is woken from the
-//! saved-session catalog.
-
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -15,13 +9,9 @@ use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::registry::ResidentWorker;
 use crate::supervisor::{RosterFamilySeedOwner, Supervisor};
 
-/// Worker round-trip budget for the sender-summary read and the delivery
-/// route (TS `WORKER_REQUEST_TIMEOUT_MS`).
 pub(crate) const WORKER_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 impl Supervisor {
-    /// `send_message`: route to the target worker as `worker_deliver_message`;
-    /// an unknown target wakes the saved session before the TS error.
     pub(crate) async fn handle_send_message(
         self: &Arc<Self>,
         command_id: &str,
@@ -39,8 +29,6 @@ impl Supervisor {
             return response_failure(Some(command_id), "send_message", "invalid command", None);
         };
         let fail = |error: String| response_failure(Some(command_id), "send_message", &error, None);
-        // Source first, like the TS supervisor: an unknown source answers
-        // with the same unknown-session error as an unknown target.
         let source = match from_active_session_id {
             Some(source) => match self.registry.resolve(source).await {
                 Ok(resident) => Some(resident),
@@ -48,15 +36,10 @@ impl Supervisor {
             },
             None => None,
         };
-        // The source summary, once read (the wake reads it for its scope;
-        // the sender endpoint reuses it).
         let mut source_summary: Option<Value> = None;
         let target = match self.registry.resolve(target_active_session_id).await {
             Ok(resident) => resident,
             Err(error) => {
-                // The wake scope needs the source summary (its cwd filters
-                // the catalog's local pass); a woken target is never the
-                // source, so the read precedes the self-target guard.
                 let wake_source = match &source {
                     Some(source) => match self.source_worker_summary(source).await {
                         Ok(summary) => Some((Arc::clone(source), summary)),
@@ -97,8 +80,6 @@ impl Supervisor {
         }
         let sender = match &source {
             Some(source) => {
-                // The wake already read the summary for its scope; every
-                // other path reads it here.
                 let summary = match source_summary.take() {
                     Some(summary) => summary,
                     None => match self.source_worker_summary(source).await {
@@ -108,8 +89,6 @@ impl Supervisor {
                 };
                 sender_endpoint_from_summary(&summary, client_id)
             }
-            // CLI origin: the TS worker attributes client-sent messages to
-            // the client id (`createAgentSessionMessageSender`).
             None => json!({ "clientId": client_id }),
         };
         let delivery = DaemonWorkerCommand::WorkerDeliverMessage {
@@ -146,9 +125,6 @@ impl Supervisor {
         }
     }
 
-    /// The send source's live session summary (`get_state`), strict: the
-    /// read's error fails the send (the roster's `worker_summary` downgrades
-    /// instead).
     async fn source_worker_summary(&self, resident: &Arc<ResidentWorker>) -> Result<Value> {
         let state = self
             .route_command_typed(
@@ -172,9 +148,6 @@ impl Supervisor {
             .ok_or_else(|| anyhow!("source session state unavailable"))
     }
 
-    /// Wake the saved session an unknown target selector names: catalog-resolve
-    /// the selector, reuse a resident worker that already hosts the file, or
-    /// spawn one over it.
     pub(crate) async fn wake_saved_target(
         self: &Arc<Self>,
         resolve_error: &anyhow::Error,
@@ -186,8 +159,6 @@ impl Supervisor {
         if !rendered.starts_with("Unknown active session:") {
             return WakeOutcome::Failed(rendered);
         }
-        // The catalog scope: the source session's cwd and session dir when
-        // agent-origin, the supervisor's defaults otherwise.
         let cwd = source
             .and_then(|(_, summary)| summary.get("cwd"))
             .and_then(Value::as_str)
@@ -218,7 +189,6 @@ impl Supervisor {
                 Err(error) => return WakeOutcome::Failed(error.to_string()),
             },
         };
-        // The catalog scans and an archive restore's copy are blocking file I/O.
         let archive_dir = self.options.agent_dir.join("sessions-archive");
         let catalog_selector = selector.to_string();
         let resolved = tokio::task::spawn_blocking(move || {
@@ -232,9 +202,6 @@ impl Supervisor {
         .await;
         let info = match resolved {
             Ok(Ok(Some(info))) => info,
-            // The saved-session catalog misses RLM children (they persist in
-            // the parent's session-artifacts tree); the spawn ledger still
-            // tracks them, so a child selector falls back to its live edges.
             Ok(Ok(None)) => {
                 return match self.wake_ledger_child(selector, telemetry_disabled).await {
                     Some(outcome) => outcome,
@@ -245,16 +212,9 @@ impl Supervisor {
             Err(error) => return WakeOutcome::Failed(format!("the saved-session lookup: {error}")),
         };
         let session_path = info.path.to_string_lossy().to_string();
-        // Reuse before spawning (TS `createOrReuseWorker`): a resident
-        // worker already hosting the file serves the wake.
         if let Some(resident) = self.registry.find_by_session_file(&session_path).await {
             return WakeOutcome::Woken(resident);
         }
-        // The wake create: one worker over the saved file (the headless
-        // resume path), carrying the session's own cwd. The persisted
-        // header depth rides `config.rlmDepth`, the key launch_worker
-        // copies into the DURABLE create command's rest where the
-        // passivation fence reads it.
         let create = DaemonCommand::Create {
             id: None,
             session_path: Some(session_path.clone()),
@@ -262,8 +222,6 @@ impl Supervisor {
             no_session: None,
             name: None,
             config: Some(json!({ "cwd": info.cwd, "rlmDepth": info.rlm_depth })),
-            // The opt-out rides only from a user's own request (an attaching
-            // client's); an agent-origin wake inherits the daemon default.
             telemetry_disabled,
             runtime_metadata: None,
             lifecycle: None,
@@ -271,8 +229,6 @@ impl Supervisor {
             launch_env: None,
             rest: Map::default(),
         };
-        // The caller's route budget bounds the WAIT, not the launch (dropping
-        // the future skipped the cleanup): the launch detaches, runs to completion.
         let launch = tokio::spawn({
             let supervisor = Arc::clone(self);
             let create = create;
@@ -293,8 +249,6 @@ impl Supervisor {
                 WakeOutcome::Woken(resident)
             }
             Ok(Ok(Err(error))) => {
-                // The check-and-launch race: the rival wins the session lease —
-                // join its resident instead of failing.
                 if let Some(resident) = self.registry.find_by_session_file(&session_path).await {
                     return WakeOutcome::Woken(resident);
                 }
@@ -316,15 +270,6 @@ impl Supervisor {
 }
 
 impl Supervisor {
-    /// The deferred ledger fallback for the `send_message` wake: resolve
-    /// a selector the saved-session catalog missed against the spawn
-    /// ledger's live child edges (the child id, the child's session-id
-    /// file stem, or the child's name), then wake one worker over the
-    /// child's session file - the daemon-default ledger the spawn
-    /// admission appends to (TS `rlmSpawnLedger()`). `None` keeps the
-    /// caller's unknown-session error; `Some(Failed)` carries the wake's
-    /// own error (an ambiguous selector outranks the miss, like the
-    /// catalog's).
     async fn wake_ledger_child(
         self: &Arc<Self>,
         selector: &str,
@@ -357,8 +302,6 @@ impl Supervisor {
         }
     }
 
-    /// Spawn one worker over a ledger child's session file, with the same
-    /// concurrent-wake protections as the saved-session wake.
     ///
     /// The fresh create replays the child's durable identity: the ledger
     /// edge's `decisionChild` flag (a dropped flag revives a decision
@@ -382,7 +325,6 @@ impl Supervisor {
                     || ("/".to_string(), edge.depth),
                     |info| (info.cwd, info.rlm_depth),
                 );
-        // Reuse before spawning: a concurrent revival may already host the file.
         if let Some(resident) = self.registry.find_by_session_file(session_file).await {
             return WakeOutcome::Woken(resident);
         }
@@ -410,11 +352,6 @@ impl Supervisor {
             continue_recent: Some(false),
             no_session: None,
             name: None,
-            // The child identity rides `config.rlmDepth` +
-            // `runtime_metadata.rlmChildId` — the keys launch_worker copies
-            // into the DURABLE create command's rest, which the passivation
-            // fence reads; without them the revived child's fence sees a
-            // root and never re-passivates.
             config: Some(config),
             telemetry_disabled,
             runtime_metadata: Some(runtime_metadata),
@@ -423,9 +360,6 @@ impl Supervisor {
             launch_env: None,
             rest: Map::default(),
         };
-        // The launch is DETACHED and bounded only by the caller's wait:
-        // dropping the future at the budget skipped launch_worker's own
-        // cleanup and left a half-registered resident.
         let launch = tokio::spawn({
             let supervisor = Arc::clone(self);
             let create = create;
@@ -446,8 +380,6 @@ impl Supervisor {
                 WakeOutcome::Woken(resident)
             }
             Ok(Ok(Err(error))) => {
-                // The check-and-launch race: the rival wins the lease — join
-                // its resident instead of failing.
                 if let Some(resident) = self.registry.find_by_session_file(session_file).await {
                     return WakeOutcome::Woken(resident);
                 }
@@ -468,8 +400,6 @@ impl Supervisor {
     }
 }
 
-/// Whether a ledger child edge answers a wake selector: by its recorded
-/// name, its RLM child id, or its persisted session id (the file stem).
 fn ledger_edge_matches(edge: &crate::rlm_ledger::RlmLedgerEdge, selector: &str) -> bool {
     edge.name == selector
         || edge.child_id == selector
@@ -478,8 +408,6 @@ fn ledger_edge_matches(edge: &crate::rlm_ledger::RlmLedgerEdge, selector: &str) 
             .is_some_and(|stem| stem == selector)
 }
 
-/// Sender endpoint for an agent-origin message: the source session's live
-/// summary.
 fn sender_endpoint_from_summary(summary: &Value, client_id: &str) -> Value {
     let mut sender = json!({
         "activeSessionId": summary
@@ -499,8 +427,6 @@ fn sender_endpoint_from_summary(summary: &Value, client_id: &str) -> Value {
             sender["sessionName"] = json!(name);
         }
     }
-    // The durable parent edge rides the supervisor-routed endpoint too, so
-    // the receiving session can label the delivery by its TRUE relationship.
     for field in [
         "parentActiveSessionId",
         "parentSessionId",
@@ -517,14 +443,9 @@ fn sender_endpoint_from_summary(summary: &Value, client_id: &str) -> Value {
     sender
 }
 
-/// The wake outcome for an unknown `send_message` target.
 pub(crate) enum WakeOutcome {
-    /// The saved session was woken (or reused); the resident serves it.
     Woken(Arc<ResidentWorker>),
-    /// No saved session matched: the caller answers with the TS
-    /// unknown-session error.
     Unknown,
-    /// The wake itself failed; the error is final.
     Failed(String),
 }
 

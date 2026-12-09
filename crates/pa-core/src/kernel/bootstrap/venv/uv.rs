@@ -1,5 +1,3 @@
-//! The uv discovery concern: the PATH/PATHEXT executable search and the `ensure_uv` resolution.
-
 use super::{anyhow, home_dir, Path, PathBuf};
 use std::ffi::OsStr;
 
@@ -10,16 +8,11 @@ const UV_INSTALL_COMMAND: &str =
 const UV_INSTALL_COMMAND: &str = "curl -LsSf https://astral.sh/uv/install.sh | sh";
 
 fn find_executable(name: &str, path_value: &OsStr, project: Option<&Path>) -> Option<PathBuf> {
-    // The bare name on Unix; PATHEXT extension candidates on Windows
-    // (TS `findExecutable` -> `windowsExecutableCandidates`).
     #[cfg(windows)]
     let candidates = windows_executable_candidates(name, std::env::var("PATHEXT").ok().as_deref());
     #[cfg(not(windows))]
     let candidates = vec![name.to_string()];
     for dir in std::env::split_paths(path_value) {
-        // Relative or repository-contained PATH entries can select a
-        // checked-in executable before any user action. An ancestor is safe
-        // when the selected binary itself stays outside the project.
         if !crate::kernel::python_env::safe_executable_path(&dir, project) {
             continue;
         }
@@ -36,13 +29,10 @@ fn find_executable(name: &str, path_value: &OsStr, project: Option<&Path>) -> Op
     None
 }
 
-/// The extension order `windowsExecutableCandidates` uses when `PATHEXT`
-/// yields nothing usable.
 #[cfg(any(windows, test))]
 const WINDOWS_PATHEXT_DEFAULT: [&str; 4] = [".COM", ".EXE", ".BAT", ".CMD"];
 
-/// The bare name followed by the supported PATHEXT extensions, in `PATHEXT` order, else the TS
-/// default order. A name that already ends in a default extension is never suffixed again.
+// The bare name plus the PATHEXT extensions in `PATHEXT` order (a name already ending in a default extension is never suffixed again).
 #[cfg(any(windows, test))]
 pub(super) fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<String> {
     let extensions = pathext
@@ -87,8 +77,6 @@ fn is_executable(path: &Path) -> bool {
     crate::platform::perms::is_executable(path)
 }
 
-/// Find `uv` on PATH or at `~/.local/bin/uv` (`uv.exe` on Windows). Returns `Err` with install
-/// guidance when missing: the Rust binary never auto-installs.
 pub(crate) fn ensure_uv(project: Option<&Path>) -> anyhow::Result<String> {
     if let Some(from_path) =
         std::env::var_os("PATH").and_then(|path| find_executable("uv", &path, project))

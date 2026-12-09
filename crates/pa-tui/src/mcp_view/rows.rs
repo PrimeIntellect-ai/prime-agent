@@ -1,17 +1,7 @@
-//! The `/mcp` view's row model: the two row classes the daemon's
-//! `get_mcp_connections` response carries — the service-catalog cards
-//! (TS `McpPluginView`) and the api-key credential rows (the stored keys
-//! the view manages alongside the connections) — with their shared
-//! render/search projection (the label line, the trailing status, the
-//! detail copy, the Enter action hint, and the search-band fields).
-
 use serde_json::Value;
 
 use crate::theme::ThemeColor;
 
-/// One service-catalog card (the daemon's resolved `services` array; TS
-/// `McpPluginView`): a catalog service or a user-declared server with its
-/// honestly-computed connection state.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct McpServiceRow {
     pub service_id: String,
@@ -22,8 +12,6 @@ pub(super) struct McpServiceRow {
     pub uses_oauth: bool,
     pub source: String,
     pub connection_ids: Vec<String>,
-    /// The paste-panel marker: a requires-setup token service collecting
-    /// exactly one credential. Never a connected/verified claim.
     pub paste_token: bool,
     pub aliases: Vec<String>,
     pub description: Option<String>,
@@ -36,9 +24,6 @@ pub(super) struct McpServiceRow {
 }
 
 impl McpServiceRow {
-    /// Parse one legacy roster entry (a daemon that predates the catalog
-    /// surface serves only `connections`): the row keeps the roster's
-    /// honest connected state; a not-connected row stays connectable.
     pub(super) fn from_roster_entry(value: &Value) -> Option<Self> {
         let connected = value
             .get("connected")
@@ -77,7 +62,6 @@ impl McpServiceRow {
         })
     }
 
-    /// Parse one daemon `services` entry.
     pub(super) fn from_value(value: &Value) -> Option<Self> {
         let connection_ids = value
             .get("connectionIds")
@@ -162,9 +146,6 @@ impl McpServiceRow {
         })
     }
 
-    /// The trailing status text (TS `statusText`, catalog mode): the honest
-    /// state vocabulary, with the record-carried tool count on connected
-    /// rows (the picker reads local state only, like TS).
     fn status_text(&self) -> (ThemeColor, String) {
         if self.login_pending {
             return (ThemeColor::Warning, "Login in progress".to_string());
@@ -205,9 +186,6 @@ impl McpServiceRow {
         }
     }
 
-    /// The selected row's detail copy (TS `secondaryText`, catalog mode):
-    /// the honest setup guidance for setup-required/error rows, the
-    /// description otherwise.
     pub(super) fn detail_text(&self) -> Option<String> {
         if self.connection_status == "setup_required" || self.connection_status == "error" {
             self.setup_hint.clone().or_else(|| self.description.clone())
@@ -216,21 +194,14 @@ impl McpServiceRow {
         }
     }
 
-    /// The action target (the service id).
     pub(super) fn target(&self) -> &str {
         self.service_id.as_str()
     }
 
-    /// The paste-panel decision (TS: a requires-setup token service with
-    /// exactly one credential and no installed account).
     pub(super) fn wants_paste(&self) -> bool {
         self.paste_token && self.connection_ids.is_empty()
     }
 
-    /// The Enter action hint (TS `actionText`, catalog mode, in the TS
-    /// order): the paste step for pasteable token services, the accounts
-    /// step for rows with an account, `manage` for user-declared
-    /// non-OAuth servers, then the connection-state verbs.
     fn action_text(&self) -> &'static str {
         if self.paste_token && self.connection_ids.is_empty() {
             return "paste token";
@@ -251,11 +222,6 @@ impl McpServiceRow {
     }
 }
 
-/// One api-key credential entry (the daemon's `credentials` array): a
-/// non-provider key the product stores in the shared auth store, offered
-/// alongside the MCP connections (the web-search key the websearch skill
-/// reads). Enter opens the paste-the-key prompt; the submitted key lands
-/// in the credential's auth slot.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct McpCredentialRow {
     pub(super) id: String,
@@ -264,7 +230,6 @@ pub(super) struct McpCredentialRow {
 }
 
 impl McpCredentialRow {
-    /// Parse one daemon `credentials` entry.
     pub(super) fn from_value(value: &Value) -> Option<Self> {
         Some(McpCredentialRow {
             id: value.get("id")?.as_str()?.to_string(),
@@ -280,8 +245,6 @@ impl McpCredentialRow {
         })
     }
 
-    /// The trailing status (the provider-auth vocabulary): a stored key
-    /// reads `Configured`, an empty slot `Not configured`.
     fn status_text(&self) -> (ThemeColor, String) {
         if self.configured {
             (ThemeColor::Success, "Configured".to_string())
@@ -290,8 +253,6 @@ impl McpCredentialRow {
         }
     }
 
-    /// The Enter action hint: paste the key (a configured row's Enter
-    /// replaces the stored key the same way).
     fn action_text(&self) -> &'static str {
         if self.configured {
             "replace key"
@@ -301,14 +262,7 @@ impl McpCredentialRow {
     }
 }
 
-/// One `/mcp` view row: a service-catalog card or an api-key credential
-/// (the two row classes the daemon's `get_mcp_connections` response
-/// carries).
 #[derive(Debug, Clone, PartialEq)]
-// The service card is the wide row (its catalog metadata); the credential
-// row is deliberately small. The rows are a per-open rendered list (a
-// handful of entries), never a hot data structure — boxing would spend a
-// deref on every render path for no measurable size win.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum McpRow {
     Service(McpServiceRow),
@@ -316,8 +270,6 @@ pub(super) enum McpRow {
 }
 
 impl McpRow {
-    /// The rendered row's primary line (TS `MenuRow` primary: the label
-    /// alone, flattened).
     pub(super) fn primary_line(&self) -> String {
         flatten_to_single_line(match self {
             McpRow::Service(service) => &service.label,
@@ -325,7 +277,6 @@ impl McpRow {
         })
     }
 
-    /// The action target (the service id or the credential's auth slot).
     pub(super) fn target(&self) -> &str {
         match self {
             McpRow::Service(service) => service.service_id.as_str(),
@@ -333,8 +284,6 @@ impl McpRow {
         }
     }
 
-    /// The trailing status text (TS `statusText`): the honest state
-    /// vocabulary of the row's class.
     pub(super) fn status_text(&self) -> (ThemeColor, String) {
         match self {
             McpRow::Service(service) => service.status_text(),
@@ -342,10 +291,6 @@ impl McpRow {
         }
     }
 
-    /// The selected row's detail copy (TS `secondaryText`): the honest
-    /// setup guidance for setup-required/error rows, the description
-    /// otherwise. A credential row carries none — the detail falls back
-    /// to its status (TS `secondaryText ?? statusText`).
     pub(super) fn detail_text(&self) -> Option<String> {
         match self {
             McpRow::Service(service) => service.detail_text(),
@@ -353,7 +298,6 @@ impl McpRow {
         }
     }
 
-    /// The Enter action hint (TS `actionText`).
     pub(super) fn action_text(&self) -> &'static str {
         match self {
             McpRow::Service(service) => service.action_text(),
@@ -361,7 +305,6 @@ impl McpRow {
         }
     }
 
-    /// The identity fields the search bands rank first.
     pub(super) fn identity_fields(&self) -> Vec<&str> {
         match self {
             McpRow::Service(service) => {
@@ -375,8 +318,6 @@ impl McpRow {
         }
     }
 
-    /// The description-band fields (matched only when no identity field
-    /// matched).
     pub(super) fn description_fields(&self) -> Vec<&str> {
         match self {
             McpRow::Service(service) => service
@@ -390,9 +331,6 @@ impl McpRow {
     }
 }
 
-/// Flatten all whitespace runs to one space (TS `flattenToSingleLine`):
-/// catalog copy routinely contains newlines, and a rendered row must stay
-/// exactly one terminal line.
 pub(super) fn flatten_to_single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

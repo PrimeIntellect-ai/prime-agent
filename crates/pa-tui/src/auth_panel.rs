@@ -1,8 +1,3 @@
-//! The inline auth panel (TS `LoginDialogComponent`): the ONE TUI surface the interactive
-//! login flows render through, driven by [`AuthPanelHandle`] while the run loop folds each
-//! request into the mounted panel. No login path ever takes over the plain terminal: no
-//! alternate-screen leave, no screen clear, no raw-stdin prompt.
-
 use ratatui::style::Modifier;
 use tokio::sync::{mpsc, oneshot};
 
@@ -29,8 +24,6 @@ mod picker;
 
 use picker::{PickerSegment, PrimeTeamPicker};
 
-/// One Prime team option (TS `PrimeTeam` as the selector renders it). `created_at` is
-/// carry-through metadata the flow stores; the picker never renders it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrimeTeamOption {
     pub team_id: String,
@@ -43,57 +36,40 @@ pub struct PrimeTeamOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimeTeamPick {
     Team(PrimeTeamOption),
-    /// The personal account.
     PersonalAccount,
-    /// The stored selection stays untouched.
     Cancelled,
 }
 
-/// How the paste field renders its value: bullets for the token paste panel, the typed key for the
-/// login dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteStyle {
     Visible,
-    /// The typed value renders as bullets — a rendered line never contains the secret.
     Masked,
 }
 
-/// The paste prompt's rendering tone: the browser-step hint renders muted; the API-key prompt
-/// renders as a section title in text colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PastePromptTone {
     Muted,
     Text,
 }
 
-/// Which surface mounts the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PanelSurface {
-    /// The session's prompt dock: the rule and the muted title open the panel.
     Session,
-    /// The first-run onboarding block: the splash names the step, so the panel carries no chrome
-    /// of its own.
     Onboarding,
 }
 
-/// One request a login flow sends to the inline auth panel: fire-and-forget requests render;
-/// prompts and pickers await their oneshot replies; settled requests close the panel.
 pub enum AuthPanelRequest {
-    /// A muted progress line joins the panel. `chatter` marks the flow's step chatter (TS
-    /// `onProgress`), which the onboarding surface drops.
-    Progress { message: String, chatter: bool },
-    /// The polling device flow's waiting line — the accent row above the actions row; renders on
-    /// every surface, unlike the onboarding-dropped `chatter` arm.
-    Waiting { message: String },
-    /// The browser URL block (the flow launches the browser itself; the panel only renders).
+    Progress {
+        message: String,
+        chatter: bool,
+    },
+    Waiting {
+        message: String,
+    },
     AuthUrl {
         url: String,
-        /// The provider instructions; `None` renders the default "Complete the sign-in in your
-        /// browser." line.
         instructions: Option<String>,
     },
-    /// The prompt above the panel's paste field. Enter submits the trimmed value (a blank submit
-    /// resolves only when `allow_empty`, else the field stays mounted); Esc cancels the flow.
     PastePrompt {
         prompt: String,
         tone: PastePromptTone,
@@ -116,7 +92,9 @@ pub enum AuthPanelRequest {
         outcome: ProviderAuthOutcome,
     },
     /// A `/mcp` view auth command settled: its status line applies.
-    McpSettled { note: String },
+    McpSettled {
+        note: String,
+    },
     /// The `/traces` login settled: the login's outcome applies. `gen` is matched against the
     /// run loop's counter so a superseded run's late settle cannot clear a newer login.
     TracesSettled {
@@ -152,13 +130,10 @@ impl FlowCancel {
         self.flag.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The bare flag's storage (the #2790 panel consumers load it directly).
     pub(crate) fn flag_arc(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::Arc::clone(&self.flag)
     }
 
-    /// The pane exits: mark the flow cancelled and wake every prompt
-    /// that is waiting for an answer the exited pane can no longer give.
     pub(crate) fn mark(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.wake.send(true);
@@ -166,8 +141,6 @@ impl FlowCancel {
 
     async fn wait(&self) {
         let mut marked = self.wake.subscribe();
-        // A mark that landed before the subscribe is already visible in
-        // `cancelled`; a mark after it fires `changed`.
         while !self.cancelled() {
             if marked.changed().await.is_err() {
                 return;
@@ -176,20 +149,13 @@ impl FlowCancel {
     }
 }
 
-/// The flow-side handle to the inline auth panel: one login run's request channel; the TUI run
-/// loop owns the receiving side. A clone shares the run's channel and cancel signal.
 #[derive(Clone)]
 pub struct AuthPanelHandle {
     tx: mpsc::UnboundedSender<AuthPanelRequest>,
-    /// The flow's cooperative cancel signal: the driving surface marks it when the panel or pane
-    /// exits, and a blocking login body checks it before its auth-store writes — a
-    /// `JoinHandle::abort` cannot reach a started `spawn_blocking` closure (#2770).
     cancel: FlowCancel,
 }
 
 impl AuthPanelHandle {
-    /// Build the handle over one run's request channel (the session
-    /// creates the pair; the loop owns the receiver).
     #[must_use]
     pub fn new(tx: mpsc::UnboundedSender<AuthPanelRequest>) -> Self {
         AuthPanelHandle {
@@ -203,25 +169,20 @@ impl AuthPanelHandle {
         self.cancel.cancelled()
     }
 
-    /// The flow's cancel signal for the driving side (the pane marks it on exit; clones share it).
     #[must_use]
     pub fn cancel_signal(&self) -> FlowCancel {
         self.cancel.clone()
     }
 
-    /// The bare cancel flag (the #2790 codex login's shape) — loads observe every mark.
     #[must_use]
     pub fn cancel_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.cancel.flag_arc()
     }
 
-    /// Submit one request directly (the helpers below and the session's settled notes funnel here).
     pub fn send(&self, request: AuthPanelRequest) {
         let _ = self.tx.send(request);
     }
 
-    /// The `onProgress` step chatter: the onboarding surface drops the line — the flow narrates
-    /// itself there.
     pub fn progress(&self, message: impl Into<String>) {
         self.send(AuthPanelRequest::Progress {
             message: message.into(),
@@ -229,7 +190,6 @@ impl AuthPanelHandle {
         });
     }
 
-    /// A direct progress line: renders on every surface, onboarding included.
     pub fn progress_line(&self, message: impl Into<String>) {
         self.send(AuthPanelRequest::Progress {
             message: message.into(),
@@ -237,8 +197,6 @@ impl AuthPanelHandle {
         });
     }
 
-    /// The polling device flow's waiting line — the accent row above the actions row, rendered on
-    /// every surface.
     pub fn waiting(&self, message: impl Into<String>) {
         self.send(AuthPanelRequest::Waiting {
             message: message.into(),
@@ -252,8 +210,6 @@ impl AuthPanelHandle {
         });
     }
 
-    /// Prompt above the paste field; the submitted value resolves the future, a cancel answers
-    /// `None`.
     pub async fn paste_prompt(
         &self,
         prompt: &str,
@@ -263,7 +219,6 @@ impl AuthPanelHandle {
         self.paste_prompt_with(prompt, tone, style, false).await
     }
 
-    /// The `allow_empty` variant: a blank submit resolves as an empty answer instead of the notice.
     pub async fn paste_prompt_allow_empty(
         &self,
         prompt: &str,
@@ -280,7 +235,6 @@ impl AuthPanelHandle {
         style: PasteStyle,
         allow_empty: bool,
     ) -> Option<String> {
-        // An exited pane can never answer the prompt: a cancelled flow returns without sending.
         if self.cancelled() {
             return None;
         }
@@ -298,14 +252,11 @@ impl AuthPanelHandle {
         }
     }
 
-    /// The team picker; a cancel answers `PrimeTeamPick::Cancelled` (the stored selection stays).
     pub async fn select_team(
         &self,
         teams: Vec<PrimeTeamOption>,
         current: Option<&str>,
     ) -> PrimeTeamPick {
-        // An exited pane can never answer the picker: a cancelled flow returns the cancelled
-        // pick.
         if self.cancelled() {
             return PrimeTeamPick::Cancelled;
         }
@@ -342,14 +293,12 @@ const TEAM_PANEL_SUBTITLE: &str = "Choose which account pays for Prime Inference
 
 const TEAM_SEARCH_PLACEHOLDER: &str = "Search teams";
 
-/// The login dialog's paste field placeholder (the session's API-key prompt uses the same field).
 pub(crate) const PASTE_PLACEHOLDER: &str = "Paste value";
 
 const EMPTY_VALUE_NOTICE: &str = "The value cannot be empty.";
 
 const BROWSER_DEFAULT_INSTRUCTIONS: &str = "Complete the sign-in in your browser.";
 
-/// The outcome of copying the sign-in URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyStatus {
     Copied,
@@ -357,49 +306,34 @@ pub(crate) enum CopyStatus {
     Failed,
 }
 
-/// A single printable character types into the mounted paste field, so it stays the field's
-/// while the field shows; every other bound key is the panel's.
 fn is_printable_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some(c) if !c.is_control()) && chars.next().is_none()
 }
 
-/// The mounted panel: the flow's progress lines, the browser URL block, and the one active input
-/// (a paste prompt or the team picker).
 #[derive(Debug)]
 pub struct AuthPanel {
     title: String,
     surface: PanelSurface,
-    /// The panel subtitle; the team picker sets its own.
     subtitle: Option<String>,
-    /// Progress lines, in arrival order.
     progress: Vec<String>,
-    /// Whether the progress block opened the panel (the section title renders only while it was
-    /// still empty).
     progress_open: bool,
     auth_url: Option<String>,
     auth_instructions: Option<String>,
-    /// The empty-submit notice row (the token paste panel's arm only).
     notice: Option<String>,
-    /// The waiting line — the accent row above the actions row.
     waiting: Option<String>,
     input: PanelInput,
     copy_status: Option<CopyStatus>,
-    /// The flow's cooperative cancel signal: Esc/ctrl+c on a URL screen with no mounted input
-    /// cancels the running login (the cancel hint is never a dead key).
     flow_cancel: Option<FlowCancel>,
 }
 
 #[derive(Debug)]
 enum PanelInput {
-    /// No input mounted: the flow works between requests (its progress lines stay; Esc has
-    /// nothing to cancel — the flow settles within its request timeouts).
     Working,
     Paste {
         prompt: String,
         tone: PastePromptTone,
         style: PasteStyle,
-        /// Whether a blank submit is a valid answer.
         allow_empty: bool,
         field: SearchInput,
         reply: Option<oneshot::Sender<Option<String>>>,
@@ -411,7 +345,6 @@ enum PanelInput {
 }
 
 impl AuthPanel {
-    /// Mount the panel for one session-surface login run (the rule and the title open the panel).
     pub fn new(title: impl Into<String>) -> Self {
         AuthPanel {
             title: scrub_controls(&title.into()),
@@ -429,44 +362,32 @@ impl AuthPanel {
         }
     }
 
-    /// Mount the panel inside the first-run onboarding block: the splash names the step, and the
-    /// panel carries no chrome of its own (the title never renders here).
     pub fn onboarding(title: impl Into<String>) -> Self {
         let mut panel = AuthPanel::new(title);
         panel.surface = PanelSurface::Onboarding;
         panel
     }
 
-    /// Arm the flow's cooperative cancel signal: the panel's cancel keys end a running login, not
-    /// just a mounted input.
     pub fn set_cancel_signal(&mut self, cancel: FlowCancel) {
         self.flow_cancel = Some(cancel);
     }
 
-    /// Whether the team picker owns the panel: its Esc answers the picker and keeps the dialog
-    /// mounted (a session cancel unmounts every other state only).
     #[must_use]
     pub fn team_picker_mounted(&self) -> bool {
         matches!(self.input, PanelInput::Teams { .. })
     }
 
-    /// The first line lands under the section title (rendered only while the panel was empty).
     pub fn push_progress(&mut self, message: &str) {
         if !self.content_open() {
             self.progress_open = true;
         }
-        // The flow's lines can quote provider text: the same control-character hygiene every
-        // daemon-supplied row carries.
         self.progress.push(scrub_controls(message));
     }
 
-    /// The accent line replaces any earlier waiting status — one line, the flow's current state.
     pub fn push_waiting(&mut self, message: &str) {
         self.waiting = Some(scrub_controls(message));
     }
 
-    /// Whether any content block has landed: the leading blank row renders once content ever
-    /// ran, and the section title renders only before it.
     fn content_open(&self) -> bool {
         self.progress_open
             || self.waiting.is_some()
@@ -474,8 +395,6 @@ impl AuthPanel {
             || !matches!(self.input, PanelInput::Working)
     }
 
-    /// The URL block replaces the content (the progress lines and paste field unmount with it)
-    /// and the auth-actions row goes live.
     pub fn show_auth_url(&mut self, url: String, instructions: Option<String>) {
         self.auth_url = Some(url);
         self.auth_instructions = instructions;
@@ -487,7 +406,6 @@ impl AuthPanel {
         self.waiting = None;
     }
 
-    /// The prompt above a fresh paste field (the flow's progress lines stay).
     pub fn mount_paste(
         &mut self,
         prompt: &str,
@@ -508,8 +426,6 @@ impl AuthPanel {
         self.copy_status = None;
     }
 
-    /// The picker mounts as its own panel (fresh title, subtitle, and rows; the login dialog's
-    /// progress lines go with it).
     pub fn mount_teams(
         &mut self,
         teams: Vec<PrimeTeamOption>,
@@ -519,8 +435,6 @@ impl AuthPanel {
         self.title = TEAM_PANEL_TITLE.to_string();
         self.subtitle = Some(TEAM_PANEL_SUBTITLE.to_string());
         self.progress.clear();
-        // The picker is its own panel: the dialog's whole content state goes with it — a stale
-        // title or copy status must never bleed into the frame the pick leaves behind.
         self.progress_open = false;
         self.copy_status = None;
         self.auth_url = None;
@@ -541,22 +455,16 @@ impl AuthPanel {
         };
     }
 
-    /// One key press while the panel owns the frame: the arms answer the mounted input through
-    /// its oneshot; `sink` carries the copy's OSC 52 fallback.
     pub(crate) fn handle_key(
         &mut self,
         key: &str,
         kb: &KeybindingsManager,
         sink: &mut crate::clipboard::OscSink,
     ) {
-        // A cancel key on a URL screen (no mounted input) ends the running login (the cancel hint
-        // is never a dead key).
         if matches!(self.input, PanelInput::Working) && kb.matches(key, "tui.select.cancel") {
             self.mark_flow_cancelled();
             return;
         }
-        // The copy binding copies the shown URL, except a single-character key while the paste
-        // field is visible — that one types into the field (only non-text-entry keys copy then).
         if self.auth_url.is_some()
             && kb.matches(key, "app.clipboard.copyLoginUrl")
             && !(matches!(self.input, PanelInput::Paste { .. }) && is_printable_key(key))
@@ -578,23 +486,17 @@ impl AuthPanel {
                     if let Some(reply) = reply.take() {
                         let _ = reply.send(None);
                     }
-                    // The paste's Esc must end the browser flow too, or a racing success writes
-                    // credentials into an unmounted dialog (#2845 review).
                     self.mark_flow_cancelled();
                     answered = true;
                 } else if kb.matches(key, "tui.select.confirm") {
                     let value = field.value().trim().to_string();
                     if value.is_empty() {
                         if *allow_empty {
-                            // A blank submit is a valid answer (the Copilot domain prompt's
-                            // "blank for github.com").
                             if let Some(reply) = reply.take() {
                                 let _ = reply.send(Some(value));
                                 answered = true;
                             }
                         } else if *style == PasteStyle::Masked {
-                            // The token paste panel's empty-submit notice; the login dialog waits
-                            // silently, so only the masked field shows it.
                             self.notice = Some(EMPTY_VALUE_NOTICE.to_string());
                         }
                     } else if let Some(reply) = reply.take() {
@@ -635,8 +537,6 @@ impl AuthPanel {
         }
     }
 
-    /// Copy the shown URL and remember the outcome for the actions row. The payload carries
-    /// exactly what the row renders, so a provider-supplied URL cannot ride the clipboard channel.
     fn copy_auth_url(&mut self, sink: &mut crate::clipboard::OscSink) {
         let Some(url) = self.auth_url.clone() else {
             return;
@@ -649,8 +549,6 @@ impl AuthPanel {
         };
     }
 
-    /// The payload lands in the mounted input — the paste field or the picker's search — never
-    /// in the hidden editor behind the panel.
     pub fn handle_paste(&mut self, text: &str) {
         match &mut self.input {
             PanelInput::Working => {}
@@ -662,8 +560,6 @@ impl AuthPanel {
         }
     }
 
-    /// Mark the driving flow's cancel signal: a running login ends between its poll steps; an
-    /// unarmed signal is a flow that owns no cancel path.
     fn mark_flow_cancelled(&mut self) {
         if let Some(cancel) = &self.flow_cancel {
             cancel.mark();

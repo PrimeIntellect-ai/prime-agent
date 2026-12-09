@@ -65,7 +65,6 @@ impl LibraryDetail {
     }
 }
 
-/// `task: text (required)`, `max_loc: int = 400`.
 fn param_label(param: &Value) -> Option<String> {
     let scrub = |text: &str| crate::menu_panel::scrub_controls(text);
     let name = scrub(param.get("name")?.as_str()?);
@@ -76,16 +75,12 @@ fn param_label(param: &Value) -> Option<String> {
     })
 }
 
-/// What a key did to the drill-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DetailKey {
     Handled,
-    /// Esc on the diagram: leave the drill-in.
     Leave,
 }
 
-/// The drill-in's state: the machine, the selected node, whether its
-/// files are open, and each mode's scroll.
 #[derive(Debug)]
 pub(super) struct DetailView {
     pub(super) detail: LibraryDetail,
@@ -118,7 +113,6 @@ impl DetailView {
             .map(|state| state.id.as_str())
     }
 
-    /// The diagram document and each state's first row in it.
     fn diagram_document(&self, theme: &Theme, width: usize) -> (Vec<Line>, Vec<usize>) {
         let detail = &self.detail;
         let mut document: Vec<Line> = Vec::new();
@@ -154,8 +148,6 @@ impl DetailView {
         (document, node_rows)
     }
 
-    /// The selected node's files: Markdown rendered, everything else as
-    /// code.
     fn files_document(&self, theme: &Theme, width: usize) -> Vec<Line> {
         let node = self.node_id().unwrap_or_default();
         self.detail
@@ -170,9 +162,6 @@ impl DetailView {
             .min(total.max(1))
     }
 
-    /// One key on the drill-in: ↑/↓ walk the nodes (or scroll the open
-    /// files), PgUp/PgDn page, Enter opens the node's files, Esc closes the
-    /// files, then leaves.
     pub(super) fn handle_key(
         &mut self,
         key: &str,
@@ -234,7 +223,6 @@ impl DetailView {
             } else {
                 (self.node + 1).min(last)
             };
-            // Keep the whole selected box in the window.
             let top = node_rows[self.node];
             let bottom = top + 4;
             if top < self.diagram_scroll {

@@ -1,8 +1,3 @@
-//! The Prime Inference login: the browser challenge raced against the pasted-key
-//! prompt (a manual key drops the browser poll mid-flight; a failed browser
-//! re-arms the paste under the fallback text), the access check, team selection,
-//! and credential write through the panel.
-
 use std::path::{Path, PathBuf};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,36 +16,25 @@ use pa_tui::provider_auth::ProviderAuthOutcome;
 pub(crate) enum TeamChoice {
     Team(PrimeTeamCredential),
     PersonalAccount,
-    /// The stored selection stays untouched.
     Cancelled,
 }
 
 const BROWSER_PROMPT: &str = "Complete the sign-in in your browser, or paste an API key below:";
 const FALLBACK_PROMPT: &str = "Paste a Prime API key below:";
 
-/// The login's terminal surface: progress lines, the auth URL, the paste
-/// prompt, and the team selection. `Send + Sync` for the boxed arms.
 pub(crate) trait PrimeLoginUi: Send + Sync {
-    /// Step chatter, suppressed during onboarding.
     fn progress(&self, message: &str);
-    /// A progress line rendered on every surface, onboarding included.
     fn direct_progress(&self, message: &str) {
         self.progress(message);
     }
-    /// `true` once the pane that mounted the login exited; checked before
-    /// auth-store writes (a `JoinHandle::abort` cannot reach a `spawn_blocking` body).
     fn is_cancelled(&self) -> bool {
         false
     }
-    /// The auth URL + code line; implementations open the browser.
     fn on_auth(&self, url: &str, instructions: &str);
-    /// One paste prompt (TS `armManualInput`): an empty line re-prompts,
-    /// `None` (the input surface went away) cancels the login.
     fn prompt_line(
         &self,
         prompt: &str,
     ) -> Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>;
-    /// The team selection; `current` is the stored team id to preselect.
     fn select_team(
         &self,
         teams: &[PrimeTeamCredential],
@@ -65,8 +49,6 @@ pub(crate) struct PrimeLoginInputs<'a> {
     pub http: &'a dyn PrimeHttp,
     pub prime_cli_config_path: Option<&'a Path>,
     pub prime_team_id: Option<&'a str>,
-    /// The challenge poll interval (the product's 5s default; tests use
-    /// milliseconds so the race's arms resolve deterministically).
     pub poll_interval_ms: Option<u64>,
 }
 
@@ -74,12 +56,8 @@ pub(crate) async fn run_prime_inference_login(
     inputs: PrimeLoginInputs<'_>,
     ui: &dyn PrimeLoginUi,
 ) -> ProviderAuthOutcome {
-    // The prime-cli reuse rides the core's own candidate pass, so the
-    // prelude is the challenge race alone.
     let mut options = PrimeInferenceLoginOptions::new(inputs.prime_cli_config_path);
     options.poll_interval_ms = inputs.poll_interval_ms;
-    // The paste prompt arms when the browser URL shows, and again
-    // under the fallback text when the browser flow fails before it does.
     let (arm_tx, mut arm_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let armed = Arc::new(AtomicBool::new(false));
     let on_auth = {
@@ -103,19 +81,13 @@ pub(crate) async fn run_prime_inference_login(
         &options,
         &callbacks
     ));
-    // The local sender keeps the arm channel open for the fallback arm
-    // (the login future's own sender dies with it).
     let _keep_arm_open = arm_tx;
 
     let mut manual: Option<Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>> =
         None;
-    // Whether the arm signal has been consumed (the armed flag inside
-    // the closure guards the double-send; this one gates the select arm).
     let mut arm_seen = false;
     let mut login_dead = false;
     loop {
-        // Whichever arm settles first wins; the loser is dropped (the browser
-        // poll on a manual key, the paste read on a browser key).
         enum Step {
             Login(Result<PrimeInferenceLoginResult, String>),
             Armed,
@@ -128,16 +100,10 @@ pub(crate) async fn run_prime_inference_login(
         };
         match step {
             Step::Login(Ok(result)) => {
-                // The result carries the team the credential write binds: the cli
-                // candidate's, or the browser arm's preserve-when-key-matches.
                 return complete_login(&inputs, &result.api_key, result.prime_team, ui).await;
             }
             Step::Login(Err(error)) => {
-                // The browser-unavailable fallback: keep the dialog open
-                // and fall back to plain API key entry.
                 login_dead = true;
-                // The fallback's direct progress line survives the
-                // onboarding narration (it explains the paste prompt).
                 ui.direct_progress(&format!("Browser sign-in unavailable ({error})."));
                 if manual.is_none() {
                     arm_seen = true;
@@ -182,8 +148,6 @@ pub(crate) async fn run_prime_inference_login(
                 return complete_login(
                     &inputs,
                     &api_key,
-                    // A manual entry carries no team — the stored
-                    // selection of the same key survives.
                     PrimeTeamAssignment::PreserveWhenKeyMatches,
                     ui,
                 )
@@ -209,7 +173,6 @@ async fn complete_login(
     team: PrimeTeamAssignment,
     ui: &dyn PrimeLoginUi,
 ) -> ProviderAuthOutcome {
-    // The pane exited while the login ran: no credential write lands.
     if ui.is_cancelled() {
         return ProviderAuthOutcome::Cancelled;
     }
@@ -222,11 +185,6 @@ async fn complete_login(
         ));
     }
     let team_status = select_team(&mut auth, inputs, api_key, ui).await;
-    // A fresh install's startup refresh ran before auth.json existed, so
-    // the shared catalog's Prime Inference layer never populated (and a
-    // team switch changes the header the layer fetches under): refresh
-    // under the just-written credentials, awaited so the models are there
-    // when the login panel closes — no restart or hourly tick needed.
     pa_core::models::catalog_for(Some(&inputs.agent_dir.join("models.json")))
         .refresh_with_credentials(
             true,
@@ -240,15 +198,12 @@ async fn complete_login(
     ))
 }
 
-/// Bind the stored key's team and report its status line; a failed
-/// fetch or write leaves the stored selection.
 async fn select_team(
     auth: &mut AuthStorage,
     inputs: &PrimeLoginInputs<'_>,
     api_key: &str,
     ui: &dyn PrimeLoginUi,
 ) -> String {
-    // A pinned PRIME_TEAM_ID wins: nothing is stored.
     if inputs
         .prime_team_id
         .map(str::trim)
@@ -258,7 +213,6 @@ async fn select_team(
         auth.reload();
         return "Using team from PRIME_TEAM_ID.".to_string();
     }
-    // The pane exited: the stored key keeps its standing selection.
     if ui.is_cancelled() {
         return default_team_status(auth, inputs.prime_team_id);
     }
@@ -324,8 +278,6 @@ fn default_team_status(auth: &AuthStorage, prime_team_id: Option<&str>) -> Strin
     }
 }
 
-/// The login's inline-panel surface: the prompts and the picker drive
-/// the auth panel through the request channel.
 pub(crate) struct PanelPrimeLoginUi {
     panel: pa_tui::auth_panel::AuthPanelHandle,
 }
@@ -400,8 +352,6 @@ impl PrimeLoginUi for PanelPrimeLoginUi {
     }
 }
 
-/// The prime CLI config is consulted only when the agent dir is the
-/// resolved default.
 pub(crate) fn prime_cli_config_path(agent_dir: &Path) -> Option<PathBuf> {
     (agent_dir == crate::config::get_agent_dir()).then(pa_core::auth::default_prime_cli_config_path)
 }
@@ -417,9 +367,6 @@ mod tests {
 
     type PrimeHttpResponse = pa_core::auth::PrimeHttpResponse;
 
-    /// A scripted transport: exact URL -> response, in call order; the served
-    /// requests land in the log. The status poll answers pending once, then the
-    /// fixture key.
     struct ScriptedHttp {
         queue: Mutex<VecDeque<(String, u16, String)>>,
         dynamic_generate: bool,
@@ -472,12 +419,8 @@ mod tests {
             _timeout_ms: u64,
         ) -> Pin<Box<dyn std::future::Future<Output = Result<PrimeHttpResponse, String>> + Send>>
         {
-            // The trait's boxed answer is 'static, so the whole read
-            // resolves before the future arms.
             let url = url.to_string();
             self.served.lock().unwrap().push(url.clone());
-            // The cipher stays until the pending answer has been served:
-            // only the result response consumes it.
             let dynamic = self.dynamic_status.lock().unwrap().clone();
             let answer = if url.contains("/api/v1/auth_challenge/status") && dynamic.is_some() {
                 if self.status_pending_once.swap(false, Ordering::SeqCst) {
@@ -514,8 +457,6 @@ mod tests {
             self.served.lock().unwrap().push(url.clone());
             Box::pin(async move {
                 if self.dynamic_generate && url.ends_with("/api/v1/auth_challenge/generate") {
-                    // Capture the flow's public key so the status poll can
-                    // encrypt the fixture key with it.
                     let parsed: serde_json::Value =
                         serde_json::from_str(&body).expect("generate body");
                     let public_pem = parsed
@@ -543,8 +484,6 @@ mod tests {
         }
     }
 
-    /// The scripted login surface: the prompts and pastes land in their
-    /// logs; the `wait_forever` flag holds the paste unanswered.
     struct ScriptedUi {
         progress: Arc<Mutex<Vec<String>>>,
         auth: Mutex<Vec<String>>,
@@ -596,8 +535,6 @@ mod tests {
             prompt: &str,
         ) -> Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>> {
             self.prompt_seen.lock().unwrap().push(prompt.to_string());
-            // The answer pops synchronously (a Mutex is not clonable into
-            // the future).
             let answer = self
                 .pastes
                 .lock()
@@ -624,7 +561,6 @@ mod tests {
         }
     }
 
-    /// The production challenge config (requests stay hermetic).
     fn production_config() -> PrimeInferenceAuthConfig {
         PrimeInferenceAuthConfig {
             base_url: pa_core::auth::DEFAULT_PRIME_API_BASE_URL.to_string(),
@@ -669,8 +605,6 @@ mod tests {
                 http,
                 prime_cli_config_path,
                 prime_team_id,
-                // A short poll keeps the browser arm's pending round
-                // deterministically slower than the armed paste.
                 poll_interval_ms: Some(10),
             },
             ui,
@@ -715,8 +649,6 @@ mod tests {
                 "Loading Prime teams...".to_string(),
             ]
         );
-        // The manual key won the race, so the challenge poll never
-        // resolved.
         let (progress, auth, prompts) = ui.logs();
         assert_eq!(progress, ui.progress_log());
         assert_eq!(
@@ -873,7 +805,6 @@ mod tests {
             .get_all()
             .get("prime-inference")
             .is_none());
-        // The core's browser check never ran (the paste won).
         assert_eq!(
             ui.progress_log(),
             vec![
@@ -1057,8 +988,6 @@ mod tests {
             vec![Some("held".to_string())],
             vec![TeamChoice::Team(team("t-1", "Team One"))],
         );
-        // The armed paste never answers: the browser challenge wins the
-        // race.
         ui.wait_forever.store(true, Ordering::SeqCst);
         assert_eq!(
             login(&agent_dir, &ui, &http, None, None).await,
@@ -1077,7 +1006,6 @@ mod tests {
             ]
         );
         let (_, auth, prompts) = ui.logs();
-        // The URL keeps only the code, with the code line next to it.
         assert_eq!(
             auth,
             vec![
@@ -1110,8 +1038,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_browser_falls_back_to_the_paste_prompt() {
-        // The challenge generate endpoint is down, so the browser flow
-        // fails before its URL shows and the fallback prompt arms.
         let http = ScriptedHttp::without_dynamic(vec![
             (
                 "https://api.primeintellect.ai/api/v1/auth_challenge/generate",
@@ -1155,8 +1081,6 @@ mod tests {
         assert_eq!(prompts, vec![FALLBACK_PROMPT.to_string()]);
     }
 
-    /// A loopback catalog server: every request head lands in the log
-    /// (headers included) and the answer is chosen by request path.
     struct CatalogServer {
         port: u16,
         requests: Arc<tokio::sync::watch::Sender<Vec<String>>>,
@@ -1237,8 +1161,6 @@ mod tests {
         }
     }
 
-    /// The live-shaped Prime Inference `/models` payload: every compiled
-    /// entry with full specs (enough to pass the catalog coverage gate).
     fn pi_catalog_payload() -> String {
         let data: Vec<serde_json::Value> = pa_models::transports::prime_inference_offline_entries()
             .iter()
@@ -1262,7 +1184,6 @@ mod tests {
         serde_json::json!({"data": data}).to_string()
     }
 
-    /// A minimal valid provider catalog (one pinned anthropic transport).
     fn provider_catalog_payload() -> String {
         let anthropic = pa_models::transports::compiled_models()
             .iter()
@@ -1294,16 +1215,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_login_completion_refreshes_the_catalog_with_the_new_credentials() {
-        // The fresh-install sequence: no auth.json, the daemon's startup
-        // refresh runs without credentials (the Prime Inference layer is
-        // skipped, no cache is written), then the login writes auth.json
-        // and its completion must refresh under the new credentials.
         let dir = tempfile::tempdir().expect("temp dir");
         let agent_dir = dir.path().join("agent");
         std::fs::create_dir_all(agent_dir.join("models")).expect("models dir");
         let server = CatalogServer::start().await;
-        // The hermetic process-shared catalog: both fetch layers point at
-        // the loopback server.
         let catalog = Arc::new(pa_models::ModelCatalog::with_urls(
             Some(agent_dir.join("models")),
             Some(dir.path().join("bundled")),
@@ -1312,7 +1227,6 @@ mod tests {
         ));
         pa_core::models::install_catalog(&agent_dir.join("models.json"), catalog);
 
-        // Startup with no credentials: only the public layer fetches.
         let _ = pa_core::models::startup_refresh(&agent_dir);
         server.wait_for(1).await;
         assert!(
@@ -1326,8 +1240,6 @@ mod tests {
             .join("models/prime-inference-models-cache.json")
             .exists());
 
-        // The login: a pasted key plus a team pick (the team header lands
-        // before the completion refresh fires).
         let http = ScriptedHttp::new(vec![
             whoami_ok(),
             (
@@ -1349,10 +1261,6 @@ mod tests {
             ProviderAuthOutcome::Status(_)
         ));
 
-        // The completion refreshed the Prime Inference layer under the new
-        // credentials: the credentialed request landed and the cache was
-        // written (on the unfixed login path neither happens before a
-        // restart or the hourly tick).
         let credentialed = server
             .recorded()
             .into_iter()

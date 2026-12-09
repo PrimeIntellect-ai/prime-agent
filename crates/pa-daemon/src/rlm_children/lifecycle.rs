@@ -1,6 +1,3 @@
-//! The child-lifecycle concern: session creation (create/launch), the
-//! prompt/kill/close routing, settle watching with its notices, and the
-//! spawn-admission outbox types (`CreatedSessionIds`, `CreatedChild`).
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 use pa_core::session_engine::semantic_edges::ChildCancelledReason;
 
@@ -16,7 +13,6 @@ use super::{
     WATCH_POLL_INTERVAL_MS, WATCH_SETTLE_GRACE_MS, WATCH_WAIT_SLICE_MS,
 };
 
-/// Parsed ids of one created child session.
 struct CreatedSessionIds {
     active_session_id: String,
     session_id: Option<String>,
@@ -47,8 +43,6 @@ impl CreatedChild {
     }
 }
 
-/// The plain text of a custom row's content (the notice turn's model
-/// prompt); `None` for non-text content shapes.
 fn custom_message_text(message: &CustomMessage) -> Option<String> {
     match &message.content {
         pa_types::ai::UserContent::Text(text) => Some(text.clone()),
@@ -57,21 +51,11 @@ fn custom_message_text(message: &CustomMessage) -> Option<String> {
 }
 
 impl SupervisorChildSessionsInner {
-    /// Create one child session over the supervisor link (no prompt yet);
-    /// `model` is the resolved `provider/id` selector.
-    ///
-    /// `launch_env` is the environment the child's worker process runs
-    /// in: the parent worker's own env (filtered) for an `rlm.spawn`
-    /// child — TS runs those in-process inside the parent worker, so
-    /// parity means the child inherits the parent's environment — or
-    /// the minimal TS set for a depth-0 `create_session` root.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_child(
         &self,
         child_id: &str,
         name: Option<&str>,
-        // The spawned task's prompt, mirrored into the create runtime
-        // metadata (`None` for a depth-0 resident session).
         prompt: Option<&str>,
         depth: u32,
         model: &str,
@@ -79,9 +63,6 @@ impl SupervisorChildSessionsInner {
         kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
-        // The parent's in-flight turn request the child anchors to (TS
-        // `spawnedByRequestId` rides the child's session options, never
-        // the runtime metadata).
         spawned_by_request_id: Option<&str>,
         runtime_metadata: Option<Value>,
         identity: &ParentIdentity,
@@ -117,12 +98,8 @@ impl SupervisorChildSessionsInner {
         }
         if let Some(script) = &identity.child_script {
             config["script"] = json!(script);
-            // The scripted engine rides the identity down the recursion (TS
-            // inherits the parent's sessionConfig, so harness children spawn
-            // the same way).
             config["childScript"] = json!(script);
         }
-        // Runtime metadata mirrors the TS subagent runtime identity.
         let runtime_metadata = runtime_metadata.map(|mut metadata| {
             if let Some(session_id) = &identity.session_id {
                 metadata["parentSessionId"] = json!(session_id);
@@ -135,8 +112,6 @@ impl SupervisorChildSessionsInner {
             {
                 metadata["prompt"] = json!(prompt);
             }
-            // The resolved model rides the metadata so the supervisor's
-            // display entry carries it for passive hydration.
             if let Some((provider, model_id)) = model.split_once('/') {
                 metadata["model"] = json!({ "provider": provider, "modelId": model_id });
             }
@@ -149,8 +124,6 @@ impl SupervisorChildSessionsInner {
             no_session: None,
             name: name.map(str::to_string),
             config: Some(config),
-            // RLM children never report telemetry (the depth-0 gate installs
-            // nothing); the worker's own opt-out stays process-level.
             telemetry_disabled: None,
             runtime_metadata,
             lifecycle: Some(DaemonSessionLifecycle::Resident),
@@ -166,8 +139,6 @@ impl SupervisorChildSessionsInner {
         Ok(created)
     }
 
-    /// Create and promptly admit one child's task (the depth-0 resident
-    /// session path: the prompt is part of the awaited admission).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn launch_child(
         &self,
@@ -214,7 +185,6 @@ impl SupervisorChildSessionsInner {
         Ok(created)
     }
 
-    /// Parse a created-session summary into its ids.
     fn created_summary_ids(summary: &Value) -> Result<CreatedSessionIds> {
         let active_session_id = summary
             .get("activeSessionId")
@@ -239,21 +209,6 @@ impl SupervisorChildSessionsInner {
         })
     }
 
-    /// Send one child-addressed daemon command and retry it ONCE by the
-    /// child's durable selector when its routing id no longer resolves
-    /// (the passivation-aware wake, TS's tier-2 revival — shared by the
-    /// prompt and the parent-directed rename): the child's worker was
-    /// idle-evicted, or a prior wake re-keyed the supervisor roster's
-    /// child row to a fresh worker id, so the routing id the caller
-    /// holds (the record's spawn-time active id) resolves nowhere. The
-    /// retry addresses the child by its DURABLE selector (its session id
-    /// — the session-file stem the supervisor's wake resolves through
-    /// the spawn ledger, then the child id) — the daemon's wake arm
-    /// launches a fresh worker over the child's session file and the
-    /// command lands on the replay. `subject` renders the failure
-    /// contexts; the retry's context appends the wake provenance. A
-    /// non-miss failure and a child with no record keep the original
-    /// error.
     pub(super) async fn command_with_durable_wake(
         &self,
         make_command: impl Fn(&str) -> DaemonCommand,
@@ -282,9 +237,6 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    /// The durable selector of the child whose routing id is
-    /// `active_session_id`: the address that reaches a passivated child
-    /// through the supervisor's ledger wake.
     async fn durable_child_selector_for(&self, active_session_id: &str) -> Option<String> {
         let children = self.children.lock().await;
         for record in children.iter() {
@@ -299,9 +251,6 @@ impl SupervisorChildSessionsInner {
         None
     }
 
-    /// Prompt one child over the supervisor link (TS `promptAndWait`):
-    /// `custom_message` replaces the persisted user row (TS
-    /// `customMessage`).
     pub(super) async fn prompt_child(
         &self,
         active_session_id: &str,
@@ -357,8 +306,6 @@ impl SupervisorChildSessionsInner {
         Ok(())
     }
 
-    /// The child's live session summary (`get_state`): the busy verdict,
-    /// the note, and the tool count read one round trip.
     pub(super) async fn child_state(
         &self,
         active_session_id: &str,
@@ -376,20 +323,11 @@ impl SupervisorChildSessionsInner {
         self.command(&command, STATE_TIMEOUT_MS).await
     }
 
-    /// Whether the child worker still has work in flight (streaming,
-    /// queued, or its own children still running - so a child stays
-    /// running while any descendant does). `Err` means the child cannot be
-    /// reached right now.
     pub(super) async fn child_busy(&self, active_session_id: &str) -> Result<bool> {
         let state = self.child_state(active_session_id, false).await?;
         Ok(child_busy_flags(&state))
     }
 
-    /// One `GetLastAssistantText` round trip: the raw text the roster
-    /// preview and the collect envelope's binding lane both derive from
-    /// (the preview compacts it; the binding lane caps it at
-    /// [`ANSWER_TEXT_MAX_CHARS`] instead, so the whole fenced JSON a
-    /// settle binds from survives).
     async fn child_answer_raw(&self, active_session_id: &str) -> Result<Option<String>> {
         let command = DaemonCommand::GetLastAssistantText {
             id: None,
@@ -404,8 +342,6 @@ impl SupervisorChildSessionsInner {
             .map(str::to_string))
     }
 
-    /// The child's last assistant text: the live worker's answer, else the
-    /// durable session file's last assistant row (the worker is gone).
     async fn last_assistant_text(
         &self,
         active_session_id: &str,
@@ -426,17 +362,10 @@ impl SupervisorChildSessionsInner {
             .flatten()
     }
 
-    /// Best-effort bounded wait for one child and its descendants to go
-    /// idle. The wait is a
-    /// snapshot helper, not a gate: its timeout is not an error, and the
-    /// caller re-reads the child's state afterwards (TS collect: "a
-    /// timeout returns current snapshots, never an error").
     pub(super) async fn wait_for_child(&self, active_session_id: &str, budget: Duration) {
         if budget.is_zero() {
             return;
         }
-        // The child's own descendants keep it busy (`child_busy`), so the
-        // wait holds until they settle too.
         let timeout_ms = budget.as_millis().min(u128::from(u64::MAX)) as u64;
         let command = DaemonCommand::WaitForIdle {
             id: None,
@@ -450,10 +379,6 @@ impl SupervisorChildSessionsInner {
             .await;
     }
 
-    /// Refresh one record against its worker: settle a child whose worker ran out of work and
-    /// capture its answer once; an unreachable child keeps its last known state. The same
-    /// round trip observes the child's live note and tool count onto the record. Returns
-    /// whether the child read busy.
     pub(super) async fn refresh_record(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
         {
             let record = record.lock().await;
@@ -502,16 +427,6 @@ impl SupervisorChildSessionsInner {
         if busy || state.is_err() {
             return busy;
         }
-        // Stability re-check of an idle read that can still end the run (a
-        // verdict, or the watcher's settle tail): a prompt admitted to an
-        // idle worker can read idle once between the admission and the turn
-        // pop (the queue snapshot and the busy flag change under different
-        // locks on the far side of a socket). A short grace closes that
-        // window; a child that went busy again (a queued continuation) is
-        // still running. A cancel stays re-checked after its funnel fired:
-        // an abort that reached the idle worker before the task turn started
-        // leaves the run going. An unreachable worker (an idle passivation,
-        // a crash) does not undo the idle read.
         if recheck_idle {
             tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
             let _direct = direct_observation.lock().await;
@@ -523,21 +438,9 @@ impl SupervisorChildSessionsInner {
                 return true;
             }
         }
-        // Capture the answer before taking the record lock (the capture is
-        // a link round trip): one fetch yields the raw text both lanes
-        // derive from — the compact preview for the roster rows and the
-        // full text for the collect envelope's binding lane. A worker that
-        // left after the idle read (a crash, a passivation) answers from
-        // its durable file.
         let raw_answer = self
             .last_assistant_text(&active_session_id, session_file.clone())
             .await;
-        // How the run's final turn ended (#3366): a run whose last model
-        // call failed (a provider error, after its retries if it had any)
-        // settles `error` with that text instead of a `done` with no
-        // answer. The worker persists every row before it reads idle,
-        // so its durable file holds the final turn; the read stays off
-        // the async workers.
         let final_turn_error = match session_file.filter(|_| running) {
             Some(path) => tokio::task::spawn_blocking(move || final_turn_error_from_file(&path))
                 .await
@@ -674,12 +577,6 @@ impl SupervisorChildSessionsInner {
                     {
                         return;
                     }
-                    // The claim lost to a verdict a reader's refresh landed
-                    // after this pass's settle read (the worker answered
-                    // idle, so the dead streak is broken): the settled
-                    // branch owes that verdict its notice and funnel. With
-                    // no verdict left, a cancel or a parent close owns the
-                    // tail.
                     if record.lock().await.run.is_running() {
                         return;
                     }
@@ -713,9 +610,6 @@ impl SupervisorChildSessionsInner {
         };
         let (child_session_id, child_dir) = {
             let record = record.lock().await;
-            // A delete in flight owns this child's terminal edge: the
-            // delete records a cancel line, so a watcher that wakes inside
-            // the kill window must not append a clean return beside it.
             if record.retirement.retiring()
                 || !matches!(
                     record.run.verdict(),
@@ -733,8 +627,6 @@ impl SupervisorChildSessionsInner {
             Some(Path::new(&child_dir)),
             None,
         );
-        // The file read stays off the async workers (the usage walk's
-        // discipline).
         let last_committed = tokio::task::spawn_blocking(move || {
             ledger_path
                 .as_deref()
@@ -746,14 +638,6 @@ impl SupervisorChildSessionsInner {
         recorder.record_child_returned(&child_session_id, last_committed);
     }
 
-    /// Record a parent-cancelled child in the parent's semantic-edge
-    /// ledger (nano-rlm #202's `recordSubagentCancel`): the cancel twin
-    /// of a spawn — an action the PARENT took, anchored to the parent's
-    /// in-flight (cancelling) request, never a passive child return.
-    /// `reason` names the parent-side action (a delete, a user cancel,
-    /// the session-kill close walk) on the line; a daemon lifecycle
-    /// close never reaches here. A child without a durable session id,
-    /// or a parent without a recorder, records nothing.
     pub(super) async fn record_child_cancelled(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
@@ -774,18 +658,9 @@ impl SupervisorChildSessionsInner {
         recorder.record_child_cancelled(&child_session_id, reason);
     }
 
-    /// Deliver the settled child's terminal notice when it has not replied
-    /// since its task: the failure row for a run whose final turn ended in
-    /// an error, else the no-reply notice. A child that already replied
-    /// gets neither (its answer is the parent's notice; the roster and
-    /// collect still report the error). Exactly-once: the record's notice claim collapses the races between
-    /// the watcher, a natural settle during `delete_subagent`, and the
-    /// delete path itself.
     async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
         let message = {
             let mut record = record.lock().await;
-            // A refinement child's end reaches its parent engine even when
-            // it messaged the parent: its final message is the proposal.
             if record.notice_delivered || (record.replied_since_task && !record.refine_child) {
                 return;
             }
@@ -809,29 +684,11 @@ impl SupervisorChildSessionsInner {
         self.deliver_terminal_notice(record, message).await;
     }
 
-    /// Settle one child as failed (TS's thrown-run arm): the record
-    /// settles `error` with its failure text and the parent receives the
-    /// `rlm_child_failure` row — whether or not the child replied — then
-    /// the settle funnel fires like TS's `finally` resume. Exactly-once:
-    /// a child that already holds a verdict keeps it
-    /// (`should_mark_error`; #3104's passivation semantics: a verdict a
-    /// reader's refresh lands inside the unreachable give-up keeps
-    /// standing, and the claim reports the loss so the watcher runs that
-    /// verdict's settle tail). Returns whether this call claimed the
-    /// settle.
     pub(super) async fn settle_failed(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
         error: String,
     ) -> bool {
-        // The exit capture (the M4 seam): a child that dies without
-        // reporting still said something — the live worker's last
-        // assistant text when it is still reachable, else the durable
-        // session file's last assistant row. It lands on the record only
-        // when no answer was captured, so a positive verdict's capture
-        // stands and the round trip never runs when one does; the
-        // parent-side reader (the factory's provisional answer) sees
-        // what the child last said instead of a bare failure row.
         let live_or_file = {
             let record = record.lock().await;
             if record.answer_captured && record.answer_preview.is_some() {
@@ -873,9 +730,6 @@ impl SupervisorChildSessionsInner {
             message
         };
         self.emit_child_update(record).await;
-        // TS records a failed child's return too (`recordChildReturned` in
-        // the thrown-run arm): a child that committed requests before
-        // failing still returns them; a zero-commit child records nothing.
         self.record_child_return(record).await;
         self.deliver_terminal_notice(record, message).await;
         self.fire_settle_hook(record).await;
@@ -883,20 +737,6 @@ impl SupervisorChildSessionsInner {
         true
     }
 
-    /// Deliver one terminal notice into the parent session: the notice rides
-    /// the supervisor's `follow_up` route as an injected custom turn (the
-    /// row renders in the parent transcript and the turn runs on the
-    /// notice content, the TS `followUp` notice action). The reserved
-    /// custom kinds are daemon provenance, so the command carries the
-    /// one-shot notice capability minted in this same worker process
-    /// (`child_status_notices`): the parent's queue admission accepts a
-    /// reserved-kind row exclusively with a live mint, and answers
-    /// anything a caller sends — with or without a guessed nonce —
-    /// loudly instead. A factory child's notice is dropped: the factory
-    /// reads the settle through collect and posts its own milestones. A
-    /// refinement child's terminal outcome goes to the engine's refine
-    /// terminal hook instead: the child's end is its refinement's outcome,
-    /// never a conversation turn.
     pub(super) async fn deliver_terminal_notice(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
@@ -939,11 +779,6 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    /// Hand a refinement child's terminal outcome to the engine's refine
-    /// terminal hook: a finished run's final message is its proposal, read
-    /// whole (the record's answer text is capped for the roster and
-    /// collect), and any other end fails the refinement with the run's
-    /// reason. `false` for any other child.
     pub(super) async fn deliver_refine_outcome(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
         let (active_session_id, session_file, finished, error) = {
             let record = record.lock().await;
@@ -1026,7 +861,6 @@ pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String
     })
 }
 
-/// Whether the child's newest persisted assistant row stopped at the output limit.
 pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> bool {
     let Ok(content) = std::fs::read_to_string(session_file) else {
         return false;
@@ -1043,16 +877,6 @@ pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> 
         .unwrap_or(false)
 }
 
-/// The error a child's final turn ended in, read from its durable session
-/// file (#3366), scanning back from the newest row. A failed
-/// `provider_retry_outcome` row (the retry episode's one durable outcome)
-/// answers its text, and an assistant row that stopped on `error` answers
-/// its error message. The scan answers `None` at the first other row that
-/// bounds the final turn: any other message row (a successful or aborted
-/// assistant reply, a tool result, a user prompt) or an `agent_message`
-/// row (a task delivered after an older failure). A missing file answers
-/// `None`. Non-message entries and other custom rows (notices, a recovered
-/// retry's outcome) are skipped.
 pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
     use pa_types::session::{AgentMessage, FileEntry};
     let content = std::fs::read_to_string(session_file).ok()?;
@@ -1081,7 +905,6 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
                 if !failed {
                     continue;
                 }
-                // The outcome row always carries the exhausted-retry text.
                 if let pa_types::ai::UserContent::Text(text) = payload.content {
                     return Some(text);
                 }
@@ -1159,7 +982,6 @@ mod background_busy_tests {
         assert!(!child_busy_flags(
             &json!({ "pendingBackgroundCompletions": 0 })
         ));
-        // A summary that predates the field keeps the old rules only.
         assert!(!child_busy_flags(&json!({})));
     }
 }
@@ -1179,13 +1001,10 @@ fn factory_task_busy(state: &Value) -> Option<bool> {
 pub(super) mod exit_capture_tests {
     use super::*;
 
-    /// One serialized assistant row with the given text.
     fn assistant_row(text: &str) -> String {
         assistant_row_ending(text, pa_types::ai::StopReason::Stop, None)
     }
 
-    /// One serialized assistant row with the given text, stop reason and
-    /// error message (a failed model call's row).
     pub(crate) fn assistant_row_ending(
         text: &str,
         stop_reason: pa_types::ai::StopReason,
@@ -1224,8 +1043,6 @@ pub(super) mod exit_capture_tests {
         serde_json::to_string(&entry).expect("serialize the assistant row")
     }
 
-    /// The exit capture reads the child's last say from its durable file
-    /// after the worker is gone: the newest non-empty assistant text wins.
     #[test]
     fn the_exit_capture_reader_takes_the_last_assistant_row() {
         let file = std::env::temp_dir().join(format!(
@@ -1233,7 +1050,6 @@ pub(super) mod exit_capture_tests {
             uuid::Uuid::new_v4().simple()
         ));
         let user_row = r#"{"type":"message","role":"user","content":"the task"}"#;
-        // String content (the scripted engine's row shape) reads like blocks.
         let string_row =
             r#"{"type":"message","message":{"role":"assistant","content":"the final say"}}"#;
         std::fs::write(
@@ -1247,8 +1063,6 @@ pub(super) mod exit_capture_tests {
         let text = last_assistant_text_from_file(&file.to_string_lossy())
             .expect("the last assistant row is readable");
         assert_eq!(text, "the final say");
-        // A file with no assistant rows (the prompt arm's never-started
-        // turn) answers nothing.
         let bare = std::env::temp_dir().join(format!(
             "pa-rlm-exit-capture-bare-{}.jsonl",
             uuid::Uuid::new_v4().simple()
@@ -1282,7 +1096,6 @@ pub(super) mod exit_capture_tests {
             &length_file.to_string_lossy()
         ));
 
-        // A later clean stop clears the earlier length stop.
         std::fs::write(
             &length_file,
             format!(
@@ -1302,7 +1115,6 @@ pub(super) mod exit_capture_tests {
         ));
     }
 
-    /// The retry episode's durable outcome row, as the worker persists it.
     pub(crate) fn retry_outcome_row(success: bool) -> String {
         let outcome = pa_core::session_engine::messages::create_provider_retry_outcome_message(
             success,
@@ -1324,8 +1136,6 @@ pub(super) mod exit_capture_tests {
         .to_string()
     }
 
-    /// A stored row of `kind` (`message` or `custom_message`) with `fields`,
-    /// in the shape the session file holds.
     fn stored_row(kind: &str, fields: &Value) -> String {
         let mut row = json!({"type": kind, "id": "row-0", "parentId": null});
         row.as_object_mut()
@@ -1334,7 +1144,6 @@ pub(super) mod exit_capture_tests {
         row.to_string()
     }
 
-    /// A user prompt row.
     fn user_row(text: &str) -> String {
         stored_row(
             "message",
@@ -1342,7 +1151,6 @@ pub(super) mod exit_capture_tests {
         )
     }
 
-    /// An `rlm.spawn` task row: an `agent_message` custom row.
     fn task_row() -> String {
         stored_row(
             "custom_message",
@@ -1367,9 +1175,6 @@ pub(super) mod exit_capture_tests {
         error
     }
 
-    /// #3366: a run whose model calls all failed reads as failed, with the
-    /// provider error text; a run whose last turn answered reads clean, and
-    /// a failure older than a later turn-bounding row does not stand.
     #[test]
     fn the_final_turn_reader_reports_how_the_run_ended() {
         use pa_types::ai::StopReason;
@@ -1386,7 +1191,6 @@ pub(super) mod exit_capture_tests {
                 final_turn_error_of(&failed_run),
                 final_turn_error_of(std::slice::from_ref(&failed_call)),
                 final_turn_error_of(&[assistant_row_ending("", StopReason::Aborted, None)]),
-                // An earlier failure the run recovered from does not stand.
                 final_turn_error_of(&[
                     failed_call.clone(),
                     retry_outcome_row(true),
@@ -1394,7 +1198,6 @@ pub(super) mod exit_capture_tests {
                 ]),
                 final_turn_error_of(&[assistant_row("the final say"), retry_outcome_row(true)]),
                 final_turn_error_of(&[]),
-                // An older failure, then a later row that bounds the turn.
                 with_later(user_row("try again")),
                 with_later(task_row()),
                 with_later(assistant_row("the final say")),

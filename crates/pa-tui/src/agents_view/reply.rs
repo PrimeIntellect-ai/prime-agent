@@ -1,5 +1,3 @@
-//! The reply flow: the space-key composer over the prompt, its arm/disarm and key
-//! routing, the headline fetch, the send/resume/kill dispatches, and their statuses.
 use serde_json::Value;
 
 use super::delete::PendingDelete;
@@ -17,8 +15,6 @@ use pa_types::slash_commands::{
 };
 use tokio::sync::mpsc;
 
-/// The row-targeted view commands: the one name list the parser, the rejection
-/// rule, and the autocomplete entries all read.
 pub(super) const VIEW_COMMAND_NAMES: [&str; 2] = ["name", "kill"];
 
 const VIEW_COMMAND_DESCRIPTIONS: [(&str, &str, Option<&str>, bool); 2] = [
@@ -31,9 +27,6 @@ const VIEW_COMMAND_DESCRIPTIONS: [(&str, &str, Option<&str>, bool); 2] = [
     ),
 ];
 
-/// The reply autocomplete: the session-owned builtins plus the view commands, path
-/// completion based at the target's own cwd (the reply runs there, not in the
-/// view's).
 fn reply_autocomplete_provider(
     summary: &Value,
     fallback_cwd: &std::path::Path,
@@ -77,7 +70,6 @@ fn reply_autocomplete_provider(
     ))
 }
 
-/// The reply target: the row's key plus the summary captured at arm.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReplyTarget {
     pub(super) key: String,
@@ -86,27 +78,19 @@ pub(super) struct ReplyTarget {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Headline {
-    /// The live fetch runs (the dim "Loading last response..." line).
     Loading,
-    /// The fetch landed, or the saved target's recap; `None` renders "No response
-    /// yet".
     Loaded(Option<String>),
 }
 
-/// The reply composer's state: the target, the editor owning the draft, the
-/// header's headline and time, and the submitted draft while a send or view
-/// command is out.
 pub(super) struct ReplyComposer {
     pub(super) target: ReplyTarget,
     pub(super) editor: Editor,
     pub(super) headline: Headline,
-    /// The relative age at arm.
     pub(super) time: String,
     pub(super) in_flight: Option<String>,
 }
 
 impl ReplyComposer {
-    /// The live target replies; the saved target resumes.
     pub(super) fn placeholder(&self) -> &'static str {
         if self.target.summary.get("activeSessionId").is_some() {
             "Write a reply to this agent"
@@ -115,9 +99,6 @@ impl ReplyComposer {
         }
     }
 
-    /// The header line: the warning time and the headline (the first non-empty,
-    /// whitespace-collapsed line of the last assistant text) or the dim fallback
-    /// line.
     pub(super) fn header_line(&self, theme: &Theme) -> Line {
         let headline = match &self.headline {
             Headline::Loaded(Some(text)) => reply_headline(text).map_or_else(
@@ -139,15 +120,12 @@ impl ReplyComposer {
     }
 }
 
-/// The first non-empty line with its whitespace collapsed.
 fn reply_headline(text: &str) -> Option<String> {
     text.lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .find(|line| !line.is_empty())
 }
 
-/// The replyable row's key (`activeSessionId ?? id`) — the same derivation the
-/// disarm guard compares against.
 fn reply_key(summary: &Value) -> String {
     summary
         .get("activeSessionId")
@@ -157,17 +135,12 @@ fn reply_key(summary: &Value) -> String {
         .to_string()
 }
 
-/// A successful send's landed facts: the resumed summary (the composer's
-/// selection follows it) and the sticky cwd notice when the resume fell back to
-/// the view's cwd.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReplySent {
     pub(super) resumed: Option<Value>,
     pub(super) cwd_notice: Option<String>,
 }
 
-/// One reply send the run loop dispatches, carrying the CURRENT summary the
-/// send resolves to.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReplyRequest {
     pub(super) key: String,
@@ -175,12 +148,9 @@ pub(super) struct ReplyRequest {
     pub(super) text: String,
     pub(super) behavior: Option<StreamingBehavior>,
     pub(super) resume_config: Value,
-    /// The missing-directory notice the resume config carries; the sticky status
-    /// on success.
     pub(super) cwd_notice: Option<String>,
 }
 
-/// One `/kill` view command the run loop dispatches.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct KillRequest {
     pub(super) key: String,
@@ -188,8 +158,6 @@ pub(super) struct KillRequest {
 }
 
 impl AgentsViewMode {
-    /// The selected row's reply target: a top-level agent with a live session or a
-    /// saved file, never the row an armed delete sits on.
     pub(super) fn reply_target(&self) -> Option<ReplyTarget> {
         let row = self
             .rows
@@ -224,8 +192,6 @@ impl AgentsViewMode {
         matches!(&self.composer, Composer::Reply(reply) if reply.target.key == key)
     }
 
-    /// Arm the reply composer over the selected agent row — the same target
-    /// disarms.
     pub(super) fn toggle_reply(&mut self) {
         let Some(target) = self.reply_target() else {
             return;
@@ -237,12 +203,9 @@ impl AgentsViewMode {
         self.arm_reply(target);
     }
 
-    /// The composer owns a fresh editor (the search field's query stays untouched);
-    /// a live target arms the headline fetch, a saved one starts from its recap.
     fn arm_reply(&mut self, target: ReplyTarget) {
         let mut editor = Editor::new();
         editor.set_keybindings(self.keybindings.clone());
-        // The editor's provider swaps for the reply one.
         editor.set_autocomplete_provider(reply_autocomplete_provider(
             &target.summary,
             &self.options.cwd,
@@ -284,15 +247,11 @@ impl AgentsViewMode {
         }));
     }
 
-    /// The composer drops (its editor with it) and the rows rebuild.
     pub(super) fn disarm_reply(&mut self) {
         self.composer = Composer::Search;
         self.rebuild_rows();
     }
 
-    /// The reply stays armed only while the selection sits on the targeted agent
-    /// row — a move off it (a nested row, another agent, a re-keyed runtime)
-    /// disarms.
     pub(super) fn disarm_reply_off_selected(&mut self) {
         let on_target = match (&self.composer, self.rows.get(self.selected)) {
             (Composer::Reply(reply), Some(row)) => {
@@ -305,10 +264,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// The target's CURRENT summary at send time: the unified records by
-    /// identity/alias, then the live roster by active id, then the captured
-    /// summary — with its stale runtime id dropped when a persisted target left
-    /// the live catalog but has its file.
     pub(super) fn current_reply_summary(&self, target: &ReplyTarget) -> Value {
         let identity = crate::agents_view_forest::summary_identity(&target.summary);
         if let Some(record) = self
@@ -316,9 +271,6 @@ impl AgentsViewMode {
             .into_iter()
             .find(|record| record.identity == identity || record.aliases.contains(&identity))
         {
-            // The merged summary a row acts on: the live summary with saved fields
-            // filling the gaps; saved-only records in their synthesized archived
-            // shape (the raw catalog row carries `path`, not `sessionFile`).
             return crate::agents_view_state::summary_for_record(&record);
         }
         let active = target
@@ -337,9 +289,6 @@ impl AgentsViewMode {
         }
         let mut summary = target.summary.clone();
         if summary.get("sessionFile").is_some() && summary.get("activeSessionId").is_some() {
-            // A persisted target missing from the live catalog can still resume
-            // from its file, but its captured runtime id is stale — the key leaves
-            // entirely, so the presence checks read it as saved.
             if let Some(object) = summary.as_object_mut() {
                 object.remove("activeSessionId");
             }
@@ -349,52 +298,39 @@ impl AgentsViewMode {
         summary
     }
 
-    /// The reply-mode key routing: the cancel keys disarm, the empty-editor gates
-    /// run the view's row actions, the follow-up key queues, and every other key
-    /// (Enter included) goes to the editor. The composer comes in owned and goes
-    /// back only where the mode continues.
     pub(super) fn handle_reply_key(
         &mut self,
         mut reply: Box<ReplyComposer>,
         was_delete_armed: Option<PendingDelete>,
         key: &str,
     ) {
-        // ctrl+c disarms — the composer's hints advertise it as cancel, never the
-        // exit flow.
         if self.keybindings.matches(key, "app.clear") {
             self.disarm_reply();
             return;
         }
         let empty = reply.editor.get_text().is_empty();
         if empty {
-            // The rename gate disarms first, then enters the rename composer.
             if self.keybindings.matches(key, "app.agents.rename") {
                 self.enter_rename_mode();
                 return;
             }
-            // The stop-or-delete confirm: the reply stays armed behind it.
             if self.keybindings.matches(key, "app.agents.delete") {
                 self.confirm_delete_for_selected(was_delete_armed);
                 self.composer = Composer::Reply(reply);
                 return;
             }
-            // The reply key toggles — the same target disarms.
             if self.keybindings.matches(key, "app.agents.reply") {
                 self.composer = Composer::Reply(reply);
                 self.toggle_reply();
                 return;
             }
-            // The program toggle — the reply stays armed.
             if self.keybindings.matches(key, "app.agents.program") {
                 self.cycle_program_for_selected();
                 self.composer = Composer::Reply(reply);
                 return;
             }
         }
-        // alt+enter queues the reply as a follow-up (a blank draft is a no-op).
         if self.keybindings.matches(key, "app.message.followUp") {
-            // Unlike Enter, this path skips the editor's clear — the send arm
-            // clears the buffer itself.
             let text = reply.editor.get_expanded_text();
             if text.trim().is_empty() {
                 self.composer = Composer::Reply(reply);
@@ -403,9 +339,6 @@ impl AgentsViewMode {
             }
             return;
         }
-        // The editor's own app checks: agents-back disarms before the editor's
-        // cursor motions — Left never moves the cursor in the TS reply composer
-        // (a surprising TS behavior, ported for parity) — and escape disarms.
         if self.keybindings.matches(key, "app.agents.back") {
             self.disarm_reply();
             return;
@@ -414,16 +347,10 @@ impl AgentsViewMode {
             self.disarm_reply();
             return;
         }
-        // Exit on an empty draft; a draft in flight keeps the editor's delete-char
-        // reading.
         if empty && self.keybindings.matches(key, "app.exit") {
             self.running = false;
             return;
         }
-        // The editor owns Enter: it applies an open completion (a typed-exact
-        // command falls through and submits), turns a trailing backslash into a
-        // newline, and a submit clears the buffer and hands over the trimmed,
-        // paste-expanded text.
         reply.editor.handle_input(key);
         let submitted = reply
             .editor
@@ -439,9 +366,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// The trimmed text routes through the view commands (`/name`, `/kill`), the
-    /// rejection, or the send. `behavior` is the queued follow-up (`None` resolves
-    /// steer from the target's streaming state).
     fn submit_reply(
         &mut self,
         mut reply: Box<ReplyComposer>,
@@ -449,9 +373,6 @@ impl AgentsViewMode {
         follow_up: Option<StreamingBehavior>,
     ) {
         let text = value.trim().to_string();
-        // The builtin alias resolution over the view-command name list: the
-        // submitted `value` restores on the command's own failures (not the
-        // trimmed text).
         if let Some((name, args)) = parse_view_command(&text) {
             if name == "name" {
                 self.submit_name_command(&mut reply, &value, &args);
@@ -495,8 +416,6 @@ impl AgentsViewMode {
         self.composer = Composer::Reply(reply);
     }
 
-    /// The `/name` view command: the rename flow against the CURRENT summary; on
-    /// success the reply disarms, on failure the draft restores.
     fn submit_name_command(&mut self, reply: &mut Box<ReplyComposer>, value: &str, args: &str) {
         let name = args.trim().to_string();
         if name.is_empty() {
@@ -515,8 +434,6 @@ impl AgentsViewMode {
         self.pending_rename = Some(Rename { target, name });
     }
 
-    /// The `/kill` view command: an inactive target warns; a live one dispatches
-    /// (a finished agent counts as stopped).
     fn submit_kill_command(&mut self, reply: &mut Box<ReplyComposer>, value: &str) {
         let current = self.current_reply_summary(&reply.target);
         let Some(active) = current
@@ -538,9 +455,6 @@ impl AgentsViewMode {
         });
     }
 
-    /// The view's create config with the saved session's cwd removed — or
-    /// overridden with the view's cwd (and its notice) when the saved directory no
-    /// longer exists.
     fn resume_config(&self, summary: &Value) -> (Value, Option<String>) {
         let mut config = self.options.create_config.clone();
         let saved_cwd = summary
@@ -566,7 +480,6 @@ impl AgentsViewMode {
         (config, notice)
     }
 
-    /// A re-targeted or disarmed composer drops the result.
     pub(super) fn headline_result(&mut self, key: &str, result: Result<Option<String>, String>) {
         if !self.reply_armed_on(key) {
             return;
@@ -586,9 +499,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// One landed reply send: the sticky cwd notice or "Reply sent" on success (the
-    /// resumed summary selects, and the composer disarms under the
-    /// unchanged-target guard), the failure status and the draft restore on error.
     pub(super) fn reply_result(&mut self, key: &str, outcome: Result<ReplySent, String>) {
         match outcome {
             Ok(sent) => {
@@ -598,9 +508,6 @@ impl AgentsViewMode {
                 } else {
                     self.set_status("Reply sent");
                 }
-                // Both run under the unchanged-composer guard: a re-armed
-                // composer carries no in-flight draft, so a late result never
-                // disarms over the user's fresh compose.
                 if self.reply_in_flight(key) {
                     if let Some(resumed) = sent.resumed {
                         self.select_summary_row(&resumed);
@@ -619,14 +526,10 @@ impl AgentsViewMode {
         }
     }
 
-    /// One landed `/kill`: the composer disarms under the unchanged-target guard,
-    /// the status reports the stop, and the roster push refreshes the rows behind
-    /// it.
     pub(super) fn kill_result(&mut self, key: &str, outcome: Result<(), String>) {
         match outcome {
             Ok(()) => {
                 self.actions.push("killed");
-                // The kill arm disarms the unchanged composer with no editor check.
                 if self.reply_in_flight(key) {
                     self.disarm_reply();
                 }
@@ -641,22 +544,16 @@ impl AgentsViewMode {
         }
     }
 
-    /// The composer that dispatched the in-flight send or view command: a re-armed
-    /// composer on the same target carries no in-flight draft, so a late result
-    /// never disarms or restores over the user's fresh compose.
     fn reply_in_flight(&self, key: &str) -> bool {
         matches!(&self.composer, Composer::Reply(reply)
             if reply.target.key == key && reply.in_flight.is_some())
     }
 
-    /// The armed composer's editor is empty.
     fn reply_editor_empty(&self, key: &str) -> bool {
         matches!(&self.composer, Composer::Reply(reply)
             if reply.target.key == key && reply.editor.get_text().is_empty())
     }
 
-    /// The in-flight draft goes back only when the composer is still armed on the
-    /// same target with an empty editor (the user did not re-arm or start typing).
     fn restore_reply_draft(&mut self, key: &str) {
         if let Composer::Reply(reply) = &mut self.composer {
             if reply.target.key == key && reply.editor.get_text().is_empty() {
@@ -667,8 +564,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// TS `selectSummary`: land the selection on the resumed session's
-    /// row (the identity the rebuild's restore reads).
     fn select_summary_row(&mut self, summary: &Value) {
         let identity = crate::agents_view_forest::summary_identity(summary);
         if let Some(index) = self.rows.iter().position(|row| row.identity == identity) {
@@ -678,14 +573,12 @@ impl AgentsViewMode {
     }
 }
 
-/// The draft goes back when the composer still sits empty.
 fn restore_reply_draft(reply: &mut Box<ReplyComposer>, value: &str) {
     if reply.editor.get_text().is_empty() {
         reply.editor.set_text(value);
     }
 }
 
-/// The row-targeted view commands, through the builtin alias resolution.
 fn parse_view_command(text: &str) -> Option<(String, String)> {
     let (typed, args) = parse_slash_command(text)?;
     let registry = SlashCommandRegistry::builtin_cached();
@@ -698,8 +591,6 @@ fn parse_view_command(text: &str) -> Option<(String, String)> {
         .then_some((name, args))
 }
 
-/// A builtin that is neither session-owned nor a view command never goes to the
-/// model as plain prompt text.
 fn reply_command_rejection(text: &str) -> Option<String> {
     let (typed, _args) = parse_slash_command(text)?;
     let registry = SlashCommandRegistry::builtin_cached();
@@ -721,8 +612,6 @@ fn reply_command_rejection(text: &str) -> Option<String> {
     ))
 }
 
-/// The rename target a `/name` dispatches against: the live session first, the
-/// saved file second; `None` is the cannot-rename warning.
 fn rename_target_from_summary(summary: &Value) -> Option<RenameTarget> {
     let active = summary
         .get("activeSessionId")
@@ -742,8 +631,6 @@ fn rename_target_from_summary(summary: &Value) -> Option<RenameTarget> {
     })
 }
 
-/// One headline fetch, detached off the key loop (the exit drain never waits on
-/// it).
 pub(super) fn spawn_headline_fetch(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,
@@ -781,9 +668,6 @@ pub(super) fn spawn_headline_fetch(
     });
 }
 
-/// One reply send: the saved target resumes into the daemon first (`create` with
-/// the resume config), then the prompt delivers through the same path as a live
-/// reply — the "Sending reply..." progress rides the wire between the two.
 pub(super) fn spawn_reply_dispatch(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,
@@ -813,8 +697,6 @@ async fn send_reply(
         .filter(|id| !id.is_empty())
         .map(str::to_string);
     if active_session_id.is_none() {
-        // The create carries the view's resume config and the saved file; the
-        // fresh summary is the authoritative target for the prompt.
         let Some(session_path) = request
             .summary
             .get("sessionFile")
@@ -830,9 +712,6 @@ async fn send_reply(
             .and_then(Value::as_bool)
             .filter(|disabled| *disabled)
             .map(|_| true);
-        // The resumed session runs in THIS pane: the create carries the
-        // client's Herdr pane identity like every create (a client
-        // outside a Herdr pane sends nothing — the wire keeps its shape).
         let client_env = {
             let env =
                 pa_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
@@ -875,7 +754,6 @@ async fn send_reply(
         sent.resumed = Some(summary);
         active_session_id = Some(active);
     }
-    // TS's mid-send status (after the resume, before the prompt).
     let _ = ui_tx.send(UiInput::ReplyProgress("Sending reply...".to_string()));
     let prompt = client
         .request(DaemonCommand::Prompt {
@@ -908,8 +786,6 @@ async fn send_reply(
     }
 }
 
-/// One `/kill` dispatch: an `Unknown active session:` refusal counts as stopped
-/// (the agent already finished).
 pub(super) fn spawn_kill_dispatch(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,

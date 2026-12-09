@@ -1,12 +1,7 @@
-//! The supervisor's operator-note surface: the daemon-event and session-channel
-//! notes, the rotating log line, and the spawn-ledger assembly.
 use super::{paths, util, Arc, Result, Supervisor, Value};
 
-/// How long the frequent supervision events accumulate before their one
-/// `daemon event` summary.
 const DAEMON_EVENT_SUMMARY_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// The supervision counters of the current summary window.
 pub(crate) struct DaemonEventCounts {
     window_started: std::time::Instant,
     counts: std::collections::BTreeMap<String, u64>,
@@ -33,12 +28,6 @@ fn send_daemon_event_summary(client: &pa_telemetry::TelemetryClient, counts: &Da
 }
 
 impl Supervisor {
-    /// The daemon's live recording gate: the same env-then-settings
-    /// resolution the client's delivery pass and the session seams apply,
-    /// asked per event, so a `/telemetry` flip lands without a restart.
-    /// Daemon events count and fire only while it is on — an opt-out
-    /// window's events never ride a later summary or incident after a
-    /// re-enable.
     fn telemetry_recording_on(&self) -> bool {
         let cwd = std::env::current_dir().unwrap_or_default();
         let switch = pa_core::session_engine::telemetry::telemetry_enabled_switch(
@@ -48,8 +37,6 @@ impl Supervisor {
         (switch.enabled)()
     }
 
-    /// Emit the parent-death child close's `daemon event`: a count only. Zero closes
-    /// never emit (no children died with the worker).
     pub(crate) fn note_children_closed(&self, count: usize) {
         if count == 0 {
             return;
@@ -62,8 +49,6 @@ impl Supervisor {
         }
     }
 
-    /// Emit the live-catalog warm-up settle's `daemon event` (schema v1,
-    /// kind `catalog_refresh`): the served model count, primitives only.
     pub(super) fn note_catalog_refresh(&self, count: usize) {
         if !self.telemetry_recording_on() {
             return;
@@ -73,9 +58,6 @@ impl Supervisor {
         }
     }
 
-    /// Count a frequent supervision event (attach/detach, worker exits and
-    /// restarts, overloads, refusals) into the window's `daemon event`
-    /// summary (best-effort; no-op when the daemon is opted out).
     pub(crate) fn note_daemon_event(&self, kind: &str, exit_reason: Option<&str>) {
         let key = match (kind, exit_reason) {
             ("worker_exited", Some("normal")) => "worker_exited_normal_count".to_string(),
@@ -85,7 +67,6 @@ impl Supervisor {
         self.count_daemon_event(|counts| *counts.counts.entry(key).or_default() += 1);
     }
 
-    /// Count one served saved-session listing and its usage-bearing rows.
     pub(crate) fn note_saved_sessions_listed(&self, rows_with_usage: usize) {
         self.count_daemon_event(|counts| {
             *counts
@@ -98,12 +79,8 @@ impl Supervisor {
         });
     }
 
-    /// Apply one count; once the window is an hour old, send the summary
-    /// and start a new window.
     fn count_daemon_event(&self, update: impl FnOnce(&mut DaemonEventCounts)) {
         if !self.telemetry_recording_on() {
-            // Count only while telemetry is on, so an opt-out window's
-            // events never ride the next summary after a re-enable.
             return;
         }
         let Some(client) = self.telemetry.lock().unwrap().clone() else {
@@ -119,9 +96,6 @@ impl Supervisor {
         }
     }
 
-    /// The daemon's exit: send the current window's partial summary and
-    /// drain the telemetry client, so the last window's counts and any
-    /// queued event are not lost when the process ends.
     pub(super) async fn flush_telemetry_on_exit(&self) {
         let Some(client) = self.telemetry.lock().unwrap().take() else {
             return;
@@ -138,8 +112,6 @@ impl Supervisor {
         let _ = client.shutdown().await;
     }
 
-    /// Publish one session event to the session's attached connections. A full queue
-    /// drops the frame; the stall-cycle transition lands in the daemon log.
     pub(crate) fn publish_session_event(&self, active_session_id: &str, payload: &Arc<Value>) {
         let outcome = self.session_subscribers.publish(active_session_id, payload);
         if !outcome.lagged.is_empty() {
@@ -150,8 +122,6 @@ impl Supervisor {
         }
     }
 
-    /// The abort supervision's declaration event (`daemon event` schema v1,
-    /// kind `compaction_abort_declared`): one count, never session payload.
     pub(crate) fn note_compaction_abort_declared(&self) {
         if !self.telemetry_recording_on() {
             return;
@@ -165,9 +135,6 @@ impl Supervisor {
         self.log.append(&format!("[{}] {message}", util::now_iso()));
     }
 
-    /// The spawn ledger for one sessions dir (TS `rlmSpawnLedgerFor`): the
-    /// default dir's ledger is memoized; any other dir constructs a fresh
-    /// instance (its seeding no-ops when its ledger file exists).
     pub(crate) async fn rlm_spawn_ledger_for(
         self: &Arc<Self>,
         session_dir: Option<&str>,

@@ -1,10 +1,5 @@
-//! Thinking-level semantics over the shared [`Model`] type: which levels a model supports, how a
-//! requested level clamps, and the wire vocabulary. Pure functions over `pa-types` data, so every
-//! crate that holds a `Model` gets them without depending on `pa-ai`.
-
 use crate::ai::{Model, ModelThinkingLevel};
 
-/// The full thinking-level ladder, weakest to strongest (TS `EXTENDED_THINKING_LEVELS`).
 pub const EXTENDED_THINKING_LEVELS: [ModelThinkingLevel; 7] = [
     ModelThinkingLevel::Off,
     ModelThinkingLevel::Minimal,
@@ -30,10 +25,6 @@ pub fn thinking_level_index(level: ModelThinkingLevel) -> usize {
         .expect("thinking level is always in EXTENDED_THINKING_LEVELS")
 }
 
-/// Whether the model has a thinking surface at all (TS `supportsThinking`): the coarse `reasoning`
-/// flag, or a thinking-level map with at least one wired level (the live catalog ships `reasoning:
-/// false` models with an addressable `xhigh`). An all-null map is the "keep reasoning output, send
-/// no unverified controls" encoding, not a capability claim.
 #[must_use]
 pub fn supports_thinking(model: &Model) -> bool {
     model.reasoning
@@ -43,9 +34,6 @@ pub fn supports_thinking(model: &Model) -> bool {
             .is_some_and(|map| map.values().any(Option::is_some))
 }
 
-/// Thinking levels the model supports: "off" only for a model without a
-/// thinking surface; otherwise every level that is not explicitly mapped to
-/// null. `xhigh`/`max` additionally require an explicit mapping.
 #[must_use]
 pub fn get_supported_thinking_levels(model: &Model) -> Vec<ModelThinkingLevel> {
     if !supports_thinking(model) {
@@ -68,8 +56,6 @@ pub fn get_supported_thinking_levels(model: &Model) -> Vec<ModelThinkingLevel> {
         .collect()
 }
 
-/// Clamp a requested thinking level to what the model supports, preferring the
-/// nearest higher level then the nearest lower one.
 #[must_use]
 pub fn clamp_thinking_level(model: &Model, level: ModelThinkingLevel) -> ModelThinkingLevel {
     let available = get_supported_thinking_levels(model);
@@ -93,17 +79,12 @@ pub fn clamp_thinking_level(model: &Model, level: ModelThinkingLevel) -> ModelTh
         .unwrap_or(ModelThinkingLevel::Off)
 }
 
-/// The weakest reasoning a request may send: `None` (the provider default)
-/// when the model can run with thinking off, else its lowest supported level.
-/// Toggle-based routes read omitted reasoning as "thinking off", which
-/// mandatory-thinking models reject.
 #[must_use]
 pub fn minimum_reasoning(model: &Model) -> Option<ModelThinkingLevel> {
     let minimum = clamp_thinking_level(model, ModelThinkingLevel::Off);
     (minimum != ModelThinkingLevel::Off).then_some(minimum)
 }
 
-/// Identity compare (`modelsAreEqual`): provider plus id.
 #[must_use]
 pub fn models_are_equal(a: Option<&Model>, b: Option<&Model>) -> bool {
     match (a, b) {
@@ -112,7 +93,6 @@ pub fn models_are_equal(a: Option<&Model>, b: Option<&Model>) -> bool {
     }
 }
 
-/// Parse a thinking level from its wire name ("off", "minimal", ...).
 #[must_use]
 pub fn thinking_level_from_str(name: &str) -> Option<ModelThinkingLevel> {
     EXTENDED_THINKING_LEVELS
@@ -121,7 +101,6 @@ pub fn thinking_level_from_str(name: &str) -> Option<ModelThinkingLevel> {
         .copied()
 }
 
-/// Build a thinking level map from pairs (helper for tests and catalogs).
 #[must_use]
 pub fn thinking_level_map(
     pairs: &[(ModelThinkingLevel, Option<&str>)],
@@ -178,8 +157,6 @@ mod tests {
             clamp_thinking_level(&m, ModelThinkingLevel::Off),
             ModelThinkingLevel::Off
         );
-        // TS ground truth: medium maps to null so it clamps up to high;
-        // xhigh clamps down to high via the nearest-higher-then-lower rule.
         assert_eq!(
             clamp_thinking_level(&m, ModelThinkingLevel::Minimal),
             ModelThinkingLevel::Minimal
@@ -206,8 +183,6 @@ mod tests {
 
     #[test]
     fn an_addressable_map_enables_thinking_without_the_reasoning_flag() {
-        // The live catalog's `gpt-5.3-chat-latest` shape: the map is the
-        // stronger capability signal, so the levels answer from it.
         let map = thinking_level_map(&[
             (ModelThinkingLevel::Off, None),
             (ModelThinkingLevel::Xhigh, Some("xhigh")),
@@ -230,7 +205,6 @@ mod tests {
 
         assert!(supports_thinking(&model(true, None)));
         assert!(!supports_thinking(&model(false, None)));
-        // A map that only disables (`off` → "none") still addresses a level.
         let toggle = thinking_level_map(&[(ModelThinkingLevel::Off, Some("none"))]);
         assert!(supports_thinking(&model(false, Some(toggle))));
     }
@@ -266,7 +240,6 @@ mod tests {
             (ModelThinkingLevel::High, Some("high")),
         ]);
         let m = model(true, Some(map));
-        // Off is null (disabled); xhigh/max need an explicit mapping.
         assert_eq!(
             get_supported_thinking_levels(&m),
             vec![

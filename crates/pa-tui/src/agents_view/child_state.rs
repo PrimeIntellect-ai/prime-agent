@@ -1,56 +1,29 @@
-//! Spawned-child execution and reply state for the agents view (Discussion #4268).
-//!
-//! Reads the daemon's projected camelCase child-outcome wire fields
-//! (`taskState`, `repliedSinceTask`, `answerPreview`, `error`, plus
-//! `workerState == "failed"`) through the shared activity table in
-//! [`pa_types::daemon::agent_roster::classify_child_roster_state`] so the
-//! agents view and CLI sessions table agree on running, replied, and terminal
-//! outcomes.
-
 use pa_types::daemon::agent_roster::{classify_child_roster_state, ChildRosterOutcome};
 use serde_json::Value;
 
 use crate::agents_view_forest::{AgentsViewRow, RowKind};
 use crate::theme::ThemeColor;
 
-/// Maximum characters kept for an answer preview or error detail line before
-/// appending an ellipsis so huge child outputs stay bounded in the detail block.
 const DETAIL_MAX_CHARS: usize = 240;
 
-/// Running-row glyph frames shared across the agents view pulse cadence.
 pub(super) const RUNNING_ICONS: [&str; 4] = ["\u{25c7}", "\u{25c8}", "\u{25c6}", "\u{25c8}"];
 
-/// Execution/settlement outcome for a spawned child row.
-///
-/// Explicit reply delivery is stored separately on [`ChildState`] so no pushed
-/// reply never hides a pullable final answer, and an error without detail stays
-/// visibly an error rather than collapsing into an empty answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ChildOutcome {
-    /// Admitted or still executing (`taskState == "running"` or live running
-    /// activity in the shared activity table).
     Running,
-    /// Settled successfully with a non-empty final answer preview.
     SettledAnswer { preview: String },
-    /// Settled successfully with no final answer preview.
     SettledEmpty,
-    /// Settled with an error; `detail` is `None` when no error text was reported.
     Failed { detail: Option<String> },
-    /// Settled as cancelled; `detail` carries any optional reason text.
     Cancelled { detail: Option<String> },
 }
 
-/// Distinct rendered state for one spawned child row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChildState {
     pub(super) outcome: ChildOutcome,
-    /// Whether the child sent an explicit parent-directed reply since the task
-    /// started (`repliedSinceTask`), orthogonal to `outcome`.
     pub(super) explicit_reply: Option<bool>,
 }
 
 impl ChildState {
-    /// Row icon and color for this child state.
     #[must_use]
     pub(super) fn row_icon(&self, pulse: usize) -> (&'static str, ThemeColor) {
         match self.outcome {
@@ -62,7 +35,6 @@ impl ChildState {
         }
     }
 
-    /// Compact inline label and color for the row's primary outcome.
     #[must_use]
     pub(super) fn outcome_label(&self) -> (&'static str, ThemeColor) {
         match self.outcome {
@@ -74,14 +46,11 @@ impl ChildState {
         }
     }
 
-    /// Optional explicit-reply chip appended alongside the outcome label.
     #[must_use]
     pub(super) fn explicit_reply_label(&self) -> Option<&'static str> {
         (self.explicit_reply == Some(true)).then_some("replied")
     }
 
-    /// Selected-row detail lines `(text, tone)` describing settlement state,
-    /// explicit reply delivery, and any answer preview or error detail.
     #[must_use]
     pub(super) fn detail_lines(&self) -> Vec<(String, ThemeColor)> {
         let reply_suffix = match self.explicit_reply {
@@ -140,9 +109,6 @@ impl ChildState {
     }
 }
 
-/// Derive a distinct [`ChildState`] for a spawned child row when its roster
-/// summary carries daemon-projected child outcome fields. Non-subagent rows and
-/// bare legacy summaries without projected child outcomes return `None`.
 #[must_use]
 pub(super) fn classify_child_state(row: &AgentsViewRow) -> Option<ChildState> {
     if !is_spawned_child_row(row) {
@@ -171,8 +137,6 @@ fn sanitize_detail(raw: &str) -> Option<String> {
     }
 }
 
-/// Classify a spawned child roster summary JSON value into a [`ChildState`]
-/// through [`classify_child_roster_state`].
 #[must_use]
 pub(super) fn classify_summary(summary: &Value) -> Option<ChildState> {
     let state = classify_child_roster_state(summary)?;

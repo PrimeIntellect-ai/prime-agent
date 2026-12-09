@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,12 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the dock's Subagents panel exit (the operator's
-//! 2026-09-26 ruling): leaving the scoped agents view reopens the scope
-//! root's chat with the dock focused on the SUBAGENTS item — the panel's own
-//! dock icon — not the prompt bar. Proven behaviorally: a bare Enter re-opens
-//! the scoped view, and the scoped view's outcome carries `scope_back`.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -48,7 +40,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -59,7 +50,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -154,9 +145,6 @@ fn write_fixture(
     path
 }
 
-/// The interactive options for one fixture session; `restore_dock_focus`
-/// rides the scope-back reopen exactly the way the agents-view flow
-/// passes it.
 fn session_options(
     socket: &Path,
     session_dir: &Path,
@@ -199,7 +187,6 @@ fn session_options(
     }
 }
 
-/// The scoped agents view over `scope`, run headless through `steps`.
 async fn run_scoped_view(
     socket: &Path,
     session_dir: &Path,
@@ -237,10 +224,6 @@ async fn run_scoped_view(
         .outcome
 }
 
-/// One full scope-back cycle: the parent's chat opens with the dock's
-/// Subagents group selectable, the scoped agents view is entered from the
-/// dock and left with `exit_key`, and the reopened chat's bare Enter re-opens
-/// the scoped view.
 async fn scope_exit_keeps_the_subagents_item(exit_key: &'static str) {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
@@ -278,9 +261,6 @@ async fn scope_exit_keeps_the_subagents_item(exit_key: &'static str) {
         })
         .expect("append spawn edge");
 
-    // Run 1 — the attached parent's chat: Down focuses the dock (the
-    // ledger-seeded child makes the Subagents group the first selectable
-    // one) and Enter opens the scoped agents view (the panel).
     let options = session_options(
         &supervisor.socket,
         &session_dir,
@@ -323,9 +303,6 @@ async fn scope_exit_keeps_the_subagents_item(exit_key: &'static str) {
         .filter(|id| !id.is_empty())
         .expect("the scope names the parent's live session");
 
-    // Run 2 — the scoped agents view (the Subagents panel): the exit key
-    // hands the pane back to the scope root's chat, and the outcome carries
-    // `scope_back`.
     let view = run_scoped_view(
         &supervisor.socket,
         &session_dir,
@@ -346,9 +323,6 @@ async fn scope_exit_keeps_the_subagents_item(exit_key: &'static str) {
         "the scoped panel's exit marks the reopen (the flag the flow passes on)"
     );
 
-    // Run 3 — the reopened chat: the scope-back flag rides the options
-    // (the flow's own wiring), so the dock starts focused on the
-    // Subagents item. The bare Enter re-opens the scoped view.
     let options = session_options(
         &supervisor.socket,
         &session_dir,
@@ -397,9 +371,6 @@ async fn scoped_view_left_returns_to_the_subagents_dock_item() {
     scope_exit_keeps_the_subagents_item("left").await;
 }
 
-/// A fresh session with no subagents (and no messages yet): Down focuses the
-/// dock, Enter opens the session's own scoped agents view. Returns the scope
-/// and the session's file, the path a child binds to.
 async fn open_fresh_session_scope(socket: &Path, session_dir: &Path) -> (AgentsViewScope, String) {
     let plan = HeadlessPlan {
         steps: vec![
@@ -456,9 +427,6 @@ fn assert_scoped_frame(frame: &str) {
     );
 }
 
-/// The operator's report: a session with zero subagents fell back to the
-/// top-level agents view. Its dock entry opens the session's own scoped
-/// view, empty, and the new action starts a child bound to the session.
 #[tokio::test]
 async fn a_session_without_subagents_opens_its_empty_scoped_view() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -498,8 +466,6 @@ async fn a_session_without_subagents_opens_its_empty_scoped_view() {
     );
 }
 
-/// A child bound to the session while its empty scoped view is open pops in
-/// without reopening the view.
 #[tokio::test]
 async fn a_child_created_under_the_open_empty_scope_appears_live() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -510,7 +476,6 @@ async fn a_child_created_under_the_open_empty_scope_appears_live() {
     let live_dir = dir.path().join("live");
     std::fs::create_dir_all(&live_dir).expect("live dir");
 
-    // The plan wakes the child's create once the empty scoped view rendered.
     let empty_rendered = std::sync::Arc::new(tokio::sync::Notify::new());
     let view = run_scoped_view(
         &supervisor.socket,
@@ -529,9 +494,6 @@ async fn a_child_created_under_the_open_empty_scope_appears_live() {
             AgentsStep::Key("escape".to_string()),
         ],
     );
-    // The child's file lives outside the session dir, so the saved catalog
-    // never lists it: the row can only arrive live from the create. The
-    // frame order below proves the view showed the empty scope first.
     let create_child = async {
         empty_rendered.notified().await;
         let child_path = write_fixture(

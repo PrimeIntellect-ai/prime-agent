@@ -1,9 +1,3 @@
-//! Interactive agent session over the daemon: attach to a live session, send prompts, render
-//! streamed assistant output, and switch sessions. The session loop keeps running in the daemon
-//! worker, so closing the UI detaches instead of stopping the session. Two UI sources drive the
-//! same loop: a crossterm terminal and a headless plan (the verifier seam: the identical path
-//! without a TTY).
-
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
@@ -79,9 +73,6 @@ pub enum SessionSelection {
 }
 
 impl SessionSelection {
-    /// How a roster summary opens: attach its live runtime
-    /// (`activeSessionId`), else resume its saved file (`sessionFile`);
-    /// `None` when it has neither.
     pub(crate) fn open_summary(summary: &Value) -> Option<Self> {
         let field = |name: &str| {
             summary
@@ -411,13 +402,8 @@ impl std::fmt::Debug for InteractiveOptions {
 }
 
 impl InteractiveOptions {
-    /// The `create` config carried on every new-session request (the agents view
-    /// reuses it as the base of a resume's config).
     #[must_use]
     pub fn create_config(&self) -> Value {
-        // `executionMode` is the telemetry execution mode the daemon
-        // worker stamps on the session's events (TS main.ts
-        // `executionMode: appMode`).
         let mut config = json!({
             "cwd": self.cwd.display().to_string(),
             "executionMode": "interactive",
@@ -456,74 +442,36 @@ impl InteractiveOptions {
     }
 }
 
-/// Result of an interactive run: session identity plus, in headless mode, the rendered frames.
 #[derive(Debug, Clone, Default)]
 pub struct InteractiveOutcome {
     pub active_session_id: String,
     pub session_id: String,
-    /// The resume-hint line (a resumable, flushed session), for the composition root to print
-    /// after the terminal is restored.
     pub resume_hint: Option<String>,
     pub last_assistant_text: Option<String>,
     pub frames: Vec<String>,
-    /// OSC 52 clipboard sequences emitted during the run (headless capture only; terminal
-    /// runs write them to stdout directly).
     pub clipboard_emissions: Vec<String>,
-    /// `/resume` requested the agents view next (return-to-session flow).
     pub return_to_agents_view: bool,
-    /// The subagent summary line opened the agents view scoped to this session's subtree;
-    /// `None` with `return_to_agents_view` means the plain view.
     pub agents_view_scope: Option<crate::agents_view::AgentsViewScope>,
-    /// `/resume <selector>` requested this session next.
     pub selection_request: Option<SessionSelection>,
-    /// The requested session's RLM depth, when the requester read it from the roster.
     pub selection_rlm_depth: Option<u32>,
-    /// Where leaving the requested session returns (see [`SelectionOrigin`]); `None` returns to
-    /// the agents view.
     pub selection_origin: Option<SelectionOrigin>,
-    /// Texts copied out by finished mouse selections (headless runs have no terminal for
-    /// OSC 52; the verifiers read these).
     pub copies: Vec<String>,
-    /// Links opened by mouse clicks (headless runs have no terminal to hand a browser to;
-    /// the verifiers read these).
     pub opened_urls: Vec<String>,
-    /// A startup attach failed on a session that is truly gone: the run hands off to the
-    /// agents view and this notice seeds the view's status line.
     pub agents_view_notice: Option<String>,
-    /// How many first-draw windows this run served from an adopted cross-view layout handoff
-    /// (`view::handoff`): the re-entry's frames are byte-identical either way, so a zero here
-    /// is the re-render and a nonzero is the reuse.
     pub handoff_seeds: u32,
 }
 
-/// Inputs consumed by the UI loop. Terminal keys arrive one event at a time; headless steps
-/// arrive as whole submissions.
 enum UiInput {
     Key(KeyEvent),
     Paste(String),
-    /// A decoded mouse report (wheel turns; other reports are consumed at the source).
     Mouse(crate::mouse::MouseEvent),
     Submit(String),
-    /// The headless `SubmitAndSettle` step (see [`HeadlessStep`]).
-    SubmitAndSettle {
-        text: String,
-        timeout_ms: u64,
-    },
-    /// One materialized input-idle tick (the headless `SettleIdle` step).
+    SubmitAndSettle { text: String, timeout_ms: u64 },
     SettleIdle,
-    /// The end of one terminal write ([`crate::input::ReaderInput::ChunkEnd`]).
     InputChunkEnd,
-    WaitIdle {
-        timeout_ms: u64,
-    },
-    WaitRender {
-        needle: String,
-        timeout_ms: u64,
-    },
-    WaitGone {
-        needle: String,
-        timeout_ms: u64,
-    },
+    WaitIdle { timeout_ms: u64 },
+    WaitRender { needle: String, timeout_ms: u64 },
+    WaitGone { needle: String, timeout_ms: u64 },
     ScrollTop,
     Timestamp(std::sync::mpsc::Sender<(Instant, usize)>),
     Resize,

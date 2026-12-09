@@ -1,8 +1,3 @@
-//! The `/heartbeats` management view (redesigned per the operator's
-//! 2026-09-23 directive): a columned table, Enter opens the detail
-//! drill-in and the management actions in the `/mcp` control pattern.
-//! The table fills the full TUI width (the operator's 2026-09-24 ruling).
-
 use serde_json::Value;
 
 use crate::keybindings::{format_key_text, KeybindingsManager};
@@ -31,16 +26,10 @@ use render::{
 
 const PREFERRED_VISIBLE: usize = 8;
 
-/// Rows the list reserves outside its items (rule, title, blank, column
-/// header, blank, hint, blank; the scroll-indicator row rides
-/// `menu_list_layout`'s reservation, never counted twice).
 const LIST_FRAME_ROWS: usize = 7;
 
-/// The detail pane's labeled-pair row budget: the seven base pairs all
-/// fit — the schedule fact never displaces the error row.
 const MAX_DETAIL_ROWS: usize = 7;
 
-/// The management-action vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatAction {
     Pause,
@@ -49,7 +38,6 @@ pub enum HeartbeatAction {
 }
 
 impl HeartbeatAction {
-    /// The wire word (TS `heartbeat_manage` action values).
     #[must_use]
     pub fn as_wire(self) -> &'static str {
         match self {
@@ -60,51 +48,37 @@ impl HeartbeatAction {
     }
 }
 
-/// The pane's interactive mode: the columned list, or the selected heartbeat's detail drill-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     List,
-    /// The selected heartbeat's detail drill-in: the full prompt text,
-    /// the created-by facts, and the action rows (`action_index` in
-    /// their selection).
     Detail {
         heartbeat_id: String,
         action_index: usize,
     },
 }
 
-/// One key press while the view is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeartbeatsPickerAction {
-    /// Esc / Ctrl+C / back on the list: close without acting.
     Close,
-    /// Enter on an action row: the caller runs the management request.
     Manage {
         active_session_id: String,
         job_id: String,
         action: HeartbeatAction,
     },
-    /// Navigation only.
     None,
 }
 
-/// The `/heartbeats` management view.
 #[derive(Debug)]
 pub struct HeartbeatsPicker {
-    /// The scoped, sorted catalog.
     heartbeats: Vec<HeartbeatEntry>,
-    /// The selected heartbeat's job id.
     selected_heartbeat_id: Option<String>,
     mode: Mode,
-    /// The last catalog fetch failure.
     fetch_error: Option<String>,
-    /// The last management-action error.
     error: Option<String>,
     viewport_rows: usize,
 }
 
 impl HeartbeatsPicker {
-    /// Build the view over a fetched (scoped, sorted) catalog.
     #[must_use]
     pub fn new(
         heartbeats: Vec<HeartbeatEntry>,
@@ -120,16 +94,12 @@ impl HeartbeatsPicker {
             error: None,
             viewport_rows,
         };
-        // A carried selection (the dock's chosen row) survives the
-        // open; anything else lands on the first row (TS default).
         picker.selected_heartbeat_id = preselect
             .filter(|id| picker.heartbeats.iter().any(|entry| &entry.job.id == id))
             .or_else(|| picker.heartbeats.first().map(|entry| entry.job.id.clone()));
         picker
     }
 
-    /// A landed catalog refresh: replace the rows, clear the fetch
-    /// error, and keep the selection when the job survived.
     pub fn apply_catalog(&mut self, heartbeats: Vec<HeartbeatEntry>, fetch_error: Option<String>) {
         self.heartbeats = heartbeats;
         self.fetch_error = fetch_error;
@@ -138,8 +108,6 @@ impl HeartbeatsPicker {
         self.dirty_conform_mode();
     }
 
-    /// A management result: a stop removes the row, anything else
-    /// replaces the job in place; the pane returns to the list.
     pub fn apply_managed_job(&mut self, updated: HeartbeatJob, stopped: bool) {
         if stopped {
             self.heartbeats.retain(|entry| entry.job.id != updated.id);
@@ -156,26 +124,20 @@ impl HeartbeatsPicker {
         self.error = None;
     }
 
-    /// Surface a management-action failure.
     pub fn set_action_error(&mut self, error: String) {
         self.error = Some(error);
         self.mode = Mode::List;
     }
 
-    /// A background-catalog refresh failure: the rows stay
-    /// (stale-while-revalidate) and the failure renders until the next
-    /// good refresh.
     pub fn set_fetch_error(&mut self, error: Option<String>) {
         self.fetch_error = error;
     }
 
-    /// Return to the list pane without a job patch.
     pub fn back_to_list(&mut self) {
         self.mode = Mode::List;
         self.error = None;
     }
 
-    /// Reset the selection to the first row when the selected job vanished.
     fn conform_selection(&mut self, selected: Option<&str>) {
         let exists =
             selected.is_some_and(|id| self.heartbeats.iter().any(|entry| entry.job.id == id));
@@ -184,7 +146,6 @@ impl HeartbeatsPicker {
         }
     }
 
-    /// Drop a detail pane whose heartbeat vanished.
     fn dirty_conform_mode(&mut self) {
         if let Mode::Detail { heartbeat_id, .. } = self.mode.clone() {
             if !self
@@ -197,7 +158,6 @@ impl HeartbeatsPicker {
         }
     }
 
-    /// The selected row's index (first when unset).
     fn selected_index(&self) -> usize {
         self.heartbeats
             .iter()
@@ -209,8 +169,6 @@ impl HeartbeatsPicker {
         self.heartbeats.iter().find(|entry| entry.job.id == id)
     }
 
-    /// The action rows of one heartbeat: the pause/resume complement of
-    /// its status, then stop.
     fn available_actions(entry: &HeartbeatEntry) -> Vec<(String, HeartbeatAction, String)> {
         let mut actions = Vec::with_capacity(2);
         if entry.job.is_active() {
@@ -234,13 +192,10 @@ impl HeartbeatsPicker {
         actions
     }
 
-    /// One key id (TS `handleInput`, minus the busy gate: the session UI
-    /// awaits the management request itself).
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> HeartbeatsPickerAction {
         if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             return HeartbeatsPickerAction::Close;
         }
-        // Back (left): the detail pane returns to the list, the list closes.
         if kb.matches(key, "app.modal.back") {
             if self.mode == Mode::List {
                 return HeartbeatsPickerAction::Close;
@@ -268,8 +223,6 @@ impl HeartbeatsPicker {
         HeartbeatsPickerAction::None
     }
 
-    /// Move the selection: the list walks rows by job id, the detail
-    /// pane walks its action rows by index.
     fn move_selection(&mut self, delta: isize) {
         match self.mode.clone() {
             Mode::List => {
@@ -297,8 +250,6 @@ impl HeartbeatsPicker {
         }
     }
 
-    /// Enter on the list opens the selected heartbeat's detail drill-in;
-    /// Enter on an action row runs it.
     fn confirm_selection(&mut self) -> HeartbeatsPickerAction {
         match self.mode.clone() {
             Mode::List => {
@@ -326,7 +277,6 @@ impl HeartbeatsPicker {
         }
     }
 
-    /// Open the selected heartbeat's detail drill-in.
     fn open_detail(&mut self) {
         let Some(id) = self.selected_heartbeat_id.clone() else {
             return;
@@ -339,10 +289,7 @@ impl HeartbeatsPicker {
         }
     }
 
-    /// The list's visible-row budget (inline shape).
     fn visible_items(&self) -> usize {
-        // Both error blocks render two rows each when present (the
-        // fetch failure and the action failure stack in the footer).
         let reserved = LIST_FRAME_ROWS
             + match (self.error.is_some(), self.fetch_error.is_some()) {
                 (true, true) => 4,
@@ -350,8 +297,6 @@ impl HeartbeatsPicker {
                 (_, true) => 2,
                 _ => 0,
             };
-        // The shared layout floors at one row; this view must never render past
-        // its viewport, so a frame too short for any row renders none.
         if self.viewport_rows <= reserved {
             return 0;
         }
@@ -375,7 +320,6 @@ impl HeartbeatsPicker {
         }
     }
 
-    /// The list pane (the `/model` picker idiom over a columned table).
     fn render_list(&self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
         let counts: Vec<(ThemeColor, String)> = self.status_counts();
         let mut lines = pane_header_lines(theme, width, "Heartbeats", &counts, None);
@@ -409,14 +353,10 @@ impl HeartbeatsPicker {
             }
         }
         lines.extend(self.pane_footer(theme, width, &Self::list_hint(kb)));
-        // The budget math keeps every normal viewport exact; a terminal shorter
-        // than the frame itself degrades by truncation — the pane never renders
-        // past its allocated rows.
         lines.truncate(self.viewport_rows.max(1));
         lines
     }
 
-    /// The active/paused counts for the title line's right-aligned cluster, in the status colors.
     fn status_counts(&self) -> Vec<(ThemeColor, String)> {
         let active = self
             .heartbeats
@@ -434,8 +374,6 @@ impl HeartbeatsPicker {
         counts
     }
 
-    /// The detail drill-in: the full prompt text (wrapped, never
-    /// single-lined), the created-by facts, and the action rows.
     fn render_detail(
         &self,
         theme: &Theme,
@@ -445,7 +383,6 @@ impl HeartbeatsPicker {
         action_index: usize,
     ) -> Vec<Line> {
         let Some(entry) = self.find_entry(heartbeat_id) else {
-            // The heartbeat vanished: the TS panel degrades to this text.
             let mut lines = pane_header_lines(theme, width, "Heartbeats", &[], None);
             lines.push(vec![
                 Span::raw("  "),
@@ -469,9 +406,6 @@ impl HeartbeatsPicker {
         let mut lines = pane_header_lines(theme, width, &name, &[], Some(&subtitle));
         let actions = Self::available_actions(entry);
         let pairs = detail_pairs(entry, crate::agents_view_state::now_ms());
-        // The pane's fixed rows: the header block (rule, title, subtitle,
-        // blank), the blank before the actions, the action rows, the
-        // footer (blank, hint, blank), and the error rows when present.
         let error_rows = match (self.fetch_error.is_some(), self.error.is_some()) {
             (true, true) => 4,
             (some, _) if some => 2,
@@ -479,12 +413,7 @@ impl HeartbeatsPicker {
             _ => 0,
         };
         let fixed = 4 + 1 + actions.len() + 3 + error_rows;
-        // The created-by pairs shrink first (they summarize), then the prompt
-        // clips its tail — the action rows never yield.
         let prompt_width = width.saturating_sub(4).max(10);
-        // Non-newline control characters scrub before the wrap (an escape
-        // sequence in a prompt can never execute terminal control operations
-        // when rendered).
         let prompt = entry
             .job
             .prompt
@@ -496,8 +425,6 @@ impl HeartbeatsPicker {
         let mut prompt_budget = self
             .viewport_rows
             .saturating_sub(fixed + 1 + pairs_rows + 2);
-        // When the default math starves the prompt, the pairs shrink first
-        // until at least one prompt row renders.
         let has_prompt = !entry.job.prompt.trim().is_empty();
         if prompt_budget == 0 && pairs_rows > 0 && has_prompt {
             pairs_rows = pairs_rows.min(self.viewport_rows.saturating_sub(fixed + 4));
@@ -552,9 +479,6 @@ impl HeartbeatsPicker {
         lines
     }
 
-    /// The list's bottom hint line: every shortcut in one line. An override
-    /// that empties one of the open/close key pairs drops that key — the
-    /// hint never advertises a key the handler does not take.
     fn list_hint(kb: &KeybindingsManager) -> String {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
@@ -576,7 +500,6 @@ impl HeartbeatsPicker {
         )
     }
 
-    /// The detail pane's bottom hint line.
     fn detail_hint(kb: &KeybindingsManager) -> String {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
@@ -592,9 +515,6 @@ impl HeartbeatsPicker {
         )
     }
 
-    /// The pane footer: the fetch and action errors, a blank, the hint line,
-    /// and one blank below (no rule under the hint — the /model geometry, per
-    /// the operator's 2026-09-24 ruling).
     fn pane_footer(&self, theme: &Theme, width: usize, hint: &str) -> Vec<Line> {
         let mut lines = Vec::new();
         if let Some(fetch_error) = &self.fetch_error {

@@ -1,4 +1,3 @@
-/// Separators stay inert, and a truncated row keeps no region for dropped groups.
 #[test]
 fn the_dock_segments_cover_each_groups_own_cells() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -30,15 +29,11 @@ fn the_dock_segments_cover_each_groups_own_cells() {
         ],
         "the segments follow the row's group order"
     );
-    // The heartbeat segment covers the paused cluster too (the cluster
-    // is the heartbeats group's own readout).
     let of = |text: &str| text.find(text).map(|_| 0);
     let _ = of;
     let subagents = &segments[0].cols;
     let heartbeats = &segments[1].cols;
     let bash = &segments[2].cols;
-    // The recorded columns are display cells, and the row's glyphs are
-    // one cell wide: slice the text by char, never by byte.
     let cells = |cols: &std::ops::Range<usize>| -> String {
         text.chars()
             .skip(cols.start)
@@ -53,8 +48,6 @@ fn the_dock_segments_cover_each_groups_own_cells() {
     };
     assert_eq!(between(subagents, heartbeats), "  ·  ");
     assert_eq!(between(heartbeats, bash), "  ·  ");
-    // A truncation that drops the trailing group keeps no region for
-    // it: the segments clamp to the row the terminal kept.
     let (frame, segments) = render_activity_dock_segments(&dock, &theme, 20);
     let used = crate::width::spans_width(&frame[1]);
     assert!(used <= 20, "the row truncates inside the width");
@@ -76,7 +69,6 @@ fn the_dock_segments_cover_each_groups_own_cells() {
     );
 }
 
-/// The hint spans exactly the arrow and the label, never the depth metadata beside them.
 #[test]
 fn the_tray_reports_the_manage_hints_own_cells() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -128,8 +120,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         goal_label: Some("Pursuing goal (0s)".to_string()),
         ..ActivityDock::default()
     };
-    // The heartbeat cluster and the goal label widen the row: the
-    // fixture renders at 120 so the full line stays untruncated.
     let frame = render_activity_dock(&dock, &theme, 120);
     assert_eq!(frame.len(), 2, "a muted separator rule plus the row");
     let rule = frame[0]
@@ -146,7 +136,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         text,
         " ◆ 2 subagents  ·  ◷ 3 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ⚙ 0 machines  ·  Pursuing goal (0s)"
     );
-    // The operator's 2026-09-24 color-coding directive.
     let success = theme.fg_style(ThemeColor::Success).fg;
     let colored = |text: &str, color| {
         frame[1]
@@ -157,8 +146,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     assert!(colored("◷ 3 heartbeats", success));
     assert!(colored("▸ 1 shell", success));
     assert!(colored("Pursuing goal", success));
-    // A paused goal stays on the dock (the tray cluster is gone) in
-    // the warning color — every live goal state keeps a surface.
     let dock = ActivityDock {
         goal_label: Some("Goal paused (0s)".to_string()),
         factory_group: true,
@@ -180,8 +167,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
             .any(|span| span.content.contains("Goal paused") && span.style.fg == warning),
         "the paused goal reads amber"
     );
-    // A running count of zero still renders: a long idle roster reads
-    // as quiet, not as uniformly busy.
     let dock = ActivityDock {
         heartbeats: 1,
         factory_group: true,
@@ -196,10 +181,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
         text,
         " ◆ 0 subagents  ·  ◷ 1 heartbeat  ·  ▸ 0 shells  ·  ⚙ 0 machines"
     );
-    // The all-zero dock renders its own empty state — the zero
-    // readout — and the zero segments stay neutral, never green. The
-    // factory lane is advertised here (the unadvertised lane's row is
-    // the pin of its own).
     let advertised = ActivityDock {
         factory_group: true,
         ..ActivityDock::default()
@@ -216,8 +197,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     assert!(frame[1]
         .iter()
         .all(|span| span.style.fg != theme.fg_style(ThemeColor::Success).fg));
-    // An overflowing row truncates INSIDE the width: the ellipsis
-    // reserves its own column.
     let dock = ActivityDock {
         subagents_running_direct: 1,
         subagents_running_nested: 2,
@@ -244,8 +223,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
             "the truncation carries the ellipsis: {text:?}"
         );
     }
-    // A row that fits whole keeps every character — the ellipsis
-    // column is only borrowed when truncation actually happens.
     let frame = render_activity_dock(&dock, &theme, 120);
     let text = frame[1]
         .iter()
@@ -258,9 +235,6 @@ fn activity_dock_frames_one_row_with_running_paused_and_goal_counts() {
     assert!(text.contains("Pursuing goal (12m 05s)"));
 }
 
-/// The machines item shows ONE number — the running count, pluralized —
-/// and never a paused count (the operator's dock-count directive): a paused run stays a state-colored
-/// row inside the machines page, never a cluster on the bar.
 #[test]
 fn the_dock_counts_running_machines_only_never_the_paused_ones() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -308,9 +282,6 @@ fn the_dock_counts_running_machines_only_never_the_paused_ones() {
         vec![("⚙ 2 machines".to_string(), success)],
         "two running runs read the plural"
     );
-    // The expanded breakdown follows the same rule: the count item
-    // alone, then the state-labeled run items — no paused
-    // segment, no spec number.
     let expanded = render_activity_dock(
         &ActivityDock {
             focused: true,
@@ -333,10 +304,6 @@ fn the_dock_counts_running_machines_only_never_the_paused_ones() {
         " ⚙ machines    1 machine  ·  nightly paused  ·  lint running",
         "the breakdown item is the running count alone, pluralized"
     );
-    // The same breakdown at TWO running runs: the plural branch of
-    // the count item, on the expanded row (the collapsed plural is
-    // pinned above; a singular-only expanded item would pass every
-    // other assert in this battery).
     let expanded_two = render_activity_dock(
         &ActivityDock {
             focused: true,
@@ -356,11 +323,9 @@ fn the_dock_counts_running_machines_only_never_the_paused_ones() {
     );
 }
 
-/// ONE number: direct children and nested descendants summed, never a `direct, nested` pair.
 #[test]
 fn prompt_bar_subagent_segment_is_the_running_count_only() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
-    // Two directly-running children, nothing nested.
     let dock = ActivityDock {
         subagents_running_direct: 2,
         subagents_running_nested: 0,
@@ -376,9 +341,6 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
         text,
         " ◆ 2 subagents  ·  ◷ 0 heartbeats  ·  ▸ 0 shells  ·  ⚙ 0 machines"
     );
-    // Two running children plus seven running descendants: ONE
-    // number — the summed total, never the pair, never the
-    // descendant total, and no category breakdown.
     let dock = ActivityDock {
         subagents_running_direct: 2,
         subagents_running_nested: 7,
@@ -417,7 +379,6 @@ fn prompt_bar_subagent_segment_is_the_running_count_only() {
     );
 }
 
-/// The plain text of each rendered line.
 fn line_texts(frame: &[Line]) -> Vec<String> {
     frame
         .iter()
@@ -425,8 +386,6 @@ fn line_texts(frame: &[Line]) -> Vec<String> {
         .collect()
 }
 
-/// Focus expands the dock into one row per group in `groups()` order, each with its details;
-/// the unfocused dock is the single collapsed line.
 #[test]
 fn the_focused_dock_expands_into_one_row_per_group() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -474,18 +433,12 @@ fn the_focused_dock_expands_into_one_row_per_group() {
         ..dock
     };
     let texts = line_texts(&render_activity_dock(&collapsed, &theme, 120));
-    // The machines item carries one number (the operator's dock-count
-    // directive): the paused run never clusters on the bar, so the
-    // goal label keeps its full width here — no truncation ellipsis.
     assert_eq!(
         texts[1..],
         [" ◆ 3 subagents  ·  ◷ 2 heartbeats · ◐ 1 paused  ·  ▸ 1 shell  ·  ⚙ 0 machines  ·  Pursuing goal (0s)"]
     );
 }
 
-/// The selected row carries the ONE shared selection band across the full width (the hover's
-/// own color, never the accent) while its spans keep their own colors; no other row is banded,
-/// and the collapsed line never is.
 #[test]
 fn the_expanded_dock_bands_exactly_the_selected_row() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -523,8 +476,6 @@ fn the_expanded_dock_bands_exactly_the_selected_row() {
     assert!(frame[1].iter().all(|span| span.style.bg.is_none()));
 }
 
-/// A row lists as many items as fit and counts the rest as `+N`; the shells row leads with its
-/// running and persistent counts, and the marker counts the commands it hides.
 #[test]
 fn an_overflowing_expanded_row_counts_the_rest() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -542,7 +493,6 @@ fn an_overflowing_expanded_row_counts_the_rest() {
     );
 }
 
-/// A large activity list fits by terminal cells, including a multi-digit omitted count.
 #[test]
 fn a_large_expanded_row_fits_wide_items_and_counts_the_omitted_items() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -559,8 +509,6 @@ fn a_large_expanded_row_fits_wide_items_and_counts_the_omitted_items() {
     assert_eq!(fitting_items(&dock.heartbeats_active, 4096 * 9 - 5), 4096);
 }
 
-/// A first item too long to sit beside the `+N` marker is ellipsized, so the omitted count still
-/// renders.
 #[test]
 fn an_oversized_first_item_keeps_the_overflow_marker() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -613,7 +561,6 @@ fn dock_arrows_visit_every_group_even_when_empty() {
         ActivityGroup::Subagents,
         "the cycle wraps past the last group"
     );
-    // Up: the same groups in reverse, wrapping past the first.
     assert_eq!(
         dock.step(ActivityGroup::Subagents, ActivityDirection::Prev),
         ActivityGroup::Factory,
@@ -631,8 +578,6 @@ fn dock_arrows_visit_every_group_even_when_empty() {
         dock.step(ActivityGroup::Heartbeats, ActivityDirection::Prev),
         ActivityGroup::Subagents
     );
-    // N groups take exactly N presses to return to the start — the
-    // emptiness of a group never moves another.
     for direction in [ActivityDirection::Next, ActivityDirection::Prev] {
         let mut walked = ActivityGroup::Subagents;
         let rendered = dock.groups().len();
@@ -647,8 +592,6 @@ fn dock_arrows_visit_every_group_even_when_empty() {
     }
 }
 
-/// Filling groups changes only the rendered counts, never the order,
-/// the neighbors, or the press count.
 #[test]
 fn dock_arrows_visit_the_same_groups_with_items() {
     let dock = ActivityDock {
@@ -671,8 +614,6 @@ fn dock_arrows_visit_the_same_groups_with_items() {
             ActivityGroup::Goal,
         ]
     );
-    // The full cycle right: every group in order, the goal group
-    // included, back to the start in six presses.
     let mut walked = ActivityGroup::Subagents;
     for expected in [
         ActivityGroup::Heartbeats,
@@ -697,7 +638,6 @@ fn dock_arrows_visit_the_same_groups_with_items() {
     }
 }
 
-/// A stale selection steps to a group the dock still renders — never to a hidden segment.
 #[test]
 fn dock_goal_group_unmounts_with_its_row() {
     let with_goal = ActivityDock {
@@ -755,8 +695,6 @@ fn an_unadvertised_factory_lane_mounts_no_factory_group() {
             .all(|segment| segment.group != ActivityGroup::Factory),
         "no factory click region records"
     );
-    // The arrows wrap the remaining groups exactly: a stale Factory
-    // selection steps to the row's real ends, never a hidden group.
     assert_eq!(
         dock.step(ActivityGroup::Bash, ActivityDirection::Next),
         ActivityGroup::Subagents,
@@ -769,8 +707,6 @@ fn an_unadvertised_factory_lane_mounts_no_factory_group() {
     );
 }
 
-/// An empty group keeps its expanded row: its glyph and name render dimmed with no details,
-/// and the row stays selectable.
 #[test]
 fn an_empty_group_renders_a_dimmed_row_and_stays_selectable() {
     let theme = Theme::builtin("prime", ColorMode::TrueColor);
@@ -826,7 +762,6 @@ use super::*;
 use crate::theme::{ColorMode, Theme};
 use serde_json::json;
 
-/// `count` placeholder detail items for one dock group.
 fn items(count: usize) -> Vec<String> {
     (1..=count).map(|item| format!("item {item}")).collect()
 }
@@ -894,8 +829,6 @@ fn tray_left_and_right_labels() {
     assert_eq!(str_width(&text), 120);
 }
 
-/// `fast` for the priority tier, the tier name for any other non-default
-/// tier, nothing for `default` or an unset tier.
 #[test]
 fn tray_service_tier_badge_follows_the_ts_shape() {
     let state = |tier: Option<&str>| ChromeState {
@@ -921,7 +854,6 @@ fn tray_service_tier_badge_follows_the_ts_shape() {
     }
 }
 
-/// A level on a reasoning model renders; everything else keeps the bare id.
 #[test]
 fn effort_suffix_gates_on_model_reasoning() {
     let reasoning = json!({
@@ -988,8 +920,6 @@ fn tray_renders_the_effort_suffix_and_the_bare_id_without_it() {
     assert!(!text.contains("faux-1:"), "no suffix, no colon: {text}");
 }
 
-/// The tray never carries the goal label (operator directive 2026-09-24: "pursuing goal
-/// should not show up in the line below prompt bar"); the goal lives in the activity dock.
 #[test]
 fn tray_never_repeats_the_heartbeat_counts() {
     let state = ChromeState {
@@ -1041,8 +971,6 @@ fn detail_status_label() {
     );
 }
 
-/// The collapsed shells segment breaks out its persistent shells like the heartbeats' paused
-/// cluster, and its click region covers the cluster; without any it keeps the plain count.
 #[test]
 fn the_collapsed_shells_segment_counts_persistent_shells() {
     let render = |shells_persistent| {

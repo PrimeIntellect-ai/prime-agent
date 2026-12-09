@@ -1,8 +1,3 @@
-//! `compat` validation for catalog entries: keys must match the schema
-//! the model's `api` selects, values their declared type. The check is
-//! structural per the TS validators, deliberately independent of the
-//! permissive `pa_types` wire structs.
-
 use serde_json::Value;
 
 const OPENAI_COMPLETIONS_KEYS: &[&str] = &[
@@ -76,7 +71,6 @@ pub fn is_model_compat(api: &str, compat: Option<&serde_json::Map<String, Value>
 
 fn field_valid(api: &str, key: &str, value: &Value) -> bool {
     if api != "openai-completions" {
-        // Responses/anthropic compat: every declared key is a boolean.
         return value.is_boolean();
     }
     match key {

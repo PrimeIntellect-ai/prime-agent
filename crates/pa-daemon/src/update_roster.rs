@@ -1,9 +1,3 @@
-//! The update roster assembly: the durable snapshot of sessions, workers,
-//! subagents, and heartbeats written at `Snapshotted`, fsynced before the
-//! `Prepared` ack.
-//!
-//! The roster is a *projection*: the durable truth stays where it lives.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -21,8 +15,6 @@ use crate::lease::canonical_session_path;
 use crate::rlm_ledger::{read_rlm_subagent_display, RlmSpawnLedger};
 use crate::util::iso_from_unix_ms;
 
-/// One resident worker's collected data for the roster: its durable
-/// descriptor plus the live `update_snapshot` reply.
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerSnapshot {
     pub(crate) worker_id: String,
@@ -30,8 +22,6 @@ pub(crate) struct WorkerSnapshot {
     pub(crate) snapshot: Value,
 }
 
-/// The supervisor identity recorded into the roster and the prepared
-/// marker (pid + start id + generation, the TS `getProcessStartId` contract).
 pub(crate) fn supervisor_identity(generation: String) -> UpdateSupervisorIdentity {
     let pid = std::process::id();
     UpdateSupervisorIdentity {
@@ -52,7 +42,6 @@ fn file_stem(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// One roster session row, assembled from the worker's snapshot and the descriptor.
 fn session_row(
     snapshot: &WorkerSnapshot,
     child_parents: &HashSet<PathBuf>,
@@ -110,9 +99,6 @@ fn session_row(
         runtime_config: json!({
             "create": durable_create_for_roster(descriptor)?,
         }),
-        // The Rust engine has no separate next-turn custom-message lane:
-        // pending prompts ride the steering/follow-up lanes, so
-        // `next_turn` is empty and `actions` carries the lane snapshot.
         queue: UpdateRosterQueue {
             next_turn: Vec::new(),
             actions: queue,
@@ -120,8 +106,6 @@ fn session_row(
         in_flight: UpdateRosterInFlight {
             streaming: busy,
             compacting,
-            // Tool work, retries, and streaming all live inside a busy
-            // turn on this build; `streaming` is the continuation signal.
             bash_running: false,
             rlm_children: has_running_children,
             retrying: false,
@@ -132,9 +116,6 @@ fn session_row(
     })
 }
 
-/// Serialize the descriptor's durable create command for the update roster,
-/// backfilling `telemetryDisabled: true` when the live descriptor disabled
-/// telemetry (covers descriptors persisted before `durable_rest` retained it).
 fn durable_create_for_roster(
     descriptor: &crate::protocol::DaemonWorkerDescriptor,
 ) -> Result<Value> {
@@ -147,8 +128,6 @@ fn durable_create_for_roster(
     Ok(create)
 }
 
-/// One roster worker row: the durable session ids it hosts plus the exact
-/// env the supervisor respawns it with.
 fn worker_row(
     agent_dir: &Path,
     supervisor_socket: &str,
@@ -162,8 +141,6 @@ fn worker_row(
         launch_env: crate::descriptor::worker_launch_env(
             agent_dir,
             supervisor_socket,
-            // The respawn instance id is per-spawn (uuid at relaunch time);
-            // the roster row pins the current one as the snapshot.
             snapshot
                 .descriptor
                 .worker_instance_id
@@ -175,10 +152,6 @@ fn worker_row(
     }
 }
 
-/// Subagent rows (spec §8): the ledger's live edges are the topology; the
-/// per-child display file carries the durable status. A child whose display
-/// is absent reports `running` when its session is resident, `completed`
-/// otherwise (the TS passive-hydration split).
 fn subagent_rows(
     agent_dir: &Path,
     ledger: &RlmSpawnLedger,
@@ -229,8 +202,6 @@ fn subagent_rows(
     Ok(rows)
 }
 
-/// Heartbeat rows (spec §8): a read-only projection of every
-/// `scheduled-jobs.json`; only `active` and `paused` jobs project.
 fn heartbeat_rows(agent_dir: &Path) -> Vec<UpdateRosterHeartbeat> {
     let mut rows = Vec::new();
     for job in scan_scheduled_jobs(agent_dir) {
@@ -261,8 +232,6 @@ fn heartbeat_rows(agent_dir: &Path) -> Vec<UpdateRosterHeartbeat> {
     rows
 }
 
-/// Every scheduled job in the agent's session artifacts (spec §8: `scheduled-jobs.json` is the only
-/// write path). Shared by the roster projection and the boot re-arm pass.
 pub(crate) fn scan_scheduled_jobs(agent_dir: &Path) -> Vec<pa_core::cron::AgentCronJob> {
     let artifacts_root = agent_dir.join("session-artifacts");
     let Ok(entries) = std::fs::read_dir(&artifacts_root) else {
@@ -277,8 +246,6 @@ pub(crate) fn scan_scheduled_jobs(agent_dir: &Path) -> Vec<pa_core::cron::AgentC
     jobs
 }
 
-/// The `scheduled-jobs.json` files one level under an artifacts partition
-/// root entry (per-session and per-child partitions).
 fn scheduled_job_files(partition: &Path) -> Vec<PathBuf> {
     let mut paths = vec![partition.join("scheduled-jobs.json")];
     if let Ok(children) = std::fs::read_dir(partition) {
@@ -289,8 +256,6 @@ fn scheduled_job_files(partition: &Path) -> Vec<PathBuf> {
     paths.into_iter().filter(|path| path.is_file()).collect()
 }
 
-/// The schedule's display text (a UX projection; the durable schedule
-/// object stays in `scheduled-jobs.json`).
 fn schedule_text(job: &pa_core::cron::AgentCronJob) -> String {
     match job.schedule.kind {
         pa_core::cron::ScheduleKind::Cron | pa_core::cron::ScheduleKind::Once => {
@@ -313,8 +278,6 @@ fn schedule_text(job: &pa_core::cron::AgentCronJob) -> String {
     }
 }
 
-/// The static inputs of one roster assembly: everything the supervisor
-/// knows before the worker snapshots arrive.
 pub(crate) struct UpdateRosterInputs<'a> {
     pub(crate) update_id: &'a UpdateId,
     pub(crate) socket_path: &'a str,
@@ -326,8 +289,6 @@ pub(crate) struct UpdateRosterInputs<'a> {
     pub(crate) ledger: &'a RlmSpawnLedger,
 }
 
-/// Assemble the full update roster (spec §8) from the collected worker
-/// snapshots, the RLM ledger, and the scheduled-jobs scan.
 pub(crate) fn build_update_roster(
     inputs: UpdateRosterInputs<'_>,
     workers: &[WorkerSnapshot],
@@ -342,7 +303,6 @@ pub(crate) fn build_update_roster(
         created_at_ms,
         ledger,
     } = inputs;
-    // Live edges group by parent session file: one row's `rlm_children`.
     let child_parents: HashSet<PathBuf> = ledger
         .live_edges()?
         .into_iter()
@@ -495,8 +455,6 @@ mod tests {
     fn setup(agent_dir: &Path) -> (RlmSpawnLedger, PathBuf) {
         let sessions_dir = agent_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
-        // `live_edges` keeps only edges whose parent and child session
-        // files exist on disk, so the fixtures are real files.
         for session_id in ["p1", "c1"] {
             std::fs::write(sessions_dir.join(format!("{session_id}.jsonl")), "").unwrap();
         }
@@ -535,7 +493,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let agent_dir = dir.path();
         let (ledger, sessions_dir) = setup(agent_dir);
-        // A display entry pins the child's status.
         let child_display = agent_dir
             .join("session-artifacts")
             .join("p1")
@@ -586,7 +543,6 @@ mod tests {
         )
         .unwrap();
 
-        // Sessions: durable ids, kinds, parents, in-flight from the worker.
         assert_eq!(roster.sessions.len(), 2);
         let root = &roster.sessions[0];
         assert_eq!(root.session_id, "p1");
@@ -600,13 +556,11 @@ mod tests {
         );
         assert!(root.should_resume);
         assert!(root.queue.actions.get("steering").is_some());
-        // No next-turn lane: pending prompts live in the lane snapshot.
         assert!(root.queue.next_turn.is_empty());
         let child = &roster.sessions[1];
         assert_eq!(child.kind, UpdateRosterSessionKind::Subagent);
         assert_eq!(child.parent_session_id.as_deref(), Some("p1"));
 
-        // Workers: one row per resident, with the respawn env.
         assert_eq!(roster.workers.len(), 2);
         assert_eq!(roster.workers[0].sessions, ["p1"]);
         assert_eq!(
@@ -622,7 +576,6 @@ mod tests {
             Some(&"active-p1".to_string())
         );
 
-        // Subagents: the ledger edge + the display status.
         assert_eq!(roster.subagents.len(), 1);
         let sub = &roster.subagents[0];
         assert_eq!(sub.child_id, "child-c1");
@@ -633,7 +586,6 @@ mod tests {
         assert_eq!(sub.depth, 1);
         assert!(sub.display_file.ends_with("rlm-subagent.json"));
 
-        // Heartbeats: re-arm fields only; cancelled jobs never project.
         assert_eq!(roster.heartbeats.len(), 1);
         let beat = &roster.heartbeats[0];
         assert_eq!(beat.job_id, "j1");
@@ -645,7 +597,6 @@ mod tests {
             beat.next_run_at.as_deref(),
             Some("2026-10-01T12:05:00.000Z")
         );
-        // The projection has no archive flag, by type.
         let encoded = serde_json::to_value(beat).unwrap();
         assert!(!encoded.as_object().unwrap().contains_key("archived"));
     }
@@ -686,7 +637,6 @@ mod tests {
         let (ledger, sessions_dir) = setup(agent_dir);
         let mut disabled_snap = worker_snapshot(&sessions_dir, "s-off", "top-level", None, 0, None);
         disabled_snap.descriptor.telemetry_disabled = Some(true);
-        // Simulate a legacy descriptor whose create_command.rest omitted the flag.
         disabled_snap
             .descriptor
             .create_command

@@ -1,6 +1,3 @@
-//! Settings storage: global (agentDir/settings.json) + project
-//! (cwd/<config-dir>/settings.json) files with lock-retry and atomic writes.
-
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -11,7 +8,6 @@ use anyhow::{anyhow, bail, Result};
 
 pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
-/// Upper bound on a project settings document, which comes from the checkout.
 const MAX_PROJECT_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,14 +16,7 @@ pub enum SettingsScope {
     Project,
 }
 
-/// Read/modify/write under a per-file advisory lock. `update` returns the next
-/// document or `None` to leave the file unchanged.
 pub trait SettingsStorage: Send + Sync {
-    /// The scope's current content, exactly what [`Self::with_lock`]'s read
-    /// arm would deliver, without a write-back channel. Implementations may
-    /// serve a process-cached copy validated against the file as it stands.
-    /// Writers must still go through [`Self::with_lock`].
-    ///
     /// # Errors
     ///
     /// Returns an error when the storage fails to lock or read the scope's
@@ -52,8 +41,6 @@ pub trait SettingsStorage: Send + Sync {
     ) -> Result<()>;
 }
 
-/// File-backed storage with proper-lockfile directory locks (`{file}.lock`
-/// empty directory), retrying briefly on contention like the TS `acquireLockSyncWithRetry`.
 pub struct FileSettingsStorage {
     global_path: PathBuf,
     project_path: PathBuf,
@@ -62,7 +49,6 @@ pub struct FileSettingsStorage {
 
 use crate::platform::lock_dir::LockDir as LockGuard;
 
-/// Staleness for the sync settings lock (TS proper-lockfile default: 10s).
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl FileSettingsStorage {
@@ -76,10 +62,6 @@ impl FileSettingsStorage {
         }
     }
 
-    /// The file to lock, read, and write for `scope`. Project settings come
-    /// from the checkout: they may link to another file inside the project
-    /// (writes then go to that file), but not outside it, where a save would
-    /// copy the outside file's content into the project.
     fn target(&self, scope: SettingsScope) -> Result<PathBuf> {
         if scope == SettingsScope::Global {
             return Ok(self.global_path.clone());
@@ -102,7 +84,6 @@ impl FileSettingsStorage {
         for _ in 1..=max_attempts {
             match LockGuard::acquire(path, STALE_AFTER) {
                 Ok(guard) => return Ok(guard),
-                // Only lock contention retries; open failures fail fast.
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if last_error.is_none() {
                         last_error = Some(error);
@@ -119,8 +100,6 @@ impl FileSettingsStorage {
     }
 }
 
-/// `path` made absolute with links resolved; a missing tail (no settings file
-/// or directory yet, or a deleted working directory) is kept as written.
 fn resolve_with_missing(path: &Path) -> std::io::Result<PathBuf> {
     let mut missing = Vec::new();
     let mut existing = path;
@@ -165,10 +144,6 @@ fn read_document(scope: SettingsScope, path: &Path) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-/// Same-process serialization for one settings document: the TS lock is
-/// single-threaded; the Rust engine is threaded, and two racing worker threads
-/// would pay the full retry sleep against each other. The mutex is a leaf; a
-/// poisoned mutex is recovered — the file protocol is the correctness mechanism.
 fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -182,9 +157,6 @@ fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The stat identity a cached read is validated against: device, inode, mtime
-/// (nanoseconds), and length — every known writer changes one, so a match means
-/// the cached content is byte-identical to a locked read right now.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     dev: u64,
@@ -194,8 +166,6 @@ struct FileIdentity {
     len: u64,
 }
 
-// The fallible non-Unix twin pins the Option shape across
-// platforms - unwrapping only this arm would split the contract.
 #[allow(clippy::unnecessary_wraps)]
 #[cfg(unix)]
 fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
@@ -227,14 +197,11 @@ fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
     None
 }
 
-/// One validated document read held in the process-wide read-through cache.
 struct CachedRead {
     identity: FileIdentity,
     content: String,
 }
 
-/// Validated content per settings document, process-wide: the read-through cache
-/// for [`FileSettingsStorage::read`]; a stale stat identity simply misses and re-reads.
 static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRead>>> = OnceLock::new();
 
 fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
@@ -242,17 +209,12 @@ fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
 }
 
 impl SettingsStorage for FileSettingsStorage {
-    /// The consolidated read arm: on a cache hit, one `stat` and the cached content;
-    /// on a miss, the full locked cycle, byte-identical to `with_lock`'s read arm, which
-    /// also populates the cache. The same-process mutex still orders in-process writers.
     fn read(&self, scope: SettingsScope) -> Result<Option<String>> {
         let path = &self.target(scope)?;
         let _process_guard = process_lock(path);
         let now_identity = fs::metadata(path)
             .ok()
             .and_then(|metadata| stat_identity(&metadata));
-        // No file: `with_lock`'s read arm delivers `None` without a lock
-        // protocol, and so does this.
         let Some(identity) = now_identity else {
             return Ok(None);
         };
@@ -308,7 +270,6 @@ impl SettingsStorage for FileSettingsStorage {
             }
             if held.is_none() {
                 held = Some(Self::acquire_lock(path)?);
-                // A racing first writer may have landed since the unlocked read.
                 if path.exists() {
                     next = update(Some(read_document(scope, path)?));
                 }
@@ -594,8 +555,6 @@ mod tests {
         assert_eq!(storage.read(SettingsScope::Project).unwrap(), None);
     }
 
-    /// A relative agent dir (a relative `PRIME_AGENT_CODING_AGENT_DIR`) locks and
-    /// loads: the lock probe's `utimensat` resolves relative lock paths against `AT_FDCWD`.
     #[test]
     #[cfg(unix)]
     fn relative_agent_dir_locks_and_loads() {
@@ -615,8 +574,6 @@ mod tests {
         std::env::set_current_dir(previous).unwrap();
         written.unwrap();
         read.unwrap();
-        // Assert through the temp cwd: the relative path itself only
-        // resolves from inside the chdir window.
         assert!(cwd.path().join(&relative).join("settings.json").exists());
     }
 }

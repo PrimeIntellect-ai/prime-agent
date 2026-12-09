@@ -69,7 +69,6 @@ def confirm_cleanup(root, observed):
         threading.Event().wait(0.025)
         remaining = owned_processes(root)
     observed['remaining_owned_processes'] = remaining
-    # Failure stays red, even when fixture-owned fallback cleanup succeeds.
     if remaining:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid, start in remaining.items():
@@ -141,8 +140,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     delta, finish = {'content': 'Parent fixture completed.'}, 'stop'
             self.server.arrived.notify_all()
         if billing and self.server.billing_calls > 1:
-            # The restored session's new delivery remains in flight while
-            # its catalog own-usage is compared with the original captured usage.
             self.server.restore_release.wait(LIMIT * 4)
         elif is_child:
             self.server.release.wait(LIMIT * 4)
@@ -171,7 +168,6 @@ def family_contract(rows, child_id, parent_active):
     assert row.get('rlmDepth') == 1, row
     assert row.get('parentActiveSessionId') == parent_active, row
     assert row.get('sessionFile') and Path(row['sessionFile']).is_file(), row
-    # Only generated identities/paths are replaced, preserving relational facts.
     return {'name': row['sessionName'], 'depth': row['rlmDepth'], 'child': '<admitted-child>',
             'parent': '<resident-parent>', 'transcript_exists': True}
 
@@ -238,7 +234,6 @@ def cache_boundaries(client, config, root, created, child, ledger_path, provider
     trace['artifact_contract'] = {'relocation_recovered': len(recovered) == 1, 'removed_child_absent': not stale}
     assert trace['artifact_contract'] == {'relocation_recovered': True, 'removed_child_absent': True}, trace
     assert ledger_path.read_bytes() == before, 'artifact mutations unexpectedly changed ledger'
-    # Restore the actual transcript so normal cleanup retains the original fixture layout.
     removed.rename(child_file)
 
     billing = client.call('create', name='ledger-billing-child', config=config)
@@ -252,8 +247,6 @@ def cache_boundaries(client, config, root, created, child, ledger_path, provider
     assert usage and usage['inputTokens'] > 0 and usage['outputTokens'] > 0, own
     before_edge = catalog_row(own_view, parent_file).get('totalUsage')
     assert before_edge, catalog_row(own_view, parent_file)
-    # Controlled, valid historic ledger input: unlike the initial admission this
-    # edge is seeded by the fixture, never claimed to be an actual rlm.spawn.
     records = [
         {'v': 1, 'op': 'spawn', 'at': '2026-01-01T00:00:00Z', 'childId': 'fixture-flat-child',
          'parent': str(parent_file), 'child': str(billing_file), 'depth': 1, 'name': 'billing-child'},
@@ -321,8 +314,6 @@ def run_case(binary, root, observed):
             probe = provider.ready()
             child_id = probe['child_id']
             observed['admitted_tool_result'] = probe
-            # Reads are immediate after observed admission and provider readiness,
-            # never delayed to hide a liveness failure or retried until green.
             observed['lists'] = [client.call('list', all=True) for _ in range(2)]
             contracts = [family_contract(view['sessions'], child_id, active)
                          for view in observed['lists']]

@@ -48,16 +48,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# The bundled-catalog validation gate lives in scripts/release/ (the same
-# code the assemble_artifacts.py pipeline packs with).
 sys.path.insert(0, str(ROOT / "scripts" / "release"))
 from bundle_catalog import BUNDLED_CATALOG_FILES, validate_bundled_catalog_dir  # noqa: E402
-# The shipped-content policy (runtime dev-only files, user-facing docs) lives
-# with the CI payload producer so the local dry-run and the published
-# tarball carry identical content; this packer imports it instead of
-# redefining it. verify_release.py already imports from the same module.
-# The Linux fail-closed decoder gates (strict binary+decoder pairing, DWARF
-# rejection, decoder leak guards) come from the same module too.
 from assemble_artifacts import (  # noqa: E402
     RUNTIME_EXCLUDED_NAMES,
     RUNTIME_EXCLUDED_SUFFIXES,
@@ -66,12 +58,8 @@ from assemble_artifacts import (  # noqa: E402
     fail_if_decoder_in_archive,
     fail_if_decoder_in_tree,
 )
-# `--root` re-anchors asset discovery (workspace version, prime-agent-runtime,
-# skills, docs, README) so integration tests can package synthetic trees.
 
 
-# The TS copy-binary-assets exclusion set: development caches never ship and
-# the staging walk rejects them (a stale .venv must not ride the artifact).
 EXCLUDED_NAMES = {
     "node_modules",
     ".venv",
@@ -84,10 +72,6 @@ EXCLUDED_NAMES = {
 }
 EXCLUDED_SUFFIXES = (".pyc", ".egg-info")
 
-# Required assets after staging (TS validateBinaryAssets + the bundled
-# catalog assets the catalog spec §3.2 layer 2 requires): the kernel sidecar
-# must carry its manifest and the REPL entry point, and the bundled catalog
-# assets must sit beside the executable.
 REQUIRED_FILES = (
     "prime-agent",
     "package.json",
@@ -100,7 +84,6 @@ REQUIRED_FILES = (
 )
 REQUIRED_DIRS = ("prime-agent-runtime/src/rlm", "skills")
 
-# Tree assets copied with the exclusion filter; everything else is a single file.
 TREE_ASSETS = ("prime-agent-runtime", "skills")
 
 
@@ -125,7 +108,6 @@ def parse_args(argv):
 
 
 def workspace_version(root):
-    """The [workspace.package] version from Cargo.toml."""
     in_workspace = False
     for line in (root / "Cargo.toml").read_text().splitlines():
         if line.startswith("["):
@@ -144,19 +126,12 @@ def release_platform():
         raise SystemExit(f"error: unsupported release platform: {system}")
     # Windows carries the TS `NATIVE_PLATFORMS` alias (`win32-x64`, the
     # channel manifest's platform row), not the bare `windows-x64` spelling,
-    # so the local dry-run names its artifact exactly like the release
-    # pipeline's channel tarball.
     if system == "windows":
         return f"win32-{arch}"
     return f"{system}-{arch}"
 
 
 def binary_name_for_platform(tag):
-    """The staged binary name for one platform tag: `prime-agent.exe` on
-    win32-x64 (the name Cargo's MSVC linker emits and the installer's
-    `.exe`-aware layout expects), `prime-agent` everywhere else — the same
-    naming rule the release pipeline applies
-    (`scripts/release/assemble_artifacts.py` `binary_name_for_target`)."""
     return "prime-agent.exe" if tag == "win32-x64" else "prime-agent"
 
 
@@ -173,13 +148,6 @@ def include_path(relative, extra_excluded_names=frozenset(), extra_excluded_suff
 
 def copy_tree(source, target, extra_excluded_names=frozenset(),
               extra_excluded_suffixes=()):
-    """Copy an asset tree, rejecting symlinks and excluded entries (the TS
-    `includeBinaryAsset` filter: a stale `.venv` or cache never ships, and an
-    unexpected symlink fails the packaging instead of riding the artifact).
-
-    `extra_excluded_*` widen the exclusion set for one asset (the runtime's
-    dev-only files).
-    """
     if not source.is_dir():
         raise SystemExit(f"error: missing packaging asset directory: {source}")
 
@@ -202,10 +170,6 @@ def copy_tree(source, target, extra_excluded_names=frozenset(),
 
 
 def resolve_catalog_assets(args):
-    """The bundled catalog assets (spec §3.2 layer 2): the packer
-    hard-fails without validated assets — generate them first (network for
-    CI, a local catalog checkout, or the offline --fixture snapshot) via
-    scripts/release/bundle_catalog.py."""
     if args.catalog_assets is None:
         raise SystemExit(
             "error: missing bundled catalog assets: run "
@@ -222,8 +186,6 @@ def stage(root, binary, version, stage_dir, catalog_assets, binary_name):
     staged_binary = stage_dir / binary_name
     shutil.copy2(binary, staged_binary)
     staged_binary.chmod(0o755)
-    # The bundled catalog assets ride beside the executable (the runtime's
-    # <packageDir>/models.bundled.json resolution).
     for name in BUNDLED_CATALOG_FILES:
         shutil.copy2(catalog_assets / name, stage_dir / name)
     for name in TREE_ASSETS:
@@ -234,12 +196,7 @@ def stage(root, binary, version, stage_dir, catalog_assets, binary_name):
         else:
             copy_tree(root / name, stage_dir / name)
     shutil.copy2(root / "README.md", stage_dir / "README.md")
-    # The license ships with the binary (TS binaryAssets keeps LICENSE beside
-    # it; the release pipeline packages it the same way).
     shutil.copy2(root / "LICENSE", stage_dir / "LICENSE")
-    # The version manifest: the binary's runtime package.json (TS
-    # setBinaryVersion stamps the version here; cargo embeds it, so the
-    # manifest records the pin and the staged binary must agree with it).
     (stage_dir / "package.json").write_text(
         json.dumps(
             {
@@ -273,9 +230,6 @@ def validate(stage_dir, version, binary_name):
 
 
 def pin_version(binary, stage_dir, version, binary_name):
-    """Two-sided version pin: the compiled-in version (probed with the
-    manifest resolution pointed at an empty dir) and the staged manifest must
-    both equal the requested release version."""
     with tempfile.TemporaryDirectory() as empty:
         probe = subprocess.run(
             [str(binary), "--version"],
@@ -291,8 +245,6 @@ def pin_version(binary, stage_dir, version, binary_name):
             f"error: version pin mismatch: binary reports {compiled!r}, release "
             f"version is {version!r}; rebuild the binary or pass --version {compiled}"
         )
-    # The staged copy resolves the packaged manifest (exe-adjacent
-    # package.json): it must report the same pinned version.
     probe = subprocess.run(
         [str(stage_dir / binary_name), "--version"],
         capture_output=True,
@@ -318,7 +270,6 @@ def sha256_file(path):
 
 def write_tar(stage_dir, output):
     entries = sorted(path for path in stage_dir.rglob("*"))
-    # gzip default level 6 (the system `tar -czf` the TS packaging uses).
     with tarfile.open(output, "w:gz", compresslevel=6) as tar:
         for path in entries:
             tar.add(path, arcname=str(path.relative_to(stage_dir)), recursive=False)

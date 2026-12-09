@@ -1,5 +1,3 @@
-//! JSON-RPC 2.0 framing for the A2A binding.
-
 use serde_json::{json, Value};
 
 pub const PARSE_ERROR: i64 = -32700;
@@ -15,8 +13,6 @@ pub struct Request {
     pub params: Value,
 }
 
-/// Parse one request body. `Err` is the error response to send (with a
-/// null id, since the request's id is unknowable or malformed).
 pub fn parse_request(body: &Value) -> Result<Request, Value> {
     let invalid = || error_response(&Value::Null, INVALID_REQUEST, "Invalid Request", None);
     let object = body.as_object().ok_or_else(invalid)?;
@@ -27,8 +23,6 @@ pub fn parse_request(body: &Value) -> Result<Request, Value> {
         .get("method")
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
-    // Notifications (no id) have no A2A meaning; ids are strings, numbers,
-    // or null.
     let id = object.get("id").cloned().ok_or_else(invalid)?;
     if !(id.is_string() || id.is_number() || id.is_null()) {
         return Err(invalid());
@@ -54,7 +48,6 @@ pub fn error_response(id: &Value, code: i64, message: &str, data: Option<Value>)
     json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
-/// The invalid-params error with a `google.rpc.BadRequest` detail.
 #[must_use]
 pub fn invalid_params(id: &Value, field: &str, description: &str) -> Value {
     error_response(
@@ -107,8 +100,6 @@ impl A2aError {
     }
 }
 
-/// An A2A error response: the table's code and message plus the
-/// `ErrorInfo` detail, with optional primitive `metadata`.
 #[must_use]
 pub fn a2a_error(id: &Value, error: A2aError, metadata: Option<Value>) -> Value {
     let (code, message, reason) = error.code_message_reason();

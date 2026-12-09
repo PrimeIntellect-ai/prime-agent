@@ -1,7 +1,3 @@
-//! The agents-view incident notice (TS
-//! `agents-view-incident-notice.test.ts` view-level suite): the
-//! collapsed warning line renders from the agent.jsonl tail, Esc
-//! dismisses it, and a dismissal is sticky across polls/re-entries.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -16,19 +12,14 @@ use serde_json::{json, Value};
 
 use support::{respond, respond_failure, view_options, write_json};
 
-/// Environment mutations are process-global: the `PRIME_AGENT_CODING_AGENT_DIR` redirect serializes
-/// on one lock and restores on exit. A tokio mutex (a std guard across an await is a clippy error).
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Take the env-serialization lock for the whole test body.
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().await
 }
 
 struct MockSupervisor {
     listener: UnixListener,
-    /// How many view connections to serve (a run that exits without a selection closes its
-    /// connection, so a multi-run test opens one per run).
     connections: usize,
 }
 
@@ -40,8 +31,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve the view connections (the roster snapshot and an empty saved catalog), once per
-    /// connection.
     fn serve(self) {
         for _ in 0..self.connections {
             let (stream, _) = self.listener.accept().expect("accept view connection");
@@ -123,8 +112,6 @@ fn read_line(reader: &mut impl BufRead) -> Option<String> {
     }
 }
 
-/// Milliseconds since the Unix epoch (the notice window rides the real clock; the fixture entries
-/// must be relative to it).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "epoch milliseconds stay far below the target type's max"
@@ -135,7 +122,6 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-/// ISO-8601 UTC with millisecond precision (the daemon's `ts` shape).
 fn iso_ago(ago_ms: i64) -> String {
     let ms = now_ms() - ago_ms;
     let days = ms.div_euclid(86_400_000);
@@ -159,8 +145,6 @@ fn iso_ago(ago_ms: i64) -> String {
     )
 }
 
-/// The supervisor's own listening line: a single start is routine and must NOT produce an
-/// update-restart notice.
 fn supervisor_start_line() -> String {
     json!({
         "ts": iso_ago(600_000),
@@ -173,7 +157,6 @@ fn supervisor_start_line() -> String {
     .to_string()
 }
 
-/// The worker-crash stderr forward: the notice's worker-crash line.
 fn worker_crash_line() -> String {
     json!({
         "ts": iso_ago(120_000),
@@ -184,8 +167,6 @@ fn worker_crash_line() -> String {
     .to_string()
 }
 
-/// The collapsed worker-crash notice line renders from the log tail, with the pointer to the
-/// incident CLI (TS "renders the collapsed worker-crash notice line from the log tail").
 #[tokio::test]
 async fn renders_the_collapsed_worker_crash_notice_line() {
     let _env = env_lock().await;
@@ -234,7 +215,6 @@ async fn renders_the_collapsed_worker_crash_notice_line() {
         "{frames_text}"
     );
     assert!(frames_text.contains("⚠"), "{frames_text}");
-    // The notice rides under the splash, above the search prompt.
     let notice_line = frames_text
         .lines()
         .find(|line| line.contains("crashed at"))
@@ -246,8 +226,6 @@ async fn renders_the_collapsed_worker_crash_notice_line() {
     let _ = server.join();
 }
 
-/// Esc dismisses the notice with the status confirmation, and a dismissal survives a later poll
-/// (TS "dismisses with Esc and never resurrects across later polls").
 #[tokio::test]
 async fn dismisses_with_esc_and_the_dismissal_survives_reentry() {
     let _env = env_lock().await;
@@ -298,8 +276,6 @@ async fn dismisses_with_esc_and_the_dismissal_survives_reentry() {
             && frame.contains("prime-agent incident for the timeline")
     }));
 
-    // Re-entry with the carried state: the dismissal horizon hides the same incident; no poll
-    // re-reads consumed bytes into a phantom restart.
     let mut options = view_options(&socket);
     options.incident_notice_state = Some(outcome.incident_notice_state);
     let plan = AgentsHeadlessPlan {
@@ -330,8 +306,6 @@ async fn dismisses_with_esc_and_the_dismissal_survives_reentry() {
     let _ = server.join();
 }
 
-/// An armed delete confirmation wins the Esc: it cancels and the notice stays (TS "cancels an
-/// armed delete confirmation with Esc instead of dismissing the notice").
 #[tokio::test]
 async fn esc_cancels_an_armed_delete_confirmation_and_keeps_the_notice() {
     let _env = env_lock().await;
@@ -351,8 +325,6 @@ async fn esc_cancels_an_armed_delete_confirmation_and_keeps_the_notice() {
     let previous = std::env::var_os("PRIME_AGENT_CODING_AGENT_DIR");
     std::env::set_var("PRIME_AGENT_CODING_AGENT_DIR", agent_dir.path());
 
-    // ctrl+x arms the stop-or-delete confirm over the selected row; Esc must cancel it and keep the
-    // notice, or the next ctrl+x would fire without a fresh confirmation.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2_500 },
@@ -376,8 +348,6 @@ async fn esc_cancels_an_armed_delete_confirmation_and_keeps_the_notice() {
         None => std::env::remove_var("PRIME_AGENT_CODING_AGENT_DIR"),
     }
 
-    // The run exited through the empty-editor Esc (the delete confirm consumed the dismissal), and
-    // the notice stayed visible to the end.
     assert_eq!(outcome.selection, None);
     let last_frame = outcome.frames.last().expect("the final frame");
     assert!(

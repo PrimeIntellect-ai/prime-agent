@@ -1,20 +1,11 @@
-//! The passive-RLM roster walk at scale: a synthetic ledger with one root
-//! and 1,000 spawned children (each with a persisted session file in the
-//! artifacts tree, none resident) must surface the full 1,001-row roster
-//! from `list --all`, performance-bounded (TS: 1,001 rows in 0.78s).
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -34,8 +25,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// How long `list --all` over 1,000 ledger children may take: the TS daemon
-/// answers the same shape in 0.78s; the bound stays generous for CI noise.
 const LIST_ALL_BOUND: Duration = Duration::from_secs(10);
 
 struct Daemon {
@@ -62,9 +51,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -83,7 +69,6 @@ fn drain_boot_seed(socket: &Path) {
     loop {
         let (mut client, hello) = Client::connect(socket);
         if hello["updateResume"]["complete"] == true {
-            // Restore completion follows adoption, which has already enqueued the boot seed.
             let subscribed =
                 client.send_command("boot-seed", &json!({ "type": "roster_subscribe" }));
             assert_eq!(subscribed["success"], true, "{subscribed}");
@@ -94,7 +79,6 @@ fn drain_boot_seed(socket: &Path) {
     }
 }
 
-/// Gate registration requests while other worker-to-supervisor traffic keeps flowing.
 struct RegistrationGate {
     socket: PathBuf,
     release: std::sync::Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>,
@@ -265,8 +249,6 @@ impl Client {
         }
     }
 
-    /// Send one raw supervisor line (commands whose response interleaves
-    /// with event pushes; `send_command` would drop the pushes).
     fn send(&mut self, value: &Value) {
         let mut line = serde_json::to_string(value).expect("serialize line");
         line.push('\n');
@@ -274,8 +256,6 @@ impl Client {
         self.writer.flush().expect("flush");
     }
 
-    /// The roster pushes a kill produces interleave with its response, so
-    /// the reader must be bounded instead of blocking.
     fn read_line_bounded(&mut self, timeout: Duration) -> Value {
         let deadline = Instant::now() + timeout;
         self.reader
@@ -289,7 +269,6 @@ impl Client {
                 Ok(0) => panic!("supervisor closed the connection"),
                 Ok(_) if line.trim().is_empty() => line.clear(),
                 Ok(_) => return serde_json::from_str(line.trim()).expect("parse line"),
-                // Would-block (EAGAIN): keep polling until the deadline.
                 Err(_) if Instant::now() < deadline => {}
                 Err(error) => panic!("no supervisor line arrived: {error}"),
             }
@@ -420,9 +399,6 @@ fn list_all_returns_the_full_synthetic_thousand_child_roster() {
     );
 }
 
-/// TS `seedRosterLedger` parity at the subscribe surface: after a plain
-/// stop (no tombstone) the child survives as a seeded passive row, in the
-/// existing subscriber's push and in a fresh subscriber's snapshot.
 #[tokio::test]
 async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
     use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
@@ -436,8 +412,6 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // The parent's session file is the seed root the child's ledger edge
-    // must descend from.
     let script = dir.path().join("script.json");
     std::fs::write(
         &script,
@@ -477,7 +451,7 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
         parent_active_id.clone(),
         std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
             agent_dir.clone(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -540,11 +514,6 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
     assert_eq!(child_entry["summary"]["runtimeKind"], "subagent");
     assert_eq!(child_entry["summary"]["parentSessionPath"], parent_file);
 
-    // The stop passivates the anchored child: the row settles inactive with
-    // its durable fields, and no removal push ever carries it. The kill's
-    // pushes and response interleave in either order, so drain both: breaking
-    // on the first passive row would assert a kill failure whenever the push
-    // lands before the response (an ordering race).
     client.send(&json!({
         "type": "command",
         "id": "k1",
@@ -735,7 +704,6 @@ fn a_disconnected_create_still_seeds_its_family_before_registration() {
         .recv_timeout(Duration::from_secs(10))
         .expect("detached create launched its worker; registration is held");
     let (mut observer, _) = Client::connect(&backend);
-    // The same-file open joins the first create through its completed family seed.
     let reopened = observer.send_command("c2", &create);
     assert_eq!(reopened["success"], true, "{reopened}");
     let snapshot = observer.send_command("s2", &json!({ "type": "roster_subscribe" }));

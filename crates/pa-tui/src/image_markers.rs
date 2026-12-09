@@ -1,9 +1,3 @@
-//! Image-marker handling for the input editor: pasted images appear as
-//! `[image #N]` markers while the bytes are held in a registry keyed by
-//! N. The markers present in the submitted text decide which images are
-//! attached — deleting a marker drops its image; restoring it (undo,
-//! history) brings it back while the bytes stay in the registry.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use fancy_regex::Regex;
@@ -12,12 +6,10 @@ use std::sync::LazyLock;
 static IMAGE_MARKER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[image #(\d+)\]").expect("valid marker regex"));
 
-/// The marker text inserted into the editor for pasted image `id`.
 pub fn format_image_marker(id: u64) -> String {
     format!("[image #{id}]")
 }
 
-/// Marker ids that appear in `text`, in order of appearance.
 pub fn image_marker_ids(text: &str) -> Vec<u64> {
     IMAGE_MARKER_REGEX
         .captures_iter(text)
@@ -33,9 +25,6 @@ pub fn image_marker_ids(text: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Images from `pending` whose marker still appears in `text`, in paste
-/// order (the map's insertion order). Each image is returned at most once
-/// even if its marker is duplicated in the text.
 pub fn collect_marked_images<'a, T>(
     pending: &'a BTreeMap<u64, T>,
     text: &str,
@@ -51,10 +40,6 @@ pub fn collect_marked_images<'a, T>(
         .collect()
 }
 
-/// Evict oldest entries (insertion order) from `images` until the total of
-/// `size_of` is within `max_bytes`. Ids in `keep` are never evicted, so an
-/// image whose marker is still live retains its bytes even if that holds
-/// the total above the cap.
 pub fn evict_images_to_budget<T>(
     images: &mut BTreeMap<u64, T>,
     size_of: impl Fn(&T) -> usize,

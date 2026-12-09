@@ -1,20 +1,10 @@
-//! The refinement-child e2e (the daemon's `refine_child` spawn): the fire-and-wake
-//! contract end to end. `/refine` spawns one refinement child — an agent
-//! session with the normal tool surface — and answers immediately, before
-//! the child's run settles. The child's final message is its proposal: at
-//! the child's settle the parent re-reads the harness state fresh, applies
-//! the proposal, emits the durable outcome rows and the `refine_complete`
-//! event, and the child's record retires. A child whose proposal fails to
-//! parse surfaces `refine_failed` — a failed refinement is never silent.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS/protocol boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
 #![cfg(unix)]
 
@@ -59,20 +49,11 @@ fn long_proposal() -> String {
     .to_string()
 }
 
-/// What the mock answers the refinement planning call with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlanMode {
-    /// The proposal JSON (the happy path).
     Proposal,
-    /// Non-JSON text (the failed-proposal path: the wake surfaces the
-    /// parse error visibly).
     Garbage,
-    /// An output-limit stop (the truncated-JSON path: the child's run
-    /// fails with the cut-off reason).
     Length,
-    /// A `python_repl` lookup cell first (the parent's transcript and
-    /// harness store, and both harness write scopes), then the long proposal
-    /// once the cell's result is back.
     Lookup,
 }
 
@@ -92,8 +73,6 @@ struct TurnHoldState {
     plan: PlanHold,
 }
 
-/// The planning-request hold: while armed, a planning request waits for
-/// the release instead of answering (the child stays mid-plan).
 #[derive(Default, PartialEq, Eq)]
 enum PlanHold {
     #[default]
@@ -206,8 +185,6 @@ impl RefineMock {
     }
 }
 
-/// The refinement planning request: the child's prompt always carries the
-/// harness overview section.
 fn is_refinement_plan_request(body: &Value) -> bool {
     body["messages"].as_array().is_some_and(|messages| {
         messages
@@ -315,7 +292,6 @@ fn write_sse(
     )
 }
 
-/// One streamed `python_repl` tool call.
 fn write_sse_tool_call(stream: &mut TcpStream, code: &str) -> std::io::Result<()> {
     let mut payload = String::new();
     for data in [
@@ -349,14 +325,12 @@ fn write_sse_tool_call(stream: &mut TcpStream, code: &str) -> std::io::Result<()
     )
 }
 
-/// Whether the request carries a tool result (the lookup cell ran).
 fn carries_tool_result(body: &Value) -> bool {
     body["messages"]
         .as_array()
         .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"))
 }
 
-/// The child's task: its kickoff message.
 fn child_task(body: &Value) -> String {
     body["messages"]
         .as_array()
@@ -369,10 +343,6 @@ fn child_task(body: &Value) -> String {
         .expect("the child's task message")
 }
 
-/// The child's lookup cell: it reads the parent's full transcript through
-/// the family (`rlm.session.messages(agent=...)`), the parent's local
-/// harness store through the path the task names, and tries both harness
-/// write scopes, which must refuse.
 fn lookup_cell(task: &str) -> String {
     let between = |start: &str, end: &str| -> String {
         let from = task
@@ -473,7 +443,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, stderr_path: &Path) -> Supe
     spawn_supervisor_with(socket, agent_dir, stderr_path, |_| {})
 }
 
-// The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor_with(
     socket: &Path,
@@ -668,8 +637,6 @@ fn create_and_attach(client: &mut TimedClient, session_dir: &Path) -> (String, S
     );
     let attached = client.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
-    // The parent's durable session id (the roster row's `sessionId`): the
-    // child's session artifacts and its ledger live under it.
     client.send_command("l1", &json!({ "type": "list" }));
     let listed = client.read_response("l1");
     assert_eq!(listed["success"], true, "list failed: {listed}");
@@ -696,7 +663,6 @@ fn prompt_and_wait(client: &mut TimedClient, id: &str, session_id: &str, message
     assert_eq!(response["success"], true, "prompt {id} failed: {response}");
 }
 
-/// `/refine` with instructions (the planning request the child carries).
 fn refine(client: &mut TimedClient, id: &str, session_id: &str) -> Value {
     client.send_command(
         id,
@@ -727,7 +693,6 @@ fn wait_for_refine_child_settle(client: &mut TimedClient, parent: &str) {
     }
 }
 
-/// The parent's tracked-children wire surface (`get_rlm_children`).
 fn rlm_children_rows(client: &mut TimedClient, id: &str, parent: &str) -> Vec<Value> {
     client.send_command(
         id,
@@ -744,8 +709,6 @@ fn rlm_children_rows(client: &mut TimedClient, id: &str, parent: &str) -> Vec<Va
         .expect("children array")
 }
 
-/// The child's semantic-edge ledger (its registration line carries the
-/// refinement kind); empty until the child's session opens it.
 fn child_ledger(agent_dir: &Path, durable_session_id: &str, child_id: &str) -> Vec<Value> {
     let ledger_path = agent_dir
         .join("session-artifacts")
@@ -785,15 +748,12 @@ fn local_harness_state(session_dir: &Path) -> Value {
     })
 }
 
-/// The captured daemon stderr's tail (the failure diagnostics).
 fn daemon_stderr(path: &Path) -> String {
     let content = std::fs::read_to_string(path).unwrap_or_default();
     let tail: Vec<&str> = content.lines().rev().take(16).collect();
     tail.into_iter().rev().collect::<Vec<&str>>().join(" | ")
 }
 
-/// Wait until the named event lands (the wake-side rows and events
-/// arrive asynchronously); the panic surfaces the daemon stderr.
 fn wait_for_event(
     client: &mut TimedClient,
     budget: Duration,
@@ -825,9 +785,6 @@ fn wait_for_event(
     }
 }
 
-/// The fire-and-wake round trip: `/refine` answers before the child's
-/// (delayed) model call settles; the child's settle wakes the parent,
-/// which applies the proposal and tears the child down.
 #[test]
 fn refine_spawns_a_child_that_applies_at_its_settle() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -841,8 +798,6 @@ fn refine_spawns_a_child_that_applies_at_its_settle() {
     let (session_id, durable_session_id) = create_and_attach(&mut client, &session_dir);
     prompt_and_wait(&mut client, "p0", &session_id, "seed turn");
 
-    // Fire: the command answers immediately, before the child's planning
-    // call (mocked at PLAN_DELAY_MS) settles.
     let refine_started = Instant::now();
     let response = refine(&mut client, "r1", &session_id);
     let answer_elapsed = refine_started.elapsed();
@@ -860,10 +815,6 @@ fn refine_spawns_a_child_that_applies_at_its_settle() {
         "the refine answer waited {answer_elapsed:?} — it must not hold for the child"
     );
 
-    // The child's own ledger line registers its spawn provenance: the
-    // parent edge anchors the refinement child's registration (its
-    // `refine` kind rides the durable create's runtimeMetadata, where the
-    // spawn records it once for the whole session).
     let deadline = Instant::now() + Duration::from_secs(10);
     let registered = loop {
         let ledger = child_ledger(&agent_dir, &durable_session_id, &child_id);
@@ -880,10 +831,6 @@ fn refine_spawns_a_child_that_applies_at_its_settle() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(registered["parent_session_id"], json!(durable_session_id));
-
-    // Wake: the child's final message is its proposal, and the parent
-    // applies it — the durable outcome rows and the refine_complete
-    // event.
 
     let complete = wait_for_event(
         &mut client,
@@ -902,8 +849,6 @@ fn refine_spawns_a_child_that_applies_at_its_settle() {
         }),
         "the refinement outcome row never surfaced"
     );
-    // The wake-side apply re-read the local harness store and persisted
-    // the proposal's memory.
     let state = local_harness_state(&session_dir);
     assert_eq!(
         state["entries"]["memory"]["m1"]["title"], "Tactic",
@@ -915,7 +860,6 @@ fn refine_spawns_a_child_that_applies_at_its_settle() {
         "exactly one planning call (the child's, never the parent's)"
     );
 
-    // Teardown: the one-shot child retires at its settle.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let rows = rlm_children_rows(&mut client, "g1", &session_id);
@@ -974,11 +918,6 @@ fn refine_spawns_a_child_that_applies_at_its_settle() {
     );
 }
 
-/// The slash `/refine` records its spawn result row and the child id: the
-/// host skips the executor's first row as the already-emitted echo, so the
-/// spawn result must ride after the echo. Red when the spawn path returns
-/// only the result row: the host drops it and the transcript never names
-/// the child.
 #[test]
 fn a_slash_refine_records_its_spawn_result_row() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1019,7 +958,6 @@ fn a_slash_refine_records_its_spawn_result_row() {
         "unexpected slash /refine result row: {result_text}"
     );
 
-    // The host's event persistence keeps the same row and the child id.
     let session_file = std::fs::read_dir(&session_dir)
         .expect("read session dir")
         .filter_map(std::result::Result::ok)
@@ -1096,7 +1034,6 @@ fn a_failed_child_proposal_surfaces_the_refine_failed_event() {
         "the failed proposal never persisted harness state"
     );
 
-    // The child tears down on the failed path too.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let rows = rlm_children_rows(&mut client, "g1", &session_id);
@@ -1111,11 +1048,6 @@ fn a_failed_child_proposal_surfaces_the_refine_failed_event() {
     }
 }
 
-/// An output-limit stop fails the refinement visibly with the reason the
-/// child's run ended on: the cut-off reply fails the child's final turn,
-/// and that error reaches `refine_failed` instead of a parse of the
-/// truncated JSON. Red when the run's error is dropped (the refinement
-/// fails on the truncated text instead) or the stop parses as a proposal.
 #[test]
 fn a_length_stop_fails_the_refinement_with_the_cut_off_reason() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1158,12 +1090,6 @@ fn a_length_stop_fails_the_refinement_with_the_cut_off_reason() {
     );
 }
 
-/// A child that settles while the parent's turn is still running parks
-/// its outcome instead of applying inside the registry's hook: the outcome
-/// and notice rows surface only after that turn settled, so the parent's
-/// history never gains a refinement notice between an in-flight assistant
-/// message and its own completion. Red when the apply runs in the hook: the
-/// notice's `message_end` precedes the turn's final assistant row.
 #[test]
 fn a_child_that_settles_mid_turn_applies_only_after_the_turn_settles() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1199,7 +1125,6 @@ fn a_child_that_settles_mid_turn_applies_only_after_the_turn_settles() {
     assert_eq!(second["success"], true, "second turn failed: {second}");
     client.drain_events(200);
 
-    // The wake completed: the apply ran after the open turn settled.
     let complete = wait_for_event(
         &mut client,
         Duration::from_secs(30),
@@ -1257,8 +1182,6 @@ fn a_child_that_settles_mid_turn_applies_only_after_the_turn_settles() {
         );
     }
 
-    // The durable session file carries the same order: the parked outcome's
-    // notice row persists after the open turn's final assistant row.
     let session_file = std::fs::read_dir(&session_dir)
         .expect("read session dir")
         .filter_map(std::result::Result::ok)
@@ -1288,7 +1211,6 @@ fn a_child_that_settles_mid_turn_applies_only_after_the_turn_settles() {
         "the parked outcome's apply wrote the harness state"
     );
 
-    // The one-shot child still retires at its settle.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let rows = rlm_children_rows(&mut client, "g2", &session_id);
@@ -1303,11 +1225,6 @@ fn a_child_that_settles_mid_turn_applies_only_after_the_turn_settles() {
     }
 }
 
-/// A queued follow-up sees the parked refinement before its own turn: the
-/// runner applies the parked outcome at each turn's park boundary, not only
-/// when the queue drains. Red when the apply lives only in the idle
-/// branch: the follow-up turn runs first and the outcome row lands after
-/// its rows.
 #[test]
 fn a_queued_follow_up_sees_the_parked_apply_before_its_turn() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1355,8 +1272,6 @@ fn a_queued_follow_up_sees_the_parked_apply_before_its_turn() {
     let second = client.read_response("p1");
     assert_eq!(second["success"], true, "second turn failed: {second}");
 
-    // The follow-up turn starts after the park boundary: its user row must
-    // surface after the refinement outcome row.
     let deadline = Instant::now() + Duration::from_secs(20);
     let follow_index = loop {
         if let Some(index) = client.events.iter().position(|(event, _)| {
@@ -1415,8 +1330,6 @@ fn a_branch_move_cancels_the_in_flight_refine_child() {
     assert_eq!(response["success"], true, "refine failed: {response}");
     assert_eq!(response["data"]["refinementChildSpawned"], true);
 
-    // The move lands while the child's planning call is still open (the
-    // mock answers it after PLAN_DELAY_MS): back to the first reply.
     client.send_command(
         "t1",
         &json!({ "type": "get_session_tree", "activeSessionId": session_id }),
@@ -1442,14 +1355,12 @@ fn a_branch_move_cancels_the_in_flight_refine_child() {
     );
     let moved = client.read_response("n1");
     assert_eq!(moved["success"], true, "the branch move failed: {moved}");
-    // The move cancelled the child while its planning call was still open.
     let rows = rlm_children_rows(&mut client, "g0", &session_id);
     assert!(
         rows.iter().all(|row| row["status"] != "running"),
         "the abandoned refinement child still runs after the move: {rows:?}"
     );
 
-    // Past the planning delay: nothing applied and nothing delivered.
     std::thread::sleep(Duration::from_millis(PLAN_DELAY_MS + 2_000));
     client.drain_events(500);
     assert!(
@@ -1498,8 +1409,6 @@ fn a_branch_move_cancels_the_in_flight_refine_child() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    // The lane is free: the next `/refine` spawns and applies on the
-    // moved-to branch.
     let response = refine(&mut client, "r2", &session_id);
     assert_eq!(
         response["success"], true,
@@ -1514,14 +1423,6 @@ fn a_branch_move_cancels_the_in_flight_refine_child() {
     assert_eq!(complete["result"]["appliedEdits"][0]["applied"], true);
 }
 
-/// The refinement child runs a real agent turn with the normal tool
-/// surface: before it answers, its `python_repl` cell reads the parent's
-/// full transcript through the family (`rlm.session.messages(agent=...)`)
-/// and the parent's local harness store through the path its task names,
-/// and both harness write scopes refuse inside the child. The parent then
-/// commits the child's final message. Red when the child cannot run the
-/// cell (no tool surface), when the parent lookup fails, when a harness
-/// write lands from the child, or when the proposal does not commit.
 #[test]
 fn a_refine_child_looks_things_up_with_its_tools_before_it_proposes() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1532,8 +1433,6 @@ fn a_refine_child_looks_things_up_with_its_tools_before_it_proposes() {
     write_fixture(&agent_dir, &session_dir, &mock.url());
     let socket = dir.path().join("daemon.sock");
     let stderr_path = dir.path().join("daemon.stderr");
-    // The child's kernel boots through the real runtime bootstrap out of
-    // this checkout, into a private venv.
     let kernel_venv = dir.path().join("kernel-venv");
     let _supervisor = spawn_supervisor_with(&socket, &agent_dir, &stderr_path, |command| {
         command.env("PRIME_AGENT_KERNEL_VENV", &kernel_venv);
@@ -1594,7 +1493,6 @@ fn a_refine_child_looks_things_up_with_its_tools_before_it_proposes() {
         "the child's final message committed: {complete}"
     );
 
-    // The child's second model request carries its cell's result.
     let lookup = {
         let requests = mock.requests.lock().expect("mock lock");
         let result = requests
@@ -1630,8 +1528,6 @@ fn a_refine_child_looks_things_up_with_its_tools_before_it_proposes() {
         );
     }
 
-    // Only the parent's commit wrote: the parent store holds the seeded
-    // entry and the proposal, and no store anywhere holds a child write.
     let state = local_harness_state(&session_dir);
     assert_eq!(state["entries"]["memory"]["seeded"]["title"], "Seeded");
     assert_eq!(
@@ -1663,13 +1559,6 @@ fn a_refine_child_looks_things_up_with_its_tools_before_it_proposes() {
     }
 }
 
-/// A refinement child that ends mid-plan without replying (a user cancel
-/// of its run) fails its refinement: exactly one `refine_failed` names the
-/// child's end, no generic child notice, late reply or follow-up turn
-/// reaches the parent, the flight is released at the child's end, and the
-/// next `/refine` spawns, plans and commits. Red when the child's end is
-/// silent (no `refine_failed`), or when it still rides the generic
-/// child-terminal notice into the parent.
 #[test]
 fn a_refine_child_that_ends_mid_plan_fails_the_refinement() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1692,8 +1581,6 @@ fn a_refine_child_that_ends_mid_plan_fails_the_refinement() {
         .expect("child id")
         .to_string();
     mock.wait_for_held_plan();
-    // The cancel's answer waits for the child's teardown, which the held
-    // planning call blocks: it is not read here.
     client.send_command(
         "x1",
         &json!({
@@ -1717,9 +1604,6 @@ fn a_refine_child_that_ends_mid_plan_fails_the_refinement() {
         error.contains("Cancelled by user"),
         "the failure names the child's end: {error}"
     );
-    // The planning call may finish and the child may still send its
-    // reply; the one-shot record retires either way, which its delete
-    // row announces.
     mock.release_plans();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !client.events.iter().any(|(event, _)| {
@@ -1735,8 +1619,6 @@ fn a_refine_child_that_ends_mid_plan_fails_the_refinement() {
         client.drain_events(100);
     }
 
-    // The flight is released: the next refinement spawns, plans and
-    // commits.
     let response = refine(&mut client, "r2", &session_id);
     assert_eq!(response["success"], true, "refine failed: {response}");
     let complete = wait_for_event(
@@ -1756,9 +1638,6 @@ fn a_refine_child_that_ends_mid_plan_fails_the_refinement() {
         "exactly one refine_failed"
     );
 
-    // No generic child notice, no late reply and no follow-up turn reached
-    // the parent: its durable file holds only the seed turn's assistant
-    // reply.
     let session_file = std::fs::read_dir(&session_dir)
         .expect("read session dir")
         .filter_map(std::result::Result::ok)

@@ -1,41 +1,20 @@
-//! Process-group suspend/resume (TS `handleCtrlZ` + its `SIGCONT` handler):
-//! `app.suspend` hands the terminal to the shell (SIGINT ignored, TUI stopped,
-//! process group SIGTSTP'd); the resume re-applies raw mode, the alternate screen,
-//! and SGR mouse tracking, behind two small traits for unit-testable sequencing.
-
 use anyhow::Result;
 
-/// Whether this platform can suspend to the background at all. TS gates
-/// `handleCtrlZ` on win32 and shows a status message instead.
 pub(crate) fn supported() -> bool {
     cfg!(unix)
 }
 
-/// The signal operations of one suspend cycle.
 pub(crate) trait SuspendSignals {
-    /// Ignore SIGINT for the suspended window: a Ctrl+C at the shell
-    /// prompt must not kill the backgrounded process.
     fn ignore_sigint(&mut self) -> Result<()>;
-    /// Restore default SIGINT handling on resume, before the terminal
-    /// is taken back.
     fn restore_sigint(&mut self) -> Result<()>;
-    /// Stop the process group (TS `process.kill(0, "SIGTSTP")`): the
-    /// process stops, and continues after SIGCONT.
     fn stop_process_group(&mut self) -> Result<()>;
 }
 
-/// The terminal handoff of one suspend cycle: `stop` hands the terminal
-/// to the shell; `resume` takes it back after SIGCONT and re-applies
-/// the modes.
 pub(crate) trait SuspendTerminal {
     fn stop(&mut self) -> Result<()>;
     fn resume(&mut self) -> Result<()>;
 }
 
-/// Drive one suspend cycle (TS `handleCtrlZ`): SIGINT ignored, terminal
-/// handed over, process group stopped; SIGCONT resumes inside this
-/// function, restoring SIGINT and taking the terminal back. A failure
-/// restores SIGINT without resuming.
 pub(crate) fn suspend_cycle<S, T>(signals: &mut S, terminal: &mut T) -> Result<()>
 where
     S: SuspendSignals,
@@ -43,15 +22,11 @@ where
 {
     signals.ignore_sigint()?;
     let outcome = terminal.stop().and_then(|()| signals.stop_process_group());
-    // The SIGTSTP stops the process between the stop and this line, so
-    // the restore and the resume below are the SIGCONT continuation.
     let _ = signals.restore_sigint();
     outcome?;
     terminal.resume()
 }
 
-/// The production signals: a real SIGINT disposition swap and a
-/// process-group-wide SIGTSTP, through the pa-types platform wall.
 pub(crate) struct ProcessSignals;
 
 impl SuspendSignals for ProcessSignals {
@@ -76,9 +51,6 @@ mod tests {
     use std::rc::Rc;
     use std::sync::MutexGuard;
 
-    /// The mouse-tracking seam is process-global state, so the tests
-    /// serialize through its own lock (shared with the `mouse_tracking`
-    /// tests).
     fn seam_lock() -> MutexGuard<'static, ()> {
         match crate::mouse_tracking::STATE_TEST_LOCK.lock() {
             Ok(guard) => guard,
@@ -86,8 +58,6 @@ mod tests {
         }
     }
 
-    /// One cycle's time-ordered operation log, optionally failing at the
-    /// named point so the cleanup path is observable.
     #[derive(Default)]
     struct Recording {
         calls: Vec<&'static str>,
@@ -132,8 +102,6 @@ mod tests {
         }
 
         fn stop_process_group(&mut self) -> Result<()> {
-            // The real cycle stops here until SIGCONT; the recording
-            // probes the terminal at that point.
             let mut log = self.log.borrow_mut();
             log.probe_at_stop = Some(crate::mouse_tracking::active());
             log.calls.push("stop_process_group");
@@ -208,10 +176,6 @@ mod tests {
         );
     }
 
-    /// The suspend -> resume cycle re-applies SGR mouse tracking through
-    /// the real seam. A real SIGTSTP/SIGCONT pair cannot run inside
-    /// `cargo test` (it would stop the test process itself), so the
-    /// signal point is recorded.
     #[test]
     fn a_suspend_cycle_releases_and_re_applies_mouse_tracking() {
         struct SeamTerminal {
@@ -250,7 +214,6 @@ mod tests {
             "the resume re-applied mouse tracking"
         );
 
-        // Restore the entry state so other tests observe a clean seam.
         if !was_active {
             crate::mouse_tracking::disable(&mut out).expect("disable");
         }

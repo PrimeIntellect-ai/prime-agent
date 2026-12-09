@@ -45,7 +45,6 @@ impl Inner {
             self.cleanup_resources(Signal::Term);
             return true;
         }
-        // Captured before any await: teardowns and newer starts bump the counter.
         let generation = lock(&self.guarded).lifecycle.generation();
         if opts.snapshot {
             self.flush_snapshot_for_dispose().await;
@@ -53,8 +52,6 @@ impl Inner {
                 return false;
             }
         }
-        // Protocol shutdown first: the runtime closes MCP servers and kills
-        // live bash() process groups a bare hard-kill would leak.
         let protocol_shutdown_available = lock(&self.guarded).lifecycle.is_running();
         lock(&self.guarded)
             .lifecycle
@@ -167,14 +164,11 @@ impl Inner {
             g.mcp_status_waiters.clear();
             let had_background_work = !g.background_bash_handles.is_empty();
             g.background_bash_handles.clear();
-            // Stale pre-teardown background output must not surface after a restart.
             g.pending_background_output.clear();
             g.pending_background_output_chars = 0;
             g.pending_background_output_truncated = false;
             had_background_work
         };
-        // Teardown kills the handles with the kernel, so owed continuations
-        // waiting on them must hear the settlement once before it is lost.
         if had_background_work {
             self.notify_background_work_settled();
         }
@@ -182,19 +176,14 @@ impl Inner {
         *lock(&self.stderr_log) = None;
         let child = lock(&self.child).take();
         if let Some(child) = child {
-            // Dropping the write pipe signals EOF to the child's stdin reader;
-            // closing stdin is equivalent to a shutdown request.
             if let Ok(mut stdin) = child.stdin.try_lock() {
                 *stdin = None;
             }
             let pid = child.pid;
             let signaled = kill_process(pid, kill_signal);
-            // Inactive only when the signal proved the pid still named our child.
             if pid > 0 && signaled {
                 orphan_journal::record_orphan_process_state(pid, false);
             }
-            // A killed/crashed kernel cannot run its own shutdown hook, so the
-            // host reaps the bash() process groups it journaled under this pid.
             if pid > 0 {
                 orphan_journal::reap_kernel_orphan_processes(pid);
             }

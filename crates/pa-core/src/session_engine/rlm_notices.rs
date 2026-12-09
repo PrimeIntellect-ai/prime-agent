@@ -1,7 +1,3 @@
-//! RLM child lifecycle notices: the durable custom rows a parent session receives when
-//! a child run ends without an explicit reply, fails, or is cancelled; this module owns
-//! the wire vocabulary, the content text, and the details block.
-
 use super::agent_messaging::sanitize_message_header_value;
 use pa_types::ai::UserContent;
 use pa_types::session::CustomMessage;
@@ -11,17 +7,13 @@ pub use pa_types::inbox_notice::{
     RLM_CHILD_FAILURE_CUSTOM_TYPE, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
 };
 
-/// How a child run ended without an explicit reply (TS
-/// `RlmChildTerminalNoticeDetails`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RlmChildTerminalNotice {
-    /// The parent deleted a still-running child.
     Cancelled {
         child_id: String,
         session_name: String,
         reason: Option<String>,
     },
-    /// The child finished its task without sending an agent message back.
     CompletedWithoutReply {
         child_id: String,
         session_name: String,
@@ -29,8 +21,6 @@ pub enum RlmChildTerminalNotice {
     },
 }
 
-/// The terminal-notice row: `[child-exited: cancelled|no-reply child:<name>]`
-/// with the reason or the child's last assistant text as the body.
 #[must_use]
 pub fn create_rlm_child_terminal_notice(
     notice: &RlmChildTerminalNotice,
@@ -89,7 +79,6 @@ pub fn create_rlm_child_terminal_notice(
     }
 }
 
-/// The failure row: `[child-failed child:<name>]` with the error text.
 #[must_use]
 pub fn create_rlm_child_failure_message(
     child_id: &str,

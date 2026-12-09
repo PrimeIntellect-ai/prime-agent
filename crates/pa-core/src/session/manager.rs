@@ -1,6 +1,3 @@
-//! `SessionManager`: the stateful session writer (create/new/append/persist,
-//! crash repair, index).
-
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,8 +22,6 @@ use super::{build_session_context, SessionContext};
 mod lifecycle;
 use super::window;
 
-// `get_session_file_path` has zero external callers; the re-export keeps
-// the pub path stable and avoids dead-code churn.
 mod ids;
 use ids::{create_session_id, generate_id};
 pub use ids::{format_iso, format_iso_now, get_session_file_path};
@@ -42,7 +37,6 @@ mod repair;
 use repair::serialize_entry;
 pub use repair::{load_entries_from_file, repair_jsonl_damage};
 
-/// A persist observer; must not break session writes (panics are contained).
 pub type SessionPersistListener = Box<dyn Fn(&Path) + Send + Sync>;
 
 #[derive(Default)]
@@ -52,8 +46,6 @@ pub struct NewSessionOptions {
     pub rlm_depth: Option<u64>,
 }
 
-// The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface, not a refactor target).
 #[allow(clippy::struct_excessive_bools)]
 pub struct SessionManager {
     session_id: String,

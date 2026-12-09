@@ -95,24 +95,18 @@ async fn the_idle_park_releases_a_parent_owned_childs_kernel_only() {
         let task = tokio::spawn(async move {
             runner.run().await;
         });
-        // The wait is the observable readiness: the park arm fires the release when
-        // the policy holds; the tear-down runs after the await resolves either way.
         let _ =
             tokio::time::timeout(std::time::Duration::from_millis(2000), fired.notified()).await;
         task.abort();
         ParkedProbe { releases }
     }
 
-    // A parent-owned child releases its kernel at the idle park: the
-    // notification arrives (the bounded wait is the failure bound).
     let probe = park_with(1, false, false).await;
     assert_eq!(
         probe.releases.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "the park arm must fire the release for a parent-owned child"
     );
-    // A root, an attached child, and a compacting child stay resident: no
-    // readiness event exists, so the bound itself is the absence proof.
     let probe = park_with(0, false, false).await;
     assert_eq!(
         probe.releases.load(std::sync::atomic::Ordering::SeqCst),
@@ -360,8 +354,6 @@ async fn compacting_window_parks_a_cleared_suspension_until_it_ends() {
     let parked = std::sync::Arc::clone(&runner.core);
     let work_notify = std::sync::Arc::clone(&runner.work_notify);
     let running = tokio::spawn(async move { runner.run().await });
-    // The gate parks the wake again on the compacting term (the
-    // suspension is already clear).
     work_notify.notify_one();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     {
@@ -377,8 +369,6 @@ async fn compacting_window_parks_a_cleared_suspension_until_it_ends() {
         engine.prompts.lock().unwrap().is_empty(),
         "the racing user row reached the engine mid-window"
     );
-    // The window ends (the compact's tail clears the flag and wakes the
-    // runner): the parked steer delivers after it.
     {
         let mut core = parked.lock().unwrap();
         core.compacting = false;
@@ -398,12 +388,6 @@ async fn compacting_window_parks_a_cleared_suspension_until_it_ends() {
     running.abort();
 }
 
-// ---------------------------------------------------------------------------
-// The whole-worker idle passivation's park arm (TS `idleEvictionMinutes`).
-// ---------------------------------------------------------------------------
-
-/// A settings fixture: the agent dir's `settings.json` carries the
-/// `idleEvictionMinutes` value under test.
 pub(super) fn passivation_settings(dir: &std::path::Path, value: &serde_json::Value) {
     std::fs::create_dir_all(dir).unwrap();
     let settings = serde_json::json!({ "idleEvictionMinutes": value });
@@ -421,11 +405,8 @@ async fn idle_passivation_window_arms_only_for_idle_unattached_sessions() {
     passivation_settings(&agent_dir, &serde_json::json!(1));
     let engine = Arc::new(ScriptedEngine::default());
     let mut runner = burst_runner(Arc::clone(&engine) as Arc<dyn SessionEngine>);
-    // The shared PassivationContext with a live settings dir.
     runner.passivation.agent_dir = agent_dir.clone();
 
-    // An idle root session under a live threshold: the window arms (TS
-    // `canEvictWorker` reaches roots; the depth fence is gone).
     {
         let mut core = runner.core.lock().unwrap();
         core.cwd = dir.path().to_string_lossy().to_string();
@@ -456,15 +437,12 @@ async fn idle_passivation_window_arms_only_for_idle_unattached_sessions() {
         "a crossed clock must fire immediately"
     );
 
-    // `"off"` disables the whole arm.
     passivation_settings(&agent_dir, &serde_json::json!("off"));
     assert!(runner.idle_passivation_window().is_none());
 }
 
 #[tokio::test]
 async fn idle_passivation_refuses_while_the_lanes_hold_undelivered_input() {
-    // A parked steer or follow-up lives only on the resident worker, so neither
-    // the window nor the fire's fence may pass while the lanes hold it.
     let dir = tempfile::TempDir::new().unwrap();
     let agent_dir = dir.path().join("agent");
     passivation_settings(&agent_dir, &serde_json::json!(1));
@@ -497,15 +475,11 @@ async fn idle_passivation_refuses_while_the_lanes_hold_undelivered_input() {
         runner.idle_passivation_window().is_none(),
         "a queued steer in the lanes must cancel the window"
     );
-    // The fire's fresh-snapshot fence holds the same arm: the observable is the
-    // absence of any local stop (the dead-socket link answers best-effort).
     runner.maybe_request_idle_passivation().await;
     assert!(
         runner.core.lock().unwrap().steering.len() == 1,
         "the queued steer must survive the fire's fence"
     );
-    // An empty follow-up lane alone does not block; a queued follow-up
-    // does (the same arm, the other lane).
     runner.core.lock().unwrap().steering.clear();
     assert!(
         runner.idle_passivation_window().is_some(),

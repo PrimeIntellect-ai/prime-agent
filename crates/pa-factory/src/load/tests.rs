@@ -74,7 +74,6 @@ const FILES: &[(&str, &str)] = &[
     ("nodes/triage.py", "def decide(inputs):\n    return {\"action\": \"ship\", \"rework\": []}\n"),
 ];
 
-/// Text replacements, or (path, content) files.
 type Edits<'a> = &'a [(&'a str, &'a str)];
 
 fn write_dir(root: &Path, machine: &str, files: &[(&str, &str)]) {
@@ -86,8 +85,6 @@ fn write_dir(root: &Path, machine: &str, files: &[(&str, &str)]) {
     }
 }
 
-/// Load the base machine with `edits` applied to machine.toml and
-/// `extra` files written over the base ones; return the diagnostics.
 fn problems(edits: &[(&str, &str)], extra: &[(&str, &str)]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let mut machine = MACHINE.to_string();
@@ -105,7 +102,6 @@ fn problems(edits: &[(&str, &str)], extra: &[(&str, &str)]) -> Vec<String> {
 
 const VERDICT_PORTS: &str = "- `verdict`: a verdict\n\nA verdict is an object with these fields:\n  - `decision`: one of approve | rework\n  - `findings`: a list of finding objects\n\nA finding is an object with these fields:\n  - `severity`: one of blocker | nit\n  - `at`: text\n";
 
-/// The generated Outputs section for an `emit(<call>)` with `ports` lines.
 fn outputs(call: &str, ports: &str) -> String {
     format!(
         "## Outputs\n\nBefore you finish, hand back your outputs from your Python REPL:\n\n    await rlm.factory.emit({call})\n\n{ports}\nThe call checks every value and raises with the exact field when one is wrong; fix it and call again. Each call sets the outputs it names, and a later call replaces them. A file output takes a path, and the file is copied when you emit it. Your inputs, as typed values, are `await rlm.factory.inputs()`."
@@ -557,8 +553,6 @@ fn meta(name: &str) -> MachineMeta {
     }
 }
 
-/// The compiled spec with each prompt replaced by whether it starts with
-/// the seed's own prompt.
 fn structure(spec: &Value, seed_prompts: &[&str]) -> Value {
     let mut spec = spec.clone();
     for (state, original) in spec["states"]
@@ -686,7 +680,6 @@ fn join_plus_plain_edge_one_member_join_and_unloadable_spec_are_refused() {
     let state =
         |id: &str, entry: bool| json!({"id": id, "entry": entry, "subagent": {"prompt": "P."}});
 
-    // 1. State reached by both a join and a plain edge (outside or inside the join).
     let join_plus_outside = json!({
         "states": [state("a", true), state("b", true), state("c", true), state("d", false)],
         "transitions": [
@@ -711,7 +704,6 @@ fn join_plus_plain_edge_one_member_join_and_unloadable_spec_are_refused() {
         ["state \"d\" is reached by both a join and a plain transition, which machine.toml cannot express"]
     );
 
-    // 2. A one-member join (and empty join).
     let one_member_join = json!({
         "states": [state("a", true), state("b", false)],
         "transitions": [{"from": ["a"], "to": "b"}],
@@ -730,7 +722,6 @@ fn join_plus_plain_edge_one_member_join_and_unloadable_spec_are_refused() {
         ["a join ending at state \"b\" needs at least two members"]
     );
 
-    // 3. Round-trip loader validation refuses any other unloadable directory (e.g. no entry state).
     let no_entry = json!({
         "states": [state("a", false), state("b", false)],
         "transitions": [{"from": "a", "to": "b"}],
@@ -754,10 +745,6 @@ fn guards_are_refused_with_the_guard_spelled_out() {
     );
 }
 
-/// A relative in-dir path that leaves the machine dir through a symlink is
-/// refused before any text is read (the opus F-10 probe: a
-/// `prompts/a.md -> /tmp/secret` handed the machine outside content, into
-/// a child prompt and the factory page's files).
 #[test]
 #[cfg(unix)]
 fn a_symlink_pointing_outside_the_dir_is_refused() {
@@ -788,8 +775,6 @@ fn a_symlink_pointing_outside_the_dir_is_refused() {
     }
 }
 
-/// The guard does not regress the missing-file report: a machine naming a
-/// nonexistent file still reports the file, not a silent drop.
 #[test]
 fn a_missing_file_still_reports_its_own_diagnostic() {
     let lines = problems(

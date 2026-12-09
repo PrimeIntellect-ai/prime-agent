@@ -13,13 +13,11 @@ fn fixture() -> String {
         parent = id;
     }
     rows.push(json!({"type":"compaction","id":"compact","parentId":parent,"summary":"summary","firstKeptEntryId":"u210","tokensBefore":999}));
-    // A sibling compaction must not replace the one on the active path.
     rows.push(json!({"type":"compaction","id":"sibling","parentId":"u0","summary":"wrong","firstKeptEntryId":"u0","tokensBefore":999}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"compact","message":{"role":"user","content":"latest","timestamp":0}}));
     rows.into_iter().map(|row| row.to_string() + "\n").collect()
 }
 
-/// The stats carry the cumulative aggregate, not the raw row.
 #[test]
 fn older_path_stats_fold_child_usage_attributions() {
     let dir = tempfile::tempdir().unwrap();
@@ -54,8 +52,6 @@ fn older_path_stats_fold_child_usage_attributions() {
         .collect();
     std::fs::write(&path, &body).unwrap();
     let store = WindowedSessionStore::open(&path).unwrap().unwrap();
-    // The discarded assistant reports the aggregate (150/15/5, $0.165), never the raw row
-    // (100/10/5, $0.11).
     let stats = store.older_path_stats();
     assert_eq!(stats.assistant_messages, 1);
     assert_eq!(stats.user_messages, 210);
@@ -71,7 +67,6 @@ fn older_path_stats_fold_child_usage_attributions() {
     assert!((stats.cost - 0.165).abs() < 1e-9);
 }
 
-/// Newest-first, the FIRST aggregate seen per target is the last one written.
 #[test]
 fn older_path_stats_keep_a_targets_last_aggregate() {
     let dir = tempfile::tempdir().unwrap();
@@ -105,11 +100,9 @@ fn older_path_stats_keep_a_targets_last_aggregate() {
     std::fs::write(&path, &body).unwrap();
     let store = WindowedSessionStore::open(&path).unwrap().unwrap();
     let stats = store.older_path_stats();
-    // The LAST aggregate folds the row (newest-first first-seen).
     assert!((stats.cost - 0.198).abs() < 1e-9);
 }
 
-/// The capture gate accepts objects only, like the session-store fold.
 #[test]
 fn older_path_stats_skip_malformed_aggregates() {
     let dir = tempfile::tempdir().unwrap();
@@ -137,12 +130,9 @@ fn older_path_stats_skip_malformed_aggregates() {
     std::fs::write(&path, &body).unwrap();
     let store = WindowedSessionStore::open(&path).unwrap().unwrap();
     let stats = store.older_path_stats();
-    // The malformed aggregate never folds (the raw row's $0.125 stays the bill).
     assert!((stats.cost - 0.125).abs() < 1e-9);
 }
 
-/// A post-compaction switch inside the retained window must not re-label the boundary's early
-/// summarizer spend.
 #[test]
 fn boundary_model_is_the_prefixs_newest_model_change_not_the_leafs() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,8 +148,6 @@ fn boundary_model_is_the_prefixs_newest_model_change_not_the_leafs() {
         parent = id;
     }
     rows.push(json!({"type":"compaction","id":"compact","parentId":parent,"summary":"summary","firstKeptEntryId":"u210","tokensBefore":999}));
-    // A switch AFTER the boundary: the retained window runs on gpt-b, the
-    // boundary itself still billed on gpt-a.
     rows.push(json!({"type":"model_change","id":"m-b","parentId":"compact","provider":"anthropic","modelId":"gpt-b"}));
     rows.push(json!({"type":"message","id":"leaf","parentId":"m-b","message":{"role":"user","content":"latest","timestamp":0}}));
     let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
@@ -170,7 +158,6 @@ fn boundary_model_is_the_prefixs_newest_model_change_not_the_leafs() {
         Some(&("openai".to_string(), "gpt-a".to_string())),
         "the seed is the prefix's newest model_change, not the leaf's"
     );
-    // The leaf model stays the latest model identity on the active path.
     assert_eq!(
         store.context().model,
         Some(("anthropic".to_string(), "gpt-b".to_string()))
@@ -279,13 +266,6 @@ fn valid_goal_and_physical_metadata_survive_invalid_newer_branch_goal() {
     }
 }
 
-/// The Anthropic subscription warning's once-per-session-lifecycle marker
-/// hydrates from the discarded prefix exactly like the goal row (operator
-/// directive 2026-09-29): the walk parses on-path custom rows beyond the
-/// retained window, so a resume of a long session reads the marker without
-/// paying a full-file parse — and the cached sidecar serves it warm. The
-/// matcher is honest about the payload: a row with `data.shown` false is
-/// not a marker.
 #[test]
 fn anthropic_warning_marker_hydrates_from_before_the_boundary() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,9 +274,6 @@ fn anthropic_warning_marker_hydrates_from_before_the_boundary() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    // Put the marker deep in the discarded prefix, on the active chain
-    // (the same rewiring the goal fixture uses: u0 parents to the marker,
-    // the marker parents to the settings row).
     rows[2]["parentId"] = json!("marked");
     rows.insert(
         2,
@@ -304,8 +281,6 @@ fn anthropic_warning_marker_hydrates_from_before_the_boundary() {
     );
     let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, body).unwrap();
-    // Twice: the cold walk, then the warm sidecar reload — both must
-    // serve the hydrated gate.
     for _ in 0..2 {
         let store = WindowedSessionStore::open(&path).unwrap().unwrap();
         assert!(
@@ -314,16 +289,12 @@ fn anthropic_warning_marker_hydrates_from_before_the_boundary() {
         );
         assert_eq!(store.compaction_count(), 2);
     }
-    // The plain fixture never hydrates the gate.
     let plain = dir.path().join("plain.jsonl");
     std::fs::write(&plain, fixture()).unwrap();
     let store = WindowedSessionStore::open(&plain).unwrap().unwrap();
     assert!(!store.anthropic_warning_shown());
 }
 
-/// A `custom` row with the marker's type but `data.shown` false is not the
-/// marker: the gate's payload check keeps a future un-show payload (or a
-/// foreign row borrowing the type) from suppressing the warning.
 #[test]
 fn an_unshown_marker_row_never_hydrates_the_gate() {
     let dir = tempfile::tempdir().unwrap();
@@ -412,8 +383,6 @@ fn stale_corrupt_and_replaced_cache_rebuild() {
     assert!(!stale.read_stats().cache_hit);
     assert_eq!(stale.context().thinking_level, "low ");
     std::fs::write(path.with_extension("window-cache.json"), "broken").unwrap();
-    // The live snapshot is still valid for the unchanged file; drop it so
-    // this open really exercises the corrupt on-disk sidecar.
     super::super::window_cache::evict_live_snapshot(&path);
     assert!(
         !WindowedSessionStore::open(&path)
@@ -608,9 +577,6 @@ fn reverse_reader_preserves_long_lines_and_unterminated_tail() {
 
 #[test]
 fn windowed_context_is_byte_identical_to_the_cold_parse() {
-    // The resumed worker's first model request is built from this context:
-    // the windowed open (cold and sidecar-warm alike) must reproduce the
-    // full parse byte for byte.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("byte-parity.jsonl");
     let mut rows: Vec<serde_json::Value> = fixture()
@@ -649,9 +615,6 @@ fn windowed_context_is_byte_identical_to_the_cold_parse() {
 
 #[test]
 fn sequential_appends_keep_reopens_amortized() {
-    // N leased appends stay O(append): every reopen stays a cache hit whose
-    // reads grow only by the appended suffix — never a rescan of the
-    // pre-window history.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flat.jsonl");
     std::fs::write(&path, fixture()).unwrap();
@@ -682,7 +645,6 @@ fn sequential_appends_keep_reopens_amortized() {
     }
 }
 
-/// The detach changes WHO holds the retained rows, never WHAT is served.
 #[test]
 fn adopted_context_matches_unadopted_window_byte_for_byte() {
     let dir = tempfile::tempdir().unwrap();
@@ -696,9 +658,6 @@ fn adopted_context_matches_unadopted_window_byte_for_byte() {
     let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
     std::fs::write(&path, &body).unwrap();
     for phase in ["cold", "warm"] {
-        // The reference opens FIRST in the cold pass (the adopted open
-        // warms the sidecar; the parity is about WHO holds the rows, not
-        // which side hit the cache).
         let reference = WindowedSessionStore::open(&path).unwrap().unwrap();
         assert_eq!(
             reference.read_stats().cache_hit,
@@ -733,9 +692,6 @@ fn adopted_context_matches_unadopted_window_byte_for_byte() {
     }
 }
 
-/// The detached window keeps its snapshot/settings/metadata surfaces; its
-/// transcript context moves to the owning manager — `context()` on a
-/// detached window is a programming error, caught loudly.
 #[test]
 #[should_panic(expected = "detached window's transcript context")]
 fn detached_window_serves_lookups_but_not_its_own_context() {
@@ -823,7 +779,6 @@ async fn adopted_manager_live_appends_match_full_reopen() {
     );
 }
 
-/// A no-compaction fixture: the walk retains every row (`retained_whole_file`).
 fn full_history_fixture() -> String {
     let mut rows = vec![
         json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
@@ -834,7 +789,6 @@ fn full_history_fixture() -> String {
         rows.push(json!({"type":"message","id":id.clone(),"parentId":parent,"message":{"role":"user","content":format!("hello {i}"),"timestamp":0}}));
         parent = Some(id);
     }
-    // One refinement audit row (the class the refine transcript's audit scan reads).
     rows.push(json!({"type":"custom","id":"audit","parentId":parent,"customType":"prime-agent.refinement","data":{"id":"refine_0","summary":"seed","rationale":"r","expectedOutcome":"o","appliedEdits":[]}}));
     rows.into_iter().map(|row| row.to_string() + "\n").collect()
 }
@@ -851,7 +805,6 @@ async fn full_history_snapshot_serves_retained_rows_without_the_file() {
         "no compaction boundary: the walk covered the file"
     );
     drop(store);
-    // The flag survives the sidecar round-trip (the cache-warm open).
     let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
     assert!(
         warm.read_stats().cache_hit,
@@ -868,8 +821,6 @@ async fn full_history_snapshot_serves_retained_rows_without_the_file() {
             .await
             .unwrap();
     manager.set_append_ownership(AppendOwnership::SessionLeaseHeld);
-    // The served-path assertion: a hidden fallback to the historical
-    // read would fail on the missing file.
     std::fs::remove_file(&path).unwrap();
     let snapshot = manager.history_snapshot().await.unwrap();
     assert_eq!(
@@ -879,7 +830,6 @@ async fn full_history_snapshot_serves_retained_rows_without_the_file() {
     );
 }
 
-/// Without the sole-writer lease another writer may have appended out of band.
 #[tokio::test]
 async fn full_history_snapshot_without_lease_keeps_the_historical_read() {
     use std::io::Write as _;
@@ -890,7 +840,6 @@ async fn full_history_snapshot_without_lease_keeps_the_historical_read() {
         super::super::manager::SessionManager::open_windowed(dir.path(), dir.path(), &path)
             .await
             .unwrap();
-    // An out-of-band append (the unleased world's other writer).
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -904,7 +853,6 @@ async fn full_history_snapshot_without_lease_keeps_the_historical_read() {
     );
 }
 
-/// A compaction boundary discards a prefix by design; the fast path never claims coverage.
 #[tokio::test]
 async fn boundary_window_snapshot_keeps_the_historical_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -938,12 +886,6 @@ async fn boundary_window_snapshot_keeps_the_historical_read() {
     );
 }
 
-/// The append-only reopen's belt (the keeper review's torn-tail finding): a
-/// crashed append's unterminated final row - one the repair failed to
-/// re-terminate, its errors swallowed - must not merge with the first
-/// appended row: both would be lost to the index. The append boundary
-/// guard writes one newline first, so the appended row parses on its own
-/// line and the torn row alone stays skipped.
 #[test]
 fn append_cached_bounds_an_unterminated_tail() {
     let dir = tempfile::tempdir().unwrap();

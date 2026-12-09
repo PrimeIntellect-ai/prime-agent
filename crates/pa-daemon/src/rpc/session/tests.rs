@@ -127,8 +127,6 @@ async fn a_same_path_reopen_revives_the_replaced_kernels_final_namespace() {
             .expect("the session lease"),
     );
 
-    // x = 1 reaches the on-disk snapshot; x = 2 lives only in the old kernel: its cell
-    // holds until released, so no debounced snapshot carries it before the final flush.
     let kernel = provisioner(&old).ensure(None, None).await.expect("kernel");
     let first = kernel.execute("x = 1", ExecuteOptions::default()).await;
     assert!(first.is_ok());
@@ -181,8 +179,6 @@ async fn a_same_path_reopen_revives_the_replaced_kernels_final_namespace() {
                 });
                 let manager = SessionManager::open(&cwd, &session_dir, &session_path);
                 let handle = engine_handle(&cwd, &agent_dir, manager, Some(observed)).await;
-                // The replacement's resume prewarm either restores or waits on the gate
-                // before the factory returns.
                 let replacement = provisioner(&handle);
                 tokio::select! {
                     restored = replacement.ensure(None, None) => {

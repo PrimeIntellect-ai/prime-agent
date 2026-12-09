@@ -1,12 +1,7 @@
-//! Per-OS daemon endpoint naming: Unix socket files under
-//! `<tmpdir>/prime-agent-<uid>/`; Windows named pipes in the `\\.\\pipe\\`
-//! namespace (fixed daemon pipe, hashed worker pipes) - the TS product's
-//! exact split.
 use std::path::{Path, PathBuf};
 
 use crate::paths::hash_key;
 
-/// Default directory holding daemon socket files (Unix).
 #[cfg(unix)]
 pub fn socket_dir() -> PathBuf {
     let uid = pa_core::platform::process::current_user_id();
@@ -14,8 +9,7 @@ pub fn socket_dir() -> PathBuf {
     socket_dir_for(&tmp, uid)
 }
 
-/// Reserve the longest generated endpoint before selecting a directory. Linux
-/// can re-anchor deep paths through /proc; other Unix platforms need a short path.
+/// Linux can re-anchor deep paths through /proc; other Unix platforms need a short path.
 #[cfg(unix)]
 fn socket_dir_for(tmp: &Path, uid: u32) -> PathBuf {
     let name = format!("prime-agent-{uid}");
@@ -31,16 +25,12 @@ fn socket_dir_for(tmp: &Path, uid: u32) -> PathBuf {
     dir
 }
 
-/// The socket-dir half of a discovery state root on Windows: TS computes
-/// `<tmpdir>/prime-agent-user` so `DaemonStateRoot` keeps one shape.
 #[cfg(not(unix))]
 #[must_use]
 pub fn socket_dir() -> PathBuf {
     std::env::temp_dir().join("prime-agent-user")
 }
 
-/// Default supervisor endpoint: `daemon.sock` in the socket dir (Unix) or
-/// the fixed daemon pipe name (Windows).
 #[cfg(unix)]
 #[must_use]
 pub fn default_daemon_socket_path() -> PathBuf {
@@ -53,8 +43,6 @@ pub fn default_daemon_socket_path() -> PathBuf {
     PathBuf::from(r"\\.\pipe\prime-agent-daemon")
 }
 
-/// Worker endpoint next to the supervisor's: hashed supervisor key plus the
-/// worker id prefix (TS `workerSocketPath`).
 #[cfg(unix)]
 #[must_use]
 pub fn worker_socket_path(supervisor_socket_path: &Path, worker_id: &str) -> PathBuf {
@@ -74,10 +62,6 @@ pub fn worker_socket_path(supervisor_socket_path: &Path, worker_id: &str) -> Pat
         &worker_id[..12.min(worker_id.len())]
     ))
 }
-
-// Socket-filesystem identity is the shared platform contract
-// `pa_types::platform::socket_identity`: the same helper serves stale-file
-// cleanup here and direct-transport ticket validation in the clients.
 
 pub use pa_types::daemon::SocketIdentity;
 pub use pa_types::platform::socket_identity;
@@ -134,14 +118,11 @@ mod tests {
         let a = worker_socket_path(supervisor, "0123456789abcdef");
         let b = worker_socket_path(supervisor, "fedcba9876543210");
         assert_ne!(a, b);
-        // Only the first 12 id characters key the name.
         assert_eq!(a, worker_socket_path(supervisor, "0123456789abffff"));
         #[cfg(unix)]
         assert!(a.starts_with(socket_dir()));
     }
 
-    /// The Windows endpoint names (TS win32 arms): the fixed daemon pipe
-    /// name and the hashed worker pipe name in the `\\.\\pipe\\` namespace.
     #[test]
     #[cfg(windows)]
     fn windows_endpoints_are_the_ts_pipe_names() {

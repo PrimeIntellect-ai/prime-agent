@@ -1,9 +1,4 @@
-//! Headless e2e for the idle backgrounded-cell cancel: a single Escape or
-//! Ctrl+C on an idle session sends the scoped `abort`, like the press that
-//! stops a foreground cell, and a stopped cell is noted.
 #![cfg(unix)]
-// The headless harness's serve/setup helpers exceed the 100-line lint; the
-// file-level allow matches the other daemon e2e suites.
 #![allow(clippy::too_many_lines)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -19,7 +14,6 @@ use pa_tui::interactive::{
 };
 use serde_json::{json, Value};
 
-/// A recording mock supervisor: every command line lands in the log.
 struct RecordingSupervisor {
     listener: UnixListener,
     commands: Arc<Mutex<Vec<Value>>>,
@@ -33,8 +27,6 @@ impl RecordingSupervisor {
         }
     }
 
-    /// Serve one connection. The hello advertises the scoped-abort
-    /// capability, so the gate under test is the gesture, never the peer.
     fn serve(self) -> Arc<Mutex<Vec<Value>>> {
         let commands = Arc::clone(&self.commands);
         let served = Arc::clone(&commands);
@@ -200,8 +192,6 @@ fn options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// A minimal settings seam for the harness: every getter returns its TS default, writes succeed
-/// without persistence.
 struct StubSettings;
 
 impl pa_tui::client_settings::ClientSettings for StubSettings {
@@ -358,8 +348,6 @@ fn scoped_aborts(commands: &Arc<Mutex<Vec<Value>>>) -> Vec<Value> {
         .collect()
 }
 
-/// One idle Escape stops the parked cell, and the response's
-/// stopped-report lands as a note.
 #[test]
 fn one_escape_stops_the_parked_cell_and_reports_it() {
     let steps = vec![HeadlessStep::WaitMs(300), esc(), HeadlessStep::WaitMs(400)];
@@ -377,7 +365,6 @@ fn one_escape_stops_the_parked_cell_and_reports_it() {
     );
 }
 
-/// One idle Ctrl+C stops the parked cell too.
 #[test]
 fn one_ctrl_c_stops_the_parked_cell() {
     let steps = vec![

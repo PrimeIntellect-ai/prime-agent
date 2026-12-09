@@ -1,7 +1,3 @@
-//! Single tool-call pipeline: argument preparation and schema validation,
-//! the `beforeToolCall`/`afterToolCall` hooks, abort racing, streamed
-//! `tool_execution_update` emission, and the resulting tool outcome.
-
 use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
@@ -16,9 +12,6 @@ use super::run::clone_context;
 use super::tools::{find_tool, FinalizedToolCallOutcome, Preparation, PreparedToolCall};
 use super::{AgentEventSink, AgentLoopConfig};
 
-/// Tool lookup, `prepareArguments`, schema validation, and the
-/// `beforeToolCall` hook. Never fails; errors become immediate error tool
-/// results exactly like the TS catch-all.
 pub(crate) async fn prepare_tool_call(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
@@ -110,9 +103,6 @@ pub(crate) struct ExecutedToolCallOutcome {
     is_error: bool,
 }
 
-/// Race the tool against abort, stream `tool_execution_update` events
-/// through a background emitter task, and return an error tool result when
-/// the tool fails (or aborts, with the TS message "Tool execution aborted").
 pub(crate) async fn execute_prepared_tool_call(
     prepared: &PreparedToolCall,
     progress: ToolProgressCadence,
@@ -121,9 +111,6 @@ pub(crate) async fn execute_prepared_tool_call(
 ) -> ExecutedToolCallOutcome {
     let accepting_updates = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToolResult>();
-    // Keep only a weak handle inside `on_update` so dropping `update_tx` once
-    // `execute` returns closes the channel immediately even if a tool retains
-    // the callback in background work (such as an auto-backgrounded REPL cell).
     let update_tx = Arc::new(update_tx);
     let update_tx_for_callback = Arc::downgrade(&update_tx);
 
@@ -132,11 +119,6 @@ pub(crate) async fn execute_prepared_tool_call(
     let args = prepared.tool_call.arguments.clone();
     let sink = Arc::clone(emit);
     let started_at = std::time::Instant::now();
-    // Lifecycle heartbeat: quiet until `progress.after_ms`, then one
-    // `ToolExecutionProgress` event every `progress.every_ms` while the call
-    // still runs. The guard aborts the task on EVERY exit path — return,
-    // panic, and cancellation of this frame — so the unbounded tick loop
-    // never leaks as a detached task.
     let mut heartbeat = HeartbeatGuard(Some(spawn_tool_heartbeat(
         Arc::clone(emit),
         tool_call_id.clone(),
@@ -190,9 +172,6 @@ pub(crate) async fn execute_prepared_tool_call(
 
     match execute_result {
         Ok(result) => {
-            // Success path: a failing update emitter mirrors a rejecting
-            // updateEvents promise in TS; an aborted drain (the call itself
-            // succeeded) settles cleanly.
             if let Err(error) = settle_success_drain(emit_updates, signal).await {
                 return ExecutedToolCallOutcome {
                     result: error_tool_result(signal, &error, elapsed_ms),
@@ -205,8 +184,6 @@ pub(crate) async fn execute_prepared_tool_call(
             }
         }
         Err(error) => {
-            // TS drains the pending update emissions on the error path,
-            // swallowing every failure (`Promise.all(...).catch(() => undefined)`).
             let _ = race_with_abort(
                 async {
                     emit_updates
@@ -225,16 +202,9 @@ pub(crate) async fn execute_prepared_tool_call(
     }
 }
 
-/// Aborts the heartbeat task on every exit path. Dropping the bare
-/// `JoinHandle` only detaches the unbounded tick task: on a panic or a
-/// cancellation (a dropped `execute_prepared_tool_call` future) the explicit
-/// `stop()` never runs, and the detached task would keep emitting
-/// `ToolExecutionProgress` — and pin the event sink — forever.
 struct HeartbeatGuard(Option<tokio::task::JoinHandle<()>>);
 
 impl HeartbeatGuard {
-    /// Stop the heartbeat on the normal path (ticks stop before the
-    /// drain/result emission); `drop` covers panic and cancellation.
     fn stop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
@@ -248,9 +218,6 @@ impl Drop for HeartbeatGuard {
     }
 }
 
-/// Drain the update emitter on the success path, racing the drain against
-/// abort: an aborted drain settles cleanly, any other failure surfaces as
-/// the call's error.
 async fn settle_success_drain(
     emit_updates: tokio::task::JoinHandle<anyhow::Result<()>>,
     signal: Option<&AbortSignal>,
@@ -277,15 +244,10 @@ async fn settle_success_drain(
     }
 }
 
-/// Elapsed milliseconds since a call started (millis fit `u64`; the
-/// saturating conversion only guards the type-level truncation lint).
 fn elapsed_ms_since(started_at: std::time::Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The heartbeat task behind the `ToolExecutionProgress` events: quiet until
-/// `progress.after_ms`, then one event every `progress.every_ms` while the
-/// call runs; aborted by the caller once the execution race settles.
 fn spawn_tool_heartbeat(
     sink: AgentEventSink,
     tool_call_id: String,
@@ -318,8 +280,6 @@ fn error_tool_result(
     } else {
         AgentToolResult::error(format!("{error:#}"))
     };
-    // The aborted/killed completion carries the elapsed duration: without
-    // it the trace shows an aborted call but never how long it ran.
     result.details = serde_json::json!({
         "status": if aborted { "aborted" } else { "error" },
         "durationMs": elapsed_ms,
@@ -327,7 +287,6 @@ fn error_tool_result(
     result
 }
 
-/// Apply the `afterToolCall` overrides.
 pub(crate) async fn finalize_executed_tool_call(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
@@ -357,7 +316,6 @@ pub(crate) async fn finalize_executed_tool_call(
         .await;
         match after_result {
             Ok(Some(overrides)) => {
-                // Field-by-field merge, no deep merge (TS semantics).
                 let mut merged = result;
                 if let Some(content) = overrides.content {
                     merged.content = content;
@@ -460,10 +418,6 @@ mod tests {
         }
     }
 
-    /// Cancelling the call frame (a dropped `execute_prepared_tool_call`
-    /// future) must stop the heartbeat task: a detached tick loop would
-    /// keep emitting `ToolExecutionProgress` — and pin the event sink —
-    /// after the run that owned it is gone.
     #[tokio::test]
     async fn cancelling_the_call_frame_stops_the_heartbeat() {
         let ticks: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
@@ -497,8 +451,6 @@ mod tests {
             execute_prepared_tool_call(&prepared, progress, None, &sink).await;
         });
         let count = || *ticks.lock().unwrap();
-        // Bounded first-tick wait: a broken heartbeat fails the test
-        // instead of hanging the suite.
         let first_tick = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while count() == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -509,12 +461,7 @@ mod tests {
             first_tick.is_ok(),
             "the heartbeat never ticked within 2s at a 25ms cadence"
         );
-        // Cancel the frame mid-await: the Drop guard (not the explicit
-        // stop) must abort the heartbeat.
         execution.abort();
-        // Awaiting the cancelled handle settles only once the frame (and
-        // its HeartbeatGuard) has dropped, so the abort is in effect; the
-        // settle window absorbs an in-flight tick before sampling.
         let _ = execution.await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let after_cancel = count();
@@ -526,8 +473,6 @@ mod tests {
         );
     }
 
-    /// A tool that returns early while background work still holds a clone of
-    /// `on_update` must still drain its foreground updates and settle promptly.
     #[tokio::test]
     async fn retained_on_update_callback_does_not_block_tool_settlement() {
         struct DetachingTool {
@@ -601,7 +546,6 @@ mod tests {
         .expect("tool settlement must not block on a retained on_update callback");
         assert!(!outcome.is_error);
         assert_eq!(*updates.lock().unwrap(), vec!["live chunk".to_string()]);
-        // A late call on the retained callback after settlement is a quiet no-op.
         if let Some(cb) = retained.lock().unwrap().as_ref() {
             cb(AgentToolResult::text("late chunk"));
         }

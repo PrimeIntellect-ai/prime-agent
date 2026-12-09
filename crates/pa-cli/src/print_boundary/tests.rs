@@ -25,14 +25,10 @@ fn overflow_error(delay_ms: u64) -> Value {
 
 const OVERFLOW_ERROR: &str = "prompt is too long: 213462 tokens > 200000 maximum";
 
-/// The compactable compaction settings: the `keepRecentTokens` cut
-/// keeps ~10 tokens, so a recovery with pre-cut history summarizes it.
 fn compactable_settings() -> Value {
     json!({ "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 } })
 }
 
-/// One faux-driven engine over its own tempdir with explicit compaction
-/// settings, optionally resuming a persisted session file.
 async fn faux_engine_with_settings(
     script: Value,
     settings: Value,
@@ -41,8 +37,6 @@ async fn faux_engine_with_settings(
     faux_engine_with_telemetry(script, settings, session_manager, None).await
 }
 
-/// The same faux engine with session telemetry wired to a mock sink
-/// (batch-per-event flush).
 async fn faux_engine_with_mock_telemetry(
     script: Value,
     settings: Value,
@@ -148,8 +142,6 @@ async fn faux_engine_with_telemetry(
     (engine, dir, model)
 }
 
-/// Finalize the open run, emit the session totals, and flush the mock
-/// sink. Idempotent: a second call is a no-op.
 async fn end_telemetry(engine: &SessionEngine) {
     engine
         .telemetry
@@ -169,8 +161,6 @@ fn mock_properties(mock: &std::sync::Arc<pa_telemetry::MockSink>, name: &str) ->
         .collect()
 }
 
-/// Admit one prompt through the production flow: the pre-turn check,
-/// the prompt, and the settled-turn boundary.
 async fn admit(
     boundary: &mut TurnBoundary,
     engine: &SessionEngine,
@@ -191,9 +181,6 @@ async fn admit(
     Ok(())
 }
 
-/// The mid-turn-request shape: a `compact.run` scheduled DURING a turn
-/// is consumed at that same turn's settled boundary (a pending request
-/// never survives to a pre-turn check in the product flow).
 async fn admit_turn_with_scheduled_request(
     boundary: &mut TurnBoundary,
     engine: &SessionEngine,
@@ -238,7 +225,6 @@ async fn compaction_count(engine: &SessionEngine) -> usize {
         .count()
 }
 
-/// The persisted user messages (the retry must not re-add one).
 async fn user_texts(engine: &SessionEngine) -> Vec<String> {
     engine
         .session
@@ -280,8 +266,6 @@ async fn overflow_compacts_retries_once_then_reports_the_failure() {
     )
     .await;
     let mut boundary = TurnBoundary::new(false);
-    // A large seed turn, so the recovery has pre-cut history to
-    // summarize.
     admit(
         &mut boundary,
         &engine,
@@ -307,8 +291,6 @@ async fn overflow_compacts_retries_once_then_reports_the_failure() {
         rows[0].details,
         Some(json!({ "reason": "overflow", "outcome": "failed" }))
     );
-    // The retried turn's settled timestamp lands past the compaction
-    // boundary (the serve-time pacing).
     let last = last_assistant(&engine).await.expect("a settled error turn");
     assert_eq!(last.stop_reason, pa_types::ai::StopReason::Error);
     assert_eq!(last.error_message.as_deref(), Some(OVERFLOW_ERROR));
@@ -445,8 +427,6 @@ async fn stale_overflow_error_recovers_before_the_next_prompt_after_a_resume() {
     assert_eq!(compaction_count(&engine_a).await, 0);
     assert!(outcome_rows(&engine_a).await.is_empty());
 
-    // Run two: a fresh boundary over the persisted session, compaction enabled;
-    // the faux queue carries the summarizer then the recovered turn.
     let session_file = dir_a
         .path()
         .join("sessions")
@@ -517,8 +497,6 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
     .await;
     let engine = std::sync::Arc::new(built);
     let mut boundary = TurnBoundary::new(false);
-    // The autonomous run with the in-run hook wired: the seed turn mints the
-    // continuation inside the same agent run.
     let run = std::sync::Arc::new(crate::headless_autonomous::HeadlessAutonomous::from_cli(
         &crate::args::AutonomousConfig {
             max_continuations: Some(1),
@@ -534,7 +512,7 @@ async fn autonomous_continuation_turns_cross_the_boundary_arms() {
         &model,
         &goal,
         &run,
-        /*root_node*/ None,
+        None,
     );
     admit(
         &mut boundary,
@@ -642,8 +620,6 @@ async fn requested_compaction_streams_the_ts_event_pair() {
     .await
     .unwrap();
     events.lock().unwrap().clear();
-    // A mid-turn request consumed at that turn's settled boundary (the
-    // threshold never re-evaluates).
     engine
         .turn_boundary
         .schedule_compaction(Some("focus on the goal".to_string()))
@@ -698,8 +674,6 @@ async fn requested_compaction_streams_the_ts_event_pair() {
 
 #[tokio::test]
 async fn requested_compaction_skip_streams_the_warning_row_and_end_event() {
-    // `keepRecentTokens` beyond the whole session: nothing to
-    // summarize.
     let (engine, _dir, model) = faux_engine_with_settings(
         json!({ "responses": [{"text": "seed reply"}] }),
         json!({
@@ -811,7 +785,6 @@ async fn threshold_compaction_counts_into_the_run_telemetry() {
         .expect("probe turn produced usage");
     drop(probe);
 
-    // The crossing prompt adds ~12k tokens; the headroom sits halfway.
     let big_prompt = format!("seed turn {} crossing", "x".repeat(48_000));
     let big_tokens = (48_000 + "seed turn  crossing".len() as u64).div_ceil(4);
     let headroom = baseline + big_tokens / 2;
@@ -912,8 +885,6 @@ async fn multi_compaction_run_counts_every_arm() {
     admit(&mut boundary, &engine, &model, "seed turn".to_string())
         .await
         .unwrap();
-    // Run 2: the requested compaction at the settled boundary (the
-    // request consumes the check, so the threshold never fires).
     engine.turn_boundary.schedule_compaction(None).await;
     admit_turn_with_scheduled_request(
         &mut boundary,
@@ -972,7 +943,6 @@ async fn threshold_compaction_streams_the_ts_event_pair() {
         .expect("probe turn produced usage");
     assert!(baseline < 100_000, "implausible baseline: {baseline}");
 
-    // The crossing prompt adds ~12k tokens; the headroom sits halfway.
     let big_prompt = format!("seed turn {} crossing", "x".repeat(48_000));
     let big_tokens = (48_000 + "seed turn  crossing".len() as u64).div_ceil(4);
     let headroom = baseline + big_tokens / 2;
@@ -1053,8 +1023,6 @@ async fn pre_turn_check_consumes_a_pending_request_before_the_prompt() {
     .await;
     let (sink, events) = capture_sink();
     let mut boundary = TurnBoundary::with_sink(true, sink);
-    // A large seed turn, so the pre-turn compaction has pre-cut
-    // history to summarize.
     admit(
         &mut boundary,
         &engine,
@@ -1063,8 +1031,6 @@ async fn pre_turn_check_consumes_a_pending_request_before_the_prompt() {
     )
     .await
     .unwrap();
-    // The second turn absorbs the keep-recent budget on its own, so
-    // the cut leaves the seed turn as summarizable history.
     admit(
         &mut boundary,
         &engine,
@@ -1073,7 +1039,6 @@ async fn pre_turn_check_consumes_a_pending_request_before_the_prompt() {
     )
     .await
     .unwrap();
-    // A pending request consumes at the next prompt's pre-turn check.
     engine
         .turn_boundary
         .schedule_compaction(Some("focus on the goal".to_string()))
@@ -1130,13 +1095,9 @@ async fn pre_turn_check_consumes_a_pending_request_before_the_prompt() {
 
 #[tokio::test]
 async fn pre_turn_threshold_arm_compacts_a_resumed_session_before_the_prompt() {
-    // Run one: compaction disabled, the crossing turn settles above
-    // the headroom.
     let (engine_a, dir_a, model_a) = faux_engine_with_settings(
         json!({
             "contextWindow": 20000,
-            // A small output budget keeps the combined input+output
-            // ceiling satisfiable on the 20k window.
             "maxTokens": 2000,
             "responses": [{"text": "seed reply"}, {"text": "crossing reply"}],
         }),
@@ -1161,8 +1122,6 @@ async fn pre_turn_threshold_arm_compacts_a_resumed_session_before_the_prompt() {
     assert_eq!(compaction_count(&engine_a).await, 0);
     assert!(outcome_rows(&engine_a).await.is_empty());
 
-    // Run two: a fresh boundary over the persisted session — the pre-turn arm
-    // compacts first.
     let session_file = dir_a
         .path()
         .join("sessions")
@@ -1202,7 +1161,6 @@ async fn pre_turn_threshold_arm_compacts_a_resumed_session_before_the_prompt() {
     assert_eq!(events[1]["willRetry"], false);
     assert_eq!(compaction_count(&engine_b).await, 1);
     assert!(outcome_rows(&engine_b).await.is_empty());
-    // The settled boundary stays quiet (the stale-usage guard holds).
     admit(
         &mut boundary,
         &engine_b,
@@ -1269,8 +1227,6 @@ async fn pre_turn_abort_arm_drops_pending_requests_and_continues() {
 
 #[tokio::test]
 async fn requested_refinement_failure_emits_the_refine_failed_event() {
-    // The refiner consumes the next faux response; a non-JSON reply fails the
-    // plan parse.
     let (engine, _dir, model) = faux_engine_with_settings(
         json!({ "responses": [{"text": "seed reply"}, {"text": "not a plan"}] }),
         compactable_settings(),
@@ -1385,8 +1341,6 @@ async fn compact_trigger_auto_refine_streams_at_the_next_boundary() {
     )
     .await
     .unwrap();
-    // A requested compaction: the trigger is scheduled with no further
-    // turn to consume it here.
     engine.turn_boundary.schedule_compaction(None).await;
     admit_turn_with_scheduled_request(
         &mut boundary,
@@ -1548,8 +1502,6 @@ async fn compact_trigger_drains_at_disposal_off_the_stream() {
             .all(|event| event["type"] != "refine_complete"),
         "no auto-refine before disposal"
     );
-    // The print runtime's disposal order: the subscription is gone, so
-    // the drain runs the round silently.
     boundary
         .drain_compact_auto_refine_at_disposal(&engine, &model, None)
         .await;
@@ -1616,7 +1568,6 @@ async fn auto_refine_review_decline_surfaces_nothing() {
             .all(|event| event["type"] != "refine_complete" && event["type"] != "refine_failed"),
         "the decline surfaces nothing"
     );
-    // The unconsumed review response stays queued.
     assert_eq!(
         events
             .iter()

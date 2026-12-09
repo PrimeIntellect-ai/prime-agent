@@ -1,8 +1,3 @@
-//! The catalog-driven `McpManager` surface: service-catalog resolution
-//! (compiled built-ins -> local sources -> remote snapshot), integrations
-//! over resolved descriptors with ENDPOINT PINNING (an installed record keeps
-//! its approved endpoint even when the catalog URL moves), the paste install.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,25 +22,18 @@ use super::McpServerConfig;
 use super::{McpManager, ResolvedIntegration};
 use crate::auth::types::AuthCredential;
 
-/// The remote catalog seam: returns the parsed snapshot when one is
-/// available (the default reads the disk cache, then the bundled asset).
 pub type RemoteCatalogSourceFn =
     Box<dyn Fn() -> Option<super::catalog_schema::PluginsCatalog> + Send + Sync>;
 
-/// The paste-install outcome for the view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticTokenInstall {
-    /// The endpoint the token is now bound to (the pin).
     pub endpoint: String,
     pub verified: bool,
     pub tool_count: Option<usize>,
-    /// Fixed failure category when verification did not complete.
     pub error: Option<String>,
 }
 
 impl McpManager {
-    /// Resolve the service catalog now: compiled built-ins, declared local sources the remote
-    /// snapshot, and the durable pins. Visible diagnostics never fail the resolution.
     pub(crate) fn resolve_service_catalog(&mut self) {
         let mut sources: Vec<LocalCatalogSource> = Vec::new();
         if let Some(agent_dir) = self.agent_dir.as_deref() {
@@ -72,17 +60,14 @@ impl McpManager {
         self.catalog_available = catalog_available;
     }
 
-    /// The resolved descriptors (host integration + view surfaces).
     pub fn service_descriptors(&self) -> &[McpServiceDescriptor] {
         &self.service_catalog.descriptors
     }
 
-    /// The resolution diagnostics (the picker banner / host logs).
     pub fn service_catalog_diagnostics(&self) -> &[String] {
         &self.service_catalog.diagnostics
     }
 
-    /// The manager's credential snapshot (status reads never refresh).
     pub(crate) fn credential_snapshot(&self) -> SnapshotCredentials {
         let all = self.auth_storage_blocking_snapshot();
         let credentials = all
@@ -96,7 +81,6 @@ impl McpManager {
         SnapshotCredentials { credentials }
     }
 
-    /// Records keyed by connectionId (view + status computations).
     pub(crate) fn records_by_id(&self) -> HashMap<String, McpConnectionRecord> {
         self.connection_store
             .lock()
@@ -107,8 +91,6 @@ impl McpManager {
             .collect()
     }
 
-    /// The plugin views for the `/mcp` service-catalog surface: the resolved
-    /// catalog plus user-declared servers, connected-first.
     pub fn service_catalog_views(&self) -> Vec<McpPluginView> {
         let credentials = self.credential_snapshot();
         let records = self.records_by_id();
@@ -122,9 +104,6 @@ impl McpManager {
         })
     }
 
-    /// The `/mcp` view's api-key credential rows (the credential catalog
-    /// served alongside the MCP connections): one row per catalog entry,
-    /// configured when the shared auth store holds an API key at its slot.
     pub fn api_key_credential_views(&self) -> Vec<McpCredentialView> {
         let credentials = self.credential_snapshot();
         API_KEY_CREDENTIALS
@@ -140,10 +119,6 @@ impl McpManager {
             .collect()
     }
 
-    /// The kernel connection inventory for `mcp.list_connections` (TS
-    /// `buildConnectionViews`): the resolved services plus user-declared
-    /// servers plus the session-scoped ACP servers, one row per
-    /// dispatchable account.
     pub fn service_catalog_connection_views(
         &self,
         acp_servers: &[super::AcpMcpServerConfig],
@@ -163,7 +138,6 @@ impl McpManager {
         )
     }
 
-    /// One descriptor by service id.
     pub fn service_descriptor(&self, service_id: &str) -> Option<&McpServiceDescriptor> {
         self.service_catalog
             .descriptors
@@ -171,13 +145,11 @@ impl McpManager {
             .find(|service| service.service_id == service_id)
     }
 
-    /// Gather the paste-install inputs under a SHORT lock: the async install
-    /// then runs without holding the manager mutex.
-    ///
     /// # Errors
     ///
     /// Returns a human-readable error when the server is not a known service
     /// that collects exactly one pasted credential.
+    ///
     ///
     /// # Panics
     ///
@@ -206,8 +178,6 @@ impl McpManager {
         })
     }
 
-    /// The async handles one connection acts through (credential store,
-    /// records, probe): gathered under a short manager lock, used freely.
     pub fn connection_handles(&self) -> McpConnectionHandles {
         McpConnectionHandles {
             auth_storage: self.auth_storage_handle(),
@@ -215,7 +185,6 @@ impl McpManager {
         }
     }
 
-    /// The probe seam (injected in tests; the real handshake in product).
     fn probe(&self) -> McpEndpointProbe {
         self.probe_override.clone().unwrap_or_else(|| {
             McpEndpointProbe::new(Arc::new(super::probe::ReqwestMcpProbe::default()))
@@ -242,14 +211,9 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// The catalog path: every HTTP catalog service is an integration whose config URL is the REPAIR
-/// endpoint (an installed record or bound credential) when one exists and the catalog URL
-/// otherwise.
 impl McpManager {
     pub(crate) fn resolve_integrations_over_catalog(&mut self) {
         self.resolve_service_catalog();
-        // Resolution never takes the auth-store lock: construction may run on an async runtime, and
-        // the durable RECORD endpoint is the pin.
         let credentials = SnapshotCredentials::empty();
         let records = self.records_by_id();
         let mut integrations: HashMap<String, ResolvedIntegration> = HashMap::new();
@@ -273,8 +237,6 @@ impl McpManager {
                 false,
                 false,
             );
-            // Token services authenticate with a pasted static token credential: the marker tells
-            // the kernel where the bearer comes from.
             let static_token = is_pasteable_token_service(&service);
             let config_url = if eligibility.repair && record.is_some() {
                 eligibility
@@ -300,8 +262,6 @@ impl McpManager {
                 },
             );
         }
-        // Per-account connections (`acme-2`): each record of a catalog
-        // service is its own dispatchable id with its own credentials.
         for record in records.values() {
             if record.connection_id == record.service_id {
                 continue;
@@ -335,8 +295,6 @@ impl McpManager {
                 false,
                 false,
             );
-            // The per-account config pins to the record endpoint when the
-            // credential proves it, else the catalog URL.
             let config_url = eligibility
                 .repair
                 .then(|| eligibility.endpoint.clone())
@@ -358,8 +316,6 @@ impl McpManager {
                 },
             );
         }
-        // User-declared servers: a legacy-builtin shadow is a dead entry; any other user entry owns
-        // its id.
         let user_servers = (self.get_user_servers)().unwrap_or_default();
         for (server, config) in user_servers {
             let reserved = self
@@ -377,10 +333,7 @@ impl McpManager {
                         continue;
                     }
                     match &ownership {
-                        super::catalog_views::ReservedOwnership::Canonical => {
-                            // Settings exactly mirror the canonical entry:
-                            // merge nothing (the catalog config stands).
-                        }
+                        super::catalog_views::ReservedOwnership::Canonical => {}
                         super::catalog_views::ReservedOwnership::Disabled => {
                             integration.config = disabled_config(integration.config.clone());
                             integration.blocked_reason = Some("Disabled in settings.".to_string());
@@ -411,7 +364,6 @@ impl McpManager {
         self.integrations = integrations;
     }
 
-    /// Whether an integration's name is a legacy-builtin reserved id.
     pub(crate) fn is_reserved_server_name(&self, server: &str) -> bool {
         self.service_catalog
             .descriptors
@@ -419,8 +371,6 @@ impl McpManager {
             .any(|service| service.legacy_builtin && service.service_id == server)
     }
 
-    /// The endpoint-pinned URL of an installed connection (the pinning
-    /// verifier's read; the config handler serves the same value).
     #[cfg(test)]
     pub(crate) fn integration_endpoint(&self, server: &str) -> Option<String> {
         let integration = self.integrations.get(server)?;
@@ -471,28 +421,23 @@ fn disabled_config(config: McpServerConfig) -> McpServerConfig {
 }
 
 impl McpManager {
-    /// The telemetry usage reporter hook (server name only): the paste
-    /// install and connect flows report through it.
     pub(crate) fn report_usage(&self, action: &str, server: &str) {
         if let Some(report) = &self.usage_report {
             report(action, server);
         }
     }
 
-    /// Report a usage action (daemon-side telemetry surface).
     pub fn note_usage(&self, action: &str, server: &str) {
         self.report_usage(action, server);
     }
 }
 
-/// The async handles for one connection's install/remove flow.
 #[derive(Clone)]
 pub struct McpConnectionHandles {
     auth_storage: Arc<tokio::sync::Mutex<crate::auth::AuthStorage>>,
     store: Arc<std::sync::Mutex<McpConnectionStore>>,
 }
 
-/// The paste-install inputs: service identity plus the async handles.
 pub struct PasteInstallInputs {
     pub server: String,
     pub endpoint: String,
@@ -502,10 +447,6 @@ pub struct PasteInstallInputs {
     probe: McpEndpointProbe,
 }
 
-/// Install a pasted static token for a pasteable service: store the credential bound to the service
-/// endpoint (the pin), verify with a real handshake, and persist the record under the guard. Never
-/// holds a manager mutex across the probe.
-///
 /// # Errors
 ///
 /// Returns a human-readable error when the pasted token is empty or the connection
@@ -522,8 +463,6 @@ pub async fn install_static_token(
     if token.is_empty() {
         return Err("The pasted token is empty.".to_string());
     }
-    // The credential: bound to exactly this endpoint (the pin), stored under
-    // `mcp:<server>`. Setup field ids are metadata, never env vars.
     let provider_id = format!("mcp:{}", inputs.server);
     {
         let mut auth = inputs.auth_storage.lock().await;
@@ -535,7 +474,6 @@ pub async fn install_static_token(
             },
         );
     }
-    // Verify with a real handshake against the pinned endpoint.
     let outcome = inputs.probe.probe(&inputs.endpoint, token).await;
     let mut record = new_pending_record(
         &inputs.server,
@@ -557,8 +495,6 @@ pub async fn install_static_token(
             record.last_error = Some(category.to_string());
         }
     }
-    // The guard: the stored credential must still be exactly the token we probed, a rotation or
-    // logout between reads discards the whole result.
     let current = {
         let auth = inputs.auth_storage.lock().await;
         auth.get_all().get(&provider_id).cloned()
@@ -599,9 +535,6 @@ pub async fn install_static_token(
     })
 }
 
-/// Remove one connection: delete its credential and its connection record (the
-/// durable endpoint pin) in one step. Returns whether the credential was removed.
-///
 /// # Errors
 ///
 /// Returns a human-readable error when the connection record cannot be written.
@@ -624,7 +557,5 @@ pub async fn remove_mcp_connection(
     Ok(credential_removed)
 }
 
-// The unit battery lives in the child module (manager_catalog::tests);
-// its use-super glob resolves through this facade's bindings and re-exports.
 #[cfg(test)]
 mod tests;

@@ -1,12 +1,5 @@
-//! The hover affordance (operator directive 2026-09-29): the row under the mouse carries the
-//! ONE light hover band — the "clickable" signal — on every row the click grammar covers. The
-//! one-color ruling: the keyboard selection paints the SAME band color; the two states
-//! distinguish by their cues (transient mouse vs sticky keyboard), never by color.
-
 use super::*;
 
-/// One buttonless motion report (`?1003` any-event tracking): the
-/// hover affordance's input.
 fn hover_motion(row: usize) -> crate::mouse::MouseEvent {
     crate::mouse::MouseEvent {
         button: crate::mouse::BUTTON_NONE,
@@ -20,13 +13,10 @@ fn hover_motion(row: usize) -> crate::mouse::MouseEvent {
     }
 }
 
-/// The frame row of the line holding `needle`, if it renders.
 fn row_of(lines: &[Line], needle: &str) -> Option<usize> {
     lines.iter().position(|line| flat(line).contains(needle))
 }
 
-/// A motion over one session row hovers it: the rendered row carries the light hover band
-/// over its full width.
 #[test]
 fn a_motion_hovers_the_row_under_the_mouse() {
     let _guard = match crate::mouse_tracking::STATE_TEST_LOCK.lock() {
@@ -60,8 +50,6 @@ fn a_motion_hovers_the_row_under_the_mouse() {
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
 }
 
-/// A motion over a non-row (the heading, the hint line, the splash)
-/// never hovers: the band only rides rows the click grammar covers.
 #[test]
 fn a_motion_over_a_heading_or_hint_never_hovers() {
     let _guard = match crate::mouse_tracking::STATE_TEST_LOCK.lock() {
@@ -89,8 +77,6 @@ fn a_motion_over_a_heading_or_hint_never_hovers() {
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
 }
 
-/// The ONE band color (the operator's 2026-09-29 one-color ruling): the hover and the keyboard
-/// selection paint the SAME light band; the selected row keeps its band under the mouse.
 #[test]
 fn the_hover_and_the_selection_share_the_one_band_color() {
     let _guard = match crate::mouse_tracking::STATE_TEST_LOCK.lock() {
@@ -132,8 +118,6 @@ fn the_hover_and_the_selection_share_the_one_band_color() {
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
 }
 
-/// The dropdown's own rows hover like every other row: the merged `N subagents · M running`
-/// summary and the children it expands both carry the light band under the mouse.
 #[test]
 fn the_merged_dropdown_rows_hover_like_every_row() {
     let _guard = match crate::mouse_tracking::STATE_TEST_LOCK.lock() {
@@ -165,8 +149,6 @@ fn the_merged_dropdown_rows_hover_like_every_row() {
         "the expanded child row carries the light band: {:?}",
         lines[child]
     );
-    // A rebuild that scrolls the hovered row out of the window clears the band: content that
-    // moved under the mouse re-aims it, and a row that left never stays bright.
     mode.handle_mouse(&hover_motion(2));
     mode.roster.clear();
     mode.rebuild_rows();
@@ -179,8 +161,6 @@ fn the_merged_dropdown_rows_hover_like_every_row() {
     crate::mouse_tracking::disable(&mut std::io::stdout()).expect("disable");
 }
 
-/// The hover never disturbs the click grammar: motions across rows and headings, then a plain
-/// click — the click still opens the row under it.
 #[test]
 fn hover_motions_never_disturb_the_click_grammar() {
     let _guard = match crate::mouse_tracking::STATE_TEST_LOCK.lock() {

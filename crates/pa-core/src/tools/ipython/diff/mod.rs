@@ -1,10 +1,7 @@
-//! Numbered cell-edit display, using the existing jsdiff-compatible line algorithm.
-
 mod lines;
 
 use lines::diff_lines;
 
-/// Generate the cell edit display with line numbers and bounded context.
 pub(super) fn generate_diff_string(
     old_content: &str,
     new_content: &str,

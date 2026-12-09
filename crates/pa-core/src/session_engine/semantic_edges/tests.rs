@@ -1,6 +1,3 @@
-//! The semantic-edge recorder battery: the ledger lifecycle and replay,
-//! retry parking, the torn-tail rule, and the stream wrapper.
-
 use std::sync::{Arc, Mutex};
 
 use pa_agent::stream::{
@@ -19,7 +16,6 @@ use super::{
 const FINGERPRINT_A: [u8; 32] = [1; 32];
 const FINGERPRINT_B: [u8; 32] = [2; 32];
 
-/// One identity over a fresh tempdir ledger.
 fn identity(session_id: &str) -> (SemanticEdgeIdentity, TempDir) {
     let dir = TempDir::new().unwrap();
     let identity = SemanticEdgeIdentity {
@@ -78,9 +74,6 @@ fn a_turn_lifecycle_is_ledgered_and_reopening_replays_without_reregistering() {
         .expect("the recorder mints ids");
     recorder.fail_request(&second);
     drop(recorder);
-    // Reopen: the ledger replays without re-registering, and the last
-    // replayed request_started restores the in-flight turn a resumed
-    // child's spawn anchors to.
     let reopened = SemanticEdgeRecorder::open(identity.clone());
     assert_eq!(
         reopened.last_turn_request_id().as_deref(),
@@ -107,8 +100,6 @@ fn a_parked_retry_reuses_its_id_only_for_an_identical_body_in_the_same_epoch() {
     let first = recorder
         .start_turn_request(FINGERPRINT_A)
         .expect("the recorder mints ids");
-    // The parked retry reuses the id for the identical body and re-logs
-    // its request_started; a different body mints a fresh id.
     recorder.prepare_turn_retry();
     assert_eq!(
         recorder.start_turn_request(FINGERPRINT_A).as_deref(),
@@ -118,8 +109,6 @@ fn a_parked_retry_reuses_its_id_only_for_an_identical_body_in_the_same_epoch() {
         .start_turn_request(FINGERPRINT_B)
         .expect("the recorder mints ids");
     assert_ne!(different_body, first);
-    // A completed compaction bumps the epoch: a parked id from the old
-    // epoch is not reused even for an identical body.
     recorder.begin_compaction(None).commit();
     recorder.prepare_turn_retry();
     let post_compaction = recorder
@@ -160,7 +149,6 @@ fn a_parked_retry_reuses_its_id_only_for_an_identical_body_in_the_same_epoch() {
 fn a_retry_of_a_finished_request_mints_a_fresh_id() {
     let (identity, _dir) = identity("session-f");
     let recorder = Arc::new(SemanticEdgeRecorder::open(identity));
-    // A failed request's retry reuses its id.
     let failed = recorder
         .start_turn_request(FINGERPRINT_A)
         .expect("the recorder mints ids");
@@ -170,8 +158,6 @@ fn a_retry_of_a_finished_request_mints_a_fresh_id() {
         recorder.start_turn_request(FINGERPRINT_A).as_deref(),
         Some(failed.as_str())
     );
-    // A finished request (a completed reply the turn runner rejected) is
-    // never re-sent under its id, and its id still anchors child spawns.
     let finished = recorder
         .start_turn_request(FINGERPRINT_B)
         .expect("the recorder mints ids");
@@ -187,10 +173,6 @@ fn a_retry_of_a_finished_request_mints_a_fresh_id() {
     assert_ne!(retried, finished);
 }
 
-/// The parent cancels a child mid-run: one parent -> child
-/// `child_cancelled` line anchored to the cancelling request, recorded at
-/// most once per child — including across a reopen, whose replay rebuilds
-/// the at-most-once claim (nano-rlm #202's `recordSubagentCancel`).
 #[test]
 fn a_child_cancel_is_ledgered_once_anchored_to_the_cancelling_request() {
     let (identity, _dir) = identity("session-h");
@@ -204,7 +186,6 @@ fn a_child_cancel_is_ledgered_once_anchored_to_the_cancelling_request() {
         request_id: request_id.clone(),
         reason: super::ChildCancelledReason::UserCancel,
     };
-    // The same child cancelled twice records one line.
     recorder.record_child_cancelled("child-session", super::ChildCancelledReason::UserCancel);
     recorder.record_child_cancelled("child-session", super::ChildCancelledReason::UserCancel);
     assert_eq!(
@@ -215,12 +196,9 @@ fn a_child_cancel_is_ledgered_once_anchored_to_the_cancelling_request() {
             cancel.clone(),
         ]
     );
-    // A reopen replays the cancel line, so a later cancel of the same
-    // child records nothing.
     drop(recorder);
     let reopened = SemanticEdgeRecorder::open(identity.clone());
     reopened.record_child_cancelled("child-session", super::ChildCancelledReason::UserCancel);
-    // A different child still records, anchored to the replayed last turn.
     reopened.record_child_cancelled("child-other", super::ChildCancelledReason::ParentDelete);
     assert_eq!(
         read_ledger(&identity),
@@ -238,22 +216,15 @@ fn a_child_cancel_is_ledgered_once_anchored_to_the_cancelling_request() {
     );
 }
 
-/// A cancel with no live request anchors to nothing: a recorder that
-/// never started a turn, or one whose ledger is disabled, records no
-/// cancel (an absent edge beats a wrong one).
 #[test]
 fn a_child_cancel_without_a_live_request_records_nothing() {
     let (identity, _dir) = identity("session-i");
     let recorder = SemanticEdgeRecorder::open(identity.clone());
-    // No turn ever started: nothing anchors the cancel.
     recorder.record_child_cancelled("child-session", super::ChildCancelledReason::UserCancel);
     assert_eq!(
         read_ledger(&identity),
         vec![session_registered("session-i")]
     );
-    // A live turn first, then a directory at the ledger path fails the
-    // cancel's append and permanently disables the recorder (works as
-    // root too).
     recorder
         .start_turn_request(FINGERPRINT_A)
         .expect("the recorder mints ids");
@@ -262,8 +233,6 @@ fn a_child_cancel_without_a_live_request_records_nothing() {
     std::fs::create_dir(path).unwrap();
     recorder.record_child_cancelled("child-session", super::ChildCancelledReason::UserCancel);
     std::fs::remove_dir(path).unwrap();
-    // The disabled recorder has no last turn: even a fresh child records
-    // no cancel.
     recorder.record_child_cancelled("child-other", super::ChildCancelledReason::UserCancel);
     assert_eq!(read_ledger(&identity), Vec::new());
 }
@@ -282,8 +251,6 @@ async fn split_summary_slices_commit_in_resolve_order() {
             Ok::<(), anyhow::Error>(())
         },
     ));
-    // The first slice starts (ledger) and parks on its gate; the second
-    // starts and resolves while the first is still in flight.
     assert!(futures::poll!(first.as_mut()).is_pending());
     super::summary_slice_call(Some(&compaction), None, |_| async {
         Ok::<(), anyhow::Error>(())
@@ -293,8 +260,6 @@ async fn split_summary_slices_commit_in_resolve_order() {
     release_first.send(()).expect("the parked slice's gate");
     first.await.expect("the parked slice resolves");
     compaction.commit();
-    // The started ids in start order; commit finishes them in resolve
-    // order (TS pushes `uncommittedSlices` on resolve): b then a.
     let ledger = read_ledger(&identity);
     let compaction_id = ledger
         .iter()
@@ -348,8 +313,6 @@ fn a_ledger_failure_drops_the_spawn_anchor() {
     recorder
         .start_turn_request(FINGERPRINT_A)
         .expect("the recorder mints ids");
-    // A directory at the ledger path fails the next append (works as
-    // root too).
     let path = identity.ledger_path.as_ref().unwrap();
     std::fs::remove_file(path).unwrap();
     std::fs::create_dir(path).unwrap();
@@ -370,15 +333,11 @@ fn a_torn_final_line_is_ignored_on_replay_and_truncated_before_the_next_append()
     torn.push('\n');
     torn.push_str("{\"type\":\"request_st");
     std::fs::write(identity.ledger_path.as_ref().unwrap(), torn).unwrap();
-    // The replay skips the unterminated final line even though its prefix
-    // parses: no turn is restored.
     let recorder = SemanticEdgeRecorder::open(identity.clone());
     assert_eq!(recorder.last_turn_request_id(), None);
     let request_id = recorder
         .start_turn_request(FINGERPRINT_A)
         .expect("the recorder mints ids");
-    // The append truncated the torn tail at its byte offset first: the
-    // file bytes are exactly the registered line and the new event.
     let mut expected = serde_json::to_string(&registered).unwrap().into_bytes();
     expected.push(b'\n');
     expected.extend(
@@ -391,9 +350,6 @@ fn a_torn_final_line_is_ignored_on_replay_and_truncated_before_the_next_append()
     assert_eq!(bytes, expected);
 }
 
-/// A stream fn that records the request options and serves the scripted
-/// events as one stream (an empty script serves a closed, unsettled
-/// stream).
 fn capturing_stream_fn(
     events: Vec<AssistantMessageEvent>,
 ) -> (Arc<Mutex<Vec<StreamRequestOptions>>>, StreamFn) {
@@ -441,8 +397,6 @@ fn terminal_event(reason: StopReason) -> AssistantMessageEvent {
     }
 }
 
-/// The request id a wrapped call carried (request id, idempotency key,
-/// and agent session id headers present).
 fn bound_request_id(captured: &Mutex<Vec<StreamRequestOptions>>, session_id: &str) -> String {
     let options = captured.lock().unwrap().first().expect("one call").clone();
     let headers = options.headers.expect("the wrapped call carries headers");
@@ -480,8 +434,6 @@ async fn wrapped_call(
 async fn turn_requests_carry_both_headers_and_settle_by_stop_reason() {
     let (identity, _dir) = identity("session-d");
     let recorder = Arc::new(SemanticEdgeRecorder::open(identity.clone()));
-    // A stop stream commits, an error stream fails, and a dropped
-    // unsettled stream fails.
     let (captured_stop, stop_fn) = capturing_stream_fn(vec![terminal_event(StopReason::Stop)]);
     let (captured_error, error_fn) = capturing_stream_fn(vec![terminal_event(StopReason::Error)]);
     let (captured_dropped, dropped_fn) = capturing_stream_fn(Vec::new());
@@ -639,7 +591,6 @@ fn fold_derives_compaction_subagent_and_retry_edges_with_verifiers_invariants() 
             parent_session_id: None,
             spawned_by_request_id: None,
         },
-        // Turn 1 commits.
         SemanticEdgeLedgerEvent::RequestStarted {
             request_id: "r1".to_string(),
             session_id: "root".to_string(),
@@ -648,7 +599,6 @@ fn fold_derives_compaction_subagent_and_retry_edges_with_verifiers_invariants() 
         SemanticEdgeLedgerEvent::RequestFinished {
             request_id: "r1".to_string(),
         },
-        // Compaction attempt: one failed slice (uncommitted) + one committed slice.
         SemanticEdgeLedgerEvent::CompactionBegun {
             compaction_id: "c1".to_string(),
             session_id: "root".to_string(),
@@ -673,13 +623,11 @@ fn fold_derives_compaction_subagent_and_retry_edges_with_verifiers_invariants() 
             compaction_id: "c1".to_string(),
             status: CompactionStatus::Completed,
         },
-        // Child returned before turn 2.
         SemanticEdgeLedgerEvent::ChildReturned {
             session_id: "root".to_string(),
             child_session_id: "child-1".to_string(),
             request_id: "ch1-r2".to_string(),
         },
-        // Turn 2 fails first attempt, then retry re-claims compaction + child return.
         SemanticEdgeLedgerEvent::RequestStarted {
             request_id: "r2".to_string(),
             session_id: "root".to_string(),
@@ -696,7 +644,6 @@ fn fold_derives_compaction_subagent_and_retry_edges_with_verifiers_invariants() 
         SemanticEdgeLedgerEvent::RequestFinished {
             request_id: "r2".to_string(),
         },
-        // Parent cancels child-2 during turn 2.
         SemanticEdgeLedgerEvent::ChildCancelled {
             session_id: "root".to_string(),
             child_session_id: "child-2".to_string(),

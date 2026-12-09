@@ -1,6 +1,3 @@
-//! Char-index helpers for editor text manipulation and key-id decoding.
-
-/// Normalize CRLF/CR to LF and tabs to 4 spaces (TS normalizeText).
 #[must_use]
 pub fn normalize_text(text: &str) -> String {
     text.replace("\r\n", "\n")
@@ -8,13 +5,6 @@ pub fn normalize_text(text: &str) -> String {
         .replace('\t', "    ")
 }
 
-/// Decode CSI-u Ctrl+letter re-encodings inside a pasted block (TS
-/// `handlePaste`'s pre-filter decode): a tmux popup with
-/// `extended-keys-format=csi-u` re-encodes control bytes inside bracketed
-/// paste as `ESC [ <codepoint> ; 5 u`. Decode them back to their literal
-/// byte so the per-char filter below keeps newlines instead of leaking
-/// the printable tail into the editor (`j` -> LF); any other sequence
-/// stays literal.
 pub(crate) fn decode_paste_ctrl_sequences(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -47,7 +37,6 @@ pub(crate) fn decode_paste_ctrl_sequences(text: &str) -> String {
                 }
             }
         }
-        // Push the full UTF-8 char starting at this byte.
         let ch = text[i..].chars().next().expect("a char starts here");
         out.push(ch);
         i += ch.len_utf8();
@@ -55,7 +44,6 @@ pub(crate) fn decode_paste_ctrl_sequences(text: &str) -> String {
     out
 }
 
-/// Split a string at a char (not byte) index.
 pub(crate) fn split_at_char(s: &str, char_idx: usize) -> (String, String) {
     let mut left = String::new();
     let mut count = 0usize;
@@ -83,7 +71,6 @@ pub(crate) fn char_at(s: &str, char_idx: usize) -> Option<char> {
     s.chars().nth(char_idx)
 }
 
-/// Find `needle` (single char) after a char index.
 pub(crate) fn char_find_after(line: &str, from_char: usize, needle: &str) -> Option<usize> {
     let n = needle.chars().next()?;
     if from_char == usize::MAX {
@@ -110,7 +97,6 @@ pub(crate) fn char_find_before(line: &str, from_char: usize, needle: &str) -> Op
         .rposition(|&c| c == n)
 }
 
-/// Decode a printable character from a key id ("" for control keys).
 pub(crate) fn decode_printable(input: &str) -> Option<String> {
     let (mods, key) = split_key_id(input);
     if !matches!(mods.as_str(), "" | "shift") {
@@ -133,10 +119,6 @@ pub(crate) fn decode_printable(input: &str) -> Option<String> {
 }
 
 fn split_key_id(input: &str) -> (String, String) {
-    // `+` is itself a key id (shift+= on a US layout): a TRAILING separator
-    // is the literal plus key, never an empty segment (`+` -> key `+`,
-    // `ctrl++` -> ctrl + `+`). TS reads the raw character before key-id
-    // parsing, so it needs no such rule.
     let parts: Vec<&str> = input.split('+').collect();
     if parts.len() > 1 && parts[parts.len() - 1].is_empty() {
         return (parts[..parts.len() - 2].join("+"), "+".to_string());
@@ -151,7 +133,6 @@ fn split_key_id(input: &str) -> (String, String) {
     }
 }
 
-/// Match `(?:^|[ \t])(?:@|...)...` symbol-token suffix used for @/# autocomplete.
 pub(crate) fn ends_with_symbol_token(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {

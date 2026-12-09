@@ -1,20 +1,10 @@
-//! The `/hotkeys` guide (TS `getHotkeysGuide`): the full
-//! keyboard-shortcut reference rendered from the EFFECTIVE bindings, so
-//! user `keybindings.json` overrides show their keys in the guide.
-
 use crate::keybindings::{format_key_text, KeybindingsManager};
 use std::fmt::Write;
 
-/// TS `getAppKeyDisplay` / `getEditorKeyDisplay`: every effective key of
-/// the binding joined with `/`, each part formatted for display
-/// (`ctrl+o` -> `Ctrl+O`, arrows -> glyphs, `escape` -> `Esc`).
 fn key_display(kb: &KeybindingsManager, id: &str) -> String {
     format_key_text(&kb.get_keys(id).join("/"))
 }
 
-/// The `/hotkeys` reference. Keys render from the effective binding set;
-/// a disabled binding (an empty user override) omits its conditional row,
-/// like TS (`${interrupt ? ...}`).
 #[must_use]
 pub fn hotkeys_guide(kb: &KeybindingsManager) -> String {
     let cursor_up = key_display(kb, "tui.editor.cursorUp");
@@ -177,20 +167,13 @@ mod tests {
             guide.contains("| `Esc` | Clear input / cancel autocomplete |"),
             "{guide}"
         );
-        // The interrupt row is conditional: no default binding, no row.
         assert!(!guide.contains("Interrupt current operation |"), "{guide}");
-        // The `?` quick-shortcut overlay is removed (the operator's 2026-09-26
-        // directive): the guide keeps no reference to it.
         assert!(!guide.contains("quick shortcuts"), "{guide}");
-        // The fullscreen toggle is retired (the operator's 2026-09-28 ruling):
-        // the guide never advertises `/fullscreen`.
         assert!(
             guide.contains("**Transcript navigation (the always-fullscreen surface)**"),
             "{guide}"
         );
         assert!(!guide.contains("/fullscreen"), "{guide}");
-        // The suspend binding and the paragraph/doc selection pairs gained rows,
-        // and the queue browse row names both of its keys.
         assert!(
             guide.contains("| `Ctrl+Z` | Suspend to background |"),
             "{guide}"
@@ -232,16 +215,11 @@ mod tests {
 
     #[test]
     fn guide_renders_disabled_binding_with_empty_key_cell() {
-        // TS renders the expandTools row unconditionally: a disabled binding
-        // (an empty user override) keeps the row with an empty key cell; only
-        // `app.interrupt` is conditional (its row omits when unbound).
         let mut cfg = crate::keybindings::KeybindingsConfig::new();
         cfg.insert("app.tools.expand".to_string(), Vec::new());
         let kb = KeybindingsManager::with_user_bindings(cfg);
         let guide = hotkeys_guide(&kb);
         assert!(guide.contains("| `` | Cycle overview"), "{guide}");
-        // The disabled binding's cell is the formatted `` `Ctrl+O` `` pair — a bare
-        // substring match would also trip on macOS `Ctrl+Option+...` cells.
         assert!(!guide.contains("`Ctrl+O`"), "{guide}");
     }
 }

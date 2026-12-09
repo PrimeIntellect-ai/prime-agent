@@ -1,7 +1,3 @@
-//! The fork-isolation verifier (operator bug #5): a session forked with
-//! `/fork` must be a FULLY detached session: the worker replaces its live
-//! session file in place, and every supervisor-side route must follow that
-//! move, never crossing original and fork.
 #![allow(clippy::large_futures)]
 #![allow(
     clippy::cast_possible_truncation,
@@ -40,7 +36,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -238,8 +233,6 @@ fn the_fork_is_a_fully_detached_session() {
         .to_string(),
     )
     .expect("write script");
-    // Client A owns the original, runs /fork, and stays attached to the fork
-    // (the client that ran /fork keeps its worker address).
     let mut client_a = Client::connect(&socket);
     client_a.send_command(
         "c1",
@@ -273,14 +266,11 @@ fn the_fork_is_a_fully_detached_session() {
 
     client_a.scripted_turn("p1", &original_active, "fork point message");
 
-    // The roster observer: the agents-view surface that must keep seeing both sessions.
     let mut observer = Client::connect(&socket);
     observer.send_command("r1", &serde_json::json!({ "type": "roster_subscribe" }));
     let subscribed = observer.read_response("r1");
     assert_eq!(subscribed["success"], true, "roster_subscribe failed");
 
-    // THE FORK: branch before the user message; the worker moves onto the
-    // forked file under its unchanged address.
     client_a.send_command(
         "g1",
         &serde_json::json!({
@@ -314,7 +304,6 @@ fn the_fork_is_a_fully_detached_session() {
         serde_json::json!("fork point message")
     );
 
-    // The fork's identity moved: a new durable id and file under the same address.
     client_a.send_command(
         "s1",
         &serde_json::json!({ "type": "get_session_stats", "activeSessionId": original_active }),
@@ -354,8 +343,6 @@ fn the_fork_is_a_fully_detached_session() {
         .expect("the fork row names its worker");
     assert_eq!(fork_worker, original_active.as_str());
 
-    // THE SWAP PIN: the row the fork worker previously owned for the same address described
-    // the ORIGINAL — it must be dead now, or a later wake by address resolves to the wrong file.
     observer.send_command("r2", &serde_json::json!({ "type": "roster_subscribe" }));
     let snapshot = observer.read_response("r2");
     assert_eq!(snapshot["success"], true, "re-subscribe failed");
@@ -368,8 +355,6 @@ fn the_fork_is_a_fully_detached_session() {
         "the fork's swap must retire the stale row for the original: {stale:?}"
     );
 
-    // THE ISOLATION PIN: a create over the ORIGINAL file opens the ORIGINAL —
-    // a worker of its own, not the fork worker reused.
     let mut client_b = Client::connect(&socket);
     client_b.send_command(
         "c2",
@@ -404,11 +389,9 @@ fn the_fork_is_a_fully_detached_session() {
 
     client_b.scripted_turn("p2", &reopened_id, "message for the original");
 
-    // The leak evidence gathered before the pins, so every failure names the full matrix.
     let fork_texts = message_texts(&mut client_a, "m1", &original_active);
     let texts = session_dir_text(&session_dir);
 
-    // PIN 1: the re-open of the original resolved to the ORIGINAL session, never the fork.
     assert_eq!(
         reopened_durable, original_durable,
         "the create over the original file must open the original, not the fork (the values print above)"
@@ -418,7 +401,6 @@ fn the_fork_is_a_fully_detached_session() {
         "the original's re-open must not reuse the fork worker's address"
     );
 
-    // PIN 2 (the operator's report): the original's message never lands in the fork's transcript.
     assert!(
         !fork_texts
             .iter()
@@ -467,7 +449,6 @@ fn the_fork_is_a_fully_detached_session() {
         "the fork's turn must answer on the fork's transcript (the replacement restarts the script): {fork_texts:?}"
     );
 
-    // THE VISIBILITY PIN: the roster carries BOTH sessions, each owned by the worker serving it.
     observer.send_command("r3", &serde_json::json!({ "type": "roster_subscribe" }));
     let snapshot = observer.read_response("r3");
     assert_eq!(snapshot["success"], true, "final subscribe failed");
@@ -491,8 +472,6 @@ fn the_fork_is_a_fully_detached_session() {
         "the fork's row names the fork worker: {fork_row:?}"
     );
 
-    // THE STALE-BINDING PIN: the fork worker dies and its old address must NOT rebind into
-    // the original's worker — the stale id answers the unknown-session failure.
     client_a.send_command(
         "k1",
         &serde_json::json!({ "type": "kill", "activeSessionId": original_active }),
@@ -537,8 +516,6 @@ fn fork_file_text(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Wait until the socket accepts connections (a restarted supervisor parks on
-/// the stale socket file briefly before replacing it, so file existence is not readiness).
 fn wait_socket_accepts(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -553,8 +530,6 @@ fn wait_socket_accepts(socket: &std::path::Path) {
     }
 }
 
-/// FINDING 3's restart pin: a failed identity persist, then a restart — the boot serves
-/// the NEW identity (reconciles from live worker state before routing).
 #[test]
 fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -576,7 +551,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
 
     let mut supervisor_a = spawn_supervisor_raw(&socket, &agent_dir);
     let mut client_a = Client::connect(&socket);
-    // The roster observer: the fork's convergence signal; wait for the settled row.
     let mut observer = Client::connect(&socket);
     observer.send_command("r1", &serde_json::json!({ "type": "roster_subscribe" }));
     assert_eq!(
@@ -609,8 +583,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
         .to_string();
     client_a.scripted_turn("p1", &address, "fork point message");
 
-    // Save the pre-fork record (the stale identity the restart must NOT serve),
-    // then break the record path so the fork's identity persist fails.
     let descriptor_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket);
     let descriptor_path = descriptor_dir.join(format!("{address}.json"));
     let stale_record = std::fs::read_to_string(&descriptor_path)
@@ -618,8 +590,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
     std::fs::remove_file(&descriptor_path).expect("remove the record file");
     std::fs::create_dir_all(&descriptor_path).expect("the record path takes a directory");
 
-    // The worker moves onto the forked file; the identity persist fails against
-    // the directory (the in-memory identity moved, the marker armed).
     client_a.send_command(
         "g1",
         &serde_json::json!({
@@ -661,7 +631,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
         .expect("the fork's durable id")
         .to_string();
     assert_ne!(fork_file, original_file, "the fork moved the worker");
-    // The fork's roster push carries the identity follow; the response does not wait for it.
     let _ = observer.next_roster_update(|line| {
         line["changed"].as_array().is_some_and(|entries| {
             entries.iter().any(|entry| {
@@ -671,7 +640,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
         })
     });
 
-    // The LIVE isolation still holds: the in-memory identity follows the worker.
     let mut prober = Client::connect(&socket);
     prober.send_command(
         "c2",
@@ -697,9 +665,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
     );
     assert_eq!(prober.read_response("k2")["success"], true, "kill failed");
 
-    // THE RESTART: the stale record back on disk (the boot's only word on the worker is
-    // the pre-fork identity), the supervisor killed, the worker left alive, a fresh
-    // supervisor over the same agent dir.
     std::fs::remove_dir_all(&descriptor_path).expect("clear the record path");
     std::fs::write(&descriptor_path, &stale_record).expect("restore the stale record");
     supervisor_a.kill().expect("kill supervisor A");
@@ -711,8 +676,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
     };
     wait_socket_accepts(&socket);
 
-    // The boot adopts the live worker and reconciles from live state BEFORE the routing opens: the
-    // address serves the FORK.
     let mut client_b = Client::connect(&socket);
     let deadline = Instant::now() + Duration::from_secs(15);
     let restarted = loop {
@@ -733,8 +696,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
     );
     assert_eq!(restarted["data"]["sessionId"], fork_durable);
 
-    // The reconciliation re-persisted the repaired record: a future restart reads the FORK's
-    // identity.
     let repaired_record = std::fs::read_to_string(&descriptor_path).expect("the repaired record");
     assert!(
         repaired_record.contains(&fork_durable),
@@ -745,7 +706,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
         "the durable record dropped the original's identity"
     );
 
-    // THE ISOLATION AT BOOT: the original's routes still open the original, never the fork worker.
     let mut client_c = Client::connect(&socket);
     client_c.send_command(
         "c3",
@@ -804,8 +764,6 @@ fn a_restart_after_a_failed_identity_persist_serves_the_moved_session() {
     );
 }
 
-/// One raw supervisor child (no drop-time kill: the restart test manages the process
-/// itself). The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor_raw(socket: &std::path::Path, agent_dir: &std::path::Path) -> Child {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -827,7 +785,6 @@ fn spawn_supervisor_raw(socket: &std::path::Path, agent_dir: &std::path::Path) -
     child
 }
 
-/// Kills the supervisor at scope exit (the restart test's supervisor B).
 struct DaemonKillOnDrop<'a> {
     child: &'a mut Child,
 }

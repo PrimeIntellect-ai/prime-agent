@@ -34,8 +34,6 @@ async fn created_dispatch_worker() -> std::sync::Arc<Worker> {
     worker
 }
 
-/// The session events seen by an attached client since `mark`, in
-/// wire order.
 fn session_events_since(
     subscription: &mut tokio::sync::broadcast::Receiver<Arc<OutboundFrame>>,
 ) -> Vec<Value> {
@@ -50,10 +48,6 @@ fn session_events_since(
     events
 }
 
-/// A fake supervisor link endpoint (unix): greets the link handshake,
-/// answers every request line with success, and records the full command
-/// values in arrival order. The callers read the field they need (roster
-/// deltas read `command["summary"]`, message probes filter the type).
 #[cfg(unix)]
 pub(crate) fn fake_supervisor(
     socket: &std::path::Path,
@@ -112,9 +106,6 @@ pub(crate) fn fake_supervisor(
     (recorded, server)
 }
 
-/// The daemon route of the billed-row report: the worker store tells the
-/// observed sink about each billed row it appends (a `model_usage` call and a
-/// compaction), once each, and nothing about a plain message.
 #[tokio::test]
 async fn the_worker_store_reports_each_billed_row_once() {
     use pa_core::session_engine::usage_store::UsageStore;
@@ -251,8 +242,6 @@ async fn background_refinement_event_is_fenced_to_its_review_session() {
     assert!(session_events_since(&mut subscription).is_empty());
 }
 
-/// A bill made in one session never lands in the session the worker moved
-/// to: once `core.store` holds the replacement, the store refuses it.
 #[tokio::test]
 async fn a_bill_made_before_a_session_replace_never_lands_in_the_replacement() {
     use pa_core::session_engine::usage_store::UsageStore as _;
@@ -350,8 +339,6 @@ async fn wait_for_idle_bounds_one_busy_slice_without_stopping_work() {
     let bounded_response = if let Ok(response) = bounded_response {
         response.expect("bounded worker task")
     } else {
-        // Let the old unbounded implementation finish so the regression fails
-        // on its response shape instead of hanging the test process.
         worker.core.lock().unwrap().busy = false;
         worker.idle_notify.notify_waiters();
         bounded.await.expect("unbounded worker task")
@@ -525,7 +512,6 @@ async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_o
         "must not expose suspension in sessionActions while busy: {b_data}"
     );
 
-    // Once the cancelled turn settles to idle, `queuedInputSuspended: true` surfaces.
     worker.core.lock().unwrap().busy = false;
     let _ = crate::worker::summary::emit_action_update_fresh(&worker.core, &worker.events);
     let idle_state = worker.dispatch("get_state", &json!({})).await;
@@ -534,8 +520,6 @@ async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_o
         true
     );
 
-    // Drain any prior events, then verify `resume_queued_input` broadcasts
-    // a `session_action_update` clearing `queuedInputSuspended`.
     while rx.try_recv().is_ok() {}
     worker.resume_queued_input();
     let mut saw_clear = false;

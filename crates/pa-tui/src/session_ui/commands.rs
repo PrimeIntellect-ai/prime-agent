@@ -1,5 +1,3 @@
-//! The slash-command ladder (`handle_slash`), the builtin client-command dispatch tail, the
-//! command-catalog refresh/fold, and the shared connection-state read.
 use super::{
     create_session, effort_picker, info_commands, terminal_columns, AgentView, AuthSelectorKind,
     ChatEntry, CommandCatalogUpdate, DaemonCommand, DockFold, Duration, InfoContent, Map, Overlay,
@@ -8,9 +6,6 @@ use super::{
 };
 
 impl SessionUi {
-    /// Slash-command dispatch: builtin client commands without a UI report unavailability, session
-    /// commands forward to the session, unknown commands get the suggestion error or pass through
-    /// as a prompt; `behavior` passes through, so a slash-prefixed follow-up keeps its lane.
     pub(super) async fn handle_slash(
         &mut self,
         text: &str,
@@ -21,11 +16,7 @@ impl SessionUi {
         let (name, args) = pa_types::slash_commands::parse_slash_command(text)
             .unwrap_or_else(|| (String::new(), String::new()));
 
-        // A bare `/skill:<name>` never sends: the daemon's admission seam would hand the model the
-        // expanded protocol as its only user message with no task attached.
         if name.starts_with("skill:") && args.trim().is_empty() {
-            // The draft restores into the argument position: the next keystrokes
-            // become the request.
             view.editor.set_text(&format!("{text} "));
             self.note(
                 "add your request after the skill, e.g. /skill:prime-agent-release make a release of PR #2731",
@@ -34,7 +25,6 @@ impl SessionUi {
             return Ok(());
         }
 
-        // Client-local commands this build implements (not TS builtins).
         match name.as_str() {
             "help" => {
                 self.note(
@@ -63,8 +53,6 @@ impl SessionUi {
         }
 
         let Some(resolved) = registry.parse(text) else {
-            // Oversized names are prompts; close typos get the suggestion error,
-            // everything else passes through to the model.
             if name.chars().count() > 64 {
                 return self.send_prompt(text, behavior, view);
             }
@@ -85,9 +73,6 @@ impl SessionUi {
         let command = registry
             .get(resolved.name)
             .expect("resolved name is builtin");
-        // `agent command used` (TS `captureAgentCommandUsed`): one report
-        // per submitted builtin, client and session commands alike, by its
-        // canonical name, before the command runs.
         self.track_command_used(resolved.name);
         match command.execution {
             SlashCommandExecution::Session => self.send_prompt(text, behavior, view),
@@ -97,16 +82,10 @@ impl SessionUi {
         }
     }
 
-    /// Create a fresh session and rebind the view to it (the `/new` flow,
-    /// shared with the `app.session.new` action).
     pub(super) async fn start_new_session(&mut self, view: &mut AgentView) -> Result<()> {
         let id = create_session(&self.client, &self.create_options(), None).await?;
         self.attach_session(&id, DockFold::Fresh).await?;
-        // The tray's context usage rode the attach snapshot: the
-        // rebuild copies it into the chrome without a stats round-trip.
         self.rebuild_view(view, &RebuildKind::Rebind);
-        // A new session starts with no draft and no prompt history (the submitted
-        // `/new` drains the draft already).
         view.editor.clear_history();
         view.editor.set_text("");
         self.note(&format!("started session {id}"), view);
@@ -114,8 +93,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// A builtin client command: only the implemented subset runs locally;
-    /// the rest report unavailability.
     async fn dispatch_client_command(
         &mut self,
         resolved: &pa_types::slash_commands::ResolvedSlashCommand,
@@ -123,22 +100,15 @@ impl SessionUi {
         view: &mut AgentView,
     ) -> Result<()> {
         match resolved.name {
-            // `/clear` stays the no-argument alias of `/new`.
             "new" if resolved.original_name == "clear" && !resolved.args.is_empty() => {
                 self.note("Usage: /clear", view);
             }
             "new" => {
-                // The raw suffix after the typed command name (TS parses
-                // `text.slice(4)`): the leading separator and the verbatim
-                // prompt survive, where the trimmed `resolved.args` would
-                // lose them.
                 let options = match crate::new_session_command::parse_new_session_command(
                     &text[1 + resolved.original_name.len()..],
                 ) {
                     Ok(options) => options,
                     Err(message) => {
-                        // The draft the submit drained restores next to the
-                        // error row (TS `editor.setText(text)` + `showError`).
                         view.editor.set_text(text);
                         self.error_row(&message, view);
                         return Ok(());
@@ -147,9 +117,6 @@ impl SessionUi {
                 self.start_new_session(view).await?;
                 if let Some(name) = options.name {
                     if !self.set_session_name(&name, view).await {
-                        // TS parity (`handleClearCommand`'s catch): the
-                        // rename failed after the session exists — the
-                        // prompt restores into the editor and never submits.
                         if let Some(prompt) = options.prompt.as_deref() {
                             view.editor.set_text(prompt);
                         }
@@ -161,7 +128,6 @@ impl SessionUi {
                     self.send_prompt(&prompt, SubmitBehavior::Steer, view)?;
                 }
             }
-            // `/quit` detaches and exits (the session keeps running in the daemon).
             "quit" => {
                 self.exit_requested = true;
             }
@@ -184,8 +150,6 @@ impl SessionUi {
                     }
                 }
             }
-            // `/model` opens the model picker (menu-only: the TS inline-arg form is deliberately
-            // removed — a partial + Tab opens the picker filtered instead).
             "model" => {
                 if !resolved.args.trim().is_empty() {
                     view.editor
@@ -212,7 +176,6 @@ impl SessionUi {
                             .collect()
                     })
                     .unwrap_or_default();
-                // An "off"-only list is no thinking surface.
                 let levels: Vec<String> = if levels.len() == 1 && levels[0] == "off" {
                     Vec::new()
                 } else {
@@ -231,7 +194,6 @@ impl SessionUi {
                         self.note("Current model does not support thinking", view);
                     }
                     effort_picker::EffortCommandOutcome::Unknown { requested, levels } => {
-                        // The ⚠ Error row, not the muted note.
                         view.push_entry(ChatEntry::Status {
                             text: format!(
                                 "\u{26a0} Error: Unknown thinking level '{requested}'. Available: {}",
@@ -279,8 +241,6 @@ impl SessionUi {
                     self.error_row("Usage: /copy", view);
                 }
             }
-            // `/login` opens the providers selector (the full configuration menu
-            // stays unported).
             "login" => {
                 if resolved.args.is_empty() {
                     self.open_provider_auth(AuthSelectorKind::Login, view)
@@ -314,15 +274,9 @@ impl SessionUi {
             "traces" => {
                 self.handle_traces_command(resolved, view).await?;
             }
-            // `/nightly [on|off|status]` (TS `interactive-mode.ts`
-            // 5455-5484): status resolves the effective channel; on (or
-            // bare) and off/stable save the `updateChannel` setting that
-            // `/update` and `prime-agent update` follow.
             "nightly" => {
                 let arg = resolved.args.trim().to_lowercase();
                 if arg == "status" {
-                    // The channel resolves through the client-settings seam; a surface
-                    // without it never claims a channel.
                     let Some(settings) = &self.client_settings else {
                         self.note("/nightly is not available in this client yet", view);
                         return Ok(());
@@ -344,8 +298,6 @@ impl SessionUi {
                     return Ok(());
                 }
                 if arg == "off" || arg == "stable" {
-                    // The pin persists through the client-settings seam; a surface without
-                    // it never claims the pin.
                     let Some(settings) = &self.client_settings else {
                         self.note("/nightly is not available in this client yet", view);
                         return Ok(());
@@ -403,35 +355,6 @@ impl SessionUi {
                         );
                     }
                     "off" => {
-                        // The lifecycle guard (the review round's finding):
-                        // the kernel's control loop is not gated by the
-                        // setting, so `off` while runs are live would keep
-                        // admitting and collecting children while every
-                        // factory surface — the namespace, the activity
-                        // lane, and the page after the next client start —
-                        // refuses: a running factory loses its stop and
-                        // visibility path until the gate is enabled again.
-                        // The write refuses while the session's kernel
-                        // reports live runs, naming the count the dock
-                        // shows; the runs stop first (the page's stop
-                        // action or `rlm.factory.stop`). An unreadable
-                        // count fails closed on the lane-advertised client
-                        // (the only state where the guard matters): the
-                        // count's own failure classes — a timed-out or
-                        // malformed lane reply — cannot prove zero live
-                        // runs, and an unknown liveness must not open the
-                        // gate; the client retries once the lane answers.
-                        // The kernel-not-running refusal never reaches the
-                        // unreadable arm: the lane never builds a kernel
-                        // and the kernel owns its run registry in memory,
-                        // so that class reads as a definitive zero
-                        // (`live_factory_runs`), not an unknown liveness —
-                        // the off proceeds for a session with no kernel.
-                        // A client whose hello never advertised the lane
-                        // keeps the fail-open read: an older daemon has no
-                        // executor to protect, and a client started before
-                        // `/factory on` already sees the frozen hello the
-                        // settled surfaces rule describes.
                         let lane_advertised = self.factory_activity_supported();
                         match self.live_factory_runs().await {
                             Some(live) if live > 0 => {
@@ -467,10 +390,8 @@ impl SessionUi {
                             view,
                         );
                     }
-                    // Bare `/factory` opens the machines page wherever the
-                    // daemon advertises the lane; without it, the status.
                     "" if self.factory_activity_supported() => {
-                        self.open_factory_page(view, /*user_initiated*/ true);
+                        self.open_factory_page(view, true);
                     }
                     "" | "status" => {
                         let Some(settings) = &self.client_settings else {
@@ -492,9 +413,6 @@ impl SessionUi {
                     _ => self.error_row("Usage: /factory [on|off|status]", view),
                 }
             }
-            // `/telemetry [status|on|off]`: the report (on/off and why, the
-            // endpoint, the installation id), or the persisted switch the
-            // running telemetry clients re-read at their next send.
             "telemetry" => {
                 let Some(settings) = &self.client_settings else {
                     self.note("/telemetry is not available in this client yet", view);
@@ -514,14 +432,6 @@ impl SessionUi {
                     Err(error) => self.error_row(&format!("{error:#}"), view),
                 }
             }
-            // `/update` (the TS->Rust migration path): the confirm, then
-            // the download+install runs OUT-OF-BAND (a background task —
-            // the TUI stays mounted, the daemon keeps running, and the
-            // update replaces only the on-disk binary, so the new build
-            // takes effect on restart and nothing here blocks or tears
-            // down; there is no busy guard to keep). The confirm carries
-            // the preserve invariant: sessions and configuration
-            // (~/.prime/agent) are never touched.
             "update" => {
                 if !resolved.args.trim().is_empty() {
                     view.editor.set_text(text);
@@ -537,8 +447,6 @@ impl SessionUi {
                     return Ok(());
                 }
                 view.editor.set_text("");
-                // The message is hand-wrapped to fit the panel rows (the
-                // confirm renders each line truncated, never wrapped).
                 view.overlay = Some(Overlay::Confirm {
                     panel: crate::confirm::ConfirmPanel::yes_no(
                         "Update Prime Agent",
@@ -562,12 +470,9 @@ impl SessionUi {
                     }
                 }
             }
-            // An explicit `.jsonl` path exports the current branch; anything else
-            // exports HTML.
             "export" => {
                 self.handle_export_command(resolved, view).await?;
             }
-            // The session exports to a temp file and uploads as a secret gist.
             "share" => {
                 if resolved.args.is_empty() {
                     self.handle_share_command(view).await?;
@@ -577,8 +482,6 @@ impl SessionUi {
                     self.error_row("Usage: /share", view);
                 }
             }
-            // `/hotkeys`: the full keyboard-shortcut reference renders from the EFFECTIVE bindings
-            // so user `keybindings.json` overrides show their keys (client-side rows only).
             "hotkeys" => {
                 if !resolved.args.is_empty() {
                     view.editor
@@ -586,8 +489,6 @@ impl SessionUi {
                     self.error_row("Usage: /hotkeys", view);
                     return Ok(());
                 }
-                // The operator's 2026-09-26 directive: the guide renders as the read-only
-                // info panel instead of the transcript flood.
                 self.open_info_panel(
                     view,
                     Some("Hotkeys".to_string()),
@@ -630,10 +531,6 @@ impl SessionUi {
                     }
                 }
             }
-            // `/context` (and its `/usage` alias): the agent tree with token/cost columns and
-            // context utilization. The optional `all` argument is a deliberate TS delta (TS takes
-            // none): past the row budget the default view collapses to the highest-usage agents;
-            // `all` renders the whole tree.
             "context" => {
                 let scope = match resolved.args.as_str() {
                     "" => info_commands::ContextTreeScope::Collapsed,
@@ -656,7 +553,6 @@ impl SessionUi {
                     .await;
                 match tree {
                     Ok(tree) => {
-                        // TS render width: clamp(columns - 2, 60, 120).
                         let width = terminal_columns().saturating_sub(2).clamp(60, 120);
                         let factory_runs =
                             crate::factory_view::parse_factory_runs(&self.factory_graph);
@@ -677,8 +573,6 @@ impl SessionUi {
                     }
                 }
             }
-            // The exact assembled prompt is unbounded, so it renders in the
-            // scrollable info panel instead of flooding the transcript.
             "system-prompt" => {
                 if !resolved.args.is_empty() {
                     view.editor.set_text(text);
@@ -712,8 +606,6 @@ impl SessionUi {
                     }
                 }
             }
-            // A client-side read of the logs directory (the daemon writes it, this
-            // client lists it).
             "logs" => {
                 if !resolved.args.is_empty() {
                     view.editor.set_text(text);
@@ -734,8 +626,6 @@ impl SessionUi {
                 );
                 self.track_menu_opened("logs", "command");
             }
-            // The shipped CHANGELOG.md entries, newest first; the TS accent `What's
-            // New` title is the panel's title.
             "changelog" => {
                 if !resolved.args.is_empty() {
                     view.editor.set_text(text);
@@ -760,8 +650,6 @@ impl SessionUi {
                 }
                 self.open_settings_menu(view).await;
             }
-            // Start a side question without touching the transcript; the pane stays
-            // open for follow-ups until esc returns to the main thread.
             "btw" => {
                 if resolved.args.is_empty() {
                     self.note_as("Usage: /btw <question>", StatusKind::Warning, view);
@@ -851,11 +739,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// Rename the active session through the daemon's `SetSessionName` seam —
-    /// the one path the `/name` and `/new --name` arms share. On success the
-    /// local name, the chrome's chat title, and the `Session name set:` row
-    /// update; on failure the error row reports and the caller learns the
-    /// rename did not land.
     async fn set_session_name(&mut self, name: &str, view: &mut AgentView) -> bool {
         match self
             .bounded_request(
@@ -883,8 +766,6 @@ impl SessionUi {
         }
     }
 
-    /// Report a menu surface opening (`tui menu opened`), fire-and-forget;
-    /// `menu` names the surface, `source` how it opened.
     pub(super) fn track_menu_opened(&self, menu: &'static str, source: &'static str) {
         if let Some(telemetry) = self.telemetry.clone() {
             tokio::spawn(async move {
@@ -893,13 +774,9 @@ impl SessionUi {
         }
     }
 
-    /// Fetch the session's slash-command catalog in the background: the response carries the
-    /// `skill:` commands; a fetch races a rebind silently — the epoch drops the stale response.
     pub(crate) fn spawn_command_catalog_refresh(&mut self) {
         self.command_refresh_epoch += 1;
         let epoch = self.command_refresh_epoch;
-        // The clear rides the same FIFO channel ahead of the fetch's response, so the old rows drop
-        // immediately — a rebind never offers stale cross-session commands.
         let _ = self.command_updates.send(CommandCatalogUpdate {
             epoch,
             skill_commands: Vec::new(),
@@ -920,7 +797,6 @@ impl SessionUi {
             .await;
             let skill_commands = match fetched {
                 Ok(Ok(data)) => crate::autocomplete::skill_command_entries(&data),
-                // The catalog clears on failure.
                 Ok(Err(_)) | Err(_) => Vec::new(),
             };
             let _ = updates.send(CommandCatalogUpdate {
@@ -930,8 +806,6 @@ impl SessionUi {
         });
     }
 
-    /// Fold a landed command-catalog refresh into the session: the `skill:` commands replace the
-    /// provider's list, gated by the `enableSkillCommands` setting; a stale epoch never applies.
     pub(crate) fn apply_command_catalog(
         &mut self,
         update: CommandCatalogUpdate,
@@ -940,8 +814,6 @@ impl SessionUi {
         if update.epoch < self.command_refresh_epoch {
             return;
         }
-        // The cache keeps the raw fetch (the toggle re-applies it under the
-        // setting's new value); the default applies when no settings seam exists.
         self.skill_commands_cache = update.skill_commands;
         let skills = if self
             .client_settings
@@ -956,8 +828,6 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// The session's connection state (`get_connection_state` carries the connection fields;
-    /// `get_state` serves the roster summary instead). `None` surfaces the failure as a note.
     pub(super) async fn connection_state(&mut self, view: &mut AgentView) -> Option<Value> {
         match self
             .bounded_request(
@@ -971,8 +841,6 @@ impl SessionUi {
             .await
         {
             Ok(data) => {
-                // The queue delivery mode rides the state and is cached here (every state
-                // read is the single refresh seam).
                 if let Some(mode) = data.get("steeringMode").and_then(Value::as_str) {
                     self.steering_mode = mode.to_string();
                 }

@@ -1,23 +1,12 @@
-//! Worker-side roster activity feed: keeps the supervisor's roster fresh
-//! mid-turn. The port watches the worker's event pump and feeds a
-//! coalescing push queue whose single consumer composes the summary
-//! fresh at flush time and ships one `worker_roster_delta` per burst.
-
 use std::sync::Arc;
 
 use crate::worker::{EventPump, OutboundFrame};
 
-/// Disables the worker's roster pushes (tests and local harness runs
-/// that spin workers without a supervisor).
 pub(crate) const ROSTER_PUSH_DISABLE_ENV: &str = "PA_WORKER_DISABLE_ROSTER_PUSH";
 
-/// The session event types that trigger a roster flush: each edge moves
-/// a summary field the roster consumers render (`thinking_level_changed`
-/// has no Rust frame yet; it stays listed for when it does).
 pub(crate) const ROSTER_SESSION_EVENT_TRIGGERS: &[&str] = &[
     "turn_start",
     "turn_end",
-    // The run's end and the accepted note itself change summary fields.
     "agent_end",
     "rlm_progress_note",
     "bash_start",
@@ -34,8 +23,6 @@ pub(crate) const ROSTER_SESSION_EVENT_TRIGGERS: &[&str] = &[
     "thinking_level_changed",
 ];
 
-/// Whether one broadcast frame triggers a roster flush: session events by event type, plus the
-/// `session_closed`/`session_replaced` payload tags, which the worker frames as session events.
 pub(crate) fn frame_triggers_roster_flush(frame: &OutboundFrame) -> bool {
     #[derive(serde::Deserialize)]
     struct Envelope<'a> {
@@ -52,8 +39,6 @@ pub(crate) fn frame_triggers_roster_flush(frame: &OutboundFrame) -> bool {
     if frame.outbound_type != "session_event" {
         return false;
     }
-    // The payload is parsed only for session-event frames, so a
-    // non-trigger frame costs one discriminant check.
     match serde_json::from_slice::<Envelope>(&frame.payload) {
         Ok(envelope) => match envelope.kind {
             "session_closed" | "session_replaced" => true,
@@ -65,15 +50,10 @@ pub(crate) fn frame_triggers_roster_flush(frame: &OutboundFrame) -> bool {
     }
 }
 
-/// The coalescing roster push queue: producers set one pending flag; the
-/// single consumer composes the summary fresh at flush time — one
-/// `worker_roster_delta` per burst, the backlog bounded at one request.
 pub(crate) struct RosterPushQueue {
     inner: Option<Arc<PushState>>,
 }
 
-/// The shared hand-off: one pending flag (the whole backlog) and the
-/// notify that wakes the consumer when the flag turns true.
 struct PushState {
     notify: tokio::sync::Notify,
     pending: std::sync::atomic::AtomicBool,
@@ -88,13 +68,10 @@ impl Clone for RosterPushQueue {
 }
 
 impl RosterPushQueue {
-    /// The queue with no consumer: pushes are no-ops (no supervisor
-    /// endpoint, or [`ROSTER_PUSH_DISABLE_ENV`]).
     pub(crate) fn disabled() -> Self {
         Self { inner: None }
     }
 
-    /// Observe command-triggered publication without an asynchronous consumer.
     #[cfg(test)]
     pub(crate) fn observed_for_test() -> (Self, impl Fn() -> bool) {
         let state = Arc::new(PushState {
@@ -107,8 +84,6 @@ impl RosterPushQueue {
         })
     }
 
-    /// Enqueue one flush request: the first request of a burst wakes
-    /// the consumer, every later one only keeps the flag set.
     pub(crate) fn push(&self) {
         let Some(state) = &self.inner else {
             return;
@@ -121,8 +96,6 @@ impl RosterPushQueue {
         }
     }
 
-    /// Spawn the flush consumer: flushes serialize here, so a wedged
-    /// supervisor delays pushes but never reorders them.
     pub(crate) fn spawn(context: crate::worker::RosterPushContext) -> Self {
         if std::env::var_os(ROSTER_PUSH_DISABLE_ENV).is_some()
             || context.worker_token.is_empty()
@@ -138,8 +111,6 @@ impl RosterPushQueue {
         tokio::spawn(async move {
             loop {
                 consumer.notify.notified().await;
-                // One flush per burst: a request that lands mid-flush
-                // re-arms the flag and stores a notify permit.
                 consumer
                     .pending
                     .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -150,10 +121,6 @@ impl RosterPushQueue {
     }
 }
 
-/// The children watcher: a session whose RLM children start or finish
-/// changes its own summary (it stays working while any child runs), so
-/// every flip of the registry's running verdict enqueues a flush request.
-/// The watcher ends when the children registry goes away.
 pub(crate) fn spawn_running_children_watch(
     children: &crate::rlm_children::SupervisorChildSessions,
     queue: RosterPushQueue,
@@ -169,9 +136,6 @@ pub(crate) fn spawn_running_children_watch(
     });
 }
 
-/// Republish tracked child outcomes whenever the parent worker (re-)registers
-/// with the supervisor, so a supervisor restart rebuilds `AgentRoster`'s
-/// in-memory child outcomes without losing settled child states.
 pub(crate) fn spawn_child_outcome_republish_watch(
     registration: &crate::registration::RegistrationHandle,
     children: &Arc<crate::rlm_children::SupervisorChildSessions>,
@@ -188,10 +152,6 @@ pub(crate) fn spawn_child_outcome_republish_watch(
     });
 }
 
-/// The pump watcher (TS `observeRosterEvent`): every trigger frame that
-/// flows through the worker's event pump enqueues a flush request. The
-/// watcher owns a receiver on the pump's broadcast, so it ends with the
-/// worker's process (a worker serves one session for its lifetime).
 pub(crate) fn spawn_roster_activity_watch(events: &Arc<EventPump>, queue: RosterPushQueue) {
     if queue.inner.is_none() {
         return;
@@ -199,9 +159,6 @@ pub(crate) fn spawn_roster_activity_watch(events: &Arc<EventPump>, queue: Roster
     let mut frames = events.subscribe();
     tokio::spawn(async move {
         loop {
-            // `Lagged` only means frames were skipped under a burst: one
-            // catch-up flush request keeps the feed converging; only a
-            // closed pump ends the watcher.
             match frames.recv().await {
                 Ok(frame) => {
                     if frame_triggers_roster_flush(&frame) {
@@ -218,9 +175,6 @@ pub(crate) fn spawn_roster_activity_watch(events: &Arc<EventPump>, queue: Roster
 #[cfg(test)]
 mod tests {
     use super::*;
-    // The socket-harness test below is the only user of these; the
-    // import gates keep the portable tests above import-clean on
-    // non-unix targets.
     #[cfg(unix)]
     use crate::supervisor_link::SupervisorLink;
     #[cfg(unix)]
@@ -271,8 +225,6 @@ mod tests {
                 "{event_type} must not trigger a roster flush"
             );
         }
-        // The non-`session_event` frame kinds the pump carries: a side
-        // question does not.
         let side_question_payload = serde_json::to_vec(&json!({
             "type": "side_question_event",
             "activeSessionId": "s",
@@ -282,8 +234,6 @@ mod tests {
         assert!(!frame_triggers_roster_flush(
             &OutboundFrame::side_question_event(side_question_payload)
         ));
-        // The worker frames `session_closed` payloads as session
-        // events: the payload tag flushes.
         let closed_payload = serde_json::to_vec(&json!({
             "type": "session_closed",
             "activeSessionId": "s",
@@ -309,8 +259,6 @@ mod tests {
         queue.push();
     }
 
-    /// One pending flag bounds the backlog: a burst behind a slow
-    /// supervisor collapses into a couple of flushes with the latest state.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_burst_collapses_behind_a_slow_supervisor() {
@@ -347,7 +295,6 @@ mod tests {
                         let Ok(request) = serde_json::from_str::<Value>(line.trim()) else {
                             continue;
                         };
-                        // A slow supervisor: the answer lags every request.
                         tokio::time::sleep(Duration::from_millis(400)).await;
                         sink.lock()
                             .unwrap()
@@ -402,10 +349,6 @@ mod tests {
         server.abort();
     }
 
-    /// One in-flight request at most: the consumer awaits each push, so a
-    /// wedged supervisor holds one connection, and the requests that land
-    /// meanwhile collapse into the pending flag — one follow-up flush once
-    /// the first request is answered.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_wedged_supervisor_holds_one_in_flight_roster_push() {
@@ -413,8 +356,6 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("sup.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        // Every request line reaches the test with its writer half: the
-        // supervisor stays wedged on the request until the test answers it.
         let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel::<StubArrival>();
         let server = tokio::spawn(async move {
             loop {
@@ -459,8 +400,6 @@ mod tests {
         }
         let (first, mut first_writer) = requests_rx.recv().await.expect("first flush");
         assert_eq!(first["command"]["sequence"], json!(1));
-        // The supervisor holds the first request open: the pushes that land
-        // now must not open a second connection.
         for _ in 0..5 {
             queue.push();
         }
@@ -470,8 +409,6 @@ mod tests {
                 .is_err(),
             "a second roster request was in flight while the supervisor held the first open",
         );
-        // Answering the first request releases the burst as exactly one
-        // follow-up flush.
         let response = serde_json::to_string(&crate::protocol::response_line(
             &crate::protocol::response_success(first["id"].as_str(), "worker_roster_delta", None),
         ))

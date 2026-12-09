@@ -1,7 +1,3 @@
-//! The write arm: the in-memory append family, the atomic full-file rewrite, the durable
-//! append-with-rewrite-bootstrap persist paths, and the store lease discipline that
-//! serializes writers onto the file.
-
 use super::{
     fs, json, new_entry_id, Context, HashMap, PathBuf, Result, Serialize, SessionEntry,
     SessionFile, SessionHeader, Value, Write,
@@ -26,7 +22,6 @@ impl SessionEntry {
 }
 
 impl SessionFile {
-    /// Persist only the newly appended creation records on a resumed file.
     pub(crate) fn persist_appended(&self, start: usize) -> Result<()> {
         let mut bytes = Vec::new();
         for entry in &self.entries[start..] {
@@ -92,14 +87,7 @@ impl SessionFile {
         )
     }
 
-    /// Write the full file atomically (header + every entry). The temp is
-    /// fsynced before the rename (TS `_rewriteFile` passes no `fsync` option),
-    /// so a hard crash cannot zero out rows the durable append landed.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the store only holds a window, or the write,
-    /// flush, sync, or rename fails; an empty path answers `Ok(())`.
     pub fn rewrite(&self) -> Result<()> {
         anyhow::ensure!(
             self.window.is_none(),
@@ -141,30 +129,12 @@ impl SessionFile {
         Ok(())
     }
 
-    /// Append one entry line to the file, rewriting first when the file is
-    /// missing. The entry joins the index only after its line reaches the
-    /// file; a failed `sync_data` keeps it indexed (a reload would load it
-    /// as the leaf) and the error still surfaces.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the append or the post-write durability sync fails.
     pub fn persist_entry(&mut self, entry_type: &str, fields: Value) -> Result<String> {
         self.persist_entry_at(entry_type, fields, &crate::util::now_iso())
     }
 
-    /// Durably mark that this session has drawn the Anthropic subscription
-    /// ban-risk warning (the once-per-session-lifecycle gate, operator
-    /// directive 2026-09-29): append the
-    /// [`pa_core::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] custom row
-    /// and arm the in-memory flag, so a reattach, a resume, or a worker
-    /// replacement rebuild reads the row and the gate holds.
-    ///
     /// # Errors
-    ///
-    /// Returns the underlying I/O error when the durable append fails; the
-    /// in-memory flag stays unset then, so the next open re-warns (a lost
-    /// marker costs one repeated warning, never a suppressed one).
     pub fn mark_anthropic_warning_shown(&mut self) -> Result<()> {
         self.persist_entry(
             "custom",
@@ -177,17 +147,7 @@ impl SessionFile {
         Ok(())
     }
 
-    /// Append one entry stamped with the given time. The interrupted-
-    /// compaction replay re-stamps the supervisor's declaration, so the
-    /// entry's timestamp is the row's stable identity: a replacement that
-    /// already persisted the disclosure but died before the supervisor
-    /// consumed the record replays the same declaration, and the create
-    /// handler recognizes its own row instead of duplicating it.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the window-backed file is missing or the append
-    /// or durability sync fails.
     pub fn persist_entry_at(
         &mut self,
         entry_type: &str,
@@ -237,16 +197,11 @@ impl SessionFile {
                 )
                 .with_context(|| format!("append to {}", self.path.display()))?,
             }
-            // The line is in the file now: index it so the in-memory leaf matches what a
-            // reload sees.
             self.push_index(entry);
             if let Some(traces) = &self.trace_upload {
                 traces.persisted(&self.path);
             }
         } else {
-            // The rewrite path serializes the whole index, so the entry must be
-            // indexed first; a failed rewrite rolls the index back. The live
-            // attribution fold is DEFERRED until the rewrite succeeds.
             let previous_leaf = self.leaf_id.clone();
             self.push_index_inner(entry, false);
             if let Err(error) = self.rewrite() {
@@ -269,7 +224,6 @@ impl SessionFile {
         Ok(id)
     }
 
-    /// Point the session at a concrete file path (after `create`), preserving entries.
     pub fn set_path(&mut self, path: PathBuf) {
         if self.path != path {
             self.lease = None;
@@ -278,10 +232,6 @@ impl SessionFile {
     }
 }
 
-/// The stored first line: the typed header plus the `session` type tag. The
-/// tag leads the line (TS `SessionHeader` declares `type` first, so the
-/// first line starts with `{"type":"session",...}`); `preserve_order` keeps
-/// the insertion order, so the tag is rebuilt into the leading slot.
 #[must_use]
 pub fn session_header_line(header: &SessionHeader) -> Value {
     let value = serde_json::to_value(header).unwrap_or(Value::Null);

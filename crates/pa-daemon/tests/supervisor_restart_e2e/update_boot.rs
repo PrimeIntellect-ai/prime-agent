@@ -1,9 +1,5 @@
-//! The update-boot revival regression: only roster-kept workers revive
 use super::*;
 
-/// An update boot relaunches the dead workers its roster keeps, plus any
-/// with durable busy evidence; an unkept idle descriptor must never revive
-/// (the parked session may have a newer worker from a client reopen).
 #[test]
 fn update_boot_revives_only_roster_kept_workers() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -16,8 +12,6 @@ fn update_boot_revives_only_roster_kept_workers() {
     wait_socket_ready(&socket);
     let (mut client, _hello) = Client::connect(&socket);
 
-    // Both sessions settle to `busy: false` (`turn_end`), so neither
-    // carries busy evidence — only the roster's kept set can distinguish them.
     let mut sessions = Vec::new();
     for index in 0..2 {
         let script_path = dir.path().join(format!("update-{index}.json"));
@@ -60,9 +54,6 @@ fn update_boot_revives_only_roster_kept_workers() {
         sessions.push(session_id);
     }
 
-    // Kill the workers by the supervisor's live children, not the
-    // descriptor pids: a mid-test replacement can leave the descriptor
-    // stale, and a stale-pid kill would leave the real worker running.
     let supervisor_pid = daemon.child.id();
     let worker_pids = child_pids_of(supervisor_pid);
     assert_eq!(
@@ -87,8 +78,6 @@ fn update_boot_revives_only_roster_kept_workers() {
         }
     }
 
-    // The roster keeps only the first session's worker; no session rows
-    // (the adoption pass's filter is under test).
     let roster_path = dir.path().join("update-roster.json");
     std::fs::write(
         &roster_path,

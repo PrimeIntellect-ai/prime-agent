@@ -1,8 +1,3 @@
-//! Session registry: the supervisor's roster of resident session workers,
-//! their durable identities, and worker self-registration records. Both
-//! the supervisor's launch/adoption flows and worker self-registration
-//! build entries; the per-worker adoption gate serializes the two paths.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -21,20 +16,14 @@ pub(crate) struct WorkerRequest {
     pub(crate) payload: Value,
 }
 
-/// The worker's reply to one routed request: the typed response tree, or
-/// the relayed bytes untouched (zero-copy route).
 pub(crate) enum WorkerReply {
     Typed(DaemonResponse),
     Relayed(WorkerRelay),
 }
 
-/// A response the supervisor relays by bytes, plus the routing-header
-/// scalars the frame carries (`None` means the header said nothing).
 pub(crate) struct WorkerRelay {
     pub(crate) success: Option<bool>,
     pub(crate) active_session_id: Option<String>,
-    /// The worker's serialized response payload: `response_line` bytes with
-    /// the id field absent, so the object opens with `"type":"response"`.
     pub(crate) payload: Vec<u8>,
 }
 
@@ -165,86 +154,38 @@ pub(crate) enum WorkerTransition {
     GiveUp,
 }
 
-/// One resident session worker: the durable identity (descriptor) plus the
-/// live request channel once the supervisor has connected to the worker.
 pub(crate) struct ResidentWorker {
     pub(crate) worker_id: String,
     pub(crate) descriptor: Mutex<DaemonWorkerDescriptor>,
     pub(crate) descriptor_path: PathBuf,
-    /// Fresh creates seed their family before replying; adopted workers seed on registration.
     pub(crate) roster_family_seed_owned_by_create: AtomicBool,
-    /// The worker's command pump channel, bounded at
-    /// [`crate::backpressure::WORKER_INFLIGHT_CAPACITY`]: admission precedes
-    /// enqueue, so the queue and in-flight set share one bound.
     pub(crate) cmd_tx: Mutex<Option<tokio::sync::mpsc::Sender<WorkerRequest>>>,
-    /// The worker's in-flight permits (held until each reply resolves): a client command that finds
-    /// this empty is refused with the typed overload error; supervisor-internal routes wait.
     pub(crate) inflight: Arc<tokio::sync::Semaphore>,
     pub(crate) pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<WorkerReply>>>,
     pub(crate) consecutive_failures: AtomicU32,
-    /// Unix-millis spawn time of the current child (0 for an adopted pid): only a lifetime past the
-    /// stable window earns a counter reset (spawn-dies-fast churn accumulates).
     pub(crate) spawned_at_ms: AtomicU64,
-    /// The resident's monitor generation: the latest `spawn_monitor` claim.
-    /// A watch whose generation was superseded returns at the exit check
-    /// instead of running crash bookkeeping over the new owner's process.
     pub(crate) monitor_epoch: AtomicU64,
-    /// The worker advertised `direct_peer_transport` in its `worker_auth` response.
     pub(crate) peer_transport_capable: AtomicBool,
-    /// The worker advertised `background_cell_abort` in its `worker_auth`
-    /// response: only a worker that reads the scoped abort's scope may
-    /// receive one (an older adopted worker would treat it as the full
-    /// queue-suspending abort).
     pub(crate) background_cell_abort_capable: AtomicBool,
-    /// The last-good heartbeats catalog answer, tagged with its generation: served when the worker
-    /// is too busy for a fresh list (fresh only while current).
     pub(crate) heartbeat_snapshot: Mutex<Option<WorkerHeartbeatSnapshot>>,
-    /// The last selector-less `cron_list` answer, tagged with its generation: served without
-    /// forwarding while current (at most one consult per generation).
     pub(crate) cron_snapshot: Mutex<Option<WorkerCronSnapshot>>,
-    /// The heartbeat-catalog generation, bumped by every
-    /// `heartbeats_changed`: a snapshot is fresh only while its generation is current.
     pub(crate) heartbeat_snapshot_generation: AtomicU64,
-    /// Route liveness, published to waiters through a watch channel
-    /// (routes sleep until route-ready or retired).
     route_state_tx: tokio::sync::watch::Sender<WorkerRouteState>,
-    /// The root-identity persist is unresolved (the descriptor moved but the durable write failed):
-    /// the next roster write re-runs it before a restart replays the superseded session.
     identity_persist_pending: AtomicBool,
-    /// The boot-reconciliation quarantine: a resident whose live reconciliation pull failed is
-    /// fenced from every identity-based route (the conservative miss, never a mis-delivery).
     identity_quarantined: AtomicBool,
-    /// Monotonic connection epoch: only the current connection's pumps may flip `connected` false
-    /// (a superseded socket's late EOF cannot retire a live replacement).
     connection_epoch: AtomicU64,
-    /// The epoch whose connection already ended (written under the channel lock): its
-    /// handshake must not install a channel after the loss.
     ended_epoch: AtomicU64,
-    /// The compaction-abort token: armed by `compaction_start`, cleared by
-    /// `compaction_end`, so an `abort_compaction` never needs the worker's own answer.
     pub(crate) compaction: crate::compaction_supervision::CompactionSupervision,
-    /// The pending owner-disconnect stop (TS `ownerCleanupTimer`).
     pub(crate) owner_cleanup: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
-    /// The client-forwarded launch env (TS `ResidentWorker.launchEnv`):
-    /// in memory ONLY — never the descriptor, never the durable create
-    /// command, never the update roster. The spawn merges it under the
-    /// internal identity overrides. A resident worker loses it once its
-    /// create completes (a crash relaunch runs on the daemon's env); an
-    /// owned worker keeps it for the owner-driven recovery relaunch
-    /// until ownership clears (promotion).
     pub(crate) launch_env: std::sync::Mutex<Option<std::collections::BTreeMap<String, String>>>,
 }
 
-/// The last-good heartbeats rows, tagged with the catalog generation they
-/// were read at; only trustworthy while their generation is still current.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerHeartbeatSnapshot {
     pub(crate) rows: Vec<Value>,
     pub(crate) generation: u64,
 }
 
-/// The last cron jobs a worker answered a selector-less `cron_list` with, tagged with their
-/// generation: trustworthy only while current, so an invalidation forces the next consult.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WorkerCronSnapshot {
     pub(crate) jobs: Vec<pa_core::cron::AgentCronJob>,
@@ -287,8 +228,6 @@ impl ResidentWorker {
         })
     }
 
-    /// Set the client-forwarded launch env (the in-memory lifetime is
-    /// documented on the field).
     pub(crate) fn set_launch_env(&self, env: Option<std::collections::BTreeMap<String, String>>) {
         *self
             .launch_env
@@ -296,7 +235,6 @@ impl ResidentWorker {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = env;
     }
 
-    /// Drop the stored launch env (the ready-time and promotion clears).
     pub(crate) fn clear_launch_env(&self) {
         self.set_launch_env(None);
     }
@@ -339,17 +277,11 @@ impl ResidentWorker {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Install the connection's channel for routing (post-auth only): a pre-auth connection stays
-    /// private to its handshake (a route winning the enqueue race would strand it).
     pub(crate) async fn install_command_channel(
         &self,
         epoch: u64,
         cmd_tx: tokio::sync::mpsc::Sender<WorkerRequest>,
     ) {
-        // The epoch recheck runs UNDER the channel lock: a stale connect
-        // must never overwrite a newer connection's channel, and a connection
-        // that already ended (its worker died right after the auth answer)
-        // must not install a dead one.
         let mut guard = self.cmd_tx.lock().await;
         if !self.connection_is_current(epoch)
             || self.ended_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch
@@ -360,10 +292,6 @@ impl ResidentWorker {
         self.transition(WorkerTransition::ConnectionInstalled);
     }
 
-    /// The connection's pumps ended: its channel leaves routing with it, so every
-    /// "connected" reader sees the loss. The epoch check runs under the channel lock
-    /// (the install's fence): a superseded connection's late end cannot clear its
-    /// replacement's channel.
     pub(crate) async fn note_connection_lost(&self, epoch: u64) {
         let mut guard = self.cmd_tx.lock().await;
         if !self.connection_is_current(epoch) {
@@ -380,7 +308,6 @@ impl ResidentWorker {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Mark the root-identity persist unresolved; the next roster write repairs it.
     pub(crate) fn mark_identity_persist_pending(&self) {
         self.identity_persist_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -396,7 +323,6 @@ impl ResidentWorker {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Open the routing again: an accepted roster write carried the identity follow.
     pub(crate) fn clear_identity_quarantine(&self) {
         self.identity_quarantined
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -407,7 +333,6 @@ impl ResidentWorker {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Selector labels: root active session id, session-file stem, name.
     pub(crate) async fn labels(&self) -> (String, String, String) {
         let descriptor = self.descriptor.lock().await;
         let session_file = descriptor.session_file.as_deref().unwrap_or_default();
@@ -425,8 +350,6 @@ impl ResidentWorker {
         (descriptor.root_active_session_id.clone(), file_stem, name)
     }
 
-    /// Store a catalog read as the last-good heartbeat snapshot,
-    /// generation-monotonic (a late read cannot retag a newer one).
     pub(crate) async fn store_heartbeat_snapshot(&self, rows: Vec<Value>, generation: u64) {
         let mut snapshot = self.heartbeat_snapshot.lock().await;
         if snapshot
@@ -437,8 +360,6 @@ impl ResidentWorker {
         }
     }
 
-    /// Store the last selector-less `cron_list` answer, under the same
-    /// generation-monotonic discipline as [`Self::store_heartbeat_snapshot`].
     pub(crate) async fn store_cron_snapshot(
         &self,
         jobs: Vec<pa_core::cron::AgentCronJob>,
@@ -454,7 +375,6 @@ impl ResidentWorker {
     }
 }
 
-/// Identity presented by a session worker's `worker_register` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerRegistration {
     pub(crate) active_session_id: String,
@@ -464,9 +384,6 @@ pub(crate) struct WorkerRegistration {
     pub(crate) pid: u64,
 }
 
-/// Accepted registration state per worker: the identity plus the
-/// registration count (epoch 1 = boot; every later epoch is an in-place
-/// re-registration, e.g. `notify_session_created` after a create).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegistrationRecord {
     pub(crate) registration: WorkerRegistration,
@@ -474,7 +391,6 @@ pub(crate) struct RegistrationRecord {
     pub(crate) epoch: u64,
 }
 
-/// Per-worker adoption lock: `lock_owned()` on the returned guard.
 type AdoptionLock = Mutex<()>;
 
 pub(crate) struct SessionRegistry {
@@ -516,9 +432,6 @@ impl SessionRegistry {
         self.workers.lock().await.clear();
     }
 
-    /// Forget a worker's registration bookkeeping (a terminal kill or
-    /// max-failure stop) so long-lived supervisors do not accumulate one
-    /// entry per session; a forgotten worker cannot re-register.
     pub(crate) async fn forget(&self, worker_id: &str) {
         self.registrations.lock().await.remove(worker_id);
         self.adoption_locks.lock().await.remove(worker_id);
@@ -528,13 +441,10 @@ impl SessionRegistry {
         self.workers.lock().await.get(worker_id).cloned()
     }
 
-    /// Snapshot of all residents, insertion order unspecified.
     pub(crate) async fn list(&self) -> Vec<Arc<ResidentWorker>> {
         self.workers.lock().await.values().cloned().collect()
     }
 
-    /// The resident hosting one session file (the wake path reuses the
-    /// owner); canonicalized, so a respawned descriptor path still matches.
     pub(crate) async fn find_by_session_file(
         &self,
         session_file: &str,
@@ -548,8 +458,6 @@ impl SessionRegistry {
     pub(crate) async fn session_files(&self) -> Vec<String> {
         let mut files = Vec::new();
         for resident in self.list().await {
-            // The boot-reconciliation quarantine: an unreconciled persisted
-            // identity never serves a by-file reuse.
             if resident.identity_quarantined() {
                 continue;
             }
@@ -567,9 +475,6 @@ impl SessionRegistry {
         files
     }
 
-    /// Check current descriptor paths without touching the filesystem. The scan
-    /// canonicalizes existing owners in the blocking pool; this catches workers
-    /// registered while that scan was in flight.
     pub(crate) async fn owns_session_file_path(
         &self,
         session_file: &str,
@@ -591,8 +496,6 @@ impl SessionRegistry {
         false
     }
 
-    /// Every resident registered for one session file, order unspecified:
-    /// a replacement window can briefly hold two; the caller classifies.
     pub(crate) async fn list_by_session_file(
         &self,
         session_file: &str,
@@ -617,7 +520,6 @@ impl SessionRegistry {
         matches
     }
 
-    /// The resident whose durable authentication token matches; `None` rejects with the auth error.
     pub(crate) async fn find_by_token(&self, token: &str) -> Option<Arc<ResidentWorker>> {
         for resident in self.list().await {
             if resident.descriptor.lock().await.authentication_token == token {
@@ -647,10 +549,6 @@ impl SessionRegistry {
         record
     }
 
-    /// Resolve one session worker by any accepted selector: the full root
-    /// active session id, a suffix of it, the session-file stem, or the
-    /// session name; errors for unknown and ambiguous selectors (the
-    /// quarantined miss drives reconciliation).
     pub(crate) async fn resolve(&self, selector: &str) -> Result<Arc<ResidentWorker>> {
         if let Some(resident) = self.get(selector).await {
             if !resident.identity_quarantined() {
@@ -692,8 +590,6 @@ impl SessionRegistry {
         Err(anyhow!("Unknown active session: {selector}"))
     }
 
-    /// Per-worker gate serializing launch-adoption against
-    /// self-registration; holders must not acquire another worker's gate while holding this one.
     pub(crate) async fn adoption_guard(&self, worker_id: &str) -> OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.adoption_locks.lock().await;
@@ -811,10 +707,8 @@ mod tests {
             .record_registration(registration("abc123def456"))
             .await;
         registry.forget("abc123def456").await;
-        // A terminal kill forgets the bookkeeping; no entry accumulates.
         assert!(registry.registrations.lock().await.is_empty());
         assert!(registry.adoption_locks.lock().await.is_empty());
-        // A forgotten worker re-registering is epoch 1 again: unknown until re-adopted.
         let record = registry
             .record_registration(registration("abc123def456"))
             .await;
@@ -852,8 +746,6 @@ mod tests {
         worker
             .store_heartbeat_snapshot(vec![json!({"job": {"id": "second"}})], 6)
             .await;
-        // A late read that captured generation 5 returning after the
-        // generation-6 store must not retag the newer snapshot as stale.
         worker
             .store_heartbeat_snapshot(vec![json!({"job": {"id": "late"}})], 5)
             .await;
@@ -865,7 +757,6 @@ mod tests {
                 generation: 6,
             })
         );
-        // A read in the stored generation refreshes the rows.
         worker
             .store_heartbeat_snapshot(vec![json!({"job": {"id": "refreshed"}})], 6)
             .await;

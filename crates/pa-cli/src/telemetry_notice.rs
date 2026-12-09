@@ -1,16 +1,5 @@
-//! The first-run telemetry disclosure (TS `agent-session-services`) for
-//! the headless modes: once per installation the fixed text prints to
-//! stderr before a mode's output starts (TS
-//! `deferTelemetryNoticeForOnboarding: executionMode === "interactive"`).
-//! The interactive mode renders the same disclosure inside the TUI as a
-//! session info row (pa-tui's attach) — the alt screen hides a pre-TUI
-//! stderr print, so a stderr notice would never be seen there.
-
 use crate::mode::RuntimeConfig;
 
-/// Print the once-per-installation telemetry notice when it is due:
-/// telemetry enabled (env override, then settings — the `RunOptions`
-/// resolution) and not yet shown.
 pub(crate) fn print_if_due(config: &RuntimeConfig) {
     if config.telemetry_disabled {
         return;
@@ -53,8 +42,6 @@ mod tests {
         print_if_due(&config);
         assert!(notice_shown(dir.path()), "the first headless run discloses");
         print_if_due(&config);
-        // The once-per-installation gate is the settings flag, so the
-        // second call is a no-op by construction.
     }
 
     #[test]

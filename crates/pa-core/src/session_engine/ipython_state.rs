@@ -1,8 +1,3 @@
-//! The post-compaction kernel-state notice (`ipython_state`): the Python kernel survives
-//! compaction with its namespace intact, so after every compaction that commits while a kernel
-//! runs the session appends a hidden `ipython_state` row telling the model which names are
-//! still defined and what pruning removed.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,31 +11,19 @@ use crate::session::manager::SessionManager;
 
 pub const IPYTHON_STATE_CUSTOM_TYPE: &str = "ipython_state";
 
-/// A stuck kernel degrades the notice to the no-detail arm rather than
-/// hanging the compaction.
 pub const KERNEL_STATE_LISTING_TIMEOUT_MS: u64 = 5_000;
 
-/// The kernel-state view the notice reads. Implementations never fail:
-/// a missing or broken kernel reports `false`/`None`. Object-safe on
-/// purpose (the session holds `Arc<dyn ...>`), hence boxed futures.
 pub trait CompactionKernelProbe: Send + Sync {
-    /// Whether a kernel has finished starting and is currently running.
     fn has_running_kernel(&self) -> bool;
-    /// Remove variables above the per-variable snapshot limit; the
-    /// pruned names, or `None` when no kernel/snapshot target exists.
     fn prune_oversized_variables(
         &self,
     ) -> Pin<Box<dyn Future<Output = Option<Vec<String>>> + Send + '_>>;
-    /// Live user-defined top-level names, or `None` on a failed listing.
     fn list_namespace_names(
         &self,
         signal: Option<crate::kernel::cancellation::AbortSignal>,
     ) -> Pin<Box<dyn Future<Output = Option<Vec<String>>> + Send + '_>>;
 }
 
-/// Weak over the engine-owned provisioner: a strong edge here would
-/// loop the ownership graph and keep a dropped session's kernel process
-/// alive until process exit.
 pub struct EngineOwnedProbe {
     provisioner: std::sync::Weak<crate::kernel::provisioner::IpythonKernelProvisioner>,
 }
@@ -113,19 +96,10 @@ fn now_millis() -> u64 {
         .unwrap_or_default()
 }
 
-/// The most names one notice list spells out. The notice is a reminder that the namespace
-/// survived, not an inventory: the model can list everything with `dir()` in the kernel. 200
-/// covers ordinary sessions in full, so their notice stays byte-identical to the TS text.
 const NOTICE_MAX_LISTED_NAMES: usize = 200;
 
-/// The byte budget for one notice list (about 1k tokens). An uncapped list (273 KB with 14k
-/// globals in discussion #3745) can outgrow what a compaction frees and pin the session in a
-/// context-overflow loop.
 const NOTICE_MAX_LIST_BYTES: usize = 4_096;
 
-/// `names` (never empty) joined with `", "`, cut at [`NOTICE_MAX_LISTED_NAMES`] names or
-/// [`NOTICE_MAX_LIST_BYTES`] bytes, whichever binds first, with a `+N more` suffix
-/// counting the names left out. The first name is always listed.
 fn capped_name_list(names: &[String]) -> String {
     let mut listed = String::new();
     let mut count = 0;
@@ -145,9 +119,6 @@ fn capped_name_list(names: &[String]) -> String {
     }
 }
 
-/// The notice text: the `[python-state]` header, the persistence statement, the pruning
-/// disclosure, and the live-names detail. `names` is `None` on a failed listing. Both lists
-/// are capped (see [`NOTICE_MAX_LIST_BYTES`]).
 #[must_use]
 pub fn notice_content(pruned: Option<&[String]>, names: Option<&[String]>) -> String {
     let detail = match names {
@@ -174,7 +145,6 @@ Your Python kernel persisted through compaction; its remaining variables, import
     )
 }
 
-/// The durable notice row: display false, no details.
 #[must_use]
 pub fn notice_message(content: String) -> CustomMessage {
     CustomMessage {
@@ -187,9 +157,6 @@ pub fn notice_message(content: String) -> CustomMessage {
     }
 }
 
-/// Prune, list the live names under the listing timeout, and decide
-/// whether the notice lands; `None` when no kernel is running or the
-/// listing outlived the kernel.
 pub async fn capture_notice_content(probe: &dyn CompactionKernelProbe) -> Option<String> {
     if !probe.has_running_kernel() {
         return None;
@@ -226,12 +193,6 @@ pub async fn capture_notice_content(probe: &dyn CompactionKernelProbe) -> Option
     Some(notice_content(pruned.as_deref(), names.as_deref()))
 }
 
-/// Append the notice everywhere it belongs: the durable row first, then the live loop
-/// context (before a trailing error assistant turn, so the notice precedes the failure it
-/// explains), and the row returned for the surfaces to broadcast. `None` when nothing landed.
-/// The new notice replaces any older one in the live context, as the built context keeps only
-/// the newest copy (discussion #3745).
-///
 /// # Errors
 ///
 /// Returns the underlying I/O error when the durable notice row cannot be appended; a
@@ -288,12 +249,10 @@ mod tests {
     use super::*;
     use pa_types::session::AgentMessage as SessionAgentMessage;
 
-    /// A scripted kernel probe.
     struct ScriptedProbe {
         running: std::sync::atomic::AtomicBool,
         pruned: Option<Vec<String>>,
         names: Option<Vec<String>>,
-        /// `None` keeps reporting `running` on the post-listing recheck.
         stopped_during_listing: bool,
     }
 
@@ -341,8 +300,6 @@ mod tests {
 
     #[test]
     fn notice_content_matches_the_ts_text() {
-        // The full TS text: prune disclosure first, then the
-        // live-names detail.
         assert_eq!(
             notice_content(
                 Some(&["large_text".to_string()]),
@@ -366,8 +323,6 @@ mod tests {
             .contains("still available. These names"));
     }
 
-    /// Discussion #3745: 14k globals made a 273 KB notice. The count cap binds for short
-    /// names, the byte cap for long ones, and both end with the omitted count.
     #[test]
     fn notice_lists_stay_under_the_cap_for_a_huge_name_set() {
         let header = "[python-state]\n\nYour Python kernel persisted through compaction; its remaining variables, imports, and helpers are still available.";
@@ -379,7 +334,6 @@ mod tests {
                 short[..200].join(", ")
             )
         );
-        // 40-byte names: 97 of them take 97 * 42 - 2 = 4072 bytes, a 98th would pass 4096.
         let long: Vec<String> = (0..14_300)
             .map(|index| format!("column_{index:033}"))
             .collect();
@@ -432,17 +386,12 @@ mod tests {
         );
     }
 
-    // AgentSession-level flow: the append point, the live context, and the back-to-back
-    // second `/compact` (the #227-documented TS behavior).
-
     use crate::session_engine::compact_session::{CompactOutcome, CompactSkip};
     use crate::session_engine::AgentSession;
     use pa_agent::agent::AgentOptions;
     use pa_types::ai::UserContent;
     use pa_types::session::FileEntry;
 
-    /// The faux provider with scripted summarizer responses. The faux seam
-    /// is process-global, so every registration unregisters on drop.
     fn faux_registration(
         responses: Vec<pa_ai::faux::FauxResponseStep>,
     ) -> pa_ai::faux::FauxProviderRegistration {
@@ -463,8 +412,6 @@ mod tests {
         registration
     }
 
-    /// A factory step that records each request text and answers with one
-    /// scripted summary.
     fn recording_step(
         seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         response: &'static str,
@@ -495,7 +442,6 @@ mod tests {
         })
     }
 
-    /// A session with three user turns and a kernel probe bound.
     async fn session_with_probe(probe: ScriptedProbe) -> (AgentSession, std::sync::Arc<Agent>) {
         let tmp = tempfile::tempdir().unwrap();
         let mut session = SessionManager::in_memory(tmp.path());
@@ -571,9 +517,6 @@ mod tests {
         registration.unregister();
     }
 
-    /// THE #227 residue: the notice row keeps the branch from ending on
-    /// the compaction row, so back-to-back `/compact` RUNS again (every
-    /// time); a session without a kernel keeps the "Already compacted" skip.
     #[tokio::test]
     async fn back_to_back_compact_runs_again_with_a_running_kernel() {
         let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
@@ -587,13 +530,11 @@ mod tests {
         let (engine, _agent) = session_with_probe(probe).await;
         let outcome = compact_once(&engine, &model).await.unwrap();
         assert!(matches!(outcome, CompactOutcome::Ran(_)));
-        // Nothing in between: RUNS (update mode).
         let outcome = compact_once(&engine, &model).await.unwrap();
         let CompactOutcome::Ran(second) = outcome else {
             panic!("expected the back-to-back compaction to run again");
         };
         assert_eq!(second.result.summary, "the second compaction summary");
-        // The second summary is the update-mode merge of the first.
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].contains("Create a structured context checkpoint summary"));
@@ -609,7 +550,6 @@ mod tests {
                 if payload.custom_type == IPYTHON_STATE_CUSTOM_TYPE
         ));
         assert!(matches!(tail.next(), Some(FileEntry::Compaction { .. })));
-        // A third back-to-back run still runs.
         let outcome = compact_once(&engine, &model).await.unwrap();
         assert!(matches!(outcome, CompactOutcome::Ran(_)));
         registration.unregister();
@@ -725,8 +665,6 @@ mod tests {
             .collect()
     }
 
-    /// Discussion #3745: sessions already holding stacked notice copies are repaired on
-    /// load, because the built context keeps only the newest copy; persisted rows stay.
     #[test]
     fn built_context_keeps_only_the_newest_notice() {
         let tmp = tempfile::tempdir().unwrap();
@@ -750,9 +688,6 @@ mod tests {
         assert_eq!(session.active_context().messages.len(), 5);
     }
 
-    /// Discussion #3745: a compaction that keeps its cut point retains every earlier notice in
-    /// its tail, and each run appends another, so the context grew by one notice per compaction
-    /// until overflow recovery gave up. The built and live contexts hold only the newest.
     #[tokio::test]
     async fn repeated_compaction_keeps_one_notice_in_context() {
         let summaries = (0..4)
@@ -769,7 +704,6 @@ mod tests {
         let (engine, agent) = session_with_probe(ScriptedProbe::running(None, Some(names))).await;
         let outcome = compact_once(&engine, &model).await.unwrap();
         assert!(matches!(outcome, CompactOutcome::Ran(_)));
-        // Keep everything from here on: the cut point stops moving, as in the report.
         engine.set_compaction_settings(crate::session_engine::compaction::CompactionSettings {
             keep_recent_tokens: 1_000_000,
             ..Default::default()
@@ -811,8 +745,6 @@ mod tests {
         registration.unregister();
     }
 
-    /// Discussion #3745: once the cut moves past a notice, the summarizer request leaves it out;
-    /// stacked copies in an old session would otherwise overflow that request.
     #[tokio::test]
     async fn the_summarizer_request_holds_no_notice() {
         let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();

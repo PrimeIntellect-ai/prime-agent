@@ -1,22 +1,3 @@
-//! The session file index: an in-memory mirror of the `@` completion's walk results
-//! under the session base — fd printed-form paths, relative to the base, directories
-//! keeping their trailing `/` — so a query answers from memory instead of walking the
-//! tree.
-//!
-//! A background thread builds it with one full walk (fd's rules, no result cut) —
-//! started with the session view, else by the first `@` query — and queries walk until
-//! it is ready. A watcher started before that walk buffers the changes it races with,
-//! and one applier thread keeps the entries current afterwards: batches applied by each
-//! path's current existence (event kinds differ per editor and platform), the shared
-//! walker deciding what may enter. Queries the index cannot serve — an absolute or `..`
-//! scope, a typed directory the walk rules exclude, a watcher that failed, or a tree
-//! over the entry cap — fall back to the per-query walk, which stays.
-//!
-//! Limitations: changes inside symlinked directories whose targets sit outside the
-//! base are not observed (the build-time view stands until a rebuild); `.git/info/exclude`
-//! and global gitignore edits are not observed; Linux spends one inotify watch per
-//! directory and falls back to the walk when the watch limit rejects the base.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -35,56 +16,35 @@ use super::fuzzy_file_search::{
 };
 use super::Suggestions;
 
-/// The entry cap. Measured on 202k- and 950k-entry synthetic trees: the built index costs
-/// ~50-60 bytes per entry of resident memory (RSS delta), so a capped index holds ~60 MiB.
 pub(super) const MAX_INDEX_ENTRIES: usize = 1_000_000;
 
-/// The fewest candidates one scan thread takes: a smaller slice scans on the search
-/// thread itself. Measured on 8- and 2-core x86 VMs over 5k–202k-entry trees: `4_096` is
-/// the smallest value whose split scan is never slower than the inline scan (`2_048` lost
-/// up to 46% on 2 cores near 5k entries).
 pub(super) const SCAN_CHUNK_MIN: usize = 4_096;
 
-/// How one query addresses the index.
 pub(super) enum IndexScope {
-    /// No typed scope: every entry is a candidate.
     Unscoped,
-    /// The typed scope as an index prefix (relative, no `..`): the candidates are the
-    /// entries under it, relative to it. The empty prefix is the base itself.
     Prefix(String),
-    /// The typed scope can never be served by the index (absolute, `~`, or `..`).
     Outside,
 }
 
-/// The index's answer for one query: the ranked suggestions when it served the
-/// query (`None` inside `Served` is an empty menu), or a walk when it did not.
 pub(super) enum Answer {
     Served(Option<Suggestions>),
     Walk,
 }
 
-/// The session's file index, one per autocomplete provider. Cheap to clone; the last clone
-/// drops the index and its watcher.
 #[derive(Clone)]
 pub(super) struct FileIndex {
     shared: Arc<Shared>,
 }
 
-/// The shared index state and its build-finished signal.
 struct Shared {
     state: Mutex<IndexState>,
     ready: Condvar,
 }
 
-/// The index lifecycle. `Unbuilt` starts a background build on the next query; queries
-/// walk while it is `Building`, and for the rest of the provider's life once `Disabled`.
-/// Only the applier changes a `Ready` state.
 enum IndexState {
     Unbuilt,
     Building,
     Ready {
-        /// Sorted, no duplicates: a scope's entries are one contiguous slice. Shared so a
-        /// query scans its snapshot with no lock held.
         entries: Arc<Vec<Box<str>>>,
         _watcher: RecommendedWatcher,
     },
@@ -107,10 +67,6 @@ impl FileIndex {
         }
     }
 
-    /// Answer one query from the ready index; never waits on a build or a batch.
-    /// `Answer::Served` is the index's own result (`None` inside it an empty menu);
-    /// `Answer::Walk` means the index does not serve the query — it is not built yet
-    /// (an unbuilt one starts building), disabled, or the scope sits outside it.
     pub(super) fn query(&self, base: &Path, scope: &IndexScope, search: &AtSearch<'_>) -> Answer {
         let guard = self.shared.lock();
         if matches!(*guard, IndexState::Unbuilt) {
@@ -124,8 +80,6 @@ impl FileIndex {
         let entries = Arc::clone(entries);
         drop(guard);
         let prefix = match scope {
-            // The typed directory is not in the index (the walk rules exclude it): the
-            // walk lists its contents instead.
             IndexScope::Outside => return Answer::Walk,
             IndexScope::Prefix(prefix) if !prefix.is_empty() && !contains(&entries, prefix) => {
                 return Answer::Walk;
@@ -136,17 +90,12 @@ impl FileIndex {
         Answer::Served(suggestions(scan(&entries, prefix, search), search))
     }
 
-    /// Run [`Self::build`] under `base` on a background thread.
     pub(super) fn start_build(&self, base: &Path) {
         let index = self.clone();
         let base = base.to_path_buf();
         thread::spawn(move || index.build(&base, MAX_INDEX_ENTRIES));
     }
 
-    /// Build from `Unbuilt`: one full walk under `base`, at most `cap` entries, with the
-    /// watcher started before it so changes during the walk are applied after. `true`
-    /// when the state is `Ready` on return; a watcher that fails or a tree over the cap
-    /// leaves `Disabled`.
     pub(super) fn build(&self, base: &Path, cap: usize) -> bool {
         {
             let mut guard = self.shared.lock();
@@ -178,7 +127,6 @@ impl FileIndex {
         }
     }
 
-    /// Swap in a new state and wake the applier waiting out a build.
     fn replace(&self, state: IndexState) {
         let mut guard = self.shared.lock();
         *guard = state;
@@ -186,15 +134,11 @@ impl FileIndex {
     }
 }
 
-/// The query's top ranks over the built index: the entries under `prefix` (empty for
-/// the whole index) matched and scored scope-relative, the slice split across scan
-/// threads when it is large enough to pay for them.
 fn scan<'entries>(
     entries: &'entries [Box<str>],
     prefix: &str,
     search: &AtSearch<'_>,
 ) -> Vec<RankedForm<'entries>> {
-    // The scope's own directory entry is never a candidate — the walk skips its own root.
     let candidates = &entries[range_under(entries, prefix)];
     let base = search.walk_base.to_string_lossy();
     let scan_chunk = |chunk: &'entries [Box<str>], search: &AtSearch<'_>| {
@@ -223,9 +167,6 @@ fn scan<'entries>(
             .chunks(candidates.len().div_ceil(chunks))
             .map(|chunk| {
                 scope.spawn(move || {
-                    // A shared regex serves its lock-free cache only to the first thread
-                    // that used it; other threads take its pool's mutex on every match. A
-                    // clone brings its own pool.
                     let regex = search.regex.cloned();
                     scan_chunk(
                         chunk,
@@ -245,7 +186,6 @@ fn scan<'entries>(
     })
 }
 
-/// The recursive watcher over `base`: its events flow into the returned channel.
 fn watch(base: &Path) -> Option<(RecommendedWatcher, Receiver<notify::Result<Event>>)> {
     let (tx, events) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx).ok()?;
@@ -253,9 +193,6 @@ fn watch(base: &Path) -> Option<(RecommendedWatcher, Receiver<notify::Result<Eve
     Some((watcher, events))
 }
 
-/// One full walk under `base` with fd's rules — no result cut, no cancel: a build
-/// completes even when the typing that started it moved on. `None` when the tree holds
-/// more than `cap` entries.
 fn walk_index_entries(base: &Path, cap: usize) -> Option<Vec<Box<str>>> {
     let count = AtomicUsize::new(0);
     let sink = Mutex::new(Vec::new());
@@ -287,14 +224,10 @@ fn walk_index_entries(base: &Path, cap: usize) -> Option<Vec<Box<str>>> {
     for buffer in buffers {
         entries.extend(buffer);
     }
-    // Walk paths are unique: sorting alone yields the index order.
     entries.sort_unstable();
     Some(entries)
 }
 
-/// One walker thread's build entries: collected without a lock, handed to the shared
-/// sink as a whole buffer when the thread's visitor drops at the end of the walk — the
-/// buffers merge once, into an exact-capacity index, instead of growing one shared vec.
 struct ThreadEntries<'sink> {
     entries: Vec<Box<str>>,
     sink: &'sink Mutex<Vec<Vec<Box<str>>>>,
@@ -309,12 +242,6 @@ impl Drop for ThreadEntries<'_> {
     }
 }
 
-/// The one watcher-draining thread: each batch — everything queued at a wake-up, the
-/// coalescing — is planned against a snapshot of the entries with no lock held (the
-/// filesystem reads and the merge stay off the queries' lock) and published under the
-/// lock as a pointer swap; a batch that arrives during a build waits for the build to
-/// finish first. Holding the channel's receiver and only a weak index reference, it exits
-/// when the watcher drops with the provider.
 fn spawn_applier(
     shared: Weak<Shared>,
     events: Receiver<notify::Result<Event>>,
@@ -340,8 +267,6 @@ fn spawn_applier(
                             .unwrap_or_else(PoisonError::into_inner);
                     }
                     IndexState::Ready { entries, .. } => break Arc::clone(entries),
-                    // The watcher that fed this batch is gone: the state is a
-                    // rebuilt or fallback one, and nothing applies to it.
                     IndexState::Unbuilt | IndexState::Disabled => return,
                 }
             };
@@ -354,9 +279,6 @@ fn spawn_applier(
             update.publish(&mut guard);
             #[cfg(test)]
             shared.ready.notify_all();
-            // Invalidation drops this watcher's ownership. Exit while still holding
-            // the lock, before a query can rebuild and expose its new state to any
-            // old queued callbacks.
             if !matches!(*guard, IndexState::Ready { .. }) {
                 return;
             }
@@ -364,18 +286,14 @@ fn spawn_applier(
     })
 }
 
-/// One watcher batch's effect on the ready index, planned against its entries.
 enum Update {
     Unchanged,
-    /// Rebuild on the next query.
     Rebuild,
     Disable,
-    /// The batch's new entries: sorted, no duplicates.
     Replace(Vec<Box<str>>),
 }
 
 impl Update {
-    /// Publish into the ready `state` the update was planned on.
     fn publish(self, state: &mut IndexState) {
         match self {
             Update::Unchanged => {}
@@ -390,12 +308,6 @@ impl Update {
     }
 }
 
-/// Plan one watcher batch using each path's current existence: every filesystem read
-/// happens here, against the batch's starting `entries`. A structural event on
-/// an indexed directory re-walks its subtree; ordinary file saves keep the typed-form
-/// fast path. A watcher error disables the index; rescan notices, a structural event on
-/// the base or a `.git` marker, an event on a `.git` file, or changed ignore rules
-/// trigger a lazy rebuild. A batch exceeding [`MAX_INDEX_ENTRIES`] disables the index.
 fn plan_batch(
     entries: &[Box<str>],
     batch: &[notify::Result<Event>],
@@ -429,9 +341,6 @@ fn plan_batch(
             if Path::new(&rel) != raw_rel {
                 return Update::Rebuild;
             }
-            // A directory's name event may be the only event for an entire
-            // moved subtree. Its current existence cannot prove it is still
-            // the indexed directory, especially after coalesced replacements.
             if matches!(
                 event.kind,
                 notify::EventKind::Create(_)
@@ -451,8 +360,6 @@ fn plan_batch(
     }
     // Creating/removing a repository boundary changes whether gitignore
     // applies. A worktree's .git file may also change its gitdir pointer.
-    // Directory metadata alone does not change the boundary, and ordinary
-    // Git activity can emit those events. Check before pruning .git contents.
     if rels.iter().any(|rel| {
         rel.rsplit('/').next() == Some(GIT_DIR)
             && (replaced.contains(rel) || base.join(rel).is_file())
@@ -467,16 +374,11 @@ fn plan_batch(
     if rels.iter().any(|rel| is_ignore_rules_name(rel)) {
         return Update::Rebuild;
     }
-    // Every decision reads the batch's starting entries; the edits apply once per
-    // batch, because each single edit of the sorted entries shifts their tail.
     let mut removals: Vec<Range<usize>> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     let mut rewalked: BTreeSet<&str> = BTreeSet::new();
     let mut inserted: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
     for rel in &rels {
-        // An ancestor's scheduled walk already observes every child change;
-        // do not walk or count them again. Check each component boundary: a
-        // sibling such as dir-other can sort between dir and dir/nested.
         if rel
             .match_indices('/')
             .any(|(index, _)| rewalked.contains(&rel[..index]))
@@ -494,10 +396,6 @@ fn plan_batch(
         } else {
             rel.clone()
         };
-        // Replacing an indexed directory may change every descendant without
-        // child events. Only structural events re-walk its subtree (the base is the
-        // whole tree: it rebuilds lazily); ordinary editor saves and directory
-        // metadata changes remain no-ops.
         if is_directory && replaced.contains(rel) {
             if rel.is_empty() {
                 return Update::Rebuild;
@@ -508,18 +406,13 @@ fn plan_batch(
                 continue;
             }
         }
-        // The typed-form no-op: the common editor save changes nothing.
         if contains(entries, &form) {
             continue;
         }
         let parent = parent_form(rel);
-        // The parent is neither the base nor an indexed directory: the path sits
-        // under an ignored or pruned tree, which the index never holds.
         if !parent.is_empty() && !contains(entries, &parent) {
             continue;
         }
-        // A stale entry of the other type drops before the rule check: a directory
-        // replaced by a file takes its descendants with it.
         if is_directory {
             removals.extend(find(entries, rel).map(|index| index..index + 1));
         } else {
@@ -532,8 +425,6 @@ fn plan_batch(
     }
     for rel in &gone {
         if rel.is_empty() {
-            // The base itself is gone: rebuild on the next query (into an empty
-            // or failing walk) instead of serving the dead tree.
             return Update::Rebuild;
         }
         remove_subtree(entries, rel, &mut removals);
@@ -545,7 +436,6 @@ fn plan_batch(
         }
     }
     for (parent, paths) in inserted {
-        // One depth-1 walk per parent per batch: the shared rules decide what may enter.
         let parent_dir = base.join(&parent);
         let listed: Vec<String> = walk_builder(&parent_dir)
             .max_depth(Some(1))
@@ -584,7 +474,6 @@ fn plan_batch(
     let mut merged = entries.to_vec();
     remove_ranges(&mut merged, removals);
     merged.extend(additions);
-    // The stable sort takes the sorted entries as one run, so the merge stays linear.
     merged.sort();
     merged.dedup();
     if merged.len() > MAX_INDEX_ENTRIES {
@@ -593,9 +482,6 @@ fn plan_batch(
     Update::Replace(merged)
 }
 
-/// Walk the directory `rel`'s subtree with the shared rules into `additions` — `false`
-/// once the additions alone pass [`MAX_INDEX_ENTRIES`]: an over-cap batch disables the
-/// index, like an over-cap build does (the merged total is checked after the walks).
 fn walk_subtree(base: &Path, rel: &str, additions: &mut Vec<Box<str>>) -> bool {
     for form in walk_builder(&base.join(rel))
         .build()
@@ -610,16 +496,12 @@ fn walk_subtree(base: &Path, rel: &str, additions: &mut Vec<Box<str>>) -> bool {
     true
 }
 
-/// The event path relative to the base — `None` outside it. Watcher paths may be
-/// canonical (macOS reports `/private/var` for a `/var` tempdir), so both the base and
-/// its canonical form are stripped.
 fn event_rel<'a>(path: &'a Path, base: &Path, canonical_base: &Path) -> Option<&'a Path> {
     path.strip_prefix(base)
         .or_else(|_| path.strip_prefix(canonical_base))
         .ok()
 }
 
-/// The parent directory's index form: `""` for the base, else `a/b/`.
 fn parent_form(rel: &str) -> String {
     match rel.rfind('/') {
         Some(index) => rel[..=index].to_string(),
@@ -627,7 +509,6 @@ fn parent_form(rel: &str) -> String {
     }
 }
 
-/// An ignore-rules file: editing one rewrites what the walk lists.
 fn is_ignore_rules_name(rel: &str) -> bool {
     matches!(
         rel.trim_end_matches('/').rsplit('/').next(),
@@ -635,24 +516,19 @@ fn is_ignore_rules_name(rel: &str) -> bool {
     )
 }
 
-/// Whether the sorted entries hold `form`.
 fn contains(entries: &[Box<str>], form: &str) -> bool {
     find(entries, form).is_some()
 }
 
-/// The position of `form` in the sorted entries.
 fn find(entries: &[Box<str>], form: &str) -> Option<usize> {
     entries.binary_search_by(|entry| (**entry).cmp(form)).ok()
 }
 
-/// The sorted entries' range of forms under `prefix`, `prefix`'s own entry excluded;
-/// the empty prefix spans every entry.
 fn range_under(entries: &[Box<str>], prefix: &str) -> Range<usize> {
     let start = entries.partition_point(|entry| **entry <= *prefix);
     start..start + entries[start..].partition_point(|entry| entry.starts_with(prefix))
 }
 
-/// Mark a path's file form, its directory form, and every entry under it for removal.
 fn remove_subtree(entries: &[Box<str>], rel: &str, removals: &mut Vec<Range<usize>>) {
     let prefix = format!("{rel}/");
     removals.extend(find(entries, rel).map(|index| index..index + 1));
@@ -660,7 +536,6 @@ fn remove_subtree(entries: &[Box<str>], rel: &str, removals: &mut Vec<Range<usiz
     removals.push(range_under(entries, &prefix));
 }
 
-/// Drop the marked ranges of the entries in one pass.
 fn remove_ranges(entries: &mut Vec<Box<str>>, mut removals: Vec<Range<usize>>) {
     removals.retain(|range| !range.is_empty());
     if removals.is_empty() {
@@ -711,7 +586,6 @@ mod freshness_tests {
         }
     }
 
-    /// Plan and publish one batch, as the applier does.
     fn apply_batch(state: &mut IndexState, batch: &[notify::Result<Event>], base: &Path) {
         let IndexState::Ready { entries, .. } = state else {
             panic!("ready state");
@@ -758,8 +632,6 @@ mod freshness_tests {
             .expect("wait for invalidation");
         assert!(!timeout.timed_out(), "watcher never invalidated its index");
         assert!(matches!(*guard, IndexState::Unbuilt));
-        // Complete a new generation while holding the same state lock. An old
-        // callback may still have queued an error when its watcher was dropped.
         *guard = snapshot(base);
         let _ = sender.send(Err(notify::Error::generic("old watcher error")));
         drop(sender);
@@ -833,8 +705,6 @@ mod freshness_tests {
         std::fs::write(base.join("dir/nested/file.rs"), "file").expect("write");
         std::fs::write(base.join("dir-other/sibling.rs"), "sibling").expect("write");
         let mut state = snapshot(base);
-        // Fill the unaffected portion in memory: exercising the cap must not
-        // require creating a million files on the test runner.
         let IndexState::Ready { entries, .. } = &mut state else {
             panic!("ready snapshot");
         };

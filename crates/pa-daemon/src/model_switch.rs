@@ -1,30 +1,16 @@
-//! The live model/thinking switches (`set_model`, `set_thinking_level`).
-//! The engine owns the runtime switch; this module owns the wire
-//! contract: registry resolution, the durable `model_change` /
-//! `thinking_level_change` rows, and the persisted settings defaults.
-
 use serde_json::Value;
 
 use crate::engine::EngineModelSelection;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
-/// The wire levels a thinking switch accepts (TS `ThinkingLevel`).
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 impl Worker {
-    /// `set_model { provider, modelId }`: resolve through the registry's
-    /// available catalog, enforce the daemon model allowlist (outside it
-    /// fails loudly, never a fallback), switch the engine, record the
-    /// durable `model_change` row, and persist the settings default. The
-    /// switch parks the runtime, so it runs on the blocking pool.
     pub(crate) async fn handle_set_model(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_model") {
             return response;
         }
-        // Worker commands dispatch concurrently: a model switch runs under
-        // the replacement gate so a session swap's model restore can never
-        // interleave with it (one session, one mutation at a time).
         let _replacement_gate = self.replacement_gate.lock().await;
         let Some(provider) = payload.get("provider").and_then(Value::as_str) else {
             return response_failure(None, "set_model", "set_model requires a provider", None);
@@ -34,9 +20,6 @@ impl Worker {
         };
         let model = match resolve_available_model(&self.config.agent_dir, provider, model_id) {
             Ok(model) => model,
-            // A model whose provider is not signed in is a typed refusal
-            // (`errorInfo.modelProviderUnauthenticated`): the client offers
-            // the sign-in flow and retries.
             Err(
                 refusal @ pa_core::models::SetModelSelectionError::ProviderUnauthenticated {
                     ..
@@ -58,8 +41,6 @@ impl Worker {
             }
             Err(error) => return response_failure(None, "set_model", &error.to_string(), None),
         };
-        // The daemon model allowlist (settings `allowedModels`): outside
-        // it fails loudly, never a fallback.
         let selector = format!("{provider}/{model_id}");
         let cwd = {
             let core = self.core.lock().unwrap();
@@ -68,9 +49,6 @@ impl Worker {
         let allowlist =
             crate::model_allowlist::load(std::path::Path::new(&cwd), &self.config.agent_dir);
         if let Err(refusal) = crate::model_allowlist::assert_allowed(&allowlist, &selector) {
-            // The event rides the typed refusal only (the other seams'
-            // rule): a fail-closed unreadable-allowlist error is a
-            // settings problem, not an allowlist refusal.
             if refusal
                 .downcast_ref::<pa_core::models::ModelAllowlistRefusal>()
                 .is_some()
@@ -98,8 +76,6 @@ impl Worker {
             let cwd = {
                 let mut core = core.lock().unwrap();
                 if let Some(store) = core.store.as_mut() {
-                    // TS `appendModelChange` records every switch, even to
-                    // the current model.
                     let _ = store.persist_entry(
                         "model_change",
                         serde_json::json!({ "provider": provider, "modelId": model_id }),
@@ -107,8 +83,6 @@ impl Worker {
                 }
                 core.cwd.clone()
             };
-            // TS `session.setModel` persists the default provider/model so
-            // the next session starts on the switched model.
             let mut settings = pa_core::settings::SettingsManager::create(&cwd, &agent_dir);
             let _ = settings.set_default_model_and_provider(&provider, &model_id);
             Some(())
@@ -123,11 +97,7 @@ impl Worker {
                 None,
             );
         }
-        // TS `session.setModel` re-clamps the tier for the switched model:
-        // an unsupported preference degrades to `default`.
         self.clamp_service_tier_for_model();
-        // The switched model reaches the roster surfaces immediately (TS
-        // schedules a roster flush after the switch).
         self.push_roster_delta();
         response_success(
             None,
@@ -136,10 +106,6 @@ impl Worker {
         )
     }
 
-    /// `set_thinking_level { level }`: apply the requested level through
-    /// the engine (clamped to the model's supported levels) and record the
-    /// durable `thinking_level_change` row only when the effective level
-    /// changed; the settings default follows.
     pub(crate) async fn handle_set_thinking_level(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("set_thinking_level") {
             return response;
@@ -164,8 +130,6 @@ impl Worker {
             );
         };
         let previous = self.engine.effective_thinking_level();
-        // The blocking switch owns the pre-switch level (the durable-row
-        // change gate); the handler keeps its own copy for the roster push.
         let previous_level = previous.clone();
         let engine = std::sync::Arc::clone(&self.engine);
         let core = std::sync::Arc::clone(&self.core);
@@ -182,8 +146,6 @@ impl Worker {
             let effective = engine
                 .effective_thinking_level()
                 .unwrap_or_else(|| "off".to_string());
-            // TS records the durable row only when the effective level
-            // changed.
             if previous.as_deref() == Some(effective.as_str()) {
                 return Some(effective);
             }
@@ -197,9 +159,6 @@ impl Worker {
                 }
                 core.cwd.clone()
             };
-            // TS persists the default when the model can think or the level
-            // is a real reasoning request; the persisted value is the
-            // clamped effective level, not the raw request.
             if reasoning || effective != "off" {
                 let effective_level = pa_ai::models::thinking_level_from_str(&effective)
                     .expect("the engine reports a valid wire level");
@@ -220,8 +179,6 @@ impl Worker {
                 None,
             );
         }
-        // The changed level reaches the roster surfaces immediately (TS
-        // emits `thinking_level_changed`, a roster-flush trigger).
         if applied.as_deref() != previous_level.as_deref() {
             self.push_roster_delta();
         }
@@ -229,9 +186,6 @@ impl Worker {
     }
 }
 
-/// Resolve one `(provider, modelId)` pair against the registry's
-/// available catalog (auth-configured models): a model that exists
-/// without a signed-in provider is the typed sign-in refusal.
 fn resolve_available_model(
     agent_dir: &std::path::Path,
     provider: &str,
@@ -262,8 +216,6 @@ mod tests {
         }
     }
 
-    /// A models.json fixture the `set_model` resolution reads (same shape
-    /// as the setting-switches tests).
     fn models_fixture(dir: &std::path::Path) {
         std::fs::create_dir_all(dir.join("agent")).expect("agent dir");
         std::fs::write(
@@ -325,8 +277,6 @@ mod tests {
             Some("Model \"prime-inference/mock-1\" is blocked by the daemon model allowlist (settings \"allowedModels\"); the daemon never falls back to a different model. Allow it in the settings or pick an allowed model.")
         );
 
-        // An allowing allowlist opens the gate: the scripted engine then
-        // fails with its own non-switching message.
         std::fs::write(
             dir.join("agent").join("settings.json"),
             json!({ "allowedModels": ["prime-inference/*"] }).to_string(),
@@ -342,7 +292,6 @@ mod tests {
             Some("This session does not support model switching")
         );
 
-        // No allowlist configured: the TS behavior (the gate is a no-op).
         std::fs::remove_file(dir.join("agent").join("settings.json")).unwrap();
         let response = dispatch_set_model(&worker).await;
         assert_eq!(
@@ -410,8 +359,6 @@ mod tests {
 
     #[test]
     fn thinking_levels_wire_names_match_the_enum() {
-        // Every wire name must parse; the list is the exact TS
-        // `ThinkingLevel` vocabulary.
         for level in THINKING_LEVELS {
             assert!(
                 pa_ai::models::thinking_level_from_str(level).is_some(),
@@ -426,7 +373,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         models_fixture(dir.path());
         let agent_dir = dir.path().join("agent");
-        // The signed-in provider keeps resolving (the regression guard).
         let model = resolve_available_model(&agent_dir, "prime-inference", "mock-1")
             .expect("the signed-in provider resolves");
         assert_eq!(model.id, "mock-1");
@@ -466,8 +412,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         models_fixture(dir.path());
         let agent_dir = dir.path().join("agent");
-        // The fixture signs the provider in but grants no private-model
-        // authorization (no Prime credential, no explicit ids).
         let error = resolve_available_model(&agent_dir, "prime-inference", "internal/glm-5.2-fast")
             .expect_err("the unauthorized private model refuses");
         assert_eq!(
@@ -479,8 +423,6 @@ mod tests {
         );
     }
 
-    /// A stale-auth provider keeps the switch (the TS daemon's
-    /// full-catalog fallback; the lookup never mutates stale state).
     #[test]
     fn stale_auth_keeps_the_set_model_switch() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -506,8 +448,6 @@ mod tests {
         assert_eq!(model.id, model_id);
     }
 
-    /// The first built-in Anthropic catalog model (a fixture-free
-    /// unauthenticated provider).
     fn first_built_in_anthropic_model() -> (String, String) {
         let model = pa_ai::models_generated::get_models("anthropic")
             .first()

@@ -1,6 +1,3 @@
-//! The scripted faux session: the deterministic replay engine for the
-//! integration harness, its script records, the `SessionEngine` impl, and
-//! the abortable delay helper.
 use super::{
     json, AbortSignal, AssistantSnapshot, BranchSummaryOutcome, BranchSummaryRequest,
     BranchSummaryRun, CompactionOutcome, CompactionRequest, CompactionRun, EngineEvent,
@@ -8,22 +5,6 @@ use super::{
     SideQuestionRequest, SideQuestionSink, Value, UNBOUNDED_BACKOFF_MS,
 };
 
-/// A scripted faux session: replays a deterministic sequence of assistant
-/// messages for the first N prompts, then echoes. Script format (JSON):
-/// `{"responses": ["text one", {"text": "two", "delayMs": 250}],
-/// "sideQuestion": {"responses": [...], "retry": {...}}}`.
-///
-/// A scripted tool call (the roster-activity fixture):
-/// `{"toolCallId": "call-1", "toolName": "bash", "args": {...},
-/// "result": "listing", "isError": false, "delayMs": 250}` emits the real
-/// loop's tool-call lifecycle around the final assistant message.
-///
-/// The `compaction` seam scripts results, one per run (replayed from the
-/// top): `{"summary": ...}` compacts, `{"error": ..., "skipped": true}`
-/// skips, `{"error": "..."}` fails. The `sideQuestion` seam scripts
-/// provider calls, one per attempt: `{"text": ...}` answers,
-/// `{"error": ..., "retryAfterMs": 100}` fails (retried per `retry`).
-/// Verification harness only.
 #[derive(Debug, Default)]
 pub struct ScriptedEngine {
     responses: Vec<Value>,
@@ -31,51 +12,30 @@ pub struct ScriptedEngine {
     compaction: CompactionScript,
     branch_summary: CompactionScript,
     goal: Option<ScriptedGoal>,
-    /// The script's resolved-model fixture (`{"model": {"id": ...,
-    /// "provider": ..., "reasoning": ...}}`, the connection-state wire
-    /// shape `model_metadata` serves): the harness reports NO model
-    /// unless the script scripts one, so the roster/list surfaces stay
-    /// empty for plain scripts exactly like before (an e2e that needs a
-    /// model-dependent client behavior — the Anthropic subscription
-    /// warning's provider gate — opts in).
     model: Option<Value>,
 }
 
-/// A scripted thread goal (the post-compaction goal-continue fixture):
-/// `{"goal": {"status": "active", "objective": "...", "message": "..."}}`.
 #[derive(Debug)]
 struct ScriptedGoal {
     state: Value,
     message: String,
-    /// Verification fixture only: emit the scripted state as a `goal_update`
-    /// event during a turn, driving the durable mirror.
     emit_update_on_prompt: bool,
 }
 
-/// Scripted compaction results, consumed one per run in order; when the
-/// script runs out, runs replay from the top (like side questions).
 #[derive(Debug, Default)]
 struct CompactionScript {
     responses: Vec<Value>,
     next: std::sync::atomic::AtomicUsize,
 }
 
-/// Scripted side-question provider results, consumed one per attempt.
 #[derive(Debug, Clone, Default)]
 struct SideQuestionScript {
     responses: Vec<Value>,
-    /// Retry policy for scripted provider failures; `None` uses the shared
-    /// default policy.
     retry: Option<ProviderRetryPolicy>,
 }
 
 impl ScriptedEngine {
-    /// Build the scripted engine from its JSON shape; every missing or
-    /// malformed script field takes its default.
-    ///
     /// # Errors
-    ///
-    /// Never errors; the `Result` return keeps the constructor uniform.
     pub fn from_value(script: &Value) -> Result<Self> {
         let responses = script
             .get("responses")
@@ -171,12 +131,7 @@ impl ScriptedEngine {
         })
     }
 
-    /// Build the scripted engine from a JSON file on disk.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the file cannot be read or its JSON cannot
-    /// be parsed.
     pub fn from_file(path: &std::path::Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
         Self::from_value(&serde_json::from_str(&content)?)
@@ -203,8 +158,6 @@ impl ScriptedEngine {
     }
 }
 
-/// Plausible usage block so scripted messages match the real engine's wire
-/// shape (and exercise summary aggregation).
 fn scripted_usage() -> Value {
     json!({
         "input": 120, "output": 8, "cacheRead": 0, "cacheWrite": 0,
@@ -214,20 +167,10 @@ fn scripted_usage() -> Value {
 }
 
 impl SessionEngine for ScriptedEngine {
-    /// The script's model fixture, when one is scripted (`{"model":
-    /// {"id": ..., "provider": ..., "reasoning": ...}}`): absent (the
-    /// plain harness scripts), no model is reported — the TS scripted
-    /// harness reports no resolved model on the session summary
-    /// (`summaryForActiveSession` reads the agent's model, unset in the
-    /// harness), so the roster summary and the CLI `list` table stay
-    /// empty for scripted sessions and the `faux-1` id rides on the
-    /// message rows only.
     fn model_metadata(&self) -> Option<Value> {
         self.model.clone()
     }
 
-    /// The scripted thread goal's state, or the empty state (no goal
-    /// section scripted).
     fn goal_state_value(&self) -> Value {
         self.goal.as_ref().map_or_else(
             || serde_json::to_value(pa_core::goals::empty_goal_state()).unwrap_or(Value::Null),
@@ -235,8 +178,6 @@ impl SessionEngine for ScriptedEngine {
         )
     }
 
-    /// The scripted post-compaction mint: one continuation turn built from
-    /// the goal section (the goal-context row as the injected message).
     fn mint_post_compaction_goal_continuation(&self) -> Option<crate::engine::GoalContinuation> {
         let goal = self.goal.as_ref()?;
         Some(crate::engine::GoalContinuation {
@@ -259,7 +200,6 @@ impl SessionEngine for ScriptedEngine {
                 })),
             },
             goal_update: Some(goal.state.clone()),
-            // The scripted faux mints through no real driver: no guard.
             pending_handle: None,
         })
     }
@@ -275,8 +215,6 @@ impl SessionEngine for ScriptedEngine {
         let scripted = self.responses.get(prompt_index).cloned();
         let text = match &scripted {
             Some(response) => {
-                // The scripted hold honors the cancel probe: a close on a held child
-                // settles at the abort, not at the hold's end.
                 let delay = std::time::Duration::from_millis(Self::response_delay_ms(response));
                 if !abortable_sleep(delay, aborted) {
                     emit(cancelled());
@@ -286,8 +224,6 @@ impl SessionEngine for ScriptedEngine {
             }
             None => format!("echo: {}", request.message),
         };
-        // An injected custom row replaces the accepted user message (the
-        // real engine's injected-prompt contract, mirrored here).
         let accepted_row = match &request.custom_message {
             Some(custom) => custom.clone(),
             None => json!({
@@ -304,8 +240,6 @@ impl SessionEngine for ScriptedEngine {
             emit(cancelled());
             return;
         }
-        // The batched co-delivery rows: one accepted user row per batched
-        // message, in delivery order — images ride after the text.
         let mut batch_rows = Vec::new();
         for row in &request.batch {
             let mut content = vec![json!({ "type": "text", "text": row.text })];
@@ -330,8 +264,6 @@ impl SessionEngine for ScriptedEngine {
                 return;
             }
         }
-        // The fixture's mid-turn goal announcement (the real engine's
-        // `goal_update` path).
         if let Some(goal) = self.goal.as_ref().filter(|goal| goal.emit_update_on_prompt) {
             if !emit(EngineEvent::GoalUpdate {
                 goal: goal.state.clone(),
@@ -356,8 +288,6 @@ impl SessionEngine for ScriptedEngine {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // The real engine's assistant message carries its tool calls as
-        // `toolCall` content blocks (session stats count calls from them).
         let final_message = if scripted_tools.is_empty() {
             json!({"role": "assistant", "content": text, "provider": "scripted", "model": "faux-1", "usage": usage, "timestamp": crate::util::now_ms()})
         } else {
@@ -378,7 +308,6 @@ impl SessionEngine for ScriptedEngine {
             emit(cancelled());
             return;
         }
-        // The scripted tool calls, in the real loop's event order.
         let mut tool_results = Vec::with_capacity(scripted_tools.len());
         for call in scripted_tools {
             let Some(tool_call_id) = call.get("toolCallId").and_then(Value::as_str) else {
@@ -403,9 +332,6 @@ impl SessionEngine for ScriptedEngine {
                 emit(cancelled());
                 return;
             }
-            // A running tool holds the turn for its scripted duration (the
-            // real loop waits on the tool): the roster activity feed ships a
-            // delta while the tool executes, so the gap must outlast it.
             if let Some(delay) = call.get("delayMs").and_then(Value::as_u64) {
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
@@ -437,7 +363,6 @@ impl SessionEngine for ScriptedEngine {
             }
             tool_results.push(result_message);
         }
-        // The loop's terminal frame (`turn_end`).
         if !emit(EngineEvent::TurnEnd {
             message: final_message.clone(),
             tool_results: tool_results.clone(),
@@ -445,7 +370,6 @@ impl SessionEngine for ScriptedEngine {
             emit(cancelled());
             return;
         }
-        // The loop's run-end frame (`agent_end`).
         let mut run_messages = vec![accepted_row];
         run_messages.extend(batch_rows);
         run_messages.push(final_message);
@@ -472,7 +396,6 @@ impl SessionEngine for ScriptedEngine {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc as StdArc;
 
-        // Unscripted side questions echo, like the prompt fallback.
         if self.side_question.responses.is_empty() {
             let answer = format!("echo: {}", request.question);
             if signal.is_aborted() || !sink(&answer) {
@@ -486,7 +409,6 @@ impl SessionEngine for ScriptedEngine {
             .retry
             .clone()
             .unwrap_or(DEFAULT_PROVIDER_RETRY_POLICY);
-        // Every scripted side-question run replays its results from the top.
         let responses = StdArc::new(self.side_question.responses.clone());
         let attempt_index = StdArc::new(AtomicUsize::new(0));
         let sink = StdArc::clone(sink);
@@ -544,8 +466,6 @@ impl SessionEngine for ScriptedEngine {
         _request: CompactionRequest,
         signal: &AbortSignal,
     ) -> CompactionOutcome {
-        // Unscripted compactions produce a deterministic result; scripted
-        // runs consume entries in order, replaying from the top.
         let Some(entry) = (|| {
             let index = self
                 .compaction
@@ -623,8 +543,6 @@ impl SessionEngine for ScriptedEngine {
         _request: BranchSummaryRequest,
         signal: &AbortSignal,
     ) -> BranchSummaryOutcome {
-        // Unscripted branch summaries produce a deterministic result;
-        // scripted runs consume entries in order and replay from the top.
         let Some(entry) = (|| {
             let index = self
                 .branch_summary
@@ -691,13 +609,10 @@ impl SessionEngine for ScriptedEngine {
         _branch_entries: Vec<pa_types::session::FileEntry>,
         _goal_reload: pa_core::session_engine::goal_driver::GoalBranchReload,
     ) -> Result<()> {
-        // The scripted harness engine carries no durable model context.
         Ok(())
     }
 }
 
-/// Scripted side-question turn statuses ride the assistant message's stop
-/// reason; text blocks carry the (partial) answer.
 fn scripted_side_question_turn(
     entry: &Value,
     sink: &SideQuestionSink,
@@ -732,8 +647,6 @@ fn scripted_side_question_turn(
     };
     let text = ScriptedEngine::response_text(entry);
     if let Some(error) = entry.get("error").and_then(Value::as_str) {
-        // Scripted provider failure with structured classification, so the
-        // shared retry policy sees the same details a real provider records.
         let kind = entry.get("kind").and_then(Value::as_str);
         let status = entry.get("status").and_then(Value::as_u64);
         let retry_after_ms = entry.get("retryAfterMs").and_then(Value::as_u64);
@@ -751,7 +664,6 @@ fn scripted_side_question_turn(
         }]);
         return message;
     }
-    // Stream the partial answer, then wait the scripted delay abortably.
     if signal.is_aborted() || !sink(&text) {
         set_text(&mut message, &text);
         message.stop_reason = StopReason::Aborted;
@@ -776,8 +688,6 @@ fn scripted_side_question_turn(
     message
 }
 
-/// Sleep `delay` in slices, stopping early when `aborted` turns true.
-/// Returns `false` when the wait ended aborted.
 fn abortable_sleep(delay: std::time::Duration, aborted: &dyn Fn() -> bool) -> bool {
     let mut remaining = delay;
     while !remaining.is_zero() {

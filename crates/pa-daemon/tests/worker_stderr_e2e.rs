@@ -1,7 +1,3 @@
-//! Per-worker stderr capture e2e: a worker's stderr lands in its per-worker
-//! log, a never-ready worker reports the captured stderr tail in the create
-//! failure, and the spawn-time prune bounds retained logs (never-ready via
-//! a `TMPDIR` pointing at a plain file - the real bind path failing).
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -53,8 +49,6 @@ impl DaemonBuilder {
         self
     }
 
-    // The timeout panic path cannot wait on the child; the test process
-    // exits immediately afterwards, reaping it.
     #[allow(clippy::zombie_processes)]
     fn spawn(mut self, socket: &Path) -> Daemon {
         let child = self.command.spawn().expect("spawn pa-daemon supervisor");
@@ -139,7 +133,6 @@ impl Client {
     }
 }
 
-/// The answered id is the same id that names the worker's stderr log.
 fn create_session(client: &mut Client, request_id: &str, config: &Value) -> String {
     client.send_command(request_id, &json!({ "type": "create", "config": config }));
     let created = client.read_response(request_id);
@@ -177,8 +170,6 @@ fn worker_stderr_lands_in_the_per_worker_log_and_prunes_retention() {
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(agent_dir.join("logs")).expect("logs dir");
-    // Retention pressure: more leftover logs than the daemon keeps, each
-    // older than anything this run writes.
     for index in 0..70 {
         let path = agent_dir
             .join("logs")
@@ -187,8 +178,6 @@ fn worker_stderr_lands_in_the_per_worker_log_and_prunes_retention() {
         let mtime = filetime::FileTime::from_unix_time(i64::from(index), 0);
         filetime::set_file_mtime(&path, mtime).expect("set mtime");
     }
-    // PA_DAEMON_DEBUG makes the real worker narrate its boot on stderr
-    // (accepted connection, auth ok): the capture's observable content.
     let _daemon = DaemonBuilder::new(&socket, &agent_dir)
         .env("PA_DAEMON_DEBUG", "1")
         .spawn(&socket);
@@ -212,8 +201,6 @@ fn worker_stderr_lands_in_the_per_worker_log_and_prunes_retention() {
         "the worker's stderr output is in its per-worker log: {contents}"
     );
 
-    // The fresh log rides inside the prune-protection window (never a
-    // prune target while its launch could still be settling).
     let remaining = worker_stderr_logs(&agent_dir);
     assert!(remaining.len() <= 65, "retention is bounded: {remaining:?}");
     assert!(remaining.contains(&format!("worker-{session_id}.stderr.log")));
@@ -235,16 +222,10 @@ fn never_ready_worker_failure_carries_the_captured_stderr_tail() {
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // TMPDIR pointing at a plain file makes the worker's socket dir
-    // un-creatable (ENOTDIR, even for root), so the worker dies at its
-    // socket-path preparation with the failure on stderr; the supervisor's
-    // explicit endpoints boot untouched.
     let tmpdir_file = dir.path().join("not-a-directory");
     std::fs::write(&tmpdir_file, "the worker's socket dir would live here\n")
         .expect("write tmpdir file");
 
-    // A short probe budget turns the dead worker into the not-ready
-    // failure in seconds instead of the default launch window.
     let _daemon = DaemonBuilder::new(&socket, &agent_dir)
         .env("PA_DAEMON_WORKER_CONNECT_TIMEOUT_MS", "2000")
         .env("TMPDIR", &tmpdir_file)

@@ -1,25 +1,11 @@
-//! Shell selection for the bash tool and the kernel's `bash()`. Unix:
-//! explicit path, `/bin/bash`, `which bash`, `sh`. Windows: Git Bash from
-//! the canonical install dirs, then `where bash.exe` (System32 candidates
-//! demoted to last — the WSL launcher), never PATH for the kernel shell.
-
 use std::path::Path;
 
-/// Shell program plus the fixed argument list used to run a command string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellConfig {
     pub shell: String,
     pub args: Vec<String>,
 }
 
-/// One predicate for every explicit `shellPath` consumer (the user-bash
-/// [`get_shell_config`] and the kernel [`resolve_kernel_bash_shell`]):
-/// the same setting fails the same way everywhere, naming the setting.
-///
-/// # Errors
-///
-/// Error when the path does not exist or (on unix) is not an executable
-/// regular file.
 fn check_custom_shell_path(path: &str) -> anyhow::Result<()> {
     if !Path::new(path).exists() {
         anyhow::bail!("Custom shell path not found: {path} (shellPath setting)");
@@ -36,8 +22,6 @@ fn check_custom_shell_path(path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve the shell to run commands with, honoring an explicit custom path.
-///
 /// # Errors
 ///
 /// Error when the explicit custom shell path fails [`check_custom_shell_path`];
@@ -72,10 +56,7 @@ pub fn get_shell_config(custom_shell_path: Option<&str>) -> anyhow::Result<Shell
     })
 }
 
-/// Windows: the TS order: an explicit path, Git Bash in the canonical
-/// install dirs (`ProgramFiles`), then `where bash.exe` with System32
-/// matches demoted to last (that bash.exe is the WSL launcher).
-///
+// System32 bash.exe is the WSL launcher: demote those matches to last.
 /// # Errors
 ///
 /// Error when the explicit path fails [`check_custom_shell_path`]; the
@@ -127,13 +108,12 @@ fn find_bash_on_path() -> Option<String> {
     (!first.is_empty()).then(|| first.to_string())
 }
 
-/// Windows: `where bash.exe`, every match verified to exist (`where` can
-/// report non-existent paths), System32 candidates demoted to last.
 #[cfg(windows)]
 fn find_bash_on_path() -> Option<String> {
     let mut command = std::process::Command::new("where");
     command.arg("bash.exe");
     crate::platform::process::set_no_window(&mut command);
+    // `where` can report non-existent paths: verify every match.
     let out = command.output().ok()?;
     if !out.status.success() {
         return None;
@@ -150,16 +130,11 @@ fn find_bash_on_path() -> Option<String> {
         .find(|candidate| Path::new(candidate).exists())
 }
 
-/// The TS candidate ordering (`orderWindowsBashCandidates`): System32 matches
-/// (the WSL launcher) move to the end; everything else keeps `where`'s
-/// order.
 #[cfg(windows)]
 fn order_windows_bash_candidates(matches: &[String], system_root: Option<&str>) -> Vec<String> {
     let Some(system_root) = system_root else {
         return matches.to_vec();
     };
-    // `where` prints absolute normal paths; the comparison is the same
-    // case-insensitive `<SystemRoot>\` prefix the TS helper applies.
     let prefix = format!("{system_root}\\").to_lowercase();
     let is_under_system_root = |candidate: &String| candidate.to_lowercase().starts_with(&prefix);
     let (other, system): (Vec<String>, Vec<String>) = matches
@@ -177,9 +152,6 @@ fn bash_config(shell: &str) -> ShellConfig {
     }
 }
 
-/// The Git Bash install dirs searched on Windows, from the `ProgramFiles`
-/// environment (TS `getShellConfig` win32 order). The kernel-shell
-/// resolution does NOT use these - see [`resolve_kernel_bash_shell`].
 #[cfg(windows)]
 fn windows_git_bash_search_paths() -> Vec<String> {
     let mut paths = Vec::new();
@@ -192,9 +164,6 @@ fn windows_git_bash_search_paths() -> Vec<String> {
     paths
 }
 
-/// Absolute default shell for the kernel's `bash()` when no `shellPath` is
-/// configured: POSIX uses `/bin/bash` else `/bin/sh`. `None` when no shell
-/// resolves (kernel startup must not fail; `bash()` raises its teaching error).
 #[cfg(unix)]
 #[must_use]
 pub fn default_kernel_bash_shell() -> Option<String> {
@@ -205,12 +174,9 @@ pub fn default_kernel_bash_shell() -> Option<String> {
     }
 }
 
-/// Windows default: the canonical Git Bash install paths only, never PATH
-/// (TS `resolveKernelBashShell` win32): a repo-controlled PATH must not
-/// pick the kernel shell, and hardcoded candidates avoid ambient attacker-
-/// influenceable `ProgramFiles` input. `None`: `bash()` raises its teaching error.
 #[cfg(windows)]
 #[must_use]
+// Windows default: canonical Git Bash install paths only, never PATH (a repo-controlled PATH must not pick the kernel shell).
 pub fn default_kernel_bash_shell() -> Option<String> {
     const WINDOWS_GIT_BASH_PATHS: [&str; 2] = [
         r"C:\Program Files\Git\bin\bash.exe",
@@ -228,12 +194,6 @@ pub fn default_kernel_bash_shell() -> Option<String> {
     None
 }
 
-/// Resolve the absolute shell for the kernel's `bash()` from an explicit
-/// `shellPath`, validated here so a bad setting fails session creation
-/// once instead of every kernel `bash()` call: a trimmed non-empty
-/// explicit path must be absolute and pass [`check_custom_shell_path`];
-/// anything else falls back to [`default_kernel_bash_shell`].
-///
 /// # Errors
 ///
 /// Error naming the path and the `shellPath` setting when the explicit
@@ -282,9 +242,6 @@ mod windows_tests {
         assert_eq!(order_windows_bash_candidates(&candidates, None), candidates);
     }
 
-    /// An explicit path is validated (it must exist) and wins over the
-    /// hardcoded Git Bash candidates; without one the resolution is the
-    /// platform default.
     #[test]
     fn kernel_shell_prefers_explicit_then_hardcoded_git_bash() {
         let dir = tempfile::tempdir().unwrap();
@@ -307,8 +264,6 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A rejected explicit shell: the error names the path and the
-    /// `shellPath` setting, whatever the validation failure was.
     #[test]
     fn explicit_shell_paths_are_validated() {
         for path in ["relative/bash", "/no/such/shell"] {

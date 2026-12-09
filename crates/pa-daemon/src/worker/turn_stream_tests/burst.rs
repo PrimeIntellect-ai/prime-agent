@@ -1,10 +1,5 @@
-//! The provider-burst coalescing family: the per-tick update
-//! coalescing and the settle-frame flush.
 use super::*;
 
-/// One scripted turn that streams `deltas` partial-message updates and
-/// settles with one final assistant message. `spacing_ms` paces the
-/// deltas so the flusher tick can interleave.
 struct BurstStreamEngine {
     deltas: usize,
     spacing_ms: u64,
@@ -114,13 +109,9 @@ fn texts_at(events: &[Value], positions: &[usize]) -> Vec<String> {
         .collect()
 }
 
-/// A provider that outruns the flush tick still broadcasts at most one
-/// parked update per tick — never one wire frame per delta.
 #[tokio::test]
 async fn a_provider_burst_broadcasts_one_coalesced_update_per_tick_not_per_delta() {
     const DELTAS: usize = 120;
-    // 1ms spacing: the burst spans ~120ms, so the 50ms flusher tick
-    // flushes at most a handful of mid-burst snapshots.
     let engine = Arc::new(BurstStreamEngine {
         deltas: DELTAS,
         spacing_ms: 1,
@@ -256,7 +247,6 @@ async fn the_last_parked_update_carries_the_final_content() {
     assert_eq!(events[end]["message"]["content"][0]["text"], json!(text));
 }
 
-/// The client sees the full message without a tick wait and nothing lands out of order.
 #[tokio::test]
 async fn an_instant_burst_flushes_the_final_snapshot_with_its_settle_frame() {
     const DELTAS: usize = 200;

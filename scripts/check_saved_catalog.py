@@ -73,7 +73,7 @@ def normalize(rows, root):
         path = Path(row['path'])
         assert path.parent == root / 'agent/sessions', 'row escaped owned fixture directory'
         value = {field: row[field] for field in FIELDS}
-        value['path'] = path.name  # Only the isolated per-binary root differs.
+        value['path'] = path.name
         normalized.append(value)
     ids = [row['id'] for row in normalized]
     assert len(set(ids)) == len(ids), 'duplicate catalog rows'
@@ -113,7 +113,6 @@ class RawSocket:
 class CatalogClient(Client):
     def __init__(self, path, process):
         super().__init__(path, process)
-        # Preserve exact bytes after the separately recorded actual daemon hello.
         self.received, self.sent = [], []
         self.reader = RawReader(self.reader, self.received)
         self.sock = RawSocket(self.sock, self.sent)
@@ -160,8 +159,6 @@ def validate_query(call, root, expected, *, ordered=False, remaining=None, curso
             assert frame.get('type') == 'session_list_progress', frame
             assert 0 <= frame['loaded'] <= frame['total'], frame
             progress.append(frame)
-    # The daemon may drop progress/item frames under backpressure. Final rows are
-    # authoritative; streamed rows must be unique, correct members of that final.
     streamed = normalize(items, root)
     assert streamed and progress, 'no catalog stream observed'
     by_id = {row['id']: row for row in rows}

@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Real-pty e2e for the exit contract across every route that returns the pane
-//! to the shell (the operator's kitty-mode leak: the terminal was still in kitty
-//! keyboard mode at the shell prompt). A route passes only when the kitty-mode
-//! stack is empty and a synthetic up arrow echoes back clean.
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -28,29 +21,12 @@ use serde_json::{json, Value};
 
 const KITTY_FLAGS_PUSH: &[u8] = b"\x1b[>7u";
 const KITTY_FLAGS_POP: &[u8] = b"\x1b[<u";
-/// The alternate-screen leave: the boundary a mode-counting relay
-/// discards keyboard-protocol writes across (writes before it, made
-/// while the pane's alt screen is up, never land on the relay's
-/// stack).
 const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
-/// The exit-tail stale-level drain (pa-tui `enhanced_keys`'s
-/// `STALE_LEVEL_DRAIN`): the bare pops the exit writes AFTER the last
-/// alt-screen leave. A mode-counting relay (herdr's pane emulator
-/// re-encodes pane input from its own count of the push/pop pairs in
-/// the pane output and never resets the count on foreground-program
-/// exit) discards the pair's writes made inside the alt screen, so
-/// only the post-leave drain lands — and the leftover level it clears
-/// would otherwise turn every later Ctrl+C/Ctrl+D in the pane's shell
-/// into a dead kitty CSI-u keypress.
 const EXIT_POP_DRAIN: usize = 3;
-/// The probe's capability query.
 const KITTY_QUERY: &[u8] = b"\x1b[?u";
-/// The harness's answer: flags `1|2|4`, then primary device attributes.
 const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
 const MODIFY_OTHER_KEYS_RESET: &[u8] = b"\x1b[>4;0m";
 const BRACKETED_PASTE_OFF: &[u8] = b"\x1b[?2004l";
-/// The kitty CSI-u form of the Up arrow press — what an armed terminal
-/// sends; the shell-echo symptom rides exactly these bytes.
 const UP_PRESS_KITTY: &[u8] = b"\x1b[1;1:1A";
 const UP_PRESS_LEGACY: &[u8] = b"\x1b[A";
 
@@ -88,23 +64,16 @@ impl Route {
         }
     }
 
-    /// The exit gesture the harness drives (the special routes own theirs in their stage lists).
     fn exit_keys(self) -> &'static [u8] {
         match self {
-            // app.exit (ctrl+d) is the parity exit; suspend/resume exits the same way.
             Route::CtrlD | Route::SuspendResume => b"\x04",
             Route::SlashExit => b"/exit\r",
-            // The double Ctrl+C inside the hint window: the loop-driven exit; the
-            // force-quit route arms the watchdog with the same pair.
             Route::CtrlCTwice | Route::ForceQuit => b"\x03\x03",
-            // The agents view, the chat handoff, and the config selector close on Esc.
             Route::HandoffViewExit | Route::ViewChatExit | Route::ConfigSelector => b"\x1b",
-            // The replay, panic, and late-answer routes self-terminate.
             _ => b"",
         }
     }
 
-    /// The exit code a clean route ends with (the panic route dies on the unwind: 101).
     fn expect_exit_code(self) -> Option<i32> {
         match self {
             Route::ReplayPanic => None,
@@ -113,8 +82,6 @@ impl Route {
     }
 }
 
-/// The child half: re-executed with the route env, it runs the REAL surface
-/// like the CLI composition (a plain `cargo test` run passes trivially).
 #[test]
 fn kitty_exit_child_mode() {
     let (Ok(route), Ok(socket)) = (
@@ -132,8 +99,6 @@ fn every_exit_route_restores_the_kitty_mode() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    // The known-terminal axis is the workhorse: the flags arm with no query.
-    // The short-lived surfaces also need it: their life can end inside the probe window.
     let only = std::env::var("PA_KITTY_ONLY_ROUTE").ok();
     for route in [
         Route::CtrlD,
@@ -154,15 +119,12 @@ fn every_exit_route_restores_the_kitty_mode() {
         }
         run_route(route, true);
     }
-    // The probed axis covers the query->answer->push flow once, and the
-    // late-answer route pins the release standdown.
     if only.is_none() {
         run_route(Route::CtrlD, false);
         run_route(Route::LateAnswer, false);
     }
 }
 
-/// One stage of a route's drive: wait for a needle or write a payload.
 #[derive(Clone)]
 enum Stage {
     Wait(&'static [u8], &'static str),
@@ -175,8 +137,6 @@ impl Stage {
     }
 }
 
-/// The stage list per route, from spawn to exit. The late-answer route
-/// answers only after the exit's pop; the force-quit route stalls the drain.
 fn route_stages(route: Route, known_terminal: bool) -> Vec<Stage> {
     let arm: Vec<Stage> = if known_terminal {
         vec![Stage::wait(KITTY_FLAGS_PUSH, "the kitty flags push")]
@@ -198,14 +158,8 @@ fn route_stages(route: Route, known_terminal: bool) -> Vec<Stage> {
             s.push(Stage::Write(route.exit_keys()));
             s
         }
-        Route::ForceQuit => {
-            // The watchdog is the exit: the stalled drain starves the progress
-            // feed until the watchdog fires its own restore.
-            mount(b"row 1598")
-        }
+        Route::ForceQuit => mount(b"row 1598"),
         Route::LateAnswer => {
-            // No answer at the arm: the probe stays in flight, and the answer
-            // lands only after the exit began (asserts the standdown, not a pop).
             vec![
                 Stage::wait(KITTY_QUERY, "the kitty capability query"),
                 Stage::wait(b"row 0", "the surface mounted"),
@@ -222,16 +176,12 @@ fn route_stages(route: Route, known_terminal: bool) -> Vec<Stage> {
             s
         }
         Route::ViewChatExit => {
-            // The CLI composition's flow: view opens, Enter opens the chat, Esc ends the app.
             let mut s = mount(b"Search sessions");
             s.push(Stage::Write(b"\r"));
             s.push(Stage::wait(b"row 0", "the opened chat mounted"));
             s.push(Stage::Write(b"\x04"));
             s
         }
-        // The suspend/resume cycle: Ctrl+Z hands the pane to the shell (the pop
-        // lands at the suspend), SIGCONT takes it back, and the exit's pop must
-        // still leave the stack empty. The harness signals the child's group.
         Route::SuspendResume => {
             let mut s = mount(b"row 0");
             s.push(Stage::Write(b"\x04"));
@@ -246,31 +196,24 @@ fn route_stages(route: Route, known_terminal: bool) -> Vec<Stage> {
     }
 }
 
-/// One pty run of one route, asserting the whole exit contract.
 fn run_route(route: Route, known_terminal: bool) {
     let mut harness = RouteHarness::start(route, known_terminal);
     let stages = route_stages(route, known_terminal);
 
-    // The force-quit route stalls its own reads between the pair and the exit window.
     for (index, stage) in stages.iter().enumerate() {
         match *stage {
             Stage::Wait(needle, what) => {
                 harness.wait_from_start(needle, what);
                 if route == Route::SuspendResume && index == 1 {
-                    // The mount landed: Ctrl+Z stops the process group, SIGCONT
-                    // resumes it, and the next stage's key exits.
                     harness.drive_suspend_cycle();
                 }
                 let last = index == stages.len() - 1;
                 if last && route == Route::ForceQuit {
-                    // The pair lands inside the hint window; the reads then stop so
-                    // the watchdog fires its own restore.
                     harness.write(b"\x03");
                     std::thread::sleep(Duration::from_millis(400));
                     harness.write(b"\x03");
                     std::thread::sleep(Duration::from_millis(2_500));
                 } else if last && route == Route::CtrlCTwice {
-                    // Two presses inside the hint window read as one gesture: split them.
                     harness.write(b"\x03");
                     std::thread::sleep(Duration::from_millis(400));
                     harness.write(b"\x03");
@@ -286,17 +229,13 @@ fn run_route(route: Route, known_terminal: bool) {
         }
     }
     if route == Route::LateAnswer {
-        // Give the probe thread its standdown window before the child can exit.
         std::thread::sleep(Duration::from_millis(400));
     }
 
-    // The restore bytes must be on the stream by the time the process is gone.
     let code = harness.wait_child_exit(Duration::from_secs(30));
     harness.drain_until_quiet(10);
     let stream = harness.output();
 
-    // The late-answer route pins the standdown: the answer must not push the
-    // flags onto the shell.
     if route == Route::LateAnswer {
         assert!(
             !contains(&stream, KITTY_FLAGS_PUSH),
@@ -306,8 +245,6 @@ fn run_route(route: Route, known_terminal: bool) {
         harness.finish();
         return;
     }
-    // The force-quit route's structural proof: the watchdog's restore ran ON
-    // TOP of the exit's own teardown (a clean exit leaves exactly once).
     if route == Route::ForceQuit {
         let leaves = stream
             .windows(b"\x1b[?1049l".len())
@@ -319,7 +256,6 @@ fn run_route(route: Route, known_terminal: bool) {
             route.name(),
         );
     }
-    // The shadow emulator's kitty-mode stack: every push is popped.
     if std::env::var_os("PA_KITTY_DEBUG_DUMP").is_some() {
         eprintln!("== {} stream len {} ==", route.name(), stream.len());
         for (label, needle) in [
@@ -354,7 +290,6 @@ fn run_route(route: Route, known_terminal: bool) {
         "{}: the stream's last kitty-mode write is a push at {last_push} after the last pop at {last_pop} — the exit left CSI-u reporting armed",
         route.name(),
     );
-    // The modifyOtherKeys reset and bracketed-paste disable land after the last push.
     for (needle, what) in [
         (MODIFY_OTHER_KEYS_RESET, "the modifyOtherKeys reset"),
         (BRACKETED_PASTE_OFF, "the bracketed-paste disable"),
@@ -422,13 +357,6 @@ fn run_route(route: Route, known_terminal: bool) {
     // LAST alt-screen leave must cover the drain depth. A
     // mode-counting relay (herdr's pane emulator re-encodes pane input
     // from its own count of the push/pop pairs in the pane output and
-    // never resets the count on foreground-program exit) discards the
-    // pair's writes that land while the pane's alt screen is up — so
-    // the teardown's own pop, written inside the alt screen, never
-    // lands on the relay, and only post-leave pops (clamped no-ops at
-    // spec depth zero) repair the leftover level that would otherwise
-    // turn every later Ctrl+C/Ctrl+D in the pane's shell into a dead
-    // kitty CSI-u keypress.
     let last_leave = find_subsequence_last(&stream, ALT_SCREEN_LEAVE)
         .unwrap_or_else(|| panic!("{}: the alt-screen leave never landed", route.name()));
     let mut pops_after_leave = 0usize;
@@ -442,8 +370,6 @@ fn run_route(route: Route, known_terminal: bool) {
         "{}: the exit wrote {pops_after_leave} pops after the last alt-screen leave — the stale-level drain never ran past the leave",
         route.name(),
     );
-    // The exit code (the panic route dies on the unwind; everything
-    // else ends clean).
     match route.expect_exit_code() {
         Some(expected) => assert_eq!(
             code,
@@ -465,8 +391,6 @@ fn run_route(route: Route, known_terminal: bool) {
         return;
     }
 
-    // (2) The synthetic up arrow at the shell: the shadow emulator sends the
-    // legacy form (write the armed form too, so the echo assertion has teeth).
     let echo_mark = harness.mark();
     harness.write(UP_PRESS_LEGACY);
     harness.drain_until_quiet(6);
@@ -481,7 +405,6 @@ fn run_route(route: Route, known_terminal: bool) {
         "{}: the cooked tty did not echo the up arrow — the pane handed to the shell is not cooked",
         route.name(),
     );
-    // The armed-form injection around the dead child: the only bytes back are the echo.
     let arm_mark = harness.mark();
     harness.write(UP_PRESS_KITTY);
     harness.drain_until_quiet(6);
@@ -495,7 +418,6 @@ fn run_route(route: Route, known_terminal: bool) {
     harness.finish();
 }
 
-/// The pty harnesses serialize: raw ptys and process-group signals flake on shared CPUs.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct RouteHarness {
@@ -505,7 +427,6 @@ struct RouteHarness {
 }
 
 impl RouteHarness {
-    /// Enough rows to fill the pty so the exit flush stalls and the watchdog is the exit.
     const FORCE_QUIT_SEED_MESSAGES: usize = 1_600;
 
     fn start(route: Route, known_terminal: bool) -> RouteHarness {
@@ -531,7 +452,6 @@ impl RouteHarness {
         .expect("open pty");
 
         let child = spawn_child(route, &socket, &pty.slave, known_terminal);
-        // The socket outlives this fn: the child needs it (the tree dies with the child).
         std::mem::forget(dir);
         RouteHarness {
             child,
@@ -592,12 +512,7 @@ impl RouteHarness {
         }
     }
 
-    /// One Ctrl+Z/SIGCONT cycle (TS `handleCtrlZ`) in the harness shape. The
-    /// child's process group is ORPHANED, so the kernel DISCARDS job-control
-    /// stop signals (POSIX); the teardown and resume land back-to-back either way.
     fn drive_suspend_cycle(&mut self) {
-        // The passthrough lands the pop and the re-push back-to-back; both
-        // halves wait from the ONE mark taken before the key.
         let mark = self.mark();
         self.write(b"\x1a");
         self.master
@@ -620,16 +535,12 @@ impl Drop for RouteHarness {
     }
 }
 
-/// The shadow kitty-terminal decode: track the keyboard-mode stack over the
-/// child's whole byte stream (every `CSI > flags u` pushes, every `CSI < u`
-/// pops). The leak is exactly a positive depth after the exit.
 fn kitty_stack_depth(stream: &[u8]) -> i32 {
     let mut depth = 0i32;
     let mut at = 0;
     while let Some(hit) = find_subsequence_from(stream, at, b"\x1b[") {
         let rest = &stream[hit..];
         if rest.starts_with(b"\x1b[>") {
-            // A push (the modifyOtherKeys set/reset `>4;Nm` is not a stack entry).
             if let Some(push) = kitty_push_flags(rest) {
                 let _ = push;
                 depth += 1;
@@ -644,10 +555,8 @@ fn kitty_stack_depth(stream: &[u8]) -> i32 {
     depth
 }
 
-/// `CSI > flags [;mode] u` pushes the stack; the modifyOtherKeys `>4;...m`
-/// is not one (the parse requires `u` to close the body).
 fn kitty_push_flags(rest: &[u8]) -> Option<&[u8]> {
-    let mut at = 3; // after `ESC[>`
+    let mut at = 3;
     while at < rest.len() && (rest[at].is_ascii_digit() || rest[at] == b';') {
         at += 1;
     }
@@ -687,7 +596,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     find_subsequence_from(haystack, 0, needle).is_some()
 }
 
-/// Non-blocking reader over the pty master, collecting the child's whole byte stream.
 struct PtyReader {
     file: std::fs::File,
     output: Vec<u8>,
@@ -707,7 +615,6 @@ impl PtyReader {
         self.output.len()
     }
 
-    /// One non-blocking read; `Ok(0)` when nothing was pending (the caller waits).
     fn try_read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         self.file.read(buffer)
     }
@@ -750,8 +657,6 @@ impl PtyReader {
     }
 }
 
-/// A child of this very binary, re-executed in child mode with the pty slave
-/// as its CONTROLLING terminal (setsid + TIOCSCTTY).
 fn spawn_child(route: Route, socket: &Path, slave: &OwnedFd, known_terminal: bool) -> Child {
     fn claim_controlling_tty(fd: i32) -> std::io::Result<()> {
         nix::unistd::setsid()?;
@@ -778,8 +683,6 @@ fn spawn_child(route: Route, socket: &Path, slave: &OwnedFd, known_terminal: boo
         .stdout(slave_as_stdio(slave))
         .stderr(slave_as_stdio(slave));
     if known_terminal {
-        // A terminal the capability table names directly: the flags arm with no
-        // query (transport-detection markers go too — the harness's pty IS the terminal).
         command
             .env("KITTY_WINDOW_ID", "42")
             .env("TERM", "xterm-256color")

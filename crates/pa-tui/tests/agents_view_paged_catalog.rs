@@ -1,6 +1,3 @@
-//! The paged saved catalog: the first fetch asks for one page, the list says how many older
-//! sessions are not loaded yet, scrolling to the end loads the next page, and a search walks the
-//! rest of the store so the oldest session is still found.
 #![cfg(unix)]
 
 mod support;
@@ -17,8 +14,6 @@ use support::{read_line, respond, view_options, write_json};
 
 const FILES: usize = 600;
 
-/// Serve one view connection: `list_saved_sessions` answers the newest-first slice its
-/// `cursor`/`limit` select (the mock's cursor is the slice start).
 fn serve(listener: &UnixListener, saved_requests: &Mutex<Vec<Value>>) {
     let (stream, _) = listener.accept().expect("accept view connection");
     stream
@@ -78,7 +73,6 @@ fn serve(listener: &UnixListener, saved_requests: &Mutex<Vec<Value>>) {
     }
 }
 
-/// Row `index` 0 is the oldest session; its name is the search target.
 fn saved_row(index: usize) -> Value {
     let name = if index == 0 {
         "oldest drill".to_string()

@@ -76,8 +76,6 @@ fn outcome_row_shape_matches_ts() {
     assert_eq!(wire["customType"], "compaction_outcome");
 }
 
-/// The row lands in the entry chain and on the live loop context, a rebuild
-/// keeps it, and the LLM conversion drops it — the model never sees the disclosure.
 #[tokio::test]
 async fn record_appends_row_to_entries_and_live_context_but_not_llm_input() {
     let tmp = tempfile::tempdir().unwrap();
@@ -90,7 +88,6 @@ async fn record_appends_row_to_entries_and_live_context_but_not_llm_input() {
         )
         .await
         .unwrap();
-    // The entry chain owns the row (context rebuilds read it).
     let entries = session.entries().await;
     let outcome_entries: Vec<_> = entries
         .iter()
@@ -135,8 +132,6 @@ async fn record_appends_row_to_entries_and_live_context_but_not_llm_input() {
     assert!(convert_to_llm(std::slice::from_ref(&SessionAgentMessage::Custom(row))).is_empty());
 }
 
-/// The disclosure survives a failed disk write: the entry chain keeps
-/// the row in memory, so a rebuild never drops it.
 #[tokio::test]
 async fn record_survives_a_failed_disk_write() {
     let tmp = tempfile::tempdir().unwrap();
@@ -146,8 +141,6 @@ async fn record_survives_a_failed_disk_write() {
     manager.append_message(seeded_assistant()).unwrap();
     let file = manager.get_session_file().unwrap().to_path_buf();
     assert!(file.exists(), "the session file materialized");
-    // Replace the session file with a directory at the same path: every
-    // disk write path fails, even for root.
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
     let session = scripted_session_over(manager).await;
@@ -180,8 +173,6 @@ async fn record_survives_a_failed_disk_write() {
     );
 }
 
-/// The subscriber arm never fails the run for a write error: the session
-/// retains the row and the error only logs.
 #[tokio::test]
 async fn message_end_persist_failure_retains_the_row_and_swallows() {
     let tmp = tempfile::tempdir().unwrap();
@@ -359,8 +350,6 @@ fn seed_local_memory(dir: &std::path::Path, id: &str, title: &str) {
 const APPLIED_PLAN: &str = r#"{"summary":"note it","rationale":"repeated","expectedOutcome":"recall","edits":[{"action":"create","kind":"memory","id":"m1","title":"Tactic","content":"Use tactic A"}]}"#;
 const EMPTY_PLAN: &str = r#"{"summary":"bench","edits":[]}"#;
 
-/// A persisted session over two seeded rows, with the live loop context
-/// built the way the resume path builds it (one rebuild).
 async fn refine_test_session() -> (AgentSession, tempfile::TempDir) {
     refine_test_session_with(Arc::new(ScriptedProvider::new(test_model())), Vec::new()).await
 }
@@ -582,8 +571,6 @@ async fn daemon_shaped_local_refinement_writes_the_sessions_own_harness_store() 
     );
 }
 
-/// The pre-change mechanism, verbatim: the full active-context rebuild
-/// plus the shared-shape conversion.
 async fn full_rebuild_reference(session: &AgentSession) -> Vec<AgentMessage> {
     let persistence = session.shared_persistence();
     let manager = persistence.lock().await;
@@ -672,8 +659,6 @@ async fn refine_with_an_empty_plan_pushes_only_the_outcome_row() {
     );
 }
 
-/// The planning call bills the session: its usage lands on a durable row
-/// whether or not the plan edits anything.
 #[tokio::test]
 async fn refine_records_the_planning_call_usage() {
     let (session, _tmp) = refine_test_session().await;
@@ -719,8 +704,6 @@ async fn refine_records_the_planning_call_usage() {
 
 #[tokio::test]
 async fn sequential_refines_push_exactly_their_own_rows() {
-    // The second run must select exactly its own rows (by id), never
-    // the first run's.
     let (session, _tmp) = refine_test_session().await;
     let first = r#"{"summary":"one","edits":[{"action":"create","kind":"memory","id":"m1","title":"A","content":"a"}]}"#;
     let second = r#"{"summary":"two","edits":[{"action":"create","kind":"memory","id":"m2","title":"B","content":"b"}]}"#;
@@ -761,18 +744,10 @@ async fn sequential_refines_push_exactly_their_own_rows() {
     );
 }
 
-/// A plan whose one edit creates a factory entry (a stored state-machine
-/// workflow spec): valid shape, so only the opt-in gate decides it.
 const FACTORY_PLAN: &str = r#"{"summary":"sweep","edits":[{"action":"create","kind":"factory","id":"sweep","title":"Factory","content":"Sweep review.","arguments":{"machine":{"states":[{"id":"collect","entry":true,"subagent":"worker"}],"transitions":[]}}}]}"#;
 
 #[tokio::test]
 async fn refine_factory_edits_follow_the_agent_dir_opt_in_setting() {
-    // The host /refine flow reads `factory.enabled` live from the session's
-    // agent dir on every run — the same settings.json the kernel-side
-    // factory gate reads — so a refinement cannot author factories the
-    // user has not opted into. Without a wired agent dir (or with the
-    // setting off), the factory create refuses with the one exact
-    // disabled message; opted in, the same proposal applies.
     let (mut session, tmp) = refine_test_session().await;
     let refused = session
         .refine_with_refiner(
@@ -788,7 +763,6 @@ async fn refine_factory_edits_follow_the_agent_dir_opt_in_setting() {
         refused.applied_edits[0].error.as_deref(),
         Some(crate::refinement::FACTORY_DISABLED_MESSAGE)
     );
-    // The user opts in: the next run of the same proposal applies.
     let agent_dir = tmp.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -813,8 +787,6 @@ async fn refine_factory_edits_follow_the_agent_dir_opt_in_setting() {
 #[tokio::test]
 async fn refine_keeps_the_retry_drop_instead_of_resurrecting_the_error_row() {
     let (session, _tmp) = refine_test_session().await;
-    // The retry arm's sanctioned live/durable divergence: the failed turn's
-    // error assistant row is durable, then dropped from the live context.
     {
         let persistence = session.shared_persistence();
         let mut manager = persistence.lock().await;
@@ -847,8 +819,6 @@ async fn refine_keeps_the_retry_drop_instead_of_resurrecting_the_error_row() {
         )
         .await
         .unwrap();
-    // The push preserves the live list: the dropped error row stays
-    // out of the live context.
     let live = session.agent().state().await.messages;
     assert_eq!(live.len(), 4);
     assert!(
@@ -859,8 +829,6 @@ async fn refine_keeps_the_retry_drop_instead_of_resurrecting_the_error_row() {
         custom_types(&live[live.len() - 2..]),
         vec!["refinement_outcome", "refinement_notice"]
     );
-    // The deliberate divergence: the full rebuild WOULD resurrect the
-    // row (the pre-change mechanism's behavior).
     let reference = full_rebuild_reference(&session).await;
     assert_eq!(reference.len(), 5);
     assert!(

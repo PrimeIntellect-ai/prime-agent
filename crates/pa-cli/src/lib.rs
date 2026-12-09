@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design.
-// too_many_lines: style gate only (the harness fns are intentionally linear).
-// Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,11 +7,6 @@
     clippy::cast_precision_loss
 )]
 
-//! pa-cli: the `prime-agent` binary. The argument surface, command routing,
-//! help output, and validation are faithful ports of the TypeScript product.
-
-// Internal ported modules are crate-private: the only public API is the
-// runtime boundary below (see crates/pa-cli/README.md).
 pub(crate) mod args;
 pub(crate) mod client_settings;
 pub(crate) mod client_traces;
@@ -54,8 +46,6 @@ pub(crate) mod subscription_login;
 pub(crate) mod telemetry_notice;
 pub(crate) mod traces_login;
 
-/// The runtime boundary: everything a mode-runner crate implements to plug
-/// into the `prime-agent` binary, plus the entry point that drives it.
 pub use mode::{AppMode, MissingSubsystem, RunOptions, Runtime, UnavailableRuntime};
 pub(crate) mod piped_stdin;
 pub(crate) mod print_auto_retry;
@@ -70,14 +60,10 @@ pub mod update_flow;
 pub mod util_time;
 pub use print_runtime::PrintRuntime;
 
-/// Daemon wiring shared by the interactive runtime and the integration
-/// tests: spawn/probe the supervisor on a socket, and map `--daemon-socket`.
 pub use interactive_mode::{
     ensure_daemon_running, ensure_daemon_running_with, resolve_socket_path,
 };
 
-/// Entry point shared by the binary and the integration tests. Returns the
-/// process exit code.
 pub fn main_with_runtime(args: &[String], runtime: &dyn mode::Runtime) -> i32 {
     match main_impl(args, runtime) {
         Ok(code) => code,
@@ -91,8 +77,6 @@ pub fn main_with_runtime(args: &[String], runtime: &dyn mode::Runtime) -> i32 {
 fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String> {
     use std::io::IsTerminal;
 
-    // Telemetry reports the version `--version` prints: the beta channel
-    // restamps only the packaged manifest, never the compiled-in version.
     pa_telemetry::set_version(crate::config::version());
     pa_daemon::protocol::configure_app_version(crate::config::version())
         .map_err(|error| error.to_string())?;
@@ -112,8 +96,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         return run_runtime_bootstrap();
     }
 
-    // Public command routing: help requests, removed commands, management
-    // commands, and the model/session rewrites.
     let public_command = public_command::handle_public_command(args);
     if public_command.handled {
         return Ok(public_command.exit_code.unwrap_or(0));
@@ -170,8 +152,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     crate::config::require_agent_dir()?;
 
     if parsed.export.is_some() {
-        // The TS product only reaches the export subsystem through the `session
-        // export <file> [output]` rewrite (a standalone `--export` exits above).
         return session_export::run(&parsed, &crate::config::get_agent_dir());
     }
 
@@ -185,11 +165,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         );
     }
 
-    // Daemon worker processes start with the worker role env var set: route
-    // straight into the worker runtime. The binary entry keeps the worker
-    // handshake env only for the supervisor-spawned `worker` subcommand (it
-    // strips an inherited one from every other invocation), so the routing
-    // reads that subcommand alone.
     let is_worker_process =
         std::env::var(pa_daemon::worker::WORKER_ROLE_ENV).unwrap_or_default() == "1";
     if is_worker_process && args.first().map(String::as_str) == Some("worker") {
@@ -247,8 +222,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     }
 
     let agent_dir = crate::config::get_agent_dir();
-    // Telemetry opt-in resolution: env override, then settings; the
-    // runtime config only carries the disabled case.
     let telemetry_disabled = crate::mode::telemetry_disabled(
         &pa_core::settings::SettingsManager::create(&cwd, &agent_dir),
     );
@@ -257,14 +230,9 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         .as_deref()
         .map(crate::config::expand_tilde_path)
         .or_else(crate::config::get_session_dir_env_override)
-        // sessionDir resolution: the cwd-scoped settings manager is
-        // consulted after the flag and env overrides, before the default.
         .or_else(|| pa_core::settings::SettingsManager::create(&cwd, &agent_dir).get_session_dir());
 
     let mut cli_messages = parsed.messages.clone();
-    // Startup branches read piped stdin for every mode but the protocol ones
-    // (rpc/acp/daemon keep stdin, a2a serves HTTP); the idle window keeps a
-    // silent pipe from hanging.
     let stdin_content = if matches!(
         app_mode,
         AppMode::Rpc | AppMode::Acp | AppMode::A2a | AppMode::Daemon
@@ -277,8 +245,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
                 .as_deref(),
         ))
     };
-    // `@file` arguments expand into text and image attachments for the initial
-    // prompt; the file blocks ride every mode's first message.
     let (file_text, initial_images) = if parsed.file_args.is_empty() {
         (None, Vec::new())
     } else {
@@ -339,8 +305,6 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     }
 }
 
-/// Prepare the kernel runtime at install time: resolve or bootstrap the kernel
-/// Python and print its path. Failures print the error and exit 1.
 fn run_runtime_bootstrap() -> Result<i32, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -368,8 +332,6 @@ fn run_runtime_bootstrap() -> Result<i32, String> {
     }
 }
 
-/// Run the daemon session-worker runtime (the process the supervisor spawns
-/// for each live session).
 fn run_worker_mode() -> Result<i32, String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -381,8 +343,6 @@ fn run_worker_mode() -> Result<i32, String> {
     }
 }
 
-/// Format an io error the way Node.js prints it for the same syscall, so the
-/// `Error: Cannot use cwd <dir>: <message>` text matches the TS product.
 fn node_style_error(error: &std::io::Error, syscall: &str, from: &str, to: &str) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => {

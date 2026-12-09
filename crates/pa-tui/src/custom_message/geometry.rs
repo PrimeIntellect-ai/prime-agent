@@ -1,4 +1,3 @@
-//! Count custom rows using the same headers and body geometry as rendering.
 use super::{AgentMessageRow, CustomPanelRow, ShellCompletionRow};
 use crate::branch::{branch_block_count, branch_markdown_count};
 use crate::chat::Detail;

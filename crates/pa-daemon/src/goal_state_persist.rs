@@ -1,7 +1,3 @@
-//! Durable thread-goal state: the read half of the `thread_goal_state`
-//! persistence contract. The worker's session file is the one durable
-//! store; the engine's in-memory branch is fresh on every build, so a
-//! recovery rebuild rehydrates from the file's latest entry.
 use pa_core::goals::{
     is_persisted_goal_state, normalize_goal_state, GoalState, GOAL_STATE_CUSTOM_TYPE,
 };
@@ -11,10 +7,6 @@ use std::path::Path;
 
 use crate::session_store::SessionFile;
 
-/// The standalone goal reader (the TS `_loadPersistedGoalState`
-/// reference): the window's snapshot goal, else the full reader's
-/// active-branch scan. In production this reader has no caller - it stays
-/// compiled as the differential oracle's reference so it cannot bit-rot.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn persisted_goal_state(path: Option<&Path>) -> Option<GoalState> {
     let path = path?;
@@ -24,8 +16,6 @@ pub(crate) fn persisted_goal_state(path: Option<&Path>) -> Option<GoalState> {
     goal_state_in_session_file(&SessionFile::open(path).ok()?)
 }
 
-/// The newest valid goal state along a loaded store's ACTIVE branch: the
-/// same scan `SessionFile`'s loaded rows answer, so callers share one read.
 pub(crate) fn goal_state_in_session_file(store: &SessionFile) -> Option<GoalState> {
     store
         .branch()
@@ -34,9 +24,6 @@ pub(crate) fn goal_state_in_session_file(store: &SessionFile) -> Option<GoalStat
         .find_map(|entry| goal_state_from_raw(&entry.type_, &entry.fields))
 }
 
-/// The same scan over a moved branch's entries (a tree navigation that
-/// lands before the first build re-seeds the session onto that branch;
-/// the branch's own latest goal entry wins, faithful branch semantics).
 pub(crate) fn goal_state_in_branch(entries: &[FileEntry]) -> Option<GoalState> {
     entries.iter().rev().find_map(|entry| match entry {
         FileEntry::Custom { payload, .. } => {
@@ -49,9 +36,6 @@ pub(crate) fn goal_state_in_branch(entries: &[FileEntry]) -> Option<GoalState> {
     })
 }
 
-/// Parse one persisted entry (raw store shape: `customType`/`data` fields)
-/// into the normalized goal state, validating like the TS
-/// `isPersistedGoalState` guard before parsing.
 fn goal_state_from_raw(type_: &str, fields: &Value) -> Option<GoalState> {
     if type_ != "custom" {
         return None;
@@ -173,11 +157,9 @@ mod tests {
             persisted_goal_state(Some(&dir.path().join("gone.jsonl"))),
             None
         );
-        // A file without a valid session header is not a session.
         let junk = dir.path().join("junk.jsonl");
         std::fs::write(&junk, "not json\\n").unwrap();
         assert_eq!(persisted_goal_state(Some(&junk)), None);
-        // An empty-but-valid session carries no goal entry.
         let empty = dir.path().join("empty.jsonl");
         std::fs::write(
             &empty,
@@ -210,8 +192,6 @@ mod tests {
                     "timestamp": "2026-01-01T00:00:00.000Z",
                     "cwd": "/tmp",
                 }),
-                // Missing the numeric counter fields: not a persisted goal
-                // state (TS `isPersistedGoalState` rejects it).
                 json!({
                     "type": "custom",
                     "id": "g1",
@@ -229,9 +209,6 @@ mod tests {
         assert_eq!(persisted_goal_state(Some(&path)), None);
     }
 
-    /// Parity fixture: a real `thread_goal_state` row captured from the TS
-    /// binary's session file (the f18 battery run, 2026-09-19) parses and
-    /// rehydrates through the Rust reader unchanged.
     #[test]
     fn captured_ts_row_rehydrates_unchanged() {
         let ts_row = json!({
@@ -276,13 +253,11 @@ mod tests {
             goal_state_in_branch(&entries),
             persisted_goal_state(Some(&path)),
         );
-        // A cleared session (idle row) rehydrates the empty state.
         let cleared = goal_state_in_branch(&[custom_goal_entry(
             serde_json::to_value(empty_goal_state()).unwrap(),
         )]);
         assert!(cleared.is_some());
         assert_eq!(cleared.expect("cleared state").status, GoalStatus::Idle);
-        // The header does not parse as a goal state.
         let header_only = FileEntry::Header {
             header: SessionHeader {
                 id: "e".to_string(),

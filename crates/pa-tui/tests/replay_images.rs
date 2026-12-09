@@ -1,7 +1,3 @@
-//! Replay-path image rendering: a session file with image blocks renders
-//! the same rows the live path shows (an image-only user prompt shows the
-//! `[image]` placeholder); drives the same fold the `pa-tui-replay`
-//! `--frame` path uses.
 #![warn(clippy::allow_attributes_without_reason)]
 
 use pa_tui::session::{parse_jsonl, JsonlSessionStream, SessionStream};
@@ -45,14 +41,10 @@ fn session_with_image(png: &str, with_text_prompt: bool) -> String {
 #[test]
 fn replayed_image_blocks_render_placeholder_rows() {
     let png = tiny_png_base64();
-    let session = session_with_image(&png, /* with_text_prompt */ false);
-    let rows = frame_text(&session, 100, 30, /* show_images */ true);
+    let session = session_with_image(&png, false);
+    let rows = frame_text(&session, 100, 30, true);
     let flat = rows.join("\n");
-    // Image-only prompt: the `[image]` placeholder (TS conversation
-    // components' user branch).
     assert!(flat.contains("[image]"), "image-only user row: {flat}");
-    // The result's image block: the metadata row below the tool card
-    // (dimensions parsed from the payload).
     assert!(
         flat.contains("\u{2570}\u{2500} [image/png \u{b7} 64\u{d7}32]"),
         "image metadata row: {flat}"
@@ -62,11 +54,9 @@ fn replayed_image_blocks_render_placeholder_rows() {
 #[test]
 fn replayed_images_hidden_setting_swaps_the_placeholder_form() {
     let png = tiny_png_base64();
-    let session = session_with_image(&png, /* with_text_prompt */ true);
-    let rows = frame_text(&session, 100, 30, /* show_images */ false);
+    let session = session_with_image(&png, true);
+    let rows = frame_text(&session, 100, 30, false);
     let flat = rows.join("\n");
-    // Hidden images contribute the `[Image: ...]` text through the output preview, not the metadata
-    // row; TS renders it WITHOUT dimensions (includeImageDimensions: false at both mount sites).
     assert!(flat.contains("[Image: [image/png]]"), "got: {flat}");
     assert!(!flat.contains("\u{2570}\u{2500} [image/png"), "got: {flat}");
 }

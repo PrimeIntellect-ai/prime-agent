@@ -1,8 +1,3 @@
-//! Output rendering for the discovery commands: the daemon table and the
-//! colored action lines. Colors follow chalk's auto-detection: styled
-//! output only when stdout is a terminal and `NO_COLOR` is unset. Piped
-//! output (the differential corpus) is plain.
-
 use super::{DaemonInfo, DaemonStatus};
 
 fn status_name(status: DaemonStatus) -> String {
@@ -14,7 +9,6 @@ fn status_name(status: DaemonStatus) -> String {
     }
 }
 
-/// ANSI wrapper honoring chalk's enable rule (TTY + no `NO_COLOR`).
 fn paint(code: &str, text: &str) -> String {
     if use_color() {
         format!(
@@ -31,7 +25,6 @@ fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout())
 }
 
-/// Chalk's reset code per open code (bold/dim close with 22, colors with 39).
 fn reset_code(code: &str) -> &'static str {
     match code {
         "2" => "22",
@@ -51,8 +44,6 @@ fn dim(text: &str) -> String {
     paint("2", text)
 }
 
-/// The discovered-daemon table: socket, pid, version, status,
-/// sessions, uptime; the default socket is starred with a footnote.
 pub(crate) fn format_daemon_list_table(daemons: &[DaemonInfo]) -> String {
     let headers = ["socket", "pid", "version", "status", "sessions", "uptime"];
     let rows: Vec<[String; 6]> = daemons
@@ -86,7 +77,6 @@ pub(crate) fn format_daemon_list_table(daemons: &[DaemonInfo]) -> String {
                 .unwrap_or(0)
         })
         .collect();
-    // Two spaces between columns.
     let mut lines = vec![headers
         .iter()
         .enumerate()
@@ -110,8 +100,6 @@ pub(crate) fn format_daemon_list_table(daemons: &[DaemonInfo]) -> String {
     }
 }
 
-/// The status cell carries its severity color; the column width math
-/// runs on the visible text, not the escape codes.
 fn color_status(status: DaemonStatus, value: &str) -> String {
     match status {
         DaemonStatus::Current => green(value),
@@ -121,7 +109,6 @@ fn color_status(status: DaemonStatus, value: &str) -> String {
     }
 }
 
-/// Compact uptime: seconds, minutes, hours, days, weeks.
 pub(crate) fn format_uptime(uptime_seconds: Option<u64>) -> String {
     let Some(seconds) = uptime_seconds else {
         return String::new();
@@ -144,7 +131,6 @@ pub(crate) fn format_uptime(uptime_seconds: Option<u64>) -> String {
     format!("{}w", days / 7)
 }
 
-/// Pad to a display width (TS `padEnd`).
 fn pad_end(text: &str, width: usize) -> String {
     let length = text.chars().count();
     if length >= width {
@@ -154,7 +140,6 @@ fn pad_end(text: &str, width: usize) -> String {
     }
 }
 
-/// The reap report: green `reaped` lines then dim `kept` lines.
 pub(crate) fn print_reap_report(reaped: &[(String, String)], skipped: &[(String, String)]) {
     if reaped.is_empty() && skipped.is_empty() {
         println!("No background services found.");
@@ -168,7 +153,6 @@ pub(crate) fn print_reap_report(reaped: &[(String, String)], skipped: &[(String,
     }
 }
 
-/// The shutdown report: green `stopped` lines then red `failed` lines.
 pub(crate) fn print_shutdown_report(stopped: &[(String, String)], failed: &[(String, String)]) {
     if stopped.is_empty() && failed.is_empty() {
         println!("No background services found.");
@@ -214,8 +198,6 @@ mod tests {
             ),
             daemon("/tmp/other.sock", DaemonStatus::Stale, false),
         ]);
-        // Column widths: socket 35 (the starred default path), pid 3,
-        // version 7, status 7, sessions 8, uptime 6; two-space gutters.
         let expected_header = [
             ("socket", 35),
             ("pid", 3),

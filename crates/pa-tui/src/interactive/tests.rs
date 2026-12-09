@@ -1,19 +1,12 @@
-//! The interactive loop's unit battery: the shutdown-recovery constants, the headless settle gate,
-//! and the exit restore contract.
-
 use super::*;
 use std::collections::HashSet;
 
 #[tokio::test]
 async fn headless_error_returns_never_touch_the_terminal() {
-    // A socket that never listens: the headless harness never owned the terminal — the restore is
-    // gated on the terminal ui mode, so a headless error return must not attempt one.
     let socket =
         std::env::temp_dir().join(format!("tui-exit-restore-dead-{}.sock", std::process::id()));
     let mut opts = options(ModelSelection::default());
     opts.socket_path = socket;
-    // The attempts counter is process-global and the unwind-guard test also moves it: this reader
-    // holds the shared state lock across its whole read window.
     let _state = crate::exit_restore::TEST_STATE_LOCK.lock();
     let before = crate::exit_restore::RESTORE_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst);
     let result = run_interactive(
@@ -33,34 +26,25 @@ async fn headless_error_returns_never_touch_the_terminal() {
     );
 }
 
-/// TS #2458's shutdown recovery constants: the announced non-update closing waits the TS
-/// reconnect timeout (60s) on the TS fixed poll (100ms, never doubling) — not the §10.2
-/// resume window or the hiccup loop's doubling backoff.
 #[test]
 fn the_shutdown_recovery_uses_the_ts_window_and_poll() {
     let before = tokio::time::Instant::now();
     let state = ReconnectLoop::start_shutdown();
     let after = tokio::time::Instant::now();
     assert_eq!(state.kind, RecoveryKind::Shutdown);
-    // The window is 60s off the arming instant: the deadline sits inside [before + 60s,
-    // after + 60s] (the arming ran between the two clock reads).
     assert!(
         state.deadline >= before + DAEMON_SHUTDOWN_RECONNECT_WINDOW
             && state.deadline <= after + DAEMON_SHUTDOWN_RECONNECT_WINDOW,
         "the window is TS #2458's 60s reconnect timeout"
     );
     assert_eq!(state.delay, SHUTDOWN_RECONNECT_RETRY);
-    // The first poll is the TS 100ms cadence off the same arming instant, inside the
-    // same two clock reads.
     assert!(
         state.next_attempt >= before + SHUTDOWN_RECONNECT_RETRY
             && state.next_attempt <= after + SHUTDOWN_RECONNECT_RETRY,
         "the first poll is the TS 100ms cadence"
     );
-    // The fixed poll never doubles.
     let state = state.next_attempt();
     assert_eq!(state.delay, SHUTDOWN_RECONNECT_RETRY);
-    // The hiccup loop doubles: 1s -> 2s.
     let lost = ReconnectLoop::start_lost().next_attempt();
     assert_eq!(lost.delay, Duration::from_secs(2));
 }
@@ -138,7 +122,6 @@ fn flush_rows_write_crlf_and_keep_zone_markers() {
         crate::osc133::ZONE_START
     );
     assert_eq!(buffer, expected);
-    // No rows: no output.
     let mut empty = String::new();
     write_flush_rows(&mut empty, &[]);
     assert!(empty.is_empty());
@@ -191,9 +174,6 @@ fn create_config_carries_the_requested_thinking_level() {
     assert_eq!(config["thinking"], "max");
 }
 
-/// The daemon worker stamps the client's mode on the session's telemetry
-/// (TS `executionMode: appMode`): interactive sessions report
-/// `interactive`, never the worker's own `daemon` context.
 #[test]
 fn create_config_names_the_interactive_execution_mode() {
     let config = options(ModelSelection::default()).create_config();
@@ -239,8 +219,6 @@ fn resume_hint_names_a_flushed_session() {
         crate::session_ui::resume_hint_from_stats(&stats),
         Some("Resume this session with: prime-agent --resume s1".to_string())
     );
-    // An unflushed empty session and a missing session file are both unresumable
-    // (TS omits the hint for either).
     assert_eq!(
         crate::session_ui::resume_hint_from_stats(&json!({
             "sessionId": "s1",
@@ -259,15 +237,11 @@ fn resume_hint_names_a_flushed_session() {
     );
 }
 
-/// The headless settle snapshot: `settled()` is exactly the old exit gate (every member clear), and
-/// each member that sticks is named in the bound's failure.
 #[test]
 fn the_headless_settle_names_every_stuck_member() {
-    // Everything clear: settled, no blockers.
     let settled = HeadlessSettle::default();
     assert!(settled.settled(), "the default snapshot is the open gate");
     assert!(settled.blockers().is_empty());
-    // One member at a time: each blocker names exactly its member.
     for stuck in [
         HeadlessSettle {
             pending_inputs: 2,
@@ -329,7 +303,6 @@ fn the_headless_settle_names_every_stuck_member() {
             "each stuck member names exactly one blocker"
         );
     }
-    // The wedge family's member: a latched turn names the turn.
     let wedge = HeadlessSettle {
         turn_active: true,
         ..Default::default()
@@ -339,7 +312,6 @@ fn the_headless_settle_names_every_stuck_member() {
         vec!["a turn still active".to_string()],
         "the exit-gate wedge's failure names its stuck member"
     );
-    // Everything stuck at once: every member is reported.
     let all = HeadlessSettle {
         pending_inputs: 1,
         turn_active: true,

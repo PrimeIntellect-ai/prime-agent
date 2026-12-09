@@ -1,6 +1,3 @@
-//! Enter on a persistent shell row: a shell whose session still exists opens that session with its
-//! Bash panel on the shell; an orphan (its session deleted) opens the Bash list over the orphans.
-
 use super::*;
 use crate::interactive::SessionPanel;
 
@@ -114,7 +111,6 @@ fn enter_on_a_shell_while_the_catalog_loads_opens_nothing() {
     assert_eq!(mode.status_text(), Some(ANCHOR_LOADING_HINT));
 }
 
-/// The first catalog page holds only `newer`; the store has more files after it.
 fn mode_with_a_partial_catalog() -> AgentsViewMode {
     let mut mode = fresh_mode(Vec::new());
     mode.apply_saved_loaded(vec![saved_catalog_row("/x/new.jsonl", "new", "newer")]);
@@ -161,7 +157,6 @@ fn enter_on_a_shell_of_a_session_past_the_loaded_pages_opens_that_session() {
 fn enter_after_a_failed_store_walk_retries_the_walk() {
     let mut mode = mode_with_a_partial_catalog();
     enter_on_shell(&mut mode, "s1");
-    // The continuation fails (the loop's `SavedFailed` arm).
     mode.settle_anchor_wait_on_saved_failure();
     mode.saved_fetch_failed = true;
     assert!(mode.next_saved_fetch().is_none());

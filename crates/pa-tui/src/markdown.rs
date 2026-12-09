@@ -1,8 +1,3 @@
-//! Markdown rendering ported from `packages/tui/src/components/markdown.ts` (the block/inline
-//! subset that appears in agent sessions: headings, paragraphs, fenced code, lists, blockquotes,
-//! hr, and inline emphasis, code, and links). Emits styled `Line`s for ratatui instead of ANSI
-//! strings.
-
 mod geometry;
 pub(crate) use geometry::{markdown_row_count, markdown_row_count_tagged};
 mod inline;
@@ -17,8 +12,6 @@ use crate::{Line, Span};
 use ratatui::style::{Modifier, Style};
 use ratatui::text as rt;
 
-/// Styling hooks resolved from a theme (plus the settings-driven `code_block_indent`; not
-/// `Copy` because of the indent `String`).
 #[derive(Debug, Clone)]
 pub struct MarkdownStyle {
     pub body: Style,
@@ -35,11 +28,7 @@ pub struct MarkdownStyle {
     pub bold: Modifier,
     pub italic: Modifier,
     pub strikethrough: Modifier,
-    /// The fenced-code indent string (`markdown.codeBlockIndent` in settings; default " ").
     pub code_block_indent: String,
-    /// The `syntax*` palette for fenced-code token colors (TS `highlightCode`, cli-highlight
-    /// over the highlight.js grammar). `None` renders every code line uniform in `code_block`
-    /// — the TS no-valid-language fallback, and the quiet thinking theme.
     pub(crate) syntax: Option<SyntaxPalette>,
     pub(crate) link_base_url: Option<url::Url>,
 }
@@ -69,9 +58,6 @@ impl MarkdownStyle {
             quote_border: theme.fg_style(C::MdQuoteBorder),
             hr: theme.fg_style(C::MdHr),
             list_bullet: theme.fg_style(C::MdListBullet),
-            // TS `theme.bold/italic/strikethrough` are chalk; chalk emits its SGR
-            // modifiers in any color terminal (its supports-color level is >= 1
-            // whenever stdout is a TTY), so emphasis carries real modifiers.
             bold: Modifier::BOLD,
             italic: Modifier::ITALIC,
             strikethrough: Modifier::CROSSED_OUT,
@@ -82,14 +68,11 @@ impl MarkdownStyle {
     }
 }
 
-/// Rendered markdown document as styled lines.
 #[must_use]
 pub fn render_markdown(text: &str, width: usize, style: &MarkdownStyle) -> Vec<Line> {
     render_markdown_tagged(text, width, style, "", &mut MarkdownBlockCache::default())
 }
 
-/// Cached render with a style discriminator (see [`MarkdownBlockCache`]): the same raw text
-/// rendered under different styles (the dim thinking block) must not hit the other style's rows.
 pub fn render_markdown_tagged(
     text: &str,
     width: usize,
@@ -106,9 +89,6 @@ pub fn render_markdown_tagged(
     let blocks = parse_blocks(&normalized);
     for (i, block) in blocks.iter().enumerate() {
         let next = blocks.get(i + 1);
-        // A blank source line separates blocks: TS's lexer emits one `space` token per blank
-        // run and `renderToken` pushes one empty row for it; `parse_blocks` skips the blank
-        // source lines, so the row is emitted here, ahead of the block it precedes.
         if block.sep_blank {
             lines.push(Vec::new());
         }
@@ -131,35 +111,19 @@ pub fn render_markdown_tagged(
                 rendered.shrink_to_fit();
                 cache.0.insert(key, rendered);
             }
-            // The final block renders into the caller's buffer: every render path only appends.
             None => render_block(block, next, content_width, style, &mut lines),
         }
     }
     lines
 }
 
-/// The source both the render and the row count parse. Every escape sequence in the text is
-/// dropped (none paints), so backslash decoding cannot reassemble one and every link in the
-/// rows is one the renderer added.
 fn normalize_source(text: &str) -> String {
     crate::ansi::strip_ansi(text).replace('\t', "   ")
 }
 
-/// Per-block render cache (TS `Markdown.blockCache`): a streaming append re-renders only
-/// the changing final block — every earlier block replays its rendered rows by [`BlockKey`]
-/// instead of re-running inline styling, wrapping, and code highlighting. Entries are never
-/// pruned within a message: the cache is shared by the entry's text and thinking renders, so
-/// TS's per-render `nextCache` swap would evict the other block's entries every frame. Size
-/// stays bounded without it — entries are keyed by settled (non-final) blocks, the whole map
-/// drops when the message settles (`view.rs`) or the layout width or render options change,
-/// and the final block is never cached (appended text can reinterpret an open block).
 #[derive(Default)]
 pub struct MarkdownBlockCache(std::collections::HashMap<BlockKey, Vec<Line>>);
 
-/// The cache key: every `render_block` input a streamed append can change — the style discriminator
-/// (the dim thinking block), the width, the parsed block itself, and the following block's
-/// trailing-blank effect. Keying on the parsed `BlockKind` covers each of the block's own render
-/// inputs structurally, so a field added later is covered automatically.
 #[derive(PartialEq, Eq, Hash)]
 struct BlockKey {
     link_base_url: Option<url::Url>,
@@ -167,13 +131,9 @@ struct BlockKey {
     width: usize,
     kind: BlockKind,
     lines: Vec<String>,
-    /// `render_block`'s only reads of the next block: `[blank_after(next, false), blank_after(next,
-    /// true)]`.
     blank_after: [bool; 2],
 }
 
-/// The one cacheability rule shared by render and count (TS `useCache = cacheable && i <
-/// tokens.length - 1`): every block but the last is cacheable; the final one returns `None`.
 fn block_cache_key(
     style_tag: &str,
     blocks: &[Block],
@@ -199,7 +159,6 @@ fn block_cache_key(
     })
 }
 
-/// One list level: its marker type and the items parsed at one indent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ListBlock {
     ordered: bool,
@@ -207,17 +166,13 @@ struct ListBlock {
     items: Vec<ListItem>,
 }
 
-/// One item part, in source order: a text line or a nested list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ListPart {
     Text(String),
-    /// A lazy soft line within nested item text: TS inline newlines resume at column zero.
     LazyText(String),
     List(ListBlock),
 }
 
-/// One list item: its parts in source order (text lines and nested lists
-/// interleaved — marked walks an item's block tokens the same way).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ListItem {
     parts: Vec<ListPart>,
@@ -244,9 +199,7 @@ enum BlockKind {
 #[derive(Debug, Clone)]
 struct Block {
     kind: BlockKind,
-    /// True when a blank line precedes this block (TS emits a `space` token).
     sep_blank: bool,
-    /// Raw lines of the block (for code: literal lines; for others: unwrapped content).
     lines: Vec<String>,
 }
 
@@ -254,9 +207,6 @@ fn parse_blocks(text: &str) -> Vec<Block> {
     parse_blocks_with_starts(text).0
 }
 
-/// Each fenced code block in `text` whose info string's first word is `lang`, read by the block
-/// parse [`render_markdown`] renders with: its source line range (through the blank lines after
-/// it) and its code.
 pub(crate) fn fenced_code_blocks(text: &str, lang: &str) -> Vec<(std::ops::Range<usize>, String)> {
     let (blocks, starts) = parse_blocks_with_starts(&normalize_source(text));
     let line_count = text.lines().count();
@@ -281,7 +231,6 @@ pub(crate) fn fenced_code_blocks(text: &str, lang: &str) -> Vec<(std::ops::Range
         .collect()
 }
 
-/// [`parse_blocks`] with each block's first source line.
 fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
     let src_lines: Vec<&str> = text.lines().collect();
     let mut blocks = Vec::new();
@@ -294,7 +243,6 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
             i += 1;
             continue;
         }
-        // Every branch below parses exactly one block from this line.
         starts.push(i);
         let sep_blank = i > 0
             && src_lines[..i]
@@ -320,7 +268,7 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
                 code.push(src_lines[i].to_string());
                 i += 1;
             }
-            i += 1; // skip closing fence
+            i += 1;
             blocks.push(Block {
                 kind: BlockKind::Code { lang },
                 sep_blank,
@@ -351,9 +299,6 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
             continue;
         }
         if trimmed.starts_with('>') {
-            // One quote block: `>`-prefixed lines plus marked's lazy continuation —
-            // following non-blank lines that do not start another block stay inside
-            // the quote (the blockquote token consumes until a blank line).
             let mut qlines = Vec::new();
             while i < src_lines.len() {
                 let t = src_lines[i].trim();
@@ -401,7 +346,6 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
             });
             continue;
         }
-        // Table (marked's rule: header + delimiter + body rows; after the other block starts).
         if crate::markdown_table::is_table_start(trimmed, src_lines.get(i + 1)) {
             let table = crate::markdown_table::parse_table_block(&src_lines, &mut i);
             blocks.push(Block {
@@ -414,12 +358,7 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
             });
             continue;
         }
-        // Paragraph: consume until blank line or new block marker. TS's marked lexes the whole run
-        // as ONE paragraph token but its inline renderer preserves each soft newline, so the source
-        // lines are kept — each renders as its own row, still one block.
         let mut para_lines = vec![trimmed.to_string()];
-        // The block's last source line keeps its trailing whitespace (probe vs the TS binary: the
-        // compaction summary's last row ends "stream. " with the space inside the styled span).
         let mut last_raw = line;
         i += 1;
         while i < src_lines.len() {
@@ -432,9 +371,6 @@ fn parse_blocks_with_starts(text: &str) -> (Vec<Block>, Vec<usize>) {
             last_raw = l;
             i += 1;
         }
-        // A trailing unescaped backslash is a hard break (marked consumes it with
-        // the newline); the paragraph's last line has no following row, so its
-        // backslash stays literal.
         let hard_break_count = para_lines.len().saturating_sub(1);
         for line in para_lines.iter_mut().take(hard_break_count) {
             let backslashes = line.chars().rev().take_while(|&c| c == '\\').count();
@@ -467,9 +403,6 @@ pub(crate) fn is_hr(t: &str) -> bool {
         && (chars[0] == '-' || chars[0] == '*' || chars[0] == '_')
 }
 
-/// A line that interrupts a paragraph (marked: a new block never continues one) —
-/// the shared stop predicate for paragraph parsing and a blockquote's lazy
-/// continuation.
 fn interrupts_paragraph(t: &str, next: Option<&&str>) -> bool {
     t.starts_with("```")
         || t.starts_with("~~~")
@@ -509,8 +442,6 @@ fn marker_width(t: &str) -> usize {
     }
 }
 
-/// The bullet for one item of a list level (TS `renderList`: the token's start
-/// number plus the item index, so sibling markers' own numbers are ignored).
 fn list_bullet(ordered: bool, start: usize, index: usize) -> String {
     if ordered {
         format!("{}. ", start + index)
@@ -519,15 +450,10 @@ fn list_bullet(ordered: bool, start: usize, index: usize) -> String {
     }
 }
 
-/// One list level's row geometry: the column its rows indent to (the level's own
-/// indent plus the accumulated `indent + "  "` frames of its ancestors, TS
-/// `renderList`), and the indent its children's rows inherit from that frame.
 fn list_level_geometry(depth: usize, outer: usize) -> (usize, usize) {
     (outer + 2 * depth, outer + 2 * depth + 2)
 }
 
-/// One item line's wrap budget: the first line shares its row with the level
-/// indent and the bullet; later lines carry `indent + "  "`.
 fn list_line_budget(
     width: usize,
     indent_len: usize,
@@ -548,14 +474,6 @@ struct ListNesting {
     depth: usize,
 }
 
-/// Parse one list level (marked's list rule): marker lines of the level's own
-/// type start items (a marker line indented between the level indent and the
-/// current item's content column is absorbed as a sibling — marked renumbers
-/// by index), blank lines stay internal (marked's loose list), indented
-/// non-marker lines continue the current item as their own lines, and a marker
-/// line at or past the content column opens a nested level. Anything else ends
-/// the level; a trailing run of blanks is left for the gap before the next
-/// block.
 fn parse_list_level(
     src_lines: &[&str],
     i: &mut usize,
@@ -567,9 +485,6 @@ fn parse_list_level(
 ) -> ListBlock {
     let ListNesting { indent, depth } = nesting;
     let mut items = vec![first];
-    // The column the current item's content starts at: a line indented to it is
-    // the item's continuation or a nested list; a marker line between the level
-    // indent and it is absorbed as a sibling (marked renumbers by index).
     let mut content_col = first_content_col;
     let mut pending_blank: Option<usize> = None;
     while *i < src_lines.len() {
@@ -584,9 +499,6 @@ fn parse_list_level(
         if let Some((child_ordered, child_start)) = list_marker(t) {
             let marker_w = marker_width(t);
             if line_indent >= content_col {
-                // Keep untrusted message content from building an unbounded recursive tree.
-                // Beyond this level the source marker stays literal; count, paint and Drop
-                // therefore share the same bounded tree without losing the item text.
                 if depth >= 64 {
                     items
                         .last_mut()
@@ -678,10 +590,6 @@ fn highlighter(lang: &str) -> Option<fn(&str, &SyntaxPalette) -> Vec<Line>> {
     }
 }
 
-/// The block's highlighted lines (TS `theme.highlightCode(text, lang)`: one highlight.js
-/// pass over the whole block, so multi-line strings carry across lines; the fallback paths —
-/// no palette, an unsupported language, or no language — render `None` so the caller keeps
-/// the uniform `mdCodeBlock` rows).
 fn highlighted_code_lines(
     block: &Block,
     lang: Option<&str>,
@@ -690,15 +598,11 @@ fn highlighted_code_lines(
     let palette = style.syntax.as_ref()?;
     let highlight = lang.and_then(highlighter)?;
     if block.lines.is_empty() {
-        // An empty block renders through the uniform empty-row path.
         return None;
     }
     Some(highlight(&block.lines.join("\n"), palette))
 }
 
-/// The block's unwrapped rows (TS `renderCodeBlock`): the indent outside
-/// each highlighted or uniform code line; an empty block is one indented
-/// empty row. Paint wraps these rows and the count measures the same rows.
 fn code_rows(block: &Block, lang: Option<&str>, style: &MarkdownStyle) -> Vec<Line> {
     let indent = style.code_block_indent.as_str();
     let lines = highlighted_code_lines(block, lang, style).unwrap_or_else(|| {
@@ -721,28 +625,14 @@ fn code_rows(block: &Block, lang: Option<&str>, style: &MarkdownStyle) -> Vec<Li
         .collect()
 }
 
-/// Heading spans: inline-rendered, tapered to the heading color with
-/// the link affordance kept — an underlined label stays underlined and
-/// the URL bracket keeps its dim `link_url` slot, tracked by origin
-/// (the inline pass reports the bracket indices). A code or body span
-/// that merely renders in the `link_url` style (a theme whose colors
-/// collide) tapers to the heading color like any other span. Shared by
-/// the paint path and the row count, so a wrapped heading counts
-/// exactly what it paints.
 fn heading_spans(text: &str, depth: usize, style: &MarkdownStyle) -> Vec<Span> {
     let (mut spans, url_slots, code_slots) = inline::render_inline_tracked(text, style);
-    // TS heading styleFn: h1 bold+underline, h2/h3 bold, h4 bold+italic, h5/h6 italic,
-    // all over the heading color. The heading modifiers close around an inline-code
-    // span and a link's URL bracket — both keep their own colors (tracked by origin);
-    // an underlined link label keeps the underline affordance.
     let taper = style.heading.add_modifier(match depth {
         1 => Modifier::BOLD | Modifier::UNDERLINED,
         2 | 3 => Modifier::BOLD,
         4 => Modifier::BOLD | Modifier::ITALIC,
         _ => Modifier::ITALIC,
     });
-    // The slot indices arrive ascending, so one cursor walks them in
-    // step with the span iteration — a link-heavy heading stays linear.
     let mut url_slot = 0;
     let mut code_slot = 0;
     for (i, s) in spans.iter_mut().enumerate() {
@@ -781,8 +671,6 @@ fn render_block(
             }
         }
         BlockKind::Paragraph => {
-            // Each soft-break line renders and wraps on its own (TS's paragraph token
-            // carries the newlines through the width pass).
             for text in &block.lines {
                 let spans = inline::render_inline_tracked(text, style).0;
                 wrap_spans(&spans, width, out);
@@ -792,14 +680,6 @@ fn render_block(
             }
         }
         BlockKind::Code { lang } => {
-            // TS `renderCodeBlock`: no borders in the chat markdown - the
-            // block is `codeBlockIndent` (settings-driven, default "  ")
-            // outside the styled code line, each source line rendered with
-            // the codeBlock style. The theme's `codeBlockBorder` hook exists
-            // in the TS MarkdownTheme too and is unused by the renderer on
-            // both sides. TS `renderBlock` then wraps every code row
-            // (wrapTextWithAnsi), so a continuation row starts at column 0
-            // with no re-added indent.
             for row in code_rows(block, lang.as_deref(), style) {
                 wrap_spans(&row, width, out);
             }
@@ -814,10 +694,6 @@ fn render_block(
             }
         }
         BlockKind::Quote => {
-            // TS renders the whole quote content in the quote color and italic
-            // (its quoteStyle re-applies after every inline reset); inline-code
-            // spans and link URL brackets keep their own colors, and emphasis
-            // modifiers ride on top.
             for line in &block.lines {
                 let (spans, url_slots, code_slots) = inline::render_inline_tracked(line, style);
                 let mut quote_spans: Vec<Span> = Vec::new();
@@ -835,7 +711,6 @@ fn render_block(
             }
         }
         BlockKind::Hr => {
-            // TS hr: `"─".repeat(Math.min(width, 80))`.
             let bar: String = "─".repeat(width.min(80));
             out.push(vec![Span::styled(bar, style.hr)]);
         }
@@ -848,17 +723,12 @@ fn render_block(
     }
 }
 
-/// One wrap token: a run of spaces, or a word run whose pieces may cross span
-/// boundaries — TS `splitIntoTokensWithAnsi` never splits a word at an ANSI
-/// boundary, so a styled span's trailing punctuation stays glued to the word.
 #[derive(Debug)]
 pub(super) enum WrapToken {
     Gap(String, Style),
     Word(Vec<(String, Style)>),
 }
 
-/// Split styled spans into wrap tokens: words and space runs, with words that
-/// touch across a span boundary glued into one token.
 #[must_use]
 pub(super) fn tokenize_spans(spans: &[Span]) -> Vec<WrapToken> {
     let mut tokens: Vec<WrapToken> = Vec::new();
@@ -884,19 +754,6 @@ pub(super) fn tokenize_spans(spans: &[Span]) -> Vec<WrapToken> {
     tokens
 }
 
-/// Place one piece of a glued word unit, breaking overlong pieces across rows;
-/// escape sequences copy through atomically at zero width (OSC 8 sequences must
-/// never split mid-sequence).
-///
-/// The remaining width is tracked arithmetically: measured once (the caller's
-/// `w`), decremented by each row's emitted width, with `rest` sliced — never
-/// re-measured per row (an unbroken token longer than the wrap width would
-/// otherwise wrap in `O(token_len * rows)` time). For content whose per-char
-/// widths sum to its grapheme width — every printable-ASCII/escape/tab token,
-/// the catastrophic class — the arithmetic is exact; a row split inside a
-/// multi-char grapheme cluster is the one non-additive case, so a tentative
-/// exit is confirmed against one true measure before the leftover is pushed
-/// (the correctness backstop, never the hot path).
 fn push_word_piece(
     text: &str,
     style: Style,
@@ -911,8 +768,6 @@ fn push_word_piece(
             if str_width(rest) + *col <= width {
                 break;
             }
-            // A non-additive cluster split drifted the arithmetic: re-sync from the
-            // true measure and keep breaking.
             rest_width = str_width(rest);
         }
         let mut take = String::new();
@@ -934,18 +789,15 @@ fn push_word_piece(
             taken += c.len_utf8();
         }
         if take.is_empty() {
-            // The piece cannot start on this row: open a fresh row and retry
-            // it (a glued word never overflows its row; the count path
-            // shares this break).
             if *col > 0 {
-                out.finish_row(/*trim*/ false);
+                out.finish_row(false);
                 *col = 0;
                 continue;
             }
             break;
         }
         out.push(&take, style);
-        out.finish_row(/*trim*/ false);
+        out.finish_row(false);
         *col = 0;
         rest = &rest[taken..];
         rest_width -= tw;
@@ -961,8 +813,6 @@ fn push_word(tokens: &mut Vec<WrapToken>, text: String, style: Style) {
     }
 }
 
-/// Wrap styled spans to `width`. Words break at whitespace; leading spaces are
-/// dropped after a wrap break. Adjacent same-style output pieces merge.
 pub fn wrap_spans(spans: &[Span], width: usize, out: &mut Vec<Line>) {
     wrap_spans_into(spans, width, &mut geometry::WrapOutput::render(out));
 }
@@ -978,17 +828,15 @@ fn wrap_spans_into(spans: &[Span], width: usize, out: &mut geometry::WrapOutput<
         for span in spans {
             out.push(&span.content, span.style);
         }
-        out.finish_row(/*trim*/ false);
+        out.finish_row(false);
         return;
     }
-    // TS `wrapSingleLine` returns a fitting line UNCHANGED (`visibleLength
-    // <= width`), so its spacing never re-tokenizes.
     let joined_width: usize = spans.iter().map(|s| str_width(&s.content)).sum();
     if joined_width <= width {
         for span in spans {
             out.push(&span.content, span.style);
         }
-        out.finish_row(/*trim*/ false);
+        out.finish_row(false);
         return;
     }
     let tokens = tokenize_spans(spans);
@@ -998,13 +846,9 @@ fn wrap_spans_into(spans: &[Span], width: usize, out: &mut geometry::WrapOutput<
     while i < tokens.len() {
         match &tokens[i] {
             WrapToken::Word(pieces) => {
-                // The glued unit wraps as one word: it moves to the next row
-                // together, never splitting at a span boundary.
                 let w: usize = pieces.iter().map(|(t, _)| str_width(t)).sum();
                 if col + w > width && out.has_content {
-                    // A wrapped row never carries its trailing gap: TS wrapTextWithAnsi drops the
-                    // boundary space, so the styled content ends at the last word.
-                    out.finish_row(/*trim*/ true);
+                    out.finish_row(true);
                     col = 0;
                 }
                 for (piece, style) in pieces {
@@ -1014,11 +858,8 @@ fn wrap_spans_into(spans: &[Span], width: usize, out: &mut geometry::WrapOutput<
             WrapToken::Gap(text, style) => {
                 let w = str_width(text);
                 if col + w > width && out.has_content {
-                    // A wrapped row never carries its trailing gap: TS wrapTextWithAnsi drops the
-                    // boundary space, so the styled content ends at the last word.
-                    out.finish_row(/*trim*/ true);
+                    out.finish_row(true);
                     col = 0;
-                    // drop leading whitespace at the new line start
                     if text.trim().is_empty() {
                         i += 1;
                         continue;
@@ -1029,12 +870,9 @@ fn wrap_spans_into(spans: &[Span], width: usize, out: &mut geometry::WrapOutput<
         }
         i += 1;
     }
-    out.finish_row(/*trim*/ false);
+    out.finish_row(false);
 }
 
-/// The row count of one list level — the same geometry [`render_list_level`]
-/// paints (level indent, bullet widths, budgets), counted without collecting
-/// rows. An item with no lines still renders its bare bullet row.
 fn list_row_count(
     list: &ListBlock,
     depth: usize,
@@ -1070,10 +908,6 @@ fn list_row_count(
     count
 }
 
-/// Render one list level (TS `renderList`): every item line beyond the first
-/// prefixes with `indent + "  "` (each nesting level accumulates one frame), the
-/// item's first line carries the level's bullet, wrapped rows keep the
-/// bullet-width continuation indent, and empty items render the bare bullet.
 fn render_list_level(
     list: &ListBlock,
     depth: usize,
@@ -1088,9 +922,6 @@ fn render_list_level(
         let bullet = list_bullet(list.ordered, list.start, index);
         let bullet_width = str_width(&bullet);
         let mut item_rows: Vec<Line> = Vec::new();
-        // The item's parts walk in source order; the first part carries the
-        // level's bullet (a nested list renders into the same rows before any
-        // later text lines, matching marked's token order).
         let mut first_part = true;
         for part in &item.parts {
             match part {
@@ -1159,13 +990,8 @@ fn wrap_quote(spans: &[Span], width: usize, style: &MarkdownStyle, out: &mut Vec
     }
 }
 
-/// Convert our Line type to ratatui text for rendering. Every painted line passes here, so
-/// no escape sequence or control character reaches a cell: ratatui counts their bytes as
-/// visible cells while the terminal executes them (OSC 8 links are re-emitted by the paint
-/// backend from the frame's link ranges).
 #[must_use]
 pub fn to_ratatui_line(line: &Line) -> rt::Line<'static> {
-    // TS `applyLineResets` normalizes every painted line right before the differential paint.
     let spans: Vec<rt::Span<'static>> = line
         .iter()
         .map(|s| rt::Span::styled(crate::width::normalize_terminal_output(&s.content), s.style))

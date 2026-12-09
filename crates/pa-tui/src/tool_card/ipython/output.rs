@@ -1,13 +1,9 @@
-//! Expanded cell output; painting and counting share the same output decisions.
-
 use super::{
     add_wrapped, is_agent_message_receipt, is_edit_confirmation, normalize_error_details,
     str_width, summarize_error_details, IpythonDetails, IpythonError, Line, RowOutput, Span, Theme,
     ThemeColor, ToolCallCard, Value, OUTPUT_INDENT,
 };
 
-/// `splitTraceback`: the lines before the traceback opener are ordinary
-/// output; the rest is the traceback proper.
 fn split_traceback(text: &str, error_name: Option<&str>) -> Option<(String, String)> {
     let normalized = normalize_error_details(text);
     if normalized.trim().is_empty() {
@@ -30,8 +26,6 @@ fn split_traceback(text: &str, error_name: Option<&str>) -> Option<(String, Stri
     Some((output, traceback))
 }
 
-/// The error summary line for a cell that failed without a traceback (TS
-/// `formatIpythonErrorSummary`).
 fn format_ipython_error_summary(error: &IpythonError) -> String {
     let normalized_value = normalize_error_details(&error.evalue);
     if normalized_value.trim().is_empty() {
@@ -48,7 +42,6 @@ fn format_ipython_error_summary(error: &IpythonError) -> String {
     }
 }
 
-/// The expanded output rows (TS `renderOutput`).
 pub(super) fn render_output(
     card: &ToolCallCard,
     details: &IpythonDetails,
@@ -201,8 +194,6 @@ pub(super) fn render_output(
         );
     }
 
-    // Background output rides the structured fields only (the fallback
-    // text above already carries it).
     let background_output = if has_structured_output {
         details
             .background_output
@@ -320,8 +311,6 @@ enum OutputLabel {
     Err,
 }
 
-/// One output section: `out` lines in toolOutput, `err` lines muted
-/// (stderr and tracebacks), the first line marked `\u{203a}`.
 fn render_output_text(
     lines: &mut RowOutput,
     text: &str,
@@ -345,7 +334,6 @@ fn render_output_text(
         } else {
             vec![Span::raw(OUTPUT_INDENT)]
         };
-        // Blank rows render one styled space (TS `theme.fg(color, line || " ")`).
         let body = vec![Span::styled(
             if line.is_empty() { " " } else { line }.to_string(),
             style,

@@ -37,7 +37,6 @@ fn suspended_queue_renders_resume_hint_even_when_lanes_are_empty() {
         "got: {text}"
     );
 
-    // Unbound followUp key must never advertise a disabled default shortcut.
     let unbound = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", None, 100);
     assert_eq!(unbound.len(), 2);
     let unbound_text: String = unbound[1].iter().map(|s| s.content.as_str()).collect();
@@ -52,8 +51,6 @@ fn suspended_queue_renders_resume_hint_even_when_lanes_are_empty() {
     );
 }
 
-/// A picked-up prompt leaves its lane at delivery (RES-1306): while its turn prepares the strip is
-/// the only place it is visible — the "Starting" row, never with the browse hint.
 #[test]
 fn a_preparing_turn_renders_the_starting_row_alone() {
     let queue = QueuedMessages {
@@ -71,7 +68,6 @@ fn a_preparing_turn_renders_the_starting_row_alone() {
     assert_eq!(text.trim(), "Starting: queued before compaction");
 }
 
-/// The "Starting" row renders above the parked lanes; the hint follows the parked lanes as before.
 #[test]
 fn the_starting_row_renders_above_the_parked_lanes() {
     let queue = QueuedMessages {
@@ -92,7 +88,6 @@ fn the_starting_row_renders_above_the_parked_lanes() {
     assert!(crate::ansi::line_to_ansi(&rows[3]).contains("to browse and edit queued messages"));
 }
 
-/// The strip drops the "Starting" row the moment the projection no longer reports a preparing turn.
 #[test]
 fn the_starting_row_drops_with_the_projection() {
     let rows = render_queue(
@@ -200,8 +195,6 @@ fn long_previews_truncate_with_ellipsis() {
     let rows = render_queue(&theme(), &queue, "alt+up", 30);
     assert_eq!(rows.len(), 3);
     let text: String = rows[1].iter().map(|span| span.content.as_str()).collect();
-    // The row pads to the width like TS (a trailing pad column follows the
-    // ellipsis), so the check strips the pad.
     assert!(
         text.trim_end().ends_with("..."),
         "truncated with ellipsis: {text}"
@@ -238,7 +231,6 @@ fn labeled_internal_prompts_keep_their_own_label() {
         format_queued_message_preview("run tests", FOLLOW_UP_LABEL),
         "Follow-up: run tests"
     );
-    // Internal prompts never render as preview rows (the condensation tests own it).
 }
 
 #[test]
@@ -410,9 +402,6 @@ fn keys() -> QueueBrowseKeys {
     }
 }
 
-/// The browse walks only the user-typed items: the agent message between them stays in the
-/// condensed row, the selection keeps the real lane indices the mutations send, and the header
-/// numbers the item among the lane's user rows (the strip's visible rows).
 #[test]
 fn browse_walks_only_the_user_typed_items() {
     let queue = QueuedMessages {
@@ -459,8 +448,6 @@ fn browse_walks_only_the_user_typed_items() {
     assert!(!selection.is_browsing());
 }
 
-/// A reorder exchanges the user item with the adjacent user item of its lane; the internal item
-/// between them keeps its position.
 #[test]
 fn reorder_targets_the_adjacent_user_item() {
     let mut queue = QueuedMessages {
@@ -520,9 +507,7 @@ fn browse_stashes_the_draft_once_and_reset_returns_it() {
     let mut selection = QueueSelection::default();
     selection.browse(&queue(), "draft one", QueueBrowseDirection::Older);
     assert!(selection.has_draft());
-    // A deeper browse ignores the editor text: the stash keeps the draft the browse left.
     selection.browse(&queue(), "", QueueBrowseDirection::Older);
-    // Walking back to the draft restores the stashed draft and clears the stash.
     selection.browse(&queue(), "", QueueBrowseDirection::Newer);
     let restored = selection.browse(&queue(), "", QueueBrowseDirection::Newer);
     assert_eq!(restored.as_deref(), Some("draft one"));
@@ -546,7 +531,6 @@ fn refresh_keeps_a_matching_selection_and_drops_a_stale_one() {
         None
     );
     assert_eq!(selection.selected().map(|item| item.index), Some(0));
-    // A moved item (queue changed) drops the selection and returns the stashed draft.
     let changed = QueuedMessages {
         steering: vec!["turn right".to_string()],
         follow_ups: vec!["edited".to_string()],
@@ -623,8 +607,6 @@ fn mirror_lane_move_swaps_within_the_lane_only() {
     );
 }
 
-/// A reorder through the local mirror keeps the typed provenance on the item it marks, so the
-/// folded row never misclassifies before the daemon's action update lands.
 #[test]
 fn mirror_lane_move_rides_the_marked_indices() {
     let mut queue = QueuedMessages {
@@ -679,9 +661,6 @@ fn browse_header_quotes_lane_index_and_keys() {
     );
 }
 
-/// The queue-fold bug (operator 2026-09-25): many child exits parked behind one busy turn rendered
-/// as that many user-like rows. The wire-typed provenance folds them into the counted row — one row
-/// however many notices queue, with the human previews untouched.
 #[test]
 fn child_status_notices_condense_by_wire_provenance() {
     let queue = QueuedMessages {
@@ -723,8 +702,6 @@ fn child_status_notices_condense_by_wire_provenance() {
     );
 }
 
-/// A marked steering-lane notice folds too (the daemon may park the notice
-/// behind the steering lane's delivery window).
 #[test]
 fn a_steering_lane_notice_condenses_too() {
     let queue = QueuedMessages {
@@ -760,8 +737,6 @@ fn a_steering_lane_notice_condenses_too() {
     assert_eq!(texts[2].trim(), "1 child status notice queued");
 }
 
-/// The spoof regression the operator's plan demands: provenance is the ONLY classifier for child
-/// status — a user-typed message that merely looks like a notice stays a human preview row.
 #[test]
 fn user_typed_rows_that_look_like_notices_stay_human() {
     let queue = QueuedMessages {
@@ -805,8 +780,6 @@ fn user_typed_rows_that_look_like_notices_stay_human() {
     );
 }
 
-/// The counted row names each origin in the fixed agent-message, heartbeat, child-status, other
-/// order with plural-correct counts.
 #[test]
 fn mixed_origins_count_child_status_in_the_fixed_order() {
     let queue = QueuedMessages {
@@ -830,10 +803,7 @@ fn mixed_origins_count_child_status_in_the_fixed_order() {
         injected_prompts: QueueLaneIndices::default(),
         suspended: false,
     };
-    // Width 120 so the four-origin row reads untruncated (the row text is 88
-    // chars; at 80 the strip's ellipsis cut it).
     let rows = render_queue(&theme(), &queue, "alt+up", 120);
-    // spacer + the one human preview + the condensed row + the hint.
     assert_eq!(rows.len(), 4);
     let texts: Vec<String> = rows
         .iter()
@@ -870,9 +840,6 @@ fn mixed_origins_count_child_status_in_the_fixed_order() {
     );
 }
 
-/// The operator's mission case (2026-09-28), stated exactly: seven child-exited follow-ups parked
-/// behind one busy turn plus one user steering message render as the user message's row plus the
-/// one summary row — NO child-exit item rows.
 #[test]
 fn seven_child_exits_render_as_one_counted_row() {
     let mut follow_ups = Vec::new();
@@ -929,9 +896,6 @@ fn seven_child_exits_render_as_one_counted_row() {
     );
 }
 
-/// The engine-minted continuations (goal and threshold-compaction) park preview-less: TS's
-/// projection filters them out entirely, and the `injectedPrompts` wire-typed provenance folds them
-/// into the counted row's "other internal prompt" bucket — they never render their own rows.
 #[test]
 fn injected_continuations_condense_into_the_counted_row() {
     let queue = QueuedMessages {
@@ -1013,8 +977,6 @@ fn an_only_internal_queue_renders_just_the_summary_row() {
     assert!(!selection.is_browsing());
 }
 
-/// The spoof regression for the second rider: provenance is the ONLY classifier — a user-typed
-/// prompt with a continuation's exact text, no wire mark, stays the human preview row.
 #[test]
 fn a_same_text_user_row_never_rides_the_injected_rider() {
     let queue = QueuedMessages {
@@ -1087,8 +1049,6 @@ fn mixed_origins_count_the_injected_continuations_as_other() {
     );
 }
 
-/// The browse skips every internal origin across both lanes: labeled prompts, child status notices
-/// and injected continuations.
 #[test]
 fn browse_skips_every_internal_origin() {
     let queue = QueuedMessages {
@@ -1132,9 +1092,6 @@ fn browse_skips_every_internal_origin() {
     );
 }
 
-/// A user row's reorder can swap it across an injected continuation: the injected rider rides the
-/// swap like the child-status rider, so the folded classification never misreads before the
-/// daemon's action update lands.
 #[test]
 fn mirror_lane_move_rides_the_injected_rider_too() {
     let mut queue = QueuedMessages {
@@ -1167,11 +1124,6 @@ fn mirror_lane_move_rides_the_injected_rider_too() {
     );
 }
 
-/// The daemon inbox notices (the arrival and reminder rows) fold by
-/// wire-typed provenance — the operator ruling: a queued inbox row is
-/// the counted row, never a browsable "Steering: Inbox: ..." preview the
-/// daemon refuses to edit — and a user-typed look-alike stays a human
-/// row.
 #[test]
 fn inbox_notice_rows_condense_by_wire_provenance() {
     let queue = QueuedMessages {
@@ -1215,8 +1167,6 @@ fn inbox_notice_rows_condense_by_wire_provenance() {
         "2 inbox notices queued",
         "both marked rows fold into one counted row"
     );
-    // The browse never offers the folded rows: the walk sees only the
-    // user-typed items, newest-first.
     let mut selection = QueueSelection::default();
     assert_eq!(
         selection

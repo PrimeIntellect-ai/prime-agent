@@ -47,8 +47,6 @@ class QueueSupervisor(Supervisor):
         data = copy.deepcopy(data)
         name = data.get('command')
         if data.get('type') == 'daemon_hello':
-            # Advertise the actual queue-mutation protocol this subclass owns.
-            # The base fixture server deliberately omits this capability.
             data['serverCapabilities'] = ['session_input_admission', 'queue_message_mutation']
         if data.get('type') == 'response':
             if name == 'attach':
@@ -127,8 +125,6 @@ def observe(binary, root, internal_only, observed):
         if internal_only:
             assert 'to browse and edit queued messages' not in terminal.screen.text()
             terminal.send(OLDER)
-            # The next typed character is an input-order barrier: Alt+Up was
-            # handled before this character, so no absence-by-sleep assertion.
             terminal.send('_BARRIER')
             snap('internal_only_input', lambda text: DRAFT + '_BARRIER' in text)
             assert 'enter steers' not in terminal.screen.text()
@@ -138,8 +134,6 @@ def observe(binary, root, internal_only, observed):
             terminal.send(OLDER)
             snap('older', lambda text: 'steering 1' in text and 'enter steers' in text)
             terminal.send(OLDER)
-            # At the oldest boundary, an input barrier proves the no-op was
-            # processed; restore text so the reorder expectedText stays original.
             terminal.send('_BARRIER')
             snap('oldest', lambda text: USER_A + '_BARRIER' in text)
             terminal.send('\x7f' * len('_BARRIER'))
@@ -160,16 +154,13 @@ def observe(binary, root, internal_only, observed):
                     deadline = time.monotonic() + 8
                     while terminal.process.poll() is None and time.monotonic() < deadline:
                         terminal.pump()
-                # Drain already-readable final output after process exit too.
                 while select.select([terminal.master], [], [], 0)[0]:
                     before = len(terminal.raw)
                     terminal.pump()
                     if len(terminal.raw) == before:
-                        break  # PTY EOF remains readable.
+                        break
                 observed['raw_ansi_complete_hex'] = bytes(terminal.raw).hex()
                 observed['ui_exit_code'] = terminal.process.poll()
-                # Do not call the older Terminal.close() force-stop helper.
-                # Strict cleanup observes graceful exit or leaves this case RED.
                 os.close(terminal.master)
         finally:
             try:

@@ -1,6 +1,3 @@
-//! Shared provider utilities: diagnostics, stream failures, overflow, JSON
-//! tolerance, SSE decoding, HTTP plumbing, and logging.
-
 pub mod diagnostics;
 pub mod h2_classify;
 pub mod hash;

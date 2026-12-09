@@ -1,7 +1,3 @@
-//! Tool-call batch execution: sequential and parallel dispatch, per-tool
-//! preparation outcomes, batch termination, and tool-result message
-//! emission.
-
 use std::sync::Arc;
 
 use crate::abort::AbortSignal;
@@ -28,7 +24,6 @@ pub(crate) struct FinalizedToolCallOutcome {
     pub(crate) is_error: bool,
 }
 
-/// Tool lookup by name; exact matches win over alias-based dispatch.
 pub(crate) fn find_tool<'a>(
     tools: &'a [Arc<dyn AgentTool>],
     name: &str,
@@ -147,9 +142,6 @@ async fn execute_tool_calls_sequential(
     })
 }
 
-/// `tool_execution_end` is emitted in completion order (from inside the
-/// concurrent tasks), while tool-result message events are emitted afterwards
-/// in assistant source order, matching the TS reference.
 async fn execute_tool_calls_parallel(
     current_context: &AgentContext,
     assistant_message: &AssistantMessage,
@@ -160,9 +152,6 @@ async fn execute_tool_calls_parallel(
 ) -> anyhow::Result<ExecutedToolCallBatch> {
     enum TaskOrOutcome {
         Task(tokio::task::JoinHandle<anyhow::Result<FinalizedToolCallOutcome>>),
-        // Boxed: the finalized outcome holds the tool call's ordered
-        // argument map (insertion-ordered for wire parity), which dwarfs
-        // the join handle and would trip `large_enum_variant`.
         Outcome(Box<FinalizedToolCallOutcome>),
     }
 
@@ -230,7 +219,6 @@ async fn execute_tool_calls_parallel(
         }
     }
 
-    // Promise.all semantics: await every entry; results stay in source order.
     let mut ordered_finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
     for entry in entries {
         match entry {
@@ -271,10 +259,6 @@ pub(crate) struct PreparedToolCall {
     pub(crate) args: serde_json::Value,
 }
 
-/// The batch terminate rule: ANY terminating result ends the turn, not
-/// every one. Models emit work calls and the sanctioned `rlm.end_turn()`
-/// in one message. Every call in the batch still executes before the turn
-/// ends.
 fn should_terminate_tool_batch(finalized_calls: &[FinalizedToolCallOutcome]) -> bool {
     !finalized_calls.is_empty()
         && finalized_calls

@@ -55,8 +55,6 @@ class DockSupervisor(Supervisor):
 
     def send(self, sock, data):
         if data.get('type') == 'daemon_hello':
-            # The base fixture advertises only prompt admission. This fixture
-            # also implements roster snapshot/deltas, gated on agent_roster.
             data = dict(data, serverCapabilities=['session_input_admission', 'agent_roster'])
         elif data.get('type') == 'response' and data.get('command') == 'roster_subscribe':
             data = dict(data, data={'roster': self.roster})
@@ -65,8 +63,6 @@ class DockSupervisor(Supervisor):
             data['data']['snapshot']['summary'].update(sessionId='fixture-durable',
                 activeSessionId='s1', sessionFile='/fixture/root.jsonl', sessionName='Dock fixture')
         elif data.get('type') == 'response' and data.get('command') == 'get_context_tree':
-            # The top bar reads roster usage; the context tree must describe
-            # the same fixture family.
             children = [{
                 'id': row['summary']['sessionId'], 'label': row['agentId'],
                 'status': 'active' if row['status'] == 'running' else 'completed',
@@ -82,12 +78,11 @@ class DockSupervisor(Supervisor):
 
     def emit(self, frame):
         self.emitted.append(frame)
-        # These are ordinary broadcast events, not prompt replies or key input.
         for sock in list(self.sockets):
             try:
                 self.send(sock, frame)
             except (BrokenPipeError, OSError):
-                pass  # A closed startup discovery connection is not a subscriber.
+                pass
 
     def record(self, changed):
         """Record the changed rows' spend and return the root row stamped the
@@ -119,8 +114,6 @@ class DockSupervisor(Supervisor):
 
 
 def running_visible(text, count, expanded=False):
-    # The collapsed dock reads "N subagent(s)"; the focused (expanded) dock's
-    # subagents row reads the "N running · …" breakdown.
     label = 'running' if expanded else 'subagents?'
     return re.search(r'(?<!\d)' + str(count) + r'\s+' + label + r'\b', text) is not None
 
@@ -135,7 +128,7 @@ def cost_ready(text, expected):
     try:
         return visible_cost(text) == expected
     except AssertionError:
-        return False  # A partial repaint is not a completed frame.
+        return False
 
 
 def capture(terminal, root, offset):
@@ -161,8 +154,6 @@ def run_case(binary, root, observed):
         def snap(name, predicate):
             nonlocal offset
             terminal.wait(name, lambda: predicate(terminal.screen.text()), server)
-            # Require two unchanged captures of the affected dock attributes;
-            # this is observable frame readiness rather than a fixed sleep.
             previous = terminal.screen.dock_styles()
             stable = [0]
             def ready():
@@ -181,7 +172,7 @@ def run_case(binary, root, observed):
         server.goal('active')
         snap('goal_active', lambda text: 'Pursuing goal (12s)' in text)
         before_focus = terminal.screen.dock_styles()
-        terminal.send('\x1b[B')  # Same ordinary Down key from an empty editor.
+        terminal.send('\x1b[B')
         terminal.wait('dock focus changes rendered attributes',
             lambda: terminal.screen.dock_styles() != before_focus, server)
         snap('dock_focused', lambda text: running_visible(text, 2, expanded=True))
@@ -190,7 +181,7 @@ def run_case(binary, root, observed):
         terminal.wait('Escape restores editor focus', lambda: terminal.screen.dock_styles() == before_focus, server)
         terminal.send('DOCK_EDITOR_FOCUS_PROBE')
         snap('editor_restored', lambda text: 'DOCK_EDITOR_FOCUS_PROBE' in text)
-        terminal.send('\x15')  # Clear draft without submitting a prompt.
+        terminal.send('\x15')
         terminal.wait('draft cleared', lambda: 'DOCK_EDITOR_FOCUS_PROBE' not in terminal.screen.text(), server)
         server.roster_delta([child('c1', 'idle', 0.42)], removed=['c2'])
         snap('child_settled', lambda text: running_visible(text, 0) and cost_ready(text, '0.91'))
@@ -247,7 +238,7 @@ def main():
             except Exception as error:
                 observed['error'] = str(error)
             assert 'error' not in observed, 'actual binary scenario failed'
-        receipt['verified'] = True  # Only the explicitly scoped reaction assertions.
+        receipt['verified'] = True
     except Exception as error:
         receipt['error'] = str(error)
     args.receipt.parent.mkdir(parents=True, exist_ok=True)

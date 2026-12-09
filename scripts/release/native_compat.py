@@ -29,7 +29,6 @@ REQUIRED_NATIVE_FILES = (
 
 
 def stage_native_compat(staging: Path) -> list[str]:
-    """Stage authentic legacy assets and a usable Rust repair installer."""
     photon = ASSET_DIR / "photon_rs_bg.wasm"
     if hashlib.sha256(photon.read_bytes()).hexdigest() != PHOTON_SHA256:
         raise ValueError("legacy Photon compatibility asset checksum mismatch")
@@ -37,18 +36,11 @@ def stage_native_compat(staging: Path) -> list[str]:
         target = staging / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ASSET_DIR / name, target)
-    # This file is validated, not executed, by the already-running TS installer.
-    # Ship the maintained Rust installer so manual repair uses current code.
     shutil.copyfile(ASSET_DIR.parents[2] / "install-rust.sh", staging / "install.sh")
     return ["theme", "export-html", "photon_rs_bg.wasm", "PHOTON-LICENSE.md", "install.sh"]
 
 
 def validate_compatibility_archive(path: Path) -> None:
-    """Raise ValueError for an archive the historical native updater rejects.
-
-    Windows never used the POSIX native TS installer. Its archive only needs
-    the common package version metadata; platform checks live in verify_release.
-    """
     with tarfile.open(path, "r:gz") as archive:
         members = {}
         for member in archive.getmembers():

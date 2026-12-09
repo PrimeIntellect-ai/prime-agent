@@ -1,28 +1,18 @@
-//! Image loading from disk with MIME-type detection for the supported
-//! attachment formats (PNG, JPEG, GIF, WebP - the attach-image skill's
-//! formats). The contract is the TS image path: sniff a bounded prefix
-//! of the file's bytes (never trust the extension), keep only the
-//! supported image types, and read the payload as base64.
-
 use std::path::Path;
 
 use base64::Engine;
 
-/// The supported attachment mime types (TS `IMAGE_MIME_TYPES`).
 pub const SUPPORTED_IMAGE_MIME_TYPES: [&str; 4] =
     ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 const SNIFF_BYTES: usize = 4100;
 
-/// A loaded image attachment: base64 payload plus its detected mime type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedImage {
     pub data: String,
     pub mime_type: String,
 }
 
-/// Detect the supported image mime type from leading bytes (the same
-/// magic signatures the `file-type` package matches for these formats).
 #[must_use]
 pub fn detect_supported_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
@@ -40,9 +30,6 @@ pub fn detect_supported_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static s
     None
 }
 
-/// Detect the supported image mime type of a file, reading only the
-/// sniff prefix. `Ok(None)` for a non-image or empty file.
-///
 /// # Errors
 ///
 /// Returns `Err` when the file cannot be opened or its sniff prefix read.
@@ -58,10 +45,6 @@ pub fn detect_supported_image_mime_from_path(path: &Path) -> std::io::Result<Opt
     Ok(detect_supported_image_mime_from_bytes(&buffer))
 }
 
-/// Load an image file as an attachment payload. `Ok(None)` when the file
-/// is empty or not a supported image (the caller treats those as plain
-/// text instead).
-///
 /// # Errors
 ///
 /// Returns `Err` when the file cannot be opened, its prefix read, or its full bytes re-read.
@@ -87,8 +70,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
-        // Leak the dir: the tempdir guard would drop the file on scope
-        // exit; keep the path alive for the assertion lifetime instead.
         std::mem::forget(dir);
         path
     }

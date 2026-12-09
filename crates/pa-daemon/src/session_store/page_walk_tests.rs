@@ -1,6 +1,3 @@
-//! The transcript page reads only its window: a step counter pins its cost, and a
-//! full-branch reference (the pre-index walk) pins its rows.
-
 use super::*;
 
 fn user(text: &str) -> Value {
@@ -35,8 +32,6 @@ fn bash_row() -> Value {
     })
 }
 
-/// One turn of varied rows: tool pairs (interleaved, duplicate ids, orphans), custom
-/// rows, and bookkeeping entries that are not display rows.
 fn append_turn(store: &mut SessionFile, turn: usize) {
     store.append_message(&user(&format!("prompt {turn}")));
     if turn.is_multiple_of(5) {
@@ -77,7 +72,6 @@ fn append_turn(store: &mut SessionFile, turn: usize) {
     store.append_message(&assistant(&format!("reply {turn}")));
 }
 
-/// Branches, a mid-session compaction, and an abandoned sibling branch.
 fn mixed_store() -> SessionFile {
     let mut store = SessionFile::create("/tmp", None, 0);
     let mut kept = None;
@@ -104,7 +98,6 @@ fn mixed_store() -> SessionFile {
     store
 }
 
-/// A compacted file reopened through the window, with rows appended after it.
 fn windowed_store(dir: &std::path::Path) -> SessionFile {
     let path = dir.join("windowed.jsonl");
     let mut store = SessionFile::create("/tmp", None, 0);
@@ -132,8 +125,6 @@ fn windowed_store(dir: &std::path::Path) -> SessionFile {
     windowed
 }
 
-/// The pre-index branch: parent-id lookups from the leaf, stopping at a cycle or the
-/// window's excluded rows.
 fn reference_branch(store: &SessionFile) -> Vec<&SessionEntry> {
     let mut path = Vec::new();
     let mut visited = std::collections::HashSet::new();
@@ -166,8 +157,6 @@ fn page_view(rows: TranscriptPageRows) -> PageView {
     )
 }
 
-/// The pre-index page: every display row of the whole branch, anchors found by scan,
-/// and the cut settled over all rows.
 fn reference_page(store: &SessionFile, page: &TranscriptPage) -> Option<PageView> {
     let mut rows: Vec<DisplayRow<'_>> = reference_branch(store)
         .into_iter()
@@ -233,8 +222,6 @@ fn assert_page(store: &SessionFile, page: &TranscriptPage) -> Option<PageView> {
     actual
 }
 
-/// Every page boundary a client reaches (tail-first End pages, head-first Start pages
-/// with and without `until`), plus every entry as an anchor and as `historyLeafId`.
 fn assert_matches_reference(store: &SessionFile) {
     for entry in store.entries() {
         assert_eq!(
@@ -312,8 +299,6 @@ fn pages_match_the_full_branch_reference() {
     assert_matches_reference(&windowed_store(dir.path()));
 }
 
-/// The one rule change: tool calls pair only inside the slice around the cut, so a call
-/// far from its result no longer drags the page back to it.
 #[test]
 fn a_call_more_than_a_page_from_its_result_does_not_move_the_cut() {
     let mut store = SessionFile::create("/tmp", None, 0);
@@ -341,7 +326,6 @@ fn steps_for<T>(read: impl FnOnce() -> T) -> (T, usize) {
     (value, CHAIN_STEPS.with(std::cell::Cell::get))
 }
 
-/// A page on a long session walks a number of entries bounded by the page, not the session.
 #[test]
 fn a_page_walks_only_its_window() {
     let mut store = SessionFile::create("/tmp", None, 0);
@@ -386,11 +370,8 @@ fn a_page_walks_only_its_window() {
     assert!(steps <= 128, "historyLeafId check took {steps} steps");
 }
 
-/// A slice's rows (index, entry id, message) and its matching total.
 type Slice = (Vec<(usize, String, Value)>, usize);
 
-/// The reference slice: Python's `rows[start:][:limit]` over the full-branch display
-/// rows the role filter keeps, each with its index among them.
 fn reference_messages(
     store: &SessionFile,
     start: i64,
@@ -435,16 +416,12 @@ fn messages_of(store: &mut SessionFile, start: i64, limit: usize, roles: &[&str]
         .map(|slice| (slice.rows, slice.total))
 }
 
-/// The cached role counts, while fresh, equal a full recount of the branch.
 fn assert_counts_fresh_and_exact(store: &SessionFile) {
     if let Some(counts) = &store.branch_roles {
         assert_eq!(counts, &store.recount_branch_roles());
     }
 }
 
-/// `rlm.session.messages` slices the filtered display transcript with Python slice
-/// semantics: ranges from either end, past the end, and every role filter; slices near
-/// the head walk from it, the rest from the leaf.
 #[test]
 fn session_messages_slice_the_filtered_branch() {
     let mut store = mixed_store();
@@ -477,7 +454,6 @@ fn session_messages_slice_the_filtered_branch() {
             );
         }
     }
-    // Paging back from a tail read by its first index continues it.
     let (tail, _) = messages_of(&mut store, -10, 10, &["user"]).unwrap();
     let first = i64::try_from(tail[0].0).unwrap();
     let (before, _) = messages_of(&mut store, first - 10, 10, &["user"]).unwrap();
@@ -485,7 +461,6 @@ fn session_messages_slice_the_filtered_branch() {
     assert_eq!([before, tail].concat(), both);
 }
 
-/// Every role's count matches the reference walk.
 fn assert_role_totals(store: &mut SessionFile) {
     for role in [
         "user",
@@ -505,9 +480,6 @@ fn assert_role_totals(store: &mut SessionFile) {
     assert_counts_fresh_and_exact(store);
 }
 
-/// The stored role counts follow the leaf: appends (bookkeeping rows and a compaction
-/// included) and forks keep them fresh, a reopened linear file loads them, and a
-/// navigation leaves them for the next read to recount.
 #[test]
 fn role_counts_follow_the_active_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -553,8 +525,6 @@ fn role_counts_follow_the_active_branch() {
     assert_role_totals(&mut store);
 }
 
-/// The assistant row whose tool call is still running is the step in flight: it is
-/// neither returned nor counted until its call settles.
 #[test]
 fn the_in_flight_assistant_row_is_left_out() {
     let mut store = SessionFile::create("/tmp", None, 0);
@@ -577,9 +547,6 @@ fn the_in_flight_assistant_row_is_left_out() {
     );
 }
 
-/// A windowed store counts its unloaded prefix: totals and indexes match the hydrated
-/// store, a slice inside the window reads without the prefix, and a slice reaching
-/// into it asks for hydration. Hydration carries the counts over unchanged.
 #[test]
 fn a_windowed_store_counts_its_prefix_and_reads_its_window() {
     let dir = tempfile::tempdir().unwrap();

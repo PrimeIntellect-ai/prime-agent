@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the print-mode active-session guard (B-11): a
-//! headless `-c`/`-r` must refuse to open a session file that a live daemon
-//! worker already hosts, with the exact TS `SessionAlreadyActiveError`
-//! message.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -49,8 +42,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // The launcher strips inherited worker role env vars before spawning the
-    // supervisor; a CLI running inside a daemon worker must not leak them.
     for var in [
         pa_daemon::worker::WORKER_ROLE_ENV,
         pa_daemon::worker::WORKER_TOKEN_ENV,
@@ -63,9 +54,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     ] {
         command.env_remove(var);
     }
-    // A supervisor killed at teardown must not leak its session workers into
-    // later test binaries: the worker's supervisor-lost exit runs on this
-    // short window instead of the 5-minute default.
     command.env(
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
@@ -78,9 +66,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     }
 }
 
-/// Open a session file as a live daemon worker (create with sessionPath),
-/// so the print path's guard has an active session to find. Returns the
-/// worker's active session id.
 fn make_session_active(socket: &Path, session_path: &Path, cwd: &Path) -> String {
     let stream = UnixStream::connect(socket).expect("connect daemon");
     let write_half = stream.try_clone().expect("clone");
@@ -144,8 +129,6 @@ fn run_print(args: &[&str], env: &[(String, String)]) -> (String, String, i32) {
     )
 }
 
-/// `-c` refuses an active session with the exact TS error; a fresh daemon
-/// still continues the most recent session.
 #[test]
 fn print_continue_refuses_an_active_daemon_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -167,7 +150,6 @@ fn print_continue_refuses_an_active_daemon_session() {
         ),
     ];
 
-    // One persisted print session for the work cwd.
     let (stdout, stderr, code) = run_print(
         &[
             "-p",
@@ -184,14 +166,11 @@ fn print_continue_refuses_an_active_daemon_session() {
         .expect("sessions")
         .flatten()
         .map(|entry| entry.path())
-        // The ended print session also persists its info sidecar beside the
-        // file; only the session files count here.
         .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("jsonl"))
         .collect();
     assert_eq!(session_files.len(), 1, "one persisted session");
     let session_path = session_files[0].clone();
 
-    // With no daemon running, -c continues the saved session.
     let (stdout, stderr, code) = run_print(
         &[
             "-p",
@@ -205,8 +184,6 @@ fn print_continue_refuses_an_active_daemon_session() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "first turn\n");
 
-    // A live daemon worker hosting the file makes -c refuse it with the
-    // exact TS `SessionAlreadyActiveError` message.
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let active_session_id = make_session_active(&socket, &session_path, &work);
     let (stdout, stderr, code) = run_print(
@@ -221,8 +198,6 @@ fn print_continue_refuses_an_active_daemon_session() {
     );
     assert_eq!(code, 1);
     assert!(stdout.is_empty(), "stdout: {stdout}");
-    // The descriptive refusal (operator-directed): the TS-identical first
-    // line, then the holder's identity and the next steps.
     let first_line = format!(
         "Error: Session is already active in {active_session_id}: {}\n",
         session_path.canonicalize().expect("canonical").display()
@@ -246,7 +221,6 @@ fn print_continue_refuses_an_active_daemon_session() {
         "the refusal names the unlock condition: {stderr}"
     );
 
-    // The same guard applies to --resume of the active file.
     let (stdout, stderr, code) = run_print(
         &[
             "-p",
@@ -266,10 +240,6 @@ fn print_continue_refuses_an_active_daemon_session() {
     );
 }
 
-/// A session file held by a live FOREIGN lease holder (this test process
-/// stands in for the other product's holder) refuses `--resume`. No daemon
-/// runs: the guard's lease probe must catch a holder no roster of this
-/// product's daemon can see; the guard runs before the file is opened.
 #[test]
 fn print_resume_refuses_a_foreign_lease_holder() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -291,10 +261,6 @@ fn print_resume_refuses_a_foreign_lease_holder() {
     let session_path = sessions.join("foreign-held.jsonl");
     std::fs::write(&session_path, "{}\n").expect("session file");
 
-    // The foreign holder: this test process takes the runtime lease, in
-    // exactly the role the other product's daemon worker plays. The
-    // lease-enable env is consumed at the acquire itself, so it leaves this
-    // test's window immediately.
     std::env::set_var(pa_daemon::lease::SESSION_LEASES_ENABLED_ENV, "1");
     std::env::set_var(
         pa_daemon::lease::SESSION_LEASE_OWNER_ID_ENV,
@@ -306,11 +272,6 @@ fn print_resume_refuses_a_foreign_lease_holder() {
     std::env::remove_var(pa_daemon::lease::SESSION_LEASE_OWNER_ID_ENV);
     std::env::remove_var(pa_daemon::lease::SESSION_LEASES_ENABLED_ENV);
 
-    // The refusal: this test process runs a build of this product, so the
-    // holder classification reads as another Rust build, never the TypeScript
-    // product and never an unnamed process. The refusal names what the kill
-    // would hit (here this test binary), and the session footer carries no
-    // paren (the `{}\n` fixture file has no name).
     let holder_image = std::env::current_exe()
         .expect("own exe")
         .file_name()
@@ -353,9 +314,6 @@ fn print_resume_refuses_a_foreign_lease_holder() {
 
     holder.release();
 
-    // With the holder gone the same open proceeds: the guard's lease
-    // probe answers None for a released lease (the stale record is not
-    // live ownership).
     let (_stdout, stderr, code) = run_print(
         &[
             "-p",

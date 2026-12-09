@@ -1,12 +1,7 @@
-//! Abort plumbing: a cloneable `AbortSignal`, plus the abort-race helpers
-//! the agent loop uses on every await point.
-
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-/// Error type used for every abort path; its message matches the TS
-/// reference (`ABORT_ERROR_MESSAGE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("Request was aborted")]
 pub struct AbortedError;
@@ -18,10 +13,6 @@ pub fn aborted_error() -> anyhow::Error {
     anyhow::Error::new(AbortedError)
 }
 
-/// The TS reference also treats any `Error` named `AbortError` or with the
-/// exact message "Request was aborted" as an abort. Provider-level aborts
-/// never throw in this port (they arrive as terminal stream events), so the
-/// typed marker is the single abort signal on the error path.
 #[must_use]
 pub fn is_abort_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<AbortedError>().is_some()
@@ -32,10 +23,6 @@ struct SignalInner {
     tx: watch::Sender<bool>,
 }
 
-/// Cloneable handle that observes an [`AbortController`].
-///
-/// The TS `AbortSignal` registers abort listeners; here observers await
-/// [`AbortSignal::aborted`].
 #[derive(Clone)]
 pub struct AbortSignal {
     inner: Arc<SignalInner>,
@@ -67,14 +54,10 @@ impl AbortSignal {
         *self.rx.borrow()
     }
 
-    /// Resolves once the signal is aborted. Safe to await concurrently from any
-    /// number of tasks.
     pub async fn aborted(&self) {
         let mut rx = self.rx.clone();
         while !*rx.borrow_and_update() {
             if rx.changed().await.is_err() {
-                // The controller was dropped without aborting; TS semantics keep the
-                // signal pending in that case.
                 std::future::pending::<()>().await;
             }
         }
@@ -92,7 +75,6 @@ impl AbortSignal {
     }
 }
 
-/// Creates and owns an [`AbortSignal`].
 #[derive(Debug, Clone)]
 pub struct AbortController {
     signal: AbortSignal,
@@ -118,7 +100,6 @@ impl AbortController {
         self.signal.clone()
     }
 
-    /// Abort the signal. Idempotent, like the TS controller.
     pub fn abort(&self) {
         let _ = self.signal.sender().send(true);
     }
@@ -144,9 +125,6 @@ where
         return Err(aborted_error());
     }
     tokio::select! {
-        // A cancellation the caller requested wins over a result that became
-        // ready in the same poll: the abort branch is polled first, and the
-        // result branch re-checks the signal when it consumes the result.
         biased;
         () = signal.aborted() => Err(aborted_error()),
         value = operation => throw_if_aborted(signal).map(|()| value),
@@ -222,10 +200,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_requested_abort_wins_over_a_result_ready_in_the_same_poll() {
-        // The operation requests the abort in the poll that makes its result,
-        // so the abort branch has not seen it. Only the re-check in the result
-        // branch reports cancelled, and poll order cannot change that, so one
-        // run is exact.
         let controller = AbortController::new();
         let signal = controller.signal();
         let result = race_with_abort(

@@ -1,17 +1,3 @@
-//! Supervisor-issued direct-transport tickets (TS `daemon-supervisor.ts`
-//! `get_direct_worker_transport` / `issuePeerTransport`).
-//!
-//! A client that wants to attach to a session asks the supervisor for a
-//! ticket: the worker's socket path and filesystem identity, plus a
-//! single-use grant (10s TTL). The grant is pushed into the worker's memory
-//! (`worker_register_peer_transport`) before the ticket is returned, so by
-//! the time the client presents it the worker can validate and burn it. The
-//! supervisor is then out of the streaming path: the client attaches to the
-//! session socket directly.
-//!
-//! TS refuses tickets for client-owned workers (`ownerClientId`); the Rust
-//! supervisor has not ported that refusal yet (a disclosed divergence).
-
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -27,18 +13,12 @@ use crate::supervisor::Supervisor;
 use crate::util;
 use serde_json::Map;
 
-/// TS `PEER_TRANSPORT_GRANT_TTL_MS`: how long a minted grant stays valid.
 pub(crate) const PEER_TRANSPORT_GRANT_TTL_MS: u64 = 10_000;
-/// TS `issuePeerTransport` worker round-trip budget for the grant push.
 const GRANT_REGISTRATION_TIMEOUT_MS: u64 = 3_000;
 
-/// Who a minted grant admits on the target worker's socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerGrantPurpose {
-    /// A session client attaching directly (TS `issuePeerTransport`).
     SessionClient,
-    /// A peer worker delivering agent messages directly, bypassing the
-    /// supervisor's route plane.
     Worker,
 }
 
@@ -52,8 +32,6 @@ impl PeerGrantPurpose {
 }
 
 impl Supervisor {
-    /// `get_direct_worker_transport`: resolve the session, mint a grant,
-    /// register it with the worker, and return the ticket.
     pub(crate) async fn handle_get_direct_worker_transport(
         self: &std::sync::Arc<Self>,
         command_id: &str,
@@ -70,8 +48,6 @@ impl Supervisor {
         }
     }
 
-    /// `get_worker_peer_transport` (a worker's supervisor-link request):
-    /// mint a worker-to-worker peer ticket for direct delivery.
     pub(crate) async fn handle_get_worker_peer_transport(
         self: &std::sync::Arc<Self>,
         command_id: &str,
@@ -92,8 +68,6 @@ impl Supervisor {
         }
     }
 
-    /// Port of `issuePeerTransport`. Errors carry the TS worker-state
-    /// strings so clients see the same diagnosis.
     async fn issue_direct_transport(
         self: &std::sync::Arc<Self>,
         selector: &str,
@@ -103,10 +77,6 @@ impl Supervisor {
             .await
     }
 
-    /// `get_worker_peer_transport`: a worker acting for its session asks
-    /// for a single-use `worker`-purpose grant on a target worker's direct
-    /// socket (agent-message delivery bypasses the supervisor's route
-    /// plane); the requester authenticates with its worker token.
     async fn issue_worker_peer_transport(
         self: &std::sync::Arc<Self>,
         worker_token: &str,
@@ -125,8 +95,6 @@ impl Supervisor {
             .await
     }
 
-    /// The shared mint path (TS `issuePeerTransport` body): availability,
-    /// identity, grant push, then the ticket.
     async fn mint_peer_transport_ticket(
         self: &std::sync::Arc<Self>,
         resident: &std::sync::Arc<ResidentWorker>,
@@ -156,9 +124,6 @@ impl Supervisor {
                 descriptor.pid,
             )
         };
-        // The TS supervisor additionally pins the worker's process-start
-        // id; this supervisor never populated it, so the live-pid check is
-        // the process-identity guarantee here.
         if !matches!(crate::lease::is_process_alive(pid as u32), Ok(true)) {
             return Err(anyhow!(
                 "Direct transport worker process identity is not current"
@@ -204,8 +169,6 @@ impl Supervisor {
         })
     }
 
-    /// TS `requireAvailableWorkerClient`: the worker must be connected and
-    /// ready, and not stopping.
     async fn require_available_worker_client(
         &self,
         resident: &std::sync::Arc<ResidentWorker>,
@@ -224,8 +187,6 @@ impl Supervisor {
     }
 }
 
-/// TS `effectiveWorkerState` (shared with the create-reuse seam's typed
-/// `worker is {state}` answers).
 pub(crate) fn effective_worker_state(
     connected: bool,
     lifecycle: DaemonWorkerLifecycle,
@@ -247,8 +208,6 @@ pub(crate) fn effective_worker_state(
     }
 }
 
-/// Mint one single-use grant for a worker instance and session, valid for
-/// [`PEER_TRANSPORT_GRANT_TTL_MS`].
 fn mint_grant(
     worker_instance_id: &str,
     active_session_id: &str,

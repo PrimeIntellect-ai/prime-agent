@@ -1,5 +1,3 @@
-//! The update/restart flow: prepare/commit/abort transactions, the prepared
-//! dir + watchdog, exit-for-update, and the attach-stream salvage helpers.
 use super::{
     anyhow, app_version, build_update_roster, join_all, json, marker_expires_at_iso, paths,
     response_failure, response_line, response_success, stop_workers_gracefully, stream_attach,
@@ -25,8 +23,6 @@ pub(super) fn streamed_attach_lines(
             lines.extend(events.lines());
             (lines, false)
         }
-        // The snapshot could not even be identified: the attach itself
-        // fails, before any snapshot record exists on the wire.
         Err(error) => (
             vec![response_line(&response_failure(
                 response.id.as_deref(),
@@ -39,16 +35,12 @@ pub(super) fn streamed_attach_lines(
     }
 }
 
-/// The request id of an unparsable line, so the failure stays matchable by
-/// the client (TS `salvageDaemonCommandId`).
 pub(super) fn salvage_id(line: &str) -> Option<String> {
     serde_json::from_str::<Value>(line)
         .ok()
         .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_string))
 }
 
-/// The command type of an unparsable line, salvaged for the failure echo
-/// (bare commands carry the type at the top level; envelopes nest it).
 pub(super) fn salvage_command_type(line: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(line).ok()?;
     value
@@ -60,9 +52,6 @@ pub(super) fn salvage_command_type(line: &str) -> Option<String> {
 }
 
 impl Supervisor {
-    /// `prepare_update_restart`: a new `updateId` starts the transaction, waits for the
-    /// mutation drain, and reports `fenced`; a repeat reports the current state; a
-    /// different id is refused. Any failure aborts — nothing left half-prepared.
     pub(super) async fn handle_prepare_update_restart(
         self: &Arc<Self>,
         command_id: &str,
@@ -114,8 +103,6 @@ impl Supervisor {
                 accepted_at_ms,
                 prepare_deadline_ms,
             } => {
-                // Draining: wait for in-flight mutations within the hard
-                // deadline, then report the fenced state.
                 let deadline = tokio::time::Instant::now()
                     + Duration::from_millis(prepare_deadline_ms.saturating_sub(now));
                 if let Err(error) = self.mutation_drain.wait_for_drain(0, deadline).await {
@@ -126,9 +113,6 @@ impl Supervisor {
                 }
                 match self.update_prepare.drain_complete(&update_id) {
                     PrepareOp::Applied(_) => {
-                        // Fenced: snapshot every resident, assemble the roster, write the
-                        // prepared artifacts (fsync), and reach Prepared inside the remaining
-                        // budget (spec §5).
                         match self
                             .complete_update_prepare(
                                 &update_id,
@@ -140,8 +124,6 @@ impl Supervisor {
                         {
                             Ok(data) => response_success(Some(command_id), type_name, Some(data)),
                             Err(error) => {
-                                // Rollback is the default on any failure:
-                                // abort, delete the artifacts, Serving.
                                 if let Some(abort) = self.update_prepare.abort(&update_id) {
                                     self.finish_update_abort(&abort);
                                 }
@@ -154,8 +136,6 @@ impl Supervisor {
                             }
                         }
                     }
-                    // The watchdog aborted the transaction while we drained
-                    // (the same deadline) - the supervisor is Serving again.
                     PrepareOp::NotActive => response_failure(
                         Some(command_id),
                         type_name,
@@ -167,9 +147,6 @@ impl Supervisor {
         }
     }
 
-    /// The prepare transaction's snapshot phase (spec §5 `Fenced -> Snapshotted -> Prepared`):
-    /// collect every resident's `update_snapshot`, assemble the roster (spec §8), write
-    /// the prepared artifacts durably, and arm the marker self-expiry. Any failure aborts.
     async fn complete_update_prepare(
         self: &Arc<Self>,
         update_id: &UpdateId,
@@ -178,8 +155,6 @@ impl Supervisor {
         prepare_deadline_ms: u64,
     ) -> Result<Value> {
         let residents = self.registry.list().await;
-        // TS parity: refuse to snapshot over a worker that is stopping or
-        // disconnected - its state is not collectible.
         for resident in &residents {
             let state = if self.is_stopping(resident) {
                 "stopping"
@@ -188,8 +163,6 @@ impl Supervisor {
             };
             let connected = resident.route_state().connected;
             if self.is_stopping(resident) || !connected {
-                // TS #2515: the refusal names the blocking session (`sessionFile`, else the
-                // root active session id).
                 let descriptor = resident.descriptor.lock().await;
                 let session = descriptor
                     .session_file
@@ -287,10 +260,6 @@ impl Supervisor {
         }))
     }
 
-    /// `commit_update_restart` (spec §5 `Prepared -> Stopping`): stop every worker gracefully
-    /// in budget; all stopped — the supervisor exits for the update (descriptors survive
-    /// for the successor). Any refusal ABANDONS: back to `Serving`, refused sessions keep
-    /// running, already-stopped workers relaunch (invariant I3 - never a kill).
     pub(super) async fn handle_commit_update_restart(
         self: &Arc<Self>,
         command_id: &str,
@@ -444,9 +413,6 @@ impl Supervisor {
                 self.log_line(&format!(
                     "update {update_id}: all {stopped} worker(s) stopped; exiting for the update"
                 ));
-                // The response is written before the accept loop exits; the 100ms drain only
-                // orders the exit behind it — the coordinator's Booting phase recovers a lost
-                // ack by design.
                 let supervisor = Arc::clone(self);
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -468,21 +434,12 @@ impl Supervisor {
         }
     }
 
-    /// The update's exit path (spec §5 Stopping): set the shutdown flag, but KEEP the worker
-    /// descriptors on disk — the successor's restore relaunches from them. Contrast
-    /// `begin_shutdown`, which deletes descriptors for a terminal stop.
     fn exit_for_update(self: &Arc<Self>) {
-        // Publish the accept-loop exit before the general shutdown gate, so a client
-        // disconnect never observes the transient `shutting_down && !accept_exit` window
-        // and mistakes the update restart for a terminal stop pass.
         self.accept_exit.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_one();
     }
 
-    /// Apply one abort outcome: delete the prepared artifacts if any, and
-    /// log the return to `Serving` (clients are notified through the
-    /// aborting RPC response; the per-phase banner event is the UX slice).
     pub(super) fn finish_update_abort(self: &Arc<Self>, abort: &AbortOutcome) {
         if abort.delete_prepared {
             let prepared_dir = self.update_prepared_dir(&abort.update_id);
@@ -500,18 +457,11 @@ impl Supervisor {
         ));
     }
 
-    /// The prepared-artifact directory of one update under this socket's
-    /// scratch dir (swept at boot; created only by the prepare transaction).
     fn update_prepared_dir(&self, update_id: &UpdateId) -> PathBuf {
         let socket_hash = paths::hash_key(&self.options.socket_path.to_string_lossy(), 64);
         crate::update_prepare::prepared_dir(&self.options.agent_dir, &socket_hash, update_id)
     }
 
-    /// Update-prepare watchdog (spec §5): aborts a transaction whose
-    /// deadline or marker self-expiry passes even when no command arrives
-    /// to re-check, so a coordinator that dies mid-prepare can never wedge
-    /// the supervisor (invariant I1). Parks with no timer while no update
-    /// is in flight.
     pub(super) async fn update_prepare_watchdog(self: Arc<Self>) {
         loop {
             let abort = self.update_prepare.wait_for_expiry().await;
@@ -520,8 +470,6 @@ impl Supervisor {
     }
 }
 
-/// TS #2515 `prepareUpdateRestartFenced`'s refusal: the message names the blocking
-/// session, so the refused prepare ties to a specific session.
 fn update_prepare_resident_refusal(worker_id: &str, state: &str, session: &str) -> String {
     format!(
         "Cannot prepare update restart while resident worker {worker_id} is {state} (session {session})"
@@ -542,8 +490,6 @@ mod tests {
             ),
             "Cannot prepare update restart while resident worker resident-1 is disconnected (session /sessions/blocked.jsonl)"
         );
-        // The root active session id is the fallback (a worker whose
-        // descriptor carries no session file yet).
         assert_eq!(
             update_prepare_resident_refusal("resident-1", "stopping", "blocked-root"),
             "Cannot prepare update restart while resident worker resident-1 is stopping (session blocked-root)"

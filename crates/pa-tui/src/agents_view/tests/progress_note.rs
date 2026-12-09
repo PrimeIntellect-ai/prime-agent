@@ -1,6 +1,3 @@
-//! The selected agent row's progress-note expansion and its viewport
-//! behavior.
-
 use super::*;
 
 fn note_into(mode: &mut AgentsViewMode, index: usize, note: &str) {
@@ -25,7 +22,6 @@ fn note_line_count(lines: &[String]) -> usize {
         .count()
 }
 
-/// The selected row expands its note under it; unselected rows never expand.
 #[test]
 fn the_selected_row_expands_its_wrapped_note() {
     let (mut mode, index) = mode_with_row("worker", "mock-1");
@@ -63,8 +59,6 @@ fn the_selected_row_expands_its_wrapped_note() {
     );
 }
 
-/// A long note wraps within the width, keeps the indent, and carries the
-/// whole text.
 #[test]
 fn a_long_note_wraps_within_the_width() {
     let (mut mode, index) = mode_with_row("worker", "mock-1");
@@ -153,7 +147,6 @@ fn a_nested_wide_note_stays_within_the_pane() {
     }
 }
 
-/// A short pane keeps the selected row plus the note lines that fit.
 #[test]
 fn a_short_pane_keeps_the_row_and_the_fitting_note_lines() {
     let (mut mode, index) = mode_with_row("worker", "mock-1");
@@ -191,9 +184,6 @@ fn a_short_pane_keeps_the_row_and_the_fitting_note_lines() {
     );
 }
 
-/// A top-section selection with a note taller than the viewport shifts
-/// the slice past the section heading; the clipped heading still gets
-/// its leading `...`.
 #[test]
 fn a_top_row_with_a_tall_note_keeps_the_leading_ellipsis() {
     let (mut mode, index) = mode_with_row("worker", "mock-1");
@@ -219,8 +209,6 @@ fn a_top_row_with_a_tall_note_keeps_the_leading_ellipsis() {
     );
 }
 
-/// The note lines are no click targets; rows below still click their own
-/// rows.
 #[test]
 fn rows_below_the_expansion_still_click_their_own_rows() {
     let (mut mode, index) = mode_with_row("worker", "mock-1");
@@ -249,7 +237,6 @@ fn rows_below_the_expansion_still_click_their_own_rows() {
     }
 }
 
-/// Summary rows never expand, even when their summary carries the note.
 #[test]
 fn summary_rows_never_expand_a_note() {
     let (mut mode, index) = mode_with_row("worker", "mock-1");

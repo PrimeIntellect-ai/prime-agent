@@ -1,21 +1,8 @@
-//! Terminal hyperlinks (OSC 8). Markdown retains label metadata even when
-//! the capability decision selects a visible URL fallback, matching TS's
-//! fullscreen backend and keeping in-app hit testing available. Other UI
-//! surfaces may gate their link presentation on terminal capabilities.
-//! The renderer embeds the
-//! zero-width sequences in span content; `width` skips them, the ratatui
-//! paint path strips them (`to_ratatui_line`), and [`HyperlinkWriter`]
-//! re-emits them around the painted link cells (the sequences must ride
-//! inline with the cell bytes).
-
 use std::cell::RefCell;
 use std::io::{self, Write};
 
 use crate::Line;
 
-/// The chat paint backend: a crossterm backend over the stdout
-/// [`HyperlinkWriter`], so painted link cells carry their OSC 8 regions.
-/// Every draw must install its composed frame first ([`install_frame`]).
 pub type LinkBackend = ratatui::backend::CrosstermBackend<HyperlinkWriter<std::io::Stdout>>;
 
 #[must_use]
@@ -23,14 +10,11 @@ pub fn stdout_backend() -> LinkBackend {
     LinkBackend::new(HyperlinkWriter::new(std::io::stdout()))
 }
 
-/// OSC 8 open: starts a hyperlink region for `url`.
-/// Byte-identical to the TS `hyperlink()` helper (`terminal-image.ts`).
 #[must_use]
 pub fn osc8_open(url: &str) -> String {
     format!("\x1b]8;;{url}\x1b\\")
 }
 
-/// OSC 8 close: ends the active hyperlink region.
 pub const OSC8_CLOSE: &str = "\x1b]8;;\x1b\\";
 
 #[must_use]
@@ -68,11 +52,6 @@ pub(crate) fn resolve_link_href_with_base(token_href: &str, base: Option<&url::U
     }
 }
 
-/// The parse-bypass paths return the target raw. A raw C0/DEL byte there would ride
-/// the OSC 8 `href` field as a second terminal escape (e.g. an OSC 52 clipboard
-/// write), so those paths percent-encode the bytes first. Deliberate hardening past
-/// parity (the TS renderer shares the hole); the markdown URL bracket reuses this
-/// hardening.
 pub(crate) fn sanitize_control_bytes(target: String) -> String {
     if !target
         .as_bytes()
@@ -89,15 +68,9 @@ pub(crate) fn sanitize_control_bytes(target: String) -> String {
             out.push(byte);
         }
     }
-    // Only ASCII control bytes were replaced; the remaining bytes are the
-    // original valid UTF-8 sequence.
     String::from_utf8(out).expect("utf-8 survives ASCII percent-encoding")
 }
 
-/// The env-based hyperlink-capability gate (TS `detectCapabilities`):
-/// enabled only in terminals positively known to implement OSC 8, forced
-/// off under tmux/screen, and off in unknown terminals (a swallowed OSC 8
-/// hides the URL).
 #[must_use]
 pub fn hyperlinks_enabled() -> bool {
     if let Some(overridden) = OVERRIDE.with(|c| *c.borrow()) {
@@ -132,8 +105,6 @@ pub fn hyperlinks_enabled() -> bool {
 }
 
 thread_local! {
-    /// Test seam mirroring TS `setCapabilities`: force the capability decision; `None` restores
-    /// detection.
     static OVERRIDE: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
@@ -141,7 +112,6 @@ pub fn set_hyperlinks_override(enabled: Option<bool>) {
     OVERRIDE.with(|c| *c.borrow_mut() = enabled);
 }
 
-/// One clickable region of a composed frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkRange {
     pub row: usize,
@@ -150,10 +120,6 @@ pub struct LinkRange {
     pub url: String,
 }
 
-/// Scan a composed frame for OSC 8 sequences embedded in span content and
-/// convert them into row/column ranges (the paint-time truth; visible
-/// columns unaffected). A link left open at a row end extends to the row's
-/// end and resumes at column 0 of the next row, matching the TS stream.
 #[must_use]
 pub fn frame_link_ranges(frame: &[Line]) -> Vec<LinkRange> {
     let mut ranges: Vec<LinkRange> = Vec::new();
@@ -225,9 +191,6 @@ fn is_osc8_close(seq: &str) -> bool {
     seq == OSC8_CLOSE || seq == "\x1b]8;;\x07"
 }
 
-/// Remove OSC 8 sequences from a rendered line's span contents (the
-/// paint path must not see the zero-width bytes; [`HyperlinkWriter`]
-/// re-emits them at paint).
 pub fn strip_osc8(line: &mut Line) {
     for span in line.iter_mut() {
         if span.content.contains("\x1b]8;;") {
@@ -236,11 +199,6 @@ pub fn strip_osc8(line: &mut Line) {
     }
 }
 
-/// Remove OSC 8 open/close sequences from a string, preserving every other
-/// escape sequence (OSC 133 zone markers ride in the same contents). An ESC
-/// that starts no complete sequence drops too (it never paints), so a removal
-/// cannot join the bytes around it into a new opener.
-///
 /// # Panics
 ///
 /// Cannot panic for any valid `str`: the scanner only ever advances by
@@ -269,12 +227,9 @@ pub fn strip_osc8_content(text: &str) -> String {
 }
 
 thread_local! {
-    /// The current frame's link ranges, installed by the paint entry points
-    /// before each `Terminal::draw` and consumed by [`HyperlinkWriter`].
     static FRAME_LINKS: RefCell<Vec<LinkRange>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Install the composed frame's link ranges for the next paint pass.
 pub fn install_frame(frame: &[Line]) {
     let ranges = frame_link_ranges(frame);
     FRAME_LINKS.with(|cell| *cell.borrow_mut() = ranges);
@@ -284,7 +239,6 @@ fn current_frame_links() -> Vec<LinkRange> {
     FRAME_LINKS.with(|cell| cell.borrow().clone())
 }
 
-/// The URL of the link range covering one row/column cell, if any.
 pub(crate) fn link_at(ranges: &[LinkRange], row: usize, col: usize) -> Option<&str> {
     ranges
         .iter()
@@ -292,14 +246,10 @@ pub(crate) fn link_at(ranges: &[LinkRange], row: usize, col: usize) -> Option<&s
         .map(|r| r.url.as_str())
 }
 
-/// The URL a click at `row`/`col` opens.
 pub(crate) fn url_at(ranges: &[LinkRange], row: usize, col: usize) -> Option<String> {
     link_at(ranges, row, col).map(str::to_string)
 }
 
-/// TS `openHyperlink`'s guard: a control byte never rides an opener
-/// argument, and only http/https/file targets open — a terminal-origin
-/// URL is still renderer output.
 pub(crate) fn openable_href(url: &str) -> Option<String> {
     if url.chars().any(char::is_control) {
         return None;
@@ -378,7 +328,6 @@ impl<W: Write> HyperlinkWriter<W> {
         }
     }
 
-    /// Emit the buffered printable run and advance the tracked column.
     fn flush_text(&mut self) -> io::Result<()> {
         use unicode_segmentation::UnicodeSegmentation;
         if self.text.is_empty() {
@@ -474,15 +423,11 @@ impl<W: Write> Write for HyperlinkWriter<W> {
     }
 }
 
-/// True when the buffered escape sequence is complete (final byte seen).
 fn escape_complete(seq: &[u8]) -> bool {
     if seq.len() < 2 {
         return false;
     }
     match seq[1] {
-        // CSI: parameter/intermediate bytes then a final byte. The
-        // introducer `[` itself sits in the final-byte range, so a lone
-        // `ESC [` is incomplete.
         b'[' => {
             if seq.len() < 3 {
                 return false;
@@ -492,7 +437,6 @@ fn escape_complete(seq: &[u8]) -> bool {
                 .all(|&b| (0x20..=0x3f).contains(&b));
             body_complete && seq.last().is_some_and(|&c| (0x40..=0x7e).contains(&c))
         }
-        // OSC and friends end at BEL, or at ESC \ (ST).
         b']' | b'P' | b'^' | b'X' | b'_' => {
             if matches!(seq.last(), Some(b'\x07')) {
                 return true;
@@ -707,9 +651,6 @@ mod tests {
         bytes
     }
 
-    /// A minimal terminal that measures graphemes with `columns` (the width choice vt100 cannot
-    /// model): it follows cursor moves, skips the other escape sequences, and records the first
-    /// row's cells.
     fn screen_row(bytes: &[u8], width: usize, columns: impl Fn(&str) -> usize) -> Vec<String> {
         use unicode_segmentation::UnicodeSegmentation;
         let text = std::str::from_utf8(bytes).unwrap();
@@ -747,8 +688,6 @@ mod tests {
         row
     }
 
-    /// A terminal that gives the soft hyphen a column (glibc `wcwidth`, pyte) and one that gives
-    /// it none (iTerm2) paint the same row: the hyphen never reaches the terminal.
     #[test]
     fn a_soft_hyphen_never_shifts_the_cells_after_it() {
         let bytes = paint_frames(&["a\u{ad}b"], 4);
@@ -762,8 +701,6 @@ mod tests {
         );
     }
 
-    /// A terminal that measures a VS16 emoji one column wide (vt100, like iTerm2) keeps no stale
-    /// character in the second cell the paint assigns it.
     #[test]
     fn a_two_column_cluster_leaves_no_stale_cell_on_a_narrow_measuring_terminal() {
         let bytes = paint_frames(&["abcd", "\u{26a0}\u{fe0f}cd"], 4);
@@ -780,7 +717,6 @@ mod tests {
 
     #[test]
     fn writer_injects_open_close_around_link_cells() {
-        // Link covers the `cd` label at columns 4..6 of row 0.
         let frame = vec![vec![
             Span::raw("    "),
             Span::raw(osc8_open("https://z")),
@@ -809,9 +745,6 @@ mod tests {
             None,
             "fallback URL is outside the label's region"
         );
-        // The actual render has separate label/body and dim fallback spans.
-        // Pin that boundary; this is not a test of splitting a homogeneous
-        // writer chunk across a link range in the middle of its bytes.
         let out = paint(&frame, &[b"\x1b[1;1Hdocs", b" (https://example.com)"]);
         assert!(out.contains(&format!(
             "{}docs{}",
@@ -824,8 +757,6 @@ mod tests {
 
     #[test]
     fn writer_keeps_region_open_across_style_changes() {
-        // The link covers columns 0..4; a color SGR lands between the two
-        // fragments, so the region must stay open across the SGR bytes.
         let frame = vec![vec![
             Span::raw(osc8_open("https://z")),
             Span::raw("abcd"),

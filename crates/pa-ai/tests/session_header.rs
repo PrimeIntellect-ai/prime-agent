@@ -3,7 +3,6 @@ use pa_types::ai::{Context, Model};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// Issue one request against a local capture server and return its wire headers.
 async fn capture(api: &str, session_id: Option<&str>) -> Vec<(String, String)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -60,7 +59,6 @@ async fn capture(api: &str, session_id: Option<&str>) -> Vec<(String, String)> {
         .unwrap()
 }
 
-/// A session-scoped request declares its session identity on the wire, on every transport.
 #[tokio::test]
 async fn session_identity_header_reaches_every_transport() {
     for api in [
@@ -83,7 +81,6 @@ async fn session_identity_header_reaches_every_transport() {
     }
 }
 
-/// A session-less request fabricates no identity (`OTel GenAI`: gateways must not invent ids).
 #[tokio::test]
 async fn session_less_request_carries_no_session_identity_header() {
     for api in ["openai-completions", "openai-responses"] {

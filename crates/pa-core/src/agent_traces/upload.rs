@@ -1,7 +1,3 @@
-//! The upload concern: the one-session upload options, the outcome-logged
-//! upload entry point, the gated perform arm with its cursor/header/context
-//! resolution, and the retriable `fetch_with_retry` loop.
-
 use super::{
     active_git_context, delay, encode_uri_component, is_retriable_transport_error,
     log_agent_trace_outcome, read_agent_trace_outbox_entry, read_response_message,
@@ -13,15 +9,11 @@ use super::{
     TRACE_UPLOAD_MAX_RETRIES, TRACE_UPLOAD_RATE_LIMIT_WINDOW_MS,
 };
 
-/// One upload arm's inputs: the session file (None is TS's
-/// `no_session_file`), the daemon-shared directories, and the transport.
 pub struct TraceUploadOptions<'a> {
     pub session_file: Option<&'a Path>,
     pub cwd: &'a Path,
     pub agent_dir: &'a Path,
-    /// TS `requireEnabled !== false`.
     pub require_enabled: bool,
-    /// TS `reloadConfig !== false`.
     pub reload_config: bool,
     pub base_url: Option<&'a str>,
     pub http: &'a dyn TraceHttp,
@@ -31,7 +23,6 @@ pub struct TraceUploadOptions<'a> {
 }
 
 impl TraceUploadOptions<'_> {
-    /// The reload gate then the setting.
     fn enabled(&self) -> bool {
         let mut settings = crate::settings::SettingsManager::create(self.cwd, self.agent_dir);
         if self.reload_config {
@@ -41,15 +32,12 @@ impl TraceUploadOptions<'_> {
     }
 }
 
-/// The upload with its outcome logged to the trace log.
 pub async fn upload_trace_file(options: &TraceUploadOptions<'_>) -> TraceUploadResult {
     let result = perform_agent_trace_upload(options, None).await;
     log_agent_trace_outcome(options.agent_dir, options.session_file, &result);
     result
 }
 
-/// The gate variant is the upload-all call: perform with the shared
-/// request slot.
 pub(super) async fn perform_agent_trace_upload(
     options: &TraceUploadOptions<'_>,
     before_request: Option<&TraceRequestGate>,
@@ -72,8 +60,6 @@ pub(super) async fn perform_agent_trace_upload(
             max_bytes: MAX_TRACE_BYTES,
         };
     }
-    // Cursor invariant: an automatic upload never re-sends a file whose
-    // content already matches its uploaded cursor.
     if options.require_enabled
         && signature_equals(
             read_agent_trace_outbox_entry(options.agent_dir, session_file),
@@ -93,8 +79,6 @@ pub(super) async fn perform_agent_trace_upload(
     if options.require_enabled && !options.enabled() {
         return TraceUploadResult::Disabled;
     }
-    // Bound the read itself: an append racing the initial stat must not allocate
-    // an arbitrarily large body or bypass the server's 20 MiB limit.
     let read_body = async {
         use tokio::io::AsyncReadExt;
         let file = tokio::fs::File::open(session_file).await?;
@@ -208,8 +192,6 @@ pub(super) async fn perform_agent_trace_upload(
     }
 }
 
-/// The gate runs before every attempt, the retriable statuses/network
-/// errors back off with jitter, and 503 honors `Retry-After`.
 pub(super) async fn fetch_with_retry(
     options: &TraceUploadOptions<'_>,
     url: &str,
@@ -220,7 +202,6 @@ pub(super) async fn fetch_with_retry(
     let mut attempt: u32 = 0;
     loop {
         if let Some(gate) = before_request {
-            // A cancelled wait ends the upload.
             gate.before_request(options.cancel, options.on_upload_delay.as_ref())
                 .await?;
         }

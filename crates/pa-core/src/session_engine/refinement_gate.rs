@@ -1,8 +1,5 @@
-//! The live master switch and model-boundary filtering. Durable history is untouched.
-
 use pa_types::session::AgentMessage;
 
-/// The single live policy read for scheduling, planning, apply, and context delivery.
 pub(crate) fn enabled(settings: Option<&crate::settings::SettingsManager>) -> bool {
     settings.is_none_or(|settings| settings.reopen().get_harness_refinements())
 }
@@ -13,7 +10,6 @@ impl super::AgentSession {
     }
 }
 
-/// Remove only typed harness rows; never interpret a user's quoted text as metadata.
 pub(crate) fn without_refinements(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
     messages
         .into_iter()
@@ -41,9 +37,6 @@ pub(crate) fn without_refinements(messages: Vec<AgentMessage>) -> Vec<AgentMessa
         .collect()
 }
 
-/// Resolve at every provider request, including tool continuations and retries.
-/// I/O runs off the async worker. Filtering precedes conversion while provenance is typed;
-/// the `images.blockImages` gate applies to the converted provider rows.
 pub(crate) fn convert_to_llm(
     settings: crate::settings::SettingsManager,
 ) -> pa_agent::agent_loop::ConvertToLlmFn {
@@ -202,7 +195,6 @@ mod tests {
                 super::super::messages::loop_convert_to_llm(live).len(),
                 usize::from(resumed)
             );
-            // Re-enable without a reload (the busy-session case): the next admission loads state.
             settings.set_harness_refinements(true).unwrap();
             assert!(engine.session.auto_refine_allowed());
             assert!(engine
@@ -229,7 +221,6 @@ mod tests {
                 "a consumed digest must not be re-armed by disabling and enabling"
             );
             settings.set_harness_refinements(false).unwrap();
-            // The history remains inspectable even though it is absent from model context.
             if resumed {
                 assert!(engine.session.entries().await.iter().any(|entry| matches!(entry,
                     pa_types::session::FileEntry::CustomMessage { payload, .. } if payload.custom_type == "harness_digest")));

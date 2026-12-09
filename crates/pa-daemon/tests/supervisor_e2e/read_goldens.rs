@@ -1,12 +1,7 @@
-//! Session-read commands over the persisted branch against differential
-//! goldens captured from the live TS daemon.
-
 use std::path::Path;
 
 use super::*;
 
-// Differential goldens from the live TS daemon (protocol 7, schema 28:
-// read-only `get_session_header` / `get_session_stats` on a live session).
 #[test]
 fn session_stats_and_header_match_live_daemon_goldens() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -35,8 +30,6 @@ fn session_stats_and_header_match_live_daemon_goldens() {
     );
     let created = client.read_response("c1");
     assert_eq!(created["success"], true, "create failed: {created}");
-    // `id` is the short display/selector id; `sessionId` is the persisted
-    // session UUID (what `get_session_header` / `get_session_stats` report).
     let session_id = created["data"]["id"]
         .as_str()
         .or_else(|| created["data"]["sessionId"].as_str())
@@ -47,7 +40,6 @@ fn session_stats_and_header_match_live_daemon_goldens() {
         .expect("sessionId in create response")
         .to_string();
 
-    // The turn's streamed events go to attached clients only.
     client.send_command(
         "a1",
         &serde_json::json!({ "type": "attach", "activeSessionId": session_id }),
@@ -61,12 +53,8 @@ fn session_stats_and_header_match_live_daemon_goldens() {
     );
     let (ack, mut turn_lines) = client.read_response_and_lines("p1");
     assert_eq!(ack["success"], true, "prompt failed: {ack}");
-    // The turn's events may precede the prompt reply (TS order), so the
-    // lines buffered during the ack count toward the drain.
     client.take_session_event(&mut turn_lines, "turn_end");
 
-    // get_session_header: the TS golden shape
-    // {"header": { type, version, id, timestamp, cwd, parentSession?, rlmDepth?, git? }}.
     client.send_command(
         "h1",
         &serde_json::json!({ "type": "get_session_header", "activeSessionId": session_id }),
@@ -90,16 +78,11 @@ fn session_stats_and_header_match_live_daemon_goldens() {
         .keys()
         .map(String::as_str)
         .collect();
-    // The TS session-file header key order (the comment above): the JSON
-    // map preserves insertion order, so this is the wire byte order.
     assert_eq!(
         header_keys,
         vec!["type", "version", "id", "timestamp", "cwd", "rlmDepth"]
     );
 
-    // get_session_stats: the TS stats shape over the scripted turn. The
-    // scripted engine has no model, so `contextUsage` is omitted exactly like
-    // a TS session without a model context window.
     client.send_command(
         "st1",
         &serde_json::json!({ "type": "get_session_stats", "activeSessionId": session_id }),
@@ -118,7 +101,6 @@ fn session_stats_and_header_match_live_daemon_goldens() {
     assert_eq!(data["toolResults"], 0);
     assert_eq!(data["totalMessages"], 2);
     assert_eq!(data["cost"], 0.0);
-    // Scripted usage block: input 120, output 8.
     assert_eq!(data["tokens"]["input"], 120);
     assert_eq!(data["tokens"]["output"], 8);
     assert_eq!(data["tokens"]["cacheRead"], 0);
@@ -130,7 +112,6 @@ fn session_stats_and_header_match_live_daemon_goldens() {
         .keys()
         .map(String::as_str)
         .collect();
-    // TS `SessionStats` key order: the JSON map preserves insertion order.
     assert_eq!(
         stats_keys,
         vec![

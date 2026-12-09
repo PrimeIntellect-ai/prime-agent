@@ -129,7 +129,6 @@ def confirm_cleanup(root, observed):
         threading.Event().wait(0.025)
         remaining = owned_processes(root)
     observed['remaining_owned_processes'] = remaining
-    # Failure stays red, even when fixture-owned fallback cleanup succeeds.
     if remaining:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid, start in remaining.items():
@@ -158,8 +157,6 @@ def request_contract(request):
              if row.get('role') == 'user']
     count = users.count(PROMPT)
     assert count == 1, 'expected current fixture prompt exactly once'
-    # Harness digests and unrelated prompt layers are outside the TLS contract.
-    # Every raw message remains in the receipt's captured provider request.
     return {'path': request['path'], 'authorization': request['authorization'],
             'model': body.get('model'), 'stream': body.get('stream'),
             'current_prompt': PROMPT, 'current_prompt_count': count}
@@ -206,11 +203,6 @@ def run_case(binary, root, trusted, key, cert, ca_cert, unrelated, observation):
         active = created.get('activeSessionId') or created.get('id')
         assert active, created
         client.call('attach', activeSessionId=active)
-        # The ordinary UI requests its slash-command catalog before a turn.
-        # This public read builds Rust's lazy core before user admission; a
-        # real fixture template proves the build succeeded rather than
-        # accepting its empty-on-build-error fallback. Cold admission is
-        # separately blocked by the known #3560 bug, not normalized here.
         catalog = client.call('get_commands', activeSessionId=active)
         observation['startup_command_catalog'] = catalog
         assert any(row.get('name') == 'transport-warm' for row in catalog['commands']), catalog
@@ -218,9 +210,6 @@ def run_case(binary, root, trusted, key, cert, ca_cert, unrelated, observation):
         try:
             client.call('prompt_and_wait', activeSessionId=active, message=PROMPT)
         except AssertionError:
-            # Certificate failure can surface as an unsuccessful wait response.
-            # It is only valid after the actual terminal assistant error below;
-            # any other command/transport failure remains red.
             response = client.wire[-1]
             assert not trusted and response.get('type') == 'response' and response.get('success') is False, response
             observation['prompt_wait_failure'] = response

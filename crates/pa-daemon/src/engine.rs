@@ -122,28 +122,16 @@ pub trait SessionEngine: Send + Sync {
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     );
 
-    /// Abort the in-flight turn eagerly: the live run's provider fetch
-    /// cancels immediately, not at the next streamed event. Engines without
-    /// a real agent loop no-op.
     fn abort_in_flight_turn(&self) {}
 
-    /// Stop only the session's detached (backgrounded) kernel cell — the
-    /// scoped idle cancel's target: no queue is touched, no turn is
-    /// aborted, and `false` answers when no detached execution runs.
-    /// Engines without a kernel no-op.
     fn abort_background_cell(&self) -> bool {
         false
     }
 
-    /// Switch the queue delivery modes live: apply the persisted mode to
-    /// the engine's agent-level queues too.
     fn set_queue_modes(&self, steering: Option<&str>, follow_up: Option<&str>) {
         let _ = (steering, follow_up);
     }
 
-    /// Run one side question: a second LLM turn over a clone of the
-    /// conversation, excluded from the session history. `signal` aborts;
-    /// `sink` receives partial answers.
     fn run_side_question(
         &self,
         request: SideQuestionRequest,
@@ -482,31 +470,24 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { pa_core::session_engine::semantic_edges::SemanticEdgeSet::default() })
     }
 
-    /// The connection-surface command catalog: prompt templates, then
-    /// skills. Engines without a resource surface report none.
     fn connection_commands(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
         Box::pin(async { Vec::new() })
     }
 
-    /// The connection resource snapshot: context files, skills, prompts,
-    /// and their diagnostics.
     fn resource_snapshot(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + '_>> {
         Box::pin(async { empty_resource_snapshot() })
     }
 
-    /// The session's system prompt. Engines without a prompt report the
-    /// empty string.
     fn system_prompt(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
         Box::pin(async { Ok(String::new()) })
     }
 
-    /// One tool definition by name, when the engine exposes one.
     fn tool_definition(
         &self,
         _name: &str,
@@ -530,14 +511,7 @@ pub trait SessionEngine: Send + Sync {
         anyhow::bail!("This session does not support refinement")
     }
 
-    /// Spawn the refinement child (the daemon `refine` command without a
-    /// `rollbackId`): fire-and-wake — the child plans and its proposal
-    /// applies when it settles. Answers the child's id.
-    ///
     /// # Errors
-    ///
-    /// Errors when the engine does not support refinement, the session
-    /// build, or the spawn admission fails.
     fn spawn_refinement_child(
         &self,
         options: pa_core::session_engine::refine::RefineOptions,
@@ -547,8 +521,6 @@ pub trait SessionEngine: Send + Sync {
         anyhow::bail!("This session does not support refinement")
     }
 
-    /// The session's RLM max-depth status `{ maxDepth, source }`, with the
-    /// TS source vocabulary (`default` | `env` | `global` | `inherited` | `chat`).
     fn rlm_max_depth_status(&self) -> Value {
         json!({
             "maxDepth": crate::rlm_children::DEFAULT_RLM_MAX_DEPTH,
@@ -556,8 +528,6 @@ pub trait SessionEngine: Send + Sync {
         })
     }
 
-    /// Cancel one live RLM child run by id (the `cancel_rlm_child`
-    /// command): `true` when a live run was cancelled.
     fn cancel_rlm_child<'a>(
         &'a self,
         child_id: &'a str,
@@ -566,8 +536,6 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { false })
     }
 
-    /// Delete one inactive RLM child by id (TS `deleteInactiveRlmSubagent`).
-    /// Outcomes are TS-verbatim (`"deleted"` | `"not_found"` | `"running"`).
     fn delete_rlm_subagent<'a>(
         &'a self,
         child_id: &'a str,
@@ -578,12 +546,7 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { Ok("not_found") })
     }
 
-    /// Returns `{ maxDepth, source, globalSaved }` plus `globalError` when
-    /// the requested global settings write failed.
-    ///
     /// # Errors
-    ///
-    /// Never errors: the global write failure rides `globalError` instead.
     fn set_rlm_max_depth(&self, max_depth: u64, global: bool) -> Result<Value> {
         let _ = global;
         Ok(json!({ "maxDepth": max_depth, "source": "chat", "globalSaved": false }))

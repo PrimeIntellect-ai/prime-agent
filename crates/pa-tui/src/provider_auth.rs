@@ -1,9 +1,3 @@
-//! Provider auth management (`/login`, `/logout`): the providers selector and the command contract
-//! the composition root implements; credential storage and the OAuth flows live above this crate.
-//! Menu rule: a row whose login flow this build does not carry is marked inline BEFORE selection
-//! (dimmed, the "not available" annotation) and Enter is inert — no row dead-ends in an
-//! after-selection error wall.
-
 use std::pin::Pin;
 
 use crate::fuzzy::fuzzy_filter;
@@ -29,13 +23,9 @@ impl AuthType {
     }
 }
 
-/// How the login runs: the TUI prompts for the key in the panel, or the
-/// composition root runs the provider's flow against the inline auth panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFlow {
     ApiKeyPrompt,
-    /// Run the flow through the inline auth panel (browser OAuth, the
-    /// Prime login, the MCP device flow).
     TerminalFlow,
 }
 
@@ -57,23 +47,16 @@ pub struct ProviderRow {
     pub id: String,
     pub name: String,
     pub auth_type: AuthType,
-    /// The row's status indicator; `None` hides the trailing meta.
     pub status: Option<AuthStatusIndicator>,
     pub flow: AuthFlow,
-    /// Whether a usable credential exists: the onboarding picker's connected check, distinct from
-    /// the display indicator.
     pub configured: bool,
-    /// Whether this build carries the row's login flow (the menu rule:
-    /// unavailable rows are dimmed and Enter is inert).
     pub available: bool,
 }
 
-/// The outcome of one login/logout flow: the status row to show, the error row, or a silent cancel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderAuthOutcome {
     Status(String),
     Error(String),
-    /// The flow was cancelled: silent — no status row, no error row.
     Cancelled,
 }
 
@@ -81,27 +64,16 @@ pub type ProviderRowsFuture = Pin<Box<dyn std::future::Future<Output = Vec<Provi
 pub type ProviderAuthFuture =
     Pin<Box<dyn std::future::Future<Output = ProviderAuthOutcome> + Send>>;
 
-/// `/login` + `/logout` provider auth, implemented by the composition root
-/// (credential storage, OAuth flows, and the provider catalog stay above this crate).
 pub trait ProviderAuthCommands: Send + Sync {
-    /// The login provider rows sorted TS-style (configured first,
-    /// prime-inference first among them, oauth before api key, then by name).
     fn login_options(&self) -> ProviderRowsFuture;
-    /// One row per stored credential, sorted by name.
     fn logout_options(&self) -> ProviderRowsFuture;
-    /// Store the key for `ApiKeyPrompt` rows; an OAuth row arriving here
-    /// answers the silent cancel, never an error wall (unavailable rows never reach this).
     fn login(&self, provider: &ProviderRow, api_key: Option<&str>) -> ProviderAuthFuture;
-    /// The panel-driven flows (the MCP OAuth login, the Prime Inference login): the TUI mounts the
-    /// inline auth panel ([`crate::auth_panel`]) and services the flow's requests.
     fn login_on_panel(
         &self,
         provider: &ProviderRow,
         panel: crate::auth_panel::AuthPanelHandle,
     ) -> ProviderAuthFuture;
     fn logout(&self, provider: &ProviderRow) -> ProviderAuthFuture;
-    /// The subscription-auth warning text when the stored Anthropic credential is an OAuth login or
-    /// the resolved key is a subscription token (`sk-ant-oat...`); `None` when it is not.
     fn anthropic_subscription_warning(&self) -> ProviderWarningFuture;
 }
 
@@ -117,23 +89,15 @@ impl std::fmt::Debug for ProviderAuthCommandsHandle {
     }
 }
 
-/// The Prime Inference provider's id (pa-core's `PRIME_INFERENCE_PROVIDER_ID`).
 pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
-/// The Prime Inference default model's id: the model the onboarding flow
-/// applies after the sign-in when the home has no current model.
 pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
 
-/// The Codex Subscription provider's id (the wire identifier pa-core's
-/// auth exports; carried here because the TUI does not link the session engine).
 pub const OPENAI_CODEX_PROVIDER_ID: &str = "openai-codex";
 
-/// The other subscription providers' ids (the same wire identifiers, carried the same way).
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 pub const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
 pub const XAI_PROVIDER_ID: &str = "xai";
 
-/// The subscription rows whose logins run on the panel; every flow checks the cooperative cancel
-/// flag.
 pub const SUBSCRIPTION_PROVIDER_IDS: [&str; 4] = [
     ANTHROPIC_PROVIDER_ID,
     GITHUB_COPILOT_PROVIDER_ID,
@@ -144,25 +108,22 @@ const PREFERRED_VISIBLE_PROVIDERS: usize = 8;
 
 const SEARCH_PLACEHOLDER: &str = "Search providers";
 
-/// The unavailable row's trailing annotation (the menu rule).
 const NOT_AVAILABLE_LABEL: &str = "not available";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthSelectorAction {
-    /// Navigation or filter editing only.
     None,
-    /// Esc, ctrl+c: close the selector.
     Cancel,
-    /// Enter on a login row: run the provider's flow. `Some(key)` is the
-    /// panel-prompted key; the panel-driven flows carry `None`.
     Login {
         provider: ProviderRow,
         api_key: Option<String>,
     },
-    /// The prompted key was empty: the TS error row.
-    LoginError { message: String },
-    /// Enter on a logout row: remove the credential.
-    Logout { provider: ProviderRow },
+    LoginError {
+        message: String,
+    },
+    Logout {
+        provider: ProviderRow,
+    },
 }
 
 enum Mode {
@@ -190,8 +151,6 @@ pub struct ProviderAuthSelector {
 }
 
 impl ProviderAuthSelector {
-    /// Build the selector over the hook's rows; the empty list still opens
-    /// (the panel renders the empty message).
     #[must_use]
     pub fn new(kind: AuthSelectorKind, providers: Vec<ProviderRow>) -> Self {
         let mut selector = ProviderAuthSelector {
@@ -207,8 +166,6 @@ impl ProviderAuthSelector {
         selector
     }
 
-    /// Preselect a provider's row (the model-picker sign-in route mounts the selector on the row
-    /// the picked model needs); a provider without a row keeps the top selection.
     pub fn preselect_provider(&mut self, provider_id: &str) {
         if let Some(position) = self
             .filtered
@@ -219,7 +176,6 @@ impl ProviderAuthSelector {
         }
     }
 
-    /// The panel title (the API-key prompt uses `Login to {provider}`).
     fn title(&self) -> String {
         match &self.mode {
             Mode::Prompt { provider, .. } => format!("Login to {}", provider.name),
@@ -265,8 +221,6 @@ impl ProviderAuthSelector {
             .map(|index| self.providers[*index].clone())
     }
 
-    /// One bracketed paste (TS routes the raw data to the open input):
-    /// the API-key prompt takes it, the provider search filters with it.
     pub fn paste(&mut self, text: &str) {
         match &mut self.mode {
             Mode::Prompt { input, .. } => input.paste(text),
@@ -280,7 +234,6 @@ impl ProviderAuthSelector {
         }
     }
 
-    /// One key id (TS `handleInput`).
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> AuthSelectorAction {
         if key == "ctrl+c" {
             return AuthSelectorAction::Cancel;
@@ -359,7 +312,6 @@ impl ProviderAuthSelector {
                                         };
                                         AuthSelectorAction::None
                                     }
-                                    // The menu rule: an unavailable row never starts a flow.
                                     AuthFlow::TerminalFlow if !provider.available => {
                                         AuthSelectorAction::None
                                     }
@@ -387,17 +339,10 @@ impl ProviderAuthSelector {
         self.kind == AuthSelectorKind::Logout
     }
 
-    /// The panel's rendered rows. The hint rows render the effective bindings,
-    /// so a user `keybindings.json` override moves the hint with the handler.
     pub fn render(&mut self, theme: &Theme, width: usize, kb: &KeybindingsManager) -> Vec<Line> {
         let mut lines: Vec<Line> = Vec::new();
-        // The logout selector and the API-key prompt keep their framed header; the login menu
-        // matches the /model and /mcp pickers (operator directive 2026-09-25): the search bar is
-        // the frame's first row — no header block, no leading blank.
         let framed = self.is_logout() || !matches!(self.mode, Mode::List);
         if framed {
-            // `MenuPanel` inline chrome: the borderMuted rule and the muted
-            // one-space title (the content's own `startContent` blank opens the body).
             lines.push(vec![
                 theme.fg_span(ThemeColor::BorderMuted, "─".repeat(width.max(1)))
             ]);
@@ -411,8 +356,6 @@ impl ProviderAuthSelector {
             }
         }
         match &self.mode {
-            // The API-key prompt: the section-title prompt, the plain `> ` field, the blank between
-            // field and actions, and the auth-actions row last — no bottom rule.
             Mode::Prompt { input, .. } => {
                 lines.push(Vec::new());
                 lines.push(vec![
@@ -459,7 +402,6 @@ impl ProviderAuthSelector {
                 continue;
             };
             let selected = index == self.selected;
-            // An unavailable row renders dimmed (the menu rule).
             let label = format!("{} · {}", provider.name, provider.auth_type.label());
             let primary = if provider.available {
                 vec![crate::Span::raw(label)]
@@ -524,7 +466,6 @@ impl ProviderAuthSelector {
                 theme.fg_span(ThemeColor::Border, "─".repeat(width.max(1)))
             ]);
         } else {
-            // One blank line below the hint (the pickers' grammar).
             lines.push(Vec::new());
         }
         lines
@@ -594,13 +535,10 @@ mod tests {
         }
     }
 
-    /// Left and right over the filter: inert over an empty query; the row
-    /// set never changes on either press.
     #[test]
     fn left_and_right_always_edit_the_search() {
         let mut selector =
             ProviderAuthSelector::new(AuthSelectorKind::Login, vec![anthropic(), linear()]);
-        // An empty query: both presses keep it empty and keep every row.
         assert_eq!(selector.search.value(), "");
         selector.handle_key("right", &kb());
         selector.handle_key("left", &kb());
@@ -615,7 +553,6 @@ mod tests {
         assert_eq!(selector.search.value(), "l");
     }
 
-    /// A paste in the list filters the providers (the search takes it).
     #[test]
     fn a_paste_filters_the_provider_list() {
         let mut selector =
@@ -625,8 +562,6 @@ mod tests {
         assert_eq!(selector.filtered.len(), 1);
     }
 
-    /// A paste lands in the API-key prompt (the key reaches the auth
-    /// field, not the hidden composer behind).
     #[test]
     fn a_paste_types_into_the_api_key_prompt() {
         let mut selector = ProviderAuthSelector::new(AuthSelectorKind::Login, vec![openai()]);
@@ -687,8 +622,6 @@ mod tests {
         );
     }
 
-    /// The menu rule: an unavailable row never starts a flow (no
-    /// after-selection error wall).
     #[test]
     fn enter_on_an_unavailable_row_is_inert() {
         let mut selector = ProviderAuthSelector::new(AuthSelectorKind::Login, vec![anthropic()]);
@@ -703,8 +636,6 @@ mod tests {
         );
     }
 
-    /// The menu rule's render: an unavailable row is dimmed and carries the
-    /// "not available" annotation; a signed-in row keeps the TS row shape.
     #[test]
     fn the_panel_marks_unavailable_rows_before_selection() {
         let codex_signed_in = ProviderRow {
@@ -728,7 +659,6 @@ mod tests {
                 && row.contains("configured")
                 && !row.contains("not available")
         }));
-        // The unavailable row: the dimmed primary (a themed span) plus the annotation.
         let unavailable_row = rows
             .iter()
             .find(|line| plain(line).contains("Anthropic · subscription"))
@@ -786,9 +716,6 @@ mod tests {
 
     #[test]
     fn the_panel_renders_the_ts_chrome() {
-        // The login menu matches the /model and /mcp pickers (operator directive 2026-09-25): the
-        // frame opens with the search field itself — no header block, no leading blank — the rows
-        // follow, and the hint is the last content row with one blank under it.
         let mut selector =
             ProviderAuthSelector::new(AuthSelectorKind::Login, vec![openai(), linear()]);
         selector.render(&theme(), 80, &kb());
@@ -860,9 +787,6 @@ mod tests {
         );
     }
 
-    /// The API-key prompt frame (operator addendum: the /login prompt aligns with the TS login
-    /// dialog): the borderMuted rule, the muted `Login to {provider}` title, the `Enter API key:`
-    /// section title, the plain `> ` field, and the auth-actions row last — no bottom rule.
     #[test]
     fn the_api_key_prompt_renders_the_ts_login_dialog_frame() {
         let mut selector = ProviderAuthSelector::new(AuthSelectorKind::Login, vec![openai()]);

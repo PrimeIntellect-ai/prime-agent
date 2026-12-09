@@ -100,26 +100,15 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The create-time session-model restore (see
-    /// [`SessionEngine::restore_session_model`]): reset the selection to the
-    /// spawn-time fallback, read the saved model context, give the in-flight
-    /// refreshes the bounded readiness window, and record the decision.
-    /// Explicit spawn flags win; a miss records the fallback (never silent).
     pub(super) async fn restore_session_model_at(
         &self,
         session_path: &std::path::Path,
         pre_read: Option<crate::engine::SavedSessionContext>,
     ) {
-        // An unpersisted session (an in-memory fork or a no-session worker's
-        // replacement) has no file to read: the reset must not run with
-        // nothing to restore.
         if session_path.as_os_str().is_empty() {
             return;
         }
         self.reset_selection_to_spawn_fallback();
-        // The file pins the model and thinking level. A caller that already
-        // read the context hands it in; otherwise the scan is plain file work on
-        // a potentially large file — park it on a blocking thread.
         let saved = if let Some(saved) = pre_read {
             saved
         } else {
@@ -133,9 +122,6 @@ impl AgentSessionEngine {
             };
             saved
         };
-        // TS `createAgentSession` re-reads the saved thinking level at every
-        // boot when the runtime config carries no explicit flag: the pinned
-        // level wins over the settings/medium default.
         if self.current_selection().thinking.is_none() {
             if let Some(level) = saved.thinking {
                 self.configure_model(EngineModelSelection {
@@ -144,9 +130,6 @@ impl AgentSessionEngine {
                 });
             }
         }
-        // An explicit create flag wins for the MODEL — the saved thinking
-        // above still applies, and the restore skips the model's readiness
-        // window entirely.
         if self.current_selection().model.is_some() {
             return;
         }
@@ -166,8 +149,6 @@ impl AgentSessionEngine {
         let (model, fallback_message) = if let Some(restored) = restored {
             (Some((restored.provider, restored.id)), None)
         } else {
-            // The restore miss is on the record — the startup chain owns the
-            // session.
             let fallback = self.startup_chain_model(&mut registry);
             let message = match &fallback {
                 Some(fallback) => format!(
@@ -187,9 +168,6 @@ impl AgentSessionEngine {
             model,
             fallback_message,
         });
-        // The decision is on the record, so the level must resolve against the
-        // model this session runs on; a concurrent read may have populated the
-        // cache against the startup chain, so drop it once more.
         *self
             .effective_thinking
             .write()
@@ -197,9 +175,6 @@ impl AgentSessionEngine {
         let _ = self.effective_thinking();
     }
 
-    /// The restored-from-session resolution for the engine's current session
-    /// file: a catalog flap never silently drifts to the featured default; a
-    /// decision for another file is ignored.
     fn restored_model_resolution(
         &self,
         registry: &pa_core::models::ModelRegistry,
@@ -221,16 +196,11 @@ impl AgentSessionEngine {
         pa_core::models::resolve_cli_model(Some(&provider), &model_id, registry.get_all()).model
     }
 
-    /// Emit the daemon model-allowlist refusal's adoption event (schema v1
-    /// `model refused`) from any of this worker's enforcement seams.
     pub(crate) fn note_model_refused(&self, surface: &str, selector: &str) {
         self.model_refusal_telemetry
             .note_refused(surface, selector, &self.cwd());
     }
 
-    /// Resolve the model through the composed registry, then enforce the
-    /// settings `allowedModels` allowlist: a resolution outside the allowlist
-    /// fails loudly here (never a silent fallback), emitting `model refused`.
     pub(super) fn resolve_registry_model(&self) -> anyhow::Result<Model> {
         let model = self.resolve_registry_model_unchecked()?;
         let selector = format!("{}/{}", model.provider, model.id);
@@ -263,9 +233,6 @@ impl AgentSessionEngine {
             };
             return Ok(model);
         };
-        // The full catalog, not the auth-configured list: a saved or switched
-        // model keeps resolving when no credential is visible; run-start auth
-        // validation reports it.
         let all: Vec<Model> = registry.get_all().to_vec();
         let resolved =
             pa_core::models::resolve_cli_model(selection.provider.as_deref(), model_name, &all);
@@ -301,16 +268,6 @@ impl AgentSessionEngine {
             .shown = Some(warning);
     }
 
-    /// Test seam: a scripted faux provider (same script contract as pa-cli's
-    /// print runtime) drives the engine without the network. The provider
-    /// registers once per engine: its queued responses then span the whole
-    /// session (multi-turn scripts), instead of replaying from the top on
-    /// every model resolution.
-    ///
-    /// The script model serves the session while the selection is unset or
-    /// names it; any other selection resolves through the registry (a
-    /// models.json faux-api model streams through this engine's scripted
-    /// provider).
     pub(crate) fn resolve_model(&self) -> anyhow::Result<Model> {
         if let Some(script) = &self.config.faux_script {
             let model = if let Some(model) = self.faux_model.get() {
@@ -341,11 +298,6 @@ impl AgentSessionEngine {
         self.resolve_registry_model()
     }
 
-    /// The session's live model for summarization-side model calls
-    /// (compaction, branch summaries, side questions): the provider target
-    /// the stream reads per call — never a fresh resolution
-    /// ([`Self::resolve_model`] can resolve differently). Falls back to it
-    /// before the session's first build.
     pub(crate) fn session_model(&self) -> anyhow::Result<Model> {
         if let Some(target) = self
             .provider_target
@@ -358,9 +310,6 @@ impl AgentSessionEngine {
         self.resolve_model()
     }
 
-    /// The effective session thinking level: the create-config flag, then the
-    /// settings default, then "medium" — clamped to what the model supports; an
-    /// unresolvable model degrades to "off". Resolved once and cached.
     pub(crate) fn effective_thinking(&self) -> pa_types::ai::ModelThinkingLevel {
         if let Some(level) = *self
             .effective_thinking
@@ -380,7 +329,6 @@ impl AgentSessionEngine {
                     .get_default_thinking_level()
                     .map(pa_core::settings::ThinkingLevelSetting::model_level)
             })
-            // TS `DEFAULT_THINKING_LEVEL`.
             .unwrap_or(pa_types::ai::ModelThinkingLevel::Medium);
         let resolved = match model {
             Ok(model) => pa_ai::models::clamp_thinking_level(&model, requested),
@@ -393,10 +341,6 @@ impl AgentSessionEngine {
         resolved
     }
 
-    /// Bind the selection's explicit key to the provider it was configured
-    /// for: the selection's provider, else the provider its model resolves
-    /// to now (TS binds `--api-key` to the initial model's provider, v0.9.8
-    /// main.ts:862).
     pub(super) fn bind_selection_api_key(&self) {
         let provider = self
             .current_selection()
@@ -574,16 +518,9 @@ impl AgentSessionEngine {
     }
 }
 
-/// The saved model context of a session file: the pinned `(provider,
-/// model)` and the saved thinking level, present only when the file carries
-/// a `thinking_level_change` row. `None` when the file cannot be read (the
-/// create flow owns that failure).
 pub(crate) fn saved_session_context(
     path: &std::path::Path,
 ) -> Option<crate::engine::SavedSessionContext> {
-    // Reads the saved (provider, model) + thinking level from the retained
-    // window; unsupported files and malformed retained rows fall back to the
-    // full open inside `open_windowed`.
     let store = crate::session_store::SessionFile::open_windowed(path).ok()?;
     let has_thinking_level = store.has_thinking_level();
     Some(saved_session_context_from_parts(
@@ -592,9 +529,6 @@ pub(crate) fn saved_session_context(
     ))
 }
 
-/// The saved context derived from an already-folded `restored_settings()`
-/// value: the create path folds the context once, so a pre-read context and a
-/// file-read context are identical by construction.
 pub(crate) fn saved_session_context_from_parts(
     context: &pa_core::session::SessionContext,
     has_thinking_level: bool,
@@ -607,9 +541,6 @@ pub(crate) fn saved_session_context_from_parts(
     }
 }
 
-/// Register the faux provider from a script and return its model. Scripts
-/// carry plain-text responses or content-block arrays (thinking, text, tool
-/// calls) so harnesses can script full turns. Verification harness only.
 fn faux_model_from_script(script: &str) -> anyhow::Result<Model> {
     let script: serde_json::Value = serde_json::from_str(script)?;
     let parsed = pa_ai::faux::script::parse_faux_script(&script).map_err(anyhow::Error::msg)?;

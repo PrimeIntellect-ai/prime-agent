@@ -1,12 +1,6 @@
-//! The runtime source concern: the packaged
-//! sidecar layout, the source-checkout fallback, and the content identity
-//! that invalidates an existing venv on any runtime change.
-
 use super::{expand_home, Digest, Path, PathBuf};
 use anyhow::Context;
 
-/// Directory of the installed `prime-agent-runtime` sources. The Rust binary ships the same sidecar
-/// layout the compiled TS executable uses.
 pub(in crate::kernel::bootstrap) fn package_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("PI_PACKAGE_DIR") {
         if !env_dir.is_empty() {
@@ -19,8 +13,6 @@ pub(in crate::kernel::bootstrap) fn package_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The packaged sidecar directory (the exe-adjacent layout): the TS `runtimeCandidateDirs`
-/// bun-binary candidates.
 pub(in crate::kernel::bootstrap) fn packaged_runtime_dir() -> Option<PathBuf> {
     resolve_runtime_source_dir(&package_dir(), None)
 }
@@ -30,14 +22,10 @@ fn resolve_runtime_source_dir(package: &Path, checkout: Option<&Path>) -> Option
         package.join("prime-agent-runtime"),
         package.join("dist").join("prime-agent-runtime"),
     ];
-    // Source checkouts keep the sidecar at the workspace root (TS resolves
-    // module-relative monorepo candidates the same way).
     if let Some(root) = checkout {
         candidates.push(root.join("prime-agent-runtime"));
     }
     candidates.into_iter().find_map(|candidate| {
-        // Always pass an absolute filesystem path to uv, including when
-        // PI_PACKAGE_DIR was relative. A manifest alone is not a runtime.
         let candidate = candidate.canonicalize().ok()?;
         if !["pyproject.toml", "src/rlm/__init__.py", "src/rlm/repl.py"]
             .iter()
@@ -65,8 +53,6 @@ pub(in crate::kernel::bootstrap) fn require_runtime_source_dir() -> anyhow::Resu
     )
 }
 
-/// Hash the manifest, Python sources, and packaged machine library so any
-/// runtime change invalidates an existing venv.
 pub(in crate::kernel::bootstrap) fn hash_runtime_source(
     source_dir: &Path,
 ) -> anyhow::Result<String> {
@@ -99,12 +85,9 @@ pub(super) fn collect_python_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyh
     Ok(())
 }
 
-/// Collect every file under the packaged machine library (`src/rlm/machines`,
-/// any extension: the wheel ships the MACHINE.md files as package data), so
-/// machine changes invalidate an existing venv exactly like a `.py` change.
 fn collect_package_data_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     if !dir.is_dir() {
-        return Ok(()); // a runtime payload without a machine library is legal
+        return Ok(());
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -154,7 +137,6 @@ mod tests {
             let contents = std::fs::read(&path)?;
             std::fs::remove_file(&path)?;
             assert_eq!(resolve_runtime_source_dir(package, None), None);
-            // A directory with the expected file name is also invalid.
             std::fs::create_dir(&path)?;
             assert_eq!(resolve_runtime_source_dir(package, None), None);
             std::fs::remove_dir(&path)?;
@@ -182,7 +164,6 @@ mod tests {
                 Some(runtime.canonicalize()?)
             );
         }
-        // An incomplete first candidate must not hide a valid dist payload.
         std::fs::remove_file(direct.join("src/rlm/repl.py"))?;
         assert_eq!(
             resolve_runtime_source_dir(&package, Some(&checkout)),
@@ -225,7 +206,6 @@ version: 2
         let after = hash_runtime_source(temp.path())?;
         assert_ne!(before, after, "a machine file change is a runtime change");
 
-        // A runtime without the machine library still hashes cleanly.
         std::fs::remove_dir_all(temp.path().join("src").join("rlm").join("machines"))?;
         let bare = hash_runtime_source(temp.path())?;
         assert_ne!(bare, after);

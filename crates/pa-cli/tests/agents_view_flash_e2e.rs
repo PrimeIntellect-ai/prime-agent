@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the agents-view flash (the operator's fleet box:
-//! a departed root's registration-seeded rows stayed top-level until the
-//! catalog re-parented them minutes later): the first render must show the
-//! live roster alone; the catalog keeps every dead row resumable.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -44,7 +36,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -55,7 +46,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -102,10 +93,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     ] {
         command.env_remove(var);
     }
-    // The daemon's default sessions dir must stay the tempdir's agent dir: an
-    // ambient `PRIME_AGENT_SESSION_DIR` (fleet shells export one) would make
-    // the family ledger resolve against the foreign dir, never registering the
-    // seeded family.
     command.env_remove("PRIME_AGENT_SESSION_DIR");
     command.env_remove("PRIME_AGENT_CODING_AGENT_SESSION_DIR");
     command.env(
@@ -117,8 +104,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved-session fixture: a version-3 session header (the parent
-/// linkage for subagents), a display name, and a user/assistant exchange.
 fn write_fixture(
     dir: &Path,
     id: &str,
@@ -153,8 +138,6 @@ fn write_fixture(
     path
 }
 
-/// The client the agents view stands in for: a JSONL protocol client that
-/// keeps every `roster_update` push it reads while awaiting a response.
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -225,8 +208,6 @@ impl Client {
             .unwrap_or_else(|error| panic!("write command {id}: {error}"));
     }
 
-    /// The response for one command id; roster pushes read on the way are
-    /// kept, and the stream frames of a saved-catalog scan are drained.
     fn request(&mut self, id: &str) -> Value {
         loop {
             let line = self.read_line();
@@ -243,7 +224,6 @@ impl Client {
         }
     }
 
-    /// Drain buffered and live `roster_update` pushes until the socket stays quiet for the window.
     fn drain_roster_pushes(&mut self, quiet: Duration) {
         self.roster_updates.clear();
         let mut last_line = Instant::now();
@@ -258,8 +238,6 @@ impl Client {
     }
 }
 
-/// The rows of one roster snapshot whose summary carries the dead family's
-/// marker (a `rlmChildId` under the parent, or the parent's own session file).
 fn family_rows(roster: &[Value], parent_file: &Path, child_prefix: &str) -> usize {
     roster
         .iter()
@@ -280,7 +258,6 @@ fn roster_of(response: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The first frame of one headless view run (the mount draw precedes the saved-catalog fetch).
 fn first_frame(frames: &[String]) -> String {
     frames
         .first()
@@ -325,7 +302,6 @@ fn view_options(socket: &Path, session_dir: &Path) -> AgentsViewOptions {
     }
 }
 
-/// The dead family's children count: hundreds, like the operator's box.
 const DEAD_CHILDREN: usize = 300;
 
 #[tokio::test]
@@ -338,8 +314,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("session dir");
 
-    // The mock provider registers without any prompt ever running (the create and the stop are
-    // turn-free paths).
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -365,8 +339,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
     )
     .expect("write models.json");
 
-    // The dead family: one parent in the sessions dir and hundreds of subagent
-    // transcripts under session-artifacts (the RLM layout the scan never visits).
     let parent_file = write_fixture(
         &sessions_dir,
         "flash-parent",
@@ -405,7 +377,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
     let supervisor = spawn_supervisor(&root);
     let mut client = Client::connect(&supervisor.socket);
 
-    // Before the worker registers, the roster is clean of the dead family.
     client.send_command("r0", &json!({ "type": "roster_subscribe" }));
     let before = client.request("r0");
     assert_eq!(before["success"], true, "roster_subscribe: {before}");
@@ -415,8 +386,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
         "an unregistered family never reaches the roster: {before}"
     );
 
-    // The parent's worker registers (the create resumes the fixture file): the
-    // registration seed walks the live ledger family — TS parity while resident.
     client.send_command(
         "c1",
         &json!({
@@ -447,10 +416,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
         "a resident root's own row plus its seeded family serves to subscribers: {resident}"
     );
 
-    // The worker departs (the operator's stale-worker stop): the SEEDED rows
-    // settle out of the roster with the stop, while the parent's own TOP-LEVEL
-    // row PASSIVATES and stays (TS `flipWorkerRosterEntriesInactive` keeps every
-    // stopped non-ephemeral row visible).
     client.send_command(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -486,7 +451,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
         "the stopped parent's row passivated: {passivated_parent}"
     );
 
-    // The saved catalog keeps every dead row resumable (the passive ledger walk).
     client.send_command(
         "s1",
         &json!({ "type": "list_saved_sessions", "cwd": root.to_string_lossy() }),
@@ -504,10 +468,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
         .unwrap_or_default();
     assert_eq!(children, DEAD_CHILDREN, "the dead rows stay resumable");
 
-    // The first frame renders the live roster the moment the surface mounts
-    // (the saved-catalog fetch has not spawned yet) — never the dead family
-    // as top-level entries. The settled frame carries the family through
-    // the parent's collapsed tree.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2_000 },
@@ -543,8 +503,6 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
     );
 }
 
-/// A stopped session's row STAYS visible (TS `flipWorkerRosterEntriesInactive`; the Rust
-/// stop used to delete it — the operator's rows-disappear report).
 #[tokio::test]
 async fn a_stopped_session_stays_visible_in_the_view() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -589,8 +547,6 @@ async fn a_stopped_session_stays_visible_in_the_view() {
     let supervisor = spawn_supervisor(dir.path());
     let mut client = Client::connect(&supervisor.socket);
 
-    // The session runs (its worker registers), then stops: the stop's roster
-    // push must PASSIVATE the row (a `changed` push), never remove it.
     client.send_command(
         "c1",
         &json!({
@@ -621,7 +577,6 @@ async fn a_stopped_session_stays_visible_in_the_view() {
     assert_eq!(killed["success"], true, "kill failed: {killed}");
     client.drain_roster_pushes(Duration::from_millis(500));
 
-    // The snapshot serves the passivated row (the view's roster half).
     client.send_command("r1", &json!({ "type": "roster_subscribe" }));
     let roster = client.request("r1");
     assert_eq!(roster["success"], true, "roster_subscribe: {roster}");
@@ -644,8 +599,6 @@ async fn a_stopped_session_stays_visible_in_the_view() {
         "lifecycle stays live (TS passivation): {entry}"
     );
 
-    // The view's FIRST frame shows the stopped session in the Inactive section — from the roster
-    // alone, before the catalog loads.
     let plan = AgentsHeadlessPlan {
         steps: vec![AgentsStep::WaitSettle { timeout_ms: 2_000 }],
         width: 120,

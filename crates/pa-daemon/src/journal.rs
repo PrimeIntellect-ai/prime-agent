@@ -1,6 +1,3 @@
-//! Append-only recovery journals: the worker journal records the latest
-//! busy/operation state and queue snapshots.
-
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,11 +8,8 @@ use std::path::Path;
 
 pub(crate) const RECOVERY_JOURNAL_SUFFIX: &str = ".recovery.jsonl";
 
-/// The worker's orphan-process journal file suffix (TS
-/// `${workerId}.orphans.jsonl`, beside the recovery journal).
 pub(crate) const ORPHAN_JOURNAL_SUFFIX: &str = ".orphans.jsonl";
 
-/// The worker's orphan-process journal path under its descriptor dir.
 #[must_use]
 pub(crate) fn orphan_journal_path(descriptor_dir: &Path, worker_id: &str) -> std::path::PathBuf {
     descriptor_dir.join(format!("{worker_id}{ORPHAN_JOURNAL_SUFFIX}"))
@@ -37,13 +31,7 @@ pub(crate) fn append_record(path: &Path, record: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Append several records as ONE durable write: the batch is
-/// all-or-nothing; the on-disk bytes match the records appended one by one.
-///
 /// # Errors
-///
-/// Returns an error when the open, serialization, write, or sync fails;
-/// the loader skips a partial write's truncated trailing lines.
 pub(crate) fn append_records(path: &Path, records: &[Value]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -63,14 +51,9 @@ pub(crate) fn append_records(path: &Path, records: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the temp journal's data rides a full sync before the swap.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Finalize {
-    /// Bare rename, temp synced before the swap: every failure surfaces
-    /// immediately.
     Synced,
-    /// Bare rename with an UNSYNCED temp: durability is owned by the
-    /// append path — a lost compact falls back to the append-only history.
     Bare,
 }
 
@@ -94,8 +77,6 @@ pub(crate) fn rewrite_records(path: &Path, records: &[Value], finalize: Finalize
     Ok(())
 }
 
-// Complete records must decode exactly before recovery can replace their history.
-// Only an unterminated final JSON fragment may end with incomplete UTF-8.
 pub(crate) fn decode_journal_lines<'a>(bytes: &'a [u8], path: &Path) -> Result<Vec<&'a str>> {
     let mut lines = Vec::new();
     let mut records = bytes.split(|byte| *byte == b'\n').peekable();
@@ -122,9 +103,7 @@ pub(crate) struct JournalWriteOwner {
 
 impl Drop for JournalWriteOwner {
     fn drop(&mut self) {
-        // Closing one descriptor can leave the lock held by an inherited copy.
         if let Err(error) = pa_core::platform::unlock_file(&self.file) {
-            // Drop has no error channel; report without panicking if stderr is unavailable.
             let _ = writeln!(
                 std::io::stderr(),
                 "Prime Agent: failed to release journal ownership: {error}"
@@ -133,9 +112,6 @@ impl Drop for JournalWriteOwner {
     }
 }
 
-// Keep the sidecar inode stable: unlinking can admit a second ownership inode.
-// Empty sidecars remain after retirement; directory entries/inodes can accumulate.
-// Explicit unlock is attempted on guard drop; a failure leaves close as fallback.
 pub(crate) fn journal_write_owner(path: &Path) -> Result<JournalWriteOwner> {
     let mut ownership_path = path.as_os_str().to_os_string();
     ownership_path.push(".writer-lock");
@@ -208,9 +184,6 @@ fn parse_worker_records(path: &Path) -> Result<HashMap<String, WorkerRecoveryRec
     Ok(latest)
 }
 
-/// One parked queue row in a worker queue snapshot: a restored queued
-/// heartbeat still delivers as the `heartbeat_prompt` component instead of
-/// a plain user message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorkerQueueItemRecord {
     pub message: String,
@@ -224,13 +197,8 @@ pub struct WorkerQueueItemRecord {
     pub queue_key: Option<String>,
     #[serde(default = "queue_visible_default")]
     pub queue_visible: bool,
-    /// The item's turn-execution class ("queued"/"injected"/"direct"):
-    /// the batch gathering's compatibility gate. A pre-field record
-    /// restores as "queued" — the only class a fresh snapshot can batch.
     #[serde(default = "queue_policy_default")]
     pub policy: String,
-    /// The forced-steering batch flag: a restored forced item keeps its
-    /// one-turn batch semantics.
     #[serde(default)]
     pub forced_batch: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -246,8 +214,6 @@ fn queue_policy_default() -> String {
 }
 
 impl WorkerQueueItemRecord {
-    /// The record's turn-execution class; an unknown value restores as
-    /// the dominant "queued" class.
     pub(crate) fn policy(&self) -> crate::worker::TurnPolicy {
         match self.policy.as_str() {
             "injected" => crate::worker::TurnPolicy::Injected,
@@ -257,9 +223,6 @@ impl WorkerQueueItemRecord {
     }
 }
 
-/// A worker queue snapshot record: the pending steering/follow-up lanes so
-/// a respawned worker restores its queues. Version 2 lanes carry the full
-/// item records; a version-1 lane is a bare message-text array.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerQueueSnapshotRecord {
     pub version: u32,
@@ -267,20 +230,13 @@ pub struct WorkerQueueSnapshotRecord {
     pub active_session_id: String,
     pub steering: Vec<WorkerQueueItemRecord>,
     pub follow_up: Vec<WorkerQueueItemRecord>,
-    /// The queued-input suspension at snapshot time: a restored parked
-    /// queue stays parked until an explicit resume site clears it.
     #[serde(default)]
     pub suspended: bool,
     pub recorded_at: String,
 }
 
-/// One session's latest queue snapshot as read back for a restore: the
-/// steering and follow-up lanes, and whether queued input was suspended
-/// when they were recorded (a parked queue revives still parked).
 pub type QueueSnapshotLanes = (Vec<WorkerQueueItemRecord>, Vec<WorkerQueueItemRecord>, bool);
 
-/// Latest busy/operation per active session, plus the latest queue
-/// snapshot per session.
 pub struct WorkerRecoveryJournal {
     _write_owner: JournalWriteOwner,
     path: std::path::PathBuf,
@@ -289,14 +245,7 @@ pub struct WorkerRecoveryJournal {
 }
 
 impl WorkerRecoveryJournal {
-    /// Open the worker journal at `path`, creating the parent directory as needed.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when write ownership cannot be acquired, the parent directory cannot
-    /// be created, either
-    /// record pass cannot read an existing journal, or the
-    /// torn-tail heal cannot rewrite it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -310,34 +259,21 @@ impl WorkerRecoveryJournal {
             queue_snapshots,
         };
         if tail_is_torn(path)? {
-            // Recovery can still contain busy verdicts and queued prompts.
-            // Sync the replacement before it takes over their durable history.
             journal.compact(Finalize::Synced)?;
         }
         Ok(journal)
     }
 
-    /// Read the latest worker record per active session straight from a
-    /// journal file.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when an existing journal cannot be read; a missing
-    /// journal reads as an empty set.
     pub fn read_latest(path: &Path) -> Result<Vec<WorkerRecoveryRecord>> {
         Ok(parse_worker_records(path)?.into_values().collect())
     }
 
-    /// Does the journal prove live work at the worker's last exit? A
-    /// restart must not mass-revive historical sessions: a latest `busy`
-    /// record marks in-flight work; an unreadable journal proves nothing.
     #[must_use]
     pub fn read_interrupted(path: &Path) -> bool {
         Self::read_latest(path).is_ok_and(|records| records.iter().any(|record| record.busy))
     }
 
-    /// The newest `busy` record's `recorded_at`, when the journal proves
-    /// live work: the timestamp the boot-revival gate ages the evidence against.
     #[must_use]
     pub fn latest_busy_recorded_at(path: &Path) -> Option<String> {
         Self::read_latest(path)
@@ -348,13 +284,7 @@ impl WorkerRecoveryJournal {
             .max()
     }
 
-    /// Settle every busy session to idle with `operation` (the give-up
-    /// belt): stale busy evidence must not outlive the give-up that
-    /// superseded it, or every boot re-storms the slot.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the journal cannot be opened or a settle record cannot be appended.
     pub fn settle_busy_records(path: &Path, operation: &str) -> Result<()> {
         let mut journal = Self::open(path)?;
         let busy: Vec<WorkerRecoveryRecord> = journal
@@ -374,13 +304,7 @@ impl WorkerRecoveryJournal {
         Ok(())
     }
 
-    /// Record the latest busy/operation state for an active session; an
-    /// unchanged record is skipped.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the record cannot be serialized or appended,
-    /// or the all-idle compaction fails.
     pub fn record(
         &mut self,
         active_session_id: &str,
@@ -407,9 +331,6 @@ impl WorkerRecoveryJournal {
         };
         append_record(&self.path, &serde_json::to_value(&record)?)?;
         self.latest.insert(active_session_id.to_string(), record);
-        // TS parity: the all-idle check runs AFTER the insert (TS checks
-        // after `set`); checking before it, a single-session journal never
-        // compacted.
         if self.latest.values().all(|entry| !entry.busy) {
             self.compact(Finalize::Bare)?;
         }
@@ -421,11 +342,7 @@ impl WorkerRecoveryJournal {
         self.latest.values().cloned().collect()
     }
 
-    /// Persist the pending queue lanes; latest record wins per session.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the snapshot record cannot be serialized or appended.
     pub fn record_queue_snapshot(
         &mut self,
         active_session_id: &str,
@@ -448,14 +365,7 @@ impl WorkerRecoveryJournal {
         Ok(())
     }
 
-    /// Record the queue snapshot and the busy/operation verdict in ONE
-    /// durable append: the verdict never publishes over a snapshot that
-    /// did not persist.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when either record cannot be serialized, the
-    /// batched append fails, or the all-idle compaction fails.
     #[allow(clippy::too_many_arguments)]
     pub fn record_queue_checkpoint(
         &mut self,
@@ -504,8 +414,6 @@ impl WorkerRecoveryJournal {
             .insert(active_session_id.to_string(), snapshot);
         if let Some(record) = record {
             self.latest.insert(active_session_id.to_string(), record);
-            // TS parity (same post-insert check as `record`): the
-            // compaction fires on the all-idle map including the verdict.
             if self.latest.values().all(|entry| !entry.busy) {
                 self.compact(Finalize::Bare)?;
             }
@@ -513,7 +421,6 @@ impl WorkerRecoveryJournal {
         Ok(())
     }
 
-    /// The latest persisted queue rows for `active_session_id`.
     #[must_use]
     pub fn latest_queue_snapshot(&self, active_session_id: &str) -> Option<QueueSnapshotLanes> {
         self.queue_snapshots.get(active_session_id).map(|record| {
@@ -525,13 +432,7 @@ impl WorkerRecoveryJournal {
         })
     }
 
-    /// Read the latest queue snapshot for a session straight from a journal
-    /// file (worker restore on a fresh process).
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the journal exists but cannot be read (a
-    /// missing journal answers `Ok(None)`).
     pub fn read_queue_snapshot(
         path: &Path,
         active_session_id: &str,
@@ -558,8 +459,6 @@ impl WorkerRecoveryJournal {
 }
 
 const QUEUE_SNAPSHOT_RECORD_TYPE: &str = "queue_snapshot";
-/// The current queue-snapshot record version: the lanes carry the full
-/// item records.
 const QUEUE_SNAPSHOT_VERSION: u32 = 2;
 
 fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, WorkerQueueSnapshotRecord>> {
@@ -607,8 +506,6 @@ fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, WorkerQue
     Ok(latest)
 }
 
-/// One snapshot lane: a version-2 entry is the full item record; a
-/// version-1 entry is the bare message text and restores as a plain row.
 fn parse_snapshot_lane(value: Option<&Value>) -> Vec<WorkerQueueItemRecord> {
     value
         .and_then(Value::as_array)
@@ -806,7 +703,6 @@ mod tests {
         fs::write(&path, "").unwrap();
         let mut journal = WorkerRecoveryJournal::open(&path).unwrap();
         journal.record("s1", "sess1", None, false, "ready").unwrap();
-        // Replace the journal with a directory: every append open now fails.
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         let result = journal.record_queue_checkpoint(
@@ -824,8 +720,6 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// TS parity oracle: TS compacts at every changed-idle record, and so
-    /// does the port.
     #[test]
     fn worker_journal_settle_compacts_single_session() {
         let path = temp_path("settle-compacts.recovery.jsonl");
@@ -945,8 +839,6 @@ mod tests {
         assert_eq!(verdict["operation"], "turn_end");
         let snapshot: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(snapshot["type"], "queue_snapshot");
-        // the compact keeps the LATEST snapshot per session: the
-        // settle's (empty) lanes, not the admission's parked row.
         assert_eq!(snapshot["steering"].as_array().map(Vec::len), Some(0));
         drop(journal);
         let reopened = WorkerRecoveryJournal::open(&path).unwrap();
@@ -956,8 +848,6 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// An unchanged verdict appends the snapshot alone and never compacts
-    /// (TS `record` early-returns before its compaction check).
     #[test]
     fn worker_journal_unchanged_verdict_does_not_compact() {
         let path = temp_path("unchanged-nocompact.recovery.jsonl");
@@ -1019,7 +909,7 @@ mod tests {
                 "prompt_accepted",
                 std::slice::from_ref(&item),
                 &[],
-                /*suspended*/ false,
+                false,
             )
             .unwrap();
         let whole = serde_json::to_string(&WorkerRecoveryRecord {
@@ -1039,8 +929,6 @@ mod tests {
 
         drop(journal);
         let mut healed = WorkerRecoveryJournal::open(&path).unwrap();
-        // Reload after a fresh append so the assertions exercise the healed
-        // file, rather than only the state loaded before the rewrite.
         healed
             .record("s1", "sess1", Some("/a.jsonl"), true, "resumed")
             .unwrap();
@@ -1104,7 +992,7 @@ mod tests {
                 images: Vec::new(),
             };
             journal
-                .record_queue_snapshot("s1", &[item], &[], /*suspended*/ false)
+                .record_queue_snapshot("s1", &[item], &[], false)
                 .unwrap();
             drop(journal);
             let mut bytes = fs::read(&path).unwrap();
@@ -1226,7 +1114,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[allow(clippy::used_underscore_binding)] // Intentionally duplicate the private lifetime guard to model an inherited descriptor.
+    #[allow(clippy::used_underscore_binding)]
     fn dropping_a_journal_releases_ownership_while_a_duplicate_handle_survives() {
         let path = temp_path("duplicate-owner.recovery.jsonl");
         let mut owner = WorkerRecoveryJournal::open(&path).unwrap();

@@ -1,8 +1,3 @@
-//! Headless e2e for the dock panels' exit focus (operator ruling
-//! 2026-09-26): ESC/left from a dock panel returns to chat with the
-//! panel's dock item still selected — the dock holds focus, not the
-//! prompt bar; the next Enter re-opens the SAME panel. A panel the agents view requested on open
-//! closes back to the agents view instead.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -24,7 +19,6 @@ use support::{
 
 struct MockSupervisor {
     listener: UnixListener,
-    /// The factory graph reply; `Some` also advertises the factory lane.
     factory_graph: Option<Value>,
 }
 
@@ -36,12 +30,8 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one connection: attach the session with the goal state, then answer the loop's
-    /// requests.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept");
-        // The hello advertises the kernel-bash activity capability: the registry poll is
-        // capability-gated (the dock and the shells view stay empty without it).
         let mut capabilities = vec!["kernel_bash_activity"];
         if self.factory_graph.is_some() {
             capabilities.push("factory_activity");
@@ -124,8 +114,6 @@ impl MockSupervisor {
     }
 }
 
-/// The slim attach result: one session with an actively pursued goal, so every dock group except
-/// Subagents is selectable.
 fn attach_data(id: &str) -> Value {
     let mut response = attach_response(id, "dock exit focus session");
     response["data"]["snapshot"]["state"]["goal"] = json!({
@@ -185,9 +173,6 @@ fn key(code: KeyCode) -> HeadlessStep {
     HeadlessStep::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
-/// The dock's shortcut grab (`app.subagents.focus`, default alt+a): it
-/// keeps the dock's current selection, where the prompt's Down always
-/// lands on the subagents group.
 fn alt_a() -> HeadlessStep {
     HeadlessStep::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
 }
@@ -206,17 +191,11 @@ fn wait_gone(needle: &str) -> HeadlessStep {
     }
 }
 
-/// Enter the dock's Heartbeats panel, leave it with the exit key, and prove the restored focus: the
-/// next Enter re-opens the Heartbeats panel, and the run never hands off to the agents view.
 fn heartbeats_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
     vec![
-        // The barriers pin the panel's own column header (the expanded dock row lists the
-        // heartbeat's label too); the navigation steps the rendered rows, empty ones included,
-        // so it never depends on the feed's landing order.
         wait_render("\u{25f7} 1 heartbeat"),
         alt_a(),
         HeadlessStep::WaitMs(150),
-        // The dock's focus starts on the subagents section (the default selection).
         key(KeyCode::Down),
         HeadlessStep::WaitMs(150),
         key(KeyCode::Enter),
@@ -228,7 +207,6 @@ fn heartbeats_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
     ]
 }
 
-/// Enter the dock's Shells panel, leave it, and prove the restored focus the same way.
 fn shells_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
     vec![
         wait_render("\u{25b8} 1 shell"),
@@ -247,8 +225,6 @@ fn shells_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
     ]
 }
 
-/// Enter the dock's goal panel (the row's last group), leave it, and prove the restored focus the
-/// same way.
 fn goal_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
     vec![
         wait_render("Pursuing goal (0s)"),
@@ -269,8 +245,6 @@ fn goal_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
     ]
 }
 
-/// ESC from the Heartbeats panel lands back on the dock's Heartbeates item: the second Enter
-/// re-opens the same panel (an empty-draft Enter submits nothing).
 #[test]
 fn heartbeats_panel_esc_returns_to_the_dock_item() {
     let outcome = run_plan(heartbeats_exit_plan(KeyCode::Esc));
@@ -285,13 +259,9 @@ fn heartbeats_panel_esc_returns_to_the_dock_item() {
     );
 }
 
-/// The `/heartbeats` COMMAND path (not the dock's Enter) leaves the dock's Heartbeates item
-/// selected too: with the selection parked on the goal row, submitting `/heartbeats` and leaving
-/// with ESC lands on the Heartbeates item.
 #[test]
 fn heartbeats_command_path_esc_returns_to_the_dock_item() {
     let outcome = run_plan(vec![
-        // The dock's selection walks to the goal section before the command opens the panel.
         wait_render("Pursuing goal (0s)"),
         alt_a(),
         HeadlessStep::WaitMs(150),
@@ -393,8 +363,6 @@ fn goal_panel_left_returns_to_the_dock_item() {
     );
 }
 
-/// The agents view's shells line opens the chat with the shells panel mounted; Esc hands the pane
-/// straight back to the agents view.
 #[test]
 fn agents_view_shells_panel_esc_returns_to_the_agents_view() {
     let outcome = run_plan_with(
@@ -415,7 +383,6 @@ fn agents_view_shells_panel_esc_returns_to_the_agents_view() {
     );
 }
 
-/// The factory line mounts the factory page on its run list even with exactly one live run.
 #[test]
 fn agents_view_factory_panel_opens_on_the_run_list_and_returns() {
     let graph = json!({

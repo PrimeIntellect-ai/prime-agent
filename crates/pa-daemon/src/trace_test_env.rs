@@ -1,12 +1,6 @@
-//! Test-only: the trace uploader resolves credentials from process env
-//! (`PRIME_AGENT_TRACES_API_KEY`, then `PRIME_API_KEY`), so daemon tests
-//! that install consent-enabled controllers must clear both and serialize
-//! with each other while the values stay stable.
-
 use std::sync::MutexGuard;
 
 pub(crate) struct TraceEnv {
-    // Held for the guard's lifetime; the lock's value is never read.
     #[allow(dead_code)]
     lock: MutexGuard<'static, ()>,
     saved: [(&'static str, Option<std::ffi::OsString>); 2],

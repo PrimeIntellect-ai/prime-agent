@@ -1,22 +1,11 @@
-//! Multi-steer wake + tool-boundary batching: parked steering messages wake a
-//! sleeping cell (the wait ends early; the cell auto-backgrounds and keeps
-//! running), and the parked steers co-deliver as ONE batched turn at the early
-//! boundary. The backgrounded cell's completion lands as a `cell-done` inbox
-//! notice. Co-delivery is a deliberate divergence from TS "one-at-a-time"
-//! (Kevin 2026-09-23); "one-at-a-time" stays selectable.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -36,8 +25,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The kernel Python with prime-agent-runtime installed. Skipped (with a
-/// note) on machines without a live install.
 fn kernel_python() -> Option<PathBuf> {
     let candidate = PathBuf::from(std::env::var("HOME").map_or_else(
         |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
@@ -53,11 +40,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// The faux provider script: the long turn's first model response calls a
-/// kernel cell that sleeps 15s; the steers parked against it must wake the
-/// wait (delivering well before the sleep's natural end), and the scripted
-/// replies behind it name every delivery — the batch reply for the
-/// co-delivered prefix, the drip replies for a split shape.
 fn faux_script(dir: &Path) -> PathBuf {
     let path = dir.join("faux-script.json");
     std::fs::write(
@@ -314,9 +296,6 @@ fn multi_steer_wake_a_sleeping_cell_and_co_deliver_at_the_early_boundary() {
     );
     assert_eq!(follow["success"], true, "follow_up failed: {follow}");
 
-    // Drain until the wire is quiet AND the follow-up row landed: its row
-    // plus a quiet wire means the queue fully drained (true under either
-    // delivery shape).
     let settled = Instant::now() + Duration::from_mins(3);
     loop {
         let before = client.events.len();
@@ -334,15 +313,12 @@ fn multi_steer_wake_a_sleeping_cell_and_co_deliver_at_the_early_boundary() {
     }
     client.drain_events(Duration::from_secs(2));
 
-    // The wake ended the sleeping cell's wait early: the steers delivered
-    // while the cell was still sleeping, well inside its natural 15s end.
     assert!(
         cell_started_at.elapsed() < Duration::from_secs(8),
         "the steers waited out the sleep instead of waking it: {:?}",
         cell_started_at.elapsed()
     );
 
-    // The cell was never signalled: its tool result names the auto-background.
     let rows = event_rows(&client.events);
     assert!(
         rows.iter()
@@ -434,8 +410,6 @@ fn event_rows(events: &[Value]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The flat text of every delivered user/assistant row; tool results stay
-/// out of the positional asserts.
 fn event_texts(events: &[Value]) -> Vec<String> {
     event_rows(events)
         .into_iter()

@@ -1,8 +1,3 @@
-//! Scripted-loop verifier tests for the agent crate: each test replays a
-//! scripted tool-call conversation through the loop via [`ScriptedProvider`],
-//! checking normal turns, parallel tool calls, tool errors, mid-turn failures
-//! with retry, abort, and max-iteration stops.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -32,8 +27,6 @@ fn test_model() -> Model {
     }
 }
 
-/// Echo tool: returns its `text` argument, optionally after a delay and/or
-/// failing; records concurrent executions.
 struct EchoTool {
     name: &'static str,
     delay_ms: u64,
@@ -108,7 +101,6 @@ impl AgentTool for EchoTool {
     }
 }
 
-/// Tool that requests run termination via `terminate: true`.
 #[derive(Default)]
 struct TerminatingTool;
 
@@ -265,7 +257,6 @@ async fn an_abort_after_tools_is_carried_by_the_end_without_an_aborted_message()
     );
 }
 
-/// Build an agent wired to the scripted provider, with an event-type log.
 async fn scripted_agent(
     tools: Vec<Arc<dyn AgentTool>>,
 ) -> (Agent, Arc<ScriptedProvider>, Arc<Mutex<Vec<&'static str>>>) {
@@ -377,7 +368,6 @@ async fn tool_call_turn_dispatches_and_feeds_result_back() {
     assert_eq!(single_text(&result.content), "echo:hi");
 
     let state = agent.state().await;
-    // user, assistant(toolUse), toolResult, assistant(final text)
     assert_eq!(state.messages.len(), 4);
     assert_eq!(
         assistant_text(&state.messages[3]).stop_reason,
@@ -410,7 +400,6 @@ async fn tool_calls_overlap_only_in_parallel_mode_and_emit_in_order() {
         let max_concurrent = slow.max_concurrent.load(Ordering::SeqCst);
         assert_eq!(max_concurrent >= 2, overlaps, "{mode:?}: {max_concurrent}");
 
-        // Tool-result messages are appended in assistant source order.
         let state = agent.state().await;
         assert_eq!(tool_result(&state.messages[2]).tool_call_id, "call-a");
         assert_eq!(tool_result(&state.messages[3]).tool_call_id, "call-b");
@@ -486,8 +475,6 @@ async fn provider_stream_failure_mid_turn_ends_run_and_retry_continues() {
         Some("connection reset by peer")
     );
 
-    // Retry via `runAgentLoopContinue`: the context still ends in a user
-    // message, so the retry produces a fresh answer.
     let retry_provider = Arc::new(ScriptedProvider::new(test_model()));
     retry_provider.push_text_turn("retried answer");
     let config = AgentLoopConfig::new(test_model(), AgentLoopConfig::default_convert_to_llm());
@@ -538,7 +525,6 @@ async fn provider_stream_failure_mid_turn_ends_run_and_retry_continues() {
 #[tokio::test]
 async fn user_abort_mid_stream_finalizes_aborted_assistant_message() {
     let (agent, provider, _events) = scripted_agent(vec![]).await;
-    // The provider streams partial text and then stalls; only an abort ends it.
     provider.push_stalled_turn("partial before abort");
 
     let prompt_task = tokio::spawn({
@@ -546,7 +532,6 @@ async fn user_abort_mid_stream_finalizes_aborted_assistant_message() {
         async move { agent.prompt("hello").await }
     });
 
-    // Wait until the partial text has been streamed, then abort like a user.
     tokio::time::sleep(Duration::from_millis(150)).await;
     agent.abort();
 
@@ -588,8 +573,6 @@ async fn abort_during_tool_execution_produces_aborted_tool_result() {
     agent.wait_for_idle().await;
 
     let state = agent.state().await;
-    // user, assistant(toolUse), toolResult(aborted) — the TS abort test
-    // asserts exactly this shape: no further assistant turn.
     let result = tool_result(&state.messages[2]);
     assert!(result.is_error);
     assert_eq!(single_text(&result.content), "Tool execution aborted");
@@ -609,10 +592,6 @@ async fn max_iterations_stops_after_configured_turn_count() {
         );
     }
 
-    // Stop before the third turn: `shouldStopBeforeTurn` is evaluated at
-    // several boundaries per turn in the TS loop, so the turn count is
-    // tracked in `shouldStopAfterTurn` (once per completed turn) and the
-    // before-turn hook only reads it.
     let turn_count = Arc::new(AtomicUsize::new(0));
     let count_turns = Arc::clone(&turn_count);
     let turn_count_snapshot = Arc::clone(&turn_count);
@@ -651,8 +630,6 @@ async fn max_iterations_stops_after_configured_turn_count() {
 
 #[tokio::test]
 async fn steering_message_injects_before_next_turn() {
-    // Slow enough that the mid-run steer (50ms in) lands while turn 1 is
-    // still executing its tool call.
     let echo = EchoTool::with_options("echo", 120, false);
     let (agent, provider, _events) = scripted_agent(vec![echo.clone()]).await;
     provider.push_tool_call_turn(
@@ -665,8 +642,6 @@ async fn steering_message_injects_before_next_turn() {
     );
     provider.push_text_turn("finished");
 
-    // `prompt` resolves when the whole run completes (TS parity), so the
-    // steering message must be queued concurrently, mid-run.
     let prompt_task = tokio::spawn({
         let agent = agent.clone();
         async move { agent.prompt("start").await }
@@ -696,10 +671,6 @@ async fn steering_message_injects_before_next_turn() {
     assert!(user_texts.contains(&"steered"));
 }
 
-/// The batch terminate rule is ANY, not ALL: a message pairing work calls
-/// with the sanctioned end-turn call (`rlm.end_turn()`) executes every call
-/// and still ends the turn — the strict all-rule would ignore the yield,
-/// stream another assistant message, and reintroduce the no-op churn.
 #[tokio::test]
 async fn any_terminating_result_ends_the_batch_after_other_calls_execute() {
     let echo = EchoTool::new("echo");
@@ -724,8 +695,6 @@ async fn any_terminating_result_ends_the_batch_after_other_calls_execute() {
         1,
         "the work call executed"
     );
-    // One assistant message only: the non-terminating echo result did not
-    // hold the turn open for another response.
     assert_eq!(provider.calls().len(), 1);
     let state = agent.state().await;
     let results = state

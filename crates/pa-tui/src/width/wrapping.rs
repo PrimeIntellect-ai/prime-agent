@@ -1,4 +1,3 @@
-//! Shared wrap boundaries for styled output and counts without output row allocation.
 use super::{char_width, is_whitespace_char, str_width};
 use crate::{Line, Span};
 use ratatui::style::Style;
@@ -15,8 +14,6 @@ enum Event<'a> {
     End(Ending),
 }
 
-// Borrow token slices directly from each input span. Span boundaries remain
-// token boundaries, matching the original styled-line wrapping behavior.
 fn traverse<'a>(
     runs: impl Iterator<Item = (&'a str, Style)>,
     width: usize,

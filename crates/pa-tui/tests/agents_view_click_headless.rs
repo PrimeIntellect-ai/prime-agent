@@ -1,6 +1,3 @@
-//! Headless e2e for the agents view's row-click grammar: a plain click on
-//! a session row selects and opens it (the Enter action); a dragged
-//! release never opens.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -15,11 +12,8 @@ use serde_json::{json, Value};
 
 use support::{read_line, respond, respond_failure, view_options, write_json, MockSupervisor};
 
-/// Mouse tracking is process-global state, so the headless runs serialize through one lock (the
-/// click dispatch gates on it; tokio's, so the guard rides the run's awaits).
 static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// One roster row's wire summary (the mock `roster_subscribe` snapshot).
 fn roster_row(id: &str, name: &str) -> Value {
     json!({
         "agentId": id,
@@ -38,7 +32,6 @@ fn roster_row(id: &str, name: &str) -> Value {
 }
 
 impl MockSupervisor {
-    /// Serve the view connection: hello, then the command loop until EOF.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept view connection");
         stream
@@ -103,8 +96,6 @@ impl MockSupervisor {
     }
 }
 
-/// Run one headless plan and return the outcome. Holds the run lock: the click dispatch gates on
-/// the process-global tracking state.
 async fn run_plan(steps: Vec<AgentsStep>) -> pa_tui::agents_view::AgentsViewOutcome {
     let _guard = RUN_LOCK.lock().await;
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -128,7 +119,6 @@ async fn run_plan(steps: Vec<AgentsStep>) -> pa_tui::agents_view::AgentsViewOutc
     outcome
 }
 
-/// The last frame holding a needle and its row.
 fn locate_row(frames: &[String], needle: &str) -> Option<usize> {
     frames
         .iter()
@@ -142,8 +132,6 @@ fn locate_row(frames: &[String], needle: &str) -> Option<usize> {
         .map(|(row, _)| row)
 }
 
-/// A plain click on a session row opens it: the press/release pair on the second row's line selects
-/// and opens that row (the default Enter would have opened the FIRST row).
 #[tokio::test]
 async fn a_click_on_a_session_row_opens_it() {
     let outcome = run_plan(vec![AgentsStep::WaitSettle { timeout_ms: 2500 }]).await;
@@ -160,14 +148,10 @@ async fn a_click_on_a_session_row_opens_it() {
     );
 }
 
-/// A dragged release never opens the row under it (the press-drag release is a select gesture, not
-/// a click).
 #[tokio::test]
 async fn a_dragged_release_never_opens_the_row() {
     let outcome = run_plan(vec![AgentsStep::WaitSettle { timeout_ms: 2500 }]).await;
     let row = locate_row(&outcome.frames, "second one").expect("the second roster row renders");
-    // The raw reports a drag sends: the press, the motion report (button 0 + the motion bit), then
-    // the release — the drag kills the pending click.
     let press = format!("\x1b[<0;3;{}M", row + 1);
     let drag = format!("\x1b[<32;3;{}M", row + 1);
     let release = format!("\x1b[<0;3;{}m", row + 1);

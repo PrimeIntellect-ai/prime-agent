@@ -1,8 +1,3 @@
-//! Daemon discovery: find every product daemon in this state root and probe
-//! it for identity and session count — the OS census of listening sockets
-//! plus a sweep of the default socket dir (orphaned files included).
-//! Everything is scoped to one [`DaemonStateRoot`].
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -28,16 +23,9 @@ pub(crate) struct DiscoveredDaemonProcess {
     pub uptime_seconds: Option<u64>,
 }
 
-/// The state root an invocation reads: the agent dir and the daemon socket
-/// it points at (flag > env > default). Deliberate TS divergence: TS pins
-/// the root to the shared default socket dir regardless of the pin, so an
-/// isolated daemon's `shutdown` also stops the shared daemon.
 #[derive(Debug, Clone)]
 pub(crate) struct DaemonStateRoot {
     pub agent_dir: PathBuf,
-    /// The product-default socket dir, `Some` only when the resolved
-    /// socket is the product default. A root pinned elsewhere owns its
-    /// socket, never the pinned socket's directory.
     pub socket_dir: Option<PathBuf>,
     pub default_socket_path: PathBuf,
 }
@@ -58,7 +46,6 @@ pub(crate) enum PidSource {
     Hello,
 }
 
-/// One discovered daemon, probed; field order matches the TS JSON shape.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DaemonInfo {
@@ -87,13 +74,6 @@ pub(crate) struct DaemonInfo {
     pub has_tracked_workers: Option<bool>,
 }
 
-/// The root this invocation reads, from the same socket resolution every
-/// other mode uses (flag > env > default). The root always owns the
-/// resolved socket and the agent dir; the product-default socket dir joins
-/// the root only when the resolved socket IS the product default (an
-/// explicit pin to the default included) — a pinned root owns its socket,
-/// never the pinned socket's directory (two isolated daemons in one shared
-/// directory would otherwise stop each other).
 pub(crate) fn current_state_root() -> DaemonStateRoot {
     let default_socket_path = config::resolve_daemon_socket_path(None);
     let socket_dir = (default_socket_path == pa_daemon::platform::default_daemon_socket_path())
@@ -105,9 +85,6 @@ pub(crate) fn current_state_root() -> DaemonStateRoot {
     }
 }
 
-/// A socket belongs to the root when it is the resolved default path, sits
-/// in the product-default socket dir (a pinned root has none), or anywhere
-/// inside the agent dir (TS ownership registry not ported).
 fn state_root_matches(root: &DaemonStateRoot, socket_path: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -141,9 +118,6 @@ fn inside(directory: Option<&Path>, parent: &Path) -> bool {
     }
 }
 
-/// Worker sockets: `worker-*.sock` in the given socket dir (never the
-/// supervisor's own). Callers pass the actual worker directory, which need
-/// not be owned by the discovery root.
 pub(crate) fn is_worker_socket_path(socket_path: &Path, socket_dir: &Path) -> bool {
     if socket_path.parent() != Some(socket_dir) {
         return false;
@@ -157,14 +131,6 @@ pub(crate) fn is_worker_socket_path(socket_path: &Path, socket_dir: &Path) -> bo
             .is_some_and(|ext| ext == "sock")
 }
 
-/// Listening daemons in this state root. The census is filtered to the root
-/// inside the scan: a scan from one root can never see another root's
-/// daemon. Worker sockets never appear: a worker belongs to its supervisor
-/// and stops through its tracked descriptors, so every consumer — discovery,
-/// the shutdown actions, and the `--force` residual sweep — acts on
-/// supervisors only. The worker directory is independent of the optional
-/// discovery directory: an agent-dir override can contain the shared worker
-/// directory even when the root is pinned elsewhere.
 pub(crate) fn scan_listening_daemons(root: &DaemonStateRoot) -> Vec<DiscoveredDaemonProcess> {
     let worker_socket_dir = pa_daemon::platform::socket_dir();
     scan::scan_all_listening_daemons(config::APP_NAME, root)
@@ -173,8 +139,6 @@ pub(crate) fn scan_listening_daemons(root: &DaemonStateRoot) -> Vec<DiscoveredDa
         .collect()
 }
 
-/// True when the pid still listens on exactly this socket: a fresh scan against
-/// the same root, so a re-probe sees the discovery's listener set.
 pub(crate) fn is_daemon_process_listening(
     pid: u32,
     socket_path: &Path,
@@ -185,9 +149,6 @@ pub(crate) fn is_daemon_process_listening(
         .any(|daemon| daemon.pid == pid && daemon.socket_path == socket_path)
 }
 
-/// Socket files in the root's socket dir: live daemons and orphaned files
-/// alike. A pinned root has no socket dir (`None`), so it sweeps nothing
-/// but its own socket file (added by the caller).
 #[cfg(unix)]
 fn scan_socket_dir(socket_dir: Option<&Path>) -> Vec<PathBuf> {
     let Some(socket_dir) = socket_dir else {
@@ -206,10 +167,6 @@ fn scan_socket_dir(socket_dir: Option<&Path>) -> Vec<PathBuf> {
     sockets
 }
 
-/// Windows daemon endpoints are named pipes: there is no socket directory to
-/// sweep, and discovery comes from tracked worker descriptors and the
-/// default pipe (see [`discover_daemons_with`]; TS `scanSocketDir` returns
-/// [] on win32).
 #[cfg(not(unix))]
 fn scan_socket_dir(_socket_dir: Option<&Path>) -> Vec<PathBuf> {
     Vec::new()
@@ -231,8 +188,6 @@ pub(crate) struct TrackedWorker {
     pub recovery_journal_path: PathBuf,
 }
 
-/// Every tracked worker recorded in this agent dir: `daemon-workers/*/<worker>.json`
-/// descriptors (`supervisor-config` has no `.json` and is skipped).
 pub(crate) fn find_all_tracked_workers(agent_dir: &Path) -> Vec<TrackedWorker> {
     let root = agent_dir.join("daemon-workers");
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -257,8 +212,6 @@ pub(crate) fn find_all_tracked_workers(agent_dir: &Path) -> Vec<TrackedWorker> {
     workers
 }
 
-/// Parse one descriptor file; invalid or concurrently removed descriptors
-/// are not safe shutdown targets and are skipped.
 fn read_tracked_worker(path: &Path) -> Option<TrackedWorker> {
     let content = std::fs::read_to_string(path).ok()?;
     let descriptor: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -296,8 +249,6 @@ pub(crate) struct ProbeResult {
     reachable: bool,
 }
 
-/// Probe one socket: connect (300ms), read the hello (1500ms), and ask for the
-/// session count over `list` (30s when greeted, else 1500ms).
 pub(crate) fn probe_daemon(socket_path: &Path) -> ProbeResult {
     let Ok(mut client) = DaemonClient::connect_probe(socket_path) else {
         return ProbeResult::default();
@@ -371,8 +322,6 @@ pub(crate) fn probe_daemon(socket_path: &Path) -> ProbeResult {
 const HELLO_TIMEOUT_MS: u64 = 1_500;
 const LIST_TIMEOUT_MS: u64 = 30_000;
 
-/// Reachable daemons are `current` only when the protocol, schema, and
-/// app version all match this build.
 fn classify_reachable(probe: &ProbeResult) -> DaemonStatus {
     if probe.protocol_version == Some(pa_types::daemon::DAEMON_PROTOCOL_VERSION)
         && probe.schema_id.as_deref() == Some(pa_types::daemon::DAEMON_SCHEMA_ID)
@@ -384,8 +333,6 @@ fn classify_reachable(probe: &ProbeResult) -> DaemonStatus {
     }
 }
 
-/// The hello's supervisor pid, but only when it is alive and its process
-/// identity still matches (the start-id gate defeats pid reuse).
 pub(crate) fn verify_hello_supervisor_pid(
     pid: Option<u32>,
     expected_process_start_id: Option<&str>,
@@ -396,7 +343,6 @@ pub(crate) fn verify_hello_supervisor_pid(
     }
     match pa_types::platform::process::is_process_alive(pid) {
         Ok(true) => {}
-        // EPERM-equivalent: the process exists but is not ours to signal.
         Ok(false) | Err(_) => return None,
     }
     if let Some(expected) = expected_process_start_id {
@@ -407,21 +353,11 @@ pub(crate) fn verify_hello_supervisor_pid(
     Some(pid)
 }
 
-/// Discover every daemon in this state root and probe each. The root is
-/// explicit (the CLI passes the env-resolved root; tests pass fixture dirs).
 pub(crate) fn discover_daemons(root: &DaemonStateRoot) -> Vec<DaemonInfo> {
     discover_daemons_with(root, cfg!(windows))
 }
 
-/// [`discover_daemons`] with the endpoint model explicit. With
-/// `named_pipes` (Windows) there is no listener census and no socket dir to
-/// sweep, so the fixed daemon pipe is always probed: an idle daemon with no
-/// tracked workers is otherwise invisible and `shutdown` would report
-/// success without stopping it. A pipe exists only while its server holds
-/// it, so an unanswered one with no listener or tracked worker is simply
-/// absent - there is no orphan file to report or remove.
 fn discover_daemons_with(root: &DaemonStateRoot, named_pipes: bool) -> Vec<DaemonInfo> {
-    // The census itself excludes worker sockets (see [`scan_listening_daemons`]).
     let process_by_socket: std::collections::HashMap<PathBuf, DiscoveredDaemonProcess> =
         scan_listening_daemons(root)
             .into_iter()
@@ -432,10 +368,6 @@ fn discover_daemons_with(root: &DaemonStateRoot, named_pipes: bool) -> Vec<Daemo
         .iter()
         .map(|worker| worker.supervisor_socket_path.clone())
         .collect();
-    // The product-default socket dir's orphan sweep (worker socket files
-    // belong to their supervisors); a pinned root has no dir to sweep and
-    // considers only its own socket file, so a dead pinned daemon's stale
-    // file is still found and removable.
     #[cfg(unix)]
     let pinned_socket_file = is_socket_file(&root.default_socket_path);
     #[cfg(not(unix))]
@@ -508,7 +440,6 @@ fn discover_daemons_with(root: &DaemonStateRoot, named_pipes: bool) -> Vec<Daemo
     infos
 }
 
-/// Default first, then by status severity, then by socket path.
 pub(crate) fn sort_daemons(infos: &mut [DaemonInfo]) {
     infos.sort_by(|left, right| {
         right
@@ -519,22 +450,17 @@ pub(crate) fn sort_daemons(infos: &mut [DaemonInfo]) {
     });
 }
 
-/// The quiet-period decision for the shutdown residual sweep: a sweep
-/// completes once no listener has been seen for a full quiet period.
 pub(crate) fn evaluate_shutdown_quiet_period(now_ms: u128, quiet_since_ms: Option<u128>) -> bool {
     quiet_since_ms
         .is_some_and(|quiet_since| now_ms.saturating_sub(quiet_since) >= SHUTDOWN_QUIET_PERIOD_MS)
 }
 
-/// How long the residual sweep must see no listener before it succeeds.
 const SHUTDOWN_QUIET_PERIOD_MS: u128 = 1_000;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A synthetic state root inside a fixture directory: unit tests
-    /// never touch the ambient environment's real agent dir or socket dir.
     #[cfg(not(windows))]
     fn fixture_root(dir: &Path) -> DaemonStateRoot {
         DaemonStateRoot {
@@ -594,8 +520,6 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn the_linux_default_socket_dir_belongs_to_its_root() {
-        // `/tmp/prime-agent-<uid>` is the product-default socket dir on Linux
-        // with TMPDIR unset: uid 1000 (the first desktop user) and root.
         for dir in ["/tmp/prime-agent-1000", "/tmp/prime-agent-0"] {
             let dir = Path::new(dir);
             let root = DaemonStateRoot {
@@ -618,8 +542,6 @@ mod tests {
         let root = fixture_root(tmp.path());
         let socket_dir = root.socket_dir.clone().expect("fixture socket dir");
         std::fs::create_dir_all(&socket_dir).expect("socket dir");
-        // Bind and drop: the listener's socket file stays behind (std
-        // does not unlink it), an orphan file in the fixture root.
         drop(
             std::os::unix::net::UnixListener::bind(socket_dir.join("leftover.sock")).expect("bind"),
         );
@@ -635,18 +557,12 @@ mod tests {
     fn named_pipe_discovery_probes_the_default_endpoint_without_tracked_workers() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut root = fixture_root(tmp.path());
-        // Outside the socket dir, so the socket-dir sweep cannot find it:
-        // only the named-pipe arm's fixed endpoint does, like the Windows
-        // daemon pipe.
         root.default_socket_path = root.agent_dir.join("daemon-pipe.sock");
         let socket_dir = root.socket_dir.clone().expect("fixture socket dir");
         std::fs::create_dir_all(&socket_dir).expect("socket dir");
 
-        // No daemon on the pipe: nothing is reported, not a fake orphan.
         assert!(discover_daemons_with(&root, true).is_empty());
 
-        // An idle daemon with no tracked workers. Accepted connections are
-        // dropped at once, so the probe is reachable without the hello wait.
         let listener =
             std::os::unix::net::UnixListener::bind(&root.default_socket_path).expect("bind");
         std::thread::spawn(move || {
@@ -654,9 +570,6 @@ mod tests {
                 drop(stream);
             }
         });
-        // The unix arm also considers the root's own socket file (a pinned
-        // socket's orphan file must stay discoverable); only a file that does
-        // not exist is left to the named-pipe arm above.
         let infos = discover_daemons_with(&root, false);
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].socket_path, root.default_socket_path);

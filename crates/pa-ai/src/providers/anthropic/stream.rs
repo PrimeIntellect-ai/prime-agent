@@ -1,6 +1,3 @@
-//! Anthropic Messages streaming core: SSE iteration, event handling, and the provider stream
-//! function.
-
 use serde_json::{json, Map, Value};
 
 use crate::cache_pricing::{
@@ -44,7 +41,6 @@ const ANTHROPIC_MESSAGE_EVENTS: [&str; 6] = [
     "content_block_stop",
 ];
 
-/// Turn an in-stream `error` SSE event into a classified failure.
 fn anthropic_sse_error(data: &str, request_id: Option<&str>) -> StreamFailureError {
     let mut error_type: Option<String> = None;
     let mut detail: Option<String> = None;
@@ -81,11 +77,8 @@ fn anthropic_sse_error(data: &str, request_id: Option<&str>) -> StreamFailureErr
     StreamFailureError { message, info }
 }
 
-/// Marker error for an unhandled Anthropic stop reason.
 struct StopReasonError(String);
 
-/// Per-block streaming state kept outside the output: the wire index and the tool-JSON scratch,
-/// parallel to `output.content` by position.
 struct IndexedBlocks {
     indices: Vec<u64>,
     partial_json: Vec<StreamingJsonAccumulator>,
@@ -103,8 +96,6 @@ impl IndexedBlocks {
         self.indices.iter().position(|existing| *existing == index)
     }
 
-    /// Port of the TS catch settle: finalize tool-call blocks whose parsed preview may lag the
-    /// accumulated text under the growth throttle.
     fn settle_partial_tool_calls(&mut self, content: &mut [AssistantContent]) {
         for (position, block) in content.iter_mut().enumerate() {
             let AssistantContent::ToolCall(tool_call) = block else {
@@ -295,7 +286,7 @@ async fn run_stream(
                                 output.response_id = Some(id.to_string());
                             }
                             // Anthropic reports the usage counters inside `message.usage`, never
-                            // flat on `message` (#4453); a flat read settled input at 0 until a
+                            // flat on `message`; a flat read settled input at 0 until a
                             // later delta repeated the field.
                             let usage = message.get("usage");
                             let get = |field: &str| {
@@ -643,8 +634,6 @@ async fn run_stream(
         }};
     }
 
-    // The TS try/catch encloses this whole streaming section, including the abort and stop-reason
-    // checks; the catch settles partial tool calls before the error event carries the message.
     let stream_result: Result<(), ProviderError> = async {
         loop {
             let Some(chunk) = response.next_text().await? else {
@@ -710,8 +699,6 @@ fn recalculate_cost(model: &Model, output: &mut AssistantMessage, cache_write_co
     calculate_cost(model, &mut output.usage, overrides.as_ref());
 }
 
-/// Handle one SSE event: error events become classified failures; message events are parsed and
-/// forwarded.
 fn handle_sse<E>(
     sse: &ServerSentEvent,
     request_id: Option<&str>,

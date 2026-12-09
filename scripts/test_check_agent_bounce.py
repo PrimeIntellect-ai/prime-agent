@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Check the binary verifier's transport and provider hold, not product behavior."""
 import http.client
 import json
 from pathlib import Path

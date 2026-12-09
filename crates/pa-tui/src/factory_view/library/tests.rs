@@ -30,18 +30,12 @@ fn machine(name: &str, source: &str, kind: &str) -> LibraryMachine {
     }
 }
 
-/// One overview row in the lane's wire shape: the graph snapshot the run
-/// parser reads, plus the owner/source wrapper. The daemon's live-cache
-/// rows carry the peek lane's `armed` marker (null for an executing
-/// run) — the page routes an owned row's Enter by it.
 fn overview_row(id: &str, spec: &str, state: &str, owner: &str, owner_name: &str) -> Value {
     json!({"runId": id, "specId": spec, "name": spec, "state": state, "elapsedMs": 90_000,
            "machine": {"states": [], "transitions": [], "order": []}, "nodes": [],
            "ownerId": owner, "ownerName": owner_name, "saved": false, "armed": null})
 }
 
-/// The attached session's own rows: `rsi` has one live run, `adhoc` is a
-/// stored spec no library machine carries.
 fn runs() -> Vec<LibraryRun> {
     parse_overview_runs(&json!({"runs": [
         overview_row("run-1", "rsi", "running", "sess-1", ""),
@@ -49,8 +43,6 @@ fn runs() -> Vec<LibraryRun> {
     ]}))
 }
 
-/// The list reply's wire shape, one row malformed; `kind` defaults to a
-/// file for an older kernel's rows.
 #[test]
 fn the_list_parses_machines_kinds_and_warnings() {
     let data = json!({
@@ -86,8 +78,6 @@ fn the_list_parses_machines_kinds_and_warnings() {
     assert!(!library_reply_lists_machines(&json!({"runs": []})));
 }
 
-/// Machines list with their runs nested under them, the agents view's
-/// shape; runs of specs no machine carries list in their own group.
 #[test]
 fn runs_nest_under_their_machine_and_stored_specs_group_last() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
@@ -103,8 +93,6 @@ fn runs_nest_under_their_machine_and_stored_specs_group_last() {
     let text = plain(&view.render(&theme(), 120, &kb()));
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "  machines · 2 · 2 live runs");
-    // The live machine paints first (the page opens on it), its runs
-    // nested under it; the blank separator, then the quiet machine.
     assert_eq!(lines[2], "  ▸ ◈ rsi [user dir] ● 1 live — The rsi machine.");
     assert_eq!(lines[3], "      ↳ rsi · sess-1 · running · 1m30s");
     assert_eq!(lines[4], "");
@@ -118,13 +106,6 @@ fn runs_nest_under_their_machine_and_stored_specs_group_last() {
     );
 }
 
-/// The separator sits BETWEEN the live and the quiet groups, never
-/// around one. The nest test above pins the both-groups case; this is
-/// the lone-live half — a machine roster whose every machine is live
-/// paints no separator trailing it, so exactly one blank line (the
-/// stored-specs group's own) comes before that heading. The lone-quiet
-/// half — the idle page, the common case — sits in the viewport
-/// test's exact-line assert.
 #[test]
 fn a_lone_live_group_paints_without_the_separator() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
@@ -138,11 +119,6 @@ fn a_lone_live_group_paints_without_the_separator() {
     assert_eq!(lines[6], "      ↳ adhoc · sess-1 · paused · 1m30s");
 }
 
-/// The overview's parse seam: the owner wrapper rides every row (identity
-/// raw, display name scrubbed), a saved row keeps its marker, malformed
-/// rows drop, and the reply's warnings carry through. The unnamed
-/// owner's fallback label scrubs the identity's control bytes at the
-/// label seam while the raw id stays the row key.
 #[test]
 fn the_overview_parse_carries_the_owner_wrapper() {
     let hostile_id = concat!(
@@ -213,10 +189,6 @@ fn the_overview_parse_carries_the_owner_wrapper() {
     );
 }
 
-/// One order rules the arrows' walk and the paint: the reply's own order
-/// (the daemon emits each owner's rows together), so the cursor never
-/// desyncs from the painted rows — and a saved row paints the saved
-/// marker instead of a fabricated age.
 #[test]
 fn the_walk_and_the_paint_share_the_reply_order() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -237,14 +209,11 @@ fn the_walk_and_the_paint_share_the_reply_order() {
         lines[6], "      ↳ rsi · cache · running · saved",
         "a disk-only row shows the saved marker, never a fabricated age"
     );
-    // The arrows walk the same order the paint shows: each Down step
-    // selects the next painted row (a paint-only regroup would desync
-    // the cursor from the rows below it).
     let painted: Vec<String> = lines[3..=6]
         .iter()
         .map(|line| line.trim_start().to_string())
         .collect();
-    let _ = view.handle_key("down", &kb()); // off the machine row
+    let _ = view.handle_key("down", &kb());
     for expected in &painted {
         let text = plain(&view.render(&theme(), 120, &kb()));
         assert!(
@@ -255,16 +224,6 @@ fn the_walk_and_the_paint_share_the_reply_order() {
     }
 }
 
-/// The roster's dressing: a machine with a backed-live run paints
-/// FIRST — the page opens on it — with its runs nested under it and the
-/// live glyph between the cursor and the name; exactly one blank
-/// non-selectable separator row sits between the live and the quiet
-/// groups while both paint; a quiet machine renders the dim glyph. The
-/// arrows walk the painted order (`rows()` and `list_rows()` share the
-/// ONE partition — the file's own invariant); the live runs ride the
-/// constructor here, so the anchored cursor lands on rsi the moment
-/// the machines fold in (the reply-first quiet-machine ride is the
-/// next test's path).
 #[test]
 fn the_roster_dresses_live_machines_first_with_status_glyphs() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -272,8 +231,6 @@ fn the_roster_dresses_live_machines_first_with_status_glyphs() {
         overview_row("run-2", "adhoc", "paused", "sess-1", ""),
     ]}));
     let mut view = LibraryView::new(rows, vec!["sess-1".to_string()], 30);
-    // The reply order lists the quiet machine first: the partition must
-    // reorder it, and the mount must open on the live machine.
     view.apply_machines(
         vec![
             machine("builder", "repo", "file"),
@@ -286,8 +243,6 @@ fn the_roster_dresses_live_machines_first_with_status_glyphs() {
         Some(RowKey::Machine("rsi".to_string())),
         "the anchored opening lands on the first live machine"
     );
-    // The glyphs ride between the cursor span and the name, colored by
-    // the badge's exact rule; the live badge itself stays on the row.
     let span_pairs = |line: &Line| {
         line.iter()
             .map(|span| (span.content.clone(), span.style.fg))
@@ -310,8 +265,6 @@ fn the_roster_dresses_live_machines_first_with_status_glyphs() {
             .any(|(text, color)| text == " ● 1 live" && *color == success),
         "the live badge stays on the live machine's row: {live_row:?}"
     );
-    // The arrows walk the painted order: the separator row never holds
-    // the cursor, and the walk reaches the quiet machine's row.
     assert_eq!(
         view.rows(),
         vec![
@@ -339,17 +292,8 @@ fn the_roster_dresses_live_machines_first_with_status_glyphs() {
     );
 }
 
-/// The page opens on the first LIVE machine for EVERY reply order:
-/// while the user has not moved the cursor, every fold re-anchors it
-/// to the page's first row. The machines may land before the live
-/// runs — the cursor rides the reply-first quiet machine until its
-/// run folds in — and the anchored re-pick hands it to the live
-/// machine anyway; after the user's first arrow key, the refreshes
-/// keep their row instead.
 #[test]
 fn the_cursor_stays_anchored_to_the_first_live_machine_until_the_user_moves_it() {
-    // The machines land FIRST: the quiet partition opens the page on
-    // builder, the reply's first row.
     let mut view = LibraryView::new(Vec::new(), vec!["sess-1".to_string()], 30);
     view.apply_machines(
         vec![
@@ -363,10 +307,6 @@ fn the_cursor_stays_anchored_to_the_first_live_machine_until_the_user_moves_it()
         Some(RowKey::Machine("builder".to_string())),
         "the machines land before the live runs, so the reply's first quiet row holds the anchored cursor"
     );
-    // The live run folds in SECOND: the live machine reorders to the
-    // top and the anchored cursor follows it — the opening promise
-    // holds for the machines-first order too, never only the seeded
-    // one.
     view.apply_overview(
         parse_overview_runs(&json!({"runs": [
             overview_row("run-1", "rsi", "running", "sess-1", ""),
@@ -378,8 +318,6 @@ fn the_cursor_stays_anchored_to_the_first_live_machine_until_the_user_moves_it()
         Some(RowKey::Machine("rsi".to_string())),
         "the anchored cursor follows the first live machine in"
     );
-    // The user's first arrow key ends the anchoring: a later refresh
-    // keeps their row instead of re-picking the first.
     let _ = view.handle_key("down", &kb());
     let moved = view.selected.clone();
     view.apply_overview(
@@ -393,9 +331,6 @@ fn the_cursor_stays_anchored_to_the_first_live_machine_until_the_user_moves_it()
         view.selected, moved,
         "the first arrow key ends the anchoring; the refresh keeps the user's row"
     );
-    // Both machines are live now, so the LIVE group carries the
-    // machines' reply order: builder first, rsi second — the partition
-    // never re-sorts the live group by count or recency.
     assert_eq!(
         view.rows()[0],
         RowKey::Machine("builder".to_string()),
@@ -403,30 +338,14 @@ fn the_cursor_stays_anchored_to_the_first_live_machine_until_the_user_moves_it()
     );
 }
 
-/// The anchor ends when the user TAKES the selection: Enter acting on
-/// the selected row, or an arrow that actually moves the cursor — never
-/// an arrow the list clamps into place. Enter is the load-bearing
-/// release: the overview cadence keeps folding behind an open drill-in
-/// or run page, and an anchored fold re-picks the first row behind the
-/// user's back, so Esc would return to a machine they never opened. The
-/// clamp keeps the anchor instead: Up on the top row moves nothing, so
-/// the next live fold still hands the cursor to the first LIVE machine.
-/// Enter with no selection acts on nothing, so the empty page's anchor
-/// survives the key too.
 #[test]
 fn enter_takes_the_selection_a_clamped_arrow_keeps_the_anchor() {
-    // Enter on the empty, still-loading page acts on nothing: the
-    // anchor survives the key, so the page still opens on the first
-    // LIVE machine when the replies land (the cold-load window).
     let mut view = LibraryView::new(Vec::new(), vec!["sess-1".to_string()], 30);
     assert_eq!(view.handle_key("enter", &kb()), LibraryViewAction::None);
     assert!(
         view.cursor_anchored,
         "Enter with no selection keeps the anchor"
     );
-    // Enter on the machine row drills in — and ends the anchor, so the
-    // folds that keep landing while the drill-in is open no longer
-    // re-pick the first row behind the open view.
     let rows = parse_overview_runs(&json!({"runs": [
         overview_row("run-1", "alpha", "running", "sess-1", ""),
     ]}));
@@ -450,11 +369,6 @@ fn enter_takes_the_selection_a_clamped_arrow_keeps_the_anchor() {
         }
     );
     assert!(!view.cursor_anchored, "Enter takes the selection");
-    // The detail reply carries the lane's drawable shape — one entry
-    // state, the validator's minimum. A machine with no states never
-    // leaves the kernel, and its zero-state diagram panics the block
-    // renderer, so the frame below renders the open drill-in exactly
-    // like a real one.
     view.apply_detail(
         "alpha",
         &json!({"runId": null, "specId": "alpha", "state": null,
@@ -462,17 +376,12 @@ fn enter_takes_the_selection_a_clamped_arrow_keeps_the_anchor() {
                             "transitions": [], "order": ["intake"]},
                 "nodes": []}),
     );
-    // The cadence folds while the drill-in is open: alpha's run
-    // finished and beta's started, so the fold's first row is now beta.
     view.apply_overview(
         parse_overview_runs(&json!({"runs": [
             overview_row("run-2", "beta", "running", "sess-2", ""),
         ]})),
         Vec::new(),
     );
-    // Every real frame paints the open drill-in through the fold, so
-    // the fixture above must draw: the frame shows the machine the
-    // user opened, never a re-picked row.
     let during = plain(&view.render(&theme(), 120, &kb()));
     assert!(
         during.contains("machine: alpha"),
@@ -493,8 +402,6 @@ fn enter_takes_the_selection_a_clamped_arrow_keeps_the_anchor() {
         !text.contains("▸ ◈ beta"),
         "the fold moved beta to the top, but the cursor stays on the opened machine:\n{text}"
     );
-    // Up on the top row moves nothing (the clamp holds the cursor in
-    // place), so the anchor survives the key.
     let mut view = LibraryView::new(Vec::new(), vec!["sess-1".to_string()], 30);
     view.apply_machines(
         vec![
@@ -518,8 +425,6 @@ fn enter_takes_the_selection_a_clamped_arrow_keeps_the_anchor() {
         view.cursor_anchored,
         "a clamped arrow never ends the anchor"
     );
-    // The live run folds in after the clamped key: the anchor survived,
-    // so the fold still hands the cursor to the first LIVE machine.
     view.apply_overview(
         parse_overview_runs(&json!({"runs": [
             overview_row("run-1", "rsi", "running", "sess-1", ""),
@@ -533,17 +438,8 @@ fn enter_takes_the_selection_a_clamped_arrow_keeps_the_anchor() {
     );
 }
 
-/// A clamped arrow retires the row report exactly like a real move:
-/// the key press is the user's ack of the notice, so Up on the top
-/// row or Down on the bottom row clears it while the cursor holds.
-/// The report can only exist after Enter released the anchor, so this
-/// pins the release-side rule alone; the clamp's anchor half is the
-/// test above.
 #[test]
 fn a_clamped_arrow_retires_the_row_report() {
-    // The list's lone row is a foreign run row: Enter takes the
-    // selection and reports its owner (the session-UI half sets the
-    // notice).
     let rows = parse_overview_runs(&json!({"runs": [
         overview_row("run-1", "rsi", "running", "owner-a", "nightly builder"),
     ]}));
@@ -561,8 +457,6 @@ fn a_clamped_arrow_retires_the_row_report() {
         before.contains("run belongs to session nightly builder"),
         "{before}"
     );
-    // Down on the list's last row clamps: the cursor holds, the
-    // report still retires — the key retires it, not the move.
     assert_eq!(view.handle_key("down", &kb()), LibraryViewAction::None);
     assert_eq!(
         view.selected,
@@ -579,12 +473,6 @@ fn a_clamped_arrow_retires_the_row_report() {
     );
 }
 
-/// The saved marker survives an ordinary terminal width: it rides
-/// directly after the state, BEFORE the variable-width fields, so a
-/// stale row that carries an active state id and progress counters
-/// still shows its qualification at 80 columns. A trailing marker
-/// clipped off exactly these rows at that width — the row's own
-/// content runs past 90 cells.
 #[test]
 fn the_saved_marker_stays_visible_at_eighty_columns_on_a_row_with_progress() {
     let rows = parse_overview_runs(&json!({"runs": [{
@@ -609,13 +497,6 @@ fn the_saved_marker_stays_visible_at_eighty_columns_on_a_row_with_progress() {
     );
 }
 
-/// The saved marker survives long labels too: the run's name and the
-/// owner's label truncate to the space the frame leaves after the state
-/// and the qualifier, so a stale row behind a 30-character name and a
-/// 27-character owner label still shows its qualification at 80
-/// columns — and never paints identical to its live twin (a marker the
-/// trailing truncation clipped off left the stale row indistinguishable
-/// from a live one whose age clipped).
 #[test]
 fn the_saved_marker_stays_visible_at_eighty_columns_behind_long_labels() {
     let long_name = format!("{}{}", "held factory task", "x".repeat(13));
@@ -660,17 +541,6 @@ fn the_saved_marker_stays_visible_at_eighty_columns_behind_long_labels() {
     );
 }
 
-/// The 80-column row behind an ordinary long identity — a 21-character
-/// run name under a 36-character unnamed owner id — keeps its fixed
-/// tail, splits the label budget fairly, and wraps its progress: the
-/// owner label keeps the whole half the short name leaves it (30 of
-/// the 51 label cells), the saved qualifier rides the identity line
-/// where the trailing truncation cannot clip it, and the
-/// active-state/progress segment — which the two labels crowd off the
-/// line entirely — wraps under the identity instead of disappearing.
-/// A foreign row has no drill-in, so the list is the only place its
-/// progress paints: a run moving from implement/2 spawns/1 transition
-/// to review/12 spawns/11 transitions must not paint an identical row.
 #[test]
 fn the_long_identity_row_keeps_its_tail_share_and_wraps_its_progress() {
     let long_name = format!("{}{}", "feature-implementer", "-x");
@@ -704,7 +574,6 @@ fn the_long_identity_row_keeps_its_tail_share_and_wraps_its_progress() {
         .lines()
         .find(|line| line.contains('\u{21b3}'))
         .expect("the live run row");
-    // The fixed tail rides the identity line at 80 columns.
     assert!(
         stale_row.contains("running · saved"),
         "the saved qualifier paints behind the long labels:\n{stale_row}"
@@ -714,9 +583,6 @@ fn the_long_identity_row_keeps_its_tail_share_and_wraps_its_progress() {
         "the live twin keeps its age:\n{live_row}"
     );
     assert_ne!(stale_row, live_row, "the twins never paint identical");
-    // The label budget splits fairly: the 21-cell name paints whole,
-    // and the owner label takes the half the short name leaves it — 30
-    // of the 51 label cells, never a flat half-cap cut to 25.
     assert!(
         stale_row.contains(&long_name),
         "the 21-cell name paints whole:\n{stale_row}"
@@ -725,8 +591,6 @@ fn the_long_identity_row_keeps_its_tail_share_and_wraps_its_progress() {
         stale_row.contains("12345678-1234-5678-9abc-def01\u{2026}"),
         "the owner label keeps the short name's unused half (30 cells):\n{stale_row}"
     );
-    // The progress the labels crowd off the identity line wraps under
-    // it — the row's live state and progress stay readable.
     assert!(
         stale.contains("implement · 2 spawns · 1 running · 1 transitions"),
         "the progress wraps under the identity at 80 columns:\n{stale}"
@@ -737,13 +601,6 @@ fn the_long_identity_row_keeps_its_tail_share_and_wraps_its_progress() {
     );
 }
 
-/// The wrapped progress segment packs its units per continuation line,
-/// so the counters never clip behind the active state ids at 80
-/// columns: this machine's review-phase row — three parallel states in
-/// flight — paints every counter whole, where a single clipped
-/// continuation line would cut `transitions` to a bare number that
-/// reads like another counter. A valid 64-character state id wraps onto
-/// its own line instead of eating the counters.
 #[test]
 fn the_wrapped_progress_packs_its_units_so_the_counters_never_clip() {
     let frame = |state_ids: &[&str], name: &str, usage: Value| {
@@ -772,8 +629,6 @@ fn the_wrapped_progress_packs_its_units_so_the_counters_never_clip() {
         );
         plain(&view.render(&theme(), 80, &kb()))
     };
-    // The review phase's real fan-out: three parallel state ids and the
-    // counters they crowd off the identity line.
     let parallel = frame(
         &["teammate-review", "bugbot-review", "robust-review"],
         "the feature implementer",
@@ -789,8 +644,6 @@ fn the_wrapped_progress_packs_its_units_so_the_counters_never_clip() {
         "the transition counter paints whole at 80 columns:
 {parallel}"
     );
-    // A valid 64-character state id takes its own continuation line and
-    // the counters wrap under it.
     let long_id = "x".repeat(64);
     let long = frame(
         &[long_id.as_str()],
@@ -809,13 +662,6 @@ fn the_wrapped_progress_packs_its_units_so_the_counters_never_clip() {
     );
 }
 
-/// The list window keeps the selected run's whole rendered block in
-/// view: at 80 columns on a 24-row terminal, the LAST run of a long
-/// list — selected, its identity line plus its wrapped progress —
-/// paints its state and progress on the frame. A window anchored on
-/// the identity line alone parks it on the body's last line and cuts
-/// the continuation, and no further key reveals it: the run is foreign
-/// (no drill-in), so the list is the only place its progress paints.
 #[test]
 fn the_scrolled_window_keeps_the_selected_runs_wrapped_progress_visible() {
     let runs = || {
@@ -839,7 +685,6 @@ fn the_scrolled_window_keeps_the_selected_runs_wrapped_progress_visible() {
     };
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 24);
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
-    // Walk to the LAST run: the machine row, then run-01 through run-20.
     for _ in 0..20 {
         let _ = view.handle_key("down", &kb());
     }
@@ -854,8 +699,6 @@ fn the_scrolled_window_keeps_the_selected_runs_wrapped_progress_visible() {
     );
 }
 
-/// Enter drills into a machine and opens a run; the walk skips the group
-/// heading; Esc closes.
 #[test]
 fn enter_drills_into_machines_and_opens_runs() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
@@ -892,9 +735,6 @@ fn enter_drills_into_machines_and_opens_runs() {
     assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::Close);
 }
 
-/// Enter on a foreign owner's run reports the owner instead of opening
-/// the local run page: the owner check is the only gate between the row
-/// and the owned-run drill-in.
 #[test]
 fn enter_on_a_foreign_run_reports_the_owner_not_a_local_open() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -903,7 +743,6 @@ fn enter_on_a_foreign_run_reports_the_owner_not_a_local_open() {
     ]}));
     let mut view = LibraryView::new(rows, vec!["sess-1".to_string()], 30);
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
-    // Walk off the machine row onto its first (foreign) run before Enter.
     let _ = view.handle_key("down", &kb());
     assert_eq!(
         view.handle_key("enter", &kb()),
@@ -922,12 +761,6 @@ fn enter_on_a_foreign_run_reports_the_owner_not_a_local_open() {
     );
 }
 
-/// Enter on this session's own row that no live read backs reports the
-/// read-only state instead of opening the run page: only a durable
-/// record lists the row (no kernel read confirms the run), so the local
-/// run page would mount from an empty scoped graph and report a run the
-/// list just showed as nonexistent. The owned LIVE row keeps its
-/// drill-in.
 #[test]
 fn enter_on_an_owned_saved_row_reports_the_state_not_a_local_open() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -938,7 +771,6 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_local_open() {
     ]}));
     let mut view = LibraryView::new(rows, vec!["sess-1".to_string()], 30);
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
-    // The first run row is the owned saved one.
     let _ = view.handle_key("down", &kb());
     assert_eq!(
         view.handle_key("enter", &kb()),
@@ -948,7 +780,6 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_local_open() {
         },
         "an owned saved row reports its state, never a dead-end run page"
     );
-    // The owned LIVE row below it keeps the local run-page drill-in.
     let _ = view.handle_key("down", &kb());
     assert_eq!(
         view.handle_key("enter", &kb()),
@@ -959,27 +790,16 @@ fn enter_on_an_owned_saved_row_reports_the_state_not_a_local_open() {
     );
 }
 
-/// Enter routes an owned row by its BACKING, not the saved marker alone:
-/// an AGED cache row — saved only because its owner's read is behind —
-/// still has its kernel's read behind it, so it keeps the run-page
-/// drill-in exactly like a fresh row; a durable-only row (no live read
-/// ever listed it) and a still-unarmed rehydrated run report saved.
-/// Routing by the marker alone would send every aged row of a busy
-/// owner to the read-only report.
 #[test]
 fn enter_routes_an_owned_row_by_its_live_backing_not_the_saved_marker() {
     let rows = parse_overview_runs(&json!({"runs": [
-        // Aged cache row: the daemon's own shape (armed, its read behind).
         {"runId": "run-aged", "specId": "rsi", "name": "rsi", "state": "running",
          "machine": {"states": [], "transitions": [], "order": []}, "nodes": [],
          "usage": {"running": 1},
          "ownerId": "sess-1", "ownerName": "", "saved": true, "armed": null},
-        // A still-unarmed rehydrated run: the kernel lists it, no loop
-        // drives it yet.
         {"runId": "run-unarmed", "specId": "rsi", "name": "rsi", "state": "paused",
          "machine": {"states": [], "transitions": [], "order": []}, "nodes": [],
          "ownerId": "sess-1", "ownerName": "", "saved": true, "armed": false},
-        // Durable-only: no live read ever listed it.
         {"runId": "run-record", "specId": "rsi", "name": "rsi", "state": "paused",
          "machine": {"states": [], "transitions": [], "order": []}, "nodes": [],
          "ownerId": "sess-1", "ownerName": "", "saved": true},
@@ -1014,18 +834,11 @@ fn enter_routes_an_owned_row_by_its_live_backing_not_the_saved_marker() {
     );
 }
 
-/// A selection move retires the ROW REPORT (a foreign owner's notice,
-/// an owned saved row's state) — the report belongs to the row it names,
-/// never a sticky notice the cursor leaves behind — and touches nothing
-/// else: a failed machine-list fetch survives the move that makes the
-/// list walkable, and so does the overview's own slot.
 #[test]
 fn a_selection_move_retires_the_row_report_but_keeps_fetch_errors() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
-    // A failed machine-list fetch on the page's error row.
     view.set_error(Some("machine-list request refused".to_string()));
-    // The row report in its own slot.
     view.set_row_notice(Some(
         "run belongs to session nightly builder — open that session to stop or resume it"
             .to_string(),
@@ -1049,7 +862,6 @@ fn a_selection_move_retires_the_row_report_but_keeps_fetch_errors() {
         moved.contains("Error: machine-list request refused"),
         "the move never erases the machine list's failure:\n{moved}"
     );
-    // The overview's own slot survives a move untouched.
     view.set_overview_error(Some("the overview could not be read".to_string()));
     let _ = view.handle_key("down", &kb());
     let after = plain(&view.render(&theme(), 120, &kb()));
@@ -1063,11 +875,6 @@ fn a_selection_move_retires_the_row_report_but_keeps_fetch_errors() {
     );
 }
 
-/// A refresh that removes the selected row retires its row report with
-/// it: the fallback selection is a different row, and the report
-/// belongs to the row it names — never a stale notice under another
-/// row. A refresh that keeps the selected row keeps the report, and
-/// the page's fetch errors survive both.
 #[test]
 fn a_refresh_that_moves_the_selection_retires_the_row_report() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -1076,14 +883,11 @@ fn a_refresh_that_moves_the_selection_retires_the_row_report() {
     ]}));
     let mut view = LibraryView::new(rows, vec!["sess-1".to_string()], 30);
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
-    // Select run-a, set its report, and fail a machine-list fetch: the
-    // report retires only with its row, the fetch error never.
     let _ = view.handle_key("down", &kb());
     view.set_row_notice(Some(
         "run run-a is saved — no live read backs it".to_string(),
     ));
     view.set_error(Some("machine-list request refused".to_string()));
-    // A refresh that keeps run-a keeps its report and the fetch error.
     view.apply_overview(
         parse_overview_runs(&json!({"runs": [
             overview_row("run-a", "rsi", "running", "owner-a", "alpha"),
@@ -1096,8 +900,6 @@ fn a_refresh_that_moves_the_selection_retires_the_row_report() {
         kept.contains("Error: machine-list request refused"),
         "{kept}"
     );
-    // A refresh that drops run-a moves the selection to run-b and
-    // retires run-a's report with it.
     view.apply_overview(
         parse_overview_runs(&json!({"runs": [
             overview_row("run-b", "rsi", "running", "owner-b", "beta"),
@@ -1119,20 +921,12 @@ fn a_refresh_that_moves_the_selection_retires_the_row_report() {
     );
 }
 
-/// Enter before the machines land takes the selection: the anchor ends
-/// with the act, so the machines arriving — a fold that changes the
-/// first row — keeps the cursor on the row the user acted on, and the
-/// report keeps naming the row under the cursor. A later real move
-/// retires the report with its row, never leaving a stale notice under
-/// a row it did not name.
 #[test]
 fn enter_before_the_machines_land_keeps_the_row_and_its_report() {
     let rows = parse_overview_runs(&json!({"runs": [
         overview_row("run-1", "rsi", "running", "owner-a", "nightly builder"),
     ]}));
     let mut view = LibraryView::new(rows, vec!["sess-1".to_string()], 30);
-    // The list has not landed: the foreign run row is the top row, and
-    // Enter's report names its owner.
     assert!(matches!(
         view.handle_key("enter", &kb()),
         LibraryViewAction::ForeignRun { .. }
@@ -1150,9 +944,6 @@ fn enter_before_the_machines_land_keeps_the_row_and_its_report() {
         before.contains("run belongs to session nightly builder"),
         "{before}"
     );
-    // The machines land: Enter already took the selection, so the load
-    // keeps the cursor on the run row the user acted on — the report
-    // stays with the row it names.
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
     let after = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1167,7 +958,6 @@ fn enter_before_the_machines_land_keeps_the_row_and_its_report() {
         !after.contains("▸ ◈ rsi"),
         "the load does not re-pick behind the user's act:\n{after}"
     );
-    // A real move off the row retires the report with it.
     let _ = view.handle_key("up", &kb());
     let moved = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1180,12 +970,6 @@ fn enter_before_the_machines_land_keeps_the_row_and_its_report() {
     );
 }
 
-/// A same-row refresh that flips the selected OWNED row's backing
-/// retires its row report: the saved-row report claims no live read
-/// backs the row, and a refresh that restores the backing makes that
-/// claim false. A foreign row's report is owner guidance, which a
-/// backing flip does not falsify — it survives — and the page's fetch
-/// errors survive every case.
 #[test]
 fn a_refresh_that_restores_the_backing_retires_the_saved_report() {
     let owned_rows = |saved: bool| {
@@ -1217,7 +1001,6 @@ fn a_refresh_that_restores_the_backing_retires_the_saved_report() {
         "run run-d is saved — no live read backs it".to_string(),
     ));
     view.set_error(Some("machine-list request refused".to_string()));
-    // The owner's read lands: the same row returns with live backing.
     view.apply_overview(live_rows(), Vec::new());
     let restored = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1232,8 +1015,6 @@ fn a_refresh_that_restores_the_backing_retires_the_saved_report() {
         view.handle_key("enter", &kb()),
         LibraryViewAction::OpenRun { .. }
     ));
-    // A foreign row's report names its owner, not its backing: the same
-    // flip leaves that guidance in place.
     let foreign_rows = |saved: bool| {
         parse_overview_runs(&json!({"runs": [{
             "runId": "run-f", "specId": "rsi", "name": "rsi",
@@ -1257,18 +1038,8 @@ fn a_refresh_that_restores_the_backing_retires_the_saved_report() {
     );
 }
 
-/// A same-row refresh that flips the selected OWNED row between the
-/// two SAVED backings — a durable-only row (no live read at all) and a
-/// kernel-listed run awaiting its re-arm — retires the row report with
-/// the flip: the two backings share the saved marker, so only the
-/// re-arm marker tells the report's two wordings apart, and a report
-/// kept under the new backing would claim a state the row no longer
-/// carries. Both directions retire.
 #[test]
 fn a_refresh_between_the_two_saved_backings_retires_the_row_report() {
-    // The daemon's two real saved shapes: the durable projection omits
-    // the `armed` key entirely, and a rehydrated run the kernel lists
-    // carries `armed: false` while its re-arm alone is pending.
     let durable_row = || {
         parse_overview_runs(&json!({"runs": [{
             "runId": "run-d", "specId": "rsi", "name": "rsi",
@@ -1300,9 +1071,6 @@ fn a_refresh_between_the_two_saved_backings_retires_the_row_report() {
     view.set_row_notice(Some(
         "run run-d is saved — no live read backs it".to_string(),
     ));
-    // The kernel boots and lists the rehydrated run: the same row now
-    // awaits its re-arm alone. The old wording claims no live read at
-    // all, so the flip must retire it.
     view.apply_overview(unarmed_row(), Vec::new());
     let rearmed = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1319,8 +1087,6 @@ fn a_refresh_between_the_two_saved_backings_retires_the_row_report() {
     view.set_row_notice(Some(
         "run run-d is saved — waiting for its kernel to re-arm it".to_string(),
     ));
-    // The owner's kernel goes away and the row falls back to the durable
-    // record: the re-arm wording now claims a live read the row lost.
     view.apply_overview(durable_row(), Vec::new());
     let durable = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1329,11 +1095,6 @@ fn a_refresh_between_the_two_saved_backings_retires_the_row_report() {
     );
 }
 
-/// A refresh that renames the selected row's owner retires the report
-/// it named: the guidance names the owner's DISPLAYED label, and a
-/// rename keeps the row's identity while changing the label — the old
-/// guidance would tell the user to open a label the row no longer
-/// carries. A refresh that keeps the label keeps the guidance.
 #[test]
 fn a_refresh_that_renames_the_owner_retires_the_row_report() {
     let rows = |name: &str| {
@@ -1350,15 +1111,12 @@ fn a_refresh_that_renames_the_owner_retires_the_row_report() {
     view.set_row_notice(Some(
         "run belongs to session before-rename — open that session to stop or resume it".to_string(),
     ));
-    // A same-label refresh keeps the guidance.
     view.apply_overview(rows("before-rename"), Vec::new());
     let kept = plain(&view.render(&theme(), 120, &kb()));
     assert!(
         kept.contains("run belongs to session before-rename"),
         "a same-label refresh keeps the guidance:\n{kept}"
     );
-    // The rename lands on the same row: the old guidance retires with
-    // the label it named, and the row paints the new label.
     view.apply_overview(rows("after-rename"), Vec::new());
     let renamed = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1371,8 +1129,6 @@ fn a_refresh_that_renames_the_owner_retires_the_row_report() {
     );
 }
 
-/// A refresh keeps the selection on the same owner/run identity; a row
-/// that left falls back to the first row.
 #[test]
 fn a_refresh_keeps_the_selection_on_the_same_row() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
@@ -1399,9 +1155,6 @@ fn a_refresh_keeps_the_selection_on_the_same_row() {
     );
 }
 
-/// The owner/run pair is the selection identity: a refresh that changes
-/// the row's progress but keeps its owner and run id keeps the selection
-/// on it.
 #[test]
 fn an_overview_refresh_keeps_the_selection_on_the_owner_run_pair() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -1427,8 +1180,6 @@ fn an_overview_refresh_keeps_the_selection_on_the_owner_run_pair() {
     );
 }
 
-/// The overview's partial-failure contract: a reply's warnings paint beside
-/// the rows that did read.
 #[test]
 fn unreadable_owners_warn_while_other_owners_stay_listed() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -1449,22 +1200,15 @@ fn unreadable_owners_warn_while_other_owners_stay_listed() {
     );
 }
 
-/// The overview cadence owns exactly one error slot: a successful
-/// refresh clears the overview's OWN failure, never the page's other
-/// reports (the machine list's failure, a drill-in failure, the row
-/// report) — a page that shared one slot would lose its fetch failures
-/// to the cadence's wipe.
 #[test]
 fn an_overview_refresh_never_wipes_the_pages_own_errors() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 40);
     view.apply_machines(vec![machine("rsi", "user", "file")], Vec::new());
-    // A fetch error and a row report land (each its own slot).
     view.set_error(Some("machine-list request refused".to_string()));
     view.set_row_notice(Some(
         "run belongs to session nightly builder — open that session to stop or resume it"
             .to_string(),
     ));
-    // The overview's own failure lands beside them.
     view.set_overview_error(Some("the overview could not be read".to_string()));
     let all_three = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1479,7 +1223,6 @@ fn an_overview_refresh_never_wipes_the_pages_own_errors() {
         all_three.contains("run belongs to session nightly builder"),
         "{all_three}"
     );
-    // A successful refresh clears ONLY the overview's slot.
     view.apply_overview(runs(), Vec::new());
     let refreshed = plain(&view.render(&theme(), 120, &kb()));
     assert!(
@@ -1494,7 +1237,6 @@ fn an_overview_refresh_never_wipes_the_pages_own_errors() {
         refreshed.contains("run belongs to session nightly builder"),
         "the row report survives the cadence:\n{refreshed}"
     );
-    // A failed refresh replaces the overview's own slot, not the page's.
     view.set_overview_error(Some("timed out".to_string()));
     let failed = plain(&view.render(&theme(), 120, &kb()));
     assert!(failed.contains("Error: timed out"), "{failed}");
@@ -1508,10 +1250,6 @@ fn an_overview_refresh_never_wipes_the_pages_own_errors() {
     );
 }
 
-/// The title and each machine's live badge count BACKED-LIVE rows only:
-/// a saved snapshot in a live state stays visible but never inflates
-/// the live count — `is_live` alone reads only the state and usage, so
-/// it would count every durable record and every stale cached row.
 #[test]
 fn the_title_and_badge_count_only_backed_live_rows() {
     let rows = parse_overview_runs(&json!({"runs": [
@@ -1588,9 +1326,6 @@ fn the_drill_in_draws_blocks_and_opens_each_nodes_files() {
     ] {
         assert!(text.contains(needle), "missing {needle:?}:\n{text}");
     }
-    // One diagram per graph: the drill-in's duplicate "mermaid diagram"
-    // section retired (the design doc §3.2) — the block diagram above IS
-    // the machine's one rendering.
     assert!(
         !text.contains("mermaid diagram"),
         "the duplicate mermaid section retired:\n{text}"
@@ -1618,8 +1353,6 @@ fn the_drill_in_draws_blocks_and_opens_each_nodes_files() {
         "the Markdown renders:\n{files}"
     );
     assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::None);
-    // Esc from the files returns to the ONE diagram (the duplicate
-    // mermaid section retired).
     let back = plain(&view.render(&theme(), 120, &kb()));
     assert!(back.contains("▼ start"), "the diagram renders: {back}");
     assert!(
@@ -1654,8 +1387,6 @@ fn the_files_page_scrolls_to_the_end_at_a_narrow_width() {
     );
 }
 
-/// A drill-in fixture whose `design` node carries one Markdown file, so
-/// a test drives the file view over exactly the text it pins.
 fn detail_with_markdown(markdown: &str) -> serde_json::Value {
     json!({
         "runId": null,
@@ -1674,8 +1405,6 @@ fn detail_with_markdown(markdown: &str) -> serde_json::Value {
     })
 }
 
-/// The file view with the `design` node's Markdown open (Enter on the
-/// drill-in), rendered as one text page.
 fn files_view(markdown: &str) -> String {
     let mut view = LibraryView::new(Vec::new(), Vec::new(), 40);
     view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
@@ -1684,7 +1413,6 @@ fn files_view(markdown: &str) -> String {
     plain(&view.render(&theme(), 120, &kb()))
 }
 
-/// Machine template files keep the Markdown renderer's styles in the shared files view.
 #[test]
 fn machine_template_markdown_keeps_its_heading_color() {
     let mut view = LibraryView::new(Vec::new(), Vec::new(), 40);
@@ -1732,8 +1460,6 @@ fn a_mermaid_fence_in_a_nodes_markdown_renders_as_a_diagram() {
     );
 }
 
-/// A mermaid type the renderer cannot draw collapses to a one-line
-/// placeholder; its source never reaches the page either.
 #[test]
 fn an_unsupported_mermaid_type_renders_a_placeholder_not_source() {
     let text = files_view("## Notes\n\n```mermaid\nsequenceDiagram\n    Alice->>Bob: hi\n```\n");
@@ -1747,9 +1473,6 @@ fn an_unsupported_mermaid_type_renders_a_placeholder_not_source() {
     );
 }
 
-/// Mermaid edge labels render on their arrows: a state diagram's guarded
-/// transition (`a --> b: guard`, the `spec_to_mermaid` form) and a
-/// flowchart's `|label|` edge both name the arrow they ride.
 #[test]
 fn a_mermaid_edge_label_renders_on_its_arrow() {
     let text = files_view(
@@ -1764,10 +1487,6 @@ fn a_mermaid_edge_label_renders_on_its_arrow() {
     );
 }
 
-/// The rendered page fills the viewport rows exactly. Its fixture is
-/// the idle page's shape — a lone quiet group, the common case — so
-/// the first machine row pins where it must sit: right under the
-/// title's spacer, with no separator around a lone group.
 #[test]
 fn the_factory_page_render_fills_the_viewport_rows() {
     let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
@@ -1792,8 +1511,6 @@ fn the_factory_page_render_fills_the_viewport_rows() {
     );
 }
 
-/// The malformed-reply contract: a drill-in reply that cannot parse
-/// reports the error on the view's error row, never a half diagram.
 #[test]
 fn a_malformed_drill_in_reply_reports_the_lane_error() {
     let mut view = LibraryView::new(Vec::new(), Vec::new(), 30);

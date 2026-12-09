@@ -1,8 +1,3 @@
-//! The supervisor's update-prepare transaction: `Draining -> Fenced -> Snapshotted
-//! -> Prepared -> Stopping`, with `Aborted -> Serving` as the recovery path of last resort.
-//! A transaction with watchdogs (spec §2): expiry aborts, deletes the prepared artifacts, and
-//! returns the supervisor to `Serving`.
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,20 +13,12 @@ use tokio::time::Instant;
 
 use crate::util::{iso_from_unix_ms, now_ms};
 
-/// Wire names of the supervisor-side prepare states (TS `draining`/`prepared`
-/// phases, extended with the spec's `fenced`/`snapshotted`/`stopping`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrepareState {
-    /// Prepare accepted; waiting for in-flight mutations to drain.
     Draining,
-    /// Mutations drained; a stable point to snapshot from.
     Fenced,
-    /// Roster + marker written durably into `prepared/<update-id>/`.
     Snapshotted,
-    /// The coordinator was acked; the marker's self-expiry is armed.
     Prepared,
-    /// The coordinator consumed the roster; workers are stopping
-    /// (graceful-stop budget - never a SIGKILL).
     Stopping,
 }
 
@@ -46,11 +33,7 @@ impl PrepareState {
         }
     }
 
-    /// Whether `prepared/<update-id>/` artifacts exist on disk for this
-    /// state (written at `Snapshotted`, removed on expiry/abort).
     fn has_prepared_artifacts(self) -> bool {
-        // `Stopping` still carries the artifacts written at `Snapshotted`:
-        // an abandoned stop sweeps them like any other abort.
         matches!(
             self,
             PrepareState::Snapshotted | PrepareState::Prepared | PrepareState::Stopping
@@ -58,17 +41,10 @@ impl PrepareState {
     }
 }
 
-/// Why an active prepare transaction was aborted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AbortReason {
-    /// The hard prepare budget (`T_prepare`, 90 s default) expired while
-    /// `Draining`, `Fenced`, or `Snapshotted`.
     PrepareDeadlineExceeded,
-    /// The durable marker `expires_at` passed while `Prepared` (default
-    /// 45 s): the coordinator must move to `Aborted`, never restore the stale snapshot.
     PreparedExpired,
-    /// The stop driver's abandon: a worker missed its graceful-stop
-    /// budget (spec §5 `Stopping` -> `Aborted`); sessions were never killed.
     UpdateAbandoned,
 }
 
@@ -82,8 +58,6 @@ impl AbortReason {
     }
 }
 
-/// The outcome of an abort: the aborted update plus whether its prepared
-/// artifacts need deletion on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AbortOutcome {
     pub(crate) update_id: UpdateId,
@@ -91,16 +65,12 @@ pub(crate) struct AbortOutcome {
     pub(crate) reason: AbortReason,
 }
 
-/// The prepare transaction of one `update_id`: all transitions are legality-checked (a driver bug
-/// surfaces as an error, never a silent state jump).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PrepareTransaction {
     update_id: UpdateId,
     state: PrepareState,
     accepted_at_ms: u64,
-    /// Hard deadline for `Draining..Snapshotted` (epoch ms).
     prepare_deadline_ms: u64,
-    /// Durable marker expiry armed at `Snapshotted` (epoch ms).
     marker_expires_at_ms: Option<u64>,
 }
 
@@ -115,10 +85,6 @@ impl PrepareTransaction {
         }
     }
 
-    /// The watchdog budget of the current state (spec §5 exit events): the
-    /// epoch-ms instant it expires and the abort it causes. `Stopping` has
-    /// no watchdog here: its budget is the per-worker stop budget, owned by
-    /// the graceful-stop protocol.
     fn watchdog(&self) -> Option<(u64, AbortReason)> {
         match self.state {
             PrepareState::Draining | PrepareState::Fenced | PrepareState::Snapshotted => Some((
@@ -132,13 +98,10 @@ impl PrepareTransaction {
         }
     }
 
-    /// `Draining -> Fenced`: the mutation drain completed.
     fn drain_complete(&mut self) -> Result<PrepareState> {
         self.transition(PrepareState::Fenced, "drain_complete")
     }
 
-    /// `Fenced -> Snapshotted`: roster + marker written durably; the caller
-    /// writes the artifacts (with [`marker_expiry_ms`]) before this call.
     fn snapshot_written(
         &mut self,
         now_ms: u64,
@@ -148,13 +111,10 @@ impl PrepareTransaction {
         self.transition(PrepareState::Snapshotted, "snapshot_written")
     }
 
-    /// `Snapshotted -> Prepared`: the coordinator was acked.
     fn prepare_acked(&mut self) -> Result<PrepareState> {
         self.transition(PrepareState::Prepared, "prepare_acked")
     }
 
-    /// `Prepared -> Stopping`: the coordinator consumed the roster (the only
-    /// consumption of the prepared artifact).
     fn commit(&mut self) -> Result<PrepareState> {
         self.transition(PrepareState::Stopping, "commit")
     }
@@ -191,50 +151,37 @@ impl PrepareTransaction {
     }
 }
 
-/// The marker's `expires_at` (epoch ms) for a snapshot taken at `now_ms`.
-/// One definition shared by the artifact writer and the state transition.
 pub(crate) fn marker_expiry_ms(now_ms: u64, budget: &UpdateTimeoutBudget) -> u64 {
     now_ms + budget.prepared_expiry_ms
 }
 
-/// ISO timestamp of a marker expiry (the string written into `marker.json`).
 pub(crate) fn marker_expires_at_iso(now_ms: u64, budget: &UpdateTimeoutBudget) -> String {
     iso_from_unix_ms(marker_expiry_ms(now_ms, budget))
 }
 
-/// The coordinator-facing transaction manager: at most one active
-/// transaction per supervisor; `Serving` is the empty state.
 #[derive(Debug, Default)]
 pub(crate) struct PrepareCoordinator {
     inner: Mutex<Option<PrepareTransaction>>,
-    /// Woken whenever a transition moves the watchdog budget.
     watchdog_moved: tokio::sync::Notify,
 }
 
-/// Result of [`PrepareCoordinator::begin`].
 pub(crate) enum BeginOutcome {
-    /// A new transaction started in `Draining`.
     Started {
         accepted_at_ms: u64,
         prepare_deadline_ms: u64,
     },
-    /// A repeated request for the same `update_id`: the current state, with
-    /// the original budget (a poll never extends the deadline).
     AlreadyActive {
         state: PrepareState,
         accepted_at_ms: u64,
     },
-    /// A different `update_id` while a transaction is active: a typed
-    /// refusal the coordinator maps to `Join`.
-    Refused { active_update_id: UpdateId },
+    Refused {
+        active_update_id: UpdateId,
+    },
 }
 
-/// Result of a driver operation against the active transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrepareOp {
-    /// Applied; carries the new state.
     Applied(PrepareState),
-    /// No matching transaction: it aborted (watchdog) or never existed.
     NotActive,
 }
 
@@ -243,8 +190,6 @@ impl PrepareCoordinator {
         Self::default()
     }
 
-    /// Run one operation on the transaction slot, waking the expiry wait
-    /// when the operation moved the watchdog budget.
     fn modify<R>(&self, operation: impl FnOnce(&mut Option<PrepareTransaction>) -> R) -> R {
         let mut inner = self.inner.lock().unwrap();
         let before = inner.as_ref().and_then(PrepareTransaction::watchdog);
@@ -255,8 +200,6 @@ impl PrepareCoordinator {
         output
     }
 
-    /// Accept a prepare request (idempotent on `update_id`, refusing any
-    /// other id while active).
     pub(crate) fn begin(
         &self,
         update_id: UpdateId,
@@ -283,8 +226,6 @@ impl PrepareCoordinator {
         })
     }
 
-    /// Watchdog poll: abort an active transaction whose budget expired.
-    /// Called when the expiry wait fires and on any later command (spec §5).
     pub(crate) fn abort_if_expired(&self, now_ms: u64) -> Option<AbortOutcome> {
         self.modify(|inner| {
             let (deadline_ms, reason) = inner.as_ref()?.watchdog()?;
@@ -295,13 +236,9 @@ impl PrepareCoordinator {
         })
     }
 
-    /// Driver abort (failure default - rollback over retry). Idempotent:
-    /// a second abort for the same id finds nothing and returns `None`.
     pub(crate) fn abort(&self, update_id: &UpdateId) -> Option<AbortOutcome> {
         self.modify(|inner| match inner.as_ref() {
             Some(active) if *active.update_id() == *update_id => {
-                // The stop protocol owns `Stopping` from here on; the driver
-                // aborts only its own prepare phases.
                 if active.state() == PrepareState::Stopping {
                     return None;
                 }
@@ -311,12 +248,10 @@ impl PrepareCoordinator {
         })
     }
 
-    /// `Draining -> Fenced` for the named transaction.
     pub(crate) fn drain_complete(&self, update_id: &UpdateId) -> PrepareOp {
         self.apply(update_id, PrepareTransaction::drain_complete)
     }
 
-    /// `Fenced -> Snapshotted` for the named transaction; the caller wrote the artifacts first.
     pub(crate) fn snapshot_written(
         &self,
         update_id: &UpdateId,
@@ -328,13 +263,10 @@ impl PrepareCoordinator {
         })
     }
 
-    /// `Snapshotted -> Prepared` for the named transaction.
     pub(crate) fn prepare_acked(&self, update_id: &UpdateId) -> PrepareOp {
         self.apply(update_id, PrepareTransaction::prepare_acked)
     }
 
-    /// `Prepared -> Stopping` for the named transaction; idempotent while
-    /// already `Stopping` (the coordinator may poll the commit).
     pub(crate) fn commit(&self, update_id: &UpdateId) -> PrepareOp {
         self.modify(|inner| {
             let Some(transaction) = inner.as_mut() else {
@@ -353,8 +285,6 @@ impl PrepareCoordinator {
         })
     }
 
-    /// `Stopping -> Aborted` (spec §5's `worker budget exceeded -> Aborted`): only the stop driver
-    /// may take the transaction; the prepared artifacts are garbage and must be deleted.
     pub(crate) fn abandon_stopping(&self, update_id: &UpdateId) -> Option<AbortOutcome> {
         self.modify(|inner| match inner.as_ref() {
             Some(transaction)
@@ -386,11 +316,6 @@ impl PrepareCoordinator {
         })
     }
 
-    /// Wait until the active transaction's watchdog budget expires, abort
-    /// it, and return the abort (spec §5 invariant I1: every state has a
-    /// watchdog exit). One waiter only (the supervisor's watchdog task):
-    /// a transition that lands while no one is parked leaves a
-    /// `notify_one` permit, which the next wait consumes.
     pub(crate) async fn wait_for_expiry(&self) -> AbortOutcome {
         loop {
             let moved = self.watchdog_moved.notified();
@@ -404,7 +329,6 @@ impl PrepareCoordinator {
                 moved.await;
                 continue;
             };
-            // The budget is wall-clock epoch ms (durable in marker.json).
             let remaining = Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
             tokio::select! {
                 () = moved => {}
@@ -417,7 +341,6 @@ impl PrepareCoordinator {
         }
     }
 
-    /// The state of the active transaction, if any.
     pub(crate) fn active_state(&self) -> Option<PrepareState> {
         self.inner
             .lock()
@@ -426,8 +349,6 @@ impl PrepareCoordinator {
             .map(PrepareTransaction::state)
     }
 
-    /// The active transaction's update id, if any.
-    /// Reader: coordinator slice (`#[allow(dead_code)]` until then).
     #[allow(dead_code)]
     pub(crate) fn active_update_id(&self) -> Option<UpdateId> {
         self.inner
@@ -450,13 +371,8 @@ fn take_locked(
     })
 }
 
-/// TS message for a mutating command refused by the admission gate
-/// (owned by `pa_types::daemon` for the TUI's exact-message fallback).
 pub(crate) use pa_types::daemon::UPDATE_RESTART_PREPARING_MESSAGE as UPDATE_PREPARING_MESSAGE;
 
-/// The admission gate verdict (spec §5): mutating commands are refused
-/// while `Draining..Prepared`, except the abort-family drain commands,
-/// which TS lets through during `Draining` (they shorten the drain).
 /// While the workers stop, attaching is refused too (with the direct-link
 /// ticket, which would reach the stopping worker past this gate): a
 /// reattaching client waits for the successor, or for this supervisor
@@ -476,14 +392,10 @@ pub(crate) fn update_gate_refuses(state: PrepareState, command_type: &str) -> bo
     !(state == PrepareState::Draining && is_update_drain_command(command_type))
 }
 
-/// The prepared directory for one update under the socket's scratch dir.
-/// `socket_hash` is the sha256 hex of the normalized socket path.
 pub(crate) fn prepared_dir(agent_dir: &Path, socket_hash: &str, update_id: &UpdateId) -> PathBuf {
     prepared_dir_of(&socket_update_dir(agent_dir, socket_hash), update_id)
 }
 
-/// Write `roster.json` + `marker.json` durably into the prepared dir (one atomic 0600 write per
-/// file, fsync before rename); call this between `Fenced` and the `Snapshotted`, then ack.
 pub(crate) fn write_prepared_artifacts(
     prepared_dir: &Path,
     roster: &UpdateRoster,
@@ -501,16 +413,12 @@ pub(crate) fn write_prepared_artifacts(
     )
 }
 
-/// Read the prepared marker back (expired markers are the coordinator's
-/// refusal); `None` if absent or unparseable.
-#[allow(dead_code)] // graceful-stop slice wires the writers; boot reads here
+#[allow(dead_code)]
 pub(crate) fn read_prepared_marker(prepared_dir: &Path) -> Option<UpdatePreparedMarker> {
     let content = std::fs::read_to_string(prepared_dir.join("marker.json")).ok()?;
     serde_json::from_str(&content).ok()
 }
 
-/// Delete the prepared dir; idempotent (the supervisor's self-expiry and the
-/// coordinator's post-restore cleanup both run, and both must be safe).
 pub(crate) fn delete_prepared_dir(prepared_dir: &Path) -> Result<()> {
     match std::fs::remove_dir_all(prepared_dir) {
         Ok(()) => Ok(()),
@@ -519,8 +427,6 @@ pub(crate) fn delete_prepared_dir(prepared_dir: &Path) -> Result<()> {
     }
 }
 
-/// Counts in-flight mutating commands so `Draining` can wait for them
-/// (TS `MutationDrainLatch`): the wait is cancel-safe and race-free.
 #[derive(Clone)]
 pub(crate) struct MutationDrainLatch {
     active: watch::Sender<u64>,
@@ -547,15 +453,11 @@ impl MutationDrainLatch {
         });
     }
 
-    /// Wait until at most `remaining` mutations are in flight, or fail with
-    /// the TS message when the deadline passes.
     pub(crate) async fn wait_for_drain(&self, remaining: u64, deadline: Instant) -> Result<()> {
         const ABORT_MESSAGE: &str = "Timed out draining daemon mutations for update restart";
         let mut receiver = self.active.subscribe();
         let drained = receiver.wait_for(|count| *count <= remaining);
         if tokio::time::timeout_at(deadline, drained).await.is_err() {
-            // Re-check after the timeout: the last `end()` may have raced the
-            // deadline.
             if *self.active.subscribe().borrow() <= remaining {
                 return Ok(());
             }
@@ -578,7 +480,6 @@ mod tests {
     use serde_json::Map;
 
     fn budget() -> UpdateTimeoutBudget {
-        // CI-scale budgets keep every test sub-second.
         UpdateTimeoutBudget {
             prepare_ms: 200,
             prepared_expiry_ms: 100,
@@ -642,7 +543,6 @@ mod tests {
             coordinator.commit(&id("u1")),
             PrepareOp::Applied(PrepareState::Stopping)
         );
-        // The stop budget is owned by the graceful-stop slice; no further op applies.
         assert_eq!(coordinator.drain_complete(&id("u1")), PrepareOp::NotActive);
     }
 
@@ -651,7 +551,6 @@ mod tests {
         let coordinator = PrepareCoordinator::new();
         let budget = budget();
         coordinator.begin(id("u1"), 1_000, &budget);
-        // Snapshot before drain is an illegal transition (driver bug), not a silent jump.
         assert_eq!(
             coordinator.snapshot_written(&id("u1"), 1_000, &budget),
             PrepareOp::NotActive
@@ -713,7 +612,6 @@ mod tests {
             coordinator.commit(&id("u1")),
             PrepareOp::Applied(PrepareState::Stopping)
         );
-        // The stop driver's abandon takes Stopping (and only Stopping).
         let abort = coordinator
             .abandon_stopping(&id("u1"))
             .expect("abandon takes Stopping");
@@ -722,7 +620,6 @@ mod tests {
         assert!(abort.delete_prepared);
         assert_eq!(coordinator.active_state(), None);
         assert!(coordinator.abandon_stopping(&id("u1")).is_none());
-        // A Prepared (not Stopping) transaction is not abandonable by this op.
         coordinator.begin(id("u2"), 2_000, &budget);
         assert_eq!(
             coordinator.drain_complete(&id("u2")),
@@ -741,8 +638,6 @@ mod tests {
 
     #[test]
     fn prepared_self_expiry_survives_coordinator_death() {
-        // Spec §5/I1: a coordinator dying after the ack leaves at worst a
-        // Prepared transaction; the durable marker expires it.
         let coordinator = PrepareCoordinator::new();
         let budget = budget();
         let now = 1_000;
@@ -786,26 +681,22 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let coordinator = PrepareCoordinator::new();
         let mut wait = pin!(coordinator.wait_for_expiry());
-        // The 1 h prepare deadline stays in the future; the marker expiry (1_100) is past.
         let budget = UpdateTimeoutBudget {
             prepare_ms: 3_600_000,
             prepared_expiry_ms: 100,
             ..UpdateTimeoutBudget::default()
         };
 
-        // Idle parks with zero wakes: a day of paused time is silent.
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         tokio::time::advance(Duration::from_hours(24)).await;
         assert_eq!(woken(), 0);
 
-        // Armed on the prepare deadline: silent for 600 s (an in-flight 1 Hz loop would wake here).
         coordinator.begin(id("u1"), now_ms(), &budget);
         assert_eq!(woken(), 1);
         assert!(wait.as_mut().poll(&mut cx).is_pending());
         tokio::time::advance(Duration::from_secs(600)).await;
         assert_eq!(woken(), 1);
 
-        // Only a budget move wakes: the ack swaps the deadline for the marker expiry.
         coordinator.drain_complete(&id("u1"));
         coordinator.snapshot_written(&id("u1"), 1_000, &budget);
         coordinator.prepare_acked(&id("u1"));
@@ -819,7 +710,6 @@ mod tests {
                 reason: AbortReason::PreparedExpired,
             }
         );
-        // Not after the dropped 1 h deadline (the wheel may tick 1 ms for a zero sleep).
         assert!(armed.elapsed() < Duration::from_secs(1));
     }
 
@@ -834,7 +724,6 @@ mod tests {
         );
         assert!(coordinator.abort(&id("u1")).is_some());
         assert!(coordinator.abort(&id("u1")).is_none());
-        // Once committed (Stopping), the driver can no longer abort it.
         coordinator.begin(id("u2"), 2_000, &budget);
         assert_eq!(
             coordinator.drain_complete(&id("u2")),
@@ -858,7 +747,6 @@ mod tests {
 
     #[test]
     fn admission_gate_matches_the_ts_contract() {
-        // Reads and attach always pass, whatever the state.
         for read_only in [
             "list",
             "attach",
@@ -868,7 +756,6 @@ mod tests {
         ] {
             assert!(!update_gate_refuses(PrepareState::Prepared, read_only));
         }
-        // Mutations are refused in every active state.
         for mutating in ["prompt", "create", "kill", "shutdown", "set_model"] {
             for state in [
                 PrepareState::Draining,
@@ -887,7 +774,6 @@ mod tests {
             );
         }
         assert!(!update_gate_refuses(PrepareState::Stopping, "list"));
-        // The TS drain commands pass during Draining and only then.
         for drain in [
             "abort",
             "abort_bash",
@@ -915,8 +801,6 @@ mod tests {
             marker_expires_at_iso(now, &budget),
             iso_from_unix_ms(now + budget.prepared_expiry_ms)
         );
-        // The written marker's expires_at must make the pa-types verdict flip
-        // exactly at the same instant.
         let expires_at = marker_expires_at_iso(now, &budget);
         assert_eq!(
             pa_types::daemon::prepared_marker_expiry(
@@ -970,7 +854,6 @@ mod tests {
         assert!(update_roster_path(&prepared).is_file());
         assert!(update_marker_path(&prepared).is_file());
         assert_eq!(read_prepared_marker(&prepared).as_ref(), Some(&marker));
-        // Deleting twice is fine (self-expiry + coordinator cleanup).
         delete_prepared_dir(&prepared).expect("delete once");
         delete_prepared_dir(&prepared).expect("delete twice");
         assert_eq!(read_prepared_marker(&prepared), None);
@@ -982,7 +865,6 @@ mod tests {
         latch.begin();
         latch.begin();
         latch.end();
-        // One mutation still in flight: the wait parks until it ends.
         let waiter = {
             let latch = latch.clone();
             tokio::spawn(async move {
@@ -994,7 +876,6 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         latch.end();
         waiter.await.unwrap().expect("drains after end");
-        // Deadline path: a stuck mutation times out with the TS message.
         latch.begin();
         let deadline = Instant::now() + Duration::from_secs(5);
         let error = latch

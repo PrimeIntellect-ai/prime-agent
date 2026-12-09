@@ -1,44 +1,28 @@
-//! Process control: signals, process groups, detached spawns. Signatures
-//! that report outcomes return `bool` where callers treat "unproven"
-//! conservatively (a kill that could not be proven reports false, matching
-//! the TS `killOrphanProcess` contract).
-
 use std::process::Command;
 
-/// The real Unix user id, matching Node `process.getuid()` for daemon namespaces.
 #[cfg(unix)]
 #[must_use]
 pub fn current_user_id() -> u32 {
     nix::unistd::Uid::current().as_raw()
 }
 
-/// Termination signal for [`kill_pid`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Signal {
-    /// Graceful stop (SIGTERM).
     Term,
-    /// Forcible stop (SIGKILL).
     Kill,
 }
 
-/// Put the spawned child into its own process group so later group-scoped
-/// kills reach all of its descendants (TS: `detached: true` on POSIX).
 #[cfg(unix)]
 pub fn set_new_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
 
-/// Start the spawned child in a new session with no controlling terminal
-/// (`setsid`): the child cannot open `/dev/tty`, and job-control signals
-/// from the parent's terminal never reach it. A new process group alone
-/// is not enough: the group can still open the terminal, and a background
-/// read then stops it with SIGTTIN.
+// setsid: no controlling terminal, so the child cannot open /dev/tty and job-control signals never reach it.
 #[cfg(unix)]
 pub fn set_new_session(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: the hook runs in the forked child before exec and only calls
-    // setsid(2), which is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
             nix::unistd::setsid()
@@ -48,49 +32,31 @@ pub fn set_new_session(command: &mut Command) {
     }
 }
 
-/// Windows: the libuv mapping of Node `detached: true` on win32 -
-/// `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`, plus `CREATE_NO_WINDOW`
-/// (console children of a windowless parent would flash a fresh console).
-/// Tree kills need none of it (`taskkill /T` walks the parent-child tree).
+// CREATE_NO_WINDOW: console children of a windowless parent would flash a fresh console.
+// Tree kills need none of it: taskkill /T walks the parent-child tree.
 #[cfg(windows)]
 pub fn set_new_process_group(command: &mut Command) {
     use std::os::windows::process::CommandExt;
-    /// `winbase.h`: new process group (no ctrl+c broadcast from the parent).
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    /// `winbase.h`: detached console, survives the parent's console close.
     const DETACHED_PROCESS: u32 = 0x0000_0008;
-    /// `winbase.h` `CREATE_NO_WINDOW` (TS `windowsHide`).
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn set_new_process_group(_command: &mut Command) {
-    // No detached-group mechanism on this platform; group-scoped kills are
-    // unavailable and callers fall back to single-pid kills.
-}
+pub fn set_new_process_group(_command: &mut Command) {}
 
-/// Hide the console window of a non-interactive spawn (TS `windowsHide`).
-/// Only one of [`set_new_process_group`] and [`set_no_window`] may be
-/// applied: creation flags replace each other.
 #[cfg(windows)]
 pub fn set_no_window(command: &mut Command) {
     use std::os::windows::process::CommandExt;
-    /// `winbase.h` `CREATE_NO_WINDOW` (TS `windowsHide`).
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-/// Unix: every product console surface owns its own window behavior
-/// (`windowsHide` has no meaning without windows).
 #[cfg(not(windows))]
 pub fn set_no_window(_command: &mut Command) {}
 
-/// Raise the soft open-file limit to the hard limit and return the
-/// resulting soft limit (Node raises it the same way at startup). macOS
-/// refuses a soft limit above `kern.maxfilesperproc`, so the target is
-/// capped there.
-///
+// macOS refuses a soft limit above `kern.maxfilesperproc`; the target is capped there.
 /// # Errors
 ///
 /// The OS error of a failed `getrlimit`, `sysctlbyname` or `setrlimit`.
@@ -132,8 +98,6 @@ pub fn raise_open_file_limit() -> std::io::Result<Option<u64>> {
     Ok(Some(limit.rlim_cur))
 }
 
-/// No per-process descriptor limit to raise.
-///
 /// # Errors
 ///
 /// Never: the not-unix arm has no descriptor limit to raise.
@@ -142,8 +106,6 @@ pub fn raise_open_file_limit() -> std::io::Result<Option<u64>> {
     Ok(None)
 }
 
-/// Signal a single pid. Returns true only when the signal was delivered,
-/// proving the pid was alive at signal time.
 #[cfg(unix)]
 #[must_use]
 pub fn kill_pid(pid: i32, signal: Signal) -> bool {
@@ -157,9 +119,6 @@ pub fn kill_pid(pid: i32, signal: Signal) -> bool {
     unsafe { libc::kill(pid, sig) == 0 }
 }
 
-/// Whether a process group currently exists, without delivering a signal.
-/// Existence alone never establishes ownership of a durable group's old id.
-///
 /// # Errors
 /// Returns the native probe error when group existence cannot be established.
 #[cfg(unix)]
@@ -178,8 +137,6 @@ pub fn process_group_exists(pgid: i32) -> std::io::Result<bool> {
     }
 }
 
-/// No process groups: none exists.
-///
 /// # Errors
 ///
 /// Never: the not-unix arm has no group to probe.
@@ -188,8 +145,6 @@ pub fn process_group_exists(_pgid: i32) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Signal every member of process group `pgid` (`kill(-pgid, sig)`). Returns
-/// true only when the signal was delivered to at least one member.
 #[cfg(unix)]
 #[must_use]
 pub fn signal_process_group(pgid: i32, signal: Signal) -> bool {
@@ -210,13 +165,10 @@ pub fn signal_process_group(_pgid: i32, _signal: Signal) -> bool {
     false
 }
 
-/// Windows: `OpenProcess(PROCESS_TERMINATE)` + `TerminateProcess` on the
-/// single pid (every signal terminates; the `Term`/`Kill` distinction
-/// collapses there). Descendants are NOT killed: teardown paths needing
-/// tree kills use [`kill_process_group_or_pid`].
 #[cfg(windows)]
 #[must_use]
 pub fn kill_pid(pid: i32, signal: Signal) -> bool {
+    // Windows: every signal terminates; the Term/Kill distinction collapses.
     if pid <= 0 {
         return false;
     }
@@ -226,14 +178,9 @@ pub fn kill_pid(pid: i32, signal: Signal) -> bool {
 
 #[cfg(not(any(unix, windows)))]
 pub fn kill_pid(_pid: i32, _signal: Signal) -> bool {
-    // No signaling mechanism; the kill stays unproven, the conservative
-    // answer callers act on.
     false
 }
 
-/// Kill a process and all its children: the process group first (`bash()`
-/// children run detached in a new group), then the bare pid as fallback.
-/// Returns true when either signal was delivered (TS `killProcessTree`).
 #[cfg(unix)]
 #[must_use]
 pub fn kill_process_group_or_pid(pid: i32) -> bool {
@@ -248,12 +195,9 @@ pub fn kill_process_group_or_pid(pid: i32) -> bool {
     unsafe { libc::kill(pid, libc::SIGKILL) == 0 }
 }
 
-/// Windows: `taskkill /F /T /PID <pid>` from the absolute System32 path -
-/// a bare `taskkill` name could resolve a planted CWD executable. True
-/// only when taskkill exited 0, the same proof TS's `result.status === 0`
-/// requires.
 #[cfg(windows)]
 #[must_use]
+// Absolute System32 path: a bare `taskkill` name could resolve a planted CWD executable.
 pub fn kill_process_group_or_pid(pid: i32) -> bool {
     if pid <= 0 {
         return false;
@@ -275,8 +219,6 @@ pub fn kill_process_group_or_pid(pid: i32) -> bool {
 
 #[cfg(not(any(unix, windows)))]
 pub fn kill_process_group_or_pid(_pid: i32) -> bool {
-    // No tree-kill mechanism; the kill stays unproven, the conservative
-    // answer callers act on.
     false
 }
 
@@ -290,9 +232,7 @@ pub fn pid_exists(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-/// The kernel-held process handle (`pidfd_open`): pins the exact process
-/// behind the pid, so a signal through it ([`pidfd_signal`]) reaches that
-/// process even if the numeric pid is recycled afterwards.
+/// pidfd pins the exact process: a signal reaches it even if the numeric pid is recycled.
 ///
 /// # Errors
 ///
@@ -304,22 +244,15 @@ pub fn pid_exists(pid: u32) -> bool {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn open_pidfd(pid: u32) -> std::io::Result<i32> {
-    // `SYS_pidfd_open`/`SYS_pidfd_send_signal` share their numbers across
-    // x86_64 and aarch64; pidfd is Linux-only (macOS libc has no
-    // `SYS_pidfd_*` constants to compile against).
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
         Err(std::io::Error::last_os_error())
     } else {
+        // SYS_pidfd_* numbers are shared across x86_64/aarch64; pidfd is Linux-only (macOS libc lacks the constants).
         Ok(fd as i32)
     }
 }
 
-/// No pidfd arm on this platform or kernel: the handle is unobtainable.
-///
-/// # Errors
-///
-/// Always `Unsupported`.
 #[cfg(all(
     unix,
     not(all(
@@ -331,8 +264,6 @@ pub fn open_pidfd(_pid: u32) -> std::io::Result<i32> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// No pidfd arm on this platform or kernel: the handle is unobtainable.
-///
 /// # Errors
 ///
 /// Always `Unsupported`.
@@ -341,8 +272,6 @@ pub fn open_pidfd(_pid: u32) -> std::io::Result<i32> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Signal through the kernel-held handle (`pidfd_send_signal`): the signal
-/// reaches the pinned process; the handle CLOSES on drop by the caller.
 #[cfg(all(
     unix,
     target_os = "linux",
@@ -392,13 +321,6 @@ pub fn close_pidfd(fd: i32) {
     let _ = fd;
 }
 
-/// Resolve once the process behind `pid` has exited, parked on the kernel's
-/// exit notification (Linux pidfd readability, macOS kqueue
-/// `EVFILT_PROC`/`NOTE_EXIT`), with no timer. A pid that names no process
-/// (already exited and reaped) resolves at once. The kernel handle pins
-/// the process instance, so a pid recycled after registration is never
-/// mistaken for it.
-///
 /// # Errors
 ///
 /// The OS error when the watch cannot register (no pidfd, descriptor
@@ -414,21 +336,18 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     // SAFETY: `open_pidfd` returned a fresh descriptor this call owns; the
-    // `AsyncFd` owns the `OwnedFd`, so it stays open and unchanged until drop.
     let fd =
         unsafe { AsyncFd::register_with_interest(OwnedFd::from_raw_fd(fd), Interest::READABLE) }?;
-    // Every wake is confirmed by a zero-timeout poll (AsyncFd readiness
-    // can be spurious).
     loop {
         let mut ready = fd.readable().await?;
         if let Ok(result) = ready.try_io(|fd| {
             let mut probe = libc::pollfd {
+                // Every wake is confirmed by a zero-timeout poll: AsyncFd readiness can be spurious.
                 fd: fd.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
             // SAFETY: polls one descriptor this call owns, without
-            // blocking.
             match unsafe { libc::poll(&raw mut probe, 1, 0) } {
                 1 => Ok(()),
                 0 => Err(std::io::ErrorKind::WouldBlock.into()),
@@ -440,12 +359,6 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
     }
 }
 
-/// macOS: kqueue `EVFILT_PROC`/`NOTE_EXIT` on a pollable kqueue.
-///
-/// # Errors
-///
-/// The OS error when the watch cannot register; the caller owns its
-/// fallback.
 #[cfg(target_os = "macos")]
 pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -457,10 +370,7 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: a fresh descriptor this call owns (and closes on drop, on
-    // every path).
     let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    // The block drops the `kevent` value (its `udata` raw pointer is
-    // `!Send`) before the first `.await`.
     {
         let change = libc::kevent {
             ident: pid as libc::uintptr_t,
@@ -471,8 +381,6 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
             udata: std::ptr::null_mut(),
         };
         // SAFETY: registers one change and reads no events; `change`
-        // outlives the call. With no event space, an attach failure comes
-        // back as -1/errno (kevent(2)), not an `EV_ERROR` event.
         if unsafe {
             libc::kevent(
                 kq.as_raw_fd(),
@@ -484,11 +392,7 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
             )
         } < 0
         {
-            // `ESRCH` means the pid names no attachable process (reaped,
-            // or already past its exit ref-drain - XNU runs the drain
-            // before the exit knote fires): the exit already happened.
-            // Every other errno (EMFILE, ENOMEM, ...) is a watch that
-            // could not register; the caller falls back.
+            // ESRCH: XNU drains the exit ref before the exit knote fires — the exit already happened; every other errno is a failed registration.
             let error = std::io::Error::last_os_error();
             return match error.raw_os_error() {
                 Some(libc::ESRCH) => Ok(()),
@@ -498,7 +402,6 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
     }
     // SAFETY: the `AsyncFd` owns `kq`, so it stays open and unchanged until drop.
     let kq = unsafe { AsyncFd::register_with_interest(kq, Interest::READABLE) }?;
-    // Only the exit knote is registered, so a drained event is the exit.
     loop {
         let mut ready = kq.readable().await?;
         if let Ok(result) = ready.try_io(|kq| {
@@ -515,7 +418,6 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
                 udata: std::ptr::null_mut(),
             };
             // SAFETY: drains one event with a zero timeout; `event` and
-            // `zero` outlive the call.
             match unsafe {
                 libc::kevent(
                     kq.as_raw_fd(),
@@ -536,22 +438,17 @@ pub async fn wait_for_exit(pid: u32) -> std::io::Result<()> {
     }
 }
 
-/// No kernel exit watch on this platform: the caller takes its own
-/// liveness-poll fallback.
-///
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::unused_async)]
 /// # Errors
 ///
 /// Always `Unsupported`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-#[allow(clippy::unused_async)] // one awaitable signature across the kernel-watch arms
 pub async fn wait_for_exit(_pid: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// Windows: the shared handle probe (win32 has no unreaped-zombie state,
-/// so existing and running are the same predicate). A query that fails
-/// outright reads as gone.
 #[cfg(windows)]
+// win32 has no unreaped-zombie state: existing and running are the same predicate.
 #[must_use]
 pub fn pid_exists(pid: u32) -> bool {
     pa_types::platform::process::is_process_alive(pid).unwrap_or(false)
@@ -562,8 +459,6 @@ pub fn pid_exists(_pid: u32) -> bool {
     false
 }
 
-/// The signal number that terminated a child, when it was signaled
-/// (`ExitStatus::signal` on Unix; None elsewhere).
 #[cfg(unix)]
 #[must_use]
 pub fn termination_signal(status: &std::process::ExitStatus) -> Option<i32> {
@@ -578,9 +473,7 @@ pub fn termination_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// A child's exit code as a shell's `$?` reports it: the status code, or
-/// 128 + the signal number when a signal killed it (TS `normalizedExitCode`).
-/// Without the mapping a signal death carries no code and reads as success.
+// Shell `$?` convention: 128 + the signal number when a signal killed the child.
 #[must_use]
 pub fn normalized_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
     status
@@ -588,15 +481,12 @@ pub fn normalized_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
         .or_else(|| termination_signal(status).map(|signal| 128 + signal))
 }
 
-/// The kernel32 termination surface for [`kill_pid`], hand-declared (repo
-/// policy: pinned constants and externs, no windows-sys dependency).
 #[cfg(windows)]
 mod win32 {
     #![allow(non_snake_case)]
 
     use std::ffi::c_void;
 
-    /// `winnt.h`: the right to terminate the process.
     const PROCESS_TERMINATE: u32 = 0x0001;
 
     type Handle = *mut c_void;
@@ -607,8 +497,6 @@ mod win32 {
         fn TerminateProcess(handle: Handle, exit_code: u32) -> i32;
     }
 
-    /// Terminate exactly the pid; false when it could not be proven
-    /// terminated (gone already, access denied, or invalid).
     pub(crate) fn terminate_process(pid: u32) -> bool {
         let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid as usize) };
         if handle.is_null() {
@@ -639,10 +527,6 @@ mod windows_tests {
     }
 }
 
-/// The kernel-watch arms' shared exit contract: a pid that names no live
-/// process resolves at once, so a worker that died before its watch
-/// registered still reports an exit. Both kernel-watch platforms only
-/// (the other targets take the caller's fallback by design).
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod exit_wait_tests {
     use super::*;

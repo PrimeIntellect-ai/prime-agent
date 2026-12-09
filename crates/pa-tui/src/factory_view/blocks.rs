@@ -1,23 +1,10 @@
-//! A machine's block diagram: every state as a labelled box, laid out in
-//! layers from the entry states down, with every transition drawn and
-//! labelled. The layout is a small layered (Sugiyama-style) pass: a
-//! depth-first walk finds the back edges (the loops: rework, revise,
-//! redesign), layers come from the longest forward path, an edge that
-//! skips layers runs through one dummy column per skipped layer, and two
-//! barycenter sweeps order each layer. Forward edges run down between
-//! the layers and end in `▼ <label>`; back edges leave their source
-//! labelled, climb the right-hand gutter, and drop into their target.
-
 use super::diagram::{FactoryState, FactoryTransition};
 use crate::theme::{Theme, ThemeColor};
 use crate::{Line, Span};
 
-/// A box's widest text, so one long label cannot widen the whole layer.
 const TEXT_MAX: usize = 26;
 const GAP: usize = 3;
 const MARGIN: usize = 2;
-/// The canvas bound: a dense graph renders a one-line notice instead of
-/// allocating an unbounded grid.
 const MAX_DIAGRAM_CELLS: usize = 250_000;
 pub(crate) const BOX_ROWS: usize = 4;
 
@@ -26,7 +13,6 @@ const DOWN: u8 = 2;
 const LEFT: u8 = 4;
 const RIGHT: u8 = 8;
 
-/// What one canvas cell paints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Border,
@@ -35,18 +21,10 @@ enum Role {
     Detail,
     Arrow,
     Label,
-    /// A live box's border, in the state's status color (the run view's
-    /// overlay: the box frame takes the status color).
     LiveBorder(ThemeColor),
-    /// A live box's title, in the state's status color.
     LiveTitle(ThemeColor),
-    /// A live box's detail line, in the state's status color.
     LiveDetail(ThemeColor),
-    /// A fired edge's arrow or label (the last-fired window paints
-    /// Success, mirroring the run rows' fired-edge green).
     Fired,
-    /// One nested child row under a live box (the run view's occupancy
-    /// detail: the spawned sessions under the state).
     Child(ThemeColor),
 }
 
@@ -122,8 +100,6 @@ struct BackEdge {
     label: Option<String>,
 }
 
-/// The rows between two layers: back-edge departures, forward channels,
-/// back-edge arrivals, then the arrow row.
 struct Band {
     top: usize,
     departures: Vec<usize>,
@@ -133,7 +109,6 @@ struct Band {
     height: usize,
 }
 
-/// The route value of an `eq` guard (`approve`), else the whole guard.
 fn short_label(when: &str) -> String {
     when.rsplit_once(" eq ")
         .map_or(when, |(_, value)| value)
@@ -151,8 +126,6 @@ fn edge_label(transition: &FactoryTransition) -> Option<String> {
     }
 }
 
-/// A box's second line: what runs there (a mermaid node's shape label,
-/// or empty when it carries none).
 fn detail(state: &FactoryState) -> String {
     if let Some(label) = &state.label {
         return label.clone();
@@ -179,8 +152,6 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// Lay out and draw the diagram. `selected` (a state index) paints that
-/// state's box in the accent.
 #[expect(
     clippy::too_many_lines,
     reason = "one layout pass: edges, layers, order, positions, rows, then the drawing; split, each step would only pass the same tables along"
@@ -200,16 +171,11 @@ pub(crate) fn block_diagram(
         };
     }
     let index_of = |id: &str| states.iter().position(|state| state.id == id);
-    // Each state's live overlay row count (the nested children grow the
-    // layer band below the box; the box itself never moves).
     let overlay_children = |item: usize| -> &[OverlayChild] {
         overlay
             .and_then(|overlay| overlay.nodes.get(&states[item].id))
             .map_or(&[] as &[OverlayChild], |node| &node.children)
     };
-    // The fired (from, to) index pairs: a transition in the overlay's
-    // last-fired window lights its arrow and label (the run rows'
-    // fired-edge green, on the same diagram).
     let fired_pairs: std::collections::HashSet<(usize, usize)> =
         overlay.map_or_else(std::collections::HashSet::new, |overlay| {
             transitions
@@ -247,11 +213,8 @@ pub(crate) fn block_diagram(
                 .filter_map(|transition| Some((index_of(&transition.to)?, edge_label(transition)?)))
                 .collect()
         });
-    // Every transition source is one edge; a join labels its edges "join".
     let mut edges: Vec<(usize, usize, Option<String>)> = Vec::new();
     let mut self_loops: Vec<Vec<String>> = vec![Vec::new(); n];
-    // Each self-loop's own fired status, by state and label (a loop lights
-    // only when that loop's transition is in the fired window).
     let mut fired_loops: std::collections::HashSet<(usize, String)> =
         std::collections::HashSet::new();
     for transition in transitions {
@@ -282,7 +245,6 @@ pub(crate) fn block_diagram(
         }
     }
 
-    // Back edges: an edge into a state still on the depth-first stack.
     let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (index, (from, _, _)) in edges.iter().enumerate() {
         adjacency[*from].push(index);
@@ -315,7 +277,6 @@ pub(crate) fn block_diagram(
         }
     }
 
-    // Layers by the longest forward path.
     let mut layer = vec![0usize; n];
     let mut indegree = vec![0usize; n];
     for (index, (_, to, _)) in edges.iter().enumerate() {
@@ -342,8 +303,6 @@ pub(crate) fn block_diagram(
     }
     let depth = layer.iter().copied().max().map_or(0, |max| max + 1);
 
-    // Items: the states first (item i is state i), then one dummy per
-    // skipped layer of a long edge.
     let mut item_layer: Vec<usize> = layer.clone();
     let mut segments: Vec<Segment> = Vec::new();
     let mut backs: Vec<BackEdge> = Vec::new();
@@ -379,7 +338,6 @@ pub(crate) fn block_diagram(
         layers[item_layer[item]].push(item);
     }
 
-    // Two barycenter sweeps, down then up.
     let mut position = vec![0f64; items];
     let renumber = |layers: &Vec<Vec<usize>>, position: &mut Vec<f64>| {
         for row in layers {
@@ -436,7 +394,6 @@ pub(crate) fn block_diagram(
         }
     }
 
-    // Box text and widths; dummies are one column.
     let titles: Vec<String> = states
         .iter()
         .map(|state| clip(&state.id, TEXT_MAX))
@@ -448,9 +405,6 @@ pub(crate) fn block_diagram(
     let width: Vec<usize> = (0..items)
         .map(|item| {
             if item < n {
-                // A live box's detail line grows by its occupancy
-                // fragment (`… · 3 run · 2 queued`): the box widens with
-                // it, so the counts never clip.
                 let occupancy = overlay
                     .and_then(|overlay| overlay.nodes.get(&states[item].id))
                     .map_or(0, |node| {
@@ -499,7 +453,6 @@ pub(crate) fn block_diagram(
     }
     let center = |item: usize| x[item] + width[item] / 2;
 
-    // Back edges take gutter columns, the shortest span innermost.
     backs.sort_by_key(|back| layer[back.from] - layer[back.to]);
     let too_large = || BlockDiagram {
         lines: vec![vec![theme.fg_span(
@@ -510,13 +463,8 @@ pub(crate) fn block_diagram(
                 transitions.len()
             ),
         )]],
-        // Every state points at the notice row, so a selected state still
-        // resolves its row.
         node_rows: vec![0; states.len()],
     };
-    // Each back edge costs at least a departure row, an arrival row, and
-    // two gutter columns, so 4 * backs^2 cells is a floor. Reject before
-    // the label pass when that floor alone exceeds the canvas bound.
     if 4usize
         .saturating_mul(backs.len())
         .saturating_mul(backs.len())
@@ -524,11 +472,6 @@ pub(crate) fn block_diagram(
     {
         return too_large();
     }
-    // A back-edge label shares its departure row with the source layer's
-    // forward wires and with the drops of the other back edges that leave
-    // that layer; a crossing cell would replace a label character. Start
-    // each label past the last wire it would cross, and put the gutter
-    // beyond the shifted labels.
     let crossing_columns = |source_layer: usize| -> Vec<usize> {
         let mut columns: Vec<usize> = layers[source_layer]
             .iter()
@@ -575,7 +518,6 @@ pub(crate) fn block_diagram(
         .max(MARGIN + widest + 2);
     let gutter = |k: usize| gutter_start + 2 * k;
 
-    // Rows: band b sits above layer b (band `depth` below the last).
     let mut bands: Vec<Band> = Vec::with_capacity(depth + 1);
     let mut layer_top = vec![0usize; depth];
     let mut y = 0;
@@ -637,9 +579,6 @@ pub(crate) fn block_diagram(
         if b < depth {
             layer_top[b] = y;
             let real = layers[b].iter().any(|&item| item < n);
-            // The layer's rows: the boxes plus the deepest nested child
-            // column under any of them (run mode only; the machine view's
-            // overlay is None and the height is BOX_ROWS exactly).
             let nested = layers[b]
                 .iter()
                 .filter(|&&item| item < n)
@@ -665,8 +604,6 @@ pub(crate) fn block_diagram(
         .max()
         .unwrap_or(0))
     .max(states.iter().enumerate().fold(0, |widest, (item, _)| {
-        // The nested child rows under a live box can outreach the
-        // box itself: the canvas widens so their labels fit.
         let children = overlay_children(item)
             .iter()
             .map(|child| child.label.chars().count() + 4)
@@ -679,7 +616,6 @@ pub(crate) fn block_diagram(
     }
     let mut canvas = Canvas(vec![vec![Cell::Empty; canvas_width]; height]);
 
-    // Boxes and dummy columns.
     for (b, row) in layers.iter().enumerate() {
         let top = layer_top[b];
         for &item in row {
@@ -700,9 +636,6 @@ pub(crate) fn block_diagram(
             }
             let live = overlay.and_then(|overlay| overlay.nodes.get(&states[item].id));
             let chosen = selected == Some(item);
-            // The live box's frame takes the state's status color; the
-            // selected frame stays the accent (the selection stays
-            // distinct from the status paint).
             let (role, [top_left, top_right, bottom_left, bottom_right, rule_char, side]) =
                 if chosen {
                     (Role::Selected, ['┏', '┓', '┗', '┛', '━', '┃'])
@@ -736,8 +669,6 @@ pub(crate) fn block_diagram(
             if let Some(node) = live {
                 if !node.occupancy.is_empty() {
                     detail_text = format!("{detail_text} · {}", node.occupancy);
-                    // The occupancy grows the detail line; it clips to
-                    // the box's own width like the base detail does.
                     detail_text = clip(&detail_text, width[item].saturating_sub(4));
                 }
             }
@@ -760,7 +691,6 @@ pub(crate) fn block_diagram(
                 canvas.put(x[item] + width[item] - 1, line_y, &side.to_string(), role);
             }
             if !self_loops[item].is_empty() {
-                // Each self-loop label lights only when ITS loop fired.
                 let mut at = x[item] + width[item] + 1;
                 canvas.put(at, top + 2, "↺ ", Role::Label);
                 at += 2;
@@ -793,7 +723,6 @@ pub(crate) fn block_diagram(
         }
     };
 
-    // Forward segments, band by band.
     for b in 1..depth {
         let band = &bands[b];
         let mut arrow_labels: Vec<(usize, Vec<String>)> = Vec::new();
@@ -802,17 +731,11 @@ pub(crate) fn block_diagram(
             .filter(|segment| item_layer[segment.to] == b)
         {
             let (from, to) = (segment.from, segment.to);
-            // Lines run from the source's last row (its bottom border, or a
-            // dummy column's end) to the target's arrow row (or a dummy's
-            // first row), so every end joins.
             let start = band.top.saturating_sub(1);
             let mut line_start = start;
             if from < n {
                 let tee = if selected == Some(from) { '┳' } else { '┬' };
                 let role = border_role(from);
-                // The tee rides the box's own bottom border (the layer's
-                // trailing child rows sit below it); the line then drops
-                // through them to the band.
                 let tee_row = (layer_top[item_layer[from]] + BOX_ROWS - 1).min(start);
                 canvas.put(center(from), tee_row, &tee.to_string(), role);
                 line_start = tee_row;
@@ -854,9 +777,6 @@ pub(crate) fn block_diagram(
                     "▼",
                     if fired { Role::Fired } else { Role::Arrow },
                 );
-                // Each label lights only when ITS guard fired: sibling
-                // guarded edges share one from+to pair, and the fired
-                // window names the guard that fired.
                 let mut at = center(item) + 2;
                 for (index, label) in labels.iter().enumerate() {
                     if index > 0 {
@@ -875,7 +795,6 @@ pub(crate) fn block_diagram(
             }
         }
     }
-    // The entry arrows.
     if let Some(arrow) = bands[0].arrow {
         for &item in layers.first().into_iter().flatten() {
             if item < n && states[item].entry {
@@ -885,7 +804,6 @@ pub(crate) fn block_diagram(
         }
     }
 
-    // Back edges: down from the source, out to the gutter, up, and in.
     for (k, back) in backs.iter().enumerate() {
         let source_band = &bands[layer[back.from] + 1];
         let target_band = &bands[layer[back.to]];
@@ -917,10 +835,6 @@ pub(crate) fn block_diagram(
         canvas.horizontal(arrival, center(back.to), column);
         let arrow = target_band.arrow.unwrap_or(arrival + 1);
         canvas.vertical(center(back.to), arrival, arrow);
-        // The target's arrow cell is shared with the band's forward
-        // edges: it lights when ANY incoming edge fired (this back edge
-        // or a forward one), never overwriting a fired paint with a
-        // plain one.
         let fired = fired_pairs.contains(&(back.from, back.to))
             || (0..n).any(|from| fired_pairs.contains(&(from, back.to)));
         canvas.put(
@@ -955,8 +869,6 @@ pub(crate) fn block_diagram(
             };
             let top = layer_top[item_layer[item]];
             let count = node.children.len();
-            // The label clips to the box's own width (a layer's boxes sit
-            // GAP apart; a longer label would run into the neighbor's).
             let room = width[item].saturating_sub(4);
             for (k, child) in node.children.iter().enumerate() {
                 let row = top + BOX_ROWS + k;
@@ -1020,8 +932,6 @@ pub(crate) fn block_diagram(
     BlockDiagram { lines, node_rows }
 }
 
-/// The character grid the diagram draws on: lines merge into junctions,
-/// characters overwrite.
 struct Canvas(Vec<Vec<Cell>>);
 
 impl Canvas {
@@ -1061,12 +971,10 @@ impl Canvas {
         }
     }
 
-    /// A label writes only over empty cells and plain horizontal runs.
     fn label(&mut self, x: usize, y: usize, text: &str) {
         self.label_role(x, y, text, Role::Label);
     }
 
-    /// A label in an explicit role (the fired edge's Success paint).
     fn label_role(&mut self, x: usize, y: usize, text: &str, role: Role) {
         for (offset, ch) in text.chars().enumerate() {
             if let Some(cell) = self.0.get_mut(y).and_then(|row| row.get_mut(x + offset)) {

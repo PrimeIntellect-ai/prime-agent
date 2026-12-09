@@ -1,7 +1,3 @@
-//! Local JSONL mirror sink: everything emitted, written where the user can
-//! read it. One JSON object per line at `<agentDir>/telemetry.jsonl`, rotated
-//! to `.1` at the size cap.
-
 use std::path::{Path, PathBuf};
 
 use std::future::Future;
@@ -13,13 +9,9 @@ use serde_json::json;
 use crate::event::TelemetryEvent;
 use crate::sink::{SinkOutcome, TelemetrySink};
 
-/// Default rotation cap: 5 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const FILE_NAME: &str = "telemetry.jsonl";
 
-/// Appends each event as one JSONL line: `{"name", "timestamp",
-/// "distinct_id", "properties"}`. The transparency mirror: shows exactly
-/// what telemetry would leave the machine.
 #[derive(Debug, Clone)]
 pub struct FileSink {
     path: PathBuf,
@@ -27,7 +19,6 @@ pub struct FileSink {
 }
 
 impl FileSink {
-    /// Mirror at `<agentDir>/telemetry.jsonl` with the default 5 MiB cap.
     #[must_use]
     pub fn new(agent_dir: &Path) -> Self {
         Self {
@@ -36,7 +27,6 @@ impl FileSink {
         }
     }
 
-    /// Mirror at an explicit path (tests) with the default cap.
     pub fn at(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -44,7 +34,6 @@ impl FileSink {
         }
     }
 
-    /// Current mirror file path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -95,9 +84,6 @@ impl FileSink {
         self.set_private().await
     }
 
-    /// 0600 on unix; on other platforms the agent dir ACLs apply. The
-    /// signature stays async for the shared call site; the non-unix arm
-    /// is legitimately await-free (the ACLs carry the restriction).
     #[cfg_attr(
         not(unix),
         allow(clippy::unused_async, clippy::unused_async_trait_impl)
@@ -172,7 +158,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut sink = FileSink::at(dir.path().join(FILE_NAME));
         sink.max_bytes = 200;
-        // First batch fills past the cap; the NEXT batch rotates first.
         let big = (0..10).map(|i| event(&format!("event {i}"))).collect();
         sink.send_batch("install-1", big).await;
         assert!(sink.path().exists());

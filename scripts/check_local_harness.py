@@ -85,7 +85,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def current_probe(requests, phase):
-    """Read only this phase's completed tool call, never historical results."""
     assert requests, 'missing provider requests'
     tool_id = 'call_' + phase
     messages = requests[-1].get('messages', [])
@@ -121,7 +120,6 @@ def run_case(binary, root, observation):
                PI_SESSION_DIR=str(sessions), PRIME_AGENT_SESSION_DIR=str(sessions),
                XDG_CONFIG_HOME=str(root / 'config'), XDG_CACHE_HOME=str(root / 'cache'),
                XDG_DATA_HOME=str(root / 'data'))
-    # Never inject RLM_* harness paths, which would mask missing runtime exports.
     server = Server(root)
     server.RequestHandlerClass = Handler
     server.requests['other'] = []
@@ -158,8 +156,6 @@ def run_case(binary, root, observation):
             artifact = root / 'session-artifacts' / session_id
             assert probe['env']['RLM_SESSION_DIR'] == str(artifact), probe['env']
             assert probe['env']['RLM_HARNESS_STATE_DIR'] == str(artifact / 'harness'), probe['env']
-            # RLM_GLOBAL_HARNESS_STATE_DIR stays unset; the runtime resolves
-            # PRIME_AGENT_CODING_AGENT_DIR/harness, checked on disk below.
             assert probe['env']['RLM_GLOBAL_HARNESS_STATE_DIR'] is None, probe['env']
             observation[phase]['kernel_env'] = probe.pop('env')
             assert probe['local_ids'] == ([] if phase == 'other' else ['parity-local']), probe

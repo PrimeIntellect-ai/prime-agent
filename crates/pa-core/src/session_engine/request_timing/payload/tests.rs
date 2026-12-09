@@ -24,8 +24,6 @@ pub(crate) fn payload_files(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Wait until the writer landed `count` capture files: the file is the
-/// observable, the deadline bounds failure.
 pub(crate) fn wait_for_payload_files(dir: &Path, count: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -41,7 +39,6 @@ pub(crate) fn wait_for_payload_files(dir: &Path, count: usize) {
     }
 }
 
-/// Wait until the writer's queue is empty (every reservation released).
 pub(crate) fn wait_for_drained_queue() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
@@ -64,7 +61,6 @@ pub(crate) fn wait_for_drained_queue() {
     }
 }
 
-/// One capture file's parsed envelope.
 pub(crate) fn payload_envelope(dir: &Path, name: &str) -> Value {
     let content = std::fs::read_to_string(dir.join(name)).expect("the capture file reads");
     serde_json::from_str(&content).expect("the capture file is one complete JSON object")
@@ -186,7 +182,6 @@ fn the_capture_writes_owner_only_modes_even_into_an_existing_dir() {
 fn symlinked_components_end_the_capture_before_any_write() {
     let _writer_lock = super::WRITER_TEST_LOCK.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    // A symlinked ring directory: <agent>/request-payloads -> <attacker>.
     let attacker = dir.path().join("attacker");
     std::fs::create_dir_all(&attacker).unwrap();
     let symlinked_ring = dir.path().join("request-payloads");
@@ -204,8 +199,6 @@ fn symlinked_components_end_the_capture_before_any_write() {
         "nothing reached the symlink target"
     );
 
-    // A symlinked intermediate component (the `logs` tree): the ring
-    // directory is never created through the link.
     let logs_link = dir.path().join("logs");
     std::os::unix::fs::symlink(&attacker, &logs_link).unwrap();
     let through_link = logs_link.join("request-payloads");
@@ -229,7 +222,6 @@ fn a_failed_write_takes_its_temp_file_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path().join("request-payloads");
     std::fs::create_dir_all(&dir_path).unwrap();
-    // The target exists as a directory, so the rename fails.
     let target = dir_path.join(format!(
         "1700000000000-{}-00000007.json",
         std::process::id()
@@ -267,14 +259,10 @@ fn an_over_budget_body_drops_without_cloning() {
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path().join("request-payloads");
     let capture = RequestPayloadCapture::at(&dir_path, 8);
-    // The stall: a many-node body serialized for far longer than the three records, so
-    // the third is priced while the earlier reservations hold.
     let stall = json!({
         "marker": "stall",
         "messages": (0..20_000_u32).map(|seq| json!({ "seq": seq })).collect::<Vec<_>>()
     });
-    // Three bodies each estimating near a third of the budget: the
-    // third would cross it and drops at the budget gate.
     let body_x = json!({ "marker": "budget-x", "body": "x".repeat(8 * 1024 * 1024) });
     let body_y = json!({ "marker": "budget-y", "body": "y".repeat(8 * 1024 * 1024) });
     let body_z = json!({ "marker": "budget-z", "body": "z".repeat(8 * 1024 * 1024) });
@@ -420,14 +408,11 @@ fn two_sessions_captures_own_their_directories() {
 fn an_unwritable_target_disables_the_capture_silently() {
     let _writer_lock = super::WRITER_TEST_LOCK.blocking_lock();
     let dir = tempfile::tempdir().unwrap();
-    // A FILE where the capture's directory would be: every write fails.
     let blocker = dir.path().join("request-payloads");
     std::fs::write(&blocker, "a file, not a directory").unwrap();
     let capture = RequestPayloadCapture::at(&blocker, 64);
     capture.record(&json!({"a": 1}), &agent_model(), Some("sess-timing"), 1);
     capture.record(&json!({"a": 2}), &agent_model(), Some("sess-timing"), 2);
-    // Nothing can ever appear on the blocker: a failed capture stays
-    // silent.
     assert_eq!(
         std::fs::read_to_string(&blocker).unwrap(),
         "a file, not a directory",
@@ -446,8 +431,6 @@ fn a_record_hands_off_without_waiting_for_the_write() {
     let started = std::time::Instant::now();
     capture.record(&payload, &agent_model(), Some("sess-timing"), 1);
     let handed_off = started.elapsed();
-    // The clone on the dispatch path is bounded by memory, not by the
-    // disk: handing this body off costs milliseconds.
     assert!(
         handed_off < std::time::Duration::from_secs(2),
         "the handoff is memory-bounded: {handed_off:?}"

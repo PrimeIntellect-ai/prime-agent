@@ -1,6 +1,3 @@
-//! The compaction executor: assemble and run the summarization request
-//! (via pa-ai's completion facade).
-
 use super::compaction::{build_summarization_prompt, CutPointResult};
 use super::compaction_utils::{
     compute_file_lists, extract_file_ops_from_message, format_file_operations, FileOperations,
@@ -10,7 +7,6 @@ use pa_types::ai::{AssistantMessage, TextContent, UserContent, UserContentBlock,
 use pa_types::session::{AgentMessage, CompactionEntry, FileEntry};
 use std::fmt::Write as _;
 
-/// Details stored on the compaction entry for file tracking.
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionDetails {
@@ -18,7 +14,6 @@ pub struct CompactionDetails {
     pub modified_files: Vec<String>,
 }
 
-/// The result of running a compaction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionResult {
     pub summary: String,
@@ -27,7 +22,6 @@ pub struct CompactionResult {
     pub usage: Option<pa_types::ai::Usage>,
 }
 
-/// How the summarizer is invoked (test seam over pa-ai completion).
 pub type SummarizerFn = Box<
     dyn FnOnce(
             pa_types::ai::Model,
@@ -37,9 +31,6 @@ pub type SummarizerFn = Box<
         > + Send,
 >;
 
-/// Assemble the summarization messages for the conversation slice.
-/// `recent_state_anchor` is the newest retained assistant text: it rides after
-/// the previous summary, so the update summary cannot lag behind the kept tail.
 #[must_use]
 pub fn build_summarization_request(
     messages: &[AgentMessage],
@@ -78,10 +69,6 @@ pub fn build_summarization_request(
     })]
 }
 
-/// One resolved summarizer wire call: the summary text, what it billed, and
-/// whether the reply stopped at the output cap (`Length` — the caller
-/// retries a truncated summary once with a shorter-summary instruction).
-/// The no-history split arm has no wire call (`usage: None`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SummarySlice {
     pub summary: String,
@@ -89,19 +76,13 @@ pub struct SummarySlice {
     pub truncated: bool,
 }
 
-/// The literal history stand-in for a split turn whose kept cut leaves
-/// no history to summarize (no wire call).
 pub const NO_PRIOR_HISTORY: &str = "No prior history.";
 
-/// The merged summary of a split turn: history summary, split marker,
-/// then turn-prefix summary.
 #[must_use]
 pub fn split_summary(history: &str, turn_prefix: &str) -> String {
     format!("{history}\n\n---\n\n**Turn Context (split turn):**\n\n{turn_prefix}")
 }
 
-/// The serialized prefix conversation under the turn-prefix instruction —
-/// no custom instructions, no previous summary, no kernel note.
 #[must_use]
 pub fn build_turn_prefix_request(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     let llm_messages = convert_to_llm(messages);
@@ -121,27 +102,14 @@ pub fn build_turn_prefix_request(messages: &[AgentMessage]) -> Vec<AgentMessage>
     })]
 }
 
-/// The live summary-delta sink: called with every text delta the summarizer
-/// streams, in arrival order. Fire-and-forget (emissions never gate the run);
-/// the final summary comes from the terminal assistant message.
 pub type SummaryDeltaSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Run one summarizer wire call through `pa_ai::complete_simple`: `headers`
-/// are the routed model's merged request headers; `on_delta` is the live sink
-/// ([`SummaryDeltaSink`]); `failure` labels the unusable-reply bails. The
-/// requested budget clamps to the routed model's advertised `maxTokens`
-/// ceiling (discussion #4104) before the request leaves. Only a
-/// reply with non-empty text is a usable summary — anything less would be
-/// committed as the compaction row and replace the transcript. A reply
-/// stopped at the output cap resolves with `truncated: true`; the caller
-/// decides the retry.
-///
 /// # Errors
 ///
 /// Returns an error when the summarizer wire call fails, when its reply
 /// stops with an error, a tool call, or an abort, or when its joined text
 /// is empty (all labeled with `failure`).
-#[allow(clippy::too_many_arguments)] // Each summary carries its owning conversation and request metadata.
+#[allow(clippy::too_many_arguments)]
 pub async fn complete_summary_call(
     model: &pa_types::ai::Model,
     session_id: &str,
@@ -240,9 +208,6 @@ pub async fn complete_summary_call(
     })
 }
 
-/// Sum one wire call's billed usage into a total. Token fields saturate
-/// at `u64::MAX`: JS numbers saturate to `Infinity`, and one overflowing
-/// record must never panic a whole-file reader.
 pub fn add_assistant_usage(total: &mut pa_types::ai::Usage, usage: &pa_types::ai::Usage) {
     total.input = total.input.saturating_add(usage.input);
     total.output = total.output.saturating_add(usage.output);
@@ -259,8 +224,6 @@ pub fn add_assistant_usage(total: &mut pa_types::ai::Usage, usage: &pa_types::ai
     total.cost.total = add_cost(total.cost.total, usage.cost.total);
 }
 
-/// Remove one usage block from a total, clamping every field at zero
-/// (absorbs attribution drift).
 pub fn subtract_assistant_usage(total: &mut pa_types::ai::Usage, usage: &pa_types::ai::Usage) {
     total.input = total.input.saturating_sub(usage.input);
     total.output = total.output.saturating_sub(usage.output);
@@ -277,8 +240,6 @@ pub fn subtract_assistant_usage(total: &mut pa_types::ai::Usage, usage: &pa_type
     total.cost.total = sub_cost(total.cost.total, usage.cost.total);
 }
 
-/// The compaction's billed usage summed over its wire calls; a run with
-/// no wire calls records no usage.
 pub fn summed_usage(slices: &[SummarySlice]) -> Option<pa_types::ai::Usage> {
     let mut total: Option<pa_types::ai::Usage> = None;
     for slice in slices {
@@ -290,7 +251,6 @@ pub fn summed_usage(slices: &[SummarySlice]) -> Option<pa_types::ai::Usage> {
     total
 }
 
-/// File operations preserved across prior compactions plus current messages.
 fn extract_file_operations(
     messages: &[AgentMessage],
     entries: &[FileEntry],
@@ -315,26 +275,18 @@ fn extract_file_operations(
     ops
 }
 
-/// Inputs to a compaction run.
 pub struct CompactRequest<'a> {
     pub messages: &'a [AgentMessage],
     pub cut: &'a CutPointResult,
     pub first_kept_entry_id: &'a str,
     pub tokens_before: u64,
-    /// `/compact <instructions>` guidance.
     pub custom_instructions: Option<&'a str>,
-    /// Previous summary for update-mode summarization.
     pub previous_summary: Option<&'a str>,
-    /// Newest retained assistant text anchoring the summary to the
-    /// kept-tail state.
     pub recent_state_anchor: Option<&'a str>,
     pub reserve_tokens: u64,
     pub model: pa_types::ai::Model,
 }
 
-/// Run compaction over a conversation slice: summarize the dropped prefix,
-/// keeping from `first_kept_entry_id`. `summarize` performs the model call.
-///
 /// # Errors
 ///
 /// Returns the `summarize` call's error when the summarization fails.
@@ -380,8 +332,6 @@ pub async fn compact_with(
     })
 }
 
-/// The compaction entry to persist for a result. Every Rust compaction
-/// records `fromHook: false` — the TS durable value, never a missing key.
 pub fn compaction_entry_for(
     result: &CompactionResult,
     details: &CompactionDetails,
@@ -402,7 +352,6 @@ pub fn compaction_entry_for(
     }
 }
 
-/// Full-file-list details for a compact run (prev compaction ops + messages).
 #[must_use]
 pub fn details_for(
     messages: &[AgentMessage],
@@ -417,7 +366,6 @@ pub fn details_for(
     }
 }
 
-/// The XML file-ops block appended to a summary presentation.
 #[must_use]
 pub fn file_ops_block(read_files: &[String], modified_files: &[String]) -> String {
     format_file_operations(read_files, modified_files)
@@ -515,8 +463,6 @@ mod tests {
         );
     }
 
-    /// The history request carries the recency anchor after the previous
-    /// summary; a missing anchor adds no block.
     #[test]
     fn summarization_request_carries_the_recent_state_anchor() {
         let request = build_summarization_request(
@@ -550,8 +496,6 @@ mod tests {
         assert!(!prompt.content.text().contains("<recent-state-anchor>"));
     }
 
-    /// The serialized `details` block byte-matches the TS literal order
-    /// (`readFiles` first): struct field order is the wire byte order.
     #[test]
     fn details_serialize_in_the_ts_key_order() {
         let details = CompactionDetails {
@@ -594,7 +538,6 @@ mod tests {
         .unwrap();
         let summarize: SummarizerFn = Box::new(|_model, request| {
             Box::pin(async move {
-                // The request only contains the dropped prefix.
                 match &request[0] {
                     AgentMessage::User(user) => {
                         let text = user.content.text();
@@ -632,8 +575,6 @@ mod tests {
         assert_eq!(entry.custom_instructions.as_deref(), Some("focus"));
     }
 
-    /// The turn-prefix request never carries the checkpoint prompt, a
-    /// previous summary, or the kernel note.
     #[test]
     fn turn_prefix_request_shape() {
         let messages = vec![user("big turn"), user("more of the turn")];
@@ -661,8 +602,6 @@ mod tests {
         assert_eq!(NO_PRIOR_HISTORY, "No prior history.");
     }
 
-    /// A call without usage contributes nothing; no calls means no
-    /// recorded usage.
     #[test]
     fn usage_summing_over_slices() {
         let usage = |input: u64, output: u64, cost: f64| pa_types::ai::Usage {
@@ -679,7 +618,6 @@ mod tests {
                 total: pa_types::JsNumber::from(cost),
             },
         };
-        // Binary-exact costs so the sum assertion compares exactly.
         let (first_cost, second_cost) = (0.25, 0.5);
         let slice = |summary: &str, usage: Option<pa_types::ai::Usage>| SummarySlice {
             summary: summary.to_string(),
@@ -705,13 +643,7 @@ mod tests {
     #[test]
     fn summarization_request_shape() {
         let messages = vec![user("hello"), user("world")];
-        let request = build_summarization_request(
-            &messages,
-            Some("be brief"),
-            None,
-            /*recent_state_anchor*/ None,
-            1_000,
-        );
+        let request = build_summarization_request(&messages, Some("be brief"), None, None, 1_000);
         match &request[0] {
             AgentMessage::User(user) => {
                 let text = user.content.text();

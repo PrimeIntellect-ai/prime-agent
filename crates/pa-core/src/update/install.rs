@@ -1,13 +1,7 @@
-//! The managed install-root layout: `bin/prime-agent` and `bin/previous` symlinks into
-//! `releases/<version>-<platform>-<sha256>/`, the `.managed` marker, and the `.activation-state`
-//! rollback pointer. Divergence: the release payload is the Rust asset list, never the TS one.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 
-/// The release platforms the update flow knows; the manifest ignores
-/// unknown entries, so future platforms pass through unvalidated.
 pub const KNOWN_PLATFORMS: &[&str] = &[
     "darwin-arm64",
     "darwin-x64",
@@ -16,8 +10,6 @@ pub const KNOWN_PLATFORMS: &[&str] = &[
     "win32-x64",
 ];
 
-/// The TS release-platform alias of the running build (baseline/musl variants
-/// cannot be distinguished at runtime; the plain alias matches the download).
 #[must_use]
 pub fn current_platform_alias() -> &'static str {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -42,8 +34,6 @@ pub fn current_platform_alias() -> &'static str {
     }
 }
 
-/// One symlink target under the install root: the release directory name,
-/// version, platform, and archive sha256 parsed from the launcher-link shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallTarget {
     pub root: PathBuf,
@@ -55,7 +45,6 @@ pub struct InstallTarget {
     pub sha256: String,
 }
 
-/// A validated installation plus its download base URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installation {
     pub target: InstallTarget,
@@ -77,10 +66,8 @@ impl Installation {
     }
 }
 
-/// The marker file proving the root belongs to the Prime Agent installer layout.
 pub const MANAGED_MARKER: &str = "prime-agent-native-v1";
 
-/// The payload every staged release must carry.
 pub const RELEASE_ASSETS: &[&str] = &[
     "prime-agent",
     "prime-agent-runtime",
@@ -89,17 +76,12 @@ pub const RELEASE_ASSETS: &[&str] = &[
     "README.md",
 ];
 
-/// The launcher symlink names under `<root>/bin/`.
 pub const CURRENT_LAUNCHER: &str = "prime-agent";
 pub const PREVIOUS_LAUNCHER: &str = "previous";
 
-/// Read the install root of `executable`'s managed layout: the executable resolves
-/// through `<root>/bin/<link>`; the root is `<root>/.managed`'s directory.
 #[must_use]
 pub fn install_root_of(executable: &Path) -> Option<PathBuf> {
     let resolved = executable.canonicalize().ok()?;
-    // The resolved executable is <root>/releases/<name>/prime-agent: walk up
-    // through the release directory to `releases`, then one more level.
     let releases = resolved.parent()?.parent()?;
     if !releases.ends_with("releases") {
         return None;
@@ -112,9 +94,6 @@ pub fn install_root_of(executable: &Path) -> Option<PathBuf> {
     Some(root.to_path_buf())
 }
 
-/// Parse one launcher's symlink into a validated [`InstallTarget`]: the
-/// link must point at `../releases/<version>-<platform>-<sha256>/prime-agent`,
-/// the payload must exist, and `.archive-sha256` must match the recorded digest.
 fn read_target(root: &Path, link: &str) -> Result<InstallTarget> {
     let launcher = root.join("bin").join(link);
     let target_text = std::fs::read_link(&launcher)
@@ -139,8 +118,6 @@ fn read_target(root: &Path, link: &str) -> Result<InstallTarget> {
     })
 }
 
-/// The version of a release directory name (the launcher-link parse over the
-/// same shape; `None` for anything that is not a managed release name).
 #[must_use]
 pub fn release_version_of(directory_name: &str) -> Option<String> {
     parse_release_link(Path::new(&format!(
@@ -149,13 +126,10 @@ pub fn release_version_of(directory_name: &str) -> Option<String> {
     .map(|link| link.version)
 }
 
-/// The `releases/` directory name of a parsed link (`<version>-<platform>-<sha256>`).
 fn release_directory_name(link: &ReleaseLink) -> String {
     format!("{}-{}-{}", link.version, link.platform, link.sha256)
 }
 
-/// The release a running executable lives in: its release directory and the version parsed from the
-/// directory name — the updater's baseline anchor, never a launcher that can point elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningRelease {
     pub release_dir: PathBuf,
@@ -196,8 +170,6 @@ pub fn running_release(executable: &Path) -> Result<RunningRelease> {
     })
 }
 
-/// Whether an install source is one the release layout accepts
-/// (`http://`/`https://`, the `validate_release_dir` read-side contract).
 #[must_use]
 pub fn install_source_is_valid(source: &str) -> bool {
     let protocol = source.trim().split("://").next().unwrap_or_default();
@@ -206,16 +178,12 @@ pub fn install_source_is_valid(source: &str) -> bool {
 
 pub use crate::platform::fs::sync_directory;
 
-/// The parsed shape of a launcher link target.
 struct ReleaseLink {
     version: String,
     platform: String,
     sha256: String,
 }
 
-/// Parse `../releases/<version>-<platform>-<sha256>/prime-agent` (TS `NATIVE_RELEASE_DIRECTORY`):
-/// strip the digest from the right, then match the longest known platform suffix (the TS layout
-/// allows an optional 6-character build id after the digest, which must be accepted too).
 fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
     let text = target.to_str()?;
     if !text.starts_with("../releases/") || !text.ends_with("/prime-agent") {
@@ -225,7 +193,6 @@ fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
     let digest_start = directory.rfind('-')?;
     let mut sha256 = &directory[digest_start + 1..];
     if sha256.len() > 64 + 1 + 6 {
-        // Strip the TS build-id suffix: `<64 hex>.<6 alnum>`.
         let (digest, suffix) = sha256.split_once('.')?;
         if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
@@ -250,7 +217,6 @@ fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
     })
 }
 
-/// Validate a release directory's payload and archive digest (the Rust payload list).
 pub(super) fn validate_release_dir(release_dir: &Path, archive_sha256: &str) -> Result<()> {
     for asset in RELEASE_ASSETS {
         let path = release_dir.join(asset);
@@ -280,10 +246,6 @@ pub(super) fn validate_release_dir(release_dir: &Path, archive_sha256: &str) -> 
     Ok(())
 }
 
-/// Read the active installation (`bin/prime-agent`). Falls back to
-/// `bin/previous` when the active link is missing (the coordinator's
-/// rollback planning path).
-///
 /// # Errors
 ///
 /// Returns an error when the launcher link or `.install-source` cannot be read or validated.
@@ -296,10 +258,6 @@ pub fn read_installation(root: &Path, link: &str) -> Result<Installation> {
     Ok(Installation { target, base_url })
 }
 
-/// The rollback installation: the `.activation-state` record wins when
-/// present — trusting the bare `previous` link alone would be ambiguous
-/// after a partial repoint.
-///
 /// # Errors
 ///
 /// Returns an error when the rollback record or fallback `previous` cannot be read.
@@ -310,8 +268,6 @@ pub fn read_rollback_installation(root: &Path) -> Result<Installation> {
     }
     let state = std::fs::read_to_string(&state_path)
         .with_context(|| format!("read {}", state_path.display()))?;
-    // `<current-target>\n<previous-target>\n` (the coordinator's activation
-    // writes exactly this shape).
     let mut lines = state.lines();
     let _current = lines
         .next()
@@ -322,8 +278,6 @@ pub fn read_rollback_installation(root: &Path) -> Result<Installation> {
             state_path.display()
         )
     })?;
-    // The state's second line is the previous launcher's TARGET text: parse it and never re-read a
-    // link - a rollback must not depend on links a partial swap may not have written yet.
     let target = parse_release_link(Path::new(previous)).ok_or_else(|| {
         anyhow!(
             "the previous target recorded in {} is not a release",
@@ -354,8 +308,6 @@ pub fn read_rollback_installation(root: &Path) -> Result<Installation> {
 mod tests {
     use super::*;
 
-    /// A minimal managed fixture: `.managed`, one release with the full
-    /// payload, and a `bin/<link>` pointing at it.
     fn fixture(root: &Path, link: &str, version: &str, sha256: &str) {
         let release = format!("{version}-linux-x64-{sha256}");
         let release_dir = root.join("releases").join(&release);

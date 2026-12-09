@@ -1,8 +1,3 @@
-//! Session HTML export: the standalone viewer file a session export
-//! produces. The template (see `assets/export-html/NOTICE.md`) is
-//! embedded verbatim; the session data rides inside as a base64 JSON
-//! blob the template renders client-side.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,7 +19,6 @@ pub use self::tool_render::{
     pre_render_custom_tools, RenderedToolHtml, RenderedToolResult, ToolHtmlRenderer,
 };
 
-/// The app name in generated export file names.
 pub const EXPORT_APP_NAME: &str = "prime-agent";
 
 const TEMPLATE_HTML: &str = include_str!("../../assets/export-html/template.html");
@@ -33,27 +27,16 @@ const TEMPLATE_JS: &str = include_str!("../../assets/export-html/template.js");
 const MARKED_JS: &str = include_str!("../../assets/export-html/vendor/marked.min.js");
 const HIGHLIGHT_JS: &str = include_str!("../../assets/export-html/vendor/highlight.min.js");
 
-/// The session data embedded into an exported file; field names are the template's wire contract.
-/// Absent optional sections serialize to `null`, which the template treats as "not present".
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExportData {
-    /// The session header entry (`type: "session"` line), as written.
     pub header: Value,
-    /// Every non-header entry in file order, as written.
     pub entries: Vec<Value>,
-    /// The current leaf entry id (the exported tree's default position).
     pub leaf_id: Option<String>,
-    /// The session's assembled system prompt, when the exporter knows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
-    /// The session's registered tools (`name`/`description`/`parameters`),
-    /// when the exporter knows them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Value>>,
-    /// Pre-rendered HTML for custom tool calls/results, keyed by tool-call id; the template falls
-    /// back to its generic rendering for entries without one. Omitted (not `null`) like TS
-    /// `JSON.stringify` drops undefined.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_tools: Option<Value>,
 }
@@ -77,8 +60,6 @@ pub fn default_html_output_path(session_file: &Path) -> String {
     )
 }
 
-/// Fill the export template: the CSS block, the inline scripts, and the
-/// base64 session data.
 fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String {
     let session_data = serde_json::to_string(data).unwrap_or_default();
     let session_data = base64::engine::general_purpose::STANDARD.encode(session_data);
@@ -95,19 +76,12 @@ fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String
         .replacen("{{HIGHLIGHT_JS}}", HIGHLIGHT_JS, 1)
 }
 
-/// Write the export file and return the output path as the caller will
-/// report it (the given path verbatim, or the default name).
 fn write_export(html: &str, session_file: &Path, output_path: Option<&str>) -> Result<String> {
     let output = output_path.map_or_else(|| default_html_output_path(session_file), str::to_string);
     std::fs::write(&output, html)?;
     Ok(output)
 }
 
-/// Export a session to HTML (the daemon worker's `export_html` command).
-///
-/// `theme_name` is resolved against `agent_dir`; `session_file` names the default
-/// output file; a given `output_path` is used verbatim.
-///
 /// # Errors
 ///
 /// Returns an error when the configured theme cannot be resolved or the export file
@@ -146,8 +120,6 @@ pub fn export_from_file(
     write_export(&html, input_path, output_path)
 }
 
-/// The export's tools section: each tool's model-facing contract (name/description/JSON-schema
-/// parameters).
 pub fn tools_section(tools: &[Arc<dyn pa_agent::types::AgentTool>]) -> Vec<Value> {
     tools
         .iter()
@@ -219,8 +191,6 @@ mod tests {
         path
     }
 
-    /// The embedded base64 session data decodes to the exact
-    /// header/entries/leaf shape.
     #[test]
     fn export_from_file_shape() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -274,7 +244,6 @@ mod tests {
         assert!(cwd.path().join(&returned).exists());
     }
 
-    /// A missing input file is the TS error, verbatim.
     #[test]
     fn missing_input_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -336,7 +305,6 @@ mod tests {
         );
     }
 
-    /// Serializes with the template's wire keys (camelCase).
     #[test]
     fn export_data_wire_keys() {
         let data = SessionExportData {
@@ -350,7 +318,6 @@ mod tests {
         let raw = serde_json::to_string(&data).expect("serialize");
         assert!(raw.contains("\"systemPrompt\":\"the prompt\""));
         assert!(raw.contains("\"leafId\":null"));
-        // Absent optional sections are omitted, not null (TS JSON.stringify).
         assert!(!raw.contains("renderedTools"));
         assert!(!raw.contains("\"tools\""));
     }

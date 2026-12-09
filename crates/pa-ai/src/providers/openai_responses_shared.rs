@@ -1,7 +1,3 @@
-//! `OpenAI` Responses API message and tool conversion: reasoning item replay via thinkingSignature,
-//! text signatures, foreign tool-call id normalization. The stream event processor lives in
-//! [`crate::providers::openai_responses_stream`].
-
 use serde_json::{json, Map, Value};
 
 use crate::providers::transform_messages::transform_messages_with_normalizer;
@@ -50,7 +46,6 @@ fn parse_text_signature(signature: Option<&str>) -> Option<ParsedTextSignature> 
                 }
             }
         }
-        // Fall through to legacy plain-string handling.
     }
     Some(ParsedTextSignature {
         id: signature.to_string(),
@@ -58,7 +53,6 @@ fn parse_text_signature(signature: Option<&str>) -> Option<ParsedTextSignature> 
     })
 }
 
-/// Providers whose tool-call IDs may carry the `call_id|item_id` Responses encoding natively.
 pub const OPENAI_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "openai-codex", "opencode"];
 pub const AZURE_TOOL_CALL_PROVIDERS: [&str; 4] = [
     "openai",
@@ -107,7 +101,6 @@ fn build_foreign_responses_item_id(item_id: &str) -> String {
     }
 }
 
-/// Convert a conversation to Responses API `input` items.
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
 pub fn convert_responses_messages(
@@ -366,7 +359,6 @@ pub struct ConvertResponsesToolsOptions {
     pub strict: Option<bool>,
 }
 
-/// Convert tool definitions to Responses API tools.
 pub fn convert_responses_tools(
     tools: &[Tool],
     options: ConvertResponsesToolsOptions,
@@ -490,8 +482,6 @@ mod tests {
         )
     }
 
-    /// Every input item that carries an `id` or `call_id` must be non-empty: the Responses API
-    /// rejects empty ids with `[ApiParam][invalid_id]`.
     fn assert_no_empty_ids(items: &[Value]) {
         for item in items {
             for key in ["id", "call_id"] {
@@ -502,9 +492,6 @@ mod tests {
         }
     }
 
-    /// A tool call without the `call_id|item_id` encoding omits the item `id` entirely and keeps
-    /// the whole id as `call_id` (TS evidence: `convertResponsesMessages` with a pipe-less
-    /// toolCall.id; the dogfood bug emitted `id: ""` here and the API rejected the turn).
     #[test]
     fn pipe_less_tool_call_id_omits_item_id() {
         let items = convert(
@@ -538,9 +525,6 @@ mod tests {
         );
     }
 
-    /// The `fc_` item id rides only a piped same-model tool call. A different model's call (the
-    /// API would pair it against this model's `rs_` items), an empty `fc_` segment and an empty id
-    /// omit the item `id` instead of emitting `id: ""` (TS: `itemId = undefined`).
     #[test]
     fn only_a_piped_same_model_tool_call_keeps_its_item_id() {
         for (tool_call_id, model, item_id, call_id) in [
@@ -581,8 +565,6 @@ mod tests {
         }
     }
 
-    /// Assistant text without a signature id, or with an empty one (TS `!msgId`), falls back to
-    /// its converted history index instead of an empty message id (TS: `msg_${msgIndex}`).
     #[test]
     fn message_without_signature_uses_index_fallback_id() {
         for signature in [None, Some("{\"v\":1,\"id\":\"\"}")] {

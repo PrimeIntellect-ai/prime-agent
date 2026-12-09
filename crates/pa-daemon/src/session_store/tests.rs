@@ -1,6 +1,3 @@
-//! The session-store unit battery: the store lifecycle, the bounded header readers, the
-//! attribution folds, the wire shapes, and the resumable scan.
-
 use super::*;
 use serde_json::json;
 
@@ -10,8 +7,6 @@ fn temp_dir() -> PathBuf {
     dir
 }
 
-/// The captured-attribution fixture: real devbox session rows (content sanitized,
-/// cwd/repoUrl neutralized; ids, timestamps, and usage verbatim).
 fn captured_attribution_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/attribution-fold-captured.jsonl")
 }
@@ -55,8 +50,6 @@ fn bounded_header_rejects_a_non_json_first_line() {
 #[test]
 fn bounded_header_refuses_an_over_long_first_line() {
     let dir = temp_dir();
-    // A cwd long enough to push the serialized header past the 512-byte
-    // bound: the bounded read judges nothing; the line read still does.
     let mut session = SessionFile::create(&format!("/repo/{}", "x".repeat(600)), None, 0);
     let path = dir.join(session_file_name(session.session_id()));
     session.set_path(path.clone());
@@ -107,9 +100,6 @@ fn bounded_header_treats_an_empty_file_as_headerless() {
 #[test]
 fn open_folds_captured_child_usage_attributions() {
     let store = SessionFile::open(&captured_attribution_fixture()).unwrap();
-    // The raw file row: input 2690 / totalTokens 23032 / cost $0. The last
-    // attribution's cumulative aggregate replaces it: input 52898 /
-    // totalTokens 23032 (unchanged) / cost $0.0089957. Six entries fold once, never sum.
     let assistant = store.entry("4f61089a").expect("captured target row");
     let usage = &assistant.fields["message"]["usage"];
     assert_eq!(usage["input"], json!(52898));
@@ -144,7 +134,6 @@ fn append_entry_folds_a_live_child_usage_attribution() {
                                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.01}},
             }),
         );
-    // The live seam folds without a reopen.
     let row = store.entry(&assistant).unwrap();
     assert_eq!(row.fields["message"]["usage"]["input"], json!(15));
     assert_eq!(row.fields["message"]["usage"]["output"], json!(3));
@@ -166,8 +155,6 @@ fn a_malformed_aggregate_does_not_zero_the_target_row() {
                   "totalTokens": 12,
                   "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
     }));
-    // A malformed aggregate (null / a scalar) must not overwrite the row's valid usage — the fold
-    // skips it.
     store.append_entry(
         "child_usage_attributed",
         json!({"targetId": assistant, "origin": "spawn_task", "aggregateUsage": null}),
@@ -181,7 +168,6 @@ fn a_malformed_aggregate_does_not_zero_the_target_row() {
     assert_eq!(row.fields["message"]["usage"]["totalTokens"], json!(12));
 }
 
-/// The end-of-load fold installs the newest cumulative aggregate (TS in-process fold parity).
 #[test]
 fn the_depth_two_chain_reports_the_folded_aggregate() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -224,8 +210,6 @@ fn the_depth_two_chain_reports_the_folded_aggregate() {
                     "usage": assistant_usage,
                 }),
             ),
-            // The grandchild's attribution into the child's spawning row: the cumulative aggregate
-            // the fold installs at load.
             json!({
                 "type": "child_usage_attributed", "id": "attr1", "parentId": "a1",
                 "timestamp": "2026-09-24T00:00:01.000Z",
@@ -249,13 +233,6 @@ fn the_depth_two_chain_reports_the_folded_aggregate() {
     );
 }
 
-/// The Anthropic subscription warning's once-per-session-lifecycle gate
-/// (operator directive 2026-09-29): [`SessionFile::mark_anthropic_warning_shown`]
-/// persists the marker row durably, the live flag flips, and BOTH reopen
-/// paths (the full [`SessionFile::open`] and the windowed
-/// [`SessionFile::open_windowed`]) hydrate the gate from the file — the
-/// reattach/resume contract: a session that warned once never warns again
-/// however it reopens. A fresh session serves the gate closed.
 #[test]
 fn marking_the_warning_persists_and_both_reopens_hydrate_it() {
     let dir = temp_dir();
@@ -275,21 +252,17 @@ fn marking_the_warning_persists_and_both_reopens_hydrate_it() {
         "the live flag flipped with the mark"
     );
 
-    // The durable row: the exact custom entry the lifecycle reads back.
     let text = fs::read_to_string(&path).unwrap();
     assert!(
         text.contains("\"customType\":\"anthropic_subscription_warning_shown\""),
         "the marker row reached the session file: {text}"
     );
 
-    // The full reopen (a plain resume) and the windowed reopen (the
-    // create-over-file replay of a long session) both hydrate the gate.
     let reopened = SessionFile::open(&path).unwrap();
     assert!(reopened.anthropic_warning_shown());
     let windowed = SessionFile::open_windowed(&path).unwrap();
     assert!(windowed.anthropic_warning_shown());
 
-    // A session that never warned stays closed through both opens.
     let mut fresh = SessionFile::create("/repo", None, 0);
     let fresh_path = dir.join(session_file_name(fresh.session_id()));
     fresh.set_path(fresh_path.clone());
@@ -302,13 +275,6 @@ fn marking_the_warning_persists_and_both_reopens_hydrate_it() {
         .anthropic_warning_shown());
 }
 
-/// The bots' round on the full open (the PR's Medium): the gate rides
-/// the ACTIVE branch — a marker on an abandoned or sibling branch must
-/// never suppress the warning for the open leaf. The windowed walk
-/// already followed the active chain; the full open's all-entries scan
-/// disagreed, so the two reopen paths answered differently on the same
-/// file (and `install_full_history` could overwrite the windowed
-/// answer with the full scan's).
 #[test]
 fn an_off_branch_marker_never_hydrates_the_full_open_gate() {
     let dir = temp_dir();
@@ -333,8 +299,6 @@ fn an_off_branch_marker_never_hydrates_the_full_open_gate() {
         json!({"type": "session", "version": 3, "id": id, "timestamp": "2026-09-30T00:00:00.000Z", "cwd": "/tmp"}).to_string()
     };
 
-    // The marker hangs off u1 as a SIBLING of the live branch: the open
-    // leaf (the last row, b1) walks u1 -> header and never meets it.
     let path = dir.join("off-branch-marker.jsonl");
     std::fs::write(
         &path,
@@ -362,8 +326,6 @@ fn an_off_branch_marker_never_hydrates_the_full_open_gate() {
         "the windowed walk agrees: the active chain carries no marker"
     );
 
-    // The same marker ON the active branch answers open — the sibling
-    // branch's rows stay irrelevant.
     let path_on = dir.join("on-branch-marker.jsonl");
     std::fs::write(
         &path_on,
@@ -417,7 +379,6 @@ fn creates_and_loads_a_session() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A cyclic file would otherwise hang the create's blocking task.
 #[test]
 fn a_cyclic_parent_chain_terminates_the_branch_walk() {
     let mut session = SessionFile::create("/tmp", None, 0);
@@ -436,12 +397,10 @@ fn a_cyclic_parent_chain_terminates_the_branch_walk() {
             .map(|entry| entry.id.as_str())
             .collect::<Vec<_>>()
     );
-    // The root-to-leaf typed walk (the restore's reader) terminates too.
     let typed = session.branch_file_entries();
     assert!(typed.len() <= 2, "branch_file_entries terminates");
 }
 
-/// A malformed or empty level never replaces a prior good one.
 #[test]
 fn scan_keeps_the_latest_persisted_thinking_level() {
     let dir = temp_dir();
@@ -456,7 +415,6 @@ fn scan_keeps_the_latest_persisted_thinking_level() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The in-memory index only adopts entries the file accepted.
 #[test]
 fn failed_persist_keeps_the_store_walkable() {
     let dir = temp_dir();
@@ -491,8 +449,6 @@ fn failed_persist_keeps_the_store_walkable() {
             json!({ "message": { "role": "user", "content": "again" } }),
         )
         .unwrap();
-    // The reloaded file chains first -> third: the failed append added nothing, so the next one
-    // chains from the last persisted entry.
     let loaded = SessionFile::open(&file).unwrap();
     let chain: Vec<&str> = loaded
         .branch()
@@ -503,8 +459,6 @@ fn failed_persist_keeps_the_store_walkable() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The replay's dedup predicate is the disclosure row's fields: the exact
-/// row is recognized wherever it came from; a different disclosure stays distinct.
 #[test]
 fn declaration_stamped_entry_survives_reload_as_the_same_identity() {
     let dir = temp_dir();
@@ -522,15 +476,11 @@ fn declaration_stamped_entry_survives_reload_as_the_same_identity() {
         .persist_entry_at("custom_message", disclosure.clone(), declared_at)
         .unwrap();
 
-    // The rebuilt transcript (a fresh open) holds the exact row: the replay's fields-only dedup
-    // matches it, so the row is not appended twice.
     let loaded = SessionFile::open(&file).unwrap();
     let already_disclosed =
         |entry: &SessionEntry| entry.type_ == "custom_message" && entry.fields == disclosure;
     assert!(loaded.entries().iter().any(already_disclosed));
 
-    // The worker's own abort arm carries the same fields under its own persist-time stamp:
-    // still not a duplicate.
     let mut with_own_row = SessionFile::open(&file).unwrap();
     with_own_row
         .persist_entry("custom_message", disclosure.clone())
@@ -550,8 +500,6 @@ fn declaration_stamped_entry_survives_reload_as_the_same_identity() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The missing id was minted but never persisted, so the walk continues from the gap entry's
-/// file predecessor (the writer's leaf at the time).
 #[test]
 fn branch_bridged_bridges_ghost_parent_gaps() {
     let dir = temp_dir();
@@ -615,7 +563,6 @@ fn branch_bridged_skips_abandoned_chains_after_a_persisted_branch_move() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Forked-off entries stay excluded; only a MISSING parent bridges.
 #[test]
 fn branch_bridged_matches_the_strict_walk_on_clean_files() {
     let dir = temp_dir();
@@ -647,8 +594,6 @@ fn branch_bridged_matches_the_strict_walk_on_clean_files() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Raw usage keyed by id, aggregates replacing raw blocks, child spend
-/// subtracted — `session_usage`'s tests pin the fold, this pins the scan's wiring.
 #[test]
 fn scan_folds_the_saved_row_usage_summary() {
     let dir = temp_dir();
@@ -695,8 +640,6 @@ fn scan_folds_the_saved_row_usage_summary() {
     session.rewrite().unwrap();
 
     let info = read_session_info(&path).unwrap();
-    // Own: aggregate (150 in + 20 cache, 13 out, $0.5) + compaction
-    // (50, 5, $0.25) - child (30, 3, $0.125).
     assert_eq!(
         info.usage,
         Some(crate::session_usage::SessionUsageSummary {
@@ -708,7 +651,6 @@ fn scan_folds_the_saved_row_usage_summary() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// TS `JSON.parse` keeps the row, so every present field survives the partial block.
 #[test]
 fn scan_keeps_messages_with_partial_usage_objects() {
     let dir = temp_dir();
@@ -754,9 +696,6 @@ fn scan_omits_usage_without_billable_work() {
 
 #[test]
 fn durable_first_kept_entry_id_pins_the_boundary_the_read_retains() {
-    // The parity scenario the frame diff caught: the engine reports an id that
-    // never exists in the file; the re-cut must pin the boundary `messages()`
-    // recognizes, or the retained tail is lost.
     let mut session = SessionFile::create("/tmp", None, 0);
     session.append_message(&json!({"role": "user", "content": "first", "timestamp": 1u64}));
     let usage = json!({
@@ -776,8 +715,6 @@ fn durable_first_kept_entry_id_pins_the_boundary_the_read_retains() {
     session.append_message(&assistant("second turn done".to_string(), 4u64));
 
     let durable_id = session.durable_first_kept_entry_id(5);
-    // The cut keeps the whole second turn: its user message is the boundary (estimate: 4 + 2 >= 5
-    // stops at the user entry).
     let kept = session
         .branch()
         .iter()
@@ -794,7 +731,6 @@ fn durable_first_kept_entry_id_pins_the_boundary_the_read_retains() {
         json!({ "summary": "the story", "firstKeptEntryId": durable_id, "tokensBefore": 12 }),
     );
     let messages = session.messages();
-    // Wire order is summary-first (TS `buildSessionContext`); the retained messages follow.
     assert_eq!(messages.len(), 3);
     assert_eq!(messages[0].get("role"), Some(&json!("compactionSummary")));
     assert_eq!(crate::types::message_text(&messages[1]), "second turn");
@@ -813,7 +749,6 @@ fn entry_chain_links_parents() {
     assert_eq!(session.leaf_id(), Some(b.as_str()));
 }
 
-/// The id mint checks collisions against the maintained `by_id` index, not a rebuilt map.
 #[test]
 fn append_cost_does_not_grow_with_the_store() {
     let mut small = SessionFile::create("/tmp", None, 0);
@@ -827,7 +762,6 @@ fn append_cost_does_not_grow_with_the_store() {
             fields: json!({}),
         });
     }
-    // The fastest iteration per store, so a scheduler stall on one leg cannot flip the comparison.
     let mut small_fastest = std::time::Duration::MAX;
     let mut large_fastest = std::time::Duration::MAX;
     for _ in 0..500 {
@@ -865,10 +799,6 @@ fn skips_malformed_lines() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The durable compaction row must byte-serialize in the TS key order
-/// (verified against the TS binary's session file, battery run
-/// 20260921T140248Z): type, id, parentId, timestamp, summary, firstKeptEntryId,
-/// tokensBefore, details, fromHook, customInstructions?, usage, harnessDigest.
 #[test]
 fn durable_compaction_row_serializes_in_the_ts_key_order() {
     let entry = pa_types::session::CompactionEntry {
@@ -924,8 +854,6 @@ fn durable_compaction_row_serializes_in_the_ts_key_order() {
             "harnessDigest",
         ]
     );
-    // The details block is the TS `readFiles`-first literal order, and usage keeps the TS
-    // field order (input, output, cacheRead, cacheWrite, totalTokens, cost).
     let details = serde_json::to_string(parsed["details"].as_object().unwrap()).unwrap();
     assert_eq!(
         details,
@@ -996,7 +924,6 @@ fn resume_tail_window_matches_the_rolling_reference() {
         rolling_reference(&mut reference, line);
         assert_eq!(state.tail, reference, "line {line:?}");
     }
-    // The prefix-intact read keeps proving resumes from the same bytes.
     assert_eq!(state.tail, reference);
 }
 
@@ -1016,7 +943,7 @@ fn session_header_line_leads_with_the_type_tag() {
     assert!(line.starts_with("{\"type\":\"session\",\"version\":3,\"id\":\"abc\""));
 }
 
-#[cfg(unix)] // Windows uses the full reader rather than windowed hydration.
+#[cfg(unix)]
 #[test]
 fn hydrating_full_history_preserves_the_trace_controller() {
     let dir = temp_dir();
@@ -1077,7 +1004,6 @@ fn listing_and_frozen_usage_agree_on_duplicate_attribution_ids() {
     });
     assert_eq!(read_session_info(&path).unwrap().usage, expected);
     let prefix_len = fs::metadata(&path).unwrap().len();
-    // The appended duplicate must not subtract again in either scanner.
     append();
     let grown_len = fs::metadata(&path).unwrap().len();
     assert!(grown_len > prefix_len);
@@ -1092,10 +1018,6 @@ fn listing_and_frozen_usage_agree_on_duplicate_attribution_ids() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// Regression test for T-0310 (discussion #4461): `--fork` (`fork_from`) must
-/// re-serialize every `FileEntry` variant without duplicate JSON keys so the
-/// daemon's strict `SessionFile::open` skips zero rows, preserves the full
-/// prior branch, and lets `/compact` summarize prior history cleanly.
 #[test]
 fn fork_from_reload_and_compact_preserves_full_prior_history_without_duplicate_keys() {
     struct NoDup;

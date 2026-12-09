@@ -1,5 +1,3 @@
-//! Model helpers: cost calculation over the shared model types.
-
 use pa_types::JsNumber;
 
 pub use pa_types::ai::thinking_levels::{
@@ -15,7 +13,6 @@ pub struct CostOverrides {
     pub cache_write: Option<f64>,
 }
 
-/// Compute and write the cost breakdown in place on `usage.cost`.
 pub fn calculate_cost(model: &Model, usage: &mut Usage, overrides: Option<&CostOverrides>) {
     usage.cost = calculate_cost_values(model, usage, overrides);
 }

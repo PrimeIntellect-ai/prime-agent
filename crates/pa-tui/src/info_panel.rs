@@ -1,63 +1,37 @@
-//! The read-only inline info panel (the operator's 2026-09-26 directive): the client info displays
-//! (`/context`, `/session`, `/system-prompt`, `/logs`, `/changelog`, `/hotkeys`, the `/traces`
-//! blocks, `/list`) render as the docked popup panel over the editor dock instead of flooding the
-//! transcript. The content builders are unchanged, so only the mount point moves: ESC closes, focus
-//! returns to the chat (TS renders these displays as chat rows; the panel is a deliberate,
-//! operator-directed Rust delta). Scrollable, because the payloads are unbounded.
-
 use crate::info_commands::ClientLine;
 use crate::keybindings::KeybindingsManager;
 use crate::menu_panel::{hint_row, menu_list_layout, scroll_row};
 use crate::theme::{Theme, ThemeColor};
 use crate::{Line, Span};
 
-/// The panel's fixed frame rows outside the content window with a title: the rule, the title, the
-/// blank under it, the key hint, and the trailing blank (the operator's 2026-09-24 spacing
-/// directive: one blank rides under the hint, never a rule). Without a title the frame loses one
-/// row.
 const FIXED_FRAME_ROWS_WITH_TITLE: usize = 5;
 const FIXED_FRAME_ROWS: usize = 4;
 
 const SCROLL_INDICATOR_ROWS: usize = 1;
 
-/// The panel's content: styled info rows or one markdown document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InfoContent {
-    /// Info rows built by the [`crate::info_commands`] builders.
     Rows(Vec<ClientLine>),
-    /// A markdown document (the `/hotkeys` guide, the `/changelog` entries).
     Markdown(String),
 }
 
-/// The content's laid-out rows at one render width: rebuilt when the terminal width changes
-/// (the same width-keyed discipline as the transcript's entry layout).
 #[derive(Debug, Clone, PartialEq)]
 struct InfoLayout {
     width: usize,
     rows: Vec<Line>,
 }
 
-/// The outcome of one key press on the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoPanelAction {
-    /// The key was consumed (scrolling, or an inert key on a read-only surface).
     None,
-    /// Close the panel: ESC, the modal-back key, and the clear key all return focus to the chat.
     Close,
 }
 
-/// The read-only info panel: a scrollable document in the editor dock. The title is `None`
-/// for content that carries its own header row. The row budget is the RENDER's parameter,
-/// not open-time state: a terminal resized while the panel is open re-budgets the next
-/// frame (a stale budget would front-crop the rule and title away).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InfoPanel {
     title: Option<String>,
     content: InfoContent,
-    /// The content window's first row (0 = the top of the document).
     scroll: usize,
-    /// The content window's height from the last paint: the key loop's scroll math walks
-    /// the same window the panel rendered (a render always precedes a key press).
     visible_rows: usize,
     layout: InfoLayout,
 }
@@ -77,13 +51,10 @@ impl InfoPanel {
         }
     }
 
-    /// The content's rendered-row count (post-wrap): scroll bounds and the indicator's denominator.
     fn content_rows(&self) -> usize {
         self.layout.rows.len()
     }
 
-    /// Re-lay the content out when the render width changed: info rows re-wrap and
-    /// markdown re-flows exactly like the chat display.
     fn ensure_layout(&mut self, theme: &Theme, width: usize, code_block_indent: &str) {
         if self.layout.width == width {
             return;
@@ -91,8 +62,6 @@ impl InfoPanel {
         let rows = match &self.content {
             InfoContent::Rows(rows) => {
                 let mut rendered = crate::info_commands::render_client_text(rows, theme, width);
-                // The shared renderer's TS `Spacer(1)` leading blank is the transcript
-                // mount's spacing; the panel's own blank under the title replaces it.
                 rendered.remove(0);
                 rendered
             }
@@ -110,8 +79,6 @@ impl InfoPanel {
         self.layout = InfoLayout { width, rows };
     }
 
-    /// The content window's height inside the row budget: the frame's fixed rows plus the scroll
-    /// indicator (when the window is partial) are reserved first, like the pickers' list layout.
     fn window_height(&self, viewport_rows: usize, total: usize) -> usize {
         let fixed = match self.title {
             Some(_) => FIXED_FRAME_ROWS_WITH_TITLE,
@@ -126,15 +93,11 @@ impl InfoPanel {
         )
     }
 
-    /// Clamp the scroll: the window never rides past the document's end (a re-layout can shrink
-    /// it).
     fn clamp_scroll(&mut self) {
         let max = self.content_rows().saturating_sub(self.visible_rows.max(1));
         self.scroll = self.scroll.min(max);
     }
 
-    /// Scroll by a signed row delta, clamped at the document's bounds (a saturating add keeps an
-    /// unbounded jump like bottom safe).
     fn scroll_by(&mut self, delta: isize) {
         let max = self.content_rows().saturating_sub(self.visible_rows.max(1));
         self.scroll = (self.scroll as isize)
@@ -142,8 +105,6 @@ impl InfoPanel {
             .clamp(0, max as isize) as usize;
     }
 
-    /// One key press on the read-only surface: the close keys dismiss, the navigation keys
-    /// scroll (arrows by one row, page keys by the window), and every other key is consumed.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> InfoPanelAction {
         if key == "ctrl+c"
             || kb.matches(key, "tui.select.cancel")
@@ -180,8 +141,6 @@ impl InfoPanel {
         InfoPanelAction::None
     }
 
-    /// Render the panel's frame at the CURRENT row budget. The frame never exceeds the budget (a
-    /// too-short terminal degrades by truncation); a resized terminal re-budgets here.
     pub fn render(
         &mut self,
         theme: &Theme,
@@ -219,10 +178,6 @@ impl InfoPanel {
     }
 }
 
-/// The key-hint text: the scroll keys and the close key, the same vocabulary as the pickers'
-/// hints. An unbound action is omitted — the hint never advertises a key the surface does
-/// not handle. A user who unbinds `tui.select.cancel` loses the Esc close; the hint then
-/// names the one close key that always works: Ctrl+C (hardwired in `handle_key`).
 fn hint_text(kb: &KeybindingsManager) -> String {
     let scroll = crate::menu_panel::key_hint(kb, &["tui.select.up", "tui.select.down"], "scroll");
     let close = kb.first_key("tui.select.cancel").map_or_else(
@@ -249,8 +204,6 @@ mod tests {
         KeybindingsManager::new()
     }
 
-    /// The frame text with trailing padding trimmed: the content rows pad to the full
-    /// frame width (the panel surface), so the assertions read the content.
     fn plain(rows: &[Line]) -> Vec<String> {
         rows.iter()
             .map(|row| {
@@ -279,8 +232,6 @@ mod tests {
         let mut panel = InfoPanel::new(Some("Context".to_string()), InfoContent::Rows(rows(2)));
         let frame = panel.render(&theme(), 40, &kb(), "  ", 20);
         let text = plain(&frame);
-        // Rule, title, blank, content, hint, blank — the docked-panel grammar; no rule below the
-        // hint.
         assert_eq!(text[0], "\u{2500}".repeat(40));
         assert_eq!(text[1], "  Context");
         assert_eq!(text[2], "");
@@ -291,8 +242,6 @@ mod tests {
         assert_eq!(text.len(), 7);
     }
 
-    /// Content that carries its own header row opens without a title: the rule alone
-    /// heads the frame, so the panel never duplicates the content's heading.
     #[test]
     fn untitled_content_renders_without_a_title_row() {
         let mut rows = rows(2);
@@ -320,7 +269,6 @@ mod tests {
         let mut panel = InfoPanel::new(Some("Logs".to_string()), InfoContent::Rows(rows(50)));
         let frame = panel.render(&theme(), 40, &kb(), "  ", 20);
         let text = plain(&frame);
-        // The window holds viewport - fixed - indicator rows; the indicator rides under it.
         let content_rows = text.len() - FIXED_FRAME_ROWS_WITH_TITLE - SCROLL_INDICATOR_ROWS;
         assert_eq!(
             content_rows,
@@ -361,31 +309,24 @@ mod tests {
         assert_eq!(panel.scroll, 1);
         assert_eq!(panel.handle_key("up", &kb), InfoPanelAction::None);
         assert_eq!(panel.handle_key("up", &kb), InfoPanelAction::None);
-        // The scroll clamps at the top, never wraps.
         assert_eq!(panel.scroll, 0);
         let page = panel.visible_rows;
         assert_eq!(panel.handle_key("pageDown", &kb), InfoPanelAction::None);
         assert_eq!(panel.scroll, page);
         assert_eq!(panel.handle_key("pageUp", &kb), InfoPanelAction::None);
         assert_eq!(panel.scroll, 0);
-        // Down past the end clamps; up from the top stays.
         panel.scroll_by(10_000);
         panel.render(&theme(), 40, &kb, "  ", 20);
         let max_scroll = panel.scroll;
         assert_eq!(panel.handle_key("down", &kb), InfoPanelAction::None);
         assert_eq!(panel.scroll, max_scroll);
-        // Every close key dismisses; other keys are consumed.
         assert_eq!(panel.handle_key("escape", &kb), InfoPanelAction::Close);
         assert_eq!(panel.handle_key("ctrl+c", &kb), InfoPanelAction::Close);
         panel.scroll = 0;
-        // Home/End jump to the document's bounds (the selection top and bottom bindings,
-        // the same vocabulary the agents view uses).
         assert_eq!(panel.handle_key("home", &kb), InfoPanelAction::None);
         assert_eq!(panel.scroll, 0);
         assert_eq!(panel.handle_key("end", &kb), InfoPanelAction::None);
         assert_eq!(panel.scroll, max_scroll);
-        // The modal-back key closes like Esc (the pickers' back key); read-only inert
-        // keys are consumed, never leaked to the editor.
         assert_eq!(panel.handle_key("left", &kb), InfoPanelAction::Close);
         assert_eq!(panel.handle_key("a", &kb), InfoPanelAction::None);
         assert_eq!(panel.handle_key("enter", &kb), InfoPanelAction::None);
@@ -402,14 +343,11 @@ mod tests {
         let narrow_rows = narrow.len();
         let wide = panel.render(&theme(), 60, &kb(), "  ", 20);
         assert!(wide.len() < narrow_rows, "the wider frame wraps tighter");
-        // A scroll held at the narrow layout's end clamps into the new document bounds.
         panel.scroll_by(1000);
         panel.render(&theme(), 60, &kb(), "  ", 20);
         assert!(panel.scroll <= panel.content_rows());
     }
 
-    /// A terminal resized while the panel is open re-budgets the next frame (Macroscope's finding:
-    /// a stale open-time budget would front-crop the rule and title away on a shrunk terminal).
     #[test]
     fn a_resized_terminal_re_budgets_the_open_panel() {
         let mut panel = InfoPanel::new(Some("Context".to_string()), InfoContent::Rows(rows(50)));
@@ -421,7 +359,6 @@ mod tests {
             "the shrunk budget re-budgets the frame: {}",
             short.len()
         );
-        // The rule and title survive the shrink (no front-crop).
         let text = plain(&short);
         assert_eq!(
             text[0],

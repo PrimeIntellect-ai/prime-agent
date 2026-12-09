@@ -67,9 +67,6 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// Append a conversation message with the TS `_appendEntry` retained-write
-    /// contract: a failed disk write keeps the row in the live index (the loop
-    /// already owns it), the error surfacing for logging only.
     pub fn append_message_retained(
         &mut self,
         message: AgentMessage,
@@ -348,7 +345,6 @@ impl SessionManager {
         self.leaf_id = leaf_id.map(str::to_string);
     }
 
-    /// Apply a label entry to the label index (last label wins).
     pub(crate) fn apply_label_entry(
         &mut self,
         target_id: &str,

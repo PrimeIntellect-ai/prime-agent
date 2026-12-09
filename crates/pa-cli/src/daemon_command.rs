@@ -1,8 +1,3 @@
-//! The daemon-backed command runner behind the public commands `list`,
-//! `sessions`, `stop`, `rename`, `send`, and `schedule`: argument parsing,
-//! request shaping, and output rendering. `schedule` maps to the internal
-//! `cron` command and `stop` to `kill`.
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -20,13 +15,9 @@ struct ParsedDaemonCommand {
     socket_path: PathBuf,
     json: bool,
     positionals: Vec<String>,
-    /// `--help`/`-h` becomes the internal no-op `help` command, exactly like the TS
-    /// `runDaemonClientCommand` fallthrough.
     help: bool,
 }
 
-/// Run one internal daemon command. Errors are printed by the public command
-/// router exactly like the `handleDaemonCommand` catch in the TS CLI.
 pub(crate) fn run_daemon_command(command: &str, args: &[String]) -> Result<()> {
     let parsed = parse_daemon_command(command, args)?;
     if parsed.help {
@@ -44,8 +35,6 @@ pub(crate) fn run_daemon_command(command: &str, args: &[String]) -> Result<()> {
     }
 }
 
-/// Option scanning with `--` passthrough semantics (`send`/`cron` keep the
-/// separator as an operand, the others consume it).
 fn parse_daemon_command(command: &str, args: &[String]) -> Result<ParsedDaemonCommand> {
     let mut socket_path = default_socket_path();
     let mut json = false;
@@ -101,7 +90,6 @@ fn default_socket_path() -> PathBuf {
     crate::config::resolve_daemon_socket_path(None)
 }
 
-/// Lexically resolve against the current directory.
 fn normalize_socket_path(value: &str) -> PathBuf {
     let path = Path::new(value);
     if path.is_absolute() {
@@ -113,7 +101,6 @@ fn normalize_socket_path(value: &str) -> PathBuf {
     }
 }
 
-/// Surface the daemon's error text.
 fn require_success(response: pa_types::daemon::DaemonResponse) -> Result<Option<Value>> {
     if !response.success {
         return Err(anyhow!(response.error.unwrap_or_default()));
@@ -179,8 +166,6 @@ fn list_command(all: bool) -> DaemonCommand {
     }
 }
 
-/// The same list RPC as `prime-agent list`, rendered as the
-/// one-line-per-agent operator table.
 fn run_sessions(client: &mut DaemonClient, args: &[String], json: bool) -> Result<()> {
     let mut all = false;
     for arg in args {
@@ -221,8 +206,6 @@ fn run_sessions(client: &mut DaemonClient, args: &[String], json: bool) -> Resul
     Ok(())
 }
 
-/// Match a name/id/session-id selector against the live session list,
-/// with unambiguous hex-suffix fallback.
 fn resolve_live_session_selector(client: &mut DaemonClient, selector: &str) -> Result<String> {
     let response = client.request(list_command(false))?;
     let data = require_success(response)?;
@@ -270,8 +253,6 @@ fn run_kill(client: &mut DaemonClient, args: &[String], json: bool) -> Result<()
     print_response_data(&response, json)
 }
 
-/// Pretty-print the response data (the whole response as JSON when
-/// there is none and `--json` was asked), else `ok`.
 fn print_response_data(response: &pa_types::daemon::DaemonResponse, json: bool) -> Result<()> {
     let data = require_success(response.clone())?;
     if json || data.is_some() {
@@ -283,8 +264,6 @@ fn print_response_data(response: &pa_types::daemon::DaemonResponse, json: bool) 
     Ok(())
 }
 
-/// The response as the TS wire shape (`data ?? response` prints the frame the
-/// daemon sent, including the `type` tag the typed struct does not carry).
 fn response_value(response: &pa_types::daemon::DaemonResponse) -> Value {
     let mut value = json!({
         "type": "response",
@@ -346,7 +325,6 @@ fn run_send(client: &mut DaemonClient, args: &[String], json: bool) -> Result<()
         print_json(&data);
         return Ok(());
     }
-    // A target block with a routable active id.
     let receipt_target = data
         .get("target")
         .filter(|target| {
@@ -555,7 +533,6 @@ fn run_cron_cancel(client: &mut DaemonClient, args: &[String], json: bool) -> Re
     Ok(())
 }
 
-/// The job id and next run when the response carries a job.
 fn cron_job_id_and_next_run(data: &Value) -> Option<(String, String)> {
     let job = data.get("job")?;
     let id = job.get("id").and_then(Value::as_str)?.to_string();
@@ -610,8 +587,6 @@ fn format_agent_cron_job(job: &Value) -> String {
     )
 }
 
-/// `toLocaleString()` for a cron timestamp: en-US date with a 12-hour clock,
-/// e.g. `9/16/2026, 6:36:59 PM`. Rendered in UTC.
 fn cron_datetime(value: Option<&Value>) -> String {
     let Some(value) = value.and_then(Value::as_str) else {
         return "-".to_string();
@@ -632,7 +607,6 @@ fn cron_datetime(value: Option<&Value>) -> String {
     format!("{month}/{day}/{year}, {hour12}:{minute:02}:{second:02} {meridiem}")
 }
 
-/// Civil date from days since the epoch (Howard Hinnant's algorithm).
 fn civil_from_days(days: u64) -> (i64, u32, u32) {
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);

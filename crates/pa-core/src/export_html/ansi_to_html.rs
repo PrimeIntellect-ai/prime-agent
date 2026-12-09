@@ -1,19 +1,10 @@
-//! ANSI escape code to HTML conversion for the export's custom-tool
-//! pre-render: terminal escape sequences (fg/bg colors, 256-color, RGB,
-//! bold/dim/italic/underline) become inline-styled `<span>`s wrapped in
-//! `<div class="ansi-line">` rows.
-
 use std::fmt::Write as _;
 
-/// The 16-color palette (indices 0-15): standard 30-37/40-47 plus the
-/// bright 90-97/100-107 variants.
 const ANSI_COLORS: [&str; 16] = [
     "#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0",
     "#808080", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
 ];
 
-/// Convert a 256-color index to a hex color (the 6x6x6 cube and the
-/// 24-step grayscale ramp).
 fn color256_to_hex(index: u64) -> String {
     if index < 16 {
         return ANSI_COLORS[index as usize].to_string();
@@ -41,10 +32,7 @@ fn escape_html(text: &str) -> String {
         .replace('\'', "&#039;")
 }
 
-/// The SGR state carried across one conversion.
 #[derive(Debug, Default, PartialEq, Eq)]
-// The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface).
 #[allow(clippy::struct_excessive_bools)]
 struct TextStyle {
     fg: Option<String>,
@@ -88,9 +76,6 @@ impl TextStyle {
     }
 }
 
-/// Apply one SGR parameter list to the style (the subset the TS converter supports: reset,
-/// bold/dim/italic/underline and resets, standard/bright fg/bg, 256-color `38;5;N`/`48;5;N`, RGB
-/// `38;2;R;G;B`/`48;2;R;G;B`.
 fn apply_sgr(params: &[u64], style: &mut TextStyle) {
     let mut i = 0;
     while i < params.len() {
@@ -147,8 +132,6 @@ fn apply_sgr(params: &[u64], style: &mut TextStyle) {
     }
 }
 
-/// The SGR parameters of one escape: empty (`\x1b[m`) is a bare reset;
-/// each `;`-separated piece parses as a number, non-numeric pieces are 0.
 fn sgr_params(sequence: &str) -> Vec<u64> {
     if sequence.is_empty() {
         return vec![0];
@@ -159,9 +142,6 @@ fn sgr_params(sequence: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Convert ANSI-escaped text to HTML with inline styles: every escape closes the open span and
-/// reopens with the new style; plain text is HTML-escaped between escapes. Only complete SGR
-/// sequences convert — any other escape byte passes through as escaped literal text.
 #[must_use]
 pub fn ansi_to_html(text: &str) -> String {
     let mut style = TextStyle::default();
@@ -171,20 +151,16 @@ pub fn ansi_to_html(text: &str) -> String {
     while let Some(start) = rest.find('\x1b') {
         let after = &rest[start + 1..];
         let Some(params) = after.strip_prefix('[') else {
-            // No `[` follows the control byte: not an SGR escape.
             result.push_str(&escape_html(&rest[..=start]));
             rest = &rest[start + 1..];
             continue;
         };
-        // The parameter run: digits and semicolons up to the `m`.
         let end = params.find(|c: char| !c.is_ascii_digit() && c != ';');
         let (params_str, terminated) = match end {
             Some(idx) => {
                 let terminated = params.as_bytes()[idx] == b'm';
                 (&params[..idx], terminated)
             }
-            // Only digits/semicolons to the end: no closing `m`, so no
-            // SGR sequence at this position.
             None => (params, false),
         };
         if !terminated {
@@ -211,8 +187,6 @@ pub fn ansi_to_html(text: &str) -> String {
     result
 }
 
-/// Convert ANSI-escaped lines to HTML: each line is one
-/// `<div class="ansi-line">` row; an empty line renders as `&nbsp;`.
 #[must_use]
 pub fn ansi_lines_to_html(lines: &[String]) -> String {
     lines
@@ -256,7 +230,6 @@ mod tests {
             ansi_to_html("\x1b[1;3;4mbold italic underline\x1b[0m"),
             "<span style=\"font-weight:bold;font-style:italic;text-decoration:underline\">bold italic underline</span>"
         );
-        // 22/23/24 reset the styles individually.
         assert_eq!(
             ansi_to_html("\x1b[1;4ma\x1b[24mb\x1b[0m"),
             "<span style=\"font-weight:bold;text-decoration:underline\">a</span><span style=\"font-weight:bold\">b</span>"
@@ -269,7 +242,6 @@ mod tests {
             ansi_to_html("\x1b[38;5;196mx\x1b[0m"),
             "<span style=\"color:#ff0000\">x</span>"
         );
-        // Grayscale ramp entry 240 -> 8 + 8*10 = 88.
         assert_eq!(
             ansi_to_html("\x1b[48;5;240mx\x1b[0m"),
             "<span style=\"background-color:#585858\">x</span>"

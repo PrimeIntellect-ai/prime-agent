@@ -1,4 +1,3 @@
-//! The engine trait-side test battery.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -53,11 +52,8 @@ fn cancellation_stops_the_prompt() {
         &|| false,
         &mut |event| {
             seen_clone.fetch_add(1, Ordering::SeqCst);
-            match event {
-                EngineEvent::UserMessage(_) => false, // cancel right away
-                _ => true,
-            }
+            !matches!(event, EngineEvent::UserMessage(_))
         },
     );
-    assert_eq!(seen.load(Ordering::SeqCst), 2); // user message + done
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
 }

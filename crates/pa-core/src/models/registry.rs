@@ -1,6 +1,3 @@
-//! `ModelRegistry`: composes built-in, custom (models.json), and Prime Inference
-//! catalogs; resolves request auth per provider/model.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -17,12 +14,9 @@ use super::custom::{
     CustomModelsResult,
 };
 
-/// Request-auth bits a provider can configure in models.json.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderRequestConfig {
     pub api_key: Option<String>,
-    /// Ordered (`BTreeMap`): merged into request-header maps that
-    /// providers iterate deterministically.
     pub headers: Option<BTreeMap<String, String>>,
     pub auth_header: Option<bool>,
 }
@@ -31,8 +25,6 @@ pub struct ProviderRequestConfig {
 pub struct ResolvedRequestAuth {
     pub ok: bool,
     pub api_key: Option<String>,
-    /// Ordered (`BTreeMap`): unordered iteration would order the
-    /// composed request headers randomly.
     pub headers: Option<BTreeMap<String, String>>,
     pub error: Option<String>,
     /// The per-call request model (TS `requestModel`): for xAI, the model
@@ -42,20 +34,13 @@ pub struct ResolvedRequestAuth {
     pub request_model: Option<Model>,
 }
 
-/// Why a `set_model` selection failed to resolve: the provider is not
-/// signed in (the client offers the sign-in flow and retries) or the model
-/// is not in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetModelSelectionError {
-    /// The model exists, but its provider has no credential and none is
-    /// stale: sign in, then retry the switch.
     ProviderUnauthenticated { provider: String },
-    /// No such model in the catalog.
     NotFound { provider: String, model_id: String },
 }
 
 impl SetModelSelectionError {
-    /// The refused provider of the sign-in variant; `None` on not-found.
     #[must_use]
     pub fn unauthenticated_provider(&self) -> Option<&str> {
         match self {
@@ -81,7 +66,6 @@ impl std::fmt::Display for SetModelSelectionError {
 
 impl std::error::Error for SetModelSelectionError {}
 
-/// Composed model catalog with auth-aware availability.
 pub struct ModelRegistry {
     pub auth: AuthStorage,
     models_json_path: Option<PathBuf>,
@@ -121,13 +105,7 @@ fn xai_subscription_model(model: &Model) -> Model {
     adapted
 }
 
-/// The TS flow's explicit thinking maps for the grok models it names,
-/// and the all-levels-null default for every other xAI model (reasoning
-/// stays; unverified effort controls never send).
 fn xai_subscription_thinking_map(model_id: &str) -> ThinkingLevelMap {
-    // The value mirrors the TS table: `None` for the null mapping
-    // (unsupported), the wire string for a named level; an absent level
-    // keeps its default support.
     let null = || None;
     let value = |text: &str| Some(text.to_string());
     let mut map = ThinkingLevelMap::new();
@@ -187,8 +165,6 @@ impl ModelRegistry {
         registry
     }
 
-    /// The Prime Inference credentials for the credentialed catalog layer
-    /// (Bearer + team headers, as the TS refresh sends).
     fn prime_credentials(&mut self) -> Option<pa_models::PrimeCredentials> {
         let api_key = self.auth.get_api_key(PRIME_INFERENCE_PROVIDER_ID)?;
         let team_id = self
@@ -223,8 +199,6 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Models `rlm.find_models` may search: auth-configured, and not on a
-    /// stale or expired provider credential (probe answered once per provider).
     /// The live Prime Inference models for the stored credentials, in
     /// server order. Empty when no credentialed fetch has landed:
     /// `resolve(None)` returns the compiled table, not the live one, so
@@ -258,18 +232,10 @@ impl ModelRegistry {
             || self.has_configured_provider_request_auth(&model.provider)
     }
 
-    /// The provider's auth status without credential values: callers
-    /// classifying unauthenticated vs stale providers read this instead of
-    /// probing for keys.
     pub fn get_provider_auth_status(&self, provider: &str) -> crate::auth::types::AuthStatus {
         self.auth.get_auth_status(provider)
     }
 
-    /// `set_model`'s model resolution: an available model resolves directly; a
-    /// model whose provider has no credential (none stale) is the typed sign-in
-    /// refusal; stale-auth providers keep the switch (the lookup never mutates
-    /// stale state).
-    ///
     /// # Errors
     ///
     /// `ProviderUnauthenticated` when the provider has no credential;
@@ -287,10 +253,6 @@ impl ModelRegistry {
         {
             return Ok(model);
         }
-        // A model can exist while its provider is not signed in — the
-        // picker's discovery path. No credential at all is the sign-in refusal;
-        // the unauthorized private Prime Inference model keeps the not-found
-        // refusal — never a switch to an unentitled model.
         let Some(model) = self.get_all().iter().find(|model| matches(model)) else {
             return Err(SetModelSelectionError::NotFound {
                 provider: provider.to_string(),
@@ -348,9 +310,6 @@ impl ModelRegistry {
         self.apply_subscription_model_adaptations();
     }
 
-    /// Per-model base-URL/API overrides plus the xAI subscription switch,
-    /// applied at load: stored credentials rewrite the affected models, and
-    /// the registry reloads after every credential change.
     fn apply_subscription_model_adaptations(&mut self) {
         // Re-record the configured (pre-adaptation) model for every xAI id
         // at every load (TS `xaiModelSources`): the per-call request model
@@ -381,8 +340,6 @@ impl ModelRegistry {
                 }
             }
         }
-        // The stored credential is OAuth and the store is the winning
-        // source (a stale credential does not serve it).
         let xai_stored = matches!(
             self.auth.get_all().credential(crate::auth::XAI_PROVIDER_ID),
             Some(AuthCredential::Oauth { .. })
@@ -422,7 +379,6 @@ impl ModelRegistry {
                     .map(|model| (model.api.clone(), model.base_url.clone()))
             },
         );
-        // Provider/model request config from the parsed document.
         if result.error.is_none() {
             if let Ok(config) =
                 super::custom::parse_models_config(&super::custom::strip_json_comments(&content))
@@ -463,7 +419,6 @@ impl ModelRegistry {
             }
         }
         if let Some(error) = &result.error {
-            // Keep built-ins only; message mirrors the TS load failure format.
             if !error.contains("models.json") {
                 result.error = Some(format!("{error}\n\nFile: {}", path.display()));
             }
@@ -488,9 +443,6 @@ impl ModelRegistry {
         }
     }
 
-    /// Built-ins through the no-cold-start chain (validated disk snapshot |
-    /// bundled asset | compiled fallback), merged with the credentialed
-    /// live Prime Inference snapshot for `credentials`.
     fn load_built_in_models(
         &self,
         custom: &CustomModelsResult,
@@ -528,10 +480,6 @@ impl ModelRegistry {
             .collect()
     }
 
-    /// Custom models win on provider+id conflicts; fields omitted from a
-    /// `models.json` stub (`contextWindow`, `maxTokens`, `thinkingLevelMap`,
-    /// `compat`) inherit from the matching built-in entry instead of falling
-    /// back to the 128K/16K standalone defaults.
     fn merge_custom_models(
         mut built_in: Vec<Model>,
         custom: Vec<Model>,
@@ -614,7 +562,6 @@ impl ModelRegistry {
         (self.get_available().into_iter().cloned().collect(), report)
     }
 
-    /// Resolve request auth: API key + merged headers for a model.
     pub fn get_api_key_and_headers(
         &mut self,
         model: &Model,

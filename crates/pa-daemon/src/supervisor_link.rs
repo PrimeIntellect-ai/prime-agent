@@ -1,7 +1,3 @@
-//! Worker -> supervisor link for cross-worker requests. Each command uses
-//! an independent JSONL socket so a long-running supervisor request cannot
-//! serialize roster and message admission behind its response.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,18 +8,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::protocol::{current_protocol_info, DaemonResponse};
 
-/// Sentinel for command-level timeouts.
 #[derive(Debug, thiserror::Error)]
 #[error("supervisor link request timed out")]
 struct LinkTimeout;
 
-/// Marker for write-phase failures: the command never reached the supervisor, so a
-/// transparent reconnect-and-retry is safe.
 #[derive(Debug, thiserror::Error)]
 #[error("supervisor link write failed before the request was sent")]
 struct LinkWriteFailed;
 
-/// One request/response exchange over the supervisor client socket.
 struct LinkClient {
     reader: BufReader<Box<dyn AsyncReadHalf>>,
     writer: Box<dyn AsyncWriteHalf>,
@@ -31,8 +23,6 @@ struct LinkClient {
 }
 
 impl LinkClient {
-    /// Send one command envelope and read the line that answers its id (broadcast lines
-    /// are skipped); a write failure is tagged [`LinkWriteFailed`].
     async fn request(&mut self, command: Value, timeout: Duration) -> Result<DaemonResponse> {
         let id = format!("link-{}", self.next_id);
         self.next_id += 1;
@@ -75,8 +65,6 @@ impl LinkClient {
     }
 }
 
-/// Supervisor connection endpoint for a daemon worker: each request uses its own
-/// socket, so a slow worker cannot block roster or message admission.
 pub struct SupervisorLink {
     socket_path: PathBuf,
 }
@@ -92,14 +80,8 @@ impl SupervisorLink {
         &self.socket_path
     }
 
-    /// Send one request over an independent connection (a failed write reconnects once).
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the connect fails, the deadline passes, or the write/read fails.
     pub async fn request(&self, command: Value, timeout: Duration) -> Result<DaemonResponse> {
-        // Include connect and the supervisor hello in the caller's deadline:
-        // a socket that accepts but never greets must not stall this request.
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::time::timeout_at(deadline, async {
             let mut client = self.connect().await?;
@@ -114,7 +96,6 @@ impl SupervisorLink {
         .map_err(|_| LinkTimeout)?
     }
 
-    /// Consume the supervisor hello and hand back a live client.
     async fn connect(&self) -> Result<LinkClient> {
         let stream = connect_transport(&self.socket_path)
             .await
@@ -139,11 +120,7 @@ impl SupervisorLink {
         Ok(client)
     }
 
-    /// Send a request and require a successful response; returns its data.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the request fails or the response reports failure.
     pub async fn request_success(&self, command: Value, timeout: Duration) -> Result<Value> {
         let response = self.request(command, timeout).await?;
         if !response.success {
@@ -287,7 +264,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data["echo"]["type"], "list", "echo mismatch: {data}");
-        // Drop the link first: its socket is the server loop's stop signal.
         drop(link);
         server.await.unwrap();
     }

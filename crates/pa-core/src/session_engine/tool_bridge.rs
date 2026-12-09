@@ -1,7 +1,3 @@
-//! Bridge pa-core tool definitions into the pa-agent loop's `AgentTool`
-//! (TS `createAgentSession` passes `ToolDefinition`s to the loop
-//! unchanged; this adapter is the Rust equivalent).
-
 use std::sync::Arc;
 
 use pa_agent::abort::AbortSignal;
@@ -13,7 +9,6 @@ use pa_types::ai::{is_python_tool_name, PYTHON_TOOL_NAME};
 
 use crate::tools::tool_definition::{ExecutionMode, ToolDefinition, ToolExecutionResult};
 
-/// A loop-visible tool backed by a pa-core definition.
 pub struct ToolDefinitionBridge {
     definition: ToolDefinition,
 }
@@ -87,19 +82,13 @@ impl AgentTool for ToolDefinitionBridge {
         Box::pin(async move {
             let abort = crate::tools::tool_definition::AbortSignal::new();
             {
-                // Wire the loop's signal into the tool's cancellation token.
                 let abort = abort.clone();
                 let signal = signal.clone();
                 tokio::spawn(async move {
-                    // Park on the signal's watch channel: an abort fires the token
-                    // immediately, and an uninterrupted call leaves no wake-up work behind —
-                    // a completed tool call must not keep a 10 ms polling task alive.
                     signal.aborted().await;
                     abort.cancel();
                 });
             }
-            // Streamed tool updates become `tool_execution_update` events — the same
-            // in-flight previews TS forwards; the loop's callback owns the gating.
             let tool_on_update: Option<crate::tools::tool_definition::OnUpdate> =
                 Some(Arc::new(move |update| {
                     on_update(AgentToolResult {
@@ -124,14 +113,11 @@ impl AgentTool for ToolDefinitionBridge {
     }
 
     fn execution_mode(&self) -> Option<LoopToolExecutionMode> {
-        // The pa-core contract has no parallel variant; sequential tools
-        // carry the only override.
         (self.definition.execution_mode == Some(ExecutionMode::Sequential))
             .then_some(LoopToolExecutionMode::Sequential)
     }
 }
 
-/// Wrap a definition in the loop's tool trait.
 #[must_use]
 pub fn bridge_tool(definition: ToolDefinition) -> Arc<dyn AgentTool> {
     Arc::new(ToolDefinitionBridge::new(definition))
@@ -205,8 +191,6 @@ mod tests {
         assert_eq!(result.content.len(), 1);
     }
 
-    /// The interactive loader's kernel-boot note and live cell output
-    /// ride this channel.
     #[tokio::test]
     async fn streamed_updates_reach_the_loop_callback() {
         use std::sync::Mutex;

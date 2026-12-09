@@ -1,10 +1,5 @@
-//! Compaction on the daemon surface: `compact`/`abort_compaction`/
-//! `set_auto_compaction` over the scripted engine, against live TS goldens.
-
 use super::*;
 
-// Response and event shapes captured read-only from the live TS daemon
-// (`tests/goldens/compaction-live-ts.json`).
 #[test]
 fn compaction_commands_scripted_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -17,8 +12,6 @@ fn compaction_commands_scripted_session() {
             .expect("golden fixture");
     let (mut client, _hello) = Client::connect(&socket);
 
-    // The compaction script: (1) an abortable in-flight success, (2) the
-    // TS nothing-to-compact skip, then (3) replay from the top.
     let script_path = dir.path().join("script.json");
     std::fs::write(
         &script_path,
@@ -69,8 +62,6 @@ fn compaction_commands_scripted_session() {
     );
     let attached = client.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
-    // The attach snapshot's connection state defaults to auto-compaction on,
-    // like the TS settings default.
     assert_eq!(
         attached["data"]["snapshot"]["state"]["autoCompactionEnabled"],
         serde_json::json!(true)
@@ -82,7 +73,6 @@ fn compaction_commands_scripted_session() {
     );
     let (prompt_ack, mut turn_lines) = client.read_response_and_lines("p1");
     assert_eq!(prompt_ack["success"], true, "prompt failed");
-    // The turn_end event may precede the prompt reply (TS order).
     let _ = client.take_session_event(&mut turn_lines, "turn_end");
 
     client.send_command(
@@ -157,9 +147,6 @@ fn compaction_commands_scripted_session() {
     );
     assert_eq!(compact_aborted["error"], golden["compact"]["abortedError"]);
     let end_aborted = client.take_session_event(&mut cp1_lines, "compaction_end");
-    // The golden's aborted capture ran without instructions; the TS catch path
-    // echoes the run's `customInstructions`, so expect the golden plus the field
-    // this run carried.
     let mut end_aborted_expected = golden["compactionEndAborted"].clone();
     end_aborted_expected["customInstructions"] = serde_json::json!("focus on the goal");
     assert_eq!(
@@ -179,8 +166,6 @@ fn compaction_commands_scripted_session() {
     assert_eq!(compacted["success"], true, "compact failed: {compacted}");
     assert_eq!(compacted["command"], "compact");
     let data = &compacted["data"];
-    // A key-set check: `serde_json` objects are BTreeMap-backed (sorted),
-    // while the golden preserves the TS wire's insertion order.
     let mut data_keys: Vec<&str> = data
         .as_object()
         .expect("compact data object")
@@ -222,8 +207,6 @@ fn compaction_commands_scripted_session() {
     );
     assert!(end_success.get("errorMessage").is_none());
 
-    // The compacted read: `compactionSummary` first (the scripted empty
-    // cut keeps the whole transcript).
     client.send_command(
         "gm1",
         &serde_json::json!({ "type": "get_messages", "activeSessionId": session_id }),
@@ -323,7 +306,6 @@ fn compaction_commands_scripted_session() {
     let enabled = client.read_response("sac2");
     assert_eq!(enabled["success"], true, "re-enable failed: {enabled}");
 
-    // abort_compaction with nothing running still succeeds (TS parity).
     client.send_command(
         "ab2",
         &serde_json::json!({

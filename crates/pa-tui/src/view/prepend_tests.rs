@@ -192,8 +192,6 @@ fn prepended_history_keeps_a_top_anchored_window() {
 fn prepended_history_keeps_a_paused_tool_after_hidden_entries() {
     let mut paused = view();
     paused.splash_suppressed = true;
-    // Empty assistant entries occupy no rows, but make the visible tool a
-    // later entry rather than the first entry handled by seam bookkeeping.
     for _ in 0..3 {
         paused.push_entry(assistant_entry(""));
     }
@@ -237,13 +235,11 @@ fn spliced_rows_off_screen_keep_a_paused_window_through_a_geometry_resolve() {
         "the window sits mid-transcript"
     );
 
-    // Below the window: the evicted rows leave a status row in their place.
     let gap = ChatEntry::Status {
         text: "gap".to_string(),
         kind: crate::chat::StatusKind::Info,
     };
     sparse.replace_entries(last + 5..last + 15, vec![gap]);
-    // Above the window: the oldest rows drop.
     sparse.drop_leading_entries(30);
     assert_eq!(
         sparse.render_frame(37, 24),
@@ -258,7 +254,6 @@ fn spliced_rows_off_screen_keep_a_paused_window_through_a_geometry_resolve() {
         "the exact geometry places the window on the same rows"
     );
 
-    // A top-anchored window: rows dropped above it move its absolute offset.
     let mut top = view();
     top.splash_suppressed = true;
     for index in 0..300 {

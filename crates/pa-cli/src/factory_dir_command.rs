@@ -43,9 +43,6 @@ pub(crate) fn run_validate(path: &str, json: bool) -> i32 {
     }
 }
 
-/// `factory compile <dir> [--param k=v]...`: print the canonical spec the
-/// executor would run, for debugging a machine or storing it as a factory
-/// entry.
 pub(crate) fn run_compile(path: &str, params: &[String]) -> i32 {
     let dir = crate::config::expand_tilde_path(path);
     let machine = match pa_factory::load_machine_dir(&dir) {
@@ -71,9 +68,6 @@ pub(crate) fn run_compile(path: &str, params: &[String]) -> i32 {
     }
 }
 
-/// `--param name=value` (or `name=@file` to read the value from a file).
-/// Text and file params take the value as written; every other type
-/// parses it as JSON, falling back to the bare word (an enum value).
 fn parse_params(
     machine: &pa_factory::Machine,
     params: &[String],

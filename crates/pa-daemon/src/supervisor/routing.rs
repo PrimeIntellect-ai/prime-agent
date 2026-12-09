@@ -1,5 +1,3 @@
-//! Command routing between clients and workers: the route tables, the
-//! per-request deadlines, and the worker-not-connected refusal.
 use super::{
     anyhow, attach_client_capabilities, bail, client_command_payload, command_active_session_id,
     json, mpsc, oneshot, response_failure, response_line, response_success, streamed_attach_lines,
@@ -9,8 +7,6 @@ use super::{
 };
 use anyhow::Context as _;
 
-/// The route-level wake outcome: a woken resident, or the fallthrough
-/// error the caller answers (no saved session matched).
 pub(super) enum WakeRoute {
     Woken(Arc<ResidentWorker>),
     Fallthrough(String),
@@ -18,18 +14,10 @@ pub(super) enum WakeRoute {
 
 pub(crate) const ROUTE_TIMEOUT_MS: u64 = 30_000;
 pub(crate) const SUMMARY_TIMEOUT_MS: u64 = 5_000;
-/// The route failure for a worker whose command channel is gone: the request did not
-/// leave the supervisor, so the route may retry it without risking a duplicate landing.
 pub(crate) const WORKER_NOT_CONNECTED: &str = "Session worker is not connected";
-/// The route failure for a read that outlives its budget: the request landed but the
-/// worker never answered inside it. The overview's busy-owner classification matches
-/// this same constant, so a wording change cannot strand a busy owner as broken.
 pub(crate) const WORKER_READ_TIMED_OUT: &str = "Session worker timed out";
-/// TS daemon-worker-client.ts:98 reports this when the worker socket closes.
 pub(crate) const WORKER_SOCKET_CLOSED: &str = "Daemon worker socket closed";
 
-/// Resolve a pending request whose frame provably never reached the worker with the
-/// retryable not-connected failure, never an ambiguous timeout.
 pub(super) async fn fail_unsent_request(resident: &Arc<ResidentWorker>, request_id: &str) {
     if let Some(reply) = resident.pending.lock().await.remove(request_id) {
         let _ = reply.send(WorkerReply::Typed(response_failure(
@@ -40,11 +28,8 @@ pub(super) async fn fail_unsent_request(resident: &Arc<ResidentWorker>, request_
         )));
     }
 }
-/// TS daemon-supervisor.ts:204 `WORKER_REQUEST_TIMEOUT_MS`.
 pub(crate) const WORKER_REQUEST_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Explicit `wait_for_idle` slices use their budget plus grace. Other
-/// turn-long waits use TS's 24 h worker-request budget; controls use a short route.
 pub(crate) fn client_route_timeout(command: &DaemonCommand) -> u64 {
     if let DaemonCommand::WaitForIdle {
         timeout_ms: Some(timeout_ms),
@@ -96,8 +81,6 @@ impl Supervisor {
         .await
     }
 
-    /// Route over an explicit worker channel: the handshake's own private one, or the
-    /// resident's installed channel via [`Self::route_command`] — only the channel differs.
     pub(crate) async fn route_command_on(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -107,11 +90,7 @@ impl Supervisor {
         timeout_ms: u64,
         admission: RouteAdmission,
     ) -> Result<WorkerReply> {
-        // Bounded admission: a client request answers the overload refusal when the bound is
-        // full; internal traffic waits for a slot inside the budget.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        // The semaphore methods take their Arc by value (the permit owns it for its
-        // lifetime), so the route hands them a strong reference of their own.
         let inflight = Arc::clone(&resident.inflight);
         let _permit = match admission {
             RouteAdmission::ClientRequest => match inflight.try_acquire_owned() {
@@ -126,16 +105,10 @@ impl Supervisor {
             RouteAdmission::SupervisorInternal => {
                 match tokio::time::timeout_at(deadline, inflight.acquire_owned()).await {
                     Ok(Ok(permit)) => permit,
-                    // Both remaining shapes are budget exhaustion: the wait elapsed, or the
-                    // semaphore closed with its resident.
                     Ok(Err(_)) | Err(_) => return Err(anyhow!(WORKER_READ_TIMED_OUT)),
                 }
             }
         };
-        // A retired worker admits no client request (the
-        // retire-then-release order of the idle passivation fence): the
-        // check runs after admission, so a route that passed readiness
-        // before the retire cannot enqueue behind it.
         if matches!(admission, RouteAdmission::ClientRequest) && resident.route_state().retired() {
             return Err(anyhow!(WORKER_NOT_CONNECTED));
         }
@@ -146,8 +119,6 @@ impl Supervisor {
             .lock()
             .await
             .insert(request_id.clone(), reply_tx);
-        // A full channel means the writer pump is wedged: client commands answer the same
-        // overload refusal (a cancelled send enqueues nothing, so a retry cannot duplicate).
         let request = WorkerRequest {
             request_id: request_id.clone(),
             command_type: command_type.to_string(),
@@ -186,8 +157,6 @@ impl Supervisor {
             }
         }
         match tokio::time::timeout_at(deadline, reply_rx).await {
-            // The writer pump resolves provably-unsent requests with the not-connected
-            // failure: surface it as the retryable route error, not a worker response.
             Ok(Ok(WorkerReply::Typed(response)))
                 if !response.success && response.error.as_deref() == Some(WORKER_NOT_CONNECTED) =>
             {
@@ -196,16 +165,12 @@ impl Supervisor {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(anyhow!(WORKER_SOCKET_CLOSED)),
             Err(_) => {
-                // A timed-out request's reply slot must not sit in the pending map forever
-                // (a wedged worker never answers).
                 resident.pending.lock().await.remove(&request_id);
                 Err(anyhow!(WORKER_READ_TIMED_OUT))
             }
         }
     }
 
-    /// Route one client-facing command, waiting out an in-flight worker replacement inside
-    /// the budget; only the not-connected error is retried (never duplicates a command).
     pub(crate) async fn route_command_ready(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -230,8 +195,6 @@ impl Supervisor {
                 )
                 .await
             {
-                // The socket died before the send: the command never reached a worker, so
-                // waiting for the replacement and sending again cannot duplicate it.
                 Err(error) if error.to_string() == WORKER_NOT_CONNECTED => {
                     if tokio::time::Instant::now() >= deadline
                         || resident.route_state().retired()
@@ -245,8 +208,6 @@ impl Supervisor {
         }
     }
 
-    /// The typed [`Self::route_command`]: supervisor-internal forwards read the
-    /// response tree, so the relayed byte path parses back here.
     pub(crate) async fn route_command_typed(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -260,7 +221,6 @@ impl Supervisor {
             .typed()
     }
 
-    /// The typed [`Self::route_command_on`]: the handshake's private-channel route.
     pub(crate) async fn route_command_on_typed(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -282,7 +242,6 @@ impl Supervisor {
         .typed()
     }
 
-    /// The typed [`Self::route_command_ready`].
     pub(crate) async fn route_command_ready_typed(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -296,8 +255,6 @@ impl Supervisor {
             .typed()
     }
 
-    /// Wait until the resident is route-ready (a live connection whose session
-    /// create completed), bailing fast on retired/stopping workers.
     async fn await_route_ready(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -316,10 +273,8 @@ impl Supervisor {
             if now >= deadline {
                 bail!(WORKER_READ_TIMED_OUT);
             }
-            // Sleep until the route state moves or the deadline passes.
             match tokio::time::timeout_at(deadline, state.changed()).await {
                 Ok(Ok(())) => {}
-                // The resident (and its watch sender) was dropped entirely.
                 Ok(Err(_)) => bail!(WORKER_NOT_CONNECTED),
                 Err(_) => bail!(WORKER_READ_TIMED_OUT),
             }
@@ -333,12 +288,8 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: String,
         type_name: String,
-        // The connection's raw outbound queue when the caller is the connection dispatch
-        // itself; `None` (supervisor-internal callers) forces the typed path.
         raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
     ) -> (Vec<Value>, bool) {
-        // Routing gate: the generic forward requires the `activeSessionId` field
-        // (present-but-empty is an unknown session).
         let Some(selector) = command_active_session_id(command) else {
             return (
                 vec![response_line(&response_failure(
@@ -351,24 +302,15 @@ impl Supervisor {
             );
         };
         let selector = selector.to_string();
-        // The rebind target when the selector addresses a superseded id: the
-        // routed command is rewritten to the current id.
         let mut rebound_to: Option<String> = None;
         let resident = if let Ok(resident) = self.registry.resolve(&selector).await {
             resident
         } else {
-            // Spec §10.4: attach-by-durable-id at any time. A restore pass may still be
-            // bringing the session up, so the command queues server-side behind it.
             self.await_restore_target(&selector).await;
             match self.registry.resolve(&selector).await {
                 Ok(resident) => resident,
                 Err(_) => {
-                    // The stale-active-id rebind: the command never reached a worker, so
-                    // routing once to the current resident delivers it exactly once.
                     if let Some(resident) = self.binding_target(&selector).await {
-                        // A detach addressed to a superseded id has no worker to reach:
-                        // forwarding it would drop the client's fresh attach, so retire
-                        // the stale address here.
                         if matches!(command, DaemonCommand::Detach { .. }) {
                             attached.detach(&self.session_subscribers, &selector);
                             return (
@@ -383,166 +325,133 @@ impl Supervisor {
                         rebound_to =
                             Some(self.rebind_connection(&selector, &resident, attached).await);
                         resident
-                    } else {
-                        // The passivated-session surfaces (TS's
-                        // whole-worker idle eviction: the worker is gone,
-                        // the session file survives). A prompt-family
-                        // command (or an attach) aimed at a session whose
-                        // worker stopped resolves the SAVED session and
-                        // wakes it (reuse a resident host, otherwise launch
-                        // a fresh worker over the file — TS's tier-2
-                        // relaunch); a delete's kill marker resolves the
-                        // ledger edge and tombstones without a worker. A
-                        // parent-directed rename must hydrate its target
-                        // the same way (TS `renameAgentFamilySession`
-                        // resolves through the hydrated target).
-                        if matches!(
-                            command,
-                            DaemonCommand::Prompt { .. }
-                                | DaemonCommand::PromptAndWait { .. }
-                                | DaemonCommand::Steer { .. }
-                                | DaemonCommand::FollowUp { .. }
-                                | DaemonCommand::Attach { .. }
-                                | DaemonCommand::Reattach { .. }
-                                | DaemonCommand::Rename { .. }
-                                | DaemonCommand::WaitForIdle { .. }
-                        ) {
-                            // An attaching client's telemetry opt-out rides the wake: the
-                            // attach gate admits it only to a worker that kept the opt-out.
-                            let telemetry_disabled = match command {
-                                DaemonCommand::Attach {
-                                    telemetry_disabled, ..
+                    } else if matches!(
+                        command,
+                        DaemonCommand::Prompt { .. }
+                            | DaemonCommand::PromptAndWait { .. }
+                            | DaemonCommand::Steer { .. }
+                            | DaemonCommand::FollowUp { .. }
+                            | DaemonCommand::Attach { .. }
+                            | DaemonCommand::Reattach { .. }
+                            | DaemonCommand::Rename { .. }
+                            | DaemonCommand::WaitForIdle { .. }
+                    ) {
+                        let telemetry_disabled = match command {
+                            DaemonCommand::Attach {
+                                telemetry_disabled, ..
+                            }
+                            | DaemonCommand::Reattach {
+                                telemetry_disabled, ..
+                            } => telemetry_disabled.filter(|disabled| *disabled),
+                            _ => None,
+                        };
+                        match self.wake_saved_session(&selector, telemetry_disabled).await {
+                            WakeRoute::Woken(resident) => {
+                                rebound_to = Some(
+                                    self.rebind_connection(&selector, &resident, attached).await,
+                                );
+                                resident
+                            }
+                            WakeRoute::Fallthrough(message) => {
+                                return (
+                                    vec![response_line(&response_failure(
+                                        Some(&command_id),
+                                        &type_name,
+                                        &message,
+                                        None,
+                                    ))],
+                                    false,
+                                );
+                            }
+                        }
+                    } else if let DaemonCommand::GetSessionMessages {
+                        start,
+                        limit,
+                        roles,
+                        session_file: Some(session_file),
+                        ..
+                    } = command
+                    {
+                        let response =
+                            match saved_session_messages(session_file, *start, *limit, roles).await
+                            {
+                                Ok(data) => {
+                                    response_success(Some(&command_id), &type_name, Some(data))
                                 }
-                                | DaemonCommand::Reattach {
-                                    telemetry_disabled, ..
-                                } => telemetry_disabled.filter(|disabled| *disabled),
-                                _ => None,
+                                Err(error) => response_failure(
+                                    Some(&command_id),
+                                    &type_name,
+                                    &format!("{error:#}"),
+                                    None,
+                                ),
                             };
-                            match self.wake_saved_session(&selector, telemetry_disabled).await {
-                                WakeRoute::Woken(resident) => {
-                                    rebound_to = Some(
-                                        self.rebind_connection(&selector, &resident, attached)
-                                            .await,
+                        return (vec![response_line(&response)], false);
+                    } else if let DaemonCommand::Kill { rest, .. } = command {
+                        if let Some(reason) = rest
+                            .get("rlmLedgerDelete")
+                            .and_then(Value::as_str)
+                            .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
+                        {
+                            let child_id = rest
+                                .get("rlmChildId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            match self
+                                .tombstone_saved_rlm_child(&selector, child_id.as_deref(), reason)
+                                .await
+                            {
+                                Ok(()) => {
+                                    return (
+                                        vec![response_line(&response_success(
+                                            Some(&command_id),
+                                            &type_name,
+                                            None,
+                                        ))],
+                                        false,
                                     );
-                                    resident
                                 }
-                                WakeRoute::Fallthrough(message) => {
+                                Err(error) => {
                                     return (
                                         vec![response_line(&response_failure(
                                             Some(&command_id),
                                             &type_name,
-                                            &message,
+                                            &format!("Failed to delete RLM subagent: {error:#}"),
                                             None,
                                         ))],
                                         false,
                                     );
                                 }
                             }
-                        } else if let DaemonCommand::GetSessionMessages {
-                            start,
-                            limit,
-                            roles,
-                            session_file: Some(session_file),
-                            ..
-                        } = command
-                        {
-                            // A family member's read of a session no worker holds (a
-                            // passivated child): a read-only open of its file, never a wake.
-                            let response =
-                                match saved_session_messages(session_file, *start, *limit, roles)
-                                    .await
-                                {
-                                    Ok(data) => {
-                                        response_success(Some(&command_id), &type_name, Some(data))
-                                    }
-                                    Err(error) => response_failure(
-                                        Some(&command_id),
-                                        &type_name,
-                                        &format!("{error:#}"),
-                                        None,
-                                    ),
-                                };
-                            return (vec![response_line(&response)], false);
-                        } else if let DaemonCommand::Kill { rest, .. } = command {
-                            if let Some(reason) = rest
-                                .get("rlmLedgerDelete")
-                                .and_then(Value::as_str)
-                                .and_then(crate::rlm_ledger::RlmLedgerDeleteReason::from_wire)
-                            {
-                                // The delete of a stopped child: no worker to kill — the ledger
-                                // tombstone IS the deletion boundary.
-                                let child_id = rest
-                                    .get("rlmChildId")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string);
-                                match self
-                                    .tombstone_saved_rlm_child(
-                                        &selector,
-                                        child_id.as_deref(),
-                                        reason,
-                                    )
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        return (
-                                            vec![response_line(&response_success(
-                                                Some(&command_id),
-                                                &type_name,
-                                                None,
-                                            ))],
-                                            false,
-                                        );
-                                    }
-                                    Err(error) => {
-                                        return (
-                                            vec![response_line(&response_failure(
-                                                Some(&command_id),
-                                                &type_name,
-                                                &format!(
-                                                    "Failed to delete RLM subagent: {error:#}"
-                                                ),
-                                                None,
-                                            ))],
-                                            false,
-                                        );
-                                    }
-                                }
-                            }
-                            // No delete marker: a kill of a stopped session stays the plain
-                            // unknown-session error — nothing to kill.
-                            let message = self
-                                .restore_failure_for(&selector)
-                                .unwrap_or_else(|| format!("Unknown active session: {selector}"));
-                            return (
-                                vec![response_line(&response_failure(
-                                    Some(&command_id),
-                                    &type_name,
-                                    &message,
-                                    None,
-                                ))],
-                                false,
-                            );
-                        } else {
-                            let message = self
-                                .restore_failure_for(&selector)
-                                .unwrap_or_else(|| format!("Unknown active session: {selector}"));
-                            return (
-                                vec![response_line(&response_failure(
-                                    Some(&command_id),
-                                    &type_name,
-                                    &message,
-                                    None,
-                                ))],
-                                false,
-                            );
                         }
+                        let message = self
+                            .restore_failure_for(&selector)
+                            .unwrap_or_else(|| format!("Unknown active session: {selector}"));
+                        return (
+                            vec![response_line(&response_failure(
+                                Some(&command_id),
+                                &type_name,
+                                &message,
+                                None,
+                            ))],
+                            false,
+                        );
+                    } else {
+                        let message = self
+                            .restore_failure_for(&selector)
+                            .unwrap_or_else(|| format!("Unknown active session: {selector}"));
+                        return (
+                            vec![response_line(&response_failure(
+                                Some(&command_id),
+                                &type_name,
+                                &message,
+                                None,
+                            ))],
+                            false,
+                        );
                     }
                 }
             }
         };
-        // The plain-kill gate (TS `isRootKill`): the `rlmCloseReason` marker is a child-close
-        // cascade, not a root kill. Only the plain kill tombstones and finalizes BEFORE the
-        // worker is told, so a mid-stop death adopts the tombstone.
         let plain_kill = match command {
             DaemonCommand::Kill { rest, .. } => {
                 let no_marker = !rest.contains_key("rlmCloseReason");
@@ -572,8 +481,6 @@ impl Supervisor {
                 );
             }
         }
-        // A delete's deletion boundary persists BEFORE the teardown: a failed tombstone is
-        // a failed, retryable deletion; a plain stop must not tombstone the child.
         if let DaemonCommand::Kill { rest, .. } = command {
             if let Some(reason) = rest
                 .get("rlmLedgerDelete")
@@ -598,9 +505,6 @@ impl Supervisor {
                         false,
                     );
                 }
-                // A dead worker can never answer the kill: a routed kill would fail (not
-                // connected) after the stop already ran. The tombstone stands, so the stop
-                // completes without a handshake and the delete succeeds.
                 let (pid, start_id) = {
                     let descriptor = resident.descriptor.lock().await;
                     (descriptor.pid, descriptor.process_start_id.clone())
@@ -618,13 +522,6 @@ impl Supervisor {
                 }
             }
         }
-        // The scoped idle cancel must reach a worker that reads the
-        // scope: an older worker answers EVERY abort with the full
-        // queue-suspending abort, so forwarding would mutate true-idle
-        // queues. Refuse at the routing boundary — the serving worker's
-        // own `worker_auth` advertisement is the only gate that matters
-        // (the supervisor's own hello is not evidence about the adopted
-        // worker's binary); never fall back to the plain abort.
         if let DaemonCommand::Abort { scope: Some(_), .. } = command {
             if !resident
                 .background_cell_abort_capable
@@ -655,7 +552,6 @@ impl Supervisor {
                 descriptor.telemetry_disabled
             };
             if worker_disabled != Some(true) {
-                // A telemetry-disabled client may not attach to a worker with telemetry enabled.
                 return (
                     vec![response_line(&response_failure(
                         Some(&command_id),
@@ -682,8 +578,6 @@ impl Supervisor {
                 )
             }
         };
-        // A rebind retargets the routed frame (the worker does not know the
-        // superseded id); a rebound reattach routes as the worker's attach.
         let mut worker_command = worker_command;
         if let Some(current) = &rebound_to {
             if let Some(object) = payload.as_object_mut() {
@@ -693,16 +587,10 @@ impl Supervisor {
                 worker_command = "attach";
             }
         }
-        // `Kill` is the one client command with a durable pre-route side effect (its stop
-        // tombstone), so it rides the never-refused control admission.
         let admission = match command {
             DaemonCommand::Kill { .. } => RouteAdmission::SupervisorInternal,
             _ => RouteAdmission::ClientRequest,
         };
-        // TS daemon-supervisor's `routeClientCommand` wraps the live
-        // `rename`/`set_session_name` forward in the name-reservation
-        // ladder: name uniqueness is daemon-owned, so a session worker's
-        // own rename can never mint a duplicate sibling name.
         let response = match command {
             DaemonCommand::Rename { name, .. } | DaemonCommand::SetSessionName { name, .. } => {
                 match self.live_session_name_scope(&resident.worker_id, name.trim().to_string()) {
@@ -727,22 +615,6 @@ impl Supervisor {
                     .await
             }
         };
-        // The byte relay: a routed response the supervisor neither edits nor
-        // inspects goes to the client as the worker's own payload bytes with
-        // the client's command id spliced in front. The worker serializes
-        // `response_line` (id absent), so its payload opens with
-        // `"type":"response"` and the splice reproduces the exact line the
-        // typed path would - without the parse, the per-key clone walk of
-        // `from_value`, the `response_line` deep clone, and the re-serialize.
-        // The typed path stays for every response this arm edits or reads
-        // beyond the frame header's hints: the chunked-snapshot attach
-        // clients, a rebound reattach (command echo rewrite), and the
-        // small-payload bookkeeping commands (detach, kill, rename,
-        // set_session_name, the promote-owned catalog forms). An
-        // attach-family relay also needs the frame header's
-        // success/activeSessionId hints for the
-        // supervisor's own bookkeeping; a hint-less one falls back to the
-        // typed parse so the bookkeeping never silently changes shape.
         let client_wants_chunked = match command {
             DaemonCommand::Attach { capabilities, .. }
             | DaemonCommand::Reattach { capabilities, .. } => {
@@ -773,8 +645,6 @@ impl Supervisor {
             );
         let splice = match response.as_ref() {
             Ok(reply) if raw_out.is_some() => {
-                // Only the response_line shape splices: prepending the id reproduces the
-                // typed path's key order exactly.
                 let has_payload = reply
                     .relayed_payload()
                     .is_some_and(|payload| payload.starts_with(b"{\"type\":\"response\""));
@@ -783,7 +653,6 @@ impl Supervisor {
                         && reply.relayed_active_session_id().is_some());
                 has_payload && hints_present && !typed_needed
             }
-            // No raw queue or a typed-only command: the typed path below.
             _ => false,
         };
         if splice {
@@ -835,11 +704,7 @@ impl Supervisor {
                         None,
                     )
                 });
-                // Worker replies carry no client request id; clients match
-                // responses by the id they sent, so stamp it back here.
                 response.id = Some(command_id.clone());
-                // A rebound reattach routed as the worker's attach still
-                // answers as the command the client sent.
                 if rebound_to.is_some() && type_name == "reattach" {
                     response.command = type_name.clone();
                 }
@@ -860,8 +725,6 @@ impl Supervisor {
                                 },
                                 None,
                             );
-                            // The binding table learns the id the worker reports (a durable-id or
-                            // file-stem attach resolves to the worker's current id).
                             let (session_id, session_file) = {
                                 let descriptor = resident.descriptor.lock().await;
                                 (
@@ -875,8 +738,6 @@ impl Supervisor {
                                 session_file.as_deref(),
                             );
                             attached.attach(&self.session_subscribers, &active_id);
-                            // The client's own capability set, not the supervisor's, is echoed in
-                            // the attach result.
                             let client_capabilities =
                                 attach_client_capabilities(capabilities.as_deref());
                             if let Some(client) = data.get_mut("client") {
@@ -898,20 +759,13 @@ impl Supervisor {
                 if let DaemonCommand::Detach { .. } = command {
                     if response.success {
                         self.note_daemon_event("detach", None);
-                        // The retire removes the RESIDENT's active id — the id the attached list
-                        // actually holds (the selector may be a durable-id alias). The registry
-                        // entry goes first: delivery stops at the detach instant.
                         attached.detach(&self.session_subscribers, &resident.worker_id);
                     }
                 }
                 if let DaemonCommand::Kill { rest, .. } = command {
-                    // TS's root-kill `finally`: the stop completes on a rejected or timed-out
-                    // forward too; the marker-carrying child closes keep the success gate.
                     if plain_kill {
                         let _ = self.finish_plain_kill_stop(&resident, rest).await;
                     } else if response.success {
-                        // A cascade-stop failure is observable (logged) instead of silently
-                        // skipping the retire/registry/passivation tail.
                         if let Err(error) = self.stop_worker(&resident).await {
                             self.log_line(&format!(
                                 "session worker {} stop after kill failed: {error:#}; the tombstoned descriptor holds the stop for the next boot",
@@ -923,11 +777,6 @@ impl Supervisor {
                 if let DaemonCommand::Rename { name, .. }
                 | DaemonCommand::SetSessionName { name, .. } = command
                 {
-                    // A subagent rename is durable in the ledger, so the
-                    // passive roster keeps the new name after passivation.
-                    // The TS worker appends it in `applyStateSessionName`
-                    // for both commands; the Rust port keeps the one
-                    // supervisor-side block.
                     if response.success {
                         let descriptor = resident.descriptor.lock().await;
                         let is_child = descriptor
@@ -957,12 +806,6 @@ impl Supervisor {
                 (vec![response_line(&response)], false)
             }
             Err(error) => {
-                // TS's root-kill `finally` runs its stop on a thrown forward as well, so the
-                // lease cannot outlive the command; child closes keep the plain forward.
-                // When the worker disconnected or exited mid-kill and the plain-kill stop
-                // completed cleanly, the target session is stopped, retired, and finalized:
-                // answer success instead of surfacing the dead worker's route failure (parity
-                // with the pre-route gone-worker fast path above).
                 if plain_kill {
                     if let DaemonCommand::Kill { rest, .. } = command {
                         let (pid, start_id) = {
@@ -997,8 +840,6 @@ impl Supervisor {
         }
     }
 
-    /// The saved-session wake for a passivated session (TS's tier-2 relaunch); a selector
-    /// that resolves to no saved session falls through to the unknown-session error.
     pub(super) async fn wake_saved_session(
         self: &Arc<Self>,
         selector: &str,
@@ -1011,8 +852,6 @@ impl Supervisor {
         {
             crate::messaging::WakeOutcome::Woken(resident) => WakeRoute::Woken(resident),
             crate::messaging::WakeOutcome::Unknown => {
-                // The routing selector is the session's ACTIVE id (the registry key), which
-                // the catalog and ledger edges do not carry — the ROSTER row does.
                 match self.wake_roster_session(selector, telemetry_disabled).await {
                     Some(crate::messaging::WakeOutcome::Woken(resident)) => {
                         WakeRoute::Woken(resident)
@@ -1028,12 +867,8 @@ impl Supervisor {
             }
             crate::messaging::WakeOutcome::Failed(message) => WakeRoute::Fallthrough(message),
         }
-        // The command itself is untouched: the caller rebinds and routes it to the
-        // woken resident (the prompt lands as the next turn on the replayed file).
     }
 
-    /// The roster-row wake: a passive (or live-but-unregistered) row carrying
-    /// this active session id names the session file to launch a worker over.
     async fn wake_roster_session(
         self: &Arc<Self>,
         selector: &str,
@@ -1102,8 +937,6 @@ impl Supervisor {
         };
         let cwd = crate::session_store::read_session_info(std::path::Path::new(&session_file))
             .map_or_else(|| "/".to_string(), |info| info.cwd);
-        // The identity rides `config.rlmDepth` + `runtime_metadata.rlmChildId` —
-        // the keys launch_worker copies into the DURABLE create command's rest.
         let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
         if decision_child {
             config["decisionChild"] = json!(true);
@@ -1135,13 +968,9 @@ impl Supervisor {
             launch_env: None,
             rest: serde_json::Map::default(),
         };
-        // Reuse before launching (TS `createOrReuseWorker`): a concurrent revival
-        // may already host the file.
         if let Some(resident) = self.registry.find_by_session_file(&session_file).await {
             return Some(crate::messaging::WakeOutcome::Woken(resident));
         }
-        // The caller's route budget bounds the WAIT, not the launch: the launch detaches and
-        // runs to completion; a timeout tries the join lookup first.
         let launch = tokio::spawn({
             let supervisor = Arc::clone(self);
             let create = create;
@@ -1159,8 +988,6 @@ impl Supervisor {
                 Some(crate::messaging::WakeOutcome::Woken(resident))
             }
             Ok(Ok(Err(error))) => {
-                // The check-and-launch race: the rival wins the session lease while this launch
-                // runs, so the loser joins the rival's resident instead of failing its command.
                 if let Some(resident) = self.registry.find_by_session_file(&session_file).await {
                     return Some(crate::messaging::WakeOutcome::Woken(resident));
                 }
@@ -1180,8 +1007,6 @@ impl Supervisor {
         }
     }
 
-    /// The ledger tombstone for a delete aimed at a STOPPED child: no worker to kill, the
-    /// tombstone IS the deletion boundary, persisted before any teardown.
     pub(super) async fn tombstone_saved_rlm_child(
         self: &Arc<Self>,
         selector: &str,
@@ -1192,8 +1017,6 @@ impl Supervisor {
             .rlm_spawn_ledger_for(None)
             .await
             .with_context(|| "resolve the spawn ledger sessions dir".to_string())?;
-        // The child's identity: the explicit id the parent's delete carries, else
-        // the live ledger edge matching the selector.
         let edges = ledger
             .live_edges()
             .with_context(|| "read the spawn ledger edges".to_string())?;
@@ -1205,8 +1028,6 @@ impl Supervisor {
                 .with_context(|| format!("tombstone RLM subagent {child_id}"))?;
             session_file
         } else {
-            // A retry after the boundary already stands: an earlier attempt tombstoned the
-            // edge and ran its finalize, so only a still-running worker blocks the delete.
             let tombstoned: Vec<_> = ledger
                 .edges(true)
                 .with_context(|| "read the spawn ledger edges".to_string())?
@@ -1254,8 +1075,6 @@ impl Supervisor {
             .await
             .is_some()
         {
-            // A revival raced the delete: the tombstone stands as the durable boundary, but the
-            // revived session stays live — no archive, no artifact sweep.
             return Ok(());
         }
         crate::stop_cleanup::finalize_archived_stop(
@@ -1292,8 +1111,6 @@ impl Supervisor {
     }
 }
 
-/// `get_session_messages` over a session file no worker holds; the file I/O runs off
-/// the async runtime.
 async fn saved_session_messages(
     session_file: &str,
     start: i64,
@@ -1306,9 +1123,6 @@ async fn saved_session_messages(
     Ok(slice.into_reply())
 }
 
-/// The ledger edge a delete addresses, as `(child_id, child_file)`. `rlmChildId` is the durable
-/// key; the selector is the child's LIVE id, NOT the file stem. Order: (1a) edge matching BOTH
-/// the stem and the id; (1b) the LAST edge carrying the id; (2) the stem-matching edge.
 fn resolve_ledger_child(
     edges: &[crate::rlm_ledger::RlmLedgerEdge],
     selector: &str,
@@ -1329,8 +1143,6 @@ fn resolve_ledger_child(
     found.map(|edge| (edge.child_id.clone(), edge.child.clone()))
 }
 
-/// The client response line for one relayed worker payload: the worker's
-/// own `response_line` bytes with the client's command id spliced in front.
 pub(crate) fn spliced_client_line(command_id: &str, worker_payload: &[u8]) -> Vec<u8> {
     let mut line = Vec::with_capacity(command_id.len() + worker_payload.len() + 8);
     line.extend_from_slice(b"{\"id\":");

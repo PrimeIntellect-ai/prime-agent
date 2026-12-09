@@ -1,56 +1,32 @@
-//! The first-run onboarding concern: the sink and readiness seams, the flow task, the pane drive
-//! over the mounted onboarding screens, and the phase that runs the flow before the session screen.
-
 use super::{
     mpsc, AgentView, Duration, ExitGuard, Future, Instant, KeybindingsManager, Pin, Renderer,
     Result, SessionUi, UiInput,
 };
 
-/// Persistence for the first-run onboarding answers. The TUI crate owns only the surface; the
-/// composition root (pa-cli) implements the sink, keeping pa-tui decoupled from pa-core.
 pub trait OnboardingSink: Send + Sync {
-    /// The completion marker, read fresh: the phase's one-shot gate — the agents-view flow
-    /// re-runs the phase per session, so a completed flow never shows anything again.
     fn onboarding_shown(&self) -> bool;
-    /// Whether a trace-sharing choice was ever written: such homes never see the question.
     fn agent_traces_choice_written(&self) -> bool;
-    /// Persist the trace-sharing answer.
-    ///
     /// # Errors
     ///
     /// Returns `Err` when persisting the choice to the settings store fails.
     fn set_agent_traces_enabled(&self, enabled: bool) -> anyhow::Result<()>;
-    /// Mark the onboarding flow completed; an aborted flow leaves the flag unset.
-    ///
     /// # Errors
     ///
     /// Returns `Err` when persisting the completion marker fails.
     fn mark_onboarding_complete(&self) -> anyhow::Result<()>;
-    /// The flow ran but did not complete (TS `runStartupOnboarding`'s
-    /// `finally`): `outcome` is `aborted` (cancelled, quit, or no usable
-    /// model at the end) or `error` (the flow failed). Resolves once the
-    /// report is delivered (or dropped), so a quit right after cannot
-    /// tear the runtime down under it.
     fn onboarding_incomplete(
         &self,
         outcome: &'static str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
-/// The model-readiness probe: the composition root re-resolves the startup model chain, because the
-/// flow's own steps can change the answer (the Prime sign-in configures the startup model).
 pub type ModelReadiness = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The first-run flow to run before the session screen: the model-ready branch asks the trace
-/// question on the immediate splash; a home with no usable model runs the full flow — the
-/// welcome login, the Prime Inference sign-in, the default-model apply, the
-/// connect-more-providers picker, and the trace question.
 #[derive(Clone)]
 pub struct OnboardingTask {
     pub sink: std::sync::Arc<dyn OnboardingSink>,
     pub model_ready: ModelReadiness,
     pub current_model: Option<pa_types::ai::Model>,
-    /// The provider auth flows the full branch signs in through; `None` skips its sign-in step.
     pub provider_auth: Option<crate::provider_auth::ProviderAuthCommandsHandle>,
 }
 
@@ -60,17 +36,12 @@ impl std::fmt::Debug for OnboardingTask {
     }
 }
 
-/// One onboarding flow's background task: the spawned join plus the flow's cooperative cancel
-/// signal, shared with the panel handle.
 struct OnboardingFlowTask {
     join: tokio::task::JoinHandle<crate::provider_auth::ProviderAuthOutcome>,
     cancel: crate::auth_panel::FlowCancel,
 }
 
 impl OnboardingFlowTask {
-    /// Spawn the flow and pair it with the panel handle's cancel signal: the blocking login body
-    /// checks the signal before its auth-store writes (a `JoinHandle::abort` cannot reach a started
-    /// `spawn_blocking` login).
     fn spawn<F>(future: F, cancel: crate::auth_panel::FlowCancel) -> Self
     where
         F: std::future::Future<Output = crate::provider_auth::ProviderAuthOutcome> + Send + 'static,
@@ -87,8 +58,6 @@ impl OnboardingFlowTask {
         &mut self.join
     }
 
-    /// End the flow with the exiting pane: mark the cooperative signal, then wait for the blocking
-    /// login to observe it (bounded by the login's request timeouts).
     async fn end(self) {
         self.cancel.mark();
         let _ = self.join.await;
@@ -97,41 +66,31 @@ impl OnboardingFlowTask {
 
 enum PaneOutcome {
     Decision(crate::onboarding::OnboardingDecision),
-    /// The input channel closed: the flow ends without an answer and the marker stays unset.
     InputClosed,
-    /// The flow settled; `Err` is a crashed task.
     Flow(Result<crate::provider_auth::ProviderAuthOutcome, tokio::task::JoinError>),
 }
 
-/// The pane drive's borrowed services.
 pub(super) struct PaneDrive<'a> {
     pub(super) ui_rx: &'a mut mpsc::UnboundedReceiver<UiInput>,
     pub(super) renderer: &'a mut Renderer,
     pub(super) exit_guard: &'a ExitGuard,
     pub(super) keybindings: KeybindingsManager,
     pub(super) auth_panel_rx: &'a mut mpsc::UnboundedReceiver<crate::auth_panel::AuthPanelRequest>,
-    /// The run loop's headless-plan-completed flag: the pane marks it when the plan's
-    /// `HeadlessDone` lands while it owns the input channel, so the run loop's idle gate still ends
-    /// the run.
     pub(super) headless_done: &'a mut bool,
 }
 
-/// The pane drive's render barrier (the run loop's barrier contract): condition steps hold the
-/// queued input batch behind them until a frame rendered after arming satisfies the condition.
 enum PaneBarrier {
-    /// `WaitRender`: a frame rendered at or after the baseline contains the needle.
     Render {
         needle: String,
         baseline: usize,
         deadline: Instant,
     },
-    /// `WaitGone`: the newest frame no longer contains the needle.
-    Gone { needle: String, deadline: Instant },
+    Gone {
+        needle: String,
+        deadline: Instant,
+    },
 }
 
-/// Draw the mounted onboarding screen and drive it until a key decides, the exit keys quit,
-/// or the optional background flow settles. Each iteration draws first and waits after — a
-/// deciding key that is already queued still leaves the mounted frame captured.
 async fn drive_onboarding_pane(
     view: &mut AgentView,
     drive: &mut PaneDrive<'_>,
@@ -171,9 +130,6 @@ async fn drive_onboarding_pane(
             Renderer::Terminal { .. } => {
                 if let Some(renderer) = drive.renderer.is_terminal_mut() {
                     if let Err(error) = crate::app::draw(renderer, view) {
-                        // A failed frame ends the pane: end a still-running login flow with it
-                        // (the cooperative cancel reaches the blocking login body, so no path
-                        // leaves a detached flow writing credentials).
                         if let Some(task) = flow.take() {
                             task.end().await;
                         }
@@ -188,9 +144,7 @@ async fn drive_onboarding_pane(
         };
         tokio::select! {
             maybe_input = drive.ui_rx.recv(), if barrier.is_none() => {
-                // Without this arm the always-ready `recv()` spins the redraw loop hot.
                 let Some(input) = maybe_input else {
-                    // The cooperative cancel reaches the blocking login body.
                     if let Some(task) = flow.take() {
                         task.end().await;
                     }
@@ -202,11 +156,8 @@ async fn drive_onboarding_pane(
                         screen = pane;
                         continue;
                     };
-                    // Every key that reaches the pane is handled (the force-quit guard counts
-                    // the Ctrl+C presses).
                     drive.exit_guard.note_key_handled(&key_id);
                     if let Some(decision) = pane.handle_key(&key_id, &drive.keybindings, osc_sink) {
-                        // A decision tears the pane down mid-drive: end a still-running login flow.
                         if let Some(task) = flow.take() {
                             task.end().await;
                         }
@@ -216,8 +167,6 @@ async fn drive_onboarding_pane(
                 UiInput::Paste(text) => {
                     pane.handle_paste(&text);
                 }
-                // The headless plan completed while the pane owned the channel: mark the run loop's
-                // flag (the pane keeps driving until the channel closes or a decision ends it).
                 UiInput::HeadlessDone => *drive.headless_done = true,
                 UiInput::Timestamp(_) => {
                     if let Some(task) = flow.take() {
@@ -225,11 +174,6 @@ async fn drive_onboarding_pane(
                     }
                     anyhow::bail!("headless timing markers require an attached session");
                 }
-                // The plan's render barriers (pane-scoped): a condition that already holds pops
-                // immediately; a pending one arms and holds the input batch behind it until a later
-                // frame satisfies it or the deadline pops (the timeout proceeds silently — the
-                // harness's assertion then reports the actual frame). The steps only ever come from
-                // the headless harness; a terminal pane consumes them as no-ops.
                 UiInput::WaitRender { needle, timeout_ms } => {
                     let holds_now = drive.renderer.headless_frames().is_some_and(|frames| {
                         frames.last().is_some_and(|frame| frame.contains(needle.as_str()))
@@ -288,23 +232,16 @@ async fn drive_onboarding_pane(
     }
 }
 
-/// Drive the first-run onboarding flow before the session screen (TS `runStartupOnboarding`).
-/// Returns `true` when the exit keys quit the app.
 pub(super) async fn run_onboarding_phase(
     task: &OnboardingTask,
     session: &mut SessionUi,
     view: &mut AgentView,
     drive: &mut PaneDrive<'_>,
 ) -> Result<bool> {
-    // One-shot: the agents-view flow re-runs the phase for every session it opens with the
-    // same task. A flow that already completed (the marker now persisted) re-checks here
-    // and never shows anything again.
     if task.sink.onboarding_shown() {
         return Ok(false);
     }
     let result = run_onboarding_flow(task, session, view, drive).await;
-    // Only a completed flow sets the marker; every other ending reports
-    // its outcome (TS `onboarding completed` with `aborted` / `error`).
     if !task.sink.onboarding_shown() {
         task.sink
             .onboarding_incomplete(if result.is_err() { "error" } else { "aborted" })
@@ -320,16 +257,12 @@ async fn run_onboarding_flow(
     drive: &mut PaneDrive<'_>,
 ) -> Result<bool> {
     if (task.model_ready)() {
-        // The ready branch's standing-choice gate (the operator ruling): a home that already
-        // carries a trace-sharing choice never sees the question — the standing choice stands and
-        // the flow completes silently.
         if task.sink.agent_traces_choice_written() {
             if let Err(error) = task.sink.mark_onboarding_complete() {
                 warn_onboarding_persist_failure(session, view, &error);
             }
             return Ok(false);
         }
-        // The model-ready branch: the immediate splash mounts the trace question alone.
         let screen = crate::onboarding::OnboardingScreen::new();
         let (_screen, outcome) =
             drive_onboarding_pane(view, &mut *drive, screen, None, &mut session.osc_sink).await?;
@@ -337,9 +270,6 @@ async fn run_onboarding_flow(
             PaneOutcome::InputClosed => return Ok(false),
             PaneOutcome::Decision(crate::onboarding::OnboardingDecision::Exit) => return Ok(true),
             PaneOutcome::Decision(crate::onboarding::OnboardingDecision::Selected(index)) => {
-                // `Share` opts in; `Not now` keeps traces off. A write that fails surfaces as a
-                // warning row: the flow still settled this run, but an unpersisted marker
-                // re-mounts it next launch — the user must know, the run never dies over it.
                 if let Err(error) = task.sink.set_agent_traces_enabled(index == 0) {
                     warn_onboarding_persist_failure(session, view, &error);
                 }
@@ -359,13 +289,9 @@ async fn run_onboarding_flow(
         return Ok(false);
     }
 
-    // The full flow (the not-ready branch): Signing in is instant when a Prime CLI token is already
-    // on disk, so users who arrive with credentials still reach the same account, provider and
-    // trace questions. A flow that aborts leaves the marker unset — the next launch retries.
     let screen = crate::onboarding::OnboardingScreen::welcome();
     let (mut screen, outcome) =
         drive_onboarding_pane(view, &mut *drive, screen, None, &mut session.osc_sink).await?;
-    // The welcome binds one key: Enter starts the flow (cancel is deliberately unbound).
     match outcome {
         PaneOutcome::InputClosed => return Ok(false),
         PaneOutcome::Decision(crate::onboarding::OnboardingDecision::Exit) => return Ok(true),
@@ -394,8 +320,6 @@ async fn run_onboarding_flow(
     };
     let prime_panel = session.auth_panel_handle();
     let prime_cancel = prime_panel.cancel_signal();
-    // The panel mounts chrome-less — the splash's heading names the step — and the panel
-    // carries the flow's cancel signal (TS: the dialog's abort signal).
     let mut prime_dialog =
         crate::auth_panel::AuthPanel::onboarding(format!("Login to {}", prime_row.name));
     prime_dialog.set_cancel_signal(prime_cancel.clone());
@@ -456,20 +380,13 @@ async fn run_onboarding_flow(
         }
     }
 
-    // Only a home with no current model (`current_model.is_none()`) applies the Prime default;
-    // see `SessionUi::apply_prime_inference_default_model`. The picker below words its prompt and
-    // continue row from the same fact.
     let prime_default = task.current_model.is_none();
     if prime_default {
         session.apply_prime_inference_default_model(view).await;
     }
 
-    // The connect-more-providers picker: the picker stays mounted between logins so several
-    // can connect in one pass, with fresh connected marks after each one.
     loop {
         let rows = provider_auth.0.login_options().await;
-        // One row per provider id, never the Prime row the flow just signed in and never a
-        // service (`mcp:` integrations are services, not model providers).
         let mut seen = std::collections::HashSet::new();
         let options: Vec<crate::onboarding_flow::ProviderPickerOption> = rows
             .iter()
@@ -480,8 +397,6 @@ async fn run_onboarding_flow(
             .filter(|row| seen.insert(row.id.clone()))
             .map(|row| crate::onboarding_flow::ProviderPickerOption {
                 id: row.id.clone(),
-                // A custom provider's name is user-controlled bytes (an unknown provider
-                // falls back to its id): the control scrub runs before any row renders it.
                 name: crate::menu_panel::scrub_controls(&row.name),
                 connected: row.configured,
                 available: row.available,
@@ -533,16 +448,10 @@ async fn run_onboarding_flow(
             let prompt_auth = provider_auth.clone();
             let prompt_flow = OnboardingFlowTask::spawn(
                 async move {
-                    // The submitted key stores through the composition root; a cancel is
-                    // silent. A pane exit after the submit marks the signal — the login (the
-                    // credential write) never runs once the pane is gone.
                     match panel
                         .paste_prompt(
                             crate::onboarding_flow::API_KEY_PROMPT,
                             crate::auth_panel::PastePromptTone::Text,
-                            // The field renders bullets, not the typed key: a first-run screen is
-                            // exactly the shared and recorded surface a secret must never render
-                            // on (TS renders the typed key — the port masks the secret).
                             crate::auth_panel::PasteStyle::Masked,
                         )
                         .await
@@ -584,10 +493,6 @@ async fn run_onboarding_flow(
                 }
             }
         } else {
-            // A terminal-flow row runs its panel-driven flow through the mounted auth panel — the
-            // MCP device flow, the codex subscription OAuth: the `/login` selector's panel path
-            // (the non-panel body answers the silent cancel for OAuth rows, so it would dead-end
-            // the available rows; the picker keeps the unavailable ones inert).
             let panel = session.auth_panel_handle();
             let service_cancel = panel.cancel_signal();
             let mut service_dialog =
@@ -635,10 +540,6 @@ async fn run_onboarding_flow(
         }
     }
 
-    // The trace question, the flow's last step — the merged question surface. A home that
-    // already carries a standing choice skips it (the operator ruling: the choice stands)
-    // while the flow still completes below — an aborted retry (the model still not ready)
-    // leaves the marker unset, so the next launch runs the sign-in again without re-asking.
     if !task.sink.agent_traces_choice_written() {
         screen.mount_panel(crate::onboarding_flow::OnboardingPanel::Question(
             crate::onboarding_choice::OnboardingChoice::new(
@@ -667,8 +568,6 @@ async fn run_onboarding_flow(
             }
         }
     }
-    // Only a completed flow whose model is ready marks onboarding seen — a flow whose
-    // sign-in left the home without a usable model stays unset and retries next launch.
     if (task.model_ready)() {
         if let Err(error) = task.sink.mark_onboarding_complete() {
             warn_onboarding_persist_failure(session, view, &error);
@@ -677,9 +576,6 @@ async fn run_onboarding_flow(
     Ok(false)
 }
 
-/// A failed onboarding persistence write surfaces as a warning row in the session: the flow
-/// still settled for this run, but an unpersisted marker re-mounts the whole flow on the next
-/// launch — the user must know, and the run never dies over a settings write.
 fn warn_onboarding_persist_failure(
     session: &mut SessionUi,
     view: &mut AgentView,

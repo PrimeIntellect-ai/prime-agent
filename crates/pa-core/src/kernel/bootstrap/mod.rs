@@ -1,8 +1,3 @@
-//! Kernel Python environment bootstrap: the public entry point [`ensure_kernel_python`]
-//! resolves (and on first run builds) the venv that runs `python -m rlm.repl`,
-//! deduplicating concurrent bootstraps; the venv and version-file machinery lives in
-//! [`venv`], the runtime bootstrap code in [`runtime_code`].
-
 pub(crate) mod dir_lock;
 mod disk_memo;
 mod runtime_code;
@@ -27,7 +22,6 @@ use venv::{
 pub use venv::{invalidate_runtime_probe_cache, kernel_venv_dir, kernel_venv_python};
 use venv::{kernel_base_ready, kernel_ready};
 
-/// One Python skill the kernel should import at bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelPythonSkill {
     pub name: String,
@@ -36,10 +30,7 @@ pub struct KernelPythonSkill {
     pub pyproject_path: PathBuf,
 }
 
-/// The default extra packages pre-installed in the kernel venv and promised to
-/// the model in the system prompt.
 pub const DEFAULT_RLM_EXTRA_PACKAGES: [(&str, &str, &str); 13] = [
-    // (uvArg, importName, promptLabel)
     ("requests", "requests", "requests"),
     ("httpx", "httpx", "httpx"),
     ("pyyaml", "yaml", "yaml (PyYAML)"),
@@ -79,7 +70,6 @@ pub fn default_rlm_extra_import_labels() -> Vec<&'static str> {
         .collect()
 }
 
-/// Progress callback for the bootstrap (`ensure_kernel_python`).
 pub type KernelBootstrapProgressHandler = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
@@ -104,8 +94,6 @@ fn format_bootstrap_failure(error: &anyhow::Error) -> anyhow::Error {
          An interrupted runtime upgrade needs network once more, so re-run this while online. \
          Set PRIME_AGENT_KERNEL_PYTHON to a Python with a current prime-agent-runtime and default Python packages installed to skip auto-bootstrap."
     );
-    // The packaged exe-adjacent sidecar is the kernel runtime source; when it is missing everywhere
-    // (packaged layout and source checkout), name it.
     if venv::packaged_runtime_dir().is_none() {
         let package = venv::package_dir();
         let _ = write!(message,
@@ -116,7 +104,6 @@ fn format_bootstrap_failure(error: &anyhow::Error) -> anyhow::Error {
     anyhow!(message)
 }
 
-/// One in-flight bootstrap per unique options set, joined by concurrent callers.
 type InFlightBootstrap = Option<(
     String,
     Arc<tokio::sync::Mutex<Option<anyhow::Result<PathBuf>>>>,
@@ -124,22 +111,13 @@ type InFlightBootstrap = Option<(
 
 static IN_FLIGHT: Mutex<InFlightBootstrap> = Mutex::new(None);
 
-/// Resolve the Python interpreter for the kernel: the `PRIME_AGENT_KERNEL_PYTHON`
-/// override when valid, else the auto-bootstrapped venv python.
-///
 /// # Errors
 ///
 /// Returns an error when the override Python is invalid or the venv bootstrap fails.
-///
-/// # Panics
-///
-/// The in-flight promise stores its outcome under the same lock, so the `expect` is unreachable.
 pub async fn ensure_kernel_python(options: EnsureKernelPythonOptions) -> anyhow::Result<PathBuf> {
     ensure_kernel_python_for_project(options, std::env::current_dir().ok()).await
 }
 
-/// The kernel manager knows its session directory even when the host process
-/// was launched elsewhere. Keep that directory through probes and uv setup.
 pub(crate) async fn ensure_kernel_python_for_project(
     options: EnsureKernelPythonOptions,
     project: Option<PathBuf>,
@@ -176,8 +154,6 @@ pub(crate) async fn ensure_kernel_python_for_project(
             Some(ensure_kernel_python_uncached(&options, &python_skills, project.as_deref()).await);
     }
     let outcome = guard.take().expect("outcome was just stored");
-    // Drop the registry entry so a later call re-validates instead of reusing
-    // a cached rejection forever.
     let mut in_flight = IN_FLIGHT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -244,21 +220,11 @@ async fn ensure_kernel_python_uncached(
     .await
 }
 
-/// Set to `1` for every cargo-launched process (tests and `cargo run`) by the
-/// workspace's `.cargo/config.toml`, so a test binary, and any worker it spawns,
-/// inherits it. `0` turns the refusal off: cargo's `[env]` never overrides a
-/// variable that is already set, so unsetting it would not.
 const REFUSE_ACCOUNT_KERNEL_VENV_ENV: &str = "PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV";
 
-/// A test must never build into the account's own kernel venv: that venv serves
-/// the user's live sessions, and a test binary's runtime identity differs from
-/// the installed one. `account_home` comes from the user database, so a test
-/// that points `HOME` at a temp dir still bootstraps there.
 fn refuse_account_venv_under_test(venv: &Path, account_home: Option<&Path>) -> anyhow::Result<()> {
     let under_test = cfg!(test)
         || std::env::var_os(REFUSE_ACCOUNT_KERNEL_VENV_ENV).is_some_and(|value| value != "0");
-    // Compare resolved locations: a `..` or symlinked spelling of the account
-    // venv is still the account venv.
     let resolved = |path: &Path| {
         path.canonicalize()
             .or_else(|_| {
@@ -281,11 +247,6 @@ fn refuse_account_venv_under_test(venv: &Path, account_home: Option<&Path>) -> a
     Ok(())
 }
 
-/// Replace the live venv with a freshly built candidate.
-///
-/// The build writes `candidate` while `venv` keeps serving; only a finished
-/// candidate is renamed into place. A later bootstrap recovers the old venv if
-/// the process is killed during the two-rename swap.
 async fn rebuild_kernel_venv(
     venv: &std::path::Path,
     candidate: &std::path::Path,
@@ -311,8 +272,6 @@ async fn ensure_kernel_venv(
 ) -> anyhow::Result<PathBuf> {
     let python = kernel_venv_python(&venv);
     let python_str = python.to_string_lossy().to_string();
-    // Validate the local source before probing any installed runtime or
-    // removing an existing venv. Missing payloads must fail closed.
     let source_dir =
         venv::require_runtime_source_dir().map_err(|error| format_bootstrap_failure(&error))?;
     let runtime_identity =
@@ -324,8 +283,6 @@ async fn ensure_kernel_venv(
 
     let venv_ready = || kernel_ready(&python_str, &venv, &runtime_identity, python_skills);
     let release_lock = match acquire_bootstrap_lock(&venv, &venv_ready).await {
-        // A leader finished while this caller waited: adopt its venv instead
-        // of rebuilding it a second time.
         Ok(None) => return Ok(python),
         Ok(Some(release_lock)) => release_lock,
         Err(error) if dir_lock::lock_creation_denied(&error) => {
@@ -360,10 +317,6 @@ async fn ensure_kernel_venv(
         if had_venv {
             options.report("rebuilding kernel venv");
         }
-        // Build beside the live path and swap the finished candidate in: a
-        // session that already resolved this venv keeps a working interpreter
-        // for the whole build, and a failed build leaves the live venv as it
-        // was.
         let candidate = venv::venv_candidate_path(&venv);
         rebuild_kernel_venv(
             &venv,
@@ -386,10 +339,6 @@ async fn ensure_kernel_venv(
     result.map_err(|error| format_bootstrap_failure(&error))
 }
 
-/// The venv's directory denies writes to this user, so the bootstrap lock cannot be
-/// created: a base-ready venv degrades the way a `PRIME_AGENT_KERNEL_PYTHON` override
-/// does (uncovered skills disabled with a warning, nothing installed), and anything
-/// less is a setup error naming the venv and both env overrides.
 fn unwritable_venv(
     options: &EnsureKernelPythonOptions,
     python: &std::path::Path,
@@ -435,8 +384,6 @@ mod tests {
         let live = live_python.clone();
         let staging = candidate.clone();
         rebuild_kernel_venv(&venv, &candidate, async move {
-            // The whole point: while the candidate builds, the live venv still
-            // serves the sessions that already resolved it.
             observed.store(live.exists(), std::sync::atomic::Ordering::SeqCst);
             let python = kernel_venv_python(&staging);
             std::fs::create_dir_all(python.parent().unwrap()).unwrap();
@@ -459,8 +406,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join("kernel-venv");
         let lock = root.path().join("kernel-venv.bootstrap.lock");
-        // A live owner holds the lock; the venv becomes usable while the
-        // waiter polls.
         std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
         let acquired = acquire_bootstrap_lock(&venv, &|| true).await;
         let acquired = acquired.expect("a ready venv ends the wait");
@@ -487,8 +432,6 @@ mod tests {
             .unwrap()
             .unwrap();
         let options = EnsureKernelPythonOptions {
-            // Fail before any destructive operation or network access if the
-            // caller regresses and enters setup without acquiring the lock.
             on_progress: Some(Arc::new(|message| {
                 panic!("bootstrap must stop at the lock error, got progress: {message}");
             })),
@@ -497,7 +440,7 @@ mod tests {
 
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(121),
-            ensure_kernel_venv(&options, &[], venv, None, /*account_home*/ None),
+            ensure_kernel_venv(&options, &[], venv, None, None),
         )
         .await
         .expect("lock acquisition must have a bounded wait")
@@ -575,7 +518,6 @@ mod tests {
     #[test]
     fn a_failed_removal_never_fails_the_swap() {
         let root = tempfile::tempdir().unwrap();
-        // `remove_dir_all` cannot remove a file, even as root.
         std::fs::write(root.path().join("kernel-venv.stale-1"), "x").unwrap();
         let venv = root.path().join("kernel-venv");
         write_complete_venv(&venv, "old");
@@ -608,7 +550,6 @@ mod tests {
                 .await
                 .expect_err("a test must not bootstrap the account's venv");
 
-        // The refusal names both ways forward: a scratch venv, or the marker off.
         let message = error.to_string();
         assert!(
             message.contains("Set PRIME_AGENT_KERNEL_VENV to a scratch dir"),

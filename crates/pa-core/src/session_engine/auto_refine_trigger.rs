@@ -78,8 +78,6 @@ impl AgentSession {
             .lock()
             .expect("compact auto-refine state lock");
         state.pending = false;
-        // The round in flight goes with the abandoned conversation: the
-        // daemon drops its refinement child's lane, so no reply finishes it.
         state.in_flight = false;
         // A branch move bumps the version: a round already planning on the
         // abandoned branch drops its result instead of applying it here.
@@ -119,15 +117,10 @@ impl AgentSession {
         if !state.pending {
             return None;
         }
-        // Disposal never runs a round: the session is going away, so a
-        // spawned refinement child could never land its reply. The trigger
-        // drops.
         if surface == CompactAutoRefineSurface::Dispose {
             state.pending = false;
             return None;
         }
-        // Gate order: the refine surface, then the `enabled` gate, then the
-        // `compact` gate — a dropped trigger clears the flag.
         if !self.auto_refine_allowed() || !gates.enabled || !gates.compact {
             state.pending = false;
             return None;
@@ -136,18 +129,13 @@ impl AgentSession {
             .last_review_at
             .is_some_and(|last| now_millis().saturating_sub(last) < gates.cooldown_ms);
         if under_cooldown {
-            // The pending flag stays while the cooldown runs; a later
-            // boundary takes the round.
             return None;
         }
-        // A round already in flight owns the trigger: this consumption
-        // re-arms the trigger for the next boundary instead of stacking.
         if state.in_flight {
             return None;
         }
         state.pending = false;
         state.in_flight = true;
-        // Every fresh attempt stamps the cooldown.
         state.last_review_at = Some(now_millis());
         Some(RefineOptions {
             global: false,
@@ -158,10 +146,6 @@ impl AgentSession {
         })
     }
 
-    /// Release the in-flight round: the child-reply wake applied (or
-    /// refused) the proposal, or the spawn failed — the next armed
-    /// trigger may run.
-    ///
     /// # Panics
     ///
     /// Panics if the compact auto-refine state mutex is poisoned.
@@ -211,8 +195,6 @@ mod tests {
         session
     }
 
-    /// One faux provider registration with a unique api id per test
-    /// (the registry is process-global).
     fn faux_model(responses: &[serde_json::Value]) -> pa_types::ai::Model {
         let script = serde_json::json!({
             "modelId": "compact-trigger-1",

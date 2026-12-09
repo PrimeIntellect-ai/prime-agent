@@ -1,7 +1,3 @@
-//! Headless e2e for the announced non-update daemon closing (TS #2458):
-//! the pane must arm the bounded shutdown recovery at the notice and
-//! reconnect when the daemon returns on the same socket path (TS
-//! `reconnectAfterShutdown`: same path, same durable session id).
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -21,14 +17,9 @@ use serde_json::{json, Value};
 
 use support::{attach_response, create_response, write_json, write_session_event};
 
-/// The wait for the recovered banner: the shutdown recovery's fixed poll finds the successor well
-/// inside this bound.
 const BANNER_WAIT_MS: u64 = 10_000;
-/// One mock generation's accept window.
 const ACCEPT_WAIT_MS: u64 = 10_000;
 
-/// The first daemon generation: serve the startup create/attach, then announce the non-update
-/// closing and exit.
 struct FirstGeneration {
     listener: UnixListener,
 }
@@ -43,13 +34,11 @@ impl FirstGeneration {
         FirstGeneration { listener }
     }
 
-    /// Serve until the announced closing, then free the socket path for the successor.
     fn serve(self, socket: &Path) {
         let stream = accept(&self.listener, "the first daemon never saw the client");
         let mut writer = stream.try_clone().expect("clone first daemon socket");
         let mut reader = BufReader::new(stream);
         write_json(&mut writer, &daemon_hello(None));
-        // Answer the startup create + attach and the one mounted turn, then announce and die.
         let mut line = String::new();
         loop {
             line.clear();
@@ -75,9 +64,6 @@ impl FirstGeneration {
                     write_json(&mut writer, &attach_response(id, "restart session"));
                 }
                 "prompt" => {
-                    // The turn stays mid-flight when the daemon announces and exits — the
-                    // operator's shutdown does not wait for turns (the sibling turn-end e2e
-                    // pins the turn-settling stats refresh).
                     write_json(&mut writer, &success_response(id, "prompt"));
                     let question = command
                         .get("message")
@@ -128,7 +114,6 @@ impl FirstGeneration {
                 _ => write_json(&mut writer, &success_response(id, &command_type)),
             }
         }
-        // Dropping the socket closes the connection; the listener frees the path for the successor.
         drop(writer);
         drop(reader);
         drop(self.listener);
@@ -136,13 +121,9 @@ impl FirstGeneration {
     }
 }
 
-/// The successor daemon generation: back on the SAME socket path with its own version, serving the
-/// reattach and recording every `attach` it sees.
 struct SuccessorDaemon {
     listener: UnixListener,
-    /// The reattach requests the successor served (the durable-id pin).
     attach_requests: Arc<Mutex<Vec<Value>>>,
-    /// The version the restarted daemon reports in its hello.
     app_version: String,
 }
 
@@ -160,7 +141,6 @@ impl SuccessorDaemon {
         }
     }
 
-    /// Serve the reattached run until it disconnects.
     fn serve(self) {
         let stream = accept(&self.listener, "the successor never saw the client");
         let mut writer = stream.try_clone().expect("clone successor socket");
@@ -194,8 +174,6 @@ impl SuccessorDaemon {
     }
 }
 
-/// Accept one connection, bounded: a mock that never sees its client is a broken mock, not a slow
-/// one.
 fn accept(listener: &UnixListener, what: &str) -> UnixStream {
     let deadline = std::time::Instant::now() + Duration::from_millis(ACCEPT_WAIT_MS);
     loop {
@@ -217,8 +195,6 @@ fn accept(listener: &UnixListener, what: &str) -> UnixStream {
     }
 }
 
-/// The supervisor hello; `app_version` is the version the restarted daemon reports (the first
-/// generation reports none — the banner reads only the successor's).
 fn daemon_hello(app_version: Option<&str>) -> Value {
     let mut hello = json!({
         "type": "daemon_hello",
@@ -242,14 +218,10 @@ fn success_response(id: &str, command: &str) -> Value {
     })
 }
 
-/// One plain Enter key event.
 fn enter() -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
 }
 
-/// The operator's daemon restart recovers an attached window (TS #2458): the announced non-update
-/// closing arms the bounded shutdown recovery, the pane stays mounted while it waits, and the
-/// restarted daemon's reattach lands.
 #[test]
 fn an_announced_shutdown_reconnects_when_the_daemon_comes_back() {
     // The ambient TMUX variable adds a startup notice; scrub it so runs are the same inside tmux
@@ -263,8 +235,6 @@ fn an_announced_shutdown_reconnects_when_the_daemon_comes_back() {
     let successor_socket = socket.clone();
     let successor_version = env!("CARGO_PKG_VERSION").to_string();
     let handle = std::thread::spawn(move || {
-        // The first daemon's lifetime, then the successor's — the stop-and-restart the operator
-        // performs.
         first.serve(&successor_socket);
         let successor = SuccessorDaemon::bind(&successor_socket, successor_version, recorder);
         successor.serve();
@@ -278,8 +248,6 @@ fn an_announced_shutdown_reconnects_when_the_daemon_comes_back() {
         steps: vec![
             HeadlessStep::Type("hello".to_string()),
             HeadlessStep::Key(enter()),
-            // The barrier arms before the shutdown can even fire (the daemon answers the submitted
-            // turn with the closing), so the recovery banner is always a post-barrier frame.
             HeadlessStep::WaitRender {
                 needle: "Daemon restarted (v".to_string(),
                 timeout_ms: BANNER_WAIT_MS,
@@ -298,8 +266,6 @@ fn an_announced_shutdown_reconnects_when_the_daemon_comes_back() {
     let outcome = outcome.expect("the recovered run returns normally");
     let all = outcome.frames.join("\n");
 
-    // TS #2458's waiting row: the announced closing armed the bounded shutdown recovery (not the
-    // hiccup loop).
     assert!(
         all.contains("the Prime Agent daemon shut down; waiting for it to come back"),
         "the shutdown recovery armed at the notice:\n{all}"
@@ -320,8 +286,6 @@ fn an_announced_shutdown_reconnects_when_the_daemon_comes_back() {
         !all.contains("reconnected to the daemon"),
         "the hiccup loop's recovery row must not appear:\n{all}"
     );
-    // The successor saw the reattach: the same session, by DURABLE id (the active id can change
-    // across a restart, TS #2458).
     let requests = attach_requests.lock().unwrap().clone();
     let attached_by_durable_id = requests
         .iter()

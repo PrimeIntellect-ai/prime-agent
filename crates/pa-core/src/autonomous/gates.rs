@@ -1,13 +1,3 @@
-//! Autonomous quality gates: shell-command gates evaluated after each turn, with workspace
-//! snapshots that suppress re-running a failing gate over an unchanged workspace.
-//!
-//! The snapshot's git probes run inside the session worktree, so their fixed argument sets
-//! carry command-line overrides that close the ways the project's own git configuration can
-//! start a program during capture: the fsmonitor hook, index-write hooks, promisor lazy
-//! fetches, diff text conversion or external diff programs, and submodule reads. One
-//! residual stays open and is documented on the argument sets below: `.gitattributes`
-//! clean and process filters still run on modified tracked files, and no flag disables them.
-
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
@@ -18,11 +8,8 @@ use super::{
     AutonomousGateResult, AutonomousLimitReason, AutonomousRuntimeState, GitWorktreeSnapshot,
 };
 
-/// Output cap for gate results surfaced in continuation text.
 const MAX_GATE_OUTPUT_CHARS: usize = 6000;
-/// Output cap for gate child processes (both streams combined per stream).
 const MAX_CHILD_PROCESS_OUTPUT_BYTES: usize = 1024 * 1024;
-/// Timeout for the git commands that capture a worktree snapshot.
 const SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
 
 pub type GateRunFuture<'a> =
@@ -30,23 +17,14 @@ pub type GateRunFuture<'a> =
 pub type SnapshotFuture<'a> =
     Pin<Box<dyn std::future::Future<Output = Option<GitWorktreeSnapshot>> + Send + 'a>>;
 
-/// Runs gate commands and captures workspace evidence for them; tests and eval
-/// harnesses implement scripted, deterministic runners.
-///
-/// Contract: `run_gate` always resolves (a spawn failure is an `Err`), and
-/// `capture_snapshot` returning `None` means "always re-run the gate".
 pub trait GateCommandRunner: Send + Sync {
-    /// Run one gate command with the configured per-gate timeout.
     fn run_gate(&self, command: &str, timeout_ms: u64) -> GateRunFuture<'_>;
 
-    /// Capture the workspace snapshot compared against the previous failed
-    /// run to decide whether a failing gate is re-run.
     fn capture_snapshot(&self) -> SnapshotFuture<'_> {
         Box::pin(async { None })
     }
 }
 
-/// The product runner: the platform-selected shell in the session cwd.
 #[derive(Debug, Clone)]
 pub struct ShellGateRunner {
     cwd: PathBuf,
@@ -81,8 +59,6 @@ pub struct ChildProcessResult {
     pub output_truncated: bool,
 }
 
-/// Decide whether an assistant turn should be followed by a continuation:
-/// gates first (a pass stops the run), then the budget limits.
 pub async fn should_autonomously_continue(
     state: &mut AutonomousRuntimeState,
     stop_reason: Option<pa_types::ai::StopReason>,
@@ -137,7 +113,6 @@ fn autonomous_limit_reason_now(state: &AutonomousRuntimeState) -> Option<Autonom
     super::autonomous_limit_reason(state, now_millis())
 }
 
-/// Run the configured gates when enabled; `None` when no gates apply.
 async fn refresh_autonomous_quality_gates(
     state: &mut AutonomousRuntimeState,
     gates: &dyn GateCommandRunner,
@@ -148,7 +123,6 @@ async fn refresh_autonomous_quality_gates(
     Some(run_autonomous_quality_gates(state, gates).await)
 }
 
-/// Evaluate every configured gate in order; the first failure wins.
 async fn run_autonomous_quality_gates(
     state: &mut AutonomousRuntimeState,
     gates: &dyn GateCommandRunner,
@@ -157,8 +131,6 @@ async fn run_autonomous_quality_gates(
     let max_retries = state.gates.max_retries;
     let gate_timeout_ms = state.gates.timeout_ms;
     for command in &commands {
-        // A failed gate is not re-run over an unchanged workspace: the
-        // snapshot taken after the failure must differ first.
         let current_snapshot = gates.capture_snapshot().await;
         let same_failure = state
             .last_gate_failure
@@ -187,7 +159,6 @@ async fn run_autonomous_quality_gates(
         }
         let result = gates.run_gate(command, gate_timeout_ms).await;
         let Ok(result) = result else {
-            // A spawn/IO failure counts as a failed attempt.
             let attempt = state.gate_attempts.get(command).copied().unwrap_or(0) + 1;
             state.gate_attempts.insert(command.clone(), attempt);
             state.last_gate_failure = Some(AgentAutonomousGateFailure {
@@ -234,7 +205,6 @@ async fn run_autonomous_quality_gates(
     AutonomousGateResult::Passed
 }
 
-/// Failed attempts within the retry window continue; past it, exhausted.
 fn gate_attempt_result(attempt: u64, max_retries: u64) -> AutonomousGateResult {
     if attempt > max_retries {
         AutonomousGateResult::RetryExhausted
@@ -268,8 +238,6 @@ fn truncate_gate_output(output: &str, was_truncated: bool) -> String {
     format!("{prefix}\n... [truncated]")
 }
 
-/// Pathspec entries excluded from gate snapshots: harness workspaces churn
-/// in these paths between attempts, and none of them is gate-relevant work.
 const SNAPSHOT_EXCLUDES: [&str; 6] = [
     "verification",
     "target",
@@ -279,17 +247,6 @@ const SNAPSHOT_EXCLUDES: [&str; 6] = [
     "runner_args.log",
 ];
 
-/// Overrides every snapshot probe starts with. The `-c` keys are command-line configuration:
-/// they outrank repository, worktree and included config, and reach git's own child
-/// processes (submodule probes included) through `GIT_CONFIG_PARAMETERS`.
-///
-/// - `core.fsmonitor=false` - the fsmonitor hook would otherwise run on the index refresh;
-/// - `diff.autoRefreshIndex=false` and `--no-optional-locks` - the probes never write the
-///   index, so no index-write hook runs, whether `core.hooksPath` or a config-based
-///   `hook.<name>` names it, and the user's index stays untouched.
-///
-/// `.gitattributes` clean/process filters still run on modified tracked files, in the
-/// repository and inside its submodules; no flag disables them.
 const SNAPSHOT_GIT_OVERRIDES: [&str; 5] = [
     "-c",
     "core.fsmonitor=false",
@@ -298,8 +255,6 @@ const SNAPSHOT_GIT_OVERRIDES: [&str; 5] = [
     "--no-optional-locks",
 ];
 
-/// `--ignore-submodules=none` keeps submodule edits and gitlink bumps visible
-/// to the status probe whatever the repository's ignore keys say.
 const SNAPSHOT_STATUS_ARGS: [&str; 6] = [
     "status",
     "--porcelain=v1",
@@ -309,11 +264,6 @@ const SNAPSHOT_STATUS_ARGS: [&str; 6] = [
     "--ignore-submodules=none",
 ];
 
-/// Neither a text conversion driver nor an external diff program may start;
-/// `--submodule=short` reports submodule changes as commit ids, so no submodule
-/// diff (or its textconv) runs while edits and gitlink bumps stay visible;
-/// `--ignore-submodules=none` stops the repository's ignore keys from hiding
-/// them from either probe.
 const SNAPSHOT_DIFF_ARGS: [&str; 7] = [
     "diff",
     "--no-ext-diff",
@@ -324,8 +274,6 @@ const SNAPSHOT_DIFF_ARGS: [&str; 7] = [
     "--ignore-submodules=none",
 ];
 
-/// Snapshot the git worktree state: porcelain status, the HEAD diff, and a content
-/// hash of untracked files. `None` when any capture step fails.
 pub async fn capture_git_worktree_snapshot(cwd: &Path) -> Option<GitWorktreeSnapshot> {
     if !cwd.is_dir() {
         return None;
@@ -344,7 +292,6 @@ pub async fn capture_git_worktree_snapshot(cwd: &Path) -> Option<GitWorktreeSnap
     })
 }
 
-/// One git invocation: `None` on any non-zero exit, timeout, or truncation.
 async fn run_git(command: &[&str], pathspec: &[String], cwd: &Path) -> Option<String> {
     let mut args: Vec<String> = SNAPSHOT_GIT_OVERRIDES
         .iter()
@@ -352,12 +299,6 @@ async fn run_git(command: &[&str], pathspec: &[String], cwd: &Path) -> Option<St
         .map(std::string::ToString::to_string)
         .collect();
     args.extend(pathspec.iter().cloned());
-    // A promisor lazy fetch would run a repository-chosen transport (uploadpack,
-    // ssh or ext command, remote helper). GIT_ALLOW_PROTOCOL is a positive list
-    // that overrides every `protocol.*` key: the empty list permits no transport,
-    // so a repository URL like `none::x` fails closed. A name in the list allows
-    // that protocol, including on the gits where GIT_NO_LAZY_FETCH (git >= 2.44)
-    // does nothing and this list is the whole guard.
     let result = run_child_process(
         "git",
         &args,
@@ -377,8 +318,6 @@ async fn run_git(command: &[&str], pathspec: &[String], cwd: &Path) -> Option<St
     Some(result.stdout)
 }
 
-/// Aggregate content hash over the untracked files named in a porcelain
-/// status stream: path, then file/symlink/other digest, NUL-separated.
 fn hash_untracked_files(cwd: &Path, status: &str) -> String {
     let mut aggregate = Sha256::new();
     for path in untracked_paths_from_status(status) {
@@ -400,8 +339,6 @@ fn untracked_paths_from_status(status: &str) -> Vec<String> {
     paths
 }
 
-/// Digest of one untracked path: symlink target, file content, or metadata for everything else;
-/// capture failures hash their message.
 fn hash_untracked_path(path: &Path) -> String {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return "missing".to_string();
@@ -434,9 +371,6 @@ fn hash_untracked_path(path: &Path) -> String {
     }
 }
 
-/// Run a child process with a timeout, draining both output pipes
-/// concurrently (a chatty command cannot wedge the wait on a full pipe);
-/// `envs` are extra environment entries for the child.
 async fn run_child_process(
     program: &str,
     args: &[String],
@@ -490,7 +424,6 @@ async fn run_child_process(
     }
 }
 
-/// Run a shell gate command with the configured timeout and output caps.
 pub async fn run_gate_command(
     command: &str,
     cwd: &Path,
@@ -502,9 +435,7 @@ pub async fn run_gate_command(
     run_child_process(&shell.shell, &args, cwd, timeout_ms, &[]).await
 }
 
-/// Read one output pipe to EOF, keeping at most `cap` bytes of text; the
-/// remainder is drained so a full pipe never blocks the child. The bytes are
-/// decoded once at the end, so a character split across two reads survives.
+// Drain past the cap: a full pipe would block the child.
 async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: Option<R>) -> (String, bool) {
     use tokio::io::AsyncReadExt;
     let cap = MAX_CHILD_PROCESS_OUTPUT_BYTES;
@@ -526,7 +457,6 @@ async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut pipe: Option<R>) 
         }
     }
     if truncated {
-        // The cap may have cut the last character short; drop its partial bytes.
         if let Some(last) = kept.utf8_chunks().last() {
             let partial = last.invalid().len();
             kept.truncate(kept.len() - partial);
@@ -551,8 +481,6 @@ mod tests {
         }
     }
 
-    /// A scripted runner: fixed results per command, optional snapshots
-    /// (an absent snapshot never suppresses a re-run).
     struct ScriptedRunner {
         results: Vec<ChildProcessResult>,
         snapshots: Vec<Option<GitWorktreeSnapshot>>,
@@ -642,8 +570,6 @@ mod tests {
             should_autonomously_continue(&mut state, Some(StopReason::Stop), &ok_gates()).await;
         assert!(!passed.should_continue);
         assert_eq!(passed.reason, AutonomousDecisionReason::NotNeeded);
-        // The pass reset the retry counter, so this failure starts a fresh
-        // retry window.
         let failed_again =
             should_autonomously_continue(&mut state, Some(StopReason::Stop), &failing_gates())
                 .await;
@@ -670,8 +596,6 @@ mod tests {
             }),
             None,
         );
-        // Same snapshot on every consult: the first failure records it, the
-        // next consult must not re-run the gate.
         let runner = failing_gates();
         let failed =
             should_autonomously_continue(&mut state, Some(StopReason::Stop), &runner).await;
@@ -709,7 +633,6 @@ mod tests {
         assert_eq!(failing.status, Some(3));
         assert_eq!(failing.stderr.trim(), "boom");
         assert_eq!(format_process_exit(&failing), "exited with code 3");
-        // Timeout: a sleeping gate is killed and reported as timed out.
         let timed_out = runner.run_gate("sleep 5", 50).await.unwrap();
         assert!(timed_out.timed_out);
         assert_eq!(format_process_exit(&timed_out), "timed out");
@@ -763,12 +686,6 @@ mod tests {
         assert!(digest.starts_with("file:"));
     }
 
-    /// The probes run inside a repository whose own configuration names
-    /// programs - an fsmonitor hook, a textconv driver, an index-write
-    /// hook, a submodule's textconv driver and fsmonitor hook, and lazy-fetch
-    /// transports (an uploadpack and a remote helper). A plain `git diff HEAD`
-    /// starts them all on a stale copy of the repository; a capture must
-    /// start none of them.
     #[cfg(unix)]
     #[tokio::test]
     async fn snapshot_capture_never_starts_repo_configured_commands() {
@@ -823,8 +740,6 @@ mod tests {
             }
         };
 
-        // A main repository whose own configuration names four programs and
-        // carries a submodule that adds a fifth and sixth path.
         let sub = fresh("sub");
         let sub_tc = sub.join("tc.sh");
         std::fs::write(sub.join("a.txt"), "x\n").unwrap();
@@ -873,12 +788,9 @@ mod tests {
         std::fs::write(main.join("top.txt"), "two\n").unwrap();
         std::fs::write(main.join("sub/a.txt"), "z\n").unwrap();
 
-        // A plain diff on a stale copy starts every program; the capture on
-        // a fresh stale copy must start none of them.
         let old = ["diff", "HEAD"];
         clear(&PROGRAMS);
         let control = copy(&main, "control");
-        // The control only has to run the programs; its exit status is incidental.
         let _ = ok(&control, &old);
         for name in PROGRAMS {
             assert!(marker(name).exists(), "control ran no {name}");
@@ -890,8 +802,6 @@ mod tests {
             assert!(!marker(name).exists(), "the capture ran {name}");
         }
 
-        // With a promisor remote, a missing blob and the repository re-allowing the file
-        // protocol, the diff probe would fetch through a repository-chosen uploadpack.
         let uploadpack = main.join("uploadpack.sh");
         script(&uploadpack, "fetch", "exit 0");
         in_main(&["config", "core.repositoryformatversion", "1"]);
@@ -917,9 +827,6 @@ mod tests {
         let _ = ShellGateRunner::new(&guarded).capture_snapshot().await;
         assert!(!marker("fetch").exists(), "the capture fetched");
 
-        // The same fetch through a remote helper; the helper name is `none`,
-        // the name a non-empty GIT_ALLOW_PROTOCOL could itself admit, and it
-        // resolves to a repository alias, so nothing is put on PATH.
         let helper = main.join("helper.sh");
         script(&helper, "helper", "exit 1");
         in_main(&["config", "remote.origin.url", "none::x"]);
@@ -941,8 +848,6 @@ mod tests {
         );
     }
 
-    /// Edits inside a submodule count as workspace changes, and the
-    /// repository's ignore keys cannot hide them from the probes.
     #[tokio::test]
     async fn snapshot_tracks_edits_inside_a_submodule() {
         let root = tempfile::TempDir::new().unwrap();
@@ -977,10 +882,6 @@ mod tests {
         let clean = runner.capture_snapshot().await.unwrap();
         std::fs::write(main.join("sub/a.txt"), "y\n").unwrap();
         assert_ne!(runner.capture_snapshot().await.unwrap(), clean);
-        // A repository cannot hide submodule edits from the probes: the ignore
-        // keys (repository config and .gitmodules) are forced off on the
-        // command line. The submodule worktree is clean at the next baseline,
-        // so the only delta the last capture can see is the edit.
         git(&main.join("sub"), &["checkout", "--", "a.txt"]);
         git(&main, &["config", "status.ignoreSubmodules", "all"]);
         git(&main, &["config", "diff.ignoreSubmodules", "all"]);
@@ -1014,8 +915,6 @@ mod tests {
         );
     }
 
-    /// The untracked-file witness keeps its lowercase-hex format. The expected digest was
-    /// computed independently with Python's hashlib.
     #[test]
     fn untracked_file_hash_is_lowercase_hex() {
         let temp = tempfile::tempdir().unwrap();

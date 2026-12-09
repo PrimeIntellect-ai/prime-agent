@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Reject stale result success and killing an unowned process in the verifier."""
 import json
 from pathlib import Path
 import unittest

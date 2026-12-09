@@ -1,16 +1,3 @@
-//! The node view: one state's inspection surface for the run view. The
-//! instance list (one row per spawned child across entries) walks with
-//! ↑/↓; the selected instance's document renders the session lines, the
-//! REALIZED prompt (the exact text the executor handed the child — the
-//! template with params and bound inputs substituted), its inputs, its
-//! answer, and the entry's settle outputs — Markdown rendered with the
-//! same colored renderer the machine view's files view uses, never plain
-//! text. Enter toggles the node's TEMPLATE FILES document (today's files
-//! view, byte-for-byte the same colored rendering); `o` jumps into the
-//! selected instance's child session through the standard session open
-//! (the same chat UI every row opens); Esc steps back (files → document
-//! → diagram).
-
 use serde_json::Value;
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -24,25 +11,15 @@ use crate::{Line, Span};
 use super::diagram::node_glyph;
 use super::mermaid::{mermaid_block_lines, split_mermaid_fences, FileSegment};
 
-/// The node reply's malformed-lane error.
 pub const MALFORMED_NODE_REPLY_ERROR: &str = "malformed factory reply (no node document)";
 
-/// The node view's return target (the origin a child-session open
-/// records): the run, the state, and the selected instance, so leaving
-/// the child reopens the run view with the node view mounted on the
-/// same instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeTarget {
     pub run_id: String,
     pub state_id: String,
-    /// The selected instance's `(entry, index)` selector, when the
-    /// instance list carried one.
     pub instance: Option<(u64, u64)>,
 }
 
-/// The node's template files (the machine's `library` payload): every
-/// file's text once, by path, and each state's file paths — the same
-/// reply the machine view's drill-in folds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeFiles {
     pub files: Vec<(String, String)>,
@@ -50,8 +27,6 @@ pub struct NodeFiles {
 }
 
 impl NodeFiles {
-    /// Parse the library payload's file tables; a reply without them
-    /// stays empty (the files document reports "no files recorded").
     pub fn parse(data: &Value) -> Self {
         let scrub = |text: &str| crate::menu_panel::scrub_controls(text);
         let files = data
@@ -91,7 +66,6 @@ impl NodeFiles {
         Self { files, state_files }
     }
 
-    /// The state's files, resolved to their texts.
     fn node_files(&self, state: &str) -> Vec<(&str, &str)> {
         self.state_files
             .iter()
@@ -187,7 +161,6 @@ fn files_header(theme: &Theme, width: usize, state: &str, owner: &str, count: us
     truncate_line(&header, width, "")
 }
 
-/// One instance row (the node report's instance list).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeInstance {
     pub index: Option<u64>,
@@ -222,7 +195,6 @@ impl NodeInstance {
         })
     }
 
-    /// The row's label: `#0 · e0 · running · attempt 1 · 42s`.
     fn label(&self) -> String {
         let mut text = format!(
             "#{} · e{} · {}",
@@ -242,7 +214,6 @@ impl NodeInstance {
     }
 }
 
-/// The selected entry's settle outputs and, when present, one instance's document.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct NodeDocument {
     pub entry: Option<u64>,
@@ -366,9 +337,6 @@ impl NodeDocument {
     }
 }
 
-/// The node view's state: the run + state it inspects, the instance
-/// list, the selected instance's document, the template files, and the
-/// scrolls.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeView {
     pub run_id: String,
@@ -377,14 +345,10 @@ pub struct NodeView {
     pub instances: Vec<NodeInstance>,
     selected: Option<usize>,
     pub document: Option<NodeDocument>,
-    /// The reply named no entry: the state was never entered.
     never_entered: bool,
     pub scroll: usize,
     pub error: Option<String>,
-    /// The template-files fetch's failure, independent of the node document.
     files_error: Option<String>,
-    /// The node's template files (the `library` payload): `None` until
-    /// the fetch lands.
     pub files: Option<NodeFiles>,
     files_open: bool,
     files_scroll: usize,
@@ -398,7 +362,6 @@ pub struct NodeView {
 }
 
 impl NodeView {
-    /// The loading mount: no document yet, no instances yet.
     pub fn loading(run_id: &str, state_id: &str) -> Self {
         Self {
             run_id: run_id.to_string(),
@@ -421,14 +384,10 @@ impl NodeView {
         }
     }
 
-    /// Parse the `node` action's reply into the view's state.
     pub fn parse_reply(run_id: &str, state_id: &str, data: &Value) -> Option<Self> {
         let scrub = |text: &str| crate::menu_panel::scrub_controls(text);
         let node = data.get("state").or_else(|| data.get("node"))?;
         let mut instances = Vec::new();
-        // The node report carries the instances flat (per-state, each row
-        // naming its entry); the entries' own rows carry only the entry
-        // status.
         if let Some(rows) = node.get("instances").and_then(Value::as_array) {
             instances.extend(rows.iter().filter_map(NodeInstance::parse));
         }
@@ -480,29 +439,24 @@ impl NodeView {
         })
     }
 
-    /// The selected instance's (entry, index) selector.
     pub fn selected_selector(&self) -> Option<(u64, u64)> {
         self.selected
             .and_then(|selected| self.instances.get(selected))
             .map(|instance| (instance.entry.unwrap_or(0), instance.index.unwrap_or(0)))
     }
 
-    /// The document's (entry, index) selector.
     pub fn document_selector(&self) -> Option<(u64, u64)> {
         self.document
             .as_ref()
             .and_then(|document| Some((document.entry?, document.index?)))
     }
 
-    /// The selected instance's child id (the jump target; the open rides
-    /// the standard session path in the session UI).
     pub fn selected_child(&self) -> Option<&str> {
         self.selected
             .and_then(|selected| self.instances.get(selected))
             .and_then(|instance| instance.child.as_deref())
     }
 
-    /// The return target for a child-session open from this view.
     pub fn target(&self) -> NodeTarget {
         NodeTarget {
             run_id: self.run_id.clone(),
@@ -561,7 +515,6 @@ impl NodeView {
         });
     }
 
-    /// Mark the newest node-document request for this mounted view.
     pub fn set_request_epoch(&mut self, request_epoch: u64, selector: Option<(u64, u64)>) {
         self.request_epoch = Some(request_epoch);
         self.requested_selector = selector;
@@ -572,7 +525,6 @@ impl NodeView {
         self.request_epoch.is_some()
     }
 
-    /// Apply a node-document reply only if no newer instance fetch replaced it.
     pub fn apply_request_result(
         &mut self,
         request_epoch: u64,
@@ -589,22 +541,16 @@ impl NodeView {
         true
     }
 
-    /// Record the node fetch's failure on the error row (the last good
-    /// document stays).
     pub fn set_error(&mut self, message: &str) {
         self.error = Some(crate::menu_panel::scrub_controls(message));
     }
 
-    /// Fold the template-files fetch (the machine's `library` payload)
-    /// into the view.
     pub fn set_files(&mut self, files: NodeFiles) {
         self.files = Some(files);
         self.files_error = None;
         self.files_request_session = None;
     }
 
-    /// Record a template-files fetch failure without replacing the node's
-    /// own document error or last good file snapshot.
     pub fn set_files_error(&mut self, message: &str) {
         self.files_error = Some(crate::menu_panel::scrub_controls(message));
         self.files_request_session = None;
@@ -621,8 +567,6 @@ impl NodeView {
         self.files_request_session = Some(active_session_id.to_string());
     }
 
-    /// One Esc: the files document closes first (back to the instance
-    /// document); the caller closes the view when this returns `false`.
     pub fn step_back(&mut self) -> bool {
         if self.files_open {
             self.files_open = false;
@@ -631,11 +575,8 @@ impl NodeView {
         false
     }
 
-    /// One key press. Returns `true` when the view handled it.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager, viewport_rows: usize) -> bool {
         if kb.matches(key, "tui.select.confirm") {
-            // Enter toggles the template-files document (the machine
-            // view's own files surface, colored as today).
             self.files_open = !self.files_open;
             self.files_scroll = 0;
             return true;
@@ -792,7 +733,6 @@ impl NodeView {
                 }
             }
         };
-        // The session lines first: what runs here, where it lives.
         rows.push(vec![Span::raw("")]);
         section(&mut rows, "session");
         if let Some(child) = &document.child {
@@ -852,7 +792,6 @@ impl NodeView {
                 plain_line(&mut rows, theme, "    … (truncated)", ThemeColor::Warning);
             }
         }
-        // The inputs the executor bound.
         if let Some(inputs) = &document.inputs {
             rows.push(vec![Span::raw("")]);
             section(&mut rows, "inputs");
@@ -861,7 +800,6 @@ impl NodeView {
                 plain_line(&mut rows, theme, "    … (truncated)", ThemeColor::Warning);
             }
         }
-        // The child's answer.
         if let Some(answer) = &document.answer {
             rows.push(vec![Span::raw("")]);
             let title = if document.provisional {
@@ -875,7 +813,6 @@ impl NodeView {
                 plain_line(&mut rows, theme, "    … (truncated)", ThemeColor::Warning);
             }
         }
-        // The entry's settle outputs.
         if let Some(outputs) = &document.outputs {
             rows.push(vec![Span::raw("")]);
             section(&mut rows, "outputs");
@@ -936,7 +873,6 @@ impl NodeView {
         document
     }
 
-    /// The page's rows: the header, the windowed document, the hint.
     pub fn render(
         &self,
         theme: &Theme,
@@ -997,7 +933,6 @@ impl NodeView {
             .collect()
     }
 
-    /// The bottom hint line.
     fn hint(&self, kb: &KeybindingsManager) -> String {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
@@ -1027,7 +962,6 @@ impl NodeView {
     }
 }
 
-/// One plain (non-Markdown) line at the document's fixed styles.
 fn plain_line(rows: &mut Vec<Line>, theme: Option<&Theme>, text: &str, color: ThemeColor) {
     if let Some(theme) = theme {
         rows.push(vec![theme.fg_span(color, text.to_string())]);

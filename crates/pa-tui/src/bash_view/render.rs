@@ -1,13 +1,8 @@
-//! The bash view's paint primitives: the columned table geometry and the
-//! row/line shapers the pane's render methods assemble over.
-
 use super::{
     fill_row, hug_row, plain_cell, scrub_controls, status_dot, str_width, truncate_line,
     BashActivity, Line, Span, Theme, ThemeColor,
 };
 
-/// The table's column geometry: the command, duration, pid, and status
-/// cells, with the command column taking whatever width remains.
 pub(super) struct Columns {
     command: usize,
     duration: usize,
@@ -32,18 +27,13 @@ impl Columns {
             .chain([str_width("PID")])
             .max()
             .unwrap_or(0);
-        // The status cell carries the status dot beside the word.
         let status = activities
             .iter()
             .map(|activity| str_width(&activity.status) + 2)
             .chain([str_width("Status")])
             .max()
             .unwrap_or(0);
-        // The fixed cells: the indent, the three two-column gaps, and
-        // the duration, pid, and status columns.
         let fixed = 2 + 2 + 2 + 2 + duration_content + pid + status;
-        // The fixed fact columns hug their content; the command column absorbs the rest, so
-        // the columns together span the terminal (operator ruling 2026-09-25).
         let command = width.saturating_sub(fixed);
         Self {
             command,
@@ -53,7 +43,6 @@ impl Columns {
         }
     }
 
-    /// The dim column header row.
     pub(super) fn header_row(&self, theme: &Theme, width: usize) -> Line {
         let mut row = vec![Span::raw("  ")];
         row.push(theme.fg_span(ThemeColor::Dim, plain_cell("Command", self.command)));
@@ -66,9 +55,6 @@ impl Columns {
         truncate_line(&row, width, "")
     }
 
-    /// One columned row: the command, the duration, the pid, and the status word in its status
-    /// color (running green, a nonzero exit red, everything else dim). The selected row's wash
-    /// spans the full frame width while the columns keep their content-hug geometry.
     pub(super) fn activity_row(
         &self,
         theme: &Theme,
@@ -111,14 +97,10 @@ impl Columns {
             status_color,
             plain_cell(&format!("{dot} {}", activity.status), self.status),
         ));
-        // The selected row paints the ONE shared selection style, the
-        // same band every surface carries.
         fill_row(&row, selected, width, theme.selection_row_style())
     }
 }
 
-/// One action row: the `›`-marker label with its dim description trailing,
-/// the selected row washed over its hug.
 pub(super) fn action_row(
     theme: &Theme,
     width: usize,
@@ -143,8 +125,6 @@ pub(super) fn action_row(
     )
 }
 
-/// The status state's color: running green, a settled nonzero exit red,
-/// everything else dim.
 fn status_state_color(activity: &BashActivity) -> ThemeColor {
     if activity.running() {
         ThemeColor::Success
@@ -155,8 +135,6 @@ fn status_state_color(activity: &BashActivity) -> ThemeColor {
     }
 }
 
-/// The drill-in's one metadata row: pid, started, and duration joined by
-/// dim dots, with the status dot and word trailing in its state color.
 pub(super) fn metadata_row(theme: &Theme, width: usize, activity: &BashActivity) -> Line {
     let mut row = vec![Span::raw("  ")];
     let mut items: Vec<(&'static str, String)> = Vec::new();
@@ -179,8 +157,6 @@ pub(super) fn metadata_row(theme: &Theme, width: usize, activity: &BashActivity)
         row.push(theme.fg_span(ThemeColor::Dim, label.to_string()));
         row.push(theme.fg_span(ThemeColor::Muted, value.clone()));
     }
-    // The status rides last in its state color: the shared status dot
-    // and the current subtitle word.
     if !items.is_empty() {
         row.push(theme.fg_span(ThemeColor::Dim, " \u{b7} ".to_string()));
     }
@@ -197,8 +173,6 @@ pub(super) fn metadata_row(theme: &Theme, width: usize, activity: &BashActivity)
     truncate_line(&row, width, "")
 }
 
-/// A dim region marker row (`\u{2026}` over the first row while output
-/// continues above, `\u{2193}` under the last while scrolled up).
 pub(super) fn marker_line(theme: &Theme, width: usize, marker: &str) -> Line {
     let line = vec![
         Span::raw("  "),
@@ -207,19 +181,14 @@ pub(super) fn marker_line(theme: &Theme, width: usize, marker: &str) -> Line {
     truncate_line(&line, width, "")
 }
 
-/// `single_line`: collapse all whitespace runs to single spaces.
 fn single_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Keep every fetched line inert as terminal text: control characters never reach the UI,
-/// but the line's own spacing stays exactly as the kernel wrote it.
 pub(super) fn clean_line(value: &str) -> String {
     scrub_controls(value)
 }
 
-/// The duration cell: whole milliseconds read as a compact human word
-/// (`780ms`, `3.4s`, `2m 05s`), `—` when the wire carries none.
 pub(crate) fn format_duration(duration_ms: Option<u64>) -> String {
     let Some(ms) = duration_ms else {
         return "\u{2014}".to_string();
@@ -236,8 +205,6 @@ pub(crate) fn format_duration(duration_ms: Option<u64>) -> String {
     format!("{minutes}m {seconds:02}s")
 }
 
-/// The pane's header block: a muted separator rule, then the title row with the status
-/// counts trailing flush right, an optional muted subtitle, and a blank line.
 pub(super) fn pane_header_lines(
     theme: &Theme,
     width: usize,
@@ -283,7 +250,6 @@ pub(super) fn pane_header_lines(
     lines
 }
 
-/// The hint row: dim key text, muted ` description`.
 pub(super) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
     let line = vec![
         Span::raw("  "),
@@ -292,7 +258,6 @@ pub(super) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
     truncate_line(&line, width, "")
 }
 
-/// An error line (`Error: <message>` in the error color).
 pub(super) fn error_line(theme: &Theme, width: usize, message: &str) -> Line {
     let line = vec![
         Span::raw("  "),

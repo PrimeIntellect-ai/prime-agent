@@ -1,8 +1,3 @@
-//! The faux-script verification seam (`PRIME_AGENT_FAUX_SCRIPT`): the
-//! script env parse, one per-child response queue per spawned child, the
-//! scripted engine build, and the response-step parser. Never set by the
-//! product.
-
 use pa_core::session_engine::provider_adapter::{
     json_round_trip, switchable_stream_fn, ProviderTarget,
 };
@@ -12,9 +7,6 @@ use crate::print_runtime::{
     RunOptions,
 };
 
-/// The parsed `PRIME_AGENT_FAUX_SCRIPT` (the whole-process verification
-/// seam; never set by the product): `None` on a live run, an error when
-/// the script does not parse.
 pub(crate) fn faux_script_env() -> Result<Option<serde_json::Value>, String> {
     match std::env::var("PRIME_AGENT_FAUX_SCRIPT") {
         Ok(script) => serde_json::from_str(&script)
@@ -24,51 +16,34 @@ pub(crate) fn faux_script_env() -> Result<Option<serde_json::Value>, String> {
     }
 }
 
-/// The per-child faux queue: its own registered provider (keyed by the
-/// child id, so siblings never share a response lane) and its steps.
 pub(crate) struct FauxChildQueue {
     pub child_id: String,
     pub steps: Vec<pa_ai::faux::FauxResponseStep>,
     pub repeat_last: bool,
 }
 
-/// The faux-script engine: identical session assembly, scripted provider.
-/// A spawned child in a scripted run registers its OWN provider (keyed by
-/// the child id) with the queue under `children.<spawn name>`, so
-/// multi-child runs stay deterministic (the registry is process-global).
 pub(crate) async fn build_faux_engine_with(
     options: &RunOptions,
     script: &serde_json::Value,
     session_manager: Option<pa_core::session::manager::SessionManager>,
-    // The execution mode label carries through the real path only.
     _execution_mode: &str,
     embedding: &HeadlessEmbedding,
 ) -> Result<HeadlessEngine, String> {
     let config = &options.config;
-    // Response entries: a plain string answers with fixed text; `{"systemPrompt":
-    // true}` answers with the request's system prompt; other objects go through the
-    // shared faux-script parser.
     let response_steps = faux_response_steps(
         script
             .get("responses")
             .and_then(serde_json::Value::as_array)
             .ok_or_else(|| "PRIME_AGENT_FAUX_SCRIPT requires a responses array".to_string())?,
     )?;
-    // A `reasoning` model makes the harness script thinking-capable turns so
-    // thinking-level resolution can be verified without the network.
     let reasoning = script
         .get("reasoning")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    // The script pins the context window: threshold/overflow verifiers size it to the probe they
-    // run.
     let context_window = script
         .get("contextWindow")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(100_000);
-    // The stable faux identity (`api: "faux"`, `provider: "faux"`): fixtures can declare
-    // faux-provider models in models.json. A spawned child gets its own api
-    // lane so its queue never interleaves with its parent's.
     let (api, child_queue) = match embedding {
         HeadlessEmbedding::Child(overrides) => match &overrides.lane {
             ChildLane::Faux(queue) => (format!("faux-{}", queue.child_id), Some(queue)),
@@ -125,8 +100,6 @@ pub(crate) async fn build_faux_engine_with(
             headers: None,
         })));
     let stream_fn = switchable_stream_fn(std::sync::Arc::clone(&provider_target));
-    // The faux path shares the session-manager wiring with the real provider
-    // path so binary-level tests can verify persistence without the network.
     let HeadlessEmbeddingFields {
         rlm_subagent_host,
         extra_host_handlers,
@@ -144,7 +117,6 @@ pub(crate) async fn build_faux_engine_with(
             on_background_cell: None,
             on_late_sent_agent_message,
             cron_store: None,
-            // Faux verification harness: no product telemetry.
             semantic_edges: None,
             steering_mode: None,
             follow_up_mode: None,
@@ -175,11 +147,8 @@ pub(crate) async fn build_faux_engine_with(
             refine_child: false,
             daemonless: true,
             model_info: Some(model.clone()),
-            // A Rust-only verification harness: no background kernel boot in tests.
             prewarm_ipython_kernel: None,
             kernel_ready_gate,
-            // The background-bash wake pair, the same seam the real
-            // provider path wires (the scripted e2es drive the wake).
             bash_notice_wake: Some(std::sync::Arc::clone(&bash_wake)),
             on_background_work_settled: Some(bash_wake),
             queued_goal_context_purge: None,
@@ -199,9 +168,6 @@ pub(crate) async fn build_faux_engine_with(
     })
 }
 
-/// One scripted response entry: a plain string answers with fixed text;
-/// `{"systemPrompt": true}` answers with the request's system prompt;
-/// other objects go through the shared faux-script parser.
 pub(crate) fn faux_response_steps(
     entries: &[serde_json::Value],
 ) -> Result<Vec<pa_ai::faux::FauxResponseStep>, String> {

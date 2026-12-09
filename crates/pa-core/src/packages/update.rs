@@ -1,7 +1,3 @@
-//! Package update flow: match configured packages by identity, probe npm
-//! versions and git upstreams, and reinstall moved packages; plus the
-//! startup-notice update check.
-
 use anyhow::{bail, Result};
 
 use super::manager::{PackageManager, PackageUpdate, ProgressAction};
@@ -9,9 +5,6 @@ use super::npm;
 use super::source::{parse_source, GitSource, NpmSource, ParsedSource, SourceScope, UserOrProject};
 
 impl PackageManager {
-    /// Update configured packages. With a source, only packages with the same
-    /// identity update; an unknown source is an error with a suggestion.
-    ///
     /// # Errors
     ///
     /// Error when the source matches no configured package, or the update/reinstall fails.
@@ -49,15 +42,12 @@ impl PackageManager {
         self.update_configured_sources(update_sources)
     }
 
-    /// Packages (across both scopes) with an available update; project
-    /// entries win over user entries for the same package.
     pub fn check_for_available_updates(&mut self) -> Vec<PackageUpdate> {
         if super::is_offline_mode_enabled() {
             return Vec::new();
         }
         let mut seen = std::collections::HashSet::new();
         let mut updates = Vec::new();
-        // Project first so its entries win the identity dedupe.
         for scope in [UserOrProject::Project, UserOrProject::User] {
             for entry in self.packages_for_scope(scope).unwrap_or_default() {
                 let (source, _) = super::manager::split_entry(&entry);
@@ -122,7 +112,6 @@ impl PackageManager {
             }
         }
 
-        // Probe each npm package; missing or unreadable versions always update.
         let mut npm_updates: Vec<NpmUpdateTarget> = Vec::new();
         for candidate in npm_candidates {
             if self.should_update_npm_source(&candidate.parsed, candidate.scope) {
@@ -176,7 +165,6 @@ impl PackageManager {
             return true;
         };
         match self.latest_npm_version(&source.name) {
-            // Preserve the existing update policy when the lookup fails.
             Ok(latest) => latest != installed_version,
             Err(_) => true,
         }
@@ -199,8 +187,6 @@ impl PackageManager {
         }
     }
 
-    /// One batched npm install per scope, labeled with the single source or
-    /// the scope-wide label.
     fn update_npm_batch(
         &mut self,
         sources: &[&NpmUpdateTarget],
@@ -231,8 +217,6 @@ impl PackageManager {
         )
     }
 
-    /// `No matching package found for <source>` with the configured source the
-    /// input most plausibly meant, if any.
     fn build_no_matching_package_message(source: &str, configured: &[serde_json::Value]) -> String {
         let trimmed = source.trim();
         for entry in configured {

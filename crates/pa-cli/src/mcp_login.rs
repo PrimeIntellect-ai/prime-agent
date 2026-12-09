@@ -22,9 +22,6 @@ use pa_core::mcp::{
 use pa_tui::auth_panel::{PastePromptTone, PasteStyle};
 use pa_tui::client_auth::{AuthFuture, ClientAuthCommands};
 
-/// The CLI's live MCP manager: the shared auth store and global-only `mcpServers` and
-/// `mcpCatalogSources`, re-read per resolve. No interactive login: hosts with
-/// a login UI call `set_begin_login` before the session registers host handlers.
 pub(crate) fn cli_mcp_manager(cwd: &std::path::Path, agent_dir: &std::path::Path) -> McpManager {
     let user_cwd = cwd.to_path_buf();
     let user_agent_dir = agent_dir.to_path_buf();
@@ -84,25 +81,18 @@ impl TerminalMcpAuth {
         }
     }
 
-    /// The manager that resolves integrations the same way the session engine's
-    /// gating does (settings `mcpServers` + the builtin catalog).
     fn manager(&self) -> McpManager {
         cli_mcp_manager(&self.cwd, &self.agent_dir)
     }
 
-    /// Run one login against an injectable UI/transport (tests script the
-    /// flow).
     async fn login_with(
         &self,
         server: &str,
         ui: &dyn McpLoginUi,
         http: &dyn OAuthHttp,
     ) -> Result<String> {
-        // Unknown and non-OAuth servers fail with the TS wording.
         let context = self.manager().login_context(server)?;
         context.run(ui, http).await?;
-        // `Connected <name>.` (the skill gating resolves at the next
-        // session build).
         Ok(format!(
             "Connected {server}. Its skill activates in new sessions (/new)."
         ))
@@ -117,8 +107,6 @@ impl TerminalMcpAuth {
         self.login_with(server, &ui, &ReqwestOAuthHttp::new()).await
     }
 
-    /// The inline paste panel's flow: prompt for the ONE credential a pasteable
-    /// service collects (the masked field never renders the secret).
     async fn paste_inner(
         &self,
         server: &str,
@@ -195,11 +183,6 @@ impl TerminalMcpAuth {
         if let Some(error) = auth.drain_errors().pop() {
             return Err(anyhow!(error)).context("could not save the API key");
         }
-        // The skill gate follows this credential (unset
-        // `bundledSkills.websearch` resolves with the key), but the skill
-        // list resolves at session build — the same moment the key reaches
-        // the kernel — so the message carries the activation state like the
-        // MCP login flow's wording.
         Ok(format!(
             "Saved API key for {label}. Its skill activates in new sessions (/new)."
         ))
@@ -447,7 +430,6 @@ mod tests {
             "Connected fixture. Its skill activates in new sessions (/new)."
         );
 
-        // The credential persisted in the TS McpCredentials shape.
         let stored: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(agent_dir.join("auth.json")).expect("auth.json"),
         )?;
@@ -479,7 +461,6 @@ mod tests {
         std::fs::create_dir_all(&agent_dir)?;
         let hook = TerminalMcpAuth::new(dir.path().to_path_buf(), agent_dir.clone());
 
-        // The flow prompts (masked) for the key, then stores it.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let panel = pa_tui::auth_panel::AuthPanelHandle::new(tx);
         let flow = tokio::spawn({
@@ -504,15 +485,12 @@ mod tests {
             "Saved API key for Serper (web search). Its skill activates in new sessions (/new)."
         );
 
-        // The stored credential is the EXACT contract the websearch runtime
-        // reads: auth.json's `serper` slot, the `api_key` form.
         let stored: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(agent_dir.join("auth.json")).expect("auth.json"),
         )?;
         assert_eq!(stored["serper"]["type"], "api_key");
         assert_eq!(stored["serper"]["key"], "the-serper-key");
 
-        // An unknown credential keeps its wording.
         let error = hook
             .api_key_inner("nope", panel.clone())
             .await

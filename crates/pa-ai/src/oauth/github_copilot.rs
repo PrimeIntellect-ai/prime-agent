@@ -1,7 +1,3 @@
-//! The GitHub Copilot OAuth flow: the enterprise-domain prompt, the
-//! device-code flow (impersonation headers, `slow_down` backoff), the
-//! Copilot token exchange, the model-policy enabling, and the refresh.
-
 use std::time::Duration;
 
 use url::Url;
@@ -9,10 +5,7 @@ use url::Url;
 use super::provider_http::{ProviderHttp, ProviderHttpMethod, ProviderHttpRequest};
 use super::types::{OAuthLoginUi, OAuthPrompt};
 
-/// TS stores the id base64-encoded; the decoded value is the wire value.
 pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
-/// The client identity the flow and the generated catalog both send
-/// — keep both in sync by editing the catalog generator too.
 pub const COPILOT_CLIENT_USER_AGENT: &str = "GitHubCopilotChat/0.48.1";
 pub const COPILOT_CLIENT_HEADERS: [(&str, &str); 4] = [
     ("User-Agent", COPILOT_CLIENT_USER_AGENT),
@@ -22,34 +15,21 @@ pub const COPILOT_CLIENT_HEADERS: [(&str, &str); 4] = [
 ];
 const INITIAL_POLL_INTERVAL_MULTIPLIER: f64 = 1.2;
 const SLOW_DOWN_POLL_INTERVAL_MULTIPLIER: f64 = 1.4;
-/// The port's request bound; TS `fetch` carries no explicit timeout
-/// here.
 pub const DEFAULT_TOKEN_TIMEOUT_MS: u64 = 30_000;
-/// The refresh runs under the auth store's file lock, which a peer declares stale after 10 seconds;
-/// the request must fit inside that window.
 pub const REFRESH_TIMEOUT_MS: u64 = 8_000;
 const EXPIRY_SKEW_MS: i64 = 5 * 60 * 1000;
 const DEVICE_SCOPE: &str = "read:user";
-/// The cancel error the driving surface maps to the silent cancelled
-/// outcome.
 pub const LOGIN_CANCELLED: &str = "Login cancelled";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopilotCredentials {
-    /// The Copilot internal token (the API's bearer).
     pub access: String,
-    /// The GitHub OAuth access token (the refresh source).
     pub refresh: String,
-    /// Wall-clock epoch milliseconds.
     pub expires: i64,
-    /// The GitHub Enterprise domain the login ran against (`None`
-    /// for github.com).
     pub enterprise_url: Option<String>,
 }
 
-/// A URL or bare domain reduced to its hostname (`None` on an empty
-/// or unparseable input).
 pub fn normalize_domain(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -73,7 +53,6 @@ fn urls_for(domain: &str) -> DeviceUrls {
     }
 }
 
-// The three TS `getUrls` endpoints are all named `*_url`; renaming would drift from the port.
 #[allow(clippy::struct_field_names)]
 struct DeviceUrls {
     device_code_url: String,
@@ -81,8 +60,6 @@ struct DeviceUrls {
     copilot_token_url: String,
 }
 
-/// The API base URL the Copilot token carries (`proxy-ep` rewritten
-/// onto `api.`), if any.
 pub fn get_base_url_from_token(token: &str) -> Option<String> {
     let start = token.find("proxy-ep=")?;
     let rest = &token[start + "proxy-ep=".len()..];
@@ -96,8 +73,6 @@ pub fn get_base_url_from_token(token: &str) -> Option<String> {
     Some(format!("https://{api_host}"))
 }
 
-/// The token's carried endpoint wins, then the enterprise domain,
-/// then the individual default.
 pub fn get_github_copilot_base_url(token: Option<&str>, enterprise_domain: Option<&str>) -> String {
     if let Some(url) = token.and_then(get_base_url_from_token) {
         return url;
@@ -221,8 +196,6 @@ pub async fn refresh_github_copilot_token(
     })
 }
 
-/// Enable every catalog model's policy after login so the subscription models are usable; failures
-/// are ignored (the account may already carry some).
 async fn enable_all_github_copilot_models(
     http: &dyn ProviderHttp,
     token: &str,
@@ -291,7 +264,6 @@ async fn start_device_flow(http: &dyn ProviderHttp, domain: &str) -> Result<Devi
         )
         .await?;
     if !response.ok() {
-        // TS `fetchJson` throws the `status statusText: text` form.
         return Err(format!(
             "{} {}: {}",
             response.status,
@@ -361,7 +333,6 @@ async fn poll_for_github_access_token(
             return Err(LOGIN_CANCELLED.to_string());
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        // Backoff math: u64 ms -> f64 scaling -> u64 ms, capped by the u128 deadline remainder.
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
@@ -458,7 +429,6 @@ async fn poll_for_github_access_token(
     Err("Device flow timed out".to_string())
 }
 
-/// The cooperative cancel flag ends the wait mid-sleep.
 async fn cancel_aware_sleep(ui: &dyn OAuthLoginUi, total: Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + total;
     loop {
@@ -499,8 +469,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    /// Queued responses per url (popped in order), a static map, and a
-    /// catch-all default for the model-policy POSTs.
     struct ScriptedHttp {
         queued: Mutex<HashMap<String, VecDeque<ProviderHttpResponse>>>,
         fixed: HashMap<String, ProviderHttpResponse>,
@@ -668,8 +636,6 @@ mod tests {
         }
     }
 
-    /// The github.com happy flow (a fast poll: interval 0, pending
-    /// once, then the token).
     fn github_http() -> ScriptedHttp {
         ScriptedHttp::new()
             .queue(
@@ -735,7 +701,6 @@ mod tests {
         let (url, instructions) = ui.captured_auth();
         assert_eq!(url, "https://github.com/login/device");
         assert_eq!(instructions.as_deref(), Some("Enter code: ABCD-1234"));
-        // TS: expires = expires_at * 1000 - 5 minutes.
         assert_eq!(credentials.expires, 4_000_000_000_000 - EXPIRY_SKEW_MS);
         let policies = http.bodies_for("https://api.individual.githubcopilot.com/models/");
         let models = crate::models_generated::get_models("github-copilot");
@@ -819,7 +784,6 @@ mod tests {
                     r#"{"device_code":"dev-1","user_code":"CODE-1","verification_uri":"https://github.com/login/device","interval":0,"expires_in":900}"#,
                 )],
             )
-            // The poll never answers a token.
             .catch_all(ScriptedHttp::entry(
                 200,
                 r#"{"error":"authorization_pending"}"#,
@@ -833,8 +797,6 @@ mod tests {
                 async move { login_github_copilot(flow_http.as_ref(), flow_ui.as_ref()).await },
             )
         };
-        // Readiness-wait for the URL (bounded: a missing URL fails
-        // the test).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while ui.auth_url.lock().unwrap().is_none() {
             assert!(

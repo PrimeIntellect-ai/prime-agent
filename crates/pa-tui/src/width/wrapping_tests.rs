@@ -55,7 +55,6 @@ fn shared_wrap_matches_original_output_and_counts() {
     }
 }
 
-// Frozen pre-refactor renderer is the independent output oracle.
 fn reference_wrap_line(line: &Line, width: usize) -> Vec<Line> {
     if width == 0 {
         return vec![line.clone()];
@@ -64,7 +63,6 @@ fn reference_wrap_line(line: &Line, width: usize) -> Vec<Line> {
         return vec![line.clone()];
     }
 
-    // Tokenize: whitespace runs and non-whitespace runs (styles split too).
     let tokens = tokenize(line);
     let mut wrapped: Vec<Line> = Vec::new();
     let mut current: Line = Vec::new();
@@ -76,7 +74,6 @@ fn reference_wrap_line(line: &Line, width: usize) -> Vec<Line> {
             .iter()
             .all(|s| s.content.chars().all(is_whitespace_char));
         if token_width > width && !is_ws {
-            // Flush current line, then hard-break the token.
             if !current.is_empty() {
                 wrapped.push(std::mem::take(&mut current));
             }

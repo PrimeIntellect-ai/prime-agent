@@ -17,7 +17,7 @@ METRICS = ("DAU", "WAU", "MAU", "Tokens", "Runs", "Successful runs")
 
 
 class ReportError(ValueError):
-    """A safe diagnostic that contains no response values or credentials."""
+    pass
 
 
 def report_day(value="", now=None):
@@ -50,7 +50,6 @@ def build_query(day):
 
 
 def _safe_keys(mapping):
-    """Return bounded, identifier-only key names without ever logging values."""
     names = []
     for key in sorted(str(k) for k in mapping.keys())[:12]:
         cleaned = "".join(ch for ch in key if ch.isalnum() or ch in ("_", "-"))
@@ -59,7 +58,6 @@ def _safe_keys(mapping):
 
 
 def _describe_shape(value):
-    """Describe only JSON container types and key names, never response values."""
     if isinstance(value, dict):
         return f"dict(keys={_safe_keys(value)})"
     if isinstance(value, list):

@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! The cell wait budget backgrounds, never interrupts: a cell that outlives
-//! its budget returns early with the partial output and a detach marker, the
-//! cell keeps running, and its completion arrives through the background
-//! sink. The namespace survives and the turn continues.
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -21,9 +15,6 @@ use pa_core::session::manager::SessionManager;
 use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
 use serde_json::{json, Value};
 
-/// The kernel Python with prime-agent-runtime installed (the interpreter the
-/// TS product's kernel venv bootstraps). Skipped (with a note) on machines
-/// without a live install; `PA_CORE_KERNEL_PYTHON` points at an explicit one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -48,7 +39,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Scoped process-env overrides: applied on construction, restored on drop.
 struct EnvOverride {
     saved: Vec<(String, Option<String>)>,
 }
@@ -90,7 +80,6 @@ fn scripted_model() -> pa_agent::types::Model {
     .expect("faux loop model")
 }
 
-/// The `(details.status, text)` of the tool result for `call_id` in the session rows.
 fn tool_result(entries: &Value, call_id: &str) -> (String, String) {
     let message = entries
         .as_array()
@@ -116,23 +105,12 @@ fn tool_result(entries: &Value, call_id: &str) -> (String, String) {
 type Outcomes =
     std::sync::Arc<std::sync::Mutex<Vec<pa_core::kernel::shared::BackgroundCellOutcome>>>;
 
-/// The embedding `run_cells` wires: the daemon worker's own sinks, or the
-/// daemonless print host's (`prime-agent -p`) in-process notice lane.
 #[derive(Clone, Copy)]
 enum Embedding {
-    /// The daemon worker: `on_background_cell` admits completions through
-    /// the worker's notice seam; the session is daemon-backed.
     DaemonWorker,
-    /// The daemonless print host: no worker and no cell wake, but the
-    /// embedding's kernel-notice wake registers the in-process lane, so
-    /// the engine defaults the background-cell sink onto it (T-0328).
     DaemonlessPrint,
 }
 
-/// One live-kernel session that ran `calls` (one `python_repl` call per
-/// scripted turn) in a single prompt. The engine stays alive so backgrounded
-/// cells keep running; their outcomes land in `outcomes` (the worker lane)
-/// or fire `wake_fires` (the print lane).
 struct CellRun {
     _dir: tempfile::TempDir,
     _env: EnvOverride,
@@ -145,7 +123,6 @@ struct CellRun {
 }
 
 impl CellRun {
-    /// Wait (event-driven, bounded) for the print lane's wake to fire at least once.
     async fn wait_for_wake(&self, timeout: std::time::Duration) {
         tokio::time::timeout(timeout, async {
             loop {
@@ -162,13 +139,10 @@ impl CellRun {
         .expect("the backgrounded cell's completion never fired the print lane's wake");
     }
 
-    /// The session rows as JSON, re-read from the live engine so rows a
-    /// follow-up prompt admits are visible.
     async fn entries(&self) -> Value {
         serde_json::to_value(self.engine.session.entries().await).expect("entries json")
     }
 
-    /// Run one more prompt through the retained scripted provider.
     async fn prompt(&self, message: &str) {
         tokio::time::timeout(
             std::time::Duration::from_secs(240),
@@ -221,9 +195,6 @@ async fn run_cells(
     let sink = std::sync::Arc::clone(&outcomes);
     let wake_fires = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let wake_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    // The embedding's wiring: the worker brings its own completion sink; the
-    // print host brings only the kernel-notice wake (the engine defaults the
-    // background-cell sink onto that lane).
     let (daemonless, on_background_cell, bash_notice_wake) = match embedding {
         Embedding::DaemonWorker => {
             let worker_sink: pa_core::kernel::shared::BackgroundCellCallback =
@@ -315,7 +286,6 @@ async fn run_cells(
     }
 }
 
-/// Wait (bounded) for the one background-cell outcome.
 async fn background_outcome(outcomes: &Outcomes) -> pa_core::kernel::shared::BackgroundCellOutcome {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -349,8 +319,6 @@ async fn a_cell_past_its_wait_budget_auto_backgrounds_and_the_turn_continues() {
     )
     .await;
 
-    // The over-budget cell returns early: ok, with the partial output and the
-    // backgrounded note naming the cell; it is never an interrupt error.
     let (status, text) = tool_result(&run.entries, "call-2");
     assert_eq!(status, "ok", "{text}");
     assert!(text.contains("before"), "{text}");
@@ -358,13 +326,10 @@ async fn a_cell_past_its_wait_budget_auto_backgrounds_and_the_turn_continues() {
     assert!(!text.contains("interrupted after"), "{text}");
     assert!(!text.contains("<ipython_kernel_reset>"), "{text}");
 
-    // The turn continued and the namespace is intact.
     let (status, text) = tool_result(&run.entries, "call-3");
     assert_eq!(status, "ok", "{text}");
     assert!(text.contains("42"), "{text}");
 
-    // The cell kept running to completion in the background: the sink sees
-    // its full output and an ok status.
     let outcome = background_outcome(&run.outcomes).await;
     assert_eq!(
         outcome.reason,
@@ -377,9 +342,6 @@ async fn a_cell_past_its_wait_budget_auto_backgrounds_and_the_turn_continues() {
     assert!(outcome.result.stdout.contains("after"), "{outcome:?}");
 }
 
-/// A backgrounded cell waiting at an await point no longer locks the kernel:
-/// the next cell runs at once beside it, and the backgrounded cell's
-/// `[cell-done]` notice still carries its output tail.
 #[tokio::test]
 async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     let Some(kernel_python) = kernel_python() else {
@@ -405,8 +367,6 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     let (status, text) = tool_result(&run.entries, "call-3");
     assert_eq!(status, "ok", "{text}");
     assert!(text.contains("42"), "{text}");
-    // The turn ended while the backgrounded cell still awaited: call-3 never
-    // waited for it to settle.
     assert!(
         run.outcomes.lock().unwrap().is_empty(),
         "the backgrounded cell settled before the next cell ran"
@@ -425,13 +385,6 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     assert!(text.ends_with("before\nafter\n</harness_notice>"), "{text}");
 }
 
-/// T-0328: the daemonless print host (`prime-agent -p`) honors the cell
-/// wait budget. The budget used to arm only in daemon-backed sessions, so
-/// there a `python_repl(timeout: 2)` call on a 30-second cell held the
-/// whole turn for the cell's full duration (the Terminal-Bench run spun
-/// 840s on a 90s timeout). The print host's in-process notice lane is a
-/// completion lane, so the budget arms there too: the call returns at its
-/// budget with the auto-background note while the cell keeps running.
 #[tokio::test]
 async fn a_daemonless_print_session_honors_the_cell_wait_budget() {
     let Some(kernel_python) = kernel_python() else {
@@ -451,8 +404,6 @@ print('CELL_END_MARK')", "timeout": 2 }),
     )
     .await;
 
-    // The call settled at its ~2s budget, never the cell's 30s end: the
-    // whole prompt (kernel boot included) finishes far short of the sleep.
     let (status, text) = tool_result(&run.entries, "call-1");
     assert_eq!(status, "ok", "{text}");
     assert!(text.contains("before"), "{text}");
@@ -470,15 +421,9 @@ print('CELL_END_MARK')", "timeout": 2 }),
         "detached cell must keep has_background_cells() true until completion settles"
     );
 
-    // The detached cell's completion rides the in-process lane: its wake
-    // fires when the cell settles (bounded by the 30s sleep).
     run.wait_for_wake(std::time::Duration::from_secs(40)).await;
 }
 
-/// The print lane delivers an auto-backgrounded cell's completion: the wake
-/// the embedding supplies fires when the cell settles, and the steered
-/// `[cell-done]` row admits on the next prompt (a short sleep keeps this
-/// lane check quick; the budget-return itself is covered above).
 #[tokio::test]
 async fn a_daemonless_print_session_delivers_the_backgrounded_cell_completion() {
     let Some(kernel_python) = kernel_python() else {
@@ -506,9 +451,7 @@ print('lane-after')", "timeout": 1 }),
         "detached cell must keep has_background_cells() true while sleeping"
     );
 
-    // The completion (3s, past the prompt's end) fires the lane's wake...
     run.wait_for_wake(std::time::Duration::from_secs(15)).await;
-    // ...and its [cell-done] row admits on the next prompt.
     run.provider.push_text_turn("collect the notice");
     run.prompt("collect the notice").await;
     assert!(
@@ -521,7 +464,6 @@ print('lane-after')", "timeout": 1 }),
     assert!(text.contains("lane-after"), "{text}");
 }
 
-/// The text blocks of one `python_repl` call, joined.
 async fn repl_call(tool: &pa_core::ToolDefinition, args: Value) -> anyhow::Result<String> {
     let result = (tool.execute)("call", args, None, None).await?;
     Ok(result
@@ -535,7 +477,6 @@ async fn repl_call(tool: &pa_core::ToolDefinition, args: Value) -> anyhow::Resul
         .join("\n"))
 }
 
-/// The next background-cell completion, bounded.
 async fn next_outcome(
     outcomes: &mut tokio::sync::mpsc::UnboundedReceiver<
         pa_core::kernel::shared::BackgroundCellOutcome,
@@ -547,7 +488,6 @@ async fn next_outcome(
         .expect("the provisioner is alive")
 }
 
-/// The cell id an auto-background note names.
 fn backgrounded_cell(text: &str) -> String {
     text.split("auto-backgrounded (cell ")
         .nth(1)
@@ -636,10 +576,6 @@ async fn detached_cell_media_reaches_the_provider_boundary() {
     assert_eq!(serde_json::to_value(user.content).unwrap(), expected);
 }
 
-/// `stop_cell` stops only the named backgrounded cell and runs the call's
-/// code once the stop settled: a blocking cell stops on its interrupt while
-/// an awaiting cell beside it keeps running, and a cell that ignores the
-/// interrupt restarts the kernel before the code runs.
 #[tokio::test]
 async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
     use pa_core::kernel::provisioner::{
@@ -695,8 +631,6 @@ async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
     .await
     .unwrap();
     assert_eq!(text.trim_end(), format!("Stopped cell '{blocker}'.\n42"));
-    // The awaiting cell cannot settle before the release below, so the first
-    // completion is the stopped cell's.
     let stopped = next_outcome(&mut outcome_rx).await;
     assert_eq!(stopped.cell_id, blocker);
     assert_eq!(

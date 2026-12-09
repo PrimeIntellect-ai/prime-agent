@@ -1,8 +1,3 @@
-//! The bedrock default transport: h2c prior-knowledge HTTP/2 over cleartext, mirroring the TS
-//! bedrock client's `NodeHttp2Handler` (isolated session per request, no transport retries or
-//! timeout); failure texts are pinned by the provider-error probe and classify via
-//! `utils_inner::h2_classify`.
-
 use std::future::Future;
 
 use bytes::Bytes;
@@ -13,15 +8,10 @@ use crate::utils_inner::stream_failure::{
     ConnectionErrorKind, ConnectionErrorProfile, H2Failure, ProviderConnectionError, ProviderError,
 };
 
-/// The bedrock wire transport, mirroring the TS request-handler selection: `NodeHttp2Handler` by
-/// default; `NodeHttpHandler` (http1) for `AWS_BEDROCK_FORCE_HTTP1=1` or a proxy environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BedrockTransport {
-    /// The node http1 handler (`AWS_BEDROCK_FORCE_HTTP1=1`, proxy env).
     Http1Handler,
-    /// h2c prior-knowledge HTTP/2 (cleartext endpoints; TS default).
     H2Cleartext,
-    /// HTTP/2 preferred over TLS ALPN (https endpoints; TS default).
     H2TlsAlpn,
 }
 
@@ -41,18 +31,14 @@ pub(crate) fn select_transport(
 }
 
 pub(crate) struct H2RequestOptions {
-    /// The full request URL (scheme + authority + path).
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub signal: Option<CancellationToken>,
     pub timeout_ms: Option<u64>,
-    /// The AWS http2 connection-error profile for the failures.
     pub connection: ConnectionErrorProfile,
 }
 
-/// An opened http2 response: status, headers, and the body stream. Mirrors
-/// `utils_inner::http::HttpResponse` for the bedrock read loop.
 pub(crate) struct H2Response {
     pub status: u16,
     pub headers: std::collections::HashMap<String, String>,
@@ -63,7 +49,6 @@ pub(crate) struct H2Response {
 }
 
 impl H2Response {
-    /// Read the next raw byte chunk from the body (None at end of stream).
     pub(crate) async fn next_bytes(&mut self) -> Result<Option<Vec<u8>>, ProviderError> {
         if self
             .signal
@@ -94,7 +79,6 @@ impl H2Response {
         }
     }
 
-    /// Read the entire body as text (for error responses).
     pub(crate) async fn read_all_text(&mut self) -> Result<String, ProviderError> {
         let mut out = String::new();
         while let Some(chunk) = self.next_bytes().await? {
@@ -103,7 +87,6 @@ impl H2Response {
         Ok(out)
     }
 
-    /// Classify a mid-body h2 failure into the TS transport's failure texts.
     fn body_error(&self, error: &h2::Error) -> ProviderError {
         // A peer GOAWAY does not fail streams at or below its last-stream-id; the stream only dies
         // when the socket then closes — and a reset can clobber the h2 crate's pending GOAWAY error
@@ -117,7 +100,6 @@ impl H2Response {
     }
 }
 
-/// Race a phase against the abort signal.
 async fn select_cancel(
     future: impl Future<Output = Result<H2Response, ProviderError>>,
     signal: Option<CancellationToken>,
@@ -133,8 +115,6 @@ async fn select_cancel(
     }
 }
 
-/// A pre-response transport failure: the h2 failure detail, no deserialization hint (the AWS SDK
-/// has no response to deserialize yet).
 fn h2_request_error(error: &h2::Error, connection: &ConnectionErrorProfile) -> ProviderError {
     ProviderError::Connection(ProviderConnectionError {
         kind: ConnectionErrorKind::H2Request(classify_h2_error(error)),
@@ -143,8 +123,6 @@ fn h2_request_error(error: &h2::Error, connection: &ConnectionErrorProfile) -> P
     })
 }
 
-/// A TCP connect failure: refused connects surface the TS stream-cancel text with the node-style
-/// cause embedded; others the bare text.
 fn connect_error(error: &std::io::Error, connection: &ConnectionErrorProfile) -> ProviderError {
     let kind = if error.kind() == std::io::ErrorKind::ConnectionRefused {
         ConnectionErrorKind::Connect
@@ -158,7 +136,6 @@ fn connect_error(error: &std::io::Error, connection: &ConnectionErrorProfile) ->
     })
 }
 
-/// The transport-timeout error, matching the reqwest path's shape.
 fn timeout_error(connection: &ConnectionErrorProfile, timeout_ms: u64) -> ProviderError {
     ProviderError::Connection(ProviderConnectionError {
         kind: ConnectionErrorKind::Timeout,
@@ -167,8 +144,6 @@ fn timeout_error(connection: &ConnectionErrorProfile, timeout_ms: u64) -> Provid
     })
 }
 
-/// Issue one h2c prior-knowledge request: connect, handshake, send the request, and resolve once
-/// the response HEADERS arrive. The body is read through the returned [`H2Response`].
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn send_h2(options: H2RequestOptions) -> Result<H2Response, ProviderError> {
@@ -206,7 +181,6 @@ pub(crate) async fn send_h2(options: H2RequestOptions) -> Result<H2Response, Pro
         let port = url.port_or_known_default().unwrap_or(80);
         let authority = format!("{connect_host}:{port}");
 
-        // Connect: one connection per request, like the TS isolated event-stream sessions.
         let tcp = tokio::net::TcpStream::connect(&authority)
             .await
             .map_err(|error| connect_error(&error, &connection))?;
@@ -221,8 +195,6 @@ pub(crate) async fn send_h2(options: H2RequestOptions) -> Result<H2Response, Pro
         let (mut send_request, connection_drive) = h2::client::handshake(io)
             .await
             .map_err(|error| h2_request_error(&error, &connection))?;
-        // Drive the protocol: nothing progresses unless the connection task is polled; it ends when
-        // both request handles drop (the abort and error paths reset the stream on release).
         tokio::spawn(async move {
             let _ = connection_drive.await;
         });
@@ -296,7 +268,6 @@ mod tests {
 
     #[test]
     fn transport_selection_matches_ts() {
-        // Default: http2 (cleartext h2c / TLS ALPN).
         assert_eq!(
             select_transport("http", false, false),
             BedrockTransport::H2Cleartext
@@ -305,7 +276,6 @@ mod tests {
             select_transport("https", false, false),
             BedrockTransport::H2TlsAlpn
         );
-        // FORCE_HTTP1 and the proxy environment select the http1 handler.
         assert_eq!(
             select_transport("http", true, false),
             BedrockTransport::Http1Handler
@@ -317,8 +287,6 @@ mod tests {
     }
 }
 
-/// Raw-socket h2 mock for the transport tests: one connection, one scripted response. Frames are
-/// written/parsed by hand (the probe drives the TS binary through the same wire sequences).
 #[cfg(test)]
 mod h2_wire_tests {
     use super::*;
@@ -338,7 +306,6 @@ mod h2_wire_tests {
         out
     }
 
-    /// HPACK: indexed `:status` 200 (0x88) + literal content-type (name 31).
     fn response_headers() -> Vec<u8> {
         let content_type = b"application/vnd.amazon.eventstream";
         // HPACK literal lengths are u8; the fixed test content-type is 33 bytes.
@@ -349,11 +316,8 @@ mod h2_wire_tests {
     }
 
     enum MockAction {
-        /// Respond 200 + partial eventstream bytes, then `RST_STREAM`.
         RstStream,
-        /// Respond 200 + partial bytes, then `GOAWAY(PROTOCOL_ERROR)`, then close.
         GoAway,
-        /// Respond 200 + partial bytes, then close the socket (FIN).
         Close,
     }
 
@@ -361,7 +325,6 @@ mod h2_wire_tests {
         let mut preface = vec![0u8; PREFACE.len()];
         socket.read_exact(&mut preface).await.unwrap();
         assert_eq!(&preface[..], PREFACE);
-        // drain frames until the request HEADERS arrive (END_HEADERS)
         loop {
             let mut header = [0u8; 9];
             socket.read_exact(&mut header).await.unwrap();
@@ -416,7 +379,6 @@ mod h2_wire_tests {
             socket.shutdown().await.ok();
             socket.shutdown().await.ok();
             let _ = socket.flush().await;
-            // hold the socket a moment so the failure reaches the client
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
         let addr = addr.port();
@@ -444,7 +406,6 @@ mod h2_wire_tests {
         );
         let mut response = send_h2(options(url)).await.unwrap();
         assert_eq!(response.status, 200);
-        // First chunk: the partial eventstream bytes.
         assert!(matches!(response.next_bytes().await, Ok(Some(_))));
         match response.next_bytes().await {
             Ok(None) => panic!("mid-stream failure did not surface"),
@@ -468,26 +429,20 @@ mod h2_wire_tests {
         }
     }
 
-    /// An HTTP/1.1 answer at a prior-knowledge h2 endpoint: the pre-response protocol error, no
-    /// deserialization hint.
     #[tokio::test]
     async fn http1_answer_is_protocol_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr_http1 = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            // The shared frame-draining helper (its settings ACK is harmless: the answer below
-            // still fails the h2 parse).
             read_client_preface(&mut socket).await;
             socket
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\n{}")
                 .await
                 .unwrap();
             socket.shutdown().await.ok();
-            // The readiness event is the client's EOF, not elapsed time: the read consumes the
             // request DATA (a close over unread data resets, and Windows would discard the queued
             // answer on the reset) and holds the socket until the client - which closes once the
-            // parse fails - has the answer.
             let mut rest = Vec::new();
             let _ = socket.read_to_end(&mut rest).await;
         });

@@ -1,16 +1,9 @@
-//! Real-provider stream adapter: pa-ai completion streaming bridged into
-//! the pa-agent loop's `StreamFn`/`ModelStream`, crossing the crate
-//! boundary by wire-shape (JSON) round-trip; shared by pa-cli and
-//! pa-daemon.
-
 use std::sync::Arc;
 
 use pa_agent::stream::{LlmContext, ModelStream, StreamFn, StreamRequestOptions};
 use pa_agent::types::{Model as AgentModel, ThinkingLevel};
 use pa_types::ai::Model;
 
-/// Wire-shape conversion at the pa-agent/pa-ai boundary: both sides
-/// serialize to the same camelCase wire shapes.
 pub fn json_round_trip<T, U>(value: &T) -> Option<U>
 where
     T: serde::Serialize,
@@ -21,7 +14,6 @@ where
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
-/// Thinking-level mapping across the two crates.
 #[must_use]
 pub fn map_thinking_level(level: pa_types::ai::ModelThinkingLevel) -> ThinkingLevel {
     match level {
@@ -35,8 +27,6 @@ pub fn map_thinking_level(level: pa_types::ai::ModelThinkingLevel) -> ThinkingLe
     }
 }
 
-/// The inverse of [`map_thinking_level`]: the pa-types view of the agent
-/// state's thinking level.
 #[must_use]
 pub fn model_thinking_level(level: ThinkingLevel) -> pa_types::ai::ModelThinkingLevel {
     match level {
@@ -50,8 +40,6 @@ pub fn model_thinking_level(level: ThinkingLevel) -> pa_types::ai::ModelThinking
     }
 }
 
-/// Adapt the loop-level payload hook to the pa-ai hook shape. A failed
-/// round-trip keeps the payload unchanged — hooks never fail the request.
 fn agent_payload_hook_to_ai(hook: pa_agent::stream::OnPayloadHook) -> pa_ai::types::OnPayloadHook {
     std::sync::Arc::new(move |payload: serde_json::Value, model: &Model| {
         match json_round_trip::<_, pa_agent::types::Model>(model) {
@@ -61,8 +49,6 @@ fn agent_payload_hook_to_ai(hook: pa_agent::stream::OnPayloadHook) -> pa_ai::typ
     })
 }
 
-/// Adapt the loop-level response hook to the pa-ai hook shape; a failed
-/// round-trip drops the hook call (advisory, never fatal).
 fn agent_response_hook_to_ai(
     hook: pa_agent::stream::OnResponseHook,
 ) -> pa_ai::types::OnResponseHook {
@@ -79,21 +65,14 @@ fn agent_response_hook_to_ai(
     )
 }
 
-/// The mutable provider target a live session's stream reads per call
-/// (daemon `set_model` and the failover switch swap it).
 #[derive(Debug, Clone)]
 pub struct ProviderTarget {
     pub api_key: Option<String>,
     pub model: Model,
     pub service_tier: Option<pa_types::ai::ServiceTier>,
-    /// The auth-resolved provider-request headers: a live `set_model` carries
-    /// them through to the stream like the build-time resolution does.
     pub headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
-/// A real pa-ai stream adapter reading its target from a shared slot the host can swap live
-/// (`set_model`, failover); `None` only before the host sets the build-time target.
-///
 /// # Panics
 ///
 /// Panics at stream time if the provider target lock is poisoned, or if the
@@ -249,10 +228,6 @@ pub fn switchable_stream_fn_with_live_auth(
     )
 }
 
-/// Stream one completion against `model` with `api_key` and the auth-resolved
-/// request `headers`: the per-request tail the switchable seams and the CLI's
-/// route-authoritative variant share.
-///
 /// # Errors
 ///
 /// Returns the provider stream's error when the request fails (the
@@ -276,8 +251,6 @@ pub fn stream_once(
     )
 }
 
-/// Build a downgrade callback that strips `ModelInput::Image` from `target`
-/// when the live slot still points at `(model.provider, model.id)`.
 #[must_use]
 pub fn image_downgrade_hook(
     target: &Arc<std::sync::RwLock<Option<ProviderTarget>>>,
@@ -302,9 +275,6 @@ pub fn image_downgrade_hook(
     })
 }
 
-/// Like [`stream_once`], invoking `on_image_downgrade` if an upstream
-/// unsupported-multimodal rejection falls back once to text-only placeholders.
-///
 /// # Errors
 ///
 /// Returns the provider stream's error when the request fails.
@@ -328,8 +298,6 @@ pub fn stream_once_with_image_downgrade_hook(
         messages,
         tools: Some(tools),
     };
-    // The turn's abort signal reaches the transport: the in-flight request races this
-    // token; the loop's abort paths fire it through [`ModelStream::close`] or the drop.
     let cancel = tokio_util::sync::CancellationToken::new();
     let stream_options = pa_ai::types::SimpleStreamOptions {
         base: pa_ai::types::StreamOptions {
@@ -337,21 +305,12 @@ pub fn stream_once_with_image_downgrade_hook(
             max_tokens: options.max_tokens,
             signal: Some(cancel.clone()),
             api_key,
-            // A request that pins its transport (side questions ride SSE so they stay off the
-            // session's Codex socket and its continuation) carries it through.
             transport: options.transport.as_ref().and_then(json_round_trip),
             service_tier,
             cache_retention: None,
             session_id: options.session_id.clone(),
-            // The loop-level request hooks cross the crate boundary here: the payload
-            // hook may replace the wire payload, the response hook observes headers.
             on_payload: options.on_payload.map(agent_payload_hook_to_ai),
             on_response: options.on_response.map(agent_response_hook_to_ai),
-            // StreamOptions carries a plain map; the target's ordered
-            // (BTreeMap) resolution converts here, with the request's own
-            // headers (the semantic request id) merged over it — TS
-            // providers' `mergeHeaders(..., optionsHeaders)` order, the
-            // options win.
             headers: {
                 let mut merged = headers;
                 if let Some(request_headers) = options.headers.clone() {
@@ -374,7 +333,6 @@ pub fn stream_once_with_image_downgrade_hook(
         on_image_downgrade,
     )
     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    // Pump pa-ai events into the loop's event stream, verbatim.
     let (handle, consumer) = pa_agent::stream::event_stream();
     let forwarder = tokio::spawn(async move {
         let mut stream = stream;
@@ -390,13 +348,10 @@ pub fn stream_once_with_image_downgrade_hook(
             handle.end(None);
         }
     });
-    // Keep the pump task alive as long as the stream lives.
     let (forwarder, consumer) = (forwarder, consumer);
     Ok(consumer_pump(forwarder, consumer, cancel))
 }
 
-/// A stream adapter pinned to one target (headless runtimes resolve
-/// their model once, so the slot never changes).
 #[must_use]
 pub fn real_stream_fn(api_key: Option<String>, model: Model) -> StreamFn {
     switchable_stream_fn(Arc::new(std::sync::RwLock::new(Some(ProviderTarget {
@@ -407,9 +362,6 @@ pub fn real_stream_fn(api_key: Option<String>, model: Model) -> StreamFn {
     }))))
 }
 
-/// Convert one pa-ai stream event into the pa-agent loop's event enum.
-/// Payloads cross the boundary by wire-shape (JSON) round-trip.
-///
 /// # Panics
 ///
 /// Panics when an assistant message cannot round-trip across the two
@@ -514,7 +466,6 @@ pub fn convert_stream_event(
     })
 }
 
-/// Wrap the consumer so the pump task is aborted when the stream drops.
 fn consumer_pump(
     forwarder: tokio::task::JoinHandle<()>,
     consumer: pa_agent::stream::AssistantMessageEventStream,
@@ -527,8 +478,6 @@ fn consumer_pump(
     })
 }
 
-/// A `ModelStream` whose lifetime keeps the pa-ai pump task alive and owns
-/// the fetch's cancellation token (the transport half of the turn-abort).
 struct PumpedStream {
     _forwarder: tokio::task::JoinHandle<()>,
     stream: pa_agent::stream::AssistantMessageEventStream,
@@ -537,8 +486,6 @@ struct PumpedStream {
 
 impl Drop for PumpedStream {
     fn drop(&mut self) {
-        // The in-flight fetch cancels instead of running to completion
-        // detached (TS: the fetch dies with its iterator).
         self.cancel.cancel();
     }
 }
@@ -556,8 +503,6 @@ impl ModelStream for PumpedStream {
         self.stream.result()
     }
 
-    /// Close/cancel: the in-flight fetch cancels immediately. Idempotent
-    /// — the token's cancelled state is sticky.
     fn close(&mut self) {
         self.cancel.cancel();
     }
@@ -565,10 +510,6 @@ impl ModelStream for PumpedStream {
 
 #[cfg(test)]
 mod tests {
-    //! Regression guard for the pa-agent -> pa-ai message boundary: `UserPart`
-    //! must stay `type`-tagged like the TS wire format; an untagged variant
-    //! silently dropped every `AgentPromptInput::Text` prompt, leaving the
-    //! provider with a system prompt only.
 
     use super::*;
     use crate::models::ResolvedRequestAuth;
@@ -1490,9 +1431,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: provider signatures must survive the round-trip. pa-agent has no
-    /// catch-all field, so a key-casing mismatch silently dropped them — a Rust-written
-    /// session lost the signature TS-written ones carry.
     #[test]
     fn provider_signatures_round_trip_both_directions() {
         let thinking = pa_types::ai::ThinkingContent {
@@ -1507,15 +1445,12 @@ mod tests {
             Some("sig-1"),
             "the TS wire key is camelCase: {wire}"
         );
-        // pa-ai stream output -> the pa-agent loop's message form.
         let agent_thinking: pa_agent::types::ThinkingContent =
             serde_json::from_value(wire).unwrap();
         assert_eq!(agent_thinking.thinking_signature.as_deref(), Some("sig-1"));
-        // The loop's message -> the provider-facing pa-ai form again.
         let back: pa_types::ai::ThinkingContent =
             serde_json::from_value(serde_json::to_value(&agent_thinking).unwrap()).unwrap();
         assert_eq!(back.thinking_signature.as_deref(), Some("sig-1"));
-        // The tool-call thought signature (Google) rides the same boundary.
         let tool_call = pa_types::ai::ToolCall {
             id: "toolu_1".into(),
             name: "bash".into(),
@@ -1533,8 +1468,6 @@ mod tests {
         assert_eq!(agent_tool_call.thought_signature.as_deref(), Some("sig-2"));
     }
 
-    /// A delayed faux response holds the request mid-wait; `ModelStream::close` cancels the fetch
-    /// NOW, so the stream settles on the aborted message instead of waiting out the hold.
     #[tokio::test]
     async fn closing_the_stream_cancels_a_held_fetch_immediately() {
         let registration =
@@ -1564,7 +1497,6 @@ mod tests {
         )
         .await
         .expect("stream start");
-        // Abort the turn mid-wait.
         stream.close();
         let settled = tokio::time::timeout(std::time::Duration::from_secs(5), stream.result())
             .await
@@ -1575,8 +1507,6 @@ mod tests {
             settled.error_message.as_deref(),
             Some("Request was aborted")
         );
-        // No usage on a mid-wait abort (TS `EMPTY_USAGE`: no partial
-        // message ever streamed).
         let usage = settled.usage;
         assert_eq!(usage.total_tokens, 0);
         assert_eq!(usage.input, 0);

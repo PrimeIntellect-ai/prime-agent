@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Real-daemon #3558 check: clear_queue empties the receiver and bounces agent messages to their sender.
-
-Journal recovery is covered by the separate Rust
-clear_queue_bounces_recovered_agent_messages_to_their_senders regression.
-All processes, sockets, provider requests and session state belong to this fixture.
-"""
 import argparse
 import http.server
 import json
@@ -118,11 +112,6 @@ def run_case(binary, root, long_name, observed):
             'models': [{'id': 'parity-1', 'name': 'Parity 1', 'reasoning': False,
                         'contextWindow': 128000, 'maxTokens': 4096}]}}}
         (root / 'agent/models.json').write_text(json.dumps(models))
-        # The bounce path is a direct-route behavior: with the agent inbox
-        # enabled (the default) a delivered message lands in the durable
-        # inbox and the queued row is a short notice without the
-        # agent-message marker, so a clearance cannot bounce it. Pin the
-        # route under test explicitly.
         (root / 'agent/settings.json').write_text(json.dumps({'prewarmPythonKernel': False,
             'defaultProvider': 'parity-local', 'defaultModel': 'parity-1',
             'agentInbox': {'enabled': False},
@@ -183,8 +172,6 @@ def run_case(binary, root, long_name, observed):
             observed['provider_request_count'] = len(provider.requests)
             observed['wire'] = [client.wire for client in clients]
         finally:
-            # The supervisor owns detached workers. Ask it to shut those down
-            # before ending its process group or removing their state tree.
             provider.release.set()
             if process and process.poll() is None and clients:
                 try:

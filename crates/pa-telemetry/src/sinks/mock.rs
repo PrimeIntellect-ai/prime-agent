@@ -1,5 +1,3 @@
-//! Test fixture sink: records every batch for inspection.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -7,15 +5,12 @@ use std::sync::Mutex;
 use crate::event::TelemetryEvent;
 use crate::sink::{SinkOutcome, TelemetrySink};
 
-/// A batch as delivered to a sink.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedBatch {
     pub install_id: String,
     pub events: Vec<TelemetryEvent>,
 }
 
-/// Records all batches in memory for unit tests here and downstream;
-/// `failing()` flips the outcome to exercise the client's drop policy.
 #[derive(Debug, Default)]
 pub struct MockSink {
     batches: Mutex<Vec<RecordedBatch>>,
@@ -28,7 +23,6 @@ impl MockSink {
         Self::default()
     }
 
-    /// Report every batch as dropped (failure-injection for drop-policy tests).
     #[must_use]
     pub fn failing() -> Self {
         Self {
@@ -46,7 +40,6 @@ impl MockSink {
         self.batches.lock().expect("mock sink poisoned").clone()
     }
 
-    /// All recorded events across batches, in order.
     pub fn events(&self) -> Vec<TelemetryEvent> {
         self.batches()
             .into_iter()
@@ -54,7 +47,6 @@ impl MockSink {
             .collect()
     }
 
-    /// Recorded event names, in order.
     pub fn event_names(&self) -> Vec<String> {
         self.events().into_iter().map(|event| event.name).collect()
     }

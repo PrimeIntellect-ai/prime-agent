@@ -1,25 +1,3 @@
-//! Session telemetry: the agent-event state machine behind the session
-//! events `agent started`, `agent run completed` (one per user turn, every
-//! per-call fact folded into it as aggregates), and `agent session ended`
-//! (with the per-session counters); the TUI client reports `agent command
-//! used`. Behavioral port of the TS `installAgentTelemetry` subscriber
-//! (`packages/coding-agent/src/core/telemetry.ts`) plus the #2117 v2
-//! enrichment.
-//!
-//! Divergence from the TS state machine, documented: the TS subscriber tracks
-//! `turnActionActive` because the TS session loop can span several agent runs
-//! inside one queued turn action. The Rust loop pairs every `AgentStart` with
-//! exactly one `AgentEnd` per admitted run, so one run == one
-//! `AgentStart..AgentEnd` window and no turn-action tracking is needed.
-//! A retried turn re-enters the loop, so each retry attempt is its own
-//! window: the failed window reports the error occurrence, the retry
-//! window reports the recovery.
-//!
-//! Privacy contract: this module emits counter/duration/category facts only —
-//! never prompt text, model output, tool arguments or results. Failed
-//! model calls classify through [`super::error_classify`]: only fixed
-//! diagnostics and reviewed fixed strings ride events.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -54,23 +32,12 @@ mod tests;
 
 pub const EXECUTION_MODE_UNKNOWN: &str = "unknown";
 
-/// Telemetry wiring supplied by the composition root (`SessionEngineConfig`).
-/// `None` telemetry (opt-out) installs nothing.
-/// A session's live opt-out switch: the enabled answer the recording
-/// The recording seams ask the switch at turn boundaries (run and turn
-/// starts) and cache the answer for the events in between: a mid-turn
-/// opt-out is observed at the next boundary, and the client's flush
-/// drops everything queued while the switch is off.
 #[derive(Clone)]
 pub struct RecordingSwitch {
-    /// Env-then-settings resolution, asked live at the turn boundaries:
-    /// false means telemetry is off right now.
     pub enabled: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl RecordingSwitch {
-    /// A plain switch for the seams: recording gates live on `enabled`
-    /// at the turn boundaries.
     #[must_use]
     pub fn test(enabled: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         Self { enabled }
@@ -78,34 +45,22 @@ impl RecordingSwitch {
 }
 
 pub struct TelemetryWiring {
-    /// The shared client (base properties are stamped here, per event).
     pub client: TelemetryClient,
     pub execution_mode: Option<String>,
-    /// Injectable clock (millis since epoch); defaults to system time.
     pub now: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
-    /// The live opt-out switch the recording seams consult at the turn
-    /// boundaries: while it answers false there, the run state machine
-    /// severs and nothing records until the next boundary, and the
-    /// client drops captures queued while the switch is off. `None` is
-    /// always on (tests and one-shot paths).
     pub telemetry_enabled: Option<RecordingSwitch>,
 }
 
-/// Installed session telemetry: the subscription plus the state the live
-/// agent events feed; finalizes the session on `end()`.
 pub struct SessionTelemetry {
     client: TelemetryClient,
     state: Arc<Mutex<TelemetryState>>,
     execution_mode: String,
     counters: Arc<SessionCounters>,
-    /// `end()` runs exactly once (session close and later kill/shutdown
-    /// paths may both reach it; only the first emits the ended event).
     ended: std::sync::atomic::AtomicBool,
     _subscription: Option<Subscription>,
 }
 
 impl SessionTelemetry {
-    /// A handle with no live subscription, for tests driving the state machine directly.
     #[cfg(test)]
     pub(crate) fn detached(
         client: TelemetryClient,
@@ -123,28 +78,17 @@ impl SessionTelemetry {
     }
 }
 
-/// Everything the subscriber accumulates. One mutex: the agent delivers events
-/// serially, but the tracker is also fed from compaction call sites outside
-/// the event stream.
 pub(crate) struct TelemetryState {
     session_id: String,
     started_at: u64,
     totals: SessionTotals,
     active_run: Option<ActiveRun>,
     tool_starts: HashMap<String, u64>,
-    /// The live opt-out switch from the wiring: asked at the turn
-    /// boundaries, never per event.
     telemetry_enabled: Option<RecordingSwitch>,
-    /// The cached switch answer from the last turn boundary. Recording
-    /// on any other event consults only this flag, so a streaming delta
-    /// never re-reads and re-parses the settings file.
     recording: bool,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-/// Is recording on right now? `None` (tests, one-shot paths) is always
-/// on; a set switch answers live. Called from under the state lock, so
-/// the switch itself must never lock the telemetry state.
 fn recording_on(state: &TelemetryState) -> bool {
     state
         .telemetry_enabled
@@ -152,21 +96,11 @@ fn recording_on(state: &TelemetryState) -> bool {
         .is_none_or(|telemetry_switch| (telemetry_switch.enabled)())
 }
 
-/// While telemetry is off, the active run (if any) is severed: dropped
-/// without emitting, together with its in-flight tables. The switch is
-/// asked at the turn boundaries, so a run that spans an opt-out never
-/// completes after the boundary that observes the off period — neither
-/// its facts nor the off window's timing ride a later event.
 fn sever_off_period_run(state: &mut TelemetryState) {
     state.active_run = None;
     state.tool_starts.clear();
 }
 
-/// One turn boundary (a run or turn start): ask the live switch, cache
-/// the answer for the events until the next boundary, and cut the run
-/// when the switch says off. Between boundaries nothing re-reads the
-/// settings file — the client's flush drops everything queued while the
-/// switch is off, which covers a mid-turn opt-out.
 fn observe_turn_boundary(state: &mut TelemetryState) {
     state.recording = recording_on(state);
     if !state.recording {
@@ -220,16 +154,10 @@ impl UsageTotals {
     }
 }
 
-// The run's independent lifecycle flags (ended, retry pending, trigger
-// pending, usage complete); an enum would not change the flow.
 #[allow(clippy::struct_excessive_bools)]
 struct ActiveRun {
     started_at: u64,
-    /// `AgentEnd` fired but not finalized yet: the post-run compaction drain
-    /// still counts into it (finalizes at the next `AgentStart` or session end).
     ended: bool,
-    /// Wall time of `AgentEnd`: the run's duration freezes here; deferring
-    /// the finalize must not stretch it across the idle gap.
     ended_at: Option<u64>,
     first_turn_started_at: Option<u64>,
     first_model_event_ms: Option<u64>,
@@ -247,52 +175,27 @@ struct ActiveRun {
     failover_count: u64,
     usage: UsageTotals,
     last_assistant: Option<AssistantMessage>,
-    /// An auto-retry (or provider failover) started after this run's
-    /// failed attempt: the retried attempt's `AgentStart` continues this
-    /// run instead of starting a new one (TS: one run per turn, retries
-    /// counted in `retry_count`).
     retry_pending: bool,
-    // v2 (#2117) per-run tracking:
-    /// The run's uuid.
     run_id: String,
-    /// 1-based ordinal of this run in the session.
     run_index: u64,
-    /// The trigger is still undecided: a prompt-run emits its user
-    /// `MessageStart` right after `AgentStart`; a continuation-run goes
-    /// straight to model events.
     trigger_pending: bool,
     trigger: RunTrigger,
     first_reasoning_ms: Option<u64>,
     run_to_first_text_ms: Option<u64>,
-    /// Sum of tool execution durations (the `tool` timing stage).
     tool_duration_ms: u64,
-    /// Sum of auto-retry delays (the `retry_wait` timing stage).
     retry_wait_ms: u64,
-    /// The largest gap between consecutive model stream events.
     max_stream_gap_ms: Option<u64>,
     last_stream_event_at: Option<u64>,
     successful_model_call_count: u64,
-    /// False once a model call ended in an error (#2117: pending or
-    /// failed calls make usage incomplete).
     usage_complete: bool,
-    /// Summed usage cost in USD (estimated; null when incomplete or
-    /// pricing was unknown - the conservative direction).
     cost_usd: f64,
-    /// Each model call's latency (the p50 on the run event).
     model_latencies: Vec<u64>,
-    /// Failed model calls in the run (every retried attempt included).
     model_error_count: u64,
-    /// Failed model calls by TS `error_category`.
     error_category_counts: std::collections::BTreeMap<&'static str, u64>,
-    /// Summed compaction durations inside the run.
     compaction_duration_ms: u64,
-    /// Per-tool aggregates, keyed by the fixed tool category (built-in
-    /// tools by name, every MCP and custom tool folded into `mcp` /
-    /// `custom`: no raw tool names leave the machine).
     tool_summary: HashMap<ToolCategory, ToolCategoryStats>,
 }
 
-/// One tool category's per-run aggregates.
 #[derive(Debug, Default)]
 struct ToolCategoryStats {
     calls: u64,
@@ -301,19 +204,9 @@ struct ToolCategoryStats {
     max_duration_ms: u64,
 }
 
-/// Per-session counters for the frequent per-occurrence facts that ride
-/// `agent session ended` instead of their own events (skill invocations,
-/// MCP connector use, kernel boots, RLM child usage, feature outcomes).
-/// Shared with the engine seams that report them.
 #[derive(Default)]
 pub struct SessionCounters {
     inner: Mutex<CounterValues>,
-    /// The live opt-out switch, installed by the engine at the counters'
-    /// creation, before the MCP and kernel seams that count into them
-    /// capture their handles. While it answers false the counters stop
-    /// recording, so a later enable never sends what happened while
-    /// telemetry was off (the TUI counters' rule). `None` (the default,
-    /// used by tests and one-shot paths) is always on.
     telemetry_enabled: std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -325,21 +218,14 @@ struct CounterValues {
     kernel_bootstrap_cold_count: u64,
     kernel_bootstrap_failed_count: u64,
     kernel_bootstrap_max_ms: u64,
-    /// `feature_<name>_<outcome>_count` over the fixed feature vocabulary.
     feature_outcomes: std::collections::BTreeMap<String, u64>,
 }
 
 impl SessionCounters {
-    /// Install the live opt-out switch. The engine calls this at the
-    /// counters' creation, ahead of the MCP and kernel counting seams,
-    /// so no event can count before the switch is in place. A second
-    /// call is ignored (the first switch wins).
     pub fn set_telemetry_enabled(&self, telemetry_enabled: Arc<dyn Fn() -> bool + Send + Sync>) {
         let _ = self.telemetry_enabled.set(telemetry_enabled);
     }
 
-    /// Count only while telemetry is on, so turning it on later never
-    /// sends what happened while it was off.
     fn with(&self, update: impl FnOnce(&mut CounterValues)) {
         if self
             .telemetry_enabled
@@ -356,12 +242,10 @@ impl SessionCounters {
         );
     }
 
-    /// An MCP connector call (the server name never uploads).
     pub fn note_mcp_connector_use(&self) {
         self.with(|values| values.mcp_connector_use_count += 1);
     }
 
-    /// One kernel boot: cold or revived, its outcome, its duration.
     pub fn note_kernel_bootstrap(&self, cold: bool, succeeded: bool, duration_ms: u64) {
         self.with(|values| {
             values.kernel_bootstrap_count += 1;
@@ -396,14 +280,11 @@ impl SessionCounters {
     }
 }
 
-/// Skills present at session start (adoption counts on `agent started`).
 pub struct SkillCounts {
     pub skill_count: usize,
     pub python_skill_count: usize,
 }
 
-/// Install the telemetry subscriber on an agent and emit `agent started`.
-///
 /// # Errors
 ///
 /// The current implementation never returns `Err`.
@@ -433,10 +314,6 @@ pub async fn install_session_telemetry(
         recording: true,
         now,
     }));
-    // The counters arrive already gated: the engine installs the same
-    // live switch on them at creation (the MCP and kernel seams count
-    // long before this install runs), so nothing counts while telemetry
-    // is off in any window.
 
     let subscriber_state = Arc::clone(&state);
     let subscriber_client = client.clone();
@@ -477,13 +354,6 @@ pub async fn install_session_telemetry(
 }
 
 impl SessionTelemetry {
-    /// A compaction completed (feed from the compaction seams; TS
-    /// `compaction_end` handling). Counts toward the active run when one
-    /// exists, exactly like the TS subscriber — compactions outside a run
-    /// never inflate session totals. The duration (measured centrally by
-    /// the compaction executor) sums into the run's
-    /// `compaction_duration_ms`.
-    ///
     /// # Panics
     ///
     /// Panics if the telemetry state mutex is poisoned.
@@ -499,11 +369,6 @@ impl SessionTelemetry {
         }
     }
 
-    /// A model call outside the agent loop billed the session (a row
-    /// [`billed_row`](crate::session::billed_row) classifies: a compaction,
-    /// a branch summary, a refinement or side-question call). Like
-    /// [`Self::note_compaction`], its cost counts toward the active run.
-    ///
     /// # Panics
     ///
     /// Panics if the telemetry state mutex is poisoned.
@@ -518,23 +383,12 @@ impl SessionTelemetry {
         }
     }
 
-    /// One auto-retry event from the retry seam (TS `auto_retry_start`):
-    /// `Start` counts the retry (and a backup-provider switch as a
-    /// failover) into the active run, sums the retry wait, and keeps the
-    /// run open, so the retried attempt continues the same run (one
-    /// `agent run completed` per turn, like TS). `End` closes the retry:
-    /// a retry that never ran (a cancelled wait) leaves the run to
-    /// finalize at the next start instead of absorbing the next turn. The
-    /// final attempt's message decides the outcome.
-    ///
     /// # Panics
     ///
     /// Panics if the telemetry state mutex is poisoned.
     pub fn note_auto_retry_event(&self, event: &AutoRetryEvent) {
         let mut state = self.state.lock().expect("telemetry state poisoned");
         if !state.recording {
-            // While off nothing counts, and the run severs: an off-period
-            // retry never continues an on-period run across the opt-out.
             sever_off_period_run(&mut state);
             return;
         }
@@ -556,9 +410,6 @@ impl SessionTelemetry {
         }
     }
 
-    /// A feature attempt's observed result at a session-engine seam,
-    /// counted as `feature_<name>_<outcome>_count` on `agent session
-    /// ended`. The configuration choice is not reported.
     pub fn note_feature_outcome(
         &self,
         feature_name: &'static str,
@@ -571,16 +422,10 @@ impl SessionTelemetry {
         }
     }
 
-    /// Finalize any active run, emit `agent session ended`, and flush.
-    /// The host calls this at session close (TUI exit, worker shutdown,
-    /// kill); the `ended` flag makes a second close path a no-op, matching
-    /// the TS single `registerDisposeCallback` firing. A run still open
-    /// across an opt-out severs before the finalize, so an off window's
-    /// run never reports after a re-enable.
-    ///
     /// # Errors
     ///
     /// Returns the telemetry client's flush error, if any.
+    ///
     ///
     /// # Panics
     ///
@@ -591,10 +436,6 @@ impl SessionTelemetry {
         }
         {
             let mut state = self.state.lock().expect("telemetry state poisoned");
-            // Session close is the last recording seam: a run still open
-            // when the cached decision says off severs here instead of
-            // finalizing; the client's flush drops whatever the
-            // mid-turn opt-out already queued.
             if !state.recording {
                 sever_off_period_run(&mut state);
             }
@@ -631,8 +472,6 @@ impl SessionTelemetry {
             properties.set("cache_read_tokens", Value::from(totals.usage.cache_read));
             properties.set("cache_write_tokens", Value::from(totals.usage.cache_write));
             properties.set("total_tokens", Value::from(totals.usage.total_tokens));
-            // v2 (#2117): `end()` is the normal dispose path; a crash never
-            // reaches it (the archive path emits `session archived` first).
             properties.set("terminal_outcome", Value::from("success"));
             properties.set("retry_count", Value::from(totals.retry_count));
             properties.set("failover_count", Value::from(totals.failover_count));
@@ -643,9 +482,6 @@ impl SessionTelemetry {
         self.client.flush().await
     }
 
-    /// `session archived` (schema v1): the session reached the archive
-    /// state (daemon `kill`); emitted before `end()` on that path.
-    ///
     /// # Panics
     ///
     /// Panics if the telemetry state mutex is poisoned.
@@ -677,8 +513,6 @@ impl SessionTelemetry {
     }
 }
 
-/// One agent event → state machine step; split out so tests can drive
-/// scripted sequences without a live agent.
 fn handle_event(
     client: &TelemetryClient,
     execution_mode: &str,
@@ -686,12 +520,6 @@ fn handle_event(
     event: AgentEvent,
 ) {
     let mut state = state.lock().expect("telemetry state poisoned");
-    // The switch is asked at the turn boundaries only: a run or turn
-    // start refreshes the cached decision, every other event consults
-    // the cache, and the client's flush drops everything queued while
-    // the switch is off. While recording is off nothing records, and the
-    // run severs: its facts never enter the aggregates, so a later
-    // enable can neither complete it nor merge the next run into it.
     if matches!(event, AgentEvent::AgentStart | AgentEvent::TurnStart) {
         observe_turn_boundary(&mut state);
         if !state.recording {
@@ -704,20 +532,13 @@ fn handle_event(
     let now = (state.now)();
     match event {
         AgentEvent::AgentStart => {
-            // A retried attempt continues its turn's run (TS keeps one run
-            // across `auto_retry_start`: `activeRun ??= ...`).
             if let Some(run) = state.active_run.as_mut().filter(|run| run.retry_pending) {
                 run.retry_pending = false;
                 run.ended = false;
                 run.ended_at = None;
-                // The failed call is behind a retry now: the run's cost
-                // stays reported (with the failed attempts' usage
-                // included) unless the final attempt fails too.
                 run.usage_complete = true;
                 return;
             }
-            // The previous run finalizes here (not at AgentEnd): a post-run
-            // compaction drained in between must land in that run.
             finalize_run_locked(client, execution_mode, &mut state);
             let run_index = state.totals.run_count + 1;
             state.active_run = Some(ActiveRun {
@@ -763,8 +584,6 @@ fn handle_event(
         AgentEvent::MessageStart { message } => {
             if message.role() == "user" {
                 state.totals.prompt_count += 1;
-                // A prompt-run's user message lands right after
-                // `AgentStart`: the run's trigger is a fresh prompt.
                 resolve_trigger(&mut state, RunTrigger::Prompt);
             }
         }
@@ -782,9 +601,6 @@ fn handle_event(
             ..
         } => {
             if state.active_run.is_some() {
-                // A continuation-run's first event is a model event (no
-                // user message ever lands inside it): the retry/goal
-                // re-entry disambiguates the trigger.
                 resolve_trigger(&mut state, RunTrigger::Continuation);
                 let Some(run) = state.active_run.as_mut() else {
                     return;
@@ -838,9 +654,6 @@ fn handle_event(
                 assistant,
             )) = message
             {
-                // A continuation-run without stream events (a non-streamed
-                // response) still disambiguates at its first assistant
-                // message end.
                 resolve_trigger(&mut state, RunTrigger::Continuation);
                 let is_error = assistant.stop_reason == StopReason::Error;
                 let category = error_category(Some(&assistant))
@@ -911,18 +724,12 @@ fn handle_event(
                 run.ended_at = Some(now);
             }
         }
-        // TurnEnd carries no facts the TS subscriber used (turn_count comes
-        // from TurnStart); ToolExecutionUpdate is mid-execution progress.
-        // Both are still run-scoped events: while the cached decision is
-        // off they sever (a tool whose execution spans an opt-out observed
-        // at a boundary never counts into a surviving run).
         AgentEvent::TurnEnd { .. }
         | AgentEvent::ToolExecutionUpdate { .. }
         | AgentEvent::ToolExecutionProgress { .. } => {}
     }
 }
 
-/// Record the run's trigger the first time it disambiguates.
 fn resolve_trigger(state: &mut TelemetryState, trigger: RunTrigger) {
     if let Some(run) = state.active_run.as_mut().filter(|run| run.trigger_pending) {
         run.trigger_pending = false;
@@ -930,7 +737,6 @@ fn resolve_trigger(state: &mut TelemetryState, trigger: RunTrigger) {
     }
 }
 
-/// Finalize the active run and emit `agent run completed`.
 fn finalize_run(client: &TelemetryClient, execution_mode: &str, state: &mut TelemetryState) {
     finalize_run_locked(client, execution_mode, state);
 }
@@ -1017,8 +823,6 @@ fn finalize_run_locked(client: &TelemetryClient, execution_mode: &str, state: &m
         properties.set("usage_complete", Value::from(run.usage_complete));
     }
     if run.usage_complete && run.usage.model_call_count > 0 && run.cost_usd > 0.0 {
-        // Estimated cost requires known pricing and complete usage; otherwise
-        // null (the conservative direction).
         properties.set("estimated_cost_usd", Value::from(run.cost_usd));
     }
     if run.last_assistant.as_ref().map(|m| m.stop_reason) == Some(StopReason::Error) {
@@ -1052,8 +856,6 @@ fn finalize_run_locked(client: &TelemetryClient, execution_mode: &str, state: &m
     for (category, count) in &run.error_category_counts {
         properties.set(&format!("error_{category}_count"), Value::from(*count));
     }
-    // Per built-in tool by name; every MCP and custom tool folds into the
-    // `mcp_tool_*` / `custom_tool_*` aggregates (no raw tool names).
     for (category, stats) in &run.tool_summary {
         let prefix = match category {
             ToolCategory::Mcp => "mcp_tool".to_string(),
@@ -1079,8 +881,6 @@ fn finalize_run_locked(client: &TelemetryClient, execution_mode: &str, state: &m
     client.track("agent run completed", properties);
 }
 
-/// The median of the run's model-call latencies (the lower middle for an
-/// even count); `None` without calls.
 fn median(values: &mut [u64]) -> Option<u64> {
     if values.is_empty() {
         return None;
@@ -1089,9 +889,6 @@ fn median(values: &mut [u64]) -> Option<u64> {
     Some(values[(values.len() - 1) / 2])
 }
 
-/// The #2117 `terminal_outcome` vocabulary: the legacy run outcome
-/// (`success`/`error`/`aborted`) onto the terminal vocabulary (the legacy
-/// `aborted` is the terminal `cancelled`).
 fn terminal_outcome(run_outcome: &str) -> &'static str {
     match run_outcome {
         "success" => "success",
@@ -1101,7 +898,6 @@ fn terminal_outcome(run_outcome: &str) -> &'static str {
     }
 }
 
-/// The #2117 `stop_reason` vocabulary for the final assistant message.
 fn stop_reason(last_assistant: Option<&AssistantMessage>) -> &'static str {
     match last_assistant.map(|message| message.stop_reason) {
         Some(StopReason::Stop) => "stop",
@@ -1113,13 +909,6 @@ fn stop_reason(last_assistant: Option<&AssistantMessage>) -> &'static str {
     }
 }
 
-/// Build the product telemetry client from settings: the Prime Intellect
-/// analytics sink (the TS endpoint and wire format; none in debug builds,
-/// see [`telemetry_endpoint`]) plus the local JSONL transparency mirror
-/// (default on, `telemetry.localMirror` disables it), behind the live
-/// [`telemetry_switch`] re-read before every delivery pass. Never fails: a
-/// broken install id falls back to a no-op client (TS parity: capture
-/// disables itself when the installation identity cannot be created).
 pub fn build_client(
     settings: &crate::settings::SettingsManager,
     agent_dir: &std::path::Path,
@@ -1146,8 +935,6 @@ pub fn build_client(
                 sinks.push(Arc::new(pa_telemetry::FileSink::new(agent_dir)));
             }
             config.sinks = sinks;
-            // `/telemetry off` (or a settings edit) applies to running
-            // clients at their next delivery pass, no restart needed.
             let settings = settings.reopen();
             config.enabled = Some(Arc::new(move || {
                 telemetry_switch(&settings.reopen()).enabled()
@@ -1159,18 +946,11 @@ pub fn build_client(
         }
     }
     TelemetryClient::spawn(config).unwrap_or_else(|error| {
-        // No runtime on this thread: an inert client whose tracks are
-        // counted as dropped. Telemetry must never fail the session.
         tracing::warn!(error = %error, "telemetry worker unavailable; events will drop");
         TelemetryClient::inert()
     })
 }
 
-/// The recording seams' live opt-out switch: the same env-then-settings
-/// resolution the delivery pass applies ([`telemetry_switch`]), resolved
-/// live at the turn boundaries: an off (or an on) applies to the
-/// recording seams at the next boundary, exactly like the client's
-/// delivery gate applies it at the flush.
 #[must_use]
 pub fn telemetry_enabled_switch(
     cwd: &std::path::Path,

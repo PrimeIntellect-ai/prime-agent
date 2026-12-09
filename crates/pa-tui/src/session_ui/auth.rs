@@ -15,22 +15,14 @@ pub(super) enum SetModelOutcome {
     Failed,
 }
 
-/// A model selection parked on the provider's sign-in: a successful login retries the switch —
-/// including the user-edited effort, exactly like a direct selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingModelSignIn {
-    /// The provider the sign-in serves; the login outcome must match it.
     provider: String,
     model_id: String,
-    /// The picked model's user-edited effort, applied after the retry.
     effort: Option<String>,
 }
 
 impl SessionUi {
-    // Provider auth (/login, /logout)
-
-    /// Fetch the hook's rows and mount the selector; an empty logout store
-    /// answers the TS status directly.
     pub(crate) async fn open_provider_auth(
         &mut self,
         kind: AuthSelectorKind,
@@ -67,8 +59,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// One key press while the provider selector owns the frame: Enter runs the row's flow; the
-    /// panel-driven flows mount the inline auth panel and spawn.
     pub(crate) async fn handle_provider_auth_key(
         &mut self,
         key: KeyEvent,
@@ -99,13 +89,10 @@ impl SessionUi {
             }
             AuthSelectorAction::Login { provider, api_key } => {
                 view.overlay = None;
-                // The panel-prompted key: store it directly, no panel needed.
                 if let Some(api_key) = api_key {
                     let auth = self.provider_auth.clone().expect("the selector was open");
                     let outcome = auth.0.login(&provider, Some(&api_key)).await;
                     self.apply_auth_outcome(outcome, &provider.id, view).await;
-                    // Re-check the Anthropic subscription warning after credentials change —
-                    // the credential's shape decides (a plain API key never warns).
                     self.maybe_warn_anthropic_subscription_auth_if_subscribed(
                         Some(provider.id.as_str()),
                         view,
@@ -120,8 +107,6 @@ impl SessionUi {
                     {
                         self.start_provider_panel_login(&provider, auth, view);
                     } else {
-                        // A row reaching here answers the silent cancel — no after-selection
-                        // error wall.
                         let outcome = auth.0.login(&provider, None).await;
                         self.apply_auth_outcome(outcome, &provider.id, view).await;
                     }
@@ -129,8 +114,6 @@ impl SessionUi {
             }
             AuthSelectorAction::Logout { provider } => {
                 view.overlay = None;
-                // The settled outcome drops any parked model sign-in, so a logout never
-                // leaves a model waiting on the credential it removed.
                 let auth = self.provider_auth.clone().expect("the selector was open");
                 let outcome = auth.0.logout(&provider).await;
                 self.apply_auth_outcome(outcome, &provider.id, view).await;
@@ -140,16 +123,10 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The auth panel's request channel: the onboarding phase drives its flows
-    /// against the same channel the run loop services after the pane ends.
     pub(crate) fn auth_panel_handle(&self) -> crate::auth_panel::AuthPanelHandle {
         crate::auth_panel::AuthPanelHandle::new(self.auth_panel_notes.clone())
     }
 
-    /// Enter on a panel-driven login row (the MCP OAuth, Prime Inference, and Codex Subscription
-    /// logins): mount the inline auth panel and spawn the flow against it. Flows that check the
-    /// cooperative cancel arm its shared flag so Esc/ctrl+c ends the flow without writing
-    /// credentials.
     fn start_provider_panel_login(
         &mut self,
         provider: &crate::provider_auth::ProviderRow,
@@ -161,8 +138,6 @@ impl SessionUi {
             crate::auth_panel::AuthPanel::new(format!("Login to {}", provider.name));
         session_dialog.set_cancel_signal(panel.cancel_signal());
         view.overlay = Some(Overlay::AuthPanel(session_dialog));
-        // A still-running previous flow ends before its replacement arms: its
-        // late settle is skipped below so it can never close the newer panel.
         if let Some(previous) = self.auth_panel_cancel.take() {
             previous.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -172,8 +147,6 @@ impl SessionUi {
         let provider = provider.clone();
         tokio::spawn(async move {
             let outcome = auth.0.login_on_panel(&provider, panel.clone()).await;
-            // The driving surface already exited (Esc, or a newer login re-armed): applying a stale
-            // settle would close the NEWER flow's panel — so it never lands.
             if !panel.cancelled() {
                 panel.send(crate::auth_panel::AuthPanelRequest::ProviderSettled {
                     provider: provider.id.clone(),
@@ -183,7 +156,6 @@ impl SessionUi {
         });
     }
 
-    /// One key press while the inline auth panel owns the frame.
     pub(crate) fn handle_auth_panel_key(
         &mut self,
         key: KeyEvent,
@@ -196,9 +168,6 @@ impl SessionUi {
         if let Some(Overlay::AuthPanel(panel)) = view.overlay.as_mut() {
             panel.handle_key(&id, kb, &mut self.osc_sink);
         }
-        // A cancel key ends the mounted panel and arms the blocking body's flag. Only the binding
-        // match unmounts: a raw ctrl+c with the binding remapped away is an unhandled key, not a
-        // cancel — unmounting without marking leaves a live flow that can persist credentials.
         let cancel_key = kb.matches(&id, "tui.select.cancel");
         let team_picker = matches!(
             &view.overlay,
@@ -214,8 +183,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// One flow outcome. The parked model sign-in is consumed by the outcome: a successful login of
-    /// its provider retries the switch; a failed or cancelled flow drops the park.
     pub(crate) async fn apply_auth_outcome(
         &mut self,
         outcome: crate::provider_auth::ProviderAuthOutcome,
@@ -244,9 +211,6 @@ impl SessionUi {
         }
     }
 
-    /// One request from a login flow driving the inline auth panel: a request with no mounted panel
-    /// cancels its flow; the settled requests unmount the panel and apply the outcome (a flow that
-    /// never needed input still settles).
     pub(crate) async fn apply_auth_panel_request(
         &mut self,
         request: crate::auth_panel::AuthPanelRequest,
@@ -292,8 +256,6 @@ impl SessionUi {
             AuthPanelRequest::ProviderSettled { provider, outcome } => {
                 self.auth_panel_cancel = None;
                 view.close_overlay_if(|overlay| matches!(overlay, Overlay::AuthPanel(_)));
-                // The warning fires on a COMPLETED login only: a cancelled or errored flow
-                // never consumes the once-per-session gate.
                 let completed = matches!(
                     outcome,
                     crate::provider_auth::ProviderAuthOutcome::Status(_)
@@ -308,7 +270,6 @@ impl SessionUi {
                 self.note(&note, view);
             }
             AuthPanelRequest::TracesSettled { outcome, gen } => {
-                // A superseded run's late settle cannot clear a newer login: the generation guard.
                 if gen == self.traces_login_gen {
                     view.close_overlay_if(|overlay| matches!(overlay, Overlay::AuthPanel(_)));
                     self.finish_traces_login(outcome, view).await;
@@ -318,16 +279,11 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// `/mcp`: the bare command opens the inline connections view.
     pub(crate) async fn handle_mcp_command(
         &mut self,
         resolved: &pa_types::slash_commands::ResolvedSlashCommand,
         view: &mut AgentView,
     ) -> Result<()> {
-        // `/mcp` is menu-only: the TS `handleMcpCommand` typed subcommands
-        // (login/logout/...) are deliberately removed — the connections
-        // view resolves its own auth internally, and a submitted argument
-        // is the usage error. A partial + Tab opens the view filtered.
         if !resolved.args.trim().is_empty() {
             view.editor
                 .set_text(&format!("/{} {}", resolved.original_name, resolved.args));
@@ -339,8 +295,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// Run one internal MCP auth request: mount the inline auth panel and spawn the command against
-    /// it; the settled line folds in through the panel channel.
     pub(crate) fn run_mcp_auth(&mut self, view: &mut AgentView) {
         let Some(intent) = self.pending_mcp_auth.take() else {
             return;
@@ -362,10 +316,6 @@ impl SessionUi {
         });
     }
 
-    /// Open the inline `/mcp` connections view over the daemon's `get_mcp_connections` roster, its
-    /// filter prefilled with `search` (the daemon answers from local state, so the open is
-    /// instant). `command` names the entry the user ran, so a failed roster load reports the
-    /// command.
     pub(crate) async fn open_mcp_view(
         &mut self,
         command: &str,
@@ -401,9 +351,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// One key press while the `/mcp` connections view is open: Enter (or the paste flow) parks
-    /// `pending_mcp_auth`, which the input loop mounts the auth panel for once the key handler
-    /// returns.
     pub(crate) fn handle_mcp_view_key(
         &mut self,
         key: KeyEvent,
@@ -450,8 +397,6 @@ impl SessionUi {
                 } else {
                     view.editor.set_text("");
                 }
-                // The inline paste panel's client surface: prompt for the
-                // token, store it bound to the service endpoint, verify.
                 self.pending_mcp_auth = Some(McpAuthIntent {
                     args: format!("paste {server}"),
                     title: format!("Connect {label}"),
@@ -465,9 +410,6 @@ impl SessionUi {
                 } else {
                     view.editor.set_text("");
                 }
-                // The api-key credential's client surface: prompt for the
-                // key (masked), store it in the credential's auth slot —
-                // the exact contract the runtime reads.
                 self.pending_mcp_auth = Some(McpAuthIntent {
                     args: format!("key {id}"),
                     title: format!("Connect {label}"),
@@ -477,8 +419,6 @@ impl SessionUi {
         Ok(())
     }
 
-    /// Route a picked model whose provider is not signed in to the sign-in flow: park the
-    /// selection, then mount the `/login` menu preselected on the provider's row.
     pub(crate) async fn begin_model_sign_in(
         &mut self,
         applied: &ModelSelectionApplied,
@@ -510,8 +450,6 @@ impl SessionUi {
             &format!("Sign in to {provider} to use {provider}/{model_id}"),
             view,
         );
-        // The picker's Apply arm already settled the editor (the command partial
-        // cleared, a restored draft kept) — the sign-in route never rewrites it.
         let mut selector =
             crate::provider_auth::ProviderAuthSelector::new(AuthSelectorKind::Login, rows);
         selector.preselect_provider(provider);
@@ -519,8 +457,6 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// The parked sign-in's retry: refresh the catalog, retry the switch
-    /// exactly once, and apply the parked effort only after the switch lands.
     async fn finish_model_sign_in(&mut self, pending: PendingModelSignIn, view: &mut AgentView) {
         let PendingModelSignIn {
             provider,
@@ -534,8 +470,6 @@ impl SessionUi {
                     self.apply_thinking_level(level, view).await;
                 }
             }
-            // The provider still refuses the switch after login: the post-login
-            // re-check message, never a second sign-in route.
             SetModelOutcome::NeedsSignIn => {
                 self.error_row(
                     &format!("Authentication completed, but {provider} is still unavailable."),
@@ -547,8 +481,6 @@ impl SessionUi {
     }
 }
 
-/// The `/mcp` view's parked auth request: the auth-args form (e.g. `login
-/// <server>`) and the title the inline auth panel mounts.
 pub(crate) struct McpAuthIntent {
     pub(crate) args: String,
     pub(crate) title: String,

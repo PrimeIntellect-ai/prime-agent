@@ -42,7 +42,6 @@ impl SettingsManager {
         self.save_global_scope(&["webSearchProvider"])
     }
 
-    /// The percentage ceiling for automatic compaction (default 95%).
     #[must_use]
     pub fn get_compaction_threshold_percent(&self) -> f64 {
         self.settings()
@@ -53,8 +52,6 @@ impl SettingsManager {
             .unwrap_or(crate::session_engine::compaction::DEFAULT_THRESHOLD_PERCENT)
     }
 
-    /// Persist the requested percentage without changing reserve or summary budgets.
-    ///
     /// # Errors
     /// Returns an error for values outside 1–100%, non-finite values, or a failed save.
     pub fn set_compaction_threshold_percent(&mut self, percent: f64) -> Result<()> {
@@ -81,8 +78,6 @@ impl SettingsManager {
         self.save_global_scope(&["terminal.showImages"])
     }
 
-    /// `terminal.clearOnShrink` (TS default: the `PI_CLEAR_ON_SHRINK`
-    /// environment value; this port has no such override).
     #[must_use]
     pub fn get_clear_on_shrink(&self) -> bool {
         self.settings()
@@ -201,8 +196,6 @@ impl SettingsManager {
         self.save_global_scope(&["enableBuiltinSkills"])
     }
 
-    /// `showHardwareCursor` (TS default false; the `PI_HARDWARE_CURSOR`
-    /// override is not part of this port).
     #[must_use]
     pub fn get_show_hardware_cursor(&self) -> bool {
         self.settings().show_hardware_cursor.unwrap_or(false)
@@ -269,8 +262,6 @@ impl SettingsManager {
         self.save_global_scope(&["quietStartup"])
     }
 
-    /// `idleEvictionMinutes` (TS `number | "off"`; a `none` value or an
-    /// invalid number falls back to the default like the TS getter).
     #[must_use]
     pub fn get_idle_eviction_minutes(&self) -> String {
         match self.settings().idle_eviction_minutes.as_ref() {
@@ -313,7 +304,6 @@ impl SettingsManager {
         self.save_global_scope(&["idleEvictionMinutes"])
     }
 
-    /// `markdown.mermaid` (TS default `streaming`; only `off` and `final` are recognized).
     #[must_use]
     pub fn get_mermaid_rendering_mode(&self) -> &'static str {
         match self
@@ -328,8 +318,6 @@ impl SettingsManager {
         }
     }
 
-    /// `markdown.mermaid` setter (`off`, `final`, or `streaming`).
-    ///
     /// # Errors
     ///
     /// Returns an error for an unknown rendering mode, or when the global

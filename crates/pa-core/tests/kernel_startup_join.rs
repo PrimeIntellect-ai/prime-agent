@@ -1,5 +1,3 @@
-//! TS provisioner parity: all first-touch callers join one in-flight boot.
-// Unix-only: the fixture interpreters are sh scripts.
 #![cfg(unix)]
 
 mod script;
@@ -134,9 +132,6 @@ async fn dispose_during_boot_waits_and_releases_it() {
     wait_for_start(&count).await;
     provisioner.dispose(None).await;
     let after = starts(&count);
-    // Pin the absolute count, not just stasis: exactly one interpreter spawn
-    // (the boot's first attempt) ran before dispose returned, and the
-    // dispose's abort keeps its retry from ever spawning.
     assert_eq!(
         after, 1,
         "dispose returned only after the in-flight boot settled; its retry never spawned"

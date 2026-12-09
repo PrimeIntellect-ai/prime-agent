@@ -1,8 +1,3 @@
-//! Goal-state branch reload e2e (TS `_reloadGoalStateFromBranch`, the #241 gap):
-//! a tree navigation rebuilds the context onto the moved branch, and the goal
-//! state follows the cut — a pre-goal branch reloads the empty state, moving
-//! back restores the branch's own rows, each announced as a `goal_update`.
-
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -45,8 +40,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak its session workers into later test
-        // binaries.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -60,8 +53,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     }
 }
 
-/// One client connection: request/response plus the session events that stream while a response is
-/// outstanding.
 struct Client {
     reader: BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -164,7 +155,6 @@ impl Client {
     }
 }
 
-/// The harness: a supervisor, a faux-scripted session, and an attached client.
 struct Harness {
     dir: tempfile::TempDir,
     _supervisor: Supervisor,
@@ -247,8 +237,6 @@ impl Harness {
         self.client.drain_events(Duration::from_secs(1));
     }
 
-    /// The f18-battery prompt form: send and wait without the quiet drain (the goal-continuation
-    /// loop keeps the socket busy).
     fn prompt_racing_the_loop(&mut self, id: &str, message: &str) {
         self.client.send_command(
             id,
@@ -262,8 +250,6 @@ impl Harness {
         assert_eq!(done["success"], true, "prompt {id} failed: {done:?}");
     }
 
-    /// The `/goal` status the session last answered (from the durable
-    /// `session_slash_command_result` rows, latest first, falling back to the session file).
     fn last_goal_status(&self) -> String {
         let wire = self
             .client
@@ -362,7 +348,6 @@ impl Harness {
     }
 }
 
-/// One user message row's content: the string form or the concatenated text blocks.
 fn message_text(content: &Value) -> Option<String> {
     match content {
         Value::String(text) => Some(text.clone()),
@@ -382,12 +367,8 @@ fn message_text(content: &Value) -> Option<String> {
 fn navigate_tree_moves_follow_the_branchs_goal_state() {
     let mut harness = setup("goal-branch-reload");
 
-    // A pre-goal seed turn: navigating below its user message is the strongest
-    // faithful move.
     harness.prompt("s0", "seed turn before the goal");
 
-    // Start a goal and pause it (the f18 pattern: the pause withdraws the minted
-    // continuation and the loop goes quiet), so the goal rows sit after the seed.
     harness.prompt_racing_the_loop("g1", &format!("/goal {OBJECTIVE}"));
     harness.prompt_racing_the_loop("g2", "/goal pause");
     harness.client.drain_events(Duration::from_secs(1));
@@ -398,19 +379,12 @@ fn navigate_tree_moves_follow_the_branchs_goal_state() {
         format!("Goal paused: {OBJECTIVE}")
     );
 
-    // The seed user row is the pre-goal target; the current leaf is the abandoned branch's tip.
     let nodes = harness.flat_entries("t1");
     let seed_user = Harness::user_entry_id(&nodes, "seed turn before the goal");
     let abandoned_leaf = Harness::leaf_id(&nodes);
 
-    // Plain move below the goal rows: the branch carries no `thread_goal_state`
-    // entry, so the driver reloads the empty state (TS faithful branch semantics),
-    // announced as a `goal_update` by the navigation itself (TS `_emitGoalUpdate`).
     let statuses_before = harness.announced_goal_statuses();
     harness.navigate("n1", &seed_user, false);
-    // The empty-state `goal_update` is an async broadcast that can trail the navigate
-    // response (TS `_emitGoalUpdate` fires after the branch state loads): drain the wire
-    // before asserting on the announced statuses.
     harness.client.drain_events(Duration::from_millis(150));
     assert!(
         harness.announced_goal_statuses()[statuses_before.len()..]
@@ -422,8 +396,6 @@ fn navigate_tree_moves_follow_the_branchs_goal_state() {
     harness.prompt("q2", "/goal");
     assert_eq!(harness.last_goal_status(), "No active goal.");
 
-    // Move back onto the abandoned branch: its own goal rows are the branch's
-    // latest state again, and the paused goal restores with them.
     harness.navigate("n2", &abandoned_leaf, false);
     harness.prompt("q3", "/goal");
     assert_eq!(
@@ -431,8 +403,6 @@ fn navigate_tree_moves_follow_the_branchs_goal_state() {
         format!("Goal paused: {OBJECTIVE}")
     );
 
-    // The abandoned branch's durable rows survived the round trip: the reload reads, it never
-    // rewrites.
     let rows = std::fs::read_to_string(harness.session_file())
         .expect("session file readable")
         .lines()
@@ -450,14 +420,10 @@ fn navigate_tree_moves_follow_the_branchs_goal_state() {
     );
 }
 
-/// The clear's reply reflects the action it took (the operator's 2026-09-25 bug report):
-/// clearing a held record answers "Goal cleared.", never the post-state read's text.
 #[test]
 fn goal_clear_answers_the_action_it_took() {
     let mut harness = setup("goal-clear-reply");
 
-    // The f18 pattern: seed a turn, start the goal, then pause it so the loop goes
-    // quiet with the goal record (paused) held on the branch.
     harness.prompt("s0", "seed turn before the goal");
     harness.prompt_racing_the_loop("g1", &format!("/goal {OBJECTIVE}"));
     harness.prompt_racing_the_loop("g2", "/goal pause");

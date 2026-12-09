@@ -1,12 +1,3 @@
-//! Stopping the discovered daemons: the pure action planners, the safe
-//! re-probing executors, and the three command drivers (`status`/`doctor`/
-//! `shutdown`).
-//!
-//! Deliberate TS divergences: the `stopHiddenSupervisors` duplicate-kill loop
-//! is not ported (the socket lease makes two owners of one path impossible);
-//! `acquireDaemonShutdownAdmission` and the supervisor-ownership registry rule
-//! have no Rust counterpart yet.
-
 use std::path::Path;
 
 use pa_types::daemon::DaemonCommand;
@@ -23,8 +14,6 @@ use super::plan::{
 };
 use super::{discover_daemons, is_daemon_process_listening, probe_daemon, DaemonStateRoot};
 
-/// `status`: the daemons discovered in the given state root as JSON or
-/// as the table.
 pub(crate) fn run_ps(json: bool, root: &DaemonStateRoot) {
     let daemons = discover_daemons(root);
     if json {
@@ -41,8 +30,6 @@ pub(crate) fn run_ps(json: bool, root: &DaemonStateRoot) {
     println!("{}", super::format_daemon_list_table(&daemons));
 }
 
-/// `doctor --fix`: clean up clearly-safe daemons. Returns the process
-/// exit code (always 0 — failures are reported as kept lines).
 pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
     let daemons = discover_daemons(root);
     let mut reaped: Vec<(String, String)> = Vec::new();
@@ -53,8 +40,6 @@ pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
         match action.kind {
             ReapActionKind::Skip => skipped.push((socket_path, action.reason.unwrap_or_default())),
             ReapActionKind::RemoveFile => {
-                // Re-probe before unlinking: the path may have become a live
-                // listener since discovery.
                 if probe_daemon(&action.daemon.socket_path).reachable {
                     skipped.push((
                         socket_path,
@@ -67,8 +52,6 @@ pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
                 }
             }
             ReapActionKind::Kill => {
-                // Re-probe right before killing: a daemon classified unreachable at
-                // discovery may have started answering; never signal one that responds.
                 if probe_daemon(&action.daemon.socket_path).reachable {
                     apply(
                         reap_reachable_daemon(&action.daemon.socket_path, pid),
@@ -103,8 +86,6 @@ pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
     0
 }
 
-/// Ask a reachable daemon to stop, but only after a fresh probe confirms
-/// it is idle.
 fn reap_reachable_daemon(socket_path: &Path, pid: Option<u32>) -> StopOutcome {
     let probe = probe_daemon(socket_path);
     if !probe.reachable {
@@ -144,8 +125,6 @@ fn apply(
     }
 }
 
-/// `shutdown`. Returns the process exit code: 1 when anything failed
-/// (or the JSON confirmation error), 0 otherwise.
 pub(crate) fn run_shutdown_all(json: bool, force: bool, root: &DaemonStateRoot) -> i32 {
     let daemons = discover_daemons(root);
     match plan_shutdown_confirmation(
@@ -169,8 +148,6 @@ pub(crate) fn run_shutdown_all(json: bool, force: bool, root: &DaemonStateRoot) 
             1
         }
         ShutdownConfirmationPlan::TtyError => {
-            // The public-command wrapper turns the throw into the standard `Error: …`
-            // failure (stderr + exit 1); only reachable once there are daemons to stop.
             eprintln!(
                 "Error: Shutdown requires confirmation in an interactive terminal. Use \"prime-agent shutdown --force\"."
             );
@@ -189,8 +166,6 @@ pub(crate) fn run_shutdown_all(json: bool, force: bool, root: &DaemonStateRoot) 
     }
 }
 
-/// Run the planned actions, then (with `force`) sweep residuals until
-/// the listener set quiets down.
 fn run_shutdown_converging(json: bool, force: bool, root: &DaemonStateRoot) -> i32 {
     let mut stopped: Vec<(String, String)> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
@@ -312,7 +287,6 @@ fn run_shutdown_converging(json: bool, force: bool, root: &DaemonStateRoot) -> i
         terminate_verified_residuals(root, &mut stopped, &mut failed, &handled_pids);
     }
 
-    // The exit code follows the failures in both output modes.
     if json {
         println!("{}", shutdown_report_json(&stopped, &failed));
         return i32::from(!failed.is_empty());
@@ -333,7 +307,6 @@ fn apply_stop(
     }
 }
 
-/// Stop one daemon gracefully, escalating only with `force`.
 fn stop_background_service(
     socket_path: &Path,
     pid: Option<u32>,
@@ -367,11 +340,6 @@ fn stop_background_service(
     )
 }
 
-/// Verified force-kill for one daemon (the supervisor-side contract the
-/// worker-side `stop_tracked_process` already implements): the pid joins
-/// `handled_pids` and the socket file is removed only on confirmed death — a
-/// survivor of SIGKILL is reported failed, its socket file kept so the
-/// invisible listener stays discoverable for the sweep and the doctor.
 fn verified_force_kill(
     pid: u32,
     socket_path: &Path,
@@ -388,8 +356,6 @@ fn verified_force_kill(
     StopOutcome::Reaped(success_action)
 }
 
-/// Ask the daemon to stop and confirm it actually stopped listening: the ack
-/// alone is not proof; success only once the socket stops accepting.
 fn shutdown_daemon(socket_path: &Path, force: bool) -> bool {
     let Ok(mut client) = crate::daemon_client::DaemonClient::connect_probe(socket_path) else {
         return false;
@@ -399,8 +365,6 @@ fn shutdown_daemon(socket_path: &Path, force: bool) -> bool {
         force: Some(force),
         rest: serde_json::Map::default(),
     };
-    // The daemon may still stop; the connectivity check below is the source
-    // of truth.
     let _ = client.request_with_timeout(shutdown, 1_500);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -413,7 +377,6 @@ fn shutdown_daemon(socket_path: &Path, force: bool) -> bool {
     false
 }
 
-/// Empty or anything-but-yes resolves false (default No).
 pub(crate) fn prompt_yes_no(message: &str) -> bool {
     use std::io::Write as _;
     print!("{message} [y/N] ");
@@ -426,8 +389,6 @@ pub(crate) fn prompt_yes_no(message: &str) -> bool {
     normalized == "y" || normalized == "yes"
 }
 
-/// One acted-on service in the JSON reports: the socket path first,
-/// then the action, or the reason on failure.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ActionEntry {
@@ -442,7 +403,6 @@ struct ReasonEntry {
     reason: String,
 }
 
-/// The reap JSON report, `{reaped, skipped}` in that order.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReapReport {
@@ -450,7 +410,6 @@ struct ReapReport {
     skipped: Vec<ReasonEntry>,
 }
 
-/// The shutdown JSON report, `{stopped, failed}` in that order.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShutdownReport {
@@ -533,8 +492,6 @@ mod tests {
 
     #[test]
     fn shutdown_report_json_pins_the_failure_shape() {
-        // Every failure path funnels into this report; a survived
-        // SIGKILL must surface as a `failed` reason entry.
         let report = serde_json::from_str::<serde_json::Value>(&shutdown_report_json(
             &[],
             &[(

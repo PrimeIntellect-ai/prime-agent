@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Test battery for the bundled-catalog build assets (catalog spec §5 gates).
-
-Offline: the fixture mode must produce assets that pass the FULL validation
-gates, the packer must hard-fail on missing/invalid assets (negative tests),
-network mode is verified against a local HTTP server (byte parity, auth
-header, redirect refusal, size cap), and the assets must land in the package
-layout the installer expects (assemble + verify against a synthetic repo
-tree, including the commit-stamped continuous flow).
-
-Run: python3 scripts/release/test_catalog_assets.py  (or: make catalog-assets-gates)
-"""
 
 from __future__ import annotations
 
@@ -45,8 +34,6 @@ PACKER = REPO / "scripts" / "package_release.py"
 FAKE_CARGO_ABOUT_DIR = SCRIPTS_DIR / "testdata" / "bin"
 
 HOST_TARGET = "x86_64-unknown-linux-gnu"
-# Archives carry the TS platform alias (the name the update flow's channel
-# manifest requires): prime-agent-<version>-<platform>.tar.gz.
 HOST_ARCHIVE_PLATFORM = TARGET_ALIASES[HOST_TARGET]
 
 
@@ -64,7 +51,6 @@ def run_cli(script, args, env_extra=None, cwd=None):
 
 
 class RecordingServer:
-    """A local HTTP stand-in for the catalog repo (never touches the network)."""
 
     def __init__(self, routes):
         self.seen_headers = []
@@ -111,17 +97,11 @@ class RecordingServer:
 
 
 class DripServer:
-    """A response that always has another chunk on the way (the slow-drip
-    shape): individual reads never hit the socket timeout, so only a TOTAL
-    deadline can stop the fetch."""
 
     def __init__(self, interval=0.3, chunk=b"x" * 1024):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200)
-                # Under the 20 MiB cap so the size pre-check passes and the
-                # read loop actually runs: only the deadline can end it (the
-                # drip never reaches the advertised length in time).
                 self.send_header("content-length", str(4 * 1024 * 1024))
                 self.end_headers()
                 try:
@@ -151,7 +131,6 @@ class DripServer:
 
 
 class SyntheticRepo:
-    """A minimal repo tree the assembler/verifier/packer accept."""
 
     def __init__(self, root: Path, version: str = "9.9.9", sha: str | None = None):
         self.root = root
@@ -166,7 +145,6 @@ class SyntheticRepo:
         (runtime / "pyproject.toml").write_text("[project]\nname='rlm'\n")
         (runtime / "src" / "rlm").mkdir(parents=True)
         (runtime / "src" / "rlm" / "repl.py").write_text("# fixture REPL\n")
-        # The exe-adjacent kernel runtime tree package_release.py stages.
         kernel = root / "prime-agent-runtime"
         (kernel / "src" / "rlm").mkdir(parents=True)
         (kernel / "pyproject.toml").write_text("[project]\nname='rlm'\n")
@@ -205,9 +183,6 @@ class SyntheticRepo:
 class ValidationGates(unittest.TestCase):
 
     def test_fixture_passes_the_full_gates(self):
-        """Offline build verifier: --fixture produces a VALIDATED snapshot
-        (it clears the transport-tuple and service minimums) without any
-        network."""
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "assets"
             result = run_cli(BUNDLER, ["generate", "--fixture", "--out", str(out)])
@@ -217,7 +192,6 @@ class ValidationGates(unittest.TestCase):
                                     bundle_catalog.MIN_MODEL_TRANSPORT_TUPLES)
             self.assertGreaterEqual(facts["mcpServices"]["services"],
                                     bundle_catalog.MIN_MCP_SERVICES)
-            # The verify command (no small-fixture waiver) agrees.
             verify = run_cli(BUNDLER, ["verify", "--out", str(out)])
             self.assertEqual(verify.returncode, 0, verify.stderr)
             self.assertGreaterEqual(
@@ -231,7 +205,6 @@ class ValidationGates(unittest.TestCase):
         self.assertEqual(models["schemaVersion"], 1)
         seen_tuples = set()
         for model in models["models"]:
-            # Strict model schema (spec §1.1): no headers, bounded fields.
             self.assertNotIn("headers", model)
             for field in ("id", "name"):
                 self.assertTrue(1 <= len(model[field]) <= 1024)
@@ -253,7 +226,6 @@ class ValidationGates(unittest.TestCase):
         self.assertGreaterEqual(len(seen_tuples), 42)
 
         plugins = json.loads(bodies["mcp-services.bundled.json"])
-        # Envelope: exactly version, counts, entries, in order.
         self.assertEqual(list(plugins), ["version", "counts", "entries"])
         self.assertEqual(plugins["version"], 2)
         self.assertEqual(set(plugins["counts"]), set(bundle_catalog.COUNTS_KEYS))
@@ -273,7 +245,6 @@ class ValidationGates(unittest.TestCase):
             self.assertNotIn(entry["server"], entry["aliases"])
             self.assertNotIn("clientId", json.dumps(entry))
             self.assertNotIn("clientSecret", json.dumps(entry))
-        # Every shape branch is exercised.
         self.assertEqual(setups, {"ready", "requires-setup"})
         self.assertEqual(verifications, {"metadata-reviewed", "unverified"})
         self.assertEqual(plugins["counts"]["total"], len(plugins["entries"]))
@@ -289,12 +260,11 @@ class ValidationGates(unittest.TestCase):
             (out / "mcp-services.bundled.json").write_text(json.dumps(good))
             with self.assertRaises(SystemExit):
                 bundle_catalog.validate_bundled_model_catalog(
-                    out / "models.bundled.json")  # 0 tuples < the minimum
+                    out / "models.bundled.json")
             small = {"schemaVersion": 1, "models": [json.loads(
                 bundle_catalog.fixture_catalog_bodies()["models.bundled.json"]
             )["models"][0]]}
             (out / "models.bundled.json").write_text(json.dumps(small))
-            # The small-fixture waiver skips the minimum-count gate only.
             bundle_catalog.validate_bundled_model_catalog(
                 out / "models.bundled.json", allow_small_fixture=True)
             bad_version = dict(good, version=3)
@@ -306,31 +276,26 @@ class ValidationGates(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 bundle_catalog.validate_bundled_mcp_catalog(
                     out / "mcp-services.bundled.json", allow_small_fixture=True)
-            # A missing asset fails the dir gate with an actionable message.
             with contextlib.redirect_stderr(io.StringIO()) as captured, \
                     self.assertRaises(SystemExit):
                 bundle_catalog.validate_bundled_catalog_dir(out / "nowhere")
             self.assertIn("Missing bundled catalog asset", captured.getvalue())
 
     def test_fixture_covers_paste_flow_and_builtin_shapes(self):
-        """The special entries the runtime MCP lane consumes: one shared
-        credentialSet alias pair (pasteable), two distinct credential sets
-        (never pasteable), an api-key setup field, and the legacy builtins."""
         plugins = json.loads(
             bundle_catalog.fixture_catalog_bodies()["mcp-services.bundled.json"])
         by_server = {entry["server"]: entry for entry in plugins["entries"]}
         pasteable = by_server["fixture-paste-single"]
         sets = {field["credentialSet"] for field in pasteable["setup"]["fields"]}
         self.assertEqual(len(pasteable["setup"]["fields"]), 2)
-        self.assertEqual(sets, {"fixture-pat"})  # alias names, one credential
+        self.assertEqual(sets, {"fixture-pat"})
         multi = by_server["fixture-paste-multi-cred"]
         sets = {field["credentialSet"] for field in multi["setup"]["fields"]}
-        self.assertEqual(len(sets), 2)  # fail-closed: NOT pasteable
+        self.assertEqual(len(sets), 2)
         api_key = by_server["fixture-api-key"]
         self.assertEqual(api_key["setup"]["fields"][0]["kind"], "api-key")
         for builtin in ("linear", "notion"):
             self.assertTrue(by_server[builtin]["legacyBuiltin"])
-        # Counts stay derived: total counts every entry including specials.
         self.assertEqual(plugins["counts"]["total"], len(plugins["entries"]))
         self.assertEqual(
             plugins["counts"]["total"],
@@ -357,10 +322,6 @@ class ValidationGates(unittest.TestCase):
             self.assertEqual(waived.returncode, 0, waived.stderr)
 
     def test_fixture_http_template_entries_match_the_runtime_schema(self):
-        """Regression (Cursor Bugbot): the fixture's http-template entries
-        must parse under the runtime's strict catalog_schema — template
-        variables are {name, description} objects and the entry url is empty
-        (a fail-closed runtime parse drops the whole asset otherwise)."""
         plugins = json.loads(bundle_catalog.fixture_catalog_bodies()
                              ["mcp-services.bundled.json"])
         templates = [entry for entry in plugins["entries"]
@@ -378,8 +339,6 @@ class ValidationGates(unittest.TestCase):
             self.assertEqual(entry["url"], "")
 
     def test_validator_rejects_runtime_invalid_plugin_shapes(self):
-        """The packaging gate must reject shapes the runtime rejects (the
-        pre-fix fixture bug: string template variables + non-empty url)."""
         with tempfile.TemporaryDirectory() as tmp:
             catalog = json.loads(bundle_catalog.fixture_catalog_bodies()
                                  ["mcp-services.bundled.json"])
@@ -392,9 +351,6 @@ class ValidationGates(unittest.TestCase):
                 bundle_catalog.validate_bundled_mcp_catalog(path)
 
     def test_validator_rejects_models_missing_required_fields(self):
-        """The packaging gate must reject model entries the runtime's strict
-        parse would drop (missing cost/contextWindow pass the tuple count but
-        fail the runtime schema)."""
         with tempfile.TemporaryDirectory() as tmp:
             models = {"schemaVersion": 1, "models": [json.loads(
                 bundle_catalog.fixture_catalog_bodies()["models.bundled.json"]
@@ -432,7 +388,6 @@ class CatalogDirMode(unittest.TestCase):
             self.assertEqual(
                 (out / "mcp-services.bundled.json").read_bytes(),
                 (checkout / "plugins" / "catalog.v2.json").read_bytes())
-            # A checkout missing a file fails loudly.
             (checkout / "plugins" / "catalog.v2.json").unlink()
             broken = run_cli(BUNDLER, ["generate", "--catalog-dir", str(checkout),
                                       "--out", str(tmp / "assets2")])
@@ -480,14 +435,12 @@ class NetworkMode(unittest.TestCase):
     def test_network_sends_bearer_only_when_configured(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "assets"
-            # Without a token: no Authorization header.
             self.server.seen_headers.clear()
             result = self._generate(out)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(self.server.seen_headers)
             self.assertTrue(all(
                 "Authorization" not in headers for headers in self.server.seen_headers))
-            # With GITHUB_TOKEN: Bearer rides both fetches.
             self.server.seen_headers.clear()
             result = self._generate(Path(tmp) / "assets2",
                                     env_extra={"GITHUB_TOKEN": "sekrit"})
@@ -498,7 +451,6 @@ class NetworkMode(unittest.TestCase):
     def test_network_failures_are_hard_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "assets"
-            # 404 -> hard fail with the private-repo hint.
             result = run_cli(BUNDLER, ["generate", "--network",
                                        "--models-url", f"{self.server.base}/missing",
                                        "--mcp-services-url",
@@ -506,7 +458,6 @@ class NetworkMode(unittest.TestCase):
                                        "--out", str(out)])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("HTTP 404", result.stderr)
-            # Redirects are refused (a moved catalog is a client change).
             result = run_cli(BUNDLER, ["generate", "--network",
                                        "--models-url", f"{self.server.base}/moved",
                                        "--mcp-services-url",
@@ -514,7 +465,6 @@ class NetworkMode(unittest.TestCase):
                                        "--out", str(out)])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("refused redirect", result.stderr)
-            # Oversized content-length is refused up front.
             result = run_cli(BUNDLER, ["generate", "--network",
                                        "--models-url", f"{self.server.base}/huge",
                                        "--mcp-services-url",
@@ -522,7 +472,6 @@ class NetworkMode(unittest.TestCase):
                                        "--out", str(out)])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("too large", result.stderr)
-            # No partial output may be left behind by a failed fetch.
             self.assertFalse((out / "models.bundled.json").exists())
 
     def test_conflicting_modes_are_rejected(self):
@@ -533,9 +482,6 @@ class NetworkMode(unittest.TestCase):
             self.assertIn("mutually exclusive", result.stderr)
 
     def test_failed_mcp_fetch_leaves_the_previous_snapshot_intact(self):
-        """Both bodies are fetched before either target is replaced: a
-        failed MCP fetch must not leave a mixed snapshot (fresh models file
-        beside the previous services file)."""
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "assets"
             first = self._generate(out)
@@ -562,8 +508,6 @@ class NetworkMode(unittest.TestCase):
                              services_before)
 
     def test_transient_fetch_failures_retry_and_hard_failures_do_not(self):
-        """A 503 is retried inside fetch_catalog; a 404 fails on the first
-        request. Validation never retries: it runs after the fetch."""
         body = bundle_catalog.fixture_catalog_bodies()["models.bundled.json"]
         attempts = []
 
@@ -617,9 +561,6 @@ class NetworkMode(unittest.TestCase):
             server.stop()
 
     def test_network_fetch_enforces_a_total_deadline(self):
-        """The 5 s timeout is the TOTAL fetch budget, not per blocking op: a
-        slow-drip server that always delivers another chunk keeps every
-        individual read alive, so only the absolute deadline ends it."""
         drip = DripServer()
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -640,8 +581,6 @@ class NetworkMode(unittest.TestCase):
 
 
 class PackerGates(unittest.TestCase):
-    """The release packer must hard-fail without validated assets, and valid
-    assets must land in the tarball layout the installer expects."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -660,7 +599,6 @@ class PackerGates(unittest.TestCase):
         result = self.repo.assemble(out, catalog_assets=None)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing bundled catalog assets", result.stderr)
-        # Nothing was packed: no archive, no manifest.
         self.assertFalse(
             (out / f"prime-agent-9.9.9-{HOST_ARCHIVE_PLATFORM}.tar.gz").exists())
         self.assertFalse((out / "manifest.json").exists())
@@ -717,7 +655,6 @@ class PackerGates(unittest.TestCase):
             result = self.repo.assemble(self.tmp / f"dist-{label}", catalog_assets=bad)
             self.assertNotEqual(result.returncode, 0, label)
             self.assertIn("Invalid bundled", result.stderr, label)
-        # Under-minimum counts fail even with a well-formed envelope.
         small = self.tmp / "assets-small"
         small.mkdir()
         (small / "models.bundled.json").write_text(
@@ -728,7 +665,6 @@ class PackerGates(unittest.TestCase):
         result = self.repo.assemble(self.tmp / "dist-small", catalog_assets=small)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("transport tuples", result.stderr)
-        # Missing one of the two files fails too.
         half = self.tmp / "assets-half"
         half.mkdir()
         shutil.copyfile(self.assets / "models.bundled.json",
@@ -748,21 +684,16 @@ class PackerGates(unittest.TestCase):
             names = tar.getnames()
             self.assertIn("models.bundled.json", names)
             self.assertIn("mcp-services.bundled.json", names)
-            # The staged assets are byte-identical to the generated ones.
             for name in ("models.bundled.json", "mcp-services.bundled.json"):
                 member = tar.extractfile(name)
                 self.assertEqual(member.read(),
                                  (self.assets / name).read_bytes(), name)
-        # The full end-to-end verifier (payload shape, checksums, manifest,
-        # extracted catalog assets, livecheck) passes on the synthetic tree.
         verify = run_cli(VERIFIER, ["--dist-dir", str(out), "--version", "9.9.9",
                                    "--target", HOST_TARGET])
         self.assertEqual(verify.returncode, 0, verify.stderr)
         self.assertIn("catalog assets", verify.stdout)
 
     def test_continuous_flow_stamps_and_verifies(self):
-        # The #274 pipeline: commit-stamped continuous builds carry the assets
-        # the same way, and verify enforces the stamp end to end.
         sha = "0123456789abcdef0123456789abcdef01234567"
         repo = SyntheticRepo(self.tmp / "synrepo-continuous",
                              version="9.9.9", sha=sha)
@@ -774,8 +705,6 @@ class PackerGates(unittest.TestCase):
         self.assertEqual(verify.returncode, 0, verify.stderr)
 
     def test_kernel_packer_gates_the_same_assets(self):
-        # package_release.py (the exe-adjacent kernel packaging) fails without
-        # assets and ships them beside the binary when they are valid.
         args = ["--root", str(self.repo.root), "--version", "9.9.9",
                 "--binary", str(self.repo.binary), "--decoder", str(self.repo.decoder),
                 "--skip-build", "--out-dir", str(self.tmp / "release-package")]

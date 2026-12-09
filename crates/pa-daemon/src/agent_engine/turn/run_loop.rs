@@ -11,9 +11,6 @@ use super::{
 const LAST_ERROR_MAX_CHARS: usize = 512;
 
 impl AgentSessionEngine {
-    /// Record the failed turn's error for the summary surfaces (see
-    /// [`Self::last_turn_error`]): capped at [`LAST_ERROR_MAX_CHARS`],
-    /// stamped with the wall clock.
     pub(in crate::agent_engine) fn note_turn_error(&self, error: &str) {
         let compact = if error.chars().count() > LAST_ERROR_MAX_CHARS {
             let kept: String = error.chars().take(LAST_ERROR_MAX_CHARS - 3).collect();
@@ -28,8 +25,6 @@ impl AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((compact, recorded_at));
     }
 
-    /// Clear the recorded turn error: the turn settled with a clean
-    /// non-error assistant reply.
     pub(in crate::agent_engine) fn clear_turn_error(&self) {
         *self
             .last_turn_error
@@ -39,8 +34,6 @@ impl AgentSessionEngine {
 }
 
 impl AgentSessionEngine {
-    /// Map a wire/settings queue mode ("all"/"one-at-a-time") onto the
-    /// agent's `QueueMode`; an unknown value keeps the default.
     pub(in crate::agent_engine) fn queue_mode(mode: &str) -> Option<pa_agent::agent::QueueMode> {
         match mode {
             "all" => Some(pa_agent::agent::QueueMode::All),
@@ -117,7 +110,6 @@ impl AgentSessionEngine {
                         self.runtime.block_on(self.resume_quota_park(wake_probe));
                     }
                 }
-                // An aborted turn never services boundary requests: drop any pending ones.
                 TurnResult::Aborted => {
                     self.reset_overflow_recovery();
                     self.drop_turn_boundary_requests();
@@ -125,10 +117,7 @@ impl AgentSessionEngine {
                     return;
                 }
                 TurnResult::Error { error, assistant } => {
-                    // The failed turn's error rides the summary surfaces
-                    // (cleared by the next clean reply).
                     self.note_turn_error(&error);
-                    // A context-overflow error triggers one compact-and-retry attempt.
                     let arm = assistant.map_or(OverflowArmRun::NotApplicable, |assistant| {
                         self.run_overflow_compaction(&assistant, emit)
                     });
@@ -140,9 +129,6 @@ impl AgentSessionEngine {
                         OverflowArmRun::NotApplicable | OverflowArmRun::Finished => {}
                         OverflowArmRun::Cancelled => return,
                     }
-                    // A live quota park owns the resume: the parked turn is the park's
-                    // pause, not the goal's death, so the goal survives until the wake ends
-                    // it (a restored park too).
                     let parked_this_run = self
                         .quota_parked_this_run
                         .swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -160,9 +146,6 @@ impl AgentSessionEngine {
                             emit(EngineEvent::Done(Err(error)));
                             return;
                         }
-                        // The wake was consumed and this give-up did not re-park:
-                        // the episode ends here, so the stale park must not
-                        // linger without a wake.
                         if let Some(job_id) = &park.job_id {
                             self.cancel_quota_resume_job(job_id);
                         }
@@ -173,19 +156,14 @@ impl AgentSessionEngine {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     }
-                    // An error assistant message fails an active goal.
                     self.finish_goal_for_terminal_error(&error);
                     emit(EngineEvent::Done(Err(error)));
                     return;
                 }
             }
-            // Turn-boundary consumption: requests scheduled during this turn run now.
             match self.run_turn_boundary(emit) {
                 BoundaryRun::Cancelled => return,
                 BoundaryRun::StoppedForCompaction { compacted } => {
-                    // The requested compaction armed the trigger; the worker services it
-                    // off the settle. A compaction that ran re-consults the goal; a skip
-                    // stays stopped.
                     if compacted && !aborted() {
                         match self.goal_turn_end_boundary() {
                             GoalBoundary::End => {
@@ -200,8 +178,6 @@ impl AgentSessionEngine {
                 }
                 BoundaryRun::Proceed => {}
             }
-            // The settled turn's usage crossing the headroom auto-compacts; the
-            // autonomous continuation decision below still runs after it.
             if self
                 .threshold_checks_enabled
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -222,9 +198,6 @@ impl AgentSessionEngine {
                     GoalBoundary::Proceed => {}
                 }
             }
-            // What may remain here is the continuation the threshold arm minted
-            // ahead of the boundary's compaction: hand it to the worker's queue
-            // lanes. A stop surfaces nothing here.
             if let Some(text) = self
                 .held_autonomous_continuation
                 .lock()
@@ -245,14 +218,10 @@ impl AgentSessionEngine {
         }
     }
 
-    /// The hosted session's agent loop, building the session on first use.
     pub(in crate::agent_engine) fn session_agent(
         &self,
         model: &Model,
     ) -> anyhow::Result<std::sync::Arc<pa_agent::agent::Agent>> {
-        // Build (once) through the shared gated funnel, so the turn-driven
-        // build, the read-seam builds, and the replacement rebuild all adopt
-        // the same pre-build state.
         {
             let guard = self.session.blocking_lock();
             if guard.is_none() {

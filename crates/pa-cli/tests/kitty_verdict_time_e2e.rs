@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::cast_possible_truncation,
@@ -8,11 +6,6 @@
     clippy::cast_precision_loss,
     clippy::too_many_lines
 )]
-
-//! Real-pty e2e for the kitty probe's VERDICT TIME: the probe resolves at the
-//! answer on kitty and DA1-answering terminals; only the fully-silent pty
-//! class pays the 250ms deadline (a late flags reply never upgrades past the
-//! conclusion; a raced suspend stalls behind the mode lock).
 #![cfg(unix)]
 
 use std::io::{BufRead, Read, Write};
@@ -30,45 +23,25 @@ use pa_tui::interactive::{
     run_interactive, InteractiveOptions, ModelSelection, SessionSelection, UiMode,
 };
 
-/// The probe's capability query (the leading half of the flags+DA1 pair).
 const KITTY_QUERY: &[u8] = b"\x1b[?u";
-/// The flags push when the probe answers true (the upgrade proof).
 const KITTY_FLAGS_PUSH: &[u8] = b"\x1b[>7u";
-/// A DA1-only answer (a non-kitty terminal that answers device attributes).
 const DA1_ANSWER: &[u8] = b"\x1b[?62;c";
-/// A kitty answer: flags reply then DA1 (both — answering only the flags
-/// query wedges crossterm's DA1 flush read).
 const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
-/// The suspend keybinding's byte (`app.suspend`, default ctrl+z).
 const SUSPEND_KEY: &[u8] = b"\x1a";
-/// The suspend teardown's paste-off, written AFTER it takes the mode lock
-/// the probe holds — the oracle's needle (the mount enables the `h` form).
 const PASTE_DISABLE: &[u8] = b"\x1b[?2004l";
-/// The teardown's mouse release, written BEFORE the mode lock wait: pins the
-/// suspend route as the writer.
 const MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l";
-/// The liveness key: `Q` appears nowhere in the harness chrome, so the painted cell is unambiguous.
 const EARLY_KEY: &[u8] = b"Q";
-/// The verdict's red/green line: the raced teardown lands with the dispatch,
-/// far under it, on answered classes; the silent class is pinned to the
-/// 250ms deadline. A future cut below it must re-justify against the late-kitty catch window.
 const VERDICT_BOUND: Duration = Duration::from_millis(200);
-/// The silent arm's generous upper bound: deadline plus teardown path, with CI-load headroom.
 const SILENT_RESTORE_MAX: Duration = Duration::from_millis(700);
-/// Set (with the socket path) only when this very binary is re-executed as the product-under-test.
 const CHILD_SOCKET_ENV: &str = "PA_VERDICT_CHILD_SOCKET";
-/// The characterization sweep's opt-in (a VM-only instrument; CI never sets it).
 const SWEEP_ENV: &str = "PA_KITTY_VERDICT_SWEEP";
 
-/// The child half of the e2e: runs the real chat surface in terminal mode against
-/// the mock supervisor (a plain `cargo test` run passes trivially).
 #[test]
 fn verdict_child_mode() {
     let Ok(socket) = std::env::var(CHILD_SOCKET_ENV) else {
         return;
     };
     let options = child_options(PathBuf::from(socket));
-    // A current-thread runtime keeps the child's thread count down.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -80,7 +53,6 @@ fn verdict_child_mode() {
     });
 }
 
-/// The pty harnesses serialize: concurrent process-group signals and raw ptys flake on shared CPUs.
 static HARNESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -91,29 +63,22 @@ fn a_da1_terminal_concludes_before_the_ms60_late_kitty_reply() {
     };
     let mut harness = VerdictHarness::start();
 
-    // Served-path #1: the probe ran (an env-hint short-circuit would be vacuously fast).
     let t_query = harness
         .chunk_time_of(KITTY_QUERY)
         .expect("the kitty capability query is on the wire");
-    // The DA1-answering class: the answer lands at +15ms.
     VerdictHarness::sleep_until(t_query + Duration::from_millis(15));
     harness.write(DA1_ANSWER);
-    // The late kitty reply at +60ms: past the DA1 conclusion, inside the open window.
     VerdictHarness::sleep_until(t_query + Duration::from_millis(60));
     harness.write(KITTY_ANSWER);
-    // Let the whole answer window lapse and drain the stream.
     VerdictHarness::sleep_until(t_query + Duration::from_millis(700));
     harness.drain_until_quiet(10);
 
-    // The conclusion at the DA1 CLOSED the window: the +60ms reply never upgrades.
     assert!(
         !contains(&harness.output(), KITTY_FLAGS_PUSH),
         "a DA1-answering terminal upgraded from a +60ms flags reply — the \
          conclusion did not happen at the DA1 answer, so the verdict waits \
          for the window and the ~50ms pole is gone"
     );
-    // The parked late reply must stay inert — the surface keeps rendering input
-    // (the flags/DA1 events park behind the app reader's filter forever).
     harness.write(EARLY_KEY);
     let latency = harness
         .time_until_painted_since(EARLY_KEY, Duration::from_secs(5))
@@ -142,8 +107,6 @@ fn a_da1_terminal_concludes_before_the_ms100_late_kitty_reply() {
     harness.write(KITTY_ANSWER);
     VerdictHarness::sleep_until(t_query + Duration::from_millis(700));
     harness.drain_until_quiet(10);
-    // The +100ms reply is load-robust headroom: a load-smeared conclusion still
-    // closes the window before +100ms; a broken DA1 path upgrades.
     assert!(
         !contains(&harness.output(), KITTY_FLAGS_PUSH),
         "a DA1-answering terminal upgraded from a +100ms flags reply — the \
@@ -163,11 +126,8 @@ fn the_same_ms100_reply_on_a_silent_pty_still_upgrades() {
     let t_query = harness
         .chunk_time_of(KITTY_QUERY)
         .expect("the kitty capability query is on the wire");
-    // The fully-silent class up to the reply: nothing answers the query.
     VerdictHarness::sleep_until(t_query + Duration::from_millis(100));
     harness.write(KITTY_ANSWER);
-    // The differential control: the SAME reply upgrades here — no verdict has
-    // happened yet (also the late-kitty catch contract over a slow hop).
     let mark = harness.mark();
     harness.wait_from(mark, KITTY_FLAGS_PUSH, "the late flags push");
     harness.assert_query_count(1);
@@ -184,7 +144,6 @@ fn the_kitty_control_upgrades_at_the_answer() {
     let t_query = harness
         .chunk_time_of(KITTY_QUERY)
         .expect("the kitty capability query is on the wire");
-    // The kitty control: the flags reply at the answer upgrades.
     VerdictHarness::sleep_until(t_query + Duration::from_millis(15));
     harness.write(KITTY_ANSWER);
     let mark = harness.mark();
@@ -205,8 +164,6 @@ fn a_raced_suspend_on_a_da1_terminal_does_not_wait_for_the_deadline() {
         .expect("the kitty capability query is on the wire");
     VerdictHarness::sleep_until(t_query + Duration::from_millis(15));
     harness.write(DA1_ANSWER);
-    // Race the suspend's teardown at +60ms: the verdict happened at the DA1, so
-    // the teardown bytes land with the dispatch, far under the deadline.
     VerdictHarness::sleep_until(t_query + Duration::from_millis(60));
     let mark = harness.mark();
     harness.write(SUSPEND_KEY);
@@ -234,8 +191,6 @@ fn a_raced_suspend_on_a_silent_pty_keeps_the_deadline() {
     let t_query = harness
         .chunk_time_of(KITTY_QUERY)
         .expect("the kitty capability query is on the wire");
-    // The silent class: the raced teardown waits out the window — the mode lock
-    // holds until the deadline (a window cut below the line reds here).
     VerdictHarness::sleep_until(t_query + Duration::from_millis(60));
     let mark = harness.mark();
     harness.write(SUSPEND_KEY);
@@ -258,8 +213,6 @@ fn a_raced_suspend_on_a_silent_pty_keeps_the_deadline() {
     harness.finish();
 }
 
-/// The characterization sweep (VM-only, opt-in): CI never sets the env, so it
-/// returns trivially there; each cell prints one `SWEEP_ROW` json line.
 #[test]
 fn verdict_time_characterization_sweep() {
     if std::env::var(SWEEP_ENV).is_err() {
@@ -278,7 +231,6 @@ fn verdict_time_characterization_sweep() {
         println!("SWEEP_ROW {full}");
     };
 
-    // (A) The DA1-class conclusion scan: the kitty reply at +y brackets the verdict.
     for y in [20u64, 25, 30, 40, 50, 60, 80] {
         let mut harness = VerdictHarness::start();
         let t_query = harness
@@ -299,7 +251,6 @@ fn verdict_time_characterization_sweep() {
         harness.finish();
     }
 
-    // (B) The silent-class upgrade cliff: the reply at +y — the answer window's tail.
     for y in [100u64, 160, 200, 230, 240, 250, 260, 280] {
         let mut harness = VerdictHarness::start();
         let t_query = harness
@@ -323,8 +274,6 @@ fn verdict_time_characterization_sweep() {
         harness.finish();
     }
 
-    // (C) The raced-suspend restore curve per class: the teardown bytes at
-    // max(dispatch, verdict).
     for (class, answer) in [
         ("da1", Some(DA1_ANSWER)),
         ("silent", None),
@@ -357,7 +306,6 @@ fn verdict_time_characterization_sweep() {
         }
     }
 
-    // (D) The kitty control's push time: the verdict at the answer.
     {
         let mut harness = VerdictHarness::start();
         let t_query = harness
@@ -377,11 +325,8 @@ fn verdict_time_characterization_sweep() {
     }
 }
 
-/// One pty-backed product child plus its mock supervisor, with a
-/// chunk-accurate timing ledger over the raw byte stream.
 struct VerdictHarness {
     child: Child,
-    /// The mock-supervisor server thread's join handle (exits with the child's connection).
     _server: std::thread::JoinHandle<()>,
     master: LedgerReader,
 }
@@ -405,8 +350,6 @@ impl VerdictHarness {
         .expect("open pty");
 
         let child = spawn_child(&socket, &pty.slave);
-        // Leak the temp dir's socket path on purpose: the child needs it, and the
-        // whole tree dies with the child at teardown.
         std::mem::forget(dir);
         VerdictHarness {
             child,
@@ -435,8 +378,6 @@ impl VerdictHarness {
         self.master.wait_from(mark, needle, what);
     }
 
-    /// The chunk time of the first occurrence of `needle`, waited for (the ledger
-    /// is chunk-accurate: the query's read chunk is the probe's start).
     fn chunk_time_of(&mut self, needle: &[u8]) -> Option<Instant> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -451,7 +392,6 @@ impl VerdictHarness {
         }
     }
 
-    /// The teardown/push needle's chunk time, waited for since the mark.
     fn suspend_teardown_or_push(&mut self, mark: usize, needle: &[u8]) -> Option<Instant> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -466,8 +406,6 @@ impl VerdictHarness {
         }
     }
 
-    /// The raced suspend's teardown time: waits for the paste-off since the mark,
-    /// asserts the mouse release precedes it, returns the paste-off's chunk time.
     fn suspend_teardown_time(&mut self, mark: usize) -> Option<Instant> {
         let t = self.suspend_teardown_or_push(mark, PASTE_DISABLE)?;
         let paste_at = mark
@@ -481,9 +419,7 @@ impl VerdictHarness {
         Some(t)
     }
 
-    /// How long after the CURRENT moment the needle next paints (fresh mark).
     fn time_until_painted_since(&mut self, needle: &[u8], bound: Duration) -> Option<Duration> {
-        // The needle may already be on the wire from the chrome; scan past everything so far.
         let pre = self.master.output.len();
         let start = Instant::now();
         let deadline = start + bound;
@@ -517,7 +453,6 @@ impl VerdictHarness {
         }
     }
 
-    /// The once-per-process contract: exactly one capability query in the stream.
     fn assert_query_count(&mut self, expected: usize) {
         self.master.drain_once();
         let count = find_subsequence_all(&self.master.output, KITTY_QUERY).len();
@@ -549,11 +484,9 @@ impl Drop for VerdictHarness {
     }
 }
 
-/// Non-blocking reader over the pty master with a per-chunk timing ledger.
 struct LedgerReader {
     file: std::fs::File,
     output: Vec<u8>,
-    /// (chunk arrival, cumulative end offset) — the chunk-accurate timing ledger.
     chunks: Vec<(Instant, usize)>,
 }
 
@@ -576,7 +509,6 @@ impl LedgerReader {
         self.file.write_all(payload).expect("write to the pty");
     }
 
-    /// One non-blocking drain pass.
     fn drain_once(&mut self) {
         let mut buffer = [0u8; 8192];
         match self.file.read(&mut buffer) {
@@ -589,7 +521,6 @@ impl LedgerReader {
         }
     }
 
-    /// Drain until quiet for `quiet_polls` consecutive passes (25ms apart).
     fn drain_until_quiet(&mut self, quiet_polls: usize) {
         let mut quiet = 0;
         while quiet < quiet_polls {
@@ -604,7 +535,6 @@ impl LedgerReader {
         }
     }
 
-    /// The ledger time of the first chunk containing `needle`.
     fn time_of(&self, needle: &[u8]) -> Option<Instant> {
         let at = find_subsequence(&self.output, needle)?;
         self.chunks
@@ -613,7 +543,6 @@ impl LedgerReader {
             .map(|(at_chunk, _)| *at_chunk)
     }
 
-    /// Drain until the needle appears since the mark (bounded by a generous deadline).
     fn wait_from(&mut self, mark: usize, needle: &[u8], what: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -702,7 +631,6 @@ fn child_options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// One attached session behind a mock supervisor socket (the family's frame contract).
 struct MockSupervisor {
     listener: std::os::unix::net::UnixListener,
 }
@@ -714,7 +642,6 @@ impl MockSupervisor {
         }
     }
 
-    /// One listener, every connection served in turn.
     fn serve(self) {
         for stream in self.listener.incoming() {
             match stream {

@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,16 +7,10 @@
     clippy::cast_precision_loss
 )]
 
-//! Kernel-packaging e2e: the packaged (exe-adjacent) release layout boots
-//! a session with NO `PI_PACKAGE_DIR`, and the packaging script produces
-//! the release artifact (the TS native packaging contract: binary,
-//! `package.json`, `prime-agent-runtime/` sidecar, and `skills/`).
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The repo root (crates/pa-cli -> crates -> root).
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -28,9 +19,6 @@ fn repo_root() -> PathBuf {
         .expect("worktree root")
 }
 
-/// The interpreter the release scripts run under: `python3`, or `python`
-/// where only that spelling exists (the Windows runner images; the release
-/// workflow resolves it the same way).
 fn python_interpreter() -> Option<&'static str> {
     ["python3", "python"].into_iter().find(|name| {
         Command::new(name)
@@ -40,9 +28,6 @@ fn python_interpreter() -> Option<&'static str> {
     })
 }
 
-/// These tests stage full packaged layouts and boot the kernel; they are
-/// heavy and contend on a small box, so each one holds this lock for its
-/// whole body.
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -52,10 +37,6 @@ fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-/// The staged binary name: Cargo's MSVC linker emits `prime-agent.exe` on
-/// Windows (`std::env::consts::EXE_SUFFIX`), and the packaged layout - the
-/// installer's extract target and the binary's own exe-adjacent resolution
-/// - names the platform's spelling.
 fn packaged_binary_name() -> &'static str {
     if cfg!(windows) {
         "prime-agent.exe"
@@ -64,8 +45,6 @@ fn packaged_binary_name() -> &'static str {
     }
 }
 
-/// Stage the packaged layout into `dir`: the binary, the version manifest,
-/// and the shipped assets. `with_runtime` removes the sidecar.
 fn stage_packaged_layout(dir: &Path, with_runtime: bool) {
     std::fs::create_dir_all(dir).expect("stage dir");
     let binary = dir.join(packaged_binary_name());
@@ -132,8 +111,6 @@ fn set_executable(path: &Path) {
     let _ = path;
 }
 
-/// The kernel Python with prime-agent-runtime installed (skipped with a
-/// note without a live install).
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -186,9 +163,6 @@ fn sandbox() -> Sandbox {
 }
 
 impl Sandbox {
-    /// The packaged binary with a hermetic environment: sandboxed HOME and
-    /// agent dir, no ambient `PI_PACKAGE_DIR`, kernel-override env, or API
-    /// keys (a later `Command::env` wins over the scrub).
     fn command(&self, staged: &Path) -> Command {
         let mut command = Command::new(staged.join(packaged_binary_name()));
         command
@@ -205,7 +179,6 @@ impl Sandbox {
     }
 }
 
-/// One ipython cell that proves the kernel runs, then the closing text turn.
 fn kernel_boot_script(receipt: &Path) -> serde_json::Value {
     let cell = format!(
         "import json\nfrom rlm import rlm as _r\npayload = {{\n  \"kernel_boot\": True,\n  \"rlm_available\": _r is not None,\n  \"spawn\": callable(_r.spawn),\n}}\nopen({receipt:?}, \"w\").write(json.dumps(payload))\nprint(\"KERNEL_BOOT_OK\")",
@@ -216,8 +189,6 @@ fn kernel_boot_script(receipt: &Path) -> serde_json::Value {
             { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": {
                 "code": cell,
             } } ] },
-            // The next assistant message echoes the request's system
-            // prompt: proof the staged skills dir reached the session.
             { "systemPrompt": true },
             { "text": "kernel boot verified" },
         ],
@@ -243,9 +214,6 @@ fn run_json_turn(
     )
 }
 
-/// A packaged session boots the kernel with the exe-adjacent layout: the
-/// ipython cell runs through the staged binary and the skills resolve from
-/// the staged `skills/` directory.
 #[test]
 fn packaged_session_boots_kernel_without_pi_package_dir() {
     let _guard = serial_lock();
@@ -255,7 +223,6 @@ fn packaged_session_boots_kernel_without_pi_package_dir() {
     let dir = tempfile::TempDir::new().expect("stage dir");
     let staged = dir.path();
     stage_packaged_layout(staged, true);
-    // A marker skill that exists ONLY in the staged layout.
     let marker = staged.join("skills").join("staged-packaging-marker");
     std::fs::create_dir_all(&marker).expect("marker skill dir");
     std::fs::write(
@@ -300,8 +267,6 @@ fn packaged_session_boots_kernel_without_pi_package_dir() {
     );
 }
 
-/// The staged manifest reports the pinned version (TS `--version` reads the
-/// packaged package.json at runtime).
 #[test]
 fn packaged_binary_reports_manifest_version() {
     let _guard = serial_lock();
@@ -399,7 +364,6 @@ fn packaged_model_list_without_credentials_points_at_shipped_readme() {
     );
 }
 
-/// A missing sidecar (broken install) surfaces the actionable failure, not a raw uv/pip error.
 #[test]
 fn missing_sidecar_reports_actionable_bootstrap_error() {
     let _guard = serial_lock();
@@ -410,8 +374,6 @@ fn missing_sidecar_reports_actionable_bootstrap_error() {
     let output = box_
         .command(staged)
         .arg("--prime-agent-bootstrap")
-        // No uv anywhere the bootstrap looks (PATH and ~/.local/bin under
-        // the sandboxed HOME): the failure is the resolution error.
         .env("PATH", "/usr/bin:/bin")
         .output()
         .expect("run packaged binary");
@@ -431,7 +393,6 @@ fn missing_sidecar_reports_actionable_bootstrap_error() {
     );
 }
 
-/// A `PRIME_AGENT_KERNEL_PYTHON` that lacks the runtime reports the TS override error.
 #[test]
 fn invalid_kernel_python_override_reports_ts_error() {
     let _guard = serial_lock();
@@ -454,14 +415,10 @@ fn invalid_kernel_python_override_reports_ts_error() {
     );
 }
 
-/// The staged manifest version the hostile-env regression pins (the decoy can never win).
 const HOSTILE_STAGED_VERSION: &str = "9.8.7-hostile";
 
-/// Re-exec marker: the child mode of the hostile-host-env regression below.
 const HOSTILE_CHILD_STAGE: &str = "PA_PACKAGED_E2E_HOSTILE_STAGE";
 
-/// The child half of the hostile-host-env regression: the whole process
-/// carries the hostile env, and the layout must still behave as on a clean host.
 fn hostile_child_assertions(staged: &Path) {
     let _guard = serial_lock();
     let box_ = sandbox();
@@ -511,10 +468,6 @@ fn hostile_child_assertions(staged: &Path) {
     }
 }
 
-/// Regression for a recurring battery finding: a host exporting the
-/// kernel-env recipe leaks it into the test env and flips the
-/// missing-sidecar test. This test re-execs this binary with a hostile env
-/// and asserts hermetic behavior in the child.
 #[test]
 fn packaged_layout_stays_hermetic_under_hostile_host_env() {
     if let Some(stage) = std::env::var_os(HOSTILE_CHILD_STAGE) {
@@ -531,7 +484,6 @@ fn packaged_layout_stays_hermetic_under_hostile_host_env() {
     )
     .expect("version manifest");
 
-    // Decoys that would win if the hostile env leaked into the binary.
     let decoys = tempfile::TempDir::new().expect("decoys dir");
     let package_decoy = decoys.path().join("package");
     std::fs::create_dir_all(&package_decoy).expect("package decoy dir");
@@ -545,8 +497,6 @@ fn packaged_layout_stays_hermetic_under_hostile_host_env() {
     std::fs::write(venv_decoy.join("bin").join("python"), "#!/bin/sh\nexit 0\n")
         .expect("decoy python");
 
-    // The most hostile PRIME_AGENT_KERNEL_PYTHON would satisfy the
-    // bootstrap if it leaked: the live venv when present, else a bogus path.
     let hostile_python =
         kernel_python().unwrap_or_else(|| decoys.path().join("hostile-kernel-python"));
 
@@ -567,9 +517,6 @@ fn packaged_layout_stays_hermetic_under_hostile_host_env() {
     );
 }
 
-/// A tiny real ELF split into the paired shipped image + decoder the
-/// fail-closed Linux packer/assembler require. The dir must outlive the
-/// invocation; the caller keeps it.
 struct PairedFixture {
     dir: tempfile::TempDir,
     shipped: std::path::PathBuf,
@@ -579,7 +526,6 @@ struct PairedFixture {
 fn split_paired_fixture(python: &str, version: &str, target: &str, alias: &str) -> PairedFixture {
     let dir = tempfile::TempDir::new().expect("split fixture dir");
     let source = dir.path().join("prime-agent.c");
-    // The packer's version pin runs `--version`: the fixture answers the pinned version.
     let program = format!(
         "#include <stdio.h>\nint main(int argc, char **argv) {{ (void)argc; (void)argv; puts(\"{version}\"); return 0; }}\n"
     );
@@ -637,8 +583,6 @@ fn split_paired_fixture(python: &str, version: &str, target: &str, alias: &str) 
     }
 }
 
-/// The packaging dry-run produces the release artifact (staged layout,
-/// tarball, manifest, integrity sums) with no dev caches.
 #[test]
 fn packaging_dry_run_produces_artifact() {
     let _guard = serial_lock();
@@ -646,8 +590,6 @@ fn packaging_dry_run_produces_artifact() {
         eprintln!("python3/python not available; skipping the packaging dry-run e2e");
         return;
     };
-    // A synthetic tree: the packaging must ship the sidecar without its
-    // .venv or bytecode caches.
     let tree = tempfile::TempDir::new().expect("packaging tree");
     let runtime = tree.path().join("prime-agent-runtime");
     std::fs::create_dir_all(runtime.join("src").join("rlm")).expect("runtime tree");
@@ -678,9 +620,6 @@ fn packaging_dry_run_produces_artifact() {
     .unwrap();
     std::fs::write(tree.path().join("README.md"), "# readme\n").unwrap();
     std::fs::write(tree.path().join("LICENSE"), "Apache-2.0\n").unwrap();
-    // The fixture repo's version must be the workspace version: the
-    // packer's two-sided pin runs against the fixture tree, and a hardcoded
-    // version breaks on every workspace bump.
     std::fs::write(
         tree.path().join("Cargo.toml"),
         format!(
@@ -690,8 +629,6 @@ fn packaging_dry_run_produces_artifact() {
     )
     .unwrap();
 
-    // The packer hard-fails without validated catalog assets, so the dry-run
-    // generates the offline snapshot first and passes it through.
     let assets = tempfile::TempDir::new().expect("catalog assets dir");
     let bundle = Command::new(python)
         .arg(
@@ -714,12 +651,6 @@ fn packaging_dry_run_produces_artifact() {
     );
 
     let out = tempfile::TempDir::new().expect("packaging out dir");
-    // Linux fail-closed: the packer accepts only a paired shipped ELF +
-    // decoder from split_debug.py, so the dry run first splits a tiny real
-    // ELF fixture — the same artifact shape the CI channel ships. The
-    // Windows arm stages the MSVC exe (the packer carries no split-debug
-    // there). The split fixture dir must outlive the invocation (_split_dir
-    // below).
     let (staged_binary, staged_decoder, _split_dir): (
         std::ffi::OsString,
         Option<std::ffi::OsString>,
@@ -815,8 +746,6 @@ fn packaging_dry_run_produces_artifact() {
         "skills missing"
     );
     assert!(stage.join("LICENSE").is_file(), "license missing");
-    // The bundled catalog assets ride beside the executable (spec §3.2:
-    // the runtime resolves <packageDir>/models.bundled.json).
     assert!(
         stage.join("models.bundled.json").is_file(),
         "bundled model catalog missing from the staged layout"
@@ -825,7 +754,6 @@ fn packaging_dry_run_produces_artifact() {
         stage.join("mcp-services.bundled.json").is_file(),
         "bundled MCP service catalog missing from the staged layout"
     );
-    // .venv handling (the TS installer exclusion set): dev caches never ship.
     assert!(
         !stage.join("prime-agent-runtime").join(".venv").exists(),
         ".venv rode the artifact"
@@ -864,7 +792,6 @@ fn packaging_dry_run_produces_artifact() {
 }
 
 fn sha256_file(path: &Path) -> String {
-    // A tiny pure-std sha256 (the test dependency set stays minimal).
     let bytes = std::fs::read(path).expect("hash input");
     let digest = sha256(&bytes);
     digest.iter().fold(String::new(), |mut output, byte| {
@@ -873,7 +800,6 @@ fn sha256_file(path: &Path) -> String {
     })
 }
 
-/// SHA-256 (FIPS 180-4), pure std so the e2e needs no extra dev-dependency.
 #[allow(clippy::many_single_char_names)] // the RFC 6234 SHA-256 reference names (h, w, a..g)
 fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
@@ -1022,8 +948,6 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// Heavy (network + uv): the packaged sidecar bootstraps a fresh kernel
-/// venv and boots a session: `cargo test -p pa-cli --test packaged_layout_e2e -- --ignored`
 #[test]
 #[ignore = "network + uv bootstrap (~minutes); the lane verifier runs it explicitly"]
 fn bootstrap_kernel_venv_from_packaged_sidecar() {
@@ -1033,7 +957,6 @@ fn bootstrap_kernel_venv_from_packaged_sidecar() {
     let box_ = sandbox();
     let venv = box_.home.path().join("kernel-venv");
 
-    // --prime-agent-bootstrap builds the venv from the exe-adjacent sidecar.
     let output = box_
         .command(staged)
         .arg("--prime-agent-bootstrap")
@@ -1060,7 +983,6 @@ fn bootstrap_kernel_venv_from_packaged_sidecar() {
     };
     assert!(venv_python.exists(), "kernel venv python missing");
 
-    // A session boots on the fresh venv, without any kernel override.
     let receipt = box_.home.path().join("kernel-receipt.json");
     let script = kernel_boot_script(&receipt);
     let mut command = box_.command(staged);

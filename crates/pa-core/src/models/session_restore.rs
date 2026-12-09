@@ -1,19 +1,11 @@
-//! Session-model restore with a bounded catalog-readiness wait: a revived
-//! session's saved model can be missing only because the boot's
-//! catalog/auth refresh has not settled. Without the wait the restore
-//! silently lands on the startup-chain default instead of the saved model.
-
 use std::time::Duration;
 
 use pa_types::ai::Model;
 
 use super::registry::ModelRegistry;
 
-/// The bounded window a session-model restore waits for in-flight catalog/auth refreshes to settle
-/// before the lookup may fail.
 pub const SESSION_MODEL_RESTORE_READINESS_TIMEOUT_MS: u64 = 5_000;
 
-/// The model is registered and its provider has configured auth (TS `findRestorable`).
 fn find_restorable(registry: &ModelRegistry, provider: &str, model_id: &str) -> Option<Model> {
     registry
         .get_all()
@@ -23,10 +15,6 @@ fn find_restorable(registry: &ModelRegistry, provider: &str, model_id: &str) -> 
         .cloned()
 }
 
-/// Find a saved session model, giving in-flight catalog/auth refreshes a
-/// bounded window to settle before the lookup may fail. A miss returns
-/// `None`, leaving the caller to fall back (and to say so: the fallback
-/// must never be silent).
 pub async fn find_session_model_with_readiness_wait(
     registry: &mut ModelRegistry,
     provider: &str,

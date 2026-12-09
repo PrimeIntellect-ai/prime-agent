@@ -1,7 +1,3 @@
-//! Terminal app: crossterm event loop driving an [`AgentView`] against a
-//! [`SessionStream`]. Both the interactive product surface and the replay
-//! verifier binary run through this single loop.
-
 use crate::editor::{Editor, EditorEvent};
 use crate::keys::key_event_to_id;
 use crate::session::{SessionEvent, SessionStream};
@@ -16,12 +12,8 @@ use std::time::Duration;
 
 pub struct AppOptions {
     pub theme: String,
-    /// Replay delay per entry while streaming history (ms). 0 = instant load.
     pub replay_delay_ms: u64,
-    /// Auto-exit after this many ms of runtime (headless verification).
     pub auto_exit_ms: Option<u64>,
-    /// Panic after the first paint (the exit-restore verifier's panic-path driver: a real unwind
-    /// on the live surface must still leave the terminal whole).
     pub panic_after_frame: bool,
 }
 
@@ -41,8 +33,6 @@ pub fn load_theme(name: &str) -> Theme {
     load_theme_with_warning(name, &crate::theme::ThemeLoadContext::default()).theme
 }
 
-/// Resolve a built-in or custom theme file using `ctx`, returning any warning
-/// when the configured name is unknown or unreadable and falls back to `prime`.
 #[must_use]
 pub fn load_theme_with_warning(
     name: &str,
@@ -52,11 +42,6 @@ pub fn load_theme_with_warning(
     crate::theme::load_theme_with_context(name, mode, ctx)
 }
 
-/// Resolve a custom theme off the paint path (AGENTS.md: first paint never
-/// awaits the package resolve behind `PackageManager::resolve`). The caller
-/// paints with [`crate::theme::LoadedTheme::prime_fallback`] immediately; the
-/// loaded theme — or its fallback warning — lands on the returned channel once
-/// the background resolve finishes.
 pub fn spawn_theme_resolution(
     settings: std::sync::Arc<dyn crate::client_settings::ClientSettings>,
     name: String,
@@ -69,9 +54,6 @@ pub fn spawn_theme_resolution(
     theme_rx
 }
 
-/// Run the view against a session stream until the stream ends and the user exits. `on_submit`
-/// receives editor submissions (unused in replay mode).
-///
 /// # Errors
 ///
 /// Returns `Err` when the surface fails to mount or the replay loop fails; the exit restore runs
@@ -95,22 +77,14 @@ fn run_app_surface(
     options: &AppOptions,
     mut on_submit: Box<dyn FnMut(&str) + Send>,
 ) -> Result<()> {
-    // The TS theme emits raw ANSI color codes regardless of NO_COLOR; match
-    // that so the same terminal renders the same frames either way.
     crossterm::style::force_color_output(true);
-    // A panic anywhere between the mount below and the deliberate teardown must still hand
-    // the terminal back whole (the same unwind-guard contract the session surface arms).
     let _surface_restore = crate::exit_restore::SurfaceRestore::armed();
     // Enable Windows VT processing before raw ANSI mode writes.
     pa_types::platform::console_init();
     // The raw-mode bracket's `cfmakeraw` write clears IXON, the kernel's one trigger for
     // lifting a pending Ctrl+S stop (see the flow e2e's launch route).
     terminal::enable_raw_mode()?;
-    // The alternate screen mounts through the ownership module (the same `pendingAltScreenHandoff`
-    // semantics the session surface uses), so the alt-screen state is tracked for every exit path.
     crate::altscreen::enter()?;
-    // The replay surface owns the same enhanced-key modes as the session: bracketed pastes
-    // arrive as one chunk.
     crate::enhanced_keys::enable(&mut std::io::stdout())?;
     let mut terminal = Terminal::new(crate::hyperlinks::stdout_backend())?;
 
@@ -142,8 +116,6 @@ fn run_app_surface(
         let (_w, h) = crossterm::terminal::size()?;
         view.set_terminal_rows(h);
         draw(&mut terminal, &mut view)?;
-        // The verifier's panic driver: the unwind must cross the live
-        // surface's unwind guard, not the already-restored exit.
         assert!(
             !options.panic_after_frame,
             "pa-tui-replay: --panic-exit reached"
@@ -161,8 +133,6 @@ fn run_app_surface(
                 _ => {}
             }
         }
-        // Materialize once per loop turn: a parked request resolves right after its key, and a
-        // background `@` search lands on a quiet turn.
         view.editor.materialize_autocomplete();
         let _ = view.editor.take_events();
 
@@ -192,8 +162,6 @@ fn handle_key(
     running: &mut bool,
     on_submit: &mut dyn FnMut(&str),
 ) {
-    // App-level bindings: ctrl+c exits the app shell in replay mode; escape cancels
-    // autocomplete.
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if view.editor.is_showing_autocomplete() {
             view.editor.cancel_autocomplete();
@@ -211,15 +179,12 @@ fn handle_key(
         return;
     }
     if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        // Ctrl+O cycles conversation detail: overview -> details -> all -> overview.
         view.cycle_detail();
         return;
     }
     let Some(id) = key_event_to_id(&key) else {
         return;
     };
-    // Transcript viewport keys (consumed before the editor in fullscreen): page scroll,
-    // top, follow.
     let (page_up, page_down, to_top, follow) = {
         let kb = view.editor.keybindings();
         (
@@ -258,8 +223,6 @@ pub fn dispatch_events(editor: &mut Editor, on_submit: &mut dyn FnMut(&str)) {
                 editor.add_to_history(&text);
                 on_submit(&text);
             }
-            // This minimal harness owns no terminal clipboard channel; the full session UI
-            // performs the copy.
             EditorEvent::Changed(_)
             | EditorEvent::AutocompleteToggled(_)
             | EditorEvent::ClipboardWrite(_) => {}
@@ -271,9 +234,6 @@ pub(crate) fn draw(
     terminal: &mut Terminal<crate::hyperlinks::LinkBackend>,
     view: &mut AgentView,
 ) -> Result<()> {
-    // The mount sequences (the alt-screen adopt/enter, the queued clear, the cursor hide) ride
-    // THIS draw's single flush: the first paint is the mount, and a mid-gap flush can never
-    // carry the clear out early over it.
     let mounting = crate::altscreen::take_first_draw_mount();
     if mounting {
         let mut out = std::io::stdout();
@@ -291,20 +251,10 @@ pub(crate) fn draw(
     view.set_terminal_rows(area.height);
     let frame = view.render_frame(width, height);
     let cursor = view.frame_cursor();
-    // The frame's embedded OSC 8 sequences drive the paint backend's hyperlink injection; install
-    // the ranges before the draw (which strips the sequences from the painted cells).
     crate::hyperlinks::install_frame(&frame);
     // OSC 133 describes shell prompts, not alternate-screen rows. In iTerm2 it can
     // disable soft alternate-screen mode and let cursor moves clear the painted grid.
-    // Keep those markers in the main-screen exit transcript only.
-    // Fullscreen paint brackets the row diff in synchronized output so terminals never display
-    // an intermediate, partly scrolled frame; a terminal without mode 2026 support ignores the
-    // two escape sequences.
     crossterm::execute!(stdout(), terminal::BeginSynchronizedUpdate)?;
-    // The hardware cursor is positioned at the focused caret for IME on every frame, but only
-    // shown when `showHardwareCursor` is on. ratatui's `set_cursor_position` shows the cursor
-    // unconditionally, so it may carry the caret only in the show case — the hidden case would
-    // leave the terminal's own cursor visible while later paints drag it across every changed row.
     let show_hardware_cursor = view.show_hardware_cursor;
     let painted = terminal.draw(|f| {
         let lines: Vec<ratatui::text::Line<'static>> =
@@ -318,8 +268,6 @@ pub(crate) fn draw(
             }
         }
     });
-    // The hidden case still positions: IME candidates anchor at the caret whether or not it
-    // is visible. The bare MoveTo rides the same sync bracket, after the paint.
     if !show_hardware_cursor {
         if let Some((row, col)) = cursor {
             if row < height && col < width {
@@ -328,18 +276,14 @@ pub(crate) fn draw(
             }
         }
     }
-    // Always release the terminal's pending update, including on paint errors.
     crossterm::execute!(stdout(), terminal::EndSynchronizedUpdate)?;
     painted?;
     if mounting {
-        // Mode setup flushes stdout, so it must follow the completed first paint.
         crate::enhanced_keys::enable(&mut stdout())?;
     }
     Ok(())
 }
 
-/// Render one frame as plain text (the headless structural dump the tmux verifier and diff
-/// tests use). ANSI styling and OSC zone markers are stripped.
 pub fn render_frame_text(view: &mut AgentView, width: u16, height: u16) -> Vec<String> {
     let frame = view.render_frame(width as usize, height as usize);
     frame

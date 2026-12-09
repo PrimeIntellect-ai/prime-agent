@@ -1,5 +1,3 @@
-//! The `/tree` list state: flatten, filter, fold, search, and navigation.
-
 use std::collections::{HashMap, HashSet};
 
 use crate::keybindings::KeybindingsManager;
@@ -13,7 +11,6 @@ mod render;
 use crate::width::str_width;
 use render::{toggle, Direction, FlattenItem};
 
-/// Tree filter modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterMode {
     Default,
@@ -46,7 +43,6 @@ impl FilterMode {
         }
     }
 
-    /// The settings' wire name (`treeFilterMode`).
     #[must_use]
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -58,7 +54,6 @@ impl FilterMode {
         }
     }
 
-    /// The status-line suffix.
     fn status_label(self) -> &'static str {
         match self {
             Self::Default => "",
@@ -70,7 +65,6 @@ impl FilterMode {
     }
 }
 
-/// Parse the settings' `treeFilterMode` wire value.
 #[must_use]
 pub fn filter_mode_from_str(value: &str) -> FilterMode {
     match value {
@@ -82,15 +76,12 @@ pub fn filter_mode_from_str(value: &str) -> FilterMode {
     }
 }
 
-/// Gutter info: the display-indent level where a connector was shown and
-/// whether the vertical bar continues (`│` vs spaces).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GutterInfo {
     position: usize,
     show: bool,
 }
 
-/// One flattened node with its visual placement.
 #[derive(Debug, Clone)]
 struct FlatNode {
     data: TreeNodeData,
@@ -101,19 +92,14 @@ struct FlatNode {
     is_virtual_root_child: bool,
 }
 
-/// What a key press did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeListAction {
-    /// Enter on a row: navigate to the entry id.
     Select(String),
-    /// Escape with no active search: close the tree.
     Cancel,
-    /// `app.tree.editLabel` on a row.
     EditLabel(String),
     None,
 }
 
-/// The flattened, filtered, foldable tree list.
 pub struct TreeList {
     flat: Vec<FlatNode>,
     filtered: Vec<usize>,
@@ -133,8 +119,6 @@ pub struct TreeList {
 }
 
 impl TreeList {
-    /// Build the list over one session tree; `current_leaf_id` marks the
-    /// active branch, `initial_selected` the preselected entry.
     pub fn new(
         tree: &[TreeNode],
         current_leaf_id: Option<String>,
@@ -179,15 +163,11 @@ impl TreeList {
         self.tool_calls = tree_display::collect_tool_calls(&entries);
     }
 
-    /// The ids on the root-to-current-leaf path (the `•` markers).
     fn build_active_path(&mut self) {
         self.active_path.clear();
         let Some(leaf) = self.current_leaf_id.clone() else {
             return;
         };
-        // An id-indexed walk: a scan per hop turns the walk quadratic on
-        // a linear session. The visited set terminates a corrupted
-        // parent cycle.
         let index_by_id: HashMap<&str, usize> = self
             .flat
             .iter()
@@ -208,11 +188,7 @@ impl TreeList {
         }
     }
 
-    /// Flatten the tree: active-leaf roots/children come first,
-    /// single-child chains stay flat, branch points indent one level
-    /// and record gutters for descendants.
     fn flatten_tree(roots: &[TreeNode], leaf_id: Option<&str>) -> Vec<FlatNode> {
-        // Which subtrees contain the active leaf (post-order, iterative).
         let mut contains_active: HashMap<*const TreeNode, bool> = HashMap::new();
         {
             let mut all: Vec<&TreeNode> = Vec::new();
@@ -236,7 +212,6 @@ impl TreeList {
 
         let mut result: Vec<FlatNode> = Vec::new();
         let mut ordered_roots: Vec<&TreeNode> = roots.iter().collect();
-        // Active-leaf root first (stable within the groups).
         ordered_roots.sort_by_key(|node| !has(node));
         let mut stack: Vec<FlattenItem> = Vec::new();
         for (index, root) in ordered_roots.iter().enumerate().rev() {
@@ -280,7 +255,6 @@ impl TreeList {
             } else {
                 indent
             };
-            // Gutter position: the connector's display level.
             let current_display_indent = if multiple_roots {
                 indent.saturating_sub(1)
             } else {
@@ -314,7 +288,6 @@ impl TreeList {
         result
     }
 
-    /// Whether an entry passes the active filter.
     fn passes_filter(&self, index: usize) -> bool {
         let node = &self.flat[index];
         let entry = &node.data.entry;
@@ -324,8 +297,6 @@ impl TreeList {
             ..
         } = entry
         {
-            // Assistant messages with only tool calls are hidden unless
-            // the current leaf or an error/abort.
             if !is_current_leaf {
                 let has_text = tree_display::assistant_has_text(assistant);
                 let is_error_or_aborted = !matches!(
@@ -388,8 +359,6 @@ impl TreeList {
             })
     }
 
-    /// Recompute the filtered view: filters, fold-skips, visual
-    /// structure, and cursor preservation.
     pub fn apply_filter(&mut self) {
         if !self.filtered.is_empty() {
             self.last_selected_id = self
@@ -401,7 +370,6 @@ impl TreeList {
         self.filtered = (0..self.flat.len())
             .filter(|index| self.passes_filter(*index))
             .collect();
-        // Descendants of folded nodes are skipped.
         if !self.folded.is_empty() {
             let mut skip: HashSet<String> = HashSet::new();
             for node in &self.flat {
@@ -437,9 +405,6 @@ impl TreeList {
         }
     }
 
-    /// Recompute indent/connectors for the filtered view: hidden
-    /// intermediates reattach descendants to the nearest visible
-    /// ancestor.
     fn recalculate_visual_structure(&mut self) {
         self.visible_parent.clear();
         self.visible_children.clear();
@@ -449,9 +414,6 @@ impl TreeList {
             .iter()
             .filter_map(|index| self.flat[*index].data.entry.id().map(str::to_string))
             .collect();
-        // Nearest visible ancestors resolve in one pass over the
-        // parent-index graph: hidden chains memoize, and the stamp array
-        // closes corrupted parent cycles.
         let index_by_id: HashMap<&str, usize> = self
             .flat
             .iter()
@@ -473,9 +435,6 @@ impl TreeList {
             .iter()
             .map(|node| node.data.entry.id().is_some_and(|id| visible.contains(id)))
             .collect();
-        // `memo[node]` holds `Some(outcome)` once resolved (the visible
-        // ancestor's flat index, `None` when no visible ancestor exists);
-        // `stamp[node]` marks the chain the current walk already walked.
         let mut memo: Vec<Option<Option<usize>>> = vec![None; self.flat.len()];
         let mut stamp: Vec<u32> = vec![0; self.flat.len()];
         let mut generation = 0u32;
@@ -484,7 +443,6 @@ impl TreeList {
                 Some(id) => id.to_string(),
                 None => continue,
             };
-            // Hidden nodes never join the visible tree.
             if !visible.contains(&id) {
                 continue;
             }
@@ -526,7 +484,6 @@ impl TreeList {
             .cloned()
             .unwrap_or_default();
         self.multiple_roots = visible_root_ids.len() > 1;
-        // DFS over the visible tree, recomputing placement.
         #[allow(clippy::type_complexity)]
         let mut stack: Vec<(String, usize, bool, bool, bool, Vec<GutterInfo>, bool)> = Vec::new();
         for (index, root_id) in visible_root_ids.iter().enumerate().rev() {
@@ -541,7 +498,6 @@ impl TreeList {
                 self.multiple_roots,
             ));
         }
-        // Each visited id's row resolves through one index map, not a scan.
         let index_by_id: HashMap<String, usize> = self
             .flat
             .iter()
@@ -610,8 +566,6 @@ impl TreeList {
         }
     }
 
-    /// Index (into `filtered`) of the nearest visible entry from `entry_id`
-    /// walking up the parent chain.
     fn find_nearest_visible_index(&self, entry_id: Option<&str>) -> usize {
         if self.filtered.is_empty() {
             return 0;
@@ -624,7 +578,6 @@ impl TreeList {
                 self.flat[*index].data.entry.id().map(|id| (id, position))
             })
             .collect();
-        // The same id-indexed walk as [`Self::build_active_path`].
         let index_by_id: HashMap<&str, usize> = self
             .flat
             .iter()
@@ -648,7 +601,6 @@ impl TreeList {
         self.filtered.len() - 1
     }
 
-    /// The selected entry's id, when one row is selected.
     #[must_use]
     pub fn selected_id(&self) -> Option<String> {
         self.filtered
@@ -656,8 +608,6 @@ impl TreeList {
             .and_then(|index| self.flat[*index].data.entry.id().map(str::to_string))
     }
 
-    /// Move the cursor onto one entry (the nearest visible row when the
-    /// entry is hidden).
     pub fn move_selection_to(&mut self, entry_id: Option<&str>) {
         self.selected = self.find_nearest_visible_index(entry_id);
         if !self.filtered.is_empty() {
@@ -673,14 +623,11 @@ impl TreeList {
         &self.search_query
     }
 
-    /// The session's current leaf id (the active-branch tip).
     #[must_use]
     pub fn current_leaf_id(&self) -> Option<&str> {
         self.current_leaf_id.as_deref()
     }
 
-    /// The label currently attached to an entry (the label-edit input's
-    /// initial value).
     #[must_use]
     pub fn label_of(&self, entry_id: &str) -> Option<String> {
         self.flat
@@ -689,13 +636,10 @@ impl TreeList {
             .and_then(|node| node.data.label.clone())
     }
 
-    /// Fold or unfold state for one entry id (the connector's ⊟/⊞ marker).
     fn is_folded(&self, id: &str) -> bool {
         self.folded.contains(id)
     }
 
-    /// Whether a node can fold: it has visible children and is a root
-    /// or a branch-point child.
     fn is_foldable(&self, id: &str) -> bool {
         let children = self.visible_children.get(&Some(id.to_string()));
         if children.is_none_or(Vec::is_empty) {
@@ -710,8 +654,6 @@ impl TreeList {
         }
     }
 
-    /// The next branch-segment start in a direction: fold-or-up walks
-    /// the parent chain, unfold-or-down follows children.
     fn find_branch_segment_start(&self, direction: Direction) -> usize {
         let Some(selected_id) = self.selected_id() else {
             return self.selected;
@@ -771,8 +713,6 @@ impl TreeList {
         }
     }
 
-    /// Handle one key id. Returns the action for the caller to run.
-    ///
     /// # Panics
     ///
     /// Cannot panic: the `expect` runs only when the foldable check
@@ -867,9 +807,6 @@ impl TreeList {
         } else if kb.matches(id, "app.tree.toggleLabelTimestamp") {
             self.show_label_timestamps = !self.show_label_timestamps;
         } else if let Some(text) = crate::editor::decode_printable(id) {
-            // Printable characters build the search query. TS's final arm
-            // reads raw key data, where only printables join; the port gets
-            // parsed ids, so the editor's printable decode gates the append.
             self.search_query.push_str(&text);
             self.folded.clear();
             self.apply_filter();
@@ -877,9 +814,6 @@ impl TreeList {
         action
     }
 
-    /// One bracketed paste into the search query: TS's raw-data arm
-    /// drops the control bytes (its `hasControlChars` gate), the
-    /// printable text joins the query, and the folds re-run.
     pub fn paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         if clean.is_empty() {
@@ -890,7 +824,6 @@ impl TreeList {
         self.apply_filter();
     }
 
-    /// Update one node's label after a save (TS `updateNodeLabel`).
     pub fn update_node_label(&mut self, entry_id: &str, label: Option<String>, timestamp: &str) {
         if let Some(node) = self
             .flat
@@ -900,7 +833,6 @@ impl TreeList {
             node.data.label.clone_from(&label);
             node.data.label_timestamp = label.map(|_| timestamp.to_string());
         }
-        // Keep the filtered view consistent with the labeled-only filter.
         if self.filter_mode == FilterMode::LabeledOnly {
             self.apply_filter();
         }

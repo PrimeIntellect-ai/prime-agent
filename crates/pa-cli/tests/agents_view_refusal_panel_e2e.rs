@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the agents view's refusal panel: a session
-//! open refused by a live foreign lease holder (the operator's case)
-//! surfaces as the multi-line notice panel with both ways out (the
-//! continue path and the take-over kill) visible and wrapped.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -73,8 +65,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     }
 }
 
-/// A saved-session fixture: a version-3 header, a display name, and one exchange, so the agents
-/// view's catalog carries its row.
 fn write_fixture(dir: &Path, id: &str, name: &str) -> PathBuf {
     let path = dir.join(format!("{id}.jsonl"));
     let content = format!(
@@ -114,8 +104,6 @@ fn frame_text(frames: &[String]) -> String {
     frames.join("\n")
 }
 
-/// The refused open surfaces as the notice panel with both ways out (continue and
-/// take-over kill), dismissed by any key.
 #[tokio::test]
 async fn the_refused_open_renders_both_ways_out_as_the_notice_panel() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -124,8 +112,6 @@ async fn the_refused_open_renders_both_ways_out_as_the_notice_panel() {
     std::fs::create_dir_all(&sessions).expect("sessions dir");
     let session_path = write_fixture(&sessions, "held-session", "held session");
 
-    // The foreign holder: this test process takes the runtime lease, the role the
-    // other product's daemon worker plays on the shared session store.
     std::env::set_var(pa_daemon::lease::SESSION_LEASES_ENABLED_ENV, "1");
     std::env::set_var(
         pa_daemon::lease::SESSION_LEASE_OWNER_ID_ENV,
@@ -139,7 +125,6 @@ async fn the_refused_open_renders_both_ways_out_as_the_notice_panel() {
 
     let daemon = spawn_daemon(&dir.path().join("daemon.sock"), &agent_dir);
 
-    // The refused open hands back to the agents view.
     let options = pa_tui::interactive::InteractiveOptions {
         socket_path: daemon.socket.clone(),
         cwd: PathBuf::from("/tmp"),

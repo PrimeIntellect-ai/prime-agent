@@ -49,9 +49,6 @@ pub fn openai_sdk_error_message(status: Option<u16>, body: &str) -> String {
     }
 }
 
-/// Build the error for a non-OK provider response: the SDK-style message plus the structured pieces
-/// (`status`, body, headers) the stream-failure classification reads for diagnostics and retry
-/// decisions.
 pub fn openai_http_error(
     status: Option<u16>,
     body: &str,
@@ -86,9 +83,6 @@ pub fn openai_stream_error(
     openai_http_error(status, &json!({ "error": error }).to_string(), headers)
 }
 
-/// The `OpenRouter` extra-information field the TS provider appends to the error message:
-/// `error.metadata.raw` on the SDK error (the response body's `error` object). `None` unless truthy
-/// per JS rules.
 pub fn openrouter_raw_metadata(error: &ProviderError) -> Option<String> {
     let body = match error {
         ProviderError::Http(http) => http.body.as_deref()?,
@@ -99,8 +93,6 @@ pub fn openrouter_raw_metadata(error: &ProviderError) -> Option<String> {
     js_truthy(&raw).then(|| js_to_string(&raw))
 }
 
-/// JS truthiness for JSON values: `null`, `false`, `0`, and `""` are falsy;
-/// every other value is truthy.
 fn js_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -111,9 +103,6 @@ fn js_truthy(value: &Value) -> bool {
     }
 }
 
-/// JS `String(value)` coercion for the template-literal append in the TS provider. Objects
-/// stringify as `"[object Object]"`, arrays join their elements with `,` (recursively,
-/// `null`/`undefined` as empty).
 fn js_to_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),

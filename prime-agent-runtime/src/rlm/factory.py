@@ -1,47 +1,3 @@
-"""Validation and compilation for factory specifications.
-
-A continual-harness ``factory`` entry stores a declarative state machine of
-subagent states in ``arguments["machine"]``: entry states (whose inputs
-are all optional), guarded transitions between states, and bounded re-entry
-(``max_entries``). The original DAG form in ``arguments["dag"]`` stays as
-sugar: it compiles to machine form (each node becomes a state entered
-once; a node's full effective dependency set compiles to ONE join
-transition that waits for every predecessor, so fan-in nodes never start
-after a single parent settles with a blocked second transition). Wait
-states are specified for the communication series but gated here:
-the watch host handlers (``rlm.watch.*``) do not exist yet, so a state
-carrying a ``wait`` block is rejected at write time.
-
-This module asks the host's Rust validator for the write-time dry run of
-both forms (``check_factory_spec``), compiles dag sugar to machine form,
-and canonicalizes a valid spec (defaults applied, the canonical MACHINE
-form) -- plus the
-executor (``FactoryExecutor`` and the ``rlm.factory`` namespace:
-run/status/stop/resume) that runs canonicalized machines through the
-existing RLM supervisor: states are admitted with ``rlm.spawn``, settled
-through ``rlm.collect``, and cancelled with ``rlm.delete_subagent``. The
-supervisor owns the children; the executor owns the run state in kernel
-memory, persisted under the session artifact dir
-(``$RLM_SESSION_DIR/factory-runs``: one JSON snapshot per run — forced on
-state changes and settle evaluations, throttled otherwise — plus a
-mutation journal for the instance batches and admissions in between): a
-kernel restart loses only the control-loop tasks; the registry rehydrates
-on the next factory use and the runs continue — children are
-supervisor-owned and never depended on the kernel, so a finished child's
-emitted outputs are still collected after any restart.
-
-The full agent-facing reference — authoring rules, guards/joins/cycles,
-foreach, budgets, stall detectors, and the ``rlm.factory`` API with worked
-examples — is embedded in this module as ``FACTORY_HELP``;
-``rlm.factory.help()`` returns it with no filesystem resolution, so
-packaged kernels (where the repo layout is not adjacent) see the same
-guide.
-
-The namespace is opt-in: while the ``factory.enabled`` setting is off (the
-default; the user turns it on with ``/factory on``), every ``rlm.factory``
-call except ``help()`` and every factory harness write refuses with one
-clean message (``FACTORY_DISABLED_MESSAGE``), never a crash.
-"""
 
 from __future__ import annotations
 
@@ -82,12 +38,10 @@ SUBAGENT_NAME_MAX_LENGTH = 64
 
 
 def _is_int(value: Any) -> bool:
-    """True for real integers; booleans are not accepted as ints."""
     return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _is_number(value: Any) -> bool:
-    """True for real numbers; booleans are not accepted as numbers."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -96,13 +50,11 @@ def _is_nonempty_str(value: Any) -> bool:
 
 
 def _port_list(node: dict[str, Any], key: str) -> list[Any]:
-    """Return the node's inputs/outputs list, or [] when absent or malformed."""
     raw = node.get(key)
     return raw if isinstance(raw, list) else []
 
 
 def _declared_port_types(node: dict[str, Any], key: str) -> dict[str, str]:
-    """Map port name to type for well-formed entries of the node's port list."""
     ports: dict[str, str] = {}
     for entry in _port_list(node, key):
         if isinstance(entry, dict):
@@ -113,7 +65,6 @@ def _declared_port_types(node: dict[str, Any], key: str) -> dict[str, str]:
 
 
 def _input_sources(node: dict[str, Any]) -> list[str]:
-    """Source node ids referenced by the node's inputs."""
     sources: list[str] = []
     for inp in _port_list(node, "inputs"):
         if not isinstance(inp, dict):
@@ -125,7 +76,6 @@ def _input_sources(node: dict[str, Any]) -> list[str]:
 
 
 def _is_machine_form(spec: Any) -> bool:
-    """Machine form wins whenever a states/transitions key is present."""
     return isinstance(spec, dict) and ("states" in spec or "transitions" in spec)
 
 
@@ -134,9 +84,6 @@ _UNSET: Any = object()
 
 
 def _is_json_data(value: Any) -> bool:
-    """True when ``value`` survives a JSON round trip unchanged (no tuples,
-    non-string keys, or non-finite floats), so the spec the host checks is
-    the spec that runs."""
     try:
         return json.loads(json.dumps(value, allow_nan=False)) == value
     except (TypeError, ValueError):
@@ -165,9 +112,6 @@ def check_factory_spec(
 
 
 async def _validate_for_run(spec: Any) -> int:
-    """Check a spec with the host before a run starts; answers the
-    ``max_transitions`` bound the run caps its default at. Raises
-    ``ValueError`` with every error."""
     from . import host_request
 
     reply = await host_request("factory.validate", {"spec": spec})
@@ -177,12 +121,6 @@ async def _validate_for_run(spec: Any) -> int:
 
 
 def _compile_dag(dag: dict[str, Any]) -> dict[str, Any]:
-    """Compile a validated dag-form spec into machine form: each node
-    becomes a state (an entry state when it has no dependency,
-    ``max_entries`` 1), and its whole dependency set (``depends_on`` plus
-    every input source) becomes ONE guard-less join transition, so a fan-in
-    node waits for all its predecessors; a single dependency stays a plain
-    ``from``."""
     machine: dict[str, Any] = {"states": [], "transitions": []}
     if dag.get("run") is not None:
         machine["run"] = copy.deepcopy(dag["run"])
@@ -204,15 +142,6 @@ def _compile_dag(dag: dict[str, Any]) -> dict[str, Any]:
 
 
 def _canonicalize_machine(machine: dict[str, Any]) -> dict[str, Any]:
-    """Apply defaults to a validated machine and normalize it into a clean dict.
-
-    Defaults: run failure_policy 'escalate', run max_parallel 8, run
-    max_transitions 10 per state (a run caps it at the host's bound), run
-    max_children 10000,
-    state entry False, state max_entries 1, state lifecycle 'task', state
-    retries 0, state failure_policy copied from the run policy, and
-    transition on 'settled'.
-    """
     run_in = machine.get("run") if isinstance(machine.get("run"), dict) else {}
     run_policy = run_in.get("failure_policy", RUN_FAILURE_POLICY_DEFAULT)
     states_count = len(machine.get("states") or [])
@@ -367,9 +296,6 @@ __all__ = [
 ]
 
 
-# Executor: run a canonicalized machine through the RLM supervisor.
-# ---------------------------------------------------------------------------
-
 ANSWER_CAPTURE_CAP = 200
 """Local cap for captured-answer PREVIEWS: the ``answer_captured`` ledger
 event and the status node's ``answer_preview`` stay compact (the host's
@@ -418,8 +344,6 @@ streaming monitor's ceiling. The host bridge caps its own lane lower
 (``FACTORY_HOST_WATCH_TIMEOUT_MS``); this is the kernel-side bound."""
 
 LAST_FIRED_WINDOW = 10
-# The unscoped graph's terminal-history window: the newest terminal runs
-# the all-runs reply carries (every live run reports regardless).
 GRAPH_RUNS_WINDOW = 20
 """Trailing fired transitions the graph snapshot reports for edge marking."""
 
@@ -502,10 +426,7 @@ FACTORY_OUTPUTS_FILE = "factory-outputs.json"
 child's ``factory.emit`` host request writes it, the executor reads it."""
 
 RUNS_DIR_NAME = "factory-runs"
-#: The append-only tombstone ledger: one line per terminal run (the
-#: registry's durable post-mortem record — see _retire_run_files).
 RETIRED_RUNS_FILE = "retired.jsonl"
-#: The tombstone read bound: status answers the record, not the history.
 RETIRED_RUNS_READ_LIMIT = 1_000
 """The run registry's durable home: one subdirectory of the session
 artifact dir, one JSON snapshot per run. The host exports the artifact
@@ -683,29 +604,21 @@ TERMINAL_ENTRY_STATUSES = ("done", "error", "cancelled")
 
 
 def _is_rate_limit_error(message: str) -> bool:
-    """Heuristic: the host reports admission failures as error strings."""
     lowered = message.lower()
     return any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
 
 
 def _is_infra_error(message: str) -> bool:
-    """Heuristic: the supervisor reports worker deaths and lost supervisor
-    links as one-shot error settles (``Child worker unreachable`` after the
-    daemon's unreachable-probe streak, or a ``supervisor link ...`` error
-    from a failed kickoff). Infra, not the task's failure."""
     lowered = message.lower()
     return any(marker in lowered for marker in _INFRA_ERROR_MARKERS)
 
 
 def _is_missing_child_error(error: BaseException | str) -> bool:
-    """True when the supervisor reports that a child id no longer exists in the
-    current parent session (as opposed to a teardown refusal or transport fault)."""
     lowered = str(error).lower()
     return any(marker in lowered for marker in _MISSING_CHILD_MARKERS)
 
 
 def _transition_run_state(run: "FactoryRun", target: RunState) -> None:
-    """Validate and apply an explicit run-lifecycle state transition."""
     current = RunState(run.state)
     if target not in RUN_STATE_TRANSITIONS[current]:
         raise ValueError(f"illegal factory run state transition: {current.value!r} -> {target.value!r}")
@@ -713,16 +626,6 @@ def _transition_run_state(run: "FactoryRun", target: RunState) -> None:
 
 
 def _child_name(run_id: str, state_id: str, instance_index: int, attempt: int) -> str:
-    """Unique, readable sibling name for one spawned instance (host caps names at 64).
-
-    A long state id is truncated but always disambiguated with a digest of
-    the full id: two states sharing a 20-character prefix would otherwise
-    produce the same sibling name, and the second admission would fail the
-    supervisor's unique-name requirement. The digest is 64-bit (16 hex
-    characters), so even a pathological 1024-state run sharing one prefix
-    has a negligible collision chance; the longest name stays under the
-    host's 64-character cap.
-    """
     if len(state_id) <= 20:
         token = state_id
     else:
@@ -737,38 +640,12 @@ def _child_name(run_id: str, state_id: str, instance_index: int, attempt: int) -
 
 
 def _run_prefix(run_id: str) -> str:
-    """The run-scoped label prefix (the generated label's third part)."""
     return run_id[:6]
 
 
 def _spawn_label(
     configured: str | None, run_id: str, state_id: str, instance_index: int, attempt: int
 ) -> str:
-    """Sibling label for one spawned instance: the state's configured inline
-    subagent ``name`` prefixed with the run id, else the generated label.
-
-    Every machine child label is run-scoped: the supervisor's sibling
-    names are per-parent-session, and a parent session outlives its runs,
-    so a verbatim configured name would collide with a prior run's
-    settled children (they stay registered for the run's life) or with a
-    live agent of the same name -- the M1 unresolvable-pause class.
-    The ``<run6>-`` prefix (the same run slug the generated label
-    carries) keeps cross-run admissions unique; agents message the child
-    by the label the run reports (the ``spawned`` event's ``name`` and
-    the status node's instance rows), not by the configured name alone.
-
-    The SAME disambiguation suffixes as the generated label -- ``i<n>``
-    for later instances (re-entry, foreach fan-out), ``a<n>`` for retries
-    -- keep every admission within a run unique: the supervisor rejects
-    duplicate sibling names, and one state's settled children stay
-    registered for the run's life, so a re-entering state
-    (``max_entries`` > 1) would collide with its own earlier child on an
-    unprefixed repeat.
-
-    A suffixed label never exceeds the host's 64-character spawn-name cap:
-    an overflowing base shrinks to a digest-suffixed token of the full
-    name, exactly like the generated label's state-id token.
-    """
     if configured is None:
         return _child_name(run_id, state_id, instance_index, attempt)
     suffix_parts = [f"i{instance_index}"] if instance_index > 0 else []
@@ -777,12 +654,6 @@ def _spawn_label(
     suffix = "".join(f"-{part}" for part in suffix_parts)
     base = f"{_run_prefix(run_id)}-{configured}"
     if len(base) + len(suffix) > SUBAGENT_NAME_MAX_LENGTH:
-        # The host caps spawn names at 64 characters, so a suffixed label
-        # that would exceed it shrinks its base first -- and a bare
-        # truncation could collide (two long configured names sharing the
-        # truncated prefix), so the base keeps a digest of the full name
-        # exactly like the generated label's state-id token: distinct
-        # names stay distinct, and every admission fits the cap.
         digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
         room = max(SUBAGENT_NAME_MAX_LENGTH - len(suffix) - len(digest) - 1, 0)
         base = f"{base[:room]}-{digest}"
@@ -790,13 +661,6 @@ def _spawn_label(
 
 
 def _suffixed_spawn_form(base: str, candidate: str) -> bool:
-    """True when ``candidate`` is a spawn label ``base`` can produce.
-
-    A state configured as ``base`` names its later children ``base-i<n>``
-    (re-entry, foreach fan-out) and ``base-a<n>`` (retries, ``n`` >= 2);
-    the never-generated ``-i0`` and ``-a1`` do not count, so a candidate
-    carrying them cannot collide and stays valid.
-    """
     if not candidate.startswith(base + "-"):
         return False
     remainder = candidate[len(base) + 1 :]
@@ -811,24 +675,6 @@ def _suffixed_spawn_form(base: str, candidate: str) -> bool:
 
 
 def _terminal_json_object(answer: str) -> str | None:
-    """The bare JSON object that terminates the answer, if one does.
-
-    A string-aware balanced-brace scan walks the answer's top-level object
-    spans (braces inside string literals never count); the terminal object
-    is the last balanced span that only benign residue -- whitespace or
-    punctuation such as fence fragments, dashes, or dots, never letters,
-    digits, quotes, or more brackets -- follows. That is the settle shape
-    the strict fence contract rejected: a JSON tail emitted as plain text
-    after prose, an unclosed fence, or a dirty tail. Prose is never JSON
-    syntax: quotes outside an object do not open strings, and a brace in
-    prose only opens a candidate where it starts a string key -- so a
-    settle that mentions a block or leaves a quote open still finds its
-    terminal object. An object followed by prose or by a later incomplete
-    emit stays non-terminal -- the whole-answer fallback and the
-    truncation error own those cases -- an unterminated candidate owns the
-    tail (a truncated emit never binds), and the output-name check applies
-    to this candidate exactly as to a fence.
-    """
     length = len(answer)
     last: tuple[int, int] | None = None
     index = 0
@@ -836,8 +682,6 @@ def _terminal_json_object(answer: str) -> str | None:
         if answer[index] != "{":
             index += 1
             continue
-        # a candidate opens only where its brace starts a string key; a
-        # stray brace in prose is not syntax and hides nothing
         cursor = index + 1
         while cursor < length and answer[cursor].isspace():
             cursor += 1
@@ -868,8 +712,6 @@ def _terminal_json_object(answer: str) -> str | None:
                     break
             cursor += 1
         if depth:
-            # an unterminated candidate is a truncated emit: it owns the
-            # tail, so nothing later binds
             return None
         index = cursor
     if last is None:
@@ -882,20 +724,6 @@ def _terminal_json_object(answer: str) -> str | None:
 def _parse_json_output(
     answer: str, output_name: str, *, truncated_at: int | None = None
 ) -> tuple[Any, str | None]:
-    """Extract one named JSON output from an upstream answer.
-
-    Prefers the fenced `````json`` block whose object contains the output
-    name, scanning trailing blocks first (an answer with several fences,
-    e.g. a verdict block followed by a summary block, binds from whichever
-    block carries the port), then the answer's terminal bare JSON object
-    (``_terminal_json_object``), then falls back to parsing the whole
-    answer. The output-name requirement is the same for every shape: only
-    an object that contains the port binds, so widening the accepted
-    shapes never widens the contract. Returns ``(value, None)`` or
-    ``(None, error_sentence)``. A capture cut at the binding cap
-    (``truncated_at``) names the size and the cap in the error, so a
-    too-large fenced JSON reads as a size problem, not a missing output.
-    """
     candidates: list[str] = list(reversed(_FENCED_JSON_RE.findall(answer)))
     terminal = _terminal_json_object(answer)
     if terminal is not None:
@@ -925,14 +753,6 @@ def _parse_json_output(
 def _render_prompt(
     template: str, values: dict[str, str], params: "dict[str, str] | None" = None
 ) -> str:
-    """Render bound input values (and the run's params) into a prompt template.
-
-    Each ``{input_name}`` or ``{param_name}`` placeholder is replaced in a
-    single pass (a value that itself looks like a placeholder is never
-    re-substituted). Inputs without a placeholder are appended in a
-    trailing ``## Inputs`` section, so no bound value is dropped; a param
-    without one is simply not used by this prompt.
-    """
     combined = {**(params or {}), **values}
     if not combined:
         return template
@@ -952,9 +772,6 @@ def _render_prompt(
 
 
 def _json_equal(actual: Any, expected: Any) -> bool:
-    """JSON-strict equality for eq/ne guards: a boolean never equals a
-    number (true != 1, false != 0), numbers compare numerically (1 == 1.0),
-    and everything else compares within its own type."""
     if isinstance(actual, bool) or isinstance(expected, bool):
         return isinstance(actual, bool) and isinstance(expected, bool) and actual is expected
     if actual is None or expected is None:
@@ -970,13 +787,6 @@ def _json_equal(actual: Any, expected: Any) -> bool:
 
 
 def _guard_passes(when: dict[str, Any], outputs: dict[str, Any]) -> bool:
-    """Evaluate one transition guard over a settle's captured outputs.
-
-    A missing or unparseable port fails every op except ``exists`` (which is
-    explicitly false then); ``ne`` needs a found value to compare against.
-    ``eq``/``ne`` compare JSON-strictly (bools never equal numbers); an
-    empty ``contains`` needle is defensively false.
-    """
     port = when.get("output")
     value: Any = None
     found = False
@@ -1028,11 +838,6 @@ def _guard_passes(when: dict[str, Any], outputs: dict[str, Any]) -> bool:
 
 
 class _PythonProcess:
-    """One python state call: a short-lived isolated subprocess.
-
-    stdout and stderr go to temp files, so a large output never blocks the
-    child on a full pipe and the kernel needs no reader task.
-    """
 
     def __init__(self, proc: Any, stdout: IO[bytes], stderr: IO[bytes]) -> None:
         self.proc = proc
@@ -1048,8 +853,6 @@ class _PythonProcess:
         from .bash import _child_env
 
         env = {key: value for key, value in _child_env().items() if not key.startswith("RLM_")}
-        # The session running the machine, for states that act on its behalf
-        # (a Discord gate asks from the owner's help thread).
         if os.environ.get("RLM_SESSION_ID"):
             env[FACTORY_OWNER_SESSION_ENV] = os.environ["RLM_SESSION_ID"]
         stdout, stderr = tempfile.TemporaryFile(), tempfile.TemporaryFile()
@@ -1070,7 +873,6 @@ class _PythonProcess:
         return cls(proc, stdout, stderr)
 
     def _kill(self) -> None:
-        """Kill the call's whole process group (the process alone on Windows)."""
         if os.name == "posix":
             from .bash import _signal_group
 
@@ -1079,18 +881,14 @@ class _PythonProcess:
             try:
                 self.proc.kill()
             except ProcessLookupError:
-                pass  # already exited
+                pass
 
     async def stop(self) -> None:
-        """Kill a running call, wait for it to exit, and release its files."""
         self._kill()
         await self.proc.wait()
         self.finish()
 
     def finish(self) -> tuple[str, str]:
-        """Read stdout and the stderr tail of an exited call, then close both.
-        A call lives no longer than its exit: anything it left running in its
-        process group is killed."""
         self._kill()
         self._stdout.seek(0)
         stdout = self._stdout.read().decode("utf-8", "replace")
@@ -1221,7 +1019,7 @@ class _StateRun:
     entries: list[_StateEntry] = field(default_factory=list)
     instance_counter: int = 0
     error: str | None = None
-    cancelled: bool = False  # set by stop()/fail_fast for never-entered states
+    cancelled: bool = False
 
     @property
     def lifecycle(self) -> str:
@@ -1251,12 +1049,6 @@ class FactoryRun:
     run_id: str
     spec_id: str
     name: str | None
-    # The canonicalized machine this run executes: a stored entry's spec or
-    # a library machine's template, kept read-only. The graph snapshot's
-    # static structure (states, transitions, run block) reads it, so
-    # agents and the TUI see the machine the run validated, and
-    # export_machine serializes the exact machine a run is running
-    # (byte-pretty, stable formatting).
     machine: "dict[str, Any]" = field(default_factory=dict)
     state: RunState = RunState.RUNNING
     stopped_from_terminal: bool = False
@@ -1294,39 +1086,12 @@ class FactoryRun:
     transitions_fired: int = 0
     tool_use_total: int = 0
     task: "Any | None" = None
-    # The control loop's generation: resume() bumps it so a pause-path task
-    # that is still winding down (an in-flight milestone await) can never
-    # continue as a second concurrent control loop. The task captures its
-    # generation at start and re-checks it after every await.
     loop_generation: int = 0
-    # Rate-limit backoff deadline (seconds on the injected clock): admission
-    # defers instead of sleeping inside the loop, so the loop can keep
-    # collecting children while admission waits out the deadline.
     admission_backoff_until: float | None = None
-    # Join-transition bookkeeping: the last-fired (source id, settle index)
-    # signature per join, keyed by the transition's canonical index and
-    # target, so a join whose sources settle in one collect batch fires
-    # once, not once per source settle, re-fires only when a source
-    # settles again, keeps ONE key across the source states that share the
-    # transition object, and survives the registry snapshot verbatim (an
-    # in-memory object id() key would not).
     join_fired: dict[tuple[int, str], frozenset[tuple[str, int]]] = field(default_factory=dict)
-    # Watch bookkeeping: bumped on every ledger event (every observable
-    # mutation emits one), and every registered watch future resolves with
-    # the new revision. ``factory.watch`` compares signatures, so a bump
-    # that leaves the run's state/instance shape unchanged just re-arms.
     revision: int = 0
     watchers: list = field(default_factory=list)
-    # The event ledger's seq watermark: rehydrated events keep their seqs,
-    # so this boot's events number above them (``_event`` numbers from
-    # here; the snapshot keeps the trailing window, whose seqs can be high).
     seq_base: int = 0
-    # The run budget's paused-time accounting: the total wall time the run
-    # has spent paused (waiting for the owner), which the budget excludes
-    # (``elapsed = now - started_at - paused_ms``) so an escalate pause
-    # does not spend the budget, and the pause in flight's start moment
-    # (folded into paused_ms at the resume; rebased with the other clock
-    # fields after a host restart).
     paused_ms: float = 0.0
     pause_started_at: float | None = None
 
@@ -1335,38 +1100,10 @@ _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 
 
 def _frame_has_lone_surrogate(value: Any) -> bool:
-    """Whether the structure carries a lone surrogate anywhere — a KEY or
-    a value (round-11 probe R11-01: the recursive shape skipped dict keys,
-    and a lone surrogate in a KEY rode the contract inputs into every
-    spawn frame, persisting across boots).
-
-    One json.dumps scan, no Python recursion (round-11 probe R11-03: the
-    recursive cleaner blew the interpreter stack on 500-level legal JSON;
-    json's own C encoder carries the depth).
-    """
     return _LONE_SURROGATE_RE.search(json.dumps(value, ensure_ascii=False)) is not None
 
 
 def _clean_surrogates(value: Any) -> Any:
-    r"""Render lone surrogates in decoded content protocol-safe — a KEY
-    or a value (round-11 probe R11-01, fix shape C).
-
-    Python's json decoder accepts a lone ``\udXXX`` escape and returns a
-    lone surrogate code point; the kernel's ``_send`` re-encodes it as the
-    same escape, and the host's serde_json rejects that frame — "Kernel
-    protocol error" for the session. The round-10 shape cleaned values but
-    skipped dict KEYS (a lone surrogate in a key rode the contract inputs
-    into every spawn frame and persisted across boots), and its recursion
-    blew the interpreter stack on deep legal JSON.
-
-    One json.dumps(ensure_ascii=False) scan carries the depth in C and
-    surfaces any lone surrogate — key or value — as a raw code point in
-    the text. The common case returns the original object untouched. A
-    dirty structure round-trips once through the regex: each lone
-    surrogate becomes a literal backslash-escape TEXT (json.loads keeps
-    it as text — the rendered escape), while valid astral characters are
-    single code points and pass untouched.
-    """
     text = json.dumps(value, ensure_ascii=False)
     if _LONE_SURROGATE_RE.search(text) is None:
         return value
@@ -1433,9 +1170,6 @@ def _transitions_index(machine: dict[str, Any]) -> dict[str, list[tuple[int, dic
 
 
 def _instance_json(instance: _NodeInstance) -> dict[str, Any]:
-    """One instance's persisted fields: everything but ``process`` (a live
-    subprocess handle dies with the kernel; the rehydrated run fails such
-    a call through its state's retry/policy path)."""
     return {
         "index": instance.index,
         "prompt": instance.prompt,
@@ -1575,7 +1309,7 @@ def rebase_run_clocks(
     if not _is_number(wall) or not _is_number(mono):
         return
     if now >= mono:
-        return  # no restart: the stored fields already sit on this clock
+        return
     drift = (now - mono) - max(0.0, time.time() - wall)
 
     def shift(value: float | None) -> float | None:
@@ -1592,19 +1326,6 @@ def rebase_run_clocks(
 
 
 def _run_json(run: FactoryRun, clock: dict[str, float] | None = None) -> dict[str, Any]:
-    """One run's registry snapshot: the full executor-side state minus the
-    kernel-bound members (the control-loop task, in-flight watch futures,
-    python subprocess handles) and with the event ledger capped to its
-    trailing window.
-
-    ``clock`` records the snapshot moment on BOTH clocks — the executor's
-    monotonic clock (every stored time field lives on it) and the wall
-    clock — so a rehydrate can rebase the fields after a host reboot or a
-    cloud-sandbox checkpoint restore restarts the monotonic clock (see
-    ``rebase_run_clocks``): without the pair, a rebooted executor reads
-    every pre-reboot deadline as far future, waits out the old boot's
-    uptime before admitting, and freezes repair waits forever.
-    """
     if clock is None:
         clock = {"wall": time.time(), "mono": time.monotonic()}
     return {
@@ -1687,8 +1408,6 @@ def _run_from_json(data: dict[str, Any]) -> FactoryRun:
         "transitions_fired", "tool_use_total", "loop_generation", "revision",
     ):
         setattr(run, field, data.get(field) or 0)
-    # A budget rides verbatim: JSON null is no budget (a 0 default is the
-    # canonical machine's own zero, not this loader's).
     run.run_budget_ms = data.get("run_budget_ms")
     run.pause_reason = data.get("pause_reason")
     run.last_error = data.get("last_error")
@@ -1867,9 +1586,7 @@ class FactoryExecutor:
                     encoding="utf-8",
                 )
             except OSError:
-                pass  # the disk that lost the snapshot loses the marker too
-            # One direct ledger row, NOT via _event: this row must not
-            # re-enter the persist path that just failed.
+                pass
             run.events.append(
                 {
                     "seq": run.seq_base + len(run.events) + 1,
@@ -1882,15 +1599,6 @@ class FactoryExecutor:
             return False
 
     def _persist_checkpoint(self, run: FactoryRun, directory: Path) -> bool:
-        """Persist a bounded resumable snapshot for a stopped run under
-        ``factory-runs/checkpoints/<run_id>.json`` (atomic write).
-
-        Stopped runs retire their live snapshot and tombstone ``retired.jsonl``
-        so they stay off the live machines view, while keeping their completed
-        states and accepted outputs durable for mid-run ``resume()`` across
-        kernel restarts. Returns ``True`` when the checkpoint landed on disk
-        and ``False`` on write failure (retaining the live snapshot for retry).
-        """
         checkpoints_dir = directory / CHECKPOINTS_DIR_NAME
         staging = checkpoints_dir / f".{run.run_id}.json.tmp"
         try:
@@ -1920,7 +1628,6 @@ class FactoryExecutor:
                 )
                 run.revision += 1
             return False
-        # Bound retained checkpoints on disk to RETAINED_RUNS_LIMIT (oldest mtime first).
         try:
             entries: list[tuple[float, Path]] = []
             for name in os.listdir(checkpoints_dir):
@@ -1952,7 +1659,6 @@ class FactoryExecutor:
             pass
 
     def _load_checkpoint(self, run_id: str) -> FactoryRun | None:
-        """Load one stopped run's durable checkpoint for mid-run resume."""
         directory = _runs_dir()
         if directory is None:
             return None
@@ -1971,16 +1677,6 @@ class FactoryExecutor:
             return None
 
     def _retire_run_files(self, run: FactoryRun, directory: Path) -> None:
-        """Retire a terminal run's snapshot and journal, and tombstone it.
-
-        The tombstone (round-4 probe R4-03) is one append-only line in
-        ``retired.jsonl``: after ANY restart, ``status`` answers a
-        tombstoned run's id with the record instead of ``unknown factory
-        run`` — an owner can tell a by-design retirement (the state, the
-        end time, the reason) from a lost registry. Without it, the two
-        are indistinguishable on disk (the incident that steered a false
-        "Part B failed" verdict).
-        """
         try:
             tombstone = {
                 "run_id": run.run_id,
@@ -2016,14 +1712,14 @@ class FactoryExecutor:
                     if line.strip()
                 ][-max(0, RETIRED_RUNS_READ_LIMIT - 1):]
             except OSError:
-                pass  # no ledger yet: this append starts it
+                pass
             with open(staging_path, "w", encoding="utf-8") as handle:
                 for line in prior:
                     handle.write(line + "\n")
                 handle.write(json.dumps(tombstone) + "\n")
             os.replace(staging_path, ledger_path)
         except OSError:
-            pass  # the tombstone is best-effort, like every retire step
+            pass
 
         for path in (
             directory / f"{run.run_id}.json",
@@ -2091,14 +1787,6 @@ class FactoryExecutor:
         return None
 
     def _journal_line(self, run: FactoryRun, line: dict[str, Any]) -> None:
-        """Append one mutation line to the run's journal.
-
-        The line is the mutation the snapshot may not carry yet (the
-        throttle window): a prepared instance batch or an admitted child
-        must never exist only in kernel memory, or a restart loses pending
-        siblings or orphans the child under the supervisor. One small line
-        per mutation, O(1) whatever the machine's size.
-        """
         directory = _runs_dir()
         if directory is None:
             return
@@ -2112,8 +1800,6 @@ class FactoryExecutor:
             if (run.run_id, "journal") in self._persist_failed:
                 return
             self._persist_failed.add((run.run_id, "journal"))
-            # One direct ledger row, NOT via _event: this row must not
-            # re-enter the persist path that just failed.
             run.events.append(
                 {
                     "seq": run.seq_base + len(run.events) + 1,
@@ -2127,8 +1813,6 @@ class FactoryExecutor:
     def _journal_batch(
         self, run: FactoryRun, state: "_StateRun", entry: "_StateEntry"
     ) -> None:
-        """Journal an entry's prepared instance batch (the prompt, inputs,
-        and pending status of every instance the prepare bound)."""
         self._journal_line(
             run,
             {
@@ -2144,8 +1828,6 @@ class FactoryExecutor:
     def _journal_admission(
         self, run: FactoryRun, state: "_StateRun", entry: "_StateEntry", instance: "_NodeInstance"
     ) -> None:
-        """Journal one admitted child: its child_id must be durable the
-        moment the spawn handle lands."""
         self._journal_line(
             run,
             {
@@ -2388,7 +2070,7 @@ class FactoryExecutor:
                 continue
             entry = self._entry_at(state, row.get("entry"))
             if entry is None or entry.status in TERMINAL_ENTRY_STATUSES:
-                continue  # the snapshot moved past this batch
+                continue
             for data in row.get("instances") or []:
                 if self._instance_at(entry, data.get("index")) is None:
                     entry.instances.append(_instance_from_json(data))
@@ -2441,13 +2123,6 @@ class FactoryExecutor:
                 key = (line.get("state"), line.get("entry"), line.get("index"), line.get("attempt"))
                 intents[key] = line.get("label") or ""
             elif kind == "admission":
-                # The admission line carries the instance's index and
-                # attempt inside ``instance`` (the shape `_journal_admission`
-                # writes): the intent is spent when the instance the spawn
-                # created was admitted — reading the fields from the top
-                # level (where the INTENT carries them) would never match
-                # and every arm would resolve a LIVE admission as an
-                # unresolved intent and delete its child.
                 instance = line.get("instance") or {}
                 key = (
                     line.get("state"),
@@ -2455,14 +2130,14 @@ class FactoryExecutor:
                     instance.get("index"),
                     instance.get("attempt"),
                 )
-                intents.pop(key, None)  # the admission landed; the intent is spent
+                intents.pop(key, None)
         labels = {label for label in intents.values() if label}
         if not labels:
             return
         try:
             roster = await list_subagents()
         except Exception:
-            return  # an unreachable roster: the loop's own retry surfaces it
+            return
         for row in roster:
             name = getattr(row, "session_name", None) or ""
             child_id = getattr(row, "rlm_child_id", None) or ""
@@ -2477,10 +2152,9 @@ class FactoryExecutor:
                     detail=f"deleted the child a mid-spawn kernel death orphaned (label {name!r})",
                 )
             except Exception:
-                pass  # already gone, or the supervisor refuses: the re-admission's name error names it
+                pass
 
     def _journal_lines(self, run: FactoryRun) -> "list[dict[str, Any]]":
-        """The run's journal lines, parsed and skipped-tail tolerant."""
         directory = _runs_dir()
         if directory is None:
             return []
@@ -2521,8 +2195,6 @@ class FactoryExecutor:
 
     @staticmethod
     def _instance_at(entry: "_StateEntry", index: Any) -> "_NodeInstance | None":
-        """The entry's instance carrying a per-state index (indexes are
-        state-unique, not positions: locate by attribute)."""
         if not _is_int(index):
             return None
         return next((i for i in entry.instances if i.index == index), None)
@@ -2531,10 +2203,6 @@ class FactoryExecutor:
     def _state_counters_from_lines(
         run: FactoryRun, state: "_StateRun", entry: "_StateEntry", row: dict[str, Any]
     ) -> None:
-        """Carry a journal line's bookkeeping onto the rehydrated state: the
-        entry's status at the mutation, the state's entries_used, and the
-        instance counter (an adopted index must never be reused — a reused
-        index collides the spawn label with a still-registered child)."""
         if entry.status == "pending" and row.get("entry_status"):
             entry.status = row["entry_status"]
         state.entries_used = max(state.entries_used, int(row.get("entries_used") or 0))
@@ -2581,7 +2249,7 @@ class FactoryExecutor:
                     for entry in list(state.entries):
                         for instance in list(entry.instances):
                             if instance.status != "running" or instance.child_id is not None:
-                                continue  # an admitted child re-collects
+                                continue
                             if python_state:
                                 await self._apply_instance_failure(
                                     run, state, entry, instance, RUN_LOST_PYTHON_CALL, retry=True
@@ -2617,7 +2285,6 @@ class FactoryExecutor:
                     file=sys.stderr,
                 )
 
-    # -- public API ---------------------------------------------------------
 
     async def run(self, spec_id: str, *, name: str | None = None) -> dict[str, Any]:
         """Validate a stored factory spec and start a run of it.
@@ -2693,13 +2360,6 @@ class FactoryExecutor:
         return result
 
     async def _launch_run(self, run: FactoryRun) -> dict[str, Any]:
-        """Register a run, enter its entry states, and start the control loop.
-
-        Shared by ``run`` (stored entries) and ``run_machine`` (library
-        machines): both validate first, so this never sees an invalid
-        spec. Nonblocking: admission enters every entry state up to
-        ``max_parallel`` and returns; a background task continues the run.
-        """
         self._runs[run.run_id] = run
         self._event(
             run, "run_started", detail=f"{len(run.states)} states, max_parallel {run.max_parallel}"
@@ -2712,8 +2372,6 @@ class FactoryExecutor:
         if self._run_complete(run):
             await self._finalize(run)
         elif run.state == "running":
-            # A budget pause during the initial admission leaves the run
-            # paused with no loop: resuming is the operator's decision.
             self._start_loop(run)
         self._persist_run(run)
         return {
@@ -2851,23 +2509,13 @@ class FactoryExecutor:
                 f"factory run {run_id!r} already finished before stop and cannot be resumed"
             )
         was_stopped = run.state == RunState.STOPPED
-        # Bump the loop generation FIRST: the pause-path control-loop task
-        # may still be winding down (an in-flight milestone await). Its
-        # state re-checks would otherwise see "running" again and continue
-        # as a SECOND loop, admitting and settling the same instances
-        # alongside the loop started below.
         run.loop_generation += 1
         generation = run.loop_generation
         _transition_run_state(run, RunState.RUNNING)
         run.pause_reason = None
         run.last_error = None
         run.admission_backoff_until = None
-        # The budget's paused-time fold: time spent paused or stopped does
-        # not count against the run budget.
         self._fold_paused(run)
-        # Re-arm the pause notice: the escalate -> resume -> fail-again
-        # retry flow must tell the parent about every pause, not only the
-        # first. The budget and max_* notices stay one per run.
         run.milestones.discard("paused")
         if was_stopped:
             run.milestones.discard("finished")
@@ -2878,10 +2526,6 @@ class FactoryExecutor:
             "resumed",
             detail="resumed stopped run from checkpoint" if was_stopped else "resumed by caller",
         )
-        # Recover any child whose task activity went UNVERIFIED before
-        # evaluating settles or admitting replacements: dead/unverified
-        # children are explicitly retired via delete_subagent so single-writer
-        # safety holds and resume never re-pauses in a zombie loop.
         if not await self._recover_unverified_children(run, generation=generation):
             if self._persist_run(run) and run.state != RunState.STOPPED:
                 self._remove_checkpoint(run.run_id)
@@ -2891,9 +2535,6 @@ class FactoryExecutor:
                 "started": [],
                 "pending": self._pending_state_ids(run),
             }
-        # Re-admit held failed entries (escalate pause) and, when resuming a
-        # stopped run, cancelled mid-flight entries -- keeping completed
-        # states and accepted outputs intact.
         self._readmit_held_entries(run, include_stopped=was_stopped)
         await self._settle_reopened_done_entries(run, generation=generation)
         if not self._loop_alive(run, generation):
@@ -2905,13 +2546,8 @@ class FactoryExecutor:
                 "started": [],
                 "pending": self._pending_state_ids(run),
             }
-        # Persist the replacement live snapshot before removing the durable
-        # checkpoint so a kernel restart during settle evaluation or spawning
-        # cannot lose the stopped run's completed outputs and progress.
         if self._persist_run(run):
             self._remove_checkpoint(run.run_id)
-        # Evaluate settles next: a max_transitions pause left transitions
-        # mid-settle, and resume continues after the ones that fired.
         await self._evaluate_settles(run)
         if not self._loop_alive(run, generation):
             if self._persist_run(run) and run.state != RunState.STOPPED:
@@ -2922,8 +2558,6 @@ class FactoryExecutor:
                 "started": [],
                 "pending": self._pending_state_ids(run),
             }
-        # allow_backoff=False: like run(), resume() must never sleep inside
-        # the calling model turn; rate-limited admissions defer to the loop.
         started = await self._spawn_ready(run, generation=generation, allow_backoff=False)
         if self._loop_alive(run, generation):
             if self._run_complete(run):
@@ -2940,14 +2574,6 @@ class FactoryExecutor:
         }
 
     async def _recover_unverified_children(self, run: FactoryRun, *, generation: int) -> bool:
-        """Probe and, when dead or still unverified, retire children holding an
-        ``unverified`` task-activity mark on explicit ``resume()``.
-
-        Returns ``True`` when recovery completed and the run remains live in
-        ``generation``; returns ``False`` if probing or retirement failed
-        (re-pausing with single-writer ownership preserved) or a concurrent
-        stop/resume claimed the run.
-        """
         for state_id in run.order:
             state = run.states[state_id]
             if state.lifecycle == "resident":
@@ -3003,9 +2629,6 @@ class FactoryExecutor:
                     ):
                         instance.factory_task_activity = "busy"
                         continue
-                    # The child is dead, errored, cancelled, missing, or still
-                    # unverified on explicit resume: retire it before allowing
-                    # any replacement or successor to touch the shared checkout.
                     instance.ownership_change_in_progress = True
                     try:
                         await self._delete_child_if_present(old_child)
@@ -3050,13 +2673,6 @@ class FactoryExecutor:
                         )
                     elif instance.status == "running":
                         if entry.status in TERMINAL_ENTRY_STATUSES:
-                            # Do not reopen an already-terminal entry (e.g. a
-                            # failed failure_policy='continue' or held 'escalate'
-                            # foreach entry whose sibling was still running).
-                            # Marking the retired instance cancelled lets
-                            # _readmit_held_entries re-admit held escalate/stopped
-                            # entries while allowing already-settled continue
-                            # entries to finish cleanly without wedging completion.
                             instance.status = "cancelled"
                             self._event(
                                 run,
@@ -3102,21 +2718,6 @@ class FactoryExecutor:
         return self._loop_alive(run, generation)
 
     def _readmit_held_entries(self, run: FactoryRun, *, include_stopped: bool = False) -> None:
-        """Re-admit every unsettled entry held by an escalate pause or stop.
-
-        An escalate failure never queues its settle (the pause lands before
-        the failure propagates), so a held entry is ``error`` with
-        ``is_settle`` unset; when resuming a stopped run, ``cancelled``
-        entries with ``is_settle`` unset are also re-admitted while completed
-        entries (and completed foreach siblings) keep their accepted outputs.
-        Resume turns each held entry back into a fresh attempt of the SAME
-        entry slot: the errored and cancelled instances re-run their rendered
-        prompt (``attempt`` keeps counting, so spawn labels stay unique),
-        ``max_entries`` is not spent again, and the ``retries`` budget
-        restarts (``retry_base`` moves to the current attempt count). A
-        binding-failure or pre-preparation entry has no instances: it re-binds
-        through the readiness pass.
-        """
         reopen_statuses = ("error", "cancelled") if include_stopped else ("error",)
         for state_id in run.order:
             state = run.states[state_id]
@@ -3132,11 +2733,8 @@ class FactoryExecutor:
                 state.error = None
                 for instance in entry.instances:
                     if instance.status not in ("error", "cancelled"):
-                        continue  # running and done siblings keep their state
+                        continue
                     if instance.status == "cancelled":
-                        # stop() / retraction already deleted this child before
-                        # marking it cancelled; clear the handle so _admit does
-                        # not try to delete an already-retired child.
                         instance.child_id = None
                         instance.session_dir = None
                         instance.child_name = None
@@ -3169,7 +2767,6 @@ class FactoryExecutor:
     async def _settle_reopened_done_entries(
         self, run: FactoryRun, *, generation: int
     ) -> None:
-        """Complete capture/settle for reopened entries whose instances were already all done."""
         for state_id in run.order:
             state = run.states[state_id]
             for entry in state.entries:
@@ -3185,24 +2782,10 @@ class FactoryExecutor:
                 if not self._loop_alive(run, generation):
                     return
 
-    # -- graph, watch, host activity ------------------------------------------
 
     def _state_report(
         self, state: _StateRun, *, include_answer: bool = True
     ) -> dict[str, Any]:
-        """One state's live report, the exact ``status()`` node shape.
-
-        The graph snapshot reuses it verbatim so the fused view is
-        ``status()``'s data plus the static graph (``include_answer=False``
-        drops the settle answer preview on the compact host lane, where
-        nothing renders answers). The report carries the stage's agent
-        occupancy — ``running`` (admitted children in flight) and
-        ``queued`` (prepared instances waiting for a parallel slot) —
-        so every surface reads "how many agents are at this stage"
-        without re-deriving it from the instance rows; both keys are
-        single words, so the wire's camelCase conversion carries them
-        unchanged.
-        """
         report: dict[str, Any] = {
             "id": state.state_id,
             "status": state.status,
@@ -3249,8 +2832,6 @@ class FactoryExecutor:
         if include_answer:
             latest = state.latest_settle()
             if latest is not None and latest.answer:
-                # The report previews the settle answer compactly; the
-                # full binding text stays on the entry.
                 report["answer_preview"] = latest.answer[:ANSWER_CAPTURE_CAP]
         if state.error is not None:
             report["error"] = state.error
@@ -3259,8 +2840,6 @@ class FactoryExecutor:
         return report
 
     def _entry_report(self, entry: _StateEntry) -> dict[str, Any]:
-        """One entry's report row: its status/error plus, for a needs-verify
-        entry, the provisional answer the child exit captured (compacted)."""
         row: dict[str, Any] = {"index": entry.index, "status": entry.status, "error": entry.error}
         if entry.needs_verify:
             row["needs_verify"] = True
@@ -3283,14 +2862,6 @@ class FactoryExecutor:
         entry_at: int | None = None,
         instance_at: int | None = None,
     ) -> dict[str, Any]:
-        """One state's node document (the ``node`` lane's reply): the
-        state's live report (the instance list), the selected entry's
-        settle-output preview, and the selected instance's realized prompt,
-        inputs, and answer — capped and flagged, never silently truncated.
-        Stored settle outputs remain full. The default selection is the
-        latest entry and its latest instance, or no instance for an empty
-        entry, or neither for a state never entered; selectors pick any
-        other."""
         run = self._require_run(run_id)
         state = run.states.get(state_id)
         if state is None:
@@ -3398,7 +2969,6 @@ class FactoryExecutor:
         }
 
     def _usage_report(self, run: FactoryRun) -> dict[str, Any]:
-        """The usage block ``status()`` returns; the graph snapshot reuses it."""
         return {
             "spawns": run.spawn_count,
             "settled": run.settle_count,
@@ -3410,18 +2980,11 @@ class FactoryExecutor:
         }
 
     def _last_fired(self, run: FactoryRun) -> list[dict[str, Any]]:
-        """The trailing fired transitions (newest firing first, at most
-        ``LAST_FIRED_WINDOW`` edges) for the diagram's edge marking. The
-        ledger is the authority: an edge that fired twice keeps its latest
-        firing only."""
         latest: dict[str, dict[str, Any]] = {}
         for event in run.events:
             if event.get("kind") != "transition_fired":
                 continue
             from_field = event.get("from")
-            # The guard rides the edge's identity: two guarded transitions
-            # may share one from+to pair, and the diagram's fired marking
-            # needs the one that actually fired (the event's ``when``).
             edge = {
                 "from": from_field,
                 "to": event.get("to"),
@@ -3436,11 +2999,6 @@ class FactoryExecutor:
         return ordered[:LAST_FIRED_WINDOW]
 
     def _graph_events(self, run: FactoryRun, *, compact: bool) -> list[dict[str, Any]]:
-        """The trailing event window. The compact host lane sheds answer
-        payloads (the ``answer_captured`` rows) and carries the shorter
-        ``GRAPH_EVENTS_TAIL`` tail; the agent lane sees ``status()``'s full
-        ``EVENT_WINDOW`` window with stages untouched (``graph`` is a pure
-        read; only ``status()`` marks events delivered)."""
         window = run.events[-(GRAPH_EVENTS_TAIL if compact else EVENT_WINDOW) :]
         events = [dict(event) for event in window]
         if compact:
@@ -3448,9 +3006,6 @@ class FactoryExecutor:
         return events
 
     def _graph_snapshot(self, run: FactoryRun, *, compact: bool) -> dict[str, Any]:
-        """One live run's fused snapshot: the machine structure plus the
-        live overlay (nodes, active nodes, last-fired edges, events tail,
-        usage, budget consumed)."""
         elapsed_ms = int((self._now_fn() - run.started_at) * 1000)
         return {
             "run_id": run.run_id,
@@ -3470,14 +3025,6 @@ class FactoryExecutor:
                 self._state_report(run.states[state_id], include_answer=not compact)
                 for state_id in run.order
             ],
-            # Activity is children-shaped, not entry-shaped alone: a
-            # foreach entry that failed permanently (failure_policy
-            # continue) is terminal at the entry layer while its
-            # admitted siblings still run -- the quiescence contract
-            # (_run_complete) counts those instances, and the node report
-            # carries them as the stage's occupancy, so a stage with
-            # live children stays in the overlay exactly while its
-            # occupancy label can be nonzero.
             "active_nodes": [
                 state_id
                 for state_id in run.order
@@ -3499,10 +3046,6 @@ class FactoryExecutor:
     def _spec_snapshot(
         self, spec_id: str, canonical: dict[str, Any], *, compact: bool
     ) -> dict[str, Any]:
-        """A stored spec's static graph: no live run exists, so the overlay
-        reports the shape a fresh run starts from (nothing entered, nothing
-        consumed). The compact flag is accepted for lane symmetry; a spec
-        graph carries no answers to shed."""
         run_block = canonical["run"]
         return {
             "run_id": None,
@@ -3533,27 +3076,7 @@ class FactoryExecutor:
         own validation.
         """
         if ref is None:
-            # Insertion order is start order (runs append to the registry),
-            # so the oldest run reports first; a clock tie between two
-            # starts never shuffles the panels. The unscoped list is
-            # BOUNDED: every live run reports (the dock's count and the
-            # view's panels stay exact), and the terminal history keeps
-            # at most the newest ``GRAPH_RUNS_WINDOW`` runs — the wire cap
-            # would drop older terminal runs anyway, and the bound keeps
-            # one polling reply's construction O(window), not
-            # O(registry) (the registry retains every run it ever
-            # hosted; by-ref snapshots stay available for all of them).
-            # Liveness is children-shaped, not state-shaped alone: a
-            # ``done``/``failed`` run whose instances are still in
-            # flight (the resident lifecycle — admitted residents never
-            # block completion, and the finished milestone tells the
-            # operator to ``rlm.factory.stop()`` them) is LIVE, so the
-            # page keeps the run and its stop control while any child
-            # runs; the terminal history window holds only runs with no
-            # child in flight.
             live_states = ("running", "stopping", "paused")
-            # The registry's insertion order is start order, so the list's
-            # tail is the newest terminal history.
             terminal_ids = [
                 run.run_id
                 for run in self._runs.values()
@@ -3604,13 +3127,6 @@ class FactoryExecutor:
         return self._spec_snapshot(entry.id, canonicalize_factory_spec(spec), compact=compact)
 
     def _signature(self, run: FactoryRun) -> tuple[Any, ...]:
-        """The run's live shape a watch treats as a change: the run state,
-        every state's entries and per-instance statuses, and the transition
-        counter. Ledger-only movement (backoff notices, repeated
-        milestones) leaves the shape unchanged, so the wait re-arms instead
-        of waking the caller with an identical graph (no per-transition
-        spam at the watch surface either).
-        """
 
         def state_shape(state: _StateRun) -> tuple[Any, ...]:
             return (
@@ -3698,17 +3214,7 @@ class FactoryExecutor:
         conversation API (``rlm.factory.graph()`` in-kernel) stays
         snake_case.
         """
-        # The lane rides the same opt-in gate as the namespace: while
-        # ``factory.enabled`` is off, every activity action -- ``run``
-        # included, which would otherwise bypass the namespace's gate --
-        # refuses with the one refusal message.
         require_factory_enabled()
-        # The lane is the factory page's poll: the first frame after a
-        # kernel restart re-arms the rehydrated runs here. ``peek`` and
-        # ``library`` are the exceptions: the cross-session overview's
-        # read-only live poll must never complete another owner's
-        # interrupted flows, and inspecting a machine's template must
-        # never resume runs as a side effect.
         action = request.get("action")
         if action not in ("peek", "library"):
             await self.arm_persisted_runs()
@@ -3777,20 +3283,12 @@ class FactoryExecutor:
                     raise ValueError(f"factory activity node {key} must be a non-negative integer")
             node_report = self._node_report(run_id, spec_id, entry_at, instance_at)
             wire_report = _wire_payload(node_report)
-            # Port names are user-authored identifiers, not schema fields;
-            # keep their spelling verbatim through the wire conversion.
             if node_report["entry"] is not None:
                 wire_report["entry"]["outputErrors"] = copy.deepcopy(
                     node_report["entry"]["output_errors"]
                 )
             return wire_report
         if action in ("graph", "peek"):
-            # ``peek`` and ``graph`` answer the same compact snapshot; only
-            # the re-arm above differs between them. A run the peek lists
-            # while it still awaits its re-arm is displayed but NOT
-            # executing: the overview's assembly reads the marker and
-            # paints the row with the saved marker, never a ticking age
-            # for a run no loop drives.
             payload = self.graph(run_id or spec_id, compact=True)
             if action == "peek" and isinstance(payload, dict):
                 for row in payload.get("runs") or []:
@@ -3817,7 +3315,6 @@ class FactoryExecutor:
             return _wire_payload(await self.stop(run_id))
         return _wire_payload(await self.resume(run_id))
 
-    # -- setup --------------------------------------------------------------
 
     def _resolve_harness(self) -> Any:
         if self._harness is not None:
@@ -3835,20 +3332,12 @@ class FactoryExecutor:
     def _resolve_subagents(
         self, harness: Any, canonical: dict[str, Any]
     ) -> tuple[dict[str, tuple[str, str | None, str | None, str | None]], list[str]]:
-        """Resolve every state's subagent reference; collect ALL failures.
-
-        A string reference is a harness subagent entry id or title: its
-        content is the prompt template and ``metadata.model``/``metadata.thinking``
-        carry optional spawn settings. An inline object uses its own fields;
-        its ``name`` (stripped the way the host strips spawn names) labels
-        the spawned children.
-        """
         resolved: dict[str, tuple[str, str | None, str | None, str | None]] = {}
         errors: list[str] = []
         for state_spec in canonical["states"]:
             state_id = state_spec["id"]
             if "python" in state_spec:
-                continue  # python states spawn no child
+                continue
             reference = state_spec["subagent"]
             if isinstance(reference, dict):
                 prompt = reference.get("prompt")
@@ -3926,10 +3415,6 @@ class FactoryExecutor:
         return state.model, state.thinking, None
 
     async def _delete_child_if_present(self, child_id: str) -> None:
-        """Delete ``child_id`` under the supervisor; treat a child already absent
-        from the supervisor (``No direct RLM subagent matches`` /
-        ``No direct RLM child matches``) as retired while propagating all real
-        teardown failures to preserve single-writer safety."""
         from . import delete_subagent
 
         try:
@@ -3940,9 +3425,6 @@ class FactoryExecutor:
             raise
 
     async def _collect_children(self, targets: list[str], *, timeout_ms: int) -> list[Any]:
-        """Collect ``targets`` from the supervisor, converting any vanished child
-        (``No direct RLM child matches``) into a settled dead-worker result
-        instead of crashing the entire control loop."""
         from . import RLMChildResult, collect
 
         if not targets:
@@ -3952,8 +3434,6 @@ class FactoryExecutor:
         except RuntimeError as exc:
             if not _is_missing_child_error(exc):
                 raise
-        # One or more targets vanished from the supervisor: isolate which
-        # target(s) are absent so live siblings still collect normally.
         resolved: list[Any] = []
         live_targets: list[str] = []
         live_rows: list[Any] = []
@@ -4030,7 +3510,6 @@ class FactoryExecutor:
         run.transitions_from = _transitions_index(canonical)
         return run
 
-    # -- event ledger -------------------------------------------------------
 
     def _event(
         self,
@@ -4068,31 +3547,13 @@ class FactoryExecutor:
         event.update(extra)
         run.events.append(event)
         if len(run.events) > PERSISTED_EVENTS_CAP:
-            # The trailing window: the oldest events leave, the seq
-            # watermark moves up by the same count, so no seq is ever
-            # reused and the next event still numbers above every one
-            # that left (``seq`` reads seq_base + len + 1).
             trimmed = run.events[: len(run.events) - PERSISTED_EVENTS_CAP]
             run.events = run.events[len(run.events) - PERSISTED_EVENTS_CAP :]
             run.seq_base += len(trimmed)
-        # Every ledger event is an observable mutation, so the watch
-        # bookkeeping and the registry snapshot ride the same seam: bump
-        # the revision, resolve every registered watcher, persist the run.
-        # ``watch`` re-checks its signature, so an event that leaves the
-        # state/instance shape unchanged (a backoff notice, a repeated
-        # milestone) just re-arms the wait.
         self._touch(run)
         return event
 
     def _evict_terminal_runs(self) -> None:
-        """Past ``RETAINED_RUNS_LIMIT`` terminal runs, evict the oldest.
-
-        The terminal runs' files retired at their terminal persist, so
-        this is registry bookkeeping only: an evicted run answers
-        ``unknown factory run`` exactly like a run of a previous boot.
-        Live runs are never touched; the newest terminal runs stay (the
-        operator reads the just-finished run's final status).
-        """
         terminal = [
             (run.started_at, run_id)
             for run_id, run in self._runs.items()
@@ -4157,14 +3618,10 @@ class FactoryExecutor:
             await host_request("factory.progress", payload)
             event["stage"] = "shown"
         except Exception:
-            # A dead bridge cannot be told; the ledger keeps the milestone and
-            # status() still surfaces it to the parent.
             pass
 
-    # -- entries, transitions -------------------------------------------------
 
     def _enter_state(self, run: FactoryRun, state: _StateRun, *, from_state: str | None) -> _StateEntry:
-        """Create one new entry of a state (bounded by max_entries upstream)."""
         entry = _StateEntry(index=len(state.entries))
         state.entries.append(entry)
         state.entries_used += 1
@@ -4174,8 +3631,6 @@ class FactoryExecutor:
 
     def _queue_settle(self, run: FactoryRun, state: _StateRun, entry: _StateEntry) -> None:
         entry.is_settle = True
-        # The third element is the transition index to resume from: 0 for a
-        # fresh settle, or the paused index after a max_transitions pause.
         run.pending_evaluations.append((state.state_id, entry.index, 0))
 
     async def _evaluate_join(
@@ -4187,22 +3642,6 @@ class FactoryExecutor:
         canonical_index: int,
         transition: dict[str, Any],
     ) -> str:
-        """Evaluate ONE join transition of a settled state; return its outcome.
-
-        ``unsettled`` — a source has no settle yet (the fire waits).
-        ``live`` — a source's current-round entry is still pending or
-        running; that source's own settle re-reaches this join.
-        ``arrival-queued`` — every source settled, but a queued evaluation
-        will fire a transition into a source: the arrival is this round's
-        work for it (round-1 probe A3). The caller DEFERS the join: the
-        promise may never land (its guard fails against the queued settle's
-        own captured outputs, its target sits at max_entries, or a feeding
-        join cannot complete), and a skipped join is never re-reached — so
-        the hold must re-run after the queue drains (round-2 probe Q1).
-        ``stale`` / ``blocked`` / ``fired`` / ``paused`` — the signature
-        already fired, the target is at max_entries, the fire happened, or
-        the max_transitions pause landed (the caller must stop the pass).
-        """
         sources = transition["from"]
         signature_parts: list[tuple[str, int]] = []
         for source_id in sources:
@@ -4224,20 +3663,9 @@ class FactoryExecutor:
                 return "unsettled"
             signature_parts.append((source_id, latest.index))
         signature = frozenset(signature_parts)
-        # Keyed by the transition's canonical index in the machine's
-        # transitions list: duplicate transitions (same sources, same
-        # target) are legal machine syntax and stay independent, the ONE
-        # join object shared by every source state's list keeps ONE key (a
-        # join fired from one source's settle must not re-fire from
-        # another's), and the key rides the registry snapshot verbatim
-        # where an object id() would not.
         key = (canonical_index, transition["to"])
         if run.join_fired.get(key) == signature:
-            return "stale"  # this completion already fired (or was blocked)
-        # The signature is CLAIMED only in _fire_transition, when the
-        # transition actually fires or is blocked: a max_transitions pause
-        # that re-queues this transition must not leave a stale mark, or
-        # the resume would skip the join forever.
+            return "stale"
         return await self._fire_transition(run, state, entry, position, transition, (key, signature))
 
     async def _fire_transition(
@@ -4249,19 +3677,10 @@ class FactoryExecutor:
         transition: dict[str, Any],
         join_signature: "tuple[tuple[int, str], frozenset[tuple[str, int]]] | None",
     ) -> str:
-        """Fire or block ONE transition of a settled state; return the outcome.
-
-        Shared by the single-source path and the join path. ``blocked``
-        records the target at max_entries; ``paused`` lands the
-        max_transitions pause (the caller must stop the pass; the settle is
-        re-queued un-consumed at this transition's position).
-        """
         target = run.states[transition["to"]]
         from_field = transition["from"]
         if target.entries_used >= target.max_entries:
             if join_signature is not None:
-                # Blocked: this source-settle combination is consumed
-                # even though the target had no entries left.
                 run.join_fired[join_signature[0]] = join_signature[1]
             self._event(
                 run,
@@ -4288,10 +3707,6 @@ class FactoryExecutor:
         if join_signature is not None:
             run.join_fired[join_signature[0]] = join_signature[1]
         run.transitions_fired += 1
-        # The guard rides the fired event (and the ``last_fired`` edge the
-        # graph overlay reads): two guarded transitions may share one
-        # from+to pair, so the guard is the only identity that tells the
-        # diagram WHICH of them fired.
         when = transition.get("when")
         fired_fields: dict[str, Any] = {"from": from_field, "to": target.state_id}
         if when is not None:
@@ -4430,7 +3845,7 @@ class FactoryExecutor:
                 await self._pause_for_budget(run)
                 break
             if run.admission_backoff_until is not None and self._now_fn() < run.admission_backoff_until:
-                break  # the loop waits out the deadline in bounded slices
+                break
             if self._running_instance_count(run) >= run.max_parallel:
                 break
             pair = self._next_pending_instance(run)
@@ -4438,7 +3853,7 @@ class FactoryExecutor:
                 break
             state, entry, instance = pair
             if self._factory_task_owners(run):
-                break  # a settled child still owns shared task work on this checkout
+                break
             python = "python" in state.spec
             if not python and self._children_budget_exceeded(run):
                 await self._pause_for_children(run)
@@ -4450,23 +3865,15 @@ class FactoryExecutor:
             if outcome == "admitted" and state.state_id not in started:
                 started.append(state.state_id)
             if outcome == "stopped":
-                break  # the run left "running" mid-admission; nothing to admit
-            if outcome == "deferred":
-                # A rate limit is usually global, so stop admitting in this
-                # phase; the control loop waits out the deadline and retries.
                 break
-            # "failed": the failure policy owns the run state now; the
-            # loop condition re-checks it before the next admission.
+            if outcome == "deferred":
+                break
         return started
 
     def _loop_alive(self, run: FactoryRun, generation: int) -> bool:
-        """One control-lane pass is current: the run is running AND its
-        generation still owns the state (a resume bumped it)."""
         return run.state == "running" and run.loop_generation == generation
 
     def _run_budget_active_ms(self, run: FactoryRun) -> float:
-        """The run's ACTIVE time: wall time minus paused time (the owner's
-        decision latency never spends the machine's budget)."""
         elapsed = (self._now_fn() - run.started_at) * 1000.0 - run.paused_ms
         if run.pause_started_at is not None:
             elapsed -= (self._now_fn() - run.pause_started_at) * 1000.0
@@ -4478,11 +3885,6 @@ class FactoryExecutor:
         return self._run_budget_active_ms(run) > run.run_budget_ms
 
     async def _pause_for_budget(self, run: FactoryRun) -> None:
-        """Pause the run at the budget boundary (milestone fires once).
-
-        Children already in flight keep running; they settle normally once
-        the run resumes. Resuming after the milestone is an explicit operator
-        decision, so no further budget pauses fire (budget_reported)."""
         elapsed_ms = self._run_budget_active_ms(run)
         run.budget_reported = True
         await self._pause(
@@ -4499,15 +3901,6 @@ class FactoryExecutor:
         return run.spawn_count >= run.max_children
 
     async def _pause_for_children(self, run: FactoryRun) -> None:
-        """Pause the run at the child-budget boundary (milestone fires once).
-
-        max_children is the TOTAL-admission budget over the run's life:
-        spawn_count counts every admission, foreach expansions and retry
-        re-spawns included (max_parallel bounds concurrency only, and
-        max_transitions bounds transitions — neither bounds children).
-        Children already in flight keep running. Resuming after the
-        milestone is an explicit operator decision, so no further
-        child-budget pauses fire (max_children_reported)."""
         run.max_children_reported = True
         await self._pause(
             run,
@@ -4518,8 +3911,6 @@ class FactoryExecutor:
         )
 
     async def _prepare_ready_entries(self, run: FactoryRun) -> None:
-        """Bind inputs and create instances for every entry whose input
-        sources have settles."""
         for state_id in run.order:
             state = run.states[state_id]
             for entry in state.entries:
@@ -4532,14 +3923,10 @@ class FactoryExecutor:
                         return
                     continue
                 if instances is None:
-                    continue  # an input source has not settled yet; stay pending
+                    continue
                 entry.instances = instances
                 if instances:
                     entry.status = "running"
-                    # The batch is durable before the loop can lose it: a
-                    # restart inside the throttle window replays the pending
-                    # siblings (the foreach fan that has not been admitted
-                    # yet) instead of silently dropping them.
                     self._journal_batch(run, state, entry)
                     self._event(
                         run, "node_ready", node=state_id, entry=entry.index,
@@ -4570,17 +3957,6 @@ class FactoryExecutor:
     def _prepare_entry(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry
     ) -> "tuple[list[_NodeInstance] | None, str | None]":
-        """Bind inputs, expand foreach, and render one prompt per instance
-        (a python state gets one instance carrying the bound values instead).
-
-        Returns ``(instances, None)`` on success, ``(None, None)`` while an
-        input source has not settled yet (the entry stays pending), or
-        ``(None, reason)`` on a binding failure. Binding failures never
-        retry: a deterministic binding error would recur on every re-render,
-        so the entry fails and its failure_policy applies directly.
-        """
-        # Raw bound values first: a python state receives them as-is, and an
-        # agent state renders them into its prompt below.
         bound: dict[str, Any] = {}
         foreach = state.spec.get("foreach")
         items: list[Any] | None = None
@@ -4592,12 +3968,6 @@ class FactoryExecutor:
             value: Any = None
             failure: str | None = None
             if latest is not None:
-                # One settled source classifies into a captured value or a
-                # binding failure. An errored settle, a port whose JSON
-                # capture failed, and a declared port the settle captured
-                # no value for are all no-value conditions of a source
-                # that HAS settled -- the dependent sees none of them as a
-                # value.
                 if latest.status == "error":
                     failure = f"input {name!r} from state {src_id!r} is unavailable (latest settle status 'error')"
                 else:
@@ -4674,9 +4044,6 @@ class FactoryExecutor:
             name: value if isinstance(value, str) else json.dumps(value)
             for name, value in params.items()
         }
-        # The prompt form of a bound value: json inputs as JSON text (a
-        # missing optional one reads "null"), text inputs verbatim (a
-        # missing optional one reads "None").
         port_types = {inp["name"]: inp["type"] for inp in state.spec.get("inputs") or []}
         values = {
             name: json.dumps(value) if port_types[name] == "json" else ("None" if value is None else value)
@@ -4722,10 +4089,6 @@ class FactoryExecutor:
         return instances, None
 
     def _next_pending_instance(self, run: FactoryRun) -> "tuple[_StateRun, _StateEntry, _NodeInstance] | None":
-        # Pending instances are admitted ONLY for running entries: a foreach
-        # entry that already failed (continue/escalate) must never run its
-        # queued siblings -- that would spend max_parallel slots on child
-        # work for an entry that is already terminal.
         for state_id in run.order:
             state = run.states[state_id]
             for entry in state.entries:
@@ -4739,27 +4102,6 @@ class FactoryExecutor:
     async def _admit(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance, *, allow_backoff: bool
     ) -> str:
-        """Spawn one instance. Returns "admitted", "deferred", "failed", or
-        "stopped".
-
-        Rate-limited admissions never sleep inside this call: the loop path
-        records an exponential backoff deadline on the run (doubling delays
-        capped at 60s) and defers; the control loop waits out the deadline
-        in bounded slices capped at the collect poll timeout, so children
-        keep being collected and budgets keep being checked while admission
-        backs off -- a rate-limit retry never blocks the sole control lane
-        (a blocking backoff starved collection for the whole sleep). In the
-        admission phase (``allow_backoff=False``, run()/resume()) a rate
-        limit defers without recording a deadline: the loop's own retry
-        records it. At most ``BACKOFF_MAX_ATTEMPTS`` consecutive rate-limited
-        admissions of one instance fail the node through its failure_policy;
-        a successful admission resets the streak. Any other admission error
-        fails the entry immediately.
-
-        Every await re-checks the run state: a spawn that lands after
-        ``stop()`` is retracted (deleted and cancelled) instead of
-        registered running.
-        """
         from . import _spawn
 
         if instance.child_id is not None:
@@ -4898,9 +4240,6 @@ class FactoryExecutor:
             instance.ownership_change_in_progress = False
             raise
         if run.state != "running":
-            # stop() ran while the spawn was in flight: its cancellation
-            # pass could not see this child yet, so retract it here or it
-            # would outlive the stopped run under the supervisor.
             instance.child_id = handle.rlm_child_id
             await self._retract_admission(run, state, entry, instance)
             return "stopped"
@@ -4915,10 +4254,6 @@ class FactoryExecutor:
         instance.status = "running"
         instance.rate_limit_streak = 0
         run.spawn_count += 1
-        # The admission is durable before anything else can happen to it:
-        # the journal line lands now (a snapshot may sit the throttle
-        # window out), so a restart adopts the child instead of orphaning
-        # it under the supervisor.
         self._journal_admission(run, state, entry, instance)
         self._event(
             run,
@@ -4935,9 +4270,6 @@ class FactoryExecutor:
     async def _start_python(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance
     ) -> str:
-        """Start one python state call. Returns "admitted", "failed", or
-        "stopped" like ``_admit``. The call holds a max_parallel slot but is
-        no child: it never counts toward ``max_children``."""
         instance.attempt += 1
         instance.ownership_change_in_progress = True
         try:
@@ -4954,7 +4286,6 @@ class FactoryExecutor:
             instance.ownership_change_in_progress = False
             raise
         if run.state != "running":
-            # stop() ran while the process was starting; its pass could not see it.
             try:
                 await process.stop()
             except Exception as exc:
@@ -4992,13 +4323,9 @@ class FactoryExecutor:
         return "admitted"
 
     def _python_limit_ms(self, run: FactoryRun, state: _StateRun) -> int:
-        """A python call's time limit: the state's budget_ms, else the run's,
-        else the default."""
         return state.spec.get("budget_ms") or run.run_budget_ms or PYTHON_STATE_TIMEOUT_MS_DEFAULT
 
     async def _wait_python(self, calls: list[_NodeInstance]) -> None:
-        """Wait for the first python call to exit, bounded by the nearest
-        time limit and the collect poll timeout."""
         import asyncio
 
         nearest = min(instance.deadline for instance in calls)
@@ -5011,15 +4338,12 @@ class FactoryExecutor:
     async def _apply_python_exit(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance
     ) -> None:
-        """Settle one python call that exited or ran past its time limit."""
         process = instance.process
         if instance.status != "running" or process is None or instance.ownership_change_in_progress:
             return
         assert instance.spawned_at is not None
         instance.duration_ms = int((self._now_fn() - instance.spawned_at) * 1000)
         if process.proc.returncode is None:
-            # Past its time limit: the limit is spent, but ownership stays
-            # here if stopping the process cannot be confirmed.
             instance.ownership_change_in_progress = True
             try:
                 await process.stop()
@@ -5105,22 +4429,16 @@ class FactoryExecutor:
         entry.status = "done"
         self._queue_settle(run, state, entry)
 
-    # -- settlement, retries, policies ---------------------------------------
 
     async def _apply_settlement(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance, result: Any
     ) -> None:
         if instance.status != "running" or instance.ownership_change_in_progress or run.state in ("stopping", "stopped"):
-            return  # retirement or cancellation claimed the child while collect was in flight
+            return
         if result.status == "error" and _is_infra_error(result.error or ""):
-            # A worker death or a lost supervisor link is infra, not the
-            # task's failure: the executor verifies it itself (a short
-            # quiet period, then one re-read through the supervisor)
-            # instead of failing the entry on the first error row and
-            # flagging the parent to do the verifying.
             fresh = await self._recheck_infra_death(instance, result)
             if fresh is None:
-                return  # a stop/fail_fast pass claimed it, or the worker answered
+                return
             result = fresh
             if result.factory_task_busy is not None:
                 instance.factory_task_activity = "busy" if result.factory_task_busy else "idle"
@@ -5132,8 +4450,6 @@ class FactoryExecutor:
             ):
                 await self._respawn_infra_dead(run, state, entry, instance, result)
                 return
-            # otherwise: a second verified death (or an entry a sibling
-            # failed first) takes the normal retries/policy path below
         instance.duration_ms = result.duration_ms
         instance.tool_uses = result.tool_uses or 0
         run.settle_count += 1
@@ -5191,14 +4507,10 @@ class FactoryExecutor:
                 )
                 return
         instance.status = "done"
-        # The binding lane first: the collect envelope's full final answer
-        # keeps the whole fenced JSON; the 160-character roster preview is
-        # the fallback (older hosts, a capture that raced a worker
-        # teardown). Both are capped locally at ANSWER_BINDING_CAP.
         instance.answer = (
             (result.answer_text or result.answer_preview or "")[:ANSWER_BINDING_CAP] or None
         )
-        instance.provisional = False  # a real settle supersedes any exit capture
+        instance.provisional = False
         instance.capture_failed = False
         self._event(
             run,
@@ -5229,7 +4541,6 @@ class FactoryExecutor:
         entry: _StateEntry,
         failed_instances: list[_NodeInstance],
     ) -> None:
-        """Complete capture and settle queueing for an entry whose instances are all done."""
         entry.answer = self._entry_answer(entry)
         if "emit" in state.spec:
             await self._settle_emitted(run, state, entry)
@@ -5270,7 +4581,7 @@ class FactoryExecutor:
                     RunState.STOPPED,
                     RunState.FAILED,
                 ):
-                    return  # resume(), stop(), or fail_fast claimed the run; this list is stale
+                    return
                 # Once one instance spent its retries and failed the
                 # entry, the other omitted instances still settle as
                 # errors under the same failure.
@@ -5281,46 +4592,21 @@ class FactoryExecutor:
         self._queue_settle(run, state, entry)
 
     async def _recheck_infra_death(self, instance: _NodeInstance, result: Any) -> Any:
-        """Liveness-verify one infra-flavoured error settle before it is
-        applied.
-
-        The supervisor reports a dead worker as a one-shot error settle, so
-        the executor re-reads the worker after a short quiet period instead
-        of trusting the first row. Returns the fresh result to apply -- a
-        settle that landed meanwhile supersedes the error, and the same
-        error read back means the death is verified -- or ``None`` when a
-        concurrent pass (stop(), fail_fast) claimed the instance or the
-        worker answered alive (the loop keeps collecting it).
-        """
         child_id = instance.child_id
         await self._sleep_fn(INFRA_VERIFY_QUIET_SECONDS)
         if instance.status != "running" or instance.child_id != child_id:
-            return None  # a stop, fail_fast, or resumed lane claimed the instance
+            return None
         results = await self._collect_children([child_id], timeout_ms=0)
         if instance.status != "running" or instance.child_id != child_id:
             return None
         row = next((r for r in results if r.rlm_child_id == child_id), None)
         if row is not None and not row.settled:
-            return None  # the worker answered: alive, keep collecting it
-        # No fresh row at all means the child vanished from the supervisor
-        # (a hand delete): as dead as the error said, so the original
-        # settle applies through the normal failure path.
+            return None
         return row or result
 
     async def _respawn_infra_dead(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance, result: Any
     ) -> None:
-        """Re-spawn one worker the executor verified dead, free of charge.
-
-        Infra is not the task's failure: the dead attempt counts as a
-        settle (its ledger row keeps the error), but the instance is
-        re-queued with the same rendered prompt -- spending neither a
-        ``retries`` slot nor a fresh ``max_entries`` entry -- and the dead
-        attempt's exit text is dropped, so no needs-verify mark is raised
-        for work the respawn redoes. ``infra_respawned`` keeps this to ONE
-        free respawn; a second verified death falls through to the normal
-        retries/failure_policy path.
-        """
         old_child = instance.child_id or ""
         instance.ownership_change_in_progress = True
         try:
@@ -5355,10 +4641,7 @@ class FactoryExecutor:
         if instance.status != "running" or run.state not in ("running", "paused"):
             if run.state == "stopping":
                 await self._finish_stop_if_quiescent(run, "stopped")
-            return  # a stop()/fail_fast pass claimed the instance mid-delete
-        # A sibling may have paused the run in this same collect batch.
-        # Preserve the verified death as pending; resume admits it for free
-        # instead of collecting the deleted child again.
+            return
         instance.duration_ms = result.duration_ms
         instance.tool_uses = result.tool_uses or 0
         run.settle_count += 1
@@ -5394,19 +4677,12 @@ class FactoryExecutor:
         )
 
     def _entry_answer(self, entry: _StateEntry) -> str | None:
-        """Captured answer for binding: one preview, or all instances joined."""
         answers = [instance.answer for instance in entry.instances if instance.status == "done" and instance.answer]
         if not answers:
             return None
         return "\n\n".join(answers)
 
     def _emitted_outputs(self, state: _StateRun, entry: _StateEntry) -> "dict[int, list[str]]":
-        """Read each instance's emitted outputs into ``entry.outputs``;
-        answer the required ports each instance still owes.
-
-        A foreach entry gathers one value per item: text ports join with
-        blank lines, every other port becomes a list in item order.
-        """
         declared = state.spec["emit"].get("outputs") or []
         required = [out["name"] for out in declared if not str(out.get("type", "")).endswith("?")]
         kinds = _declared_port_types(state.spec, "outputs")
@@ -5481,8 +4757,6 @@ class FactoryExecutor:
         instance: _NodeInstance,
         missing: list[str],
     ) -> str | None:
-        """Steer the settled child once to emit what it owes; ``None`` when
-        the message went out, else the failure reason."""
         from . import host_request
 
         calls = ", ".join(f"{name}=..." for name in missing)
@@ -5524,10 +4798,7 @@ class FactoryExecutor:
         return None
 
     async def _announce_task_work_hold(self, run: FactoryRun, state: _StateRun, instance: _NodeInstance) -> None:
-        """Tell the parent that a child whose turn ended started holding the
-        run with background work (once per hold of each child); the hold
-        itself ends when that work does."""
-        run.milestones.discard(TASK_WORK_HELD)  # every child's hold is its own notice
+        run.milestones.discard(TASK_WORK_HELD)
         await self._milestone(
             run,
             TASK_WORK_HELD,
@@ -5594,10 +4865,6 @@ class FactoryExecutor:
                 await self._settle_emitted(run, state, entry)
             return
         if result is not None and result.settled and result.status in ("error", "cancelled"):
-            # The repairing child died or was cancelled while still owing
-            # outputs: route through normal settlement (infra verification +
-            # free respawn or failure policy) instead of waiting out the timer
-            # or pausing forever on UNVERIFIED.
             await self._apply_settlement(run, state, entry, instance, result)
             if (
                 instance.status == "running"
@@ -5620,13 +4887,6 @@ class FactoryExecutor:
             )
 
     def _capture_ports(self, state: _StateRun, entry: _StateEntry) -> list[_NodeInstance]:
-        """Capture the state's declared output ports from the entry's answer(s).
-
-        For a ``foreach`` state, ``text`` outputs keep the joined answer while
-        ``json`` outputs parse each instance's answer independently in instance
-        order and bind a list (empty list for zero instances). Returns the
-        instances whose own JSON output failed to capture.
-        """
         outputs: dict[str, Any] = {}
         errors: dict[str, str] = {}
         failed_by_index: dict[int, _NodeInstance] = {}
@@ -5685,31 +4945,12 @@ class FactoryExecutor:
     async def _capture_outputs(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry
     ) -> tuple[str | None, list[_NodeInstance]]:
-        """Capture the settle's outputs, retrying the capture once.
-
-        A settle can race the child's answer capture on the host side (a
-        ``None`` answer recovers on a later refresh), and a declared port
-        that binds no value from the first capture is exactly the M2
-        silent-failure class: the downstream would run on nothing. When a
-        declared output binds no value, the settled children are
-        refreshed in one bounded capture window (a settled child keeps its
-        result until deleted; missing text waits for the worker hand-off),
-        and the capture re-runs over the refreshed answers; a port that
-        still binds nothing records a deterministic capture failure in the
-        ledger (``output_capture_failed``) and fails the entry -- its
-        joined port errors return as the task-failure reason, ``None``
-        when every declared port bound a value.
-        """
         failed_instances = self._capture_ports(state, entry)
         declared = state.spec.get("outputs") or []
-        # Presence, not truthiness: a port that parsed as JSON null is a
-        # captured value (a downstream binding reads null from it), so the
-        # retry condition and the failure report check the KEY, never the
-        # value — a null output never reads as unbound.
         if not declared or not any(
             out.get("name") not in (entry.outputs or {}) for out in declared
         ):
-            return None, []  # every declared port bound a value
+            return None, []
         refreshed = await self._refresh_entry_answers(run, state, entry)
         if refreshed:
             failed_instances = self._capture_ports(state, entry)
@@ -5733,8 +4974,6 @@ class FactoryExecutor:
         return ("; ".join(failures) or None), failed_instances
 
     async def _refresh_entry_answers(self, run: FactoryRun, state: _StateRun, entry: _StateEntry) -> bool:
-        """Refresh settled answers, waiting one bounded poll window for a
-        missing hand-off. Returns whether any answer changed."""
         from . import collect
 
         child_ids = [
@@ -5744,9 +4983,6 @@ class FactoryExecutor:
         ]
         if not child_ids:
             return False
-        # An idle worker may expose its settle before handing off its final
-        # assistant text. Give that missing capture one bounded poll window;
-        # existing nonempty (but invalid) output still gets only one refresh.
         deadline = self._now_fn() + POLL_TIMEOUT_MS / 1000
         changed = False
         while entry.status == "running":
@@ -5763,7 +4999,7 @@ class FactoryExecutor:
                 )
                 return changed
             if entry.status != "running":
-                return changed  # stop/fail_fast claimed the entry during collect
+                return changed
             by_child = {result.rlm_child_id: result for result in results}
             for instance in entry.instances:
                 result = by_child.get(instance.child_id or "")
@@ -5801,18 +5037,6 @@ class FactoryExecutor:
             duration_ms=instance.duration_ms,
         )
         retries = state.spec.get("retries", NODE_RETRIES_DEFAULT)
-        # A retry is only queued when the entry can re-admit it: a foreach
-        # sibling failing with retries left after its entry already went
-        # terminal (a sibling failed it permanently first) would otherwise
-        # sit pending forever -- _next_pending_instance serves running
-        # entries only, while _run_complete and the stall detector both
-        # count the pending instance as in-flight, so the control loop
-        # would never finish the run. The failed instance settles as an
-        # error instead; the policy call below is a no-op on a terminal
-        # entry. ``attempt - retry_base`` charges only the admissions
-        # since the last budget reset: an infra respawn and a resume's
-        # re-admission restart the declared retries without zeroing the
-        # spawn counter the labels count on.
         if (
             retry
             and instance.attempt - instance.retry_base <= retries
@@ -5829,39 +5053,15 @@ class FactoryExecutor:
                 detail=f"attempt {instance.attempt} failed; re-spawning (retries {retries})",
             )
             return
-        # The instance failed permanently, so the entry fails NOW. A foreach
-        # entry does not wait for its remaining instances: without this, a
-        # failure that settles before its siblings leaves the entry stuck in
-        # running with every instance terminal, and fail_fast could never
-        # cancel in-flight siblings. The policy guard makes the second and
-        # later permanent failures no-ops.
         await self._apply_entry_failure_policy(run, state, entry, reason)
 
     async def _apply_entry_failure_policy(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, reason: str
     ) -> None:
-        # The verify mark is oversight, not failure-policy bookkeeping: a
-        # later foreach sibling can exit with a provisional answer AFTER
-        # the entry already went terminal (a sibling failed it first), so
-        # the check runs BEFORE the terminal guard -- the guard would
-        # otherwise swallow the late exit's signal, leaving the captured
-        # answer invisible in every needs_verify surface.
-        # entry.needs_verify keeps the mark and its event one-shot per entry.
         if not entry.needs_verify and any(
             instance.provisional and instance.answer for instance in entry.instances
         ):
-            # An exit with a provisional answer is distinguishable from
-            # completed work only through the verify mark: the entry keeps
-            # its error verdict, but the preserved answer and the
-            # status-level needs_verify signal hand the operator the
-            # revival-race decision instead of a silent drop.
             entry.needs_verify = True
-            # The detail names what the mark preserves: a settle whose
-            # declared output never bound, a respawned worker's last words
-            # after its own death, or a plain child exit. The capture mark
-            # is checked first: ``infra_respawned`` outlives its respawn,
-            # so a respawned attempt that later settles and fails capture
-            # preserves the capture's provenance, not the old death's.
             respawned = any(instance.infra_respawned for instance in entry.instances)
             capture_failed = any(instance.capture_failed for instance in entry.instances)
             if capture_failed:
@@ -5878,17 +5078,13 @@ class FactoryExecutor:
                 detail = "child exit captured a provisional answer - verify the remote state"
             self._event(run, "needs_verify", node=state.state_id, entry=entry.index, detail=detail)
         if entry.status in TERMINAL_ENTRY_STATUSES:
-            return  # the policy already ran for this entry
+            return
         policy = state.spec.get("failure_policy", RUN_FAILURE_POLICY_DEFAULT)
         entry.status = "error"
         entry.error = reason
         state.error = reason
         run.last_error = f"state {state.state_id!r} failed: {reason}"
         self._event(run, "node_error", node=state.state_id, entry=entry.index, error=reason, detail=f"failure_policy {policy}")
-        # The entry is terminal: its prepared-but-never-admitted instances
-        # (a foreach queue behind max_parallel, or a rate-limit deferral)
-        # can never run now, so mark them cancelled with their own ledger
-        # event instead of leaving them pending forever.
         for instance in entry.instances:
             if instance.status == "pending":
                 instance.status = "cancelled"
@@ -5901,21 +5097,13 @@ class FactoryExecutor:
                     detail="entry failed before admission",
                 )
         if policy != "escalate":
-            # The failed entry settles: guard-less transitions (the compiled
-            # dag's depends_on edges) fire from error settles so dependents
-            # run. Escalate instead HOLDS the failed entry unsettled -- the
-            # pause lands before the failure propagates, no downstream entry
-            # budget is spent on it, and resume() re-admits the entry as a
-            # fresh attempt.
             self._queue_settle(run, state, entry)
         if run.state != "running":
-            # stop() (or another transition) owns the run state now; keep the
-            # entry's error but do not overwrite the final state.
             return
         if policy == "fail_fast":
             await self._halt_nonterminal(run, "run failed (fail_fast)")
             if run.state != "running":
-                return  # stop() landed during the cancellations; it wins
+                return
             if self._has_unresolved_actor(run):
                 await self._pause(
                     run,
@@ -5940,8 +5128,8 @@ class FactoryExecutor:
                 node=state.state_id,
             )
         elif policy == "continue":
-            pass  # the entry stays error; dependents see the error settle at binding
-        else:  # escalate (default)
+            pass
+        else:
             await self._pause(
                 run,
                 reason,
@@ -5952,7 +5140,6 @@ class FactoryExecutor:
             )
 
     async def _complete_stop(self, run: FactoryRun, detail: str) -> list[str]:
-        """Cancel non-terminal actors and report stopped only after retirement."""
         return await self._halt_nonterminal(run, "run stopped", detail=detail)
 
     def _has_unresolved_actor(self, run: FactoryRun) -> bool:
@@ -6039,8 +5226,6 @@ class FactoryExecutor:
         stopped = self._mark_stopped_entries(run, "run stopped") if stopped is None else stopped
         if self._has_unresolved_actor(run):
             return False
-        # Freeze active-budget accounting while stopped so time spent stopped
-        # does not burn run_budget_ms if the run is later resumed mid-run.
         self._mark_paused(run)
         _transition_run_state(run, RunState.STOPPED)
         self._event(run, "run_stopped", detail=f"{detail}; {len(stopped)} state(s) cancelled")
@@ -6052,7 +5237,6 @@ class FactoryExecutor:
     async def _halt_nonterminal(
         self, run: FactoryRun, reason: str, *, detail: str = "stopped"
     ) -> list[str]:
-        """Retire every owned actor, preserving entries whose deletion failed."""
         await self._cancel_running(run)
         stopped = self._mark_stopped_entries(run, reason)
         if run.state == "stopping":
@@ -6062,14 +5246,6 @@ class FactoryExecutor:
     async def _retract_admission(
         self, run: FactoryRun, state: _StateRun, entry: _StateEntry, instance: _NodeInstance
     ) -> None:
-        """Cancel an admission that landed after the run left "running".
-
-        ``stop()`` cancels every child it can see before it returns; a spawn
-        that was still in flight during that pass is invisible to it, so the
-        just-returned child is deleted here and the instance is marked
-        cancelled instead of registered running. Without this the child
-        would keep running under the supervisor after a "stopped" run.
-        """
         child_id = instance.child_id or ""
         instance.ownership_change_in_progress = True
         try:
@@ -6095,7 +5271,6 @@ class FactoryExecutor:
                 await self._finish_stop_if_quiescent(run, "stopped")
 
     async def _cancel_python(self, run: FactoryRun) -> None:
-        """Stop executor-owned calls when the run stops or its control lane fails."""
         for state_id in run.order:
             state = run.states[state_id]
             for entry in state.entries:
@@ -6173,23 +5348,8 @@ class FactoryExecutor:
                         instance.status = "cancelled"
                         self._event(run, "cancelled", node=state_id, entry=entry.index, instance=instance.index, child=child_id)
 
-    # -- completion ----------------------------------------------------------
 
     def _run_complete(self, run: FactoryRun) -> bool:
-        """Quiescence: no unevaluated settle, no entry in flight, and no
-        instance still queued for admission or awaiting settlement.
-
-        The INSTANCE layer matters too: a failed foreach entry whose
-        siblings are still running (continue policy) is terminal at the
-        entry layer, but the run is not quiescent until those children
-        settle -- finalizing earlier orphaned them under the supervisor
-        with no collector. Admitted resident instances are the one
-        exception: they stay alive under the parent session until
-        rlm.factory.stop() or session teardown, so a resident entry's
-        running instances never block completion -- but its still-queued
-        (pending) instances do: the admission queue must drain before the
-        run can end, or a resident left pending by max_parallel was
-        misreported as quiescent and never admitted."""
         if run.pending_evaluations or self._factory_task_owners(run):
             return False
         for state in run.states.values():
@@ -6207,7 +5367,7 @@ class FactoryExecutor:
 
     async def _finalize(self, run: FactoryRun) -> None:
         if run.state != "running":
-            return  # stop() or a failure policy owns the final state
+            return
         errors = [
             state
             for state in run.states.values()
@@ -6235,12 +5395,8 @@ class FactoryExecutor:
         await self._milestone(run, "finished", detail)
         self._evict_terminal_runs()
 
-    # -- control loop --------------------------------------------------------
 
     def _start_loop(self, run: FactoryRun) -> None:
-        # Called from run()/resume() and the rehydrated re-arm, all awaited
-        # inside a running asyncio loop, so get_running_loop() always finds
-        # it.
         import asyncio
 
         run.task = asyncio.get_running_loop().create_task(
@@ -6256,24 +5412,13 @@ class FactoryExecutor:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # A dead bridge or host failure must not wedge the run silently;
-            # children stay alive under the supervisor either way. A stop()
-            # that landed concurrently keeps ownership of the final state.
             from .repl import teardown_started
 
             self._event(run, "executor_error", error=f"{type(exc).__name__}: {exc}")
             if teardown_started():
-                # The kernel's own shutdown tore the host bridge down while
-                # the run was in flight: an interruption, not a verdict. The
-                # run stays nonterminal — its durable snapshot keeps the last
-                # true state and the boot arm re-arms it at the next kernel
-                # boot — exactly what a hard SIGKILL leaves behind, so a
-                # graceful shutdown is never worse than a kill.
                 return
             if run.state == RunState.RUNNING:
                 _transition_run_state(run, RunState.FAILED)
-                # Child agents remain supervisor-owned; these subprocesses
-                # have no owner or deadline enforcer after this lane exits.
                 await self._cancel_python(run)
                 try:
                     await self._milestone(run, "failed", f"executor error: {exc}")
@@ -6284,11 +5429,6 @@ class FactoryExecutor:
     async def _loop_body(self, run: FactoryRun, generation: int) -> None:
         import asyncio
 
-        # The generation re-checks after every await are the resume-race
-        # fix: a resume() that lands while this task is suspended at an
-        # await (an in-flight collect or milestone) bumps the generation,
-        # so this task exits at its next check instead of continuing as a
-        # second concurrent control loop.
         while self._loop_alive(run, generation):
             # The iteration boundary is a consistent point: every settle the
             # last iteration applied is complete before the loop waits again.
@@ -6311,7 +5451,6 @@ class FactoryExecutor:
             results_by_child: dict[str, Any] = {}
             task_work_waiting = False
             if children or owner_polls:
-                # A child poll must not postpone a concurrent Python call's deadline.
                 timeout_ms = POLL_TIMEOUT_MS
                 if repairing:
                     timeout_ms = min(timeout_ms, int(REPAIR_POLL_SECONDS * 1000))
@@ -6337,14 +5476,6 @@ class FactoryExecutor:
                 )
                 results_by_child = {result.rlm_child_id: result for result in results}
             for state, entry, instance in children:
-                # A GENERATION bump mid-batch drops this collect's
-                # results: the resumed loop re-collects the children
-                # (they stay running supervisor-side), so no settle is
-                # applied by two lanes. A pause or stop that this very
-                # batch triggered does NOT drop the rest of the batch:
-                # the old design (and its tests) finish applying the
-                # batch's settlements, and a policy pause must not
-                # strand the siblings' statuses.
                 if run.loop_generation != generation:
                     return
                 result = results_by_child.get(instance.child_id or "")
@@ -6424,12 +5555,9 @@ class FactoryExecutor:
                     return
                 process = instance.process
                 if instance.status != "running" or process is None:
-                    continue  # stop()/fail_fast claimed it during the wait
+                    continue
                 if process.proc.returncode is not None or self._now_fn() >= instance.deadline:
                     await self._apply_python_exit(run, state, entry, instance)
-            # Re-check state before completion: stop() (or a policy transition)
-            # can land while the collect above was in flight, and a run that
-            # was stopped must never finalize as done.
             if not self._loop_alive(run, generation):
                 return
             await self._evaluate_settles(run)
@@ -6446,27 +5574,12 @@ class FactoryExecutor:
                 return
             if run.admission_backoff_until is not None:
                 if self._now_fn() >= run.admission_backoff_until:
-                    # The deadline passed (possibly on the old clock,
-                    # rebased at the rehydrate): clear it so the run's
-                    # status and snapshot stop carrying a dead backoff.
                     run.admission_backoff_until = None
                 else:
-                    # Admission is backed off: wait out the deadline in bounded
-                    # slices (capped at the collect poll timeout) instead of
-                    # hot-spinning -- and instead of blocking the lane with one
-                    # long sleep: children that settle during the slice are
-                    # collected on the next iteration, within the same bound a
-                    # normal collect wait already has.
                     remaining = run.admission_backoff_until - self._now_fn()
                     await self._sleep_fn(min(remaining, POLL_TIMEOUT_MS / 1000))
                     continue
             if not run.pending_evaluations and self._resident_cap_starved(run):
-                # Residents never settle, so a max_parallel cap held entirely
-                # by resident instances never frees a slot: the queued work
-                # would wait forever, and the no-in-flight stall check below
-                # never fires because the residents keep children in flight.
-                # End the run instead of polling a dead end; stop() still
-                # tears the resident children down.
                 reason = (
                     f"control loop stalled: resident instances hold every max_parallel {run.max_parallel} slot; "
                     "queued instances can never be admitted"
@@ -6487,13 +5600,6 @@ class FactoryExecutor:
                 and not self._has_pending_instance(run)
                 and not run.pending_evaluations
             ):
-                # Defensive: nothing in flight, nothing admitted, nothing
-                # pending -- or only resident instances in flight, which
-                # never settle and can never unblock anything (residents
-                # declare no outputs and no outgoing transitions, so a
-                # pending entry's input source can only stay unsettled).
-                # The one reachable shape is a pending entry whose input
-                # source never settled; end the run instead of spinning.
                 stuck = [
                     state_id
                     for state_id in run.order
@@ -6515,12 +5621,8 @@ class FactoryExecutor:
                 except Exception:
                     pass
                 return
-            # Yield once per iteration. A real collect already waits up to
-            # POLL_TIMEOUT_MS, but an instantly-settling host (tests, a fast
-            # supervisor) must not hot-spin the loop and starve other tasks.
             await asyncio.sleep(0)
 
-    # -- small helpers --------------------------------------------------------
 
     def _running_instance_count(self, run: FactoryRun) -> int:
         return sum(
@@ -6532,15 +5634,6 @@ class FactoryExecutor:
         )
 
     def _resident_cap_starved(self, run: FactoryRun) -> bool:
-        """True when queued instances can never be admitted: every
-        ``max_parallel`` slot is held by a never-settling resident instance.
-
-        Residents stay running until ``stop()`` tears them down, so a cap
-        held entirely by resident instances never frees a slot and pending
-        instances behind that cap would wait forever. One task instance in
-        flight means a slot can still open on its settle, so that is not a
-        dead end.
-        """
         running = [
             state.lifecycle == "resident"
             for state in run.states.values()
@@ -6564,20 +5657,12 @@ class FactoryExecutor:
         return [state_id for state_id in run.order if run.states[state_id].status == "pending"]
 
 
-# ---------------------------------------------------------------------------
-# The opt-in gate: `factory.enabled` in the agent-dir settings file.
-# ---------------------------------------------------------------------------
-
 #: The single refusal every gated factory call raises while the setting is
 #: off. One exact message, so agents and tests can pin the refusal.
 FACTORY_DISABLED_MESSAGE = "the factory is disabled; run /factory on to enable it"
 
 _SETTINGS_FILE_NAME = "settings.json"
 
-#: The cached ``factory_enabled()`` read: (stat key, verdict). The key is
-#: the resolved settings path with its size and nanosecond mtime (or
-#: ``None`` markers when the file cannot be stat-ed), so any rewrite
-#: re-reads while an unchanged document costs one ``stat``.
 _SETTINGS_READ_CACHE: tuple[tuple, bool] | None = None
 
 
@@ -6601,8 +5686,6 @@ def factory_enabled() -> bool:
     ``off`` -- moves the stat key, so the next call re-reads the new
     document; the cache holds no verdict across an observable change.
     """
-    # One home for the agent-dir resolution (harness.py owns it); imported
-    # lazily because harness imports this module at its own top.
     from .harness import _agent_dir
 
     path = _agent_dir() / _SETTINGS_FILE_NAME
@@ -6710,10 +5793,6 @@ def boot_arm_persisted_runs() -> bool:
         try:
             await default_factory_executor().arm_persisted_runs()
         except Exception as error:  # noqa: BLE001 - a dead boot arm is the F-03
-            # failure mode in miniature: children settle uncollected and no
-            # log names it. The arm is detached by design (a kernel that
-            # dies takes it along), so this is the one place its failure
-            # can reach a human.
             import sys
 
             print(f"factory boot arm failed: {error}", file=sys.stderr)
@@ -6723,14 +5802,6 @@ def boot_arm_persisted_runs() -> bool:
 
 
 def _runs_dir_snapshots() -> bool:
-    """Whether the runs dir holds at least one snapshot or loss marker.
-
-    A .persist-failed marker counts (round-9 probe R9-04): a session whose
-    only run's FIRST write failed holds no snapshot at all — the boot
-    gate stayed closed, no executor ever existed, and the load-end line
-    naming the loss never printed. The marker is the run's only durable
-    trace; boot must surface it.
-    """
     directory = _runs_dir()
     if directory is None:
         return False
@@ -6841,15 +5912,12 @@ async def resume_factory(run_id: str) -> dict[str, Any]:
 
 
 def _schedule_rearm(executor: FactoryExecutor) -> None:
-    """Arm rehydrated runs from a sync seam: a loop task when a loop is
-    running (the kernel's sync calls always run inside one), nothing
-    otherwise — the next async seam arms."""
     import asyncio
 
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        return  # no loop: a sync CLI context; the async seams own arming
+        return
     loop.create_task(executor.arm_persisted_runs())
 
 
@@ -6877,14 +5945,6 @@ def _machine_structure(
     machine: dict[str, Any],
     resolved: "dict[str, tuple[str | None, str | None]] | None" = None,
 ) -> dict[str, Any]:
-    """One canonical machine's static graph structure: the run block, every
-    state's declared shape (id, entry, lifecycle, caps, spawn settings), the
-    transitions with their guards, and the declared state order. Live runs
-    pass their resolved spawn settings (``resolved``); spec graphs pass none
-    and surface the inline-declared ones only. The diagram layers read the
-    declared order, and edge identity pairs ``from`` (a state id, or a join's
-    id list) with ``to``.
-    """
     run_block = machine.get("run") if isinstance(machine.get("run"), dict) else {}
     run_out: dict[str, Any] = {
         "max_parallel": run_block.get("max_parallel", RUN_MAX_PARALLEL_DEFAULT),
@@ -6908,9 +5968,6 @@ def _machine_structure(
         if "python" in state:
             row["python"] = f"{state['python']['import']}.{state['python']['callable']}"
         elif isinstance(subagent, dict):
-            # A resolved live run carries the executor's spawn settings for
-            # both subagent forms; a spec graph surfaces the inline-declared
-            # ones only (a reference form's settings resolve at run time).
             if model is None and subagent.get("model") is not None:
                 model = subagent["model"]
             if thinking is None and subagent.get("thinking") is not None:
@@ -6926,11 +5983,6 @@ def _machine_structure(
         states_out.append(row)
     transitions_out: list[dict[str, Any]] = []
     for transition in machine.get("transitions") or []:
-        # The snapshot owns its mutable rows: a join's ``from`` list is
-        # deep-copied like ``when`` so a consumer mutating the snapshot
-        # (appending an unknown source) can never corrupt the active run's
-        # machine — a corrupted join would wait for a state that never
-        # settles and the transition would never fire.
         row_transition: dict[str, Any] = {
             "from": copy.deepcopy(transition["from"]),
             "to": transition["to"],
@@ -6948,24 +6000,11 @@ def _machine_structure(
 
 
 def _wire_keys(key: str) -> str:
-    """snake_case -> the wire's camelCase (``run_id`` -> ``runId``)."""
     head, *rest = key.split("_")
     return head + "".join(part.capitalize() for part in rest)
 
 
 def _wire_payload(value: Any) -> Any:
-    """The activity lane's wire conversion: the ``factory_activity``
-    protocol is camelCase end to end (the request frame's ``runId``/
-    ``specId``/``timeoutMs``), so the reply's result payload re-keys its
-    own snake_case rows to the same wire spelling. Only dict KEYS convert
-    (values ride verbatim: state ids, milestone text). A guard dict
-    (``output`` + ``op`` — the validated guard signature) rides the wire
-    VERBATIM: its structure keys are single words already, and its
-    comparison ``value`` mirrors the executor's declared condition
-    exactly, so re-keying it would display a condition that no longer
-    matches the machine. The in-kernel conversation API
-    (``rlm.factory.graph()`` and friends) stays snake_case.
-    """
     if isinstance(value, dict):
         if "output" in value and "op" in value:
             return copy.deepcopy(value)
@@ -6987,13 +6026,6 @@ def schedule_activity(request: dict[str, Any]) -> None:
 
 
 def _cap_node_presentation_frame(frame: dict[str, Any]) -> None:
-    """Trim node preview text against the actual serialized activity frame.
-
-    The field caps bound each preview separately, but JSON escaping makes
-    their combined wire representation larger than their UTF-8 source. Keep
-    the displayed prefixes and their flags while fitting the final wrapper
-    under the unchanged factory frame cap; stored outputs are untouched.
-    """
     result = frame.get("result")
     if not isinstance(result, dict):
         return
@@ -7026,8 +6058,6 @@ def _cap_node_presentation_frame(frame: dict[str, Any]) -> None:
         )
     if not candidates:
         return
-    # Measure each candidate once and trim largest-first (stable sort preserves
-    # tie-breaking order), tracking serialized frame size incrementally.
     sized = [
         (len(json.dumps(container[field])) - 2, container, field, flags, flag)
         for container, field, flags, flag in candidates
@@ -7065,19 +6095,12 @@ def _cap_node_presentation_frame(frame: dict[str, Any]) -> None:
 
 
 async def _run_activity(request: dict[str, Any]) -> None:
-    """Run one factory_activity request to completion and emit its reply."""
     from .repl import _send
 
     rid = request["id"]
     try:
         result = await default_factory_executor().activity(request)
     except Exception as exc:  # noqa: BLE001 - the reply lane must never hang
-        # An internal executor error still answers: a dropped reply would
-        # leave the host waiter on its timeout instead of the reason. The
-        # error frame rides the same wire cap as the success frame — a
-        # multi-megabyte reason (an unknown id carrying a huge value) must
-        # never exceed the transport bound; the cap's fallback replaces it
-        # with the loud wire-cap message when it cannot fit.
         frame: dict[str, Any] = {"event": "done", "id": rid, "status": "error", "reason": str(exc)}
         _cap_factory_frame(frame)
         _send(frame)
@@ -7093,11 +6116,6 @@ _WIRE_LIVE_RUN_STATES = ("running", "stopping", "paused")
 
 
 def _wire_run_row_is_live(row: Any) -> bool:
-    """Whether a wire run row is LIVE in the dock/page sense — the same
-    rule the TUI's ``is_live`` reads and the unscoped list builds (a live
-    state, or children still in flight): the wire cap's eviction must
-    never silently drop a row the dock counts and the ``/factory off``
-    guard trusts (every live run reports — the live-exactness contract)."""
     if not isinstance(row, dict):
         return False
     if row.get("state") in _WIRE_LIVE_RUN_STATES:
@@ -7107,7 +6125,6 @@ def _wire_run_row_is_live(row: Any) -> bool:
 
 
 def _apply_tail_pops(tails: list[tuple[list[Any], list[Any]]], pops: int) -> None:
-    """Apply ``pops`` oldest-first event removals across ``tails`` in place."""
     remaining = pops
     for tail, orig in tails:
         droppable = len(orig) - 1
@@ -7124,7 +6141,6 @@ def _apply_tail_pops(tails: list[tuple[list[Any], list[Any]]], pops: int) -> Non
 def _dropped_tail_chunks(
     tails: list[tuple[list[Any], list[Any]]], pops: int
 ) -> list[list[Any]]:
-    """Return the exact removed prefix slices for ``pops`` tail removals."""
     chunks: list[list[Any]] = []
     remaining = pops
     for _, orig in tails:
@@ -7143,16 +6159,6 @@ def _dropped_tail_chunks(
 def _shed_factory_frame_to_cap(
     frame: dict[str, Any], initial_size: int, cap: int
 ) -> bool:
-    """Shed oldest events then oldest droppable runs to fit ``frame`` under ``cap``.
-
-    Uses binary search over exact serialized drop sizes (``O(log N)`` encodes)
-    instead of re-encoding the entire frame after every popped item:
-    1. Top-level ``result["events"]`` trims oldest-first down to 1 event.
-    2. Each run row's ``events`` tail trims oldest-first (oldest row first)
-       down to 1 event before any whole row drops.
-    3. Droppable (non-live) rows in ``result["runs"]`` drop oldest-first,
-       always keeping live rows and at least one row overall.
-    """
     result = frame.get("result")
     if not isinstance(result, dict):
         return False
@@ -7166,9 +6172,6 @@ def _shed_factory_frame_to_cap(
         floored_size = len(json.dumps(frame))
         if floored_size <= cap:
             excess = size - cap
-            # Removing k items from a non-singleton JSON array reduces the
-            # serialized length by exactly len(json.dumps(removed)) when the
-            # list is unaliased; verify against the floored measurement.
             unaliased = size - len(json.dumps(orig_events[:-1])) == floored_size
             lo, hi = 1, len(orig_events) - 1
             while lo < hi:
@@ -7252,16 +6255,6 @@ def _shed_factory_frame_to_cap(
 
 
 def _cap_factory_frame(frame: dict[str, Any]) -> None:
-    """Keep one reply under the ``FACTORY_FRAME_CAP`` wire cap. Compacted
-    snapshots already shed answer payloads, so the events tail trims from
-    the oldest end first; an all-runs reply sheds the same way — each
-    row's event tail floors before any whole row drops, and the drop
-    takes the oldest DROPPABLE row (a live row never silently drops: the
-    dock's count, the page's panels, and the ``/factory off`` guard read
-    this list, and every live run reports). A frame that still cannot fit
-    fails loudly (a graph must never truncate silently)."""
-    # Validate strict JSON finiteness on the initial encode so a clean frame
-    # under the cap only serializes once before the lone-surrogate belt.
     try:
         encoded = json.dumps(frame, allow_nan=False)
     except ValueError:
@@ -7338,14 +6331,12 @@ class MachineFile:
 
 
 def _render_frontmatter_value(value: str) -> str:
-    """Render one frontmatter value: plain when YAML-safe, else double-quoted."""
     if _PLAIN_FRONTMATTER_VALUE.fullmatch(value) is not None:
         return value
     return json.dumps(value, ensure_ascii=False)
 
 
 def _machine_contract_lines(spec: "dict[str, Any]") -> list[str]:
-    """Deterministic contract prose generated from the spec (both forms)."""
     lines: list[str] = []
     run = spec.get("run")
     if isinstance(run, dict):
@@ -7453,8 +6444,6 @@ def render_machine_file(machine: MachineFile) -> str:
 
 
 def _machine_dir_argument(spec_id: str) -> "Path | None":
-    """The machine directory an explicit path names (``~/machines/rsi``,
-    ``./rsi``, an absolute path), or ``None`` for a plain name."""
     if not (spec_id.startswith(("~", ".", "/")) or os.sep in spec_id):
         return None
     directory = Path(spec_id).expanduser().resolve()
@@ -7464,26 +6453,12 @@ def _machine_dir_argument(spec_id: str) -> "Path | None":
 
 
 def _single_line(text: Any) -> str:
-    """Collapse free prose onto one line (whitespace runs become spaces).
-
-    A stored entry's ``content`` is free prose while a machine description
-    must be a single line, so exports collapse rather than refuse.
-    """
     if not isinstance(text, str):
         return ""
     return " ".join(text.split())
 
 
 def _write_export_target(destination: Path, text: str, *, overwrite: bool) -> None:
-    """Write an export target, never silently clobbering one.
-
-    The no-overwrite path creates the file exclusively (``open(..., "x"``):
-    the existence check and the creation are one atomic step, so a file
-    created concurrently after a plain ``exists()`` check cannot slip past
-    the refusal, and a symlink planted at the target refuses instead of
-    being followed); ``overwrite=True`` is the explicit opt-in that
-    replaces whatever is there.
-    """
     if overwrite:
         destination.write_text(text, encoding="utf-8")
         return

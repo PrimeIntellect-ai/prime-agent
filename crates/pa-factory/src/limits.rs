@@ -1,7 +1,3 @@
-//! The factory's numeric bounds. The machine-directory loader and the
-//! JSON spec check ([`crate::check_spec`]) both read these, so every
-//! machine has one set of limits.
-
 use serde_json::Value;
 
 pub const MAX_STATES: usize = 1024;
@@ -12,9 +8,6 @@ pub const MAX_TRANSITIONS: i64 = 10_000;
 pub const MAX_CHILDREN: i64 = 1_000_000;
 pub const MAX_ENTRIES: i64 = 1_000_000;
 
-/// The bound errors of a JSON factory spec (machine form, or dag sugar).
-/// Only declared values are checked; the executor fills defaults later.
-/// `retries` is bounded by the structural check, in its field order.
 pub(crate) fn check_spec_limits(spec: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     let in_range = |value: Option<&Value>, low: i64, high: i64| {

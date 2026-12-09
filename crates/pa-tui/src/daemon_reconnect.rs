@@ -1,34 +1,13 @@
-//! The daemon-reconnect concern (TS #2458): a window that survived a
-//! daemon restart reports it version-honestly — when the restarted daemon
-//! is NEWER than this window's binary, the recovered row says so.
-
 use crate::chat::StatusKind;
 use std::cmp::Ordering;
 
-/// The reconnect driver that owns the run: which daemon closing armed it
-/// decides the reattach banner and the expiry row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryKind {
-    /// Spec §10: an update restart's resume contract — the daemon is coming
-    /// back by design inside the 10-minute §10.2 window; the reattach paints
-    /// the update banner.
     Update,
-    /// An unexpected connection loss with no notice: a daemon hiccup —
-    /// same driver window, its own expiry row.
     Lost,
-    /// TS #2458 `reconnectAfterShutdown`: the daemon announced a non-update
-    /// closing. The pane waits bounded for it to come back on the same socket
-    /// path and never relaunches it (an explicit stop stays stopped); the
-    /// expiry is the saved-transcript close.
     Shutdown,
 }
 
-/// TS #2458 `formatDaemonReconnectBanner`: the row a recovered window
-/// shows. `daemon_version` is the restarted daemon's hello `appVersion`
-/// (`None` when unreported). The row is version-honest: a daemon NEWER
-/// than this window names the mismatch — the user restarts the window to
-/// pick the update up — while an older or unorderable daemon reports
-/// without the advice.
 pub(crate) fn reconnect_banner(
     daemon_version: Option<&str>,
     client_version: &str,
@@ -53,10 +32,6 @@ pub(crate) fn reconnect_banner(
     (message, StatusKind::Info)
 }
 
-/// The numeric version prefixes order segment by segment; a numeric-equal
-/// release outranks the client's own prerelease (semver: "1.2.3" >
-/// "1.2.3-beta.1"), so a prerelease window still gets the restart advice.
-/// Two prereleases of the same prefix order by `compare_prerelease_identifiers`.
 fn is_daemon_version_newer(daemon_version: &str, client_version: &str) -> bool {
     let daemon = parse_numeric_version_prefix(daemon_version);
     let client = parse_numeric_version_prefix(client_version);
@@ -79,13 +54,10 @@ fn is_daemon_version_newer(daemon_version: &str, client_version: &str) -> bool {
     }
 }
 
-/// Build metadata never contributes to Semver precedence.
 fn version_without_build(value: &str) -> &str {
     value.split('+').next().unwrap_or(value)
 }
 
-/// The leading numeric segments of the release prefix; the first
-/// unparseable segment ends the prefix for nonstandard development versions.
 fn parse_numeric_version_prefix(value: &str) -> Vec<&str> {
     let release = version_without_build(value)
         .split('-')
@@ -101,22 +73,17 @@ fn parse_numeric_version_prefix(value: &str) -> Vec<&str> {
     segments
 }
 
-/// Prerelease identifiers split on dots only: hyphens belong to an
-/// identifier, and even an entirely numeric prerelease remains a prerelease.
 fn prerelease_identifiers(value: &str) -> Vec<&str> {
     let value = version_without_build(value);
     if let Some((_, prerelease)) = value.split_once('-') {
         return prerelease.split('.').collect();
     }
-    // Preserve the existing treatment of nonstandard development strings.
     value
         .split('.')
         .skip(parse_numeric_version_prefix(value).len())
         .collect()
 }
 
-/// Decimal length then lexical order compares arbitrarily large numeric
-/// identifiers, retaining the accepted leading-zero behavior of core versions.
 fn compare_numeric_identifiers(daemon: &str, client: &str) -> Ordering {
     let daemon_number = daemon.trim_start_matches('0');
     let client_number = client.trim_start_matches('0');
@@ -126,10 +93,6 @@ fn compare_numeric_identifiers(daemon: &str, client: &str) -> Ordering {
         .then_with(|| daemon_number.cmp(client_number))
 }
 
-/// Semver §11 ordering of two prerelease identifier lists: identifiers
-/// compare left to right — numeric ones numerically, alphanumeric ones
-/// lexically, numeric below alphanumeric — and the list with more
-/// identifiers wins when the shared ones are equal.
 fn compare_prerelease_identifiers(daemon: &[&str], client: &[&str]) -> Ordering {
     for (daemon_id, client_id) in daemon.iter().zip(client) {
         let daemon_numeric = daemon_id.bytes().all(|byte| byte.is_ascii_digit());
@@ -151,8 +114,6 @@ fn compare_prerelease_identifiers(daemon: &[&str], client: &[&str]) -> Ordering 
 mod tests {
     use super::*;
 
-    /// The TS #2458 banner table, verbatim: the recovered window's row is
-    /// version-honest.
     #[test]
     fn the_banner_table_is_the_ts_table() {
         assert_eq!(
@@ -236,7 +197,6 @@ mod tests {
         assert!(!is_daemon_version_newer("1..9", "1.2.0"));
     }
 
-    /// TS `isDaemonVersionNewer`: numeric-prefix ordering with the semver prerelease rule.
     #[test]
     fn the_version_order_follows_the_ts_rules() {
         assert!(is_daemon_version_newer("2.0.0", "1.2.3"));
@@ -247,8 +207,6 @@ mod tests {
         assert!(!is_daemon_version_newer("1.2.3-beta.2", "1.2.3-beta.10"));
         assert!(!is_daemon_version_newer("1.2.3-beta.1", "1.2.3-beta.2"));
         assert!(is_daemon_version_newer("0.10.1-beta.20", "0.10.1-beta.8"));
-        // An unparseable version has an empty prefix: it reads as all zeros, so a real release
-        // orders above it but never below.
         assert!(!is_daemon_version_newer("dev", "0.1.0"));
         assert!(is_daemon_version_newer("0.1.0", "dev"));
     }

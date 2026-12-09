@@ -1,7 +1,3 @@
-//! Worker-to-worker peer messaging e2e: a kernel `agent_message.send` in A
-//! burns a single-use worker ticket on B's socket and delivers with the TS
-//! sender identity; the two-client shape completes without starving the
-//! route plane; a supervisor `kill -9` does not stop messaging.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
@@ -25,8 +21,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed: the kernel executes
-/// the `agent_message.send` host request. Skipped (with a note) without a live install.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -62,9 +56,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers: the worker's
-        // supervisor-lost exit (TS `exitIfSupervisorOrphanedForTooLong`) runs on this short
-        // window, not the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -165,8 +156,6 @@ fn write_faux_script(dir: &Path, name: &str, responses: &Value) -> PathBuf {
     path
 }
 
-/// The kernel cell that sends one agent message and records the receipt (or
-/// the failure) on disk; `host_request` imports from the runtime module.
 fn send_cell(message: &str, receiver_name: &str, receipt_path: &Path) -> String {
     format!(
         "from rlm import host_request\nimport json, traceback\ntry:\n    receipt = await host_request(\"agent_message.send\", {{\"message\": {message:?}, \"receiver_role\": \"sibling\", \"receiver_name\": {receiver_name:?}}})\n    open({receipt_path:?}, \"w\").write(json.dumps(receipt))\nexcept Exception:\n    open({error_path:?}, \"w\").write(traceback.format_exc())",
@@ -256,8 +245,6 @@ struct Messaging {
     beta: Session,
 }
 
-/// The receipt the kernel cell recorded for `index`, or the recorded failure
-/// (which fails the test with the traceback).
 fn read_receipt(messaging: &Messaging, index: usize) -> Value {
     let receipt_path = messaging.receipts_dir.join(format!("{index}.json"));
     let error_path = messaging.receipts_dir.join(format!("{index}.error"));
@@ -278,11 +265,6 @@ fn read_receipt(messaging: &Messaging, index: usize) -> Value {
     }
 }
 
-/// The alpha script: one tool-call turn that sends a message (recording its receipt
-/// at `receipts/0.json`), then a closing text turn. The faux engine re-registers the
-/// response queue per turn, so every prompted turn replays this pair; the provider
-/// queues responses across the whole session, so the second post-restart turn
-/// consumes the second pair.
 fn alpha_responses(receipts_dir: &Path) -> Value {
     let receipt_path = receipts_dir.join("0.json");
     json!([
@@ -308,12 +290,6 @@ fn setup_messaging() -> Option<Messaging> {
     let agent_dir = dir.path().join("agent");
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-    // The deliveries below render as the full `[agent-message from ...]`
-    // rows and cards the transcript assertions read: the default route
-    // sends deliveries through the session inbox (a short notice plus a
-    // durable record), so this wire suite pins the kill switch and keeps
-    // covering the direct rendering. The inbox route is covered
-    // end-to-end by `agent_inbox_e2e`.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({ "agentInbox": { "enabled": false } }).to_string(),
@@ -406,9 +382,6 @@ fn worker_to_worker_kernel_send_delivers_over_the_peer_transport() {
         beta_messages.contains("beta reply"),
         "B answered the delivered prompt: {beta_messages}"
     );
-    // The delivery renders as the agent_message custom row (TS `createAgentSessionMessage`):
-    // the rendered prompt is the row content and the raw body rides `details.message`,
-    // so the body shows up in both.
     assert_eq!(
         beta_messages.matches("hello from alpha").count(),
         2,
@@ -555,8 +528,6 @@ fn supervisor_death_mid_conversation_still_delivers_after_re_registration() {
     wait_socket_ready(&messaging.socket);
     let (mut client, _hello2) = Client::connect(&messaging.socket);
 
-    // Both workers re-register within a bounded window (the roster and the worker
-    // connections come back with them).
     let started = Instant::now();
     let re_registered = loop {
         assert!(
@@ -598,8 +569,6 @@ fn supervisor_death_mid_conversation_still_delivers_after_re_registration() {
         2,
         "both delivered prompts rendered in B: {beta_messages}"
     );
-    // Each delivery's card carries the body twice (content plus details.message), so two
-    // sends render the body four times while the bracketed prompt stays once per send.
     assert_eq!(
         beta_messages.matches("hello from alpha").count(),
         4,

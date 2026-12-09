@@ -1,18 +1,11 @@
-//! Client-command dispatch during a live turn (the 2026-09-22 dogfood: `/system-prompt`
-//! timing out at the 10s client cap): a client command must answer fast while a turn
-//! streams (TS bar: a synchronous read on the event loop); the mock holds the turn
-//! open, so every measurement runs provably mid-flight.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -34,11 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// How long the mock holds the turn between its first chunk and the finish chunk:
-/// must exceed the TUI's 10s `UI_REQUEST_TIMEOUT_MS` so a serialized dispatch
-/// reproduces the dogfood failure.
 const TURN_HOLD_MS: u64 = 12_000;
-/// The bar for "fast mid-turn" (the TS reference answers in single-digit ms; generous CI margin).
 const FAST_RESPONSE_MS: u64 = 2_000;
 
 struct Supervisor {
@@ -54,8 +43,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// A mock that streams one chunk, sleeps `TURN_HOLD_MS`, then finishes: the
-/// session is provably mid-turn for the whole sleep window.
 struct SlowMock {
     requests: Arc<Mutex<usize>>,
     port: u16,
@@ -127,8 +114,6 @@ fn serve(mut stream: TcpStream, requests: &Arc<Mutex<usize>>) -> std::io::Result
         let mut requests = requests.lock().expect("mock lock");
         *requests += 1;
     }
-    // The first chunk goes out immediately so the `message_start` streams; the sleep
-    // holds the turn open mid-stream.
     let mut payload = String::new();
     write!(
         payload,
@@ -176,8 +161,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     }
 }
 
-/// One client connection: request/response plus the session events that stream while a response is
-/// outstanding.
 struct Client {
     reader: BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -234,8 +217,6 @@ impl Client {
             .unwrap_or_else(|error| panic!("write command {id}: {error}"));
     }
 
-    /// Send a command and measure the time until its response; session events
-    /// observed on the way are collected like [`Self::request`].
     fn timed_request(&mut self, id: &str, command: &Value) -> (Value, Duration) {
         let started = Instant::now();
         self.send_command(id, command);
@@ -261,9 +242,6 @@ impl Client {
         }
     }
 
-    /// Block until the run settles (`agent_end`), long after the mid-turn measurements:
-    /// the mock's hold window outlasts them, so a quiet-drain would stop while the
-    /// turn still streams.
     fn wait_for_settled(&mut self) {
         let deadline = Instant::now() + Duration::from_mins(1);
         loop {
@@ -278,8 +256,6 @@ impl Client {
         }
     }
 
-    /// Block until the stream shows the given event shape (a session event whose
-    /// `message.role` matches), collecting everything on the way.
     fn wait_for_event(&mut self, role: &str) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -309,8 +285,6 @@ fn info_command(name: &str, session_id: &str) -> Value {
     })
 }
 
-/// The client command family the TUI serves through its 10s
-/// `UI_REQUEST_TIMEOUT_MS` bound, plus the same-route getters it refreshes.
 const MATRIX: &[(&str, &str)] = &[
     ("get_session_stats", "/session"),
     ("get_context_tree", "/context, /usage"),
@@ -426,8 +400,6 @@ fn client_commands_answer_fast_while_a_turn_streams() {
         );
     }
 
-    // Phase 2: a turn holds open mid-stream, then the same matrix runs while the
-    // assistant message is streaming (the dogfood window).
     client.send_command(
         "p1",
         &json!({ "type": "prompt", "activeSessionId": session_id, "message": "hello" }),

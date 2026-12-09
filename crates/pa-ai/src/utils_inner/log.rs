@@ -80,7 +80,6 @@ fn emit(level: LogLevel, component: &str, msg: &str, fields: serde_json::Value) 
 }
 
 fn iso_timestamp() -> String {
-    // RFC3339 UTC timestamp without external date deps.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -99,7 +98,6 @@ fn iso_timestamp() -> String {
     )
 }
 
-/// Days-to-civil conversion (Howard Hinnant's algorithm).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -120,7 +118,7 @@ pub struct Logger {
     component: String,
 }
 
-#[allow(dead_code)] // full TS log surface
+#[allow(dead_code)]
 impl Logger {
     pub fn debug(&self, msg: &str, fields: serde_json::Value) {
         emit(LogLevel::Debug, &self.component, msg, fields);

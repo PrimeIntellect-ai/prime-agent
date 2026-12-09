@@ -1,14 +1,7 @@
-//! The builtin slash-command vocabulary (TS `slash-commands.ts`): the one command table every
-//! surface shares (TUI, session-engine admission, CLI suggestion help), plus parse/suggestion
-//! helpers. Lives here because the TUI cannot import the session engine.
-
 use std::collections::HashMap;
 
-/// Session-executed commands (their behavior lives in the session engine).
 pub const SESSION_SLASH_COMMAND_NAMES: [&str; 4] = ["compact", "refine", "goal", "autonomous"];
 
-/// Durable row custom types (TS `messages.ts`): the command echo and its
-/// result, persisted in sessions and rendered by every surface.
 pub const SESSION_SLASH_COMMAND_CUSTOM_TYPE: &str = "session_slash_command";
 pub const SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE: &str = "session_slash_command_result";
 #[must_use]
@@ -16,18 +9,12 @@ pub fn is_session_slash_command_name(value: &str) -> bool {
     SESSION_SLASH_COMMAND_NAMES.contains(&value)
 }
 
-/// Where a command executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashCommandExecution {
-    /// Client-side UI action (default).
     Client,
-    /// Session-engine behavior.
     Session,
 }
 
-/// One builtin slash command. Descriptions and argument hints are user-facing: byte-identical to
-/// the TS table. `update` is the one sanctioned divergence (2026-09-27 operator directive): it is
-/// the TS->Rust migration path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuiltinSlashCommand {
     pub name: &'static str,
@@ -82,7 +69,6 @@ const CANONICAL_BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
     BuiltinSlashCommand { name: "quit", description: "Quit Prime Agent", execution: SlashCommandExecution::Client, argument_hint: None, aliases: &[], takes_argument: false },
 ];
 
-/// The registry with alias resolution maps prebuilt.
 pub struct SlashCommandRegistry {
     commands: &'static [BuiltinSlashCommand],
     by_name: HashMap<&'static str, &'static BuiltinSlashCommand>,
@@ -107,8 +93,6 @@ impl SlashCommandRegistry {
         }
     }
 
-    /// Shared immutable builtin registry for read-only hot paths such as TUI rendering.
-    /// `builtin()` remains available to callers that expect an owned registry.
     pub fn builtin_cached() -> &'static Self {
         static REGISTRY: std::sync::OnceLock<SlashCommandRegistry> = std::sync::OnceLock::new();
         REGISTRY.get_or_init(Self::builtin)
@@ -119,7 +103,6 @@ impl SlashCommandRegistry {
         self.commands
     }
 
-    /// Resolve an alias to its canonical name.
     #[must_use]
     pub fn resolve_name(&self, name: &str) -> Option<&'static str> {
         self.alias_to_name
@@ -142,8 +125,6 @@ impl SlashCommandRegistry {
             .and_then(|name| self.by_name.get(name).copied())
     }
 
-    /// Whether a builtin command consumes an argument (aliases included).
-    /// `/clear` stays the no-argument compat alias even though `/new` takes one.
     #[must_use]
     pub fn takes_argument(&self, name: &str) -> bool {
         if name == "clear" {
@@ -152,7 +133,6 @@ impl SlashCommandRegistry {
         self.get(name).is_some_and(|command| command.takes_argument)
     }
 
-    /// Parse and resolve a full input line.
     #[must_use]
     pub fn parse(&self, text: &str) -> Option<ResolvedSlashCommand> {
         let (name, args) = parse_slash_command(text)?;
@@ -166,8 +146,6 @@ impl SlashCommandRegistry {
         })
     }
 
-    /// The suggestion candidates: every canonical name and alias, in
-    /// registry order (TS `findSlashCommandSuggestion` searches this list).
     #[must_use]
     pub fn suggestion_candidates(&self) -> Vec<&'static str> {
         let mut candidates = Vec::new();
@@ -179,18 +157,14 @@ impl SlashCommandRegistry {
     }
 }
 
-/// A parsed and resolved slash command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSlashCommand {
     pub name: &'static str,
-    /// The name as typed (an alias when `is_alias`).
     pub original_name: String,
     pub is_alias: bool,
     pub args: String,
 }
 
-/// Parse a `/name args` line: leading `/` required, name up to the first
-/// whitespace, the trimmed rest is the argument string.
 pub fn parse_slash_command(text: &str) -> Option<(String, String)> {
     if !text.starts_with('/') {
         return None;
@@ -227,7 +201,6 @@ pub fn find_slash_command_suggestion<'a>(input: &str, candidates: &[&'a str]) ->
     }
 }
 
-/// Levenshtein edit distance (`slashCommandEditDistance`).
 fn slash_command_edit_distance(left: &str, right: &str) -> usize {
     let left: Vec<char> = left.chars().collect();
     let right: Vec<char> = right.chars().collect();

@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Drive /settings through the PTY: the auto-compaction toggle and the percentage row.
-
-Keep full frames and wire commands. No real inference, user home, or production
-daemon is used.
-"""
 import argparse
 import json
 import os
@@ -37,7 +32,6 @@ def observe(binary, root):
                                  if 'Auto-compact' in row and 'threshold' not in row]
         result['toggle_payloads'] = [json.dumps({k: c[k] for k in ('type', 'activeSessionId', 'enabled')}, sort_keys=True)
                                      for c in server.commands if c.get('type') == 'set_auto_compaction']
-        # Search for the added row so other General settings can evolve independently.
         terminal.send('threshold')
         terminal.wait('percentage focused', lambda: any(row.strip().startswith('› Auto-compact threshold (%)') for row in terminal.screen.text().splitlines()), server)
         result['percentage_frame'] = terminal.screen.text()

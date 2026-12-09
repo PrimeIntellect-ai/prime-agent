@@ -1,5 +1,3 @@
-//! The scheduled-jobs unit battery: the queue hooks, the fire/defer decision,
-//! and the nine protocol arms' wire shapes.
 use super::*;
 use crate::worker::Worker;
 use std::sync::Arc;
@@ -18,8 +16,6 @@ fn persisted_worker_config(dir: &std::path::Path) -> crate::worker::WorkerConfig
     }
 }
 
-/// The fire-chain e2e behind the dogfood P0 (a kernel-created heartbeat never
-/// fired): the mutation hook re-arms the scheduler, fires the job, and records the run.
 fn heartbeat_job(
     id: &str,
     prompt: &str,
@@ -53,8 +49,6 @@ fn heartbeat_job(
     }
 }
 
-/// A persisted, `active`-state session file the fire's target
-/// verification (TS `isPersistedCronJobRunnable`) reads.
 fn write_active_session(dir: &std::path::Path) -> (String, std::path::PathBuf) {
     let mut session = crate::session_store::SessionFile::create("/w", None, 0);
     session.append_message(&serde_json::json!({
@@ -92,7 +86,6 @@ async fn a_fire_at_a_killed_session_cancels_and_skips() {
         .unwrap();
     assert_eq!(job.status, JobStatus::Active);
 
-    // The session is killed: the close appended the `archived` state.
     let mut session = crate::session_store::SessionFile::open(&session_file).unwrap();
     let _ = session.append_session_state("archived");
     session.rewrite().unwrap();
@@ -109,8 +102,6 @@ async fn a_fire_at_a_killed_session_cancels_and_skips() {
         events: Arc::new(crate::worker::EventPump::new()),
         inbox_seam: Mutex::new(None),
     };
-    // The dead-target cancel registers the artifact partition itself (a fresh store knows
-    // nothing of the session yet).
     hooks
         .store
         .register_session_artifact(&session_id, &artifact_dir);
@@ -133,8 +124,6 @@ async fn a_fire_at_a_killed_session_cancels_and_skips() {
     );
 }
 
-/// A heartbeat parks as the injected `heartbeat_prompt` row with the TS preview (the
-/// queue strip reads `Heartbeat prompt: <content>`, the turn text keeps the raw content).
 #[tokio::test]
 async fn heartbeat_fire_parks_the_labeled_preview_on_its_lane() {
     let dir = std::env::temp_dir().join(format!("pa-sched-fire-{}", uuid::Uuid::new_v4()));
@@ -169,8 +158,6 @@ async fn heartbeat_fire_parks_the_labeled_preview_on_its_lane() {
         let run = tokio::spawn(async move {
             pa_core::cron::scheduler::AgentCronSchedulerHooks::run_job(&*hooks, &spawned_job).await
         });
-        // The spawned fire parks its item before its settle wait; the runner is absent,
-        // so the item stays parked until this test pops it (releasing the settle).
         let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (lane, item) = loop {
             let popped = {
@@ -239,12 +226,8 @@ async fn heartbeat_fire_parks_the_labeled_preview_on_its_lane() {
     }
 }
 
-/// The failure propagation behind the backoff (dogfood incident: a failing
-/// heartbeat re-fired ~120x): a real error settles as a run, abort/withdrawal
-/// as a clean run and a skip.
 #[tokio::test]
 async fn settles_classify_ran_failed_or_skipped() {
-    // Park one fire, settle it with `settle`, and return the verdict.
     async fn settle_one(
         session: &(String, std::path::PathBuf),
         settle: crate::worker::TurnSettle,
@@ -294,15 +277,11 @@ async fn settles_classify_ran_failed_or_skipped() {
     std::fs::create_dir_all(&dir).unwrap();
     let session = write_active_session(&dir);
 
-    // A provider failure surfaces: the scheduler records it and backs off (the incident's
-    // 404).
     let failure = "404 No endpoints found that support tool use.".to_string();
     let error = settle_one(&session, crate::worker::TurnSettle::Failed(failure.clone()))
         .await
         .expect_err("the failed settle surfaces");
     assert_eq!(error.to_string(), failure);
-    // A provider failure whose text happens to equal the abort wire text still fails
-    // (the typed settle never reads the text).
     let sneaky = settle_one(
         &session,
         crate::worker::TurnSettle::Failed(crate::worker::ABORTED_TURN_SETTLE_ERROR.to_string()),
@@ -310,14 +289,12 @@ async fn settles_classify_ran_failed_or_skipped() {
     .await
     .expect_err("provider text cannot masquerade as an abort");
     assert_eq!(sneaky.to_string(), crate::worker::ABORTED_TURN_SETTLE_ERROR);
-    // An aborted turn is a clean run.
     assert_eq!(
         settle_one(&session, crate::worker::TurnSettle::Aborted)
             .await
             .expect("aborted turn"),
         None
     );
-    // A withdrawn fire (queue edit delete, abort cancel) skips.
     assert_eq!(
         settle_one(
             &session,
@@ -357,8 +334,6 @@ async fn rlm_heartbeat_mutation_hook_fires_into_the_session_queue() {
         .await;
     assert!(created.success, "create failed: {created:?}");
 
-    // The kernel host handler's store mutation, the same live binding the
-    // engine's kernel cron wiring binds: `rlm_heartbeat.create`.
     let job = {
         let core = worker
             .core
@@ -383,8 +358,6 @@ async fn rlm_heartbeat_mutation_hook_fires_into_the_session_queue() {
     };
     assert_eq!(job.status, JobStatus::Active);
 
-    // The mutation hook the worker installs: withdraws dropped queued
-    // fires, then re-arms the scheduler.
     let hook = worker.scheduled.mutation_hook();
     hook(
         pa_core::session_engine::host_requests::RlmHeartbeatMutation {
@@ -394,8 +367,6 @@ async fn rlm_heartbeat_mutation_hook_fires_into_the_session_queue() {
     )
     .await;
 
-    // The re-armed timer fires within the interval: the job's prompt lands on the steer
-    // lane, the turn runs, and the store records the run (`runCount` + `lastRunAt`).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     loop {
         let recorded = worker
@@ -418,8 +389,6 @@ async fn rlm_heartbeat_mutation_hook_fires_into_the_session_queue() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    // The fired prompt ran as the session's turn and persisted as the
-    // injected `heartbeat_prompt` custom row, never a plain user message.
     let fired_row = {
         let core = worker
             .core
@@ -439,7 +408,6 @@ async fn rlm_heartbeat_mutation_hook_fires_into_the_session_queue() {
     };
     let fired_row = fired_row.expect("the heartbeat fire never persisted its prompt row");
     let content = fired_row.get("content").and_then(Value::as_str).unwrap();
-    // The claimed job snapshot carries the pre-increment run count.
     assert_eq!(content, "[heartbeat: every 10s run#0]\n\nprint hello world");
     let details = fired_row.get("details").cloned().unwrap_or(Value::Null);
     assert_eq!(details["jobId"], job.id);

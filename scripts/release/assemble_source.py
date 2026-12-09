@@ -68,9 +68,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-# The same release-scripts directory: the helpers this assembler reuses
-# (fail/sha256_file) and the bundled-catalog gate, exactly the way
-# assemble_artifacts.py imports bundle_catalog.
 from assemble_artifacts import (
     BUNDLED_CATALOG_FILES,
     fail,
@@ -78,19 +75,8 @@ from assemble_artifacts import (
     validate_bundled_catalog_dir,
 )
 
-# A BARE stable semver only. assemble_artifacts.VERSION_RE accepts the
-# prerelease/continuous suffixes the binary packer stamps (beta tags,
-# continuous builds); the source tarball pins a stable release, so any
-# suffix hard-fails here (the release workflow gates the assemble step to
-# stable tags; this validation keeps the script itself honest).
 BARE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
-# The tagged tree must build the formula's install set: the workspace
-# (Cargo.toml/Cargo.lock/crates), the crossterm patch (vendor/), and the
-# shipped payload the formula installs beside the binary
-# (assemble_artifacts.STAGED_ENTRIES minus the binary itself, plus the
-# catalog assets staged below). A tree that lost any of these builds a
-# formula that cannot compile or install — fail the release, not the tap.
 REQUIRED_TREE_ENTRIES = (
     "Cargo.toml",
     "Cargo.lock",
@@ -125,15 +111,6 @@ def validate_version(version: str) -> None:
 
 
 def export_tree(repo_root: Path, staging: Path) -> None:
-    """Extract the git tree at HEAD into `staging` (`git archive`).
-
-    The archive is the COMMITTED tree, so a dirty worktree never leaks
-    into the tarball. Extraction is member-by-member (the
-    restamp_continuous.unpack_archive discipline: plain files and
-    directories only, every member inside `staging`) because a git tree
-    with a link or a submodule would need link-aware packing this
-    assembler deliberately does not implement — fail loudly instead.
-    """
     result = subprocess.run(
         ["git", "-C", str(repo_root), "archive", "--format=tar", "HEAD"],
         capture_output=True,
@@ -165,13 +142,6 @@ def export_tree(repo_root: Path, staging: Path) -> None:
 
 
 def stage_catalog_assets(staging: Path, catalog_assets: Path) -> dict:
-    """Validate both bundled assets and copy them into the staging root.
-
-    The same release gate as assemble_artifacts.stage_tree: the packer
-    FAILS without VALIDATED assets (spec §3.9), and the assets sit at the
-    tarball root so the formula (and the binary payloads) resolve them
-    beside the installed package.
-    """
     facts = validate_bundled_catalog_dir(catalog_assets)
     for name in BUNDLED_CATALOG_FILES:
         shutil.copyfile(catalog_assets / name, staging / name)
@@ -189,16 +159,6 @@ def check_required_tree(staging: Path) -> None:
 
 
 def _deterministic_source_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
-    """tarfile `filter`: fixed mtime/owner, deterministic modes, no links.
-
-    The assemble_artifacts._deterministic_member discipline, except the
-    source tree keeps the git tree's exec bit (a source tarball must
-    round-trip the tagged tree, and stripping the bit would mutate the
-    test scripts and installers a formula patch or an auditor might run):
-    directories 0755, executables 0755, everything else 0644. Deriving
-    the mode from the exec bit (not the staged file mode) keeps the packed
-    archive umask-independent.
-    """
     if member.issym() or member.islnk():
         raise ValueError(
             f"tarball payload contains a link entry {member.name!r}; "
@@ -217,14 +177,6 @@ def _deterministic_source_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def pack_source_tarball(staging: Path, out_path: Path) -> None:
-    """Deterministic tar.gz of the whole staging tree, files at the root.
-
-    The pack mirrors assemble_artifacts.pack_tarball over the staging
-    directory's full sorted top-level entry list (tarfile's recursive add
-    walks each directory in sorted order): pinned member metadata, PAX
-    format, gzip mtime 0, so two assemblies of the same commit are
-    byte-identical.
-    """
     staging_abs = staging.resolve()
     entries = sorted(path.name for path in staging_abs.iterdir())
     try:
@@ -263,9 +215,6 @@ def main() -> int:
 
     print(f"bundled catalog assets: {json.dumps(catalog_facts)}")
 
-    # The one-row checksum the promote job's merge collects alongside every
-    # build job's rows; the empty-binaries manifest keeps the src tarball
-    # out of the channel manifest's platform set (see the module docstring).
     (out_dir / "SHA256SUMS").write_text(
         f"{archive_sha256}  {archive_name}\n", encoding="utf-8")
     (out_dir / "manifest.json").write_text(

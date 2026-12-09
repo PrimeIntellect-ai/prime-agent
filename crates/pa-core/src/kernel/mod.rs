@@ -1,9 +1,3 @@
-//! RLM kernel layer: persistent Python REPL lifecycle.
-//!
-//! The kernel is a JSON-lines subprocess (`python -m rlm.repl`): requests on stdin,
-//! events on stdout, stderr kept as a diagnostics tail. The protocol is documented in
-//! `prime-agent-runtime/src/rlm/repl.md` (protocol version 3).
-
 pub mod bootstrap;
 pub mod cancellation;
 pub mod cell_wake;

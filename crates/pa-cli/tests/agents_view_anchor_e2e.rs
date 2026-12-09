@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the agents-view entry anchor: the agents-back
-//! handoff opens the view anchored on the session just left (TS
-//! `launchAgentsView`), and Enter opens the anchor's file, not the
-//! first-listed session's.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -37,8 +29,6 @@ struct Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        // Stop by protocol so the supervisor shuts its workers down; kill the
-        // child when it fails (a failing test must not leak workers).
         graceful_shutdown(&self.socket);
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -46,7 +36,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -57,7 +46,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -111,8 +100,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved-session fixture: header, display name, and an exchange.
-/// Identical timestamps make the list order fall to the title tie-break.
 fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> PathBuf {
     let path = dir.join(format!("{id}.jsonl"));
     let mut content = format!(
@@ -135,7 +122,6 @@ fn write_fixture(dir: &Path, id: &str, name: &str, turns: &[(&str, &str)]) -> Pa
     path
 }
 
-/// Enter opens the anchor's file, not the first-listed session's.
 #[tokio::test]
 async fn entry_anchor_selects_the_left_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -145,8 +131,6 @@ async fn entry_anchor_selects_the_left_session() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The fixture roster: rows sort by last activity (mtime), so the cron session
-    // lists first — the anchor is the second-listed gateway session.
     let gateway_path = write_fixture(
         &session_dir,
         "gateway-01",
@@ -182,8 +166,6 @@ async fn entry_anchor_selects_the_left_session() {
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
-            // The roster snapshot precedes streaming pushes and the saved catalog lands right after
-            // open; settle before the open key.
             AgentsStep::WaitSettle { timeout_ms: 1000 },
             AgentsStep::Key("enter".to_string()),
         ],
@@ -196,7 +178,6 @@ async fn entry_anchor_selects_the_left_session() {
             .expect("agents view run")
             .outcome;
     assert!(!outcome.frames.is_empty(), "frames were captured");
-    // Enter opened the anchor's file, not the first-listed cron session's.
     assert_eq!(
         outcome.selection,
         Some(SessionSelection::Resume(gateway_path.clone())),
@@ -209,8 +190,6 @@ async fn entry_anchor_selects_the_left_session() {
     );
 }
 
-/// The `--continue` launch's view contract (P6 continue-recent safety): preselect the
-/// newest saved session; Enter opens the candidate — the user confirms.
 #[tokio::test]
 async fn continue_recent_view_preselects_the_candidate_and_renders_the_notice() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -220,8 +199,6 @@ async fn continue_recent_view_preselects_the_candidate_and_renders_the_notice() 
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // Two saved sessions for the launch cwd; the second write is the newest, so
-    // the continue candidate is the second one even though the first would list first.
     let older_path = write_fixture(
         &session_dir,
         "aaaa-candidate",
@@ -234,7 +211,6 @@ async fn continue_recent_view_preselects_the_candidate_and_renders_the_notice() 
         "beta session",
         &[("second turn", "second reply")],
     );
-    // The newest file strictly newer (same-mtime granularity guard).
     let future = std::time::SystemTime::now() + std::time::Duration::from_mins(1);
     let handle = std::fs::File::options()
         .append(true)
@@ -268,8 +244,6 @@ async fn continue_recent_view_preselects_the_candidate_and_renders_the_notice() 
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
-            // The saved catalog lands right after open; settle so the anchor preselection applies
-            // before the open key.
             AgentsStep::WaitSettle { timeout_ms: 1000 },
             AgentsStep::Key("enter".to_string()),
         ],
@@ -300,8 +274,6 @@ async fn continue_recent_view_preselects_the_candidate_and_renders_the_notice() 
     drop(supervisor);
 }
 
-/// Through the real daemon (`rename_saved_session` wire path, which a unit test cannot
-/// exercise): the row renames in place, the file gains the name.
 #[tokio::test]
 async fn rename_saved_session_renames_the_row_and_the_file() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -339,8 +311,6 @@ async fn rename_saved_session_renames_the_row_and_the_file() {
     };
     let plan = AgentsHeadlessPlan {
         steps: vec![
-            // The saved catalog lands right after open; settle so the fixture's row is selectable
-            // before the rename key.
             AgentsStep::WaitSettle { timeout_ms: 1000 },
             AgentsStep::Key("ctrl+r".to_string()),
             AgentsStep::Key("ctrl+u".to_string()),
@@ -371,8 +341,6 @@ async fn rename_saved_session_renames_the_row_and_the_file() {
             .is_some_and(|frame| frame.contains("renamed agent")),
         "the final frame lists the new name:\n{rendered}"
     );
-    // The old name left the row: the catalog loads once, never refetched, so
-    // this pins the in-place saved-row patch in `rename_result`.
     assert!(
         outcome
             .frames

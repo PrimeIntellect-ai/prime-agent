@@ -1,7 +1,3 @@
-//! Google Generative AI / Vertex shared utilities: message/tool conversion with thought-signature
-//! replay, thinking budgets and levels, finish-reason and tool-choice mapping. The shared
-//! stream-chunk processor lives in [`crate::providers::google_stream`].
-
 use serde_json::{json, Map, Value};
 
 use crate::providers::transform_messages::transform_messages_with_normalizer;
@@ -14,7 +10,6 @@ pub use crate::providers::google_stream::GoogleStreamState;
 pub const API_GOOGLE_GENERATIVE_AI: &str = "google-generative-ai";
 pub const API_GOOGLE_VERTEX: &str = "google-vertex";
 
-/// Thinking level values accepted by Gemini 3+ and Gemini 4 models (`GoogleThinkingLevel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // full TS option surface; the UNSPECIFIED variant is accepted wire input
 pub enum GoogleThinkingLevel {
@@ -39,7 +34,6 @@ impl GoogleThinkingLevel {
     }
 }
 
-/// Budget-based thinking levels in the model-facing thinking surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GoogleBudgetThinkingLevel {
     Minimal,
@@ -59,7 +53,6 @@ impl GoogleBudgetThinkingLevel {
     }
 }
 
-/// Thinking budget for budget-based Gemini models (-1 = dynamic).
 pub fn get_google_thinking_budget(
     model_id: &str,
     effort: GoogleBudgetThinkingLevel,
@@ -96,10 +89,6 @@ pub fn get_google_thinking_budget(
     }
 }
 
-/// Whether a streamed Gemini part should be treated as thinking content.
-///
-/// Protocol note: `thought: true` is the definitive marker; `thoughtSignature` can appear on ANY
-/// part type and does NOT indicate thinking content.
 pub fn is_thinking_part(part: &Value) -> bool {
     part.get("thought") == Some(&json!(true))
 }
@@ -118,7 +107,6 @@ fn is_valid_thought_signature(signature: Option<&str>) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
 }
 
-/// Retain a thought signature only for the originating provider/model and when it is valid base64.
 fn resolve_thought_signature(
     is_same_provider_and_model: bool,
     signature: Option<&str>,
@@ -130,7 +118,6 @@ fn resolve_thought_signature(
     }
 }
 
-/// Whether this Google API model requires tool-call IDs on function calls.
 pub fn requires_tool_call_id(model_id: &str) -> bool {
     model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-")
 }
@@ -152,8 +139,6 @@ fn supports_multimodal_function_response(model_id: &str) -> bool {
     }
 }
 
-/// Convert internal context to Google `contents[]`, preserving replayable signatures only when
-/// protocol-valid.
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
 pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
@@ -430,10 +415,6 @@ fn sanitize_for_openapi(schema: &Value) -> Value {
     }
 }
 
-/// Convert tools to Gemini function declarations.
-///
-/// By default uses `parametersJsonSchema` (full JSON Schema). `use_parameters` switches to the
-/// legacy `OpenAPI` `parameters` field (needed for Cloud Code Assist with Claude models).
 pub fn convert_tools(tools: &[Tool], use_parameters: bool) -> Option<Vec<Value>> {
     if tools.is_empty() {
         return None;
@@ -456,7 +437,6 @@ pub fn convert_tools(tools: &[Tool], use_parameters: bool) -> Option<Vec<Value>>
     })])
 }
 
-/// Google function-calling modes (`FunctionCallingConfigMode`).
 pub fn map_tool_choice(choice: &str) -> &'static str {
     match choice {
         "none" => "NONE",
@@ -465,7 +445,6 @@ pub fn map_tool_choice(choice: &str) -> &'static str {
     }
 }
 
-/// Convert Google finish reasons to the shared stop-reason protocol.
 pub fn map_google_stop_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
         "STOP" => Ok(StopReason::Stop),
@@ -503,9 +482,6 @@ fn regex_is_match(model_id: &str, pattern: &str) -> bool {
     regex.is_match(&model_id.to_lowercase())
 }
 
-/// The Gemini thinking level a catalog `thinkingLevelMap` declares for `level`, when the map
-/// carries a non-null value naming a Gemini level (case-insensitive: catalogs spell it `low` or
-/// `LOW`).
 fn mapped_thinking_level(
     model: &Model,
     level: crate::types::ModelThinkingLevel,
@@ -521,17 +497,10 @@ fn mapped_thinking_level(
     }
 }
 
-/// Whether reasoning for `model` rides `thinkingConfig.thinkingLevel` rather than
-/// `thinkingBudget`. Google splits the two by generation: Gemini 2.x and earlier take only
-/// `thinkingBudget` and reject `thinkingLevel`, while Gemini 3+, Gemini 4, Gemma 4 and the
-/// `-latest` aliases take `thinkingLevel` (Gemini 4 and Gemma 4 answer a budget with a 400). The
-/// catalog `thinkingLevelMap` only picks the level, never the route, so a map-less entry (a user
-/// `models.json` Gemini 4 on Vertex) still gets levels and a mapped 2.5 entry still gets budgets.
 pub fn uses_thinking_levels(model: &Model) -> bool {
     !regex_is_match(&model.id, r"gemini-[12](?:\.\d+)?(?:-|$)")
 }
 
-/// Thinking config for disabled reasoning, per model generation.
 pub fn get_disabled_thinking_config(model: &Model) -> Value {
     // Gemini 2.x supports disabling via thinkingBudget = 0.
     if !uses_thinking_levels(model) {
@@ -553,8 +522,6 @@ pub fn get_disabled_thinking_config(model: &Model) -> Value {
     json!({ "thinkingLevel": "LOW" })
 }
 
-/// Map a Prime Agent thinking level to a Gemini thinking level: the catalog map's value when it
-/// names one, else the per-family default.
 pub fn get_thinking_level(
     effort: crate::types::ModelThinkingLevel,
     model: &Model,
@@ -586,7 +553,6 @@ pub fn get_thinking_level(
     }
 }
 
-/// Effort level for budget-based models ("off" clamps up to "high" in TS).
 pub fn budget_effort(effort: crate::types::ModelThinkingLevel) -> GoogleBudgetThinkingLevel {
     use crate::types::ModelThinkingLevel;
     match effort {
@@ -629,8 +595,6 @@ mod tests {
         );
     }
 
-    /// Without a level map, Gemini Flash takes LOW for off and minimal: 3.7/3.8 Flash have no
-    /// MINIMAL, and LOW is accepted by every Flash.
     #[test]
     fn mapless_gemini_flash_takes_low_for_off_and_minimal() {
         for id in ["gemini-3.7-flash", "gemini-3-flash-preview"] {

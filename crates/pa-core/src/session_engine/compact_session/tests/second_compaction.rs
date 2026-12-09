@@ -1,11 +1,5 @@
-//! Compact-session tests, the second-compaction family: the iterative
-//! update mode — the prior summary riding the history call, the
-//! stripped previous summary plus recency anchor, and the split-turn
-//! arm whose prefix call never carries the previous summary.
 use super::*;
 
-/// A session compacted twice: the second request carries the update prompt
-/// with the prior summary and summarizes only the conversation since.
 #[tokio::test]
 async fn second_compaction_updates_the_prior_summary_over_new_history() {
     let registration = faux_registration();
@@ -50,8 +44,6 @@ async fn second_compaction_updates_the_prior_summary_over_new_history() {
         keep_recent_tokens: 2,
         ..Default::default()
     };
-    // First compaction: initial prompt over turns zero and one,
-    // keeping turn two.
     let outcome = execute_compaction(
         &mut session,
         CompactOptions {
@@ -99,8 +91,6 @@ async fn second_compaction_updates_the_prior_summary_over_new_history() {
     let CompactOutcome::Ran(second) = outcome else {
         panic!("expected the second compaction to run")
     };
-    // The update prompt carries the prior summary and only the conversation
-    // since the first boundary (turn two was RETAINED, so it is new history).
     assert_eq!(registration.call_count(), 2);
     requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
@@ -111,7 +101,6 @@ async fn second_compaction_updates_the_prior_summary_over_new_history() {
     assert!(request.contains("[User]: turn three"));
     assert!(!request.contains("[User]: turn zero"));
     assert!(!request.contains("[User]: turn one"));
-    // The merged durable entry: the updated summary, the new cut.
     assert_eq!(second.result.summary, "the second summary");
     let kept_id = session
         .get_all_entries()
@@ -134,9 +123,6 @@ async fn second_compaction_updates_the_prior_summary_over_new_history() {
     registration.unregister();
 }
 
-/// The second compaction anchors on the kept tail and never re-summarizes
-/// the file lists: the update request carries a STRIPPED `<previous-summary>`
-/// plus the newest retained assistant text in a `<recent-state-anchor>` block.
 #[tokio::test]
 async fn second_compaction_request_carries_the_anchor_and_strips_file_blocks() {
     let registration = faux_registration();
@@ -204,8 +190,6 @@ async fn second_compaction_request_carries_the_anchor_and_strips_file_blocks() {
         .unwrap();
     session.append_message(user("turn one")).unwrap();
     session.append_message(user("turn two")).unwrap();
-    // First compaction (keep 2): the edit rides the summarized history, so
-    // the stored summary ends with the appended file block.
     let outcome = execute_compaction(
         &mut session,
         CompactOptions {
@@ -237,8 +221,6 @@ async fn second_compaction_request_carries_the_anchor_and_strips_file_blocks() {
     assert!(!requests[0].contains("<previous-summary>"));
     assert!(!requests[0].contains("<recent-state-anchor>"));
 
-    // New history after the first compaction, ending with an
-    // assistant reply in the kept tail.
     session.append_message(user("turn three")).unwrap();
     session
         .append_message(AgentMessage::Assistant(pa_types::ai::AssistantMessage {
@@ -264,8 +246,6 @@ async fn second_compaction_request_carries_the_anchor_and_strips_file_blocks() {
         }))
         .unwrap();
     session.append_message(user("turn four")).unwrap();
-    // Second compaction (keep 10: the cut keeps turn three, the reply,
-    // and turn four, so the reply is the newest retained assistant text).
     let outcome = execute_compaction(
         &mut session,
         CompactOptions {
@@ -306,8 +286,6 @@ async fn second_compaction_request_carries_the_anchor_and_strips_file_blocks() {
     registration.unregister();
 }
 
-/// A split-turn cut after a prior compaction: the history call runs in
-/// update mode, while the turn-prefix call stays a plain prefix summary.
 #[tokio::test]
 async fn second_compaction_split_turn_history_updates_prefix_does_not() {
     let registration = faux_registration();
@@ -393,8 +371,6 @@ async fn second_compaction_split_turn_history_updates_prefix_does_not() {
     .unwrap();
     assert!(matches!(outcome, CompactOutcome::Ran(_)));
 
-    // A small retained turn, then a big turn the cut splits (keep budget 10):
-    // the retained turns are the history, the big turn's user message the prefix.
     session.append_message(user("kept small turn")).unwrap();
     session.append_message(reply("small kept reply")).unwrap();
     session
@@ -429,8 +405,6 @@ async fn second_compaction_split_turn_history_updates_prefix_does_not() {
     };
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 3);
-    // The history call: update mode, with the previous summary; turn
-    // zero was summarized away and never reappears.
     let history_request = requests
         .iter()
         .find(|text| text.contains("NEW conversation messages to incorporate"))

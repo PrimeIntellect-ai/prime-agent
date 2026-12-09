@@ -1,6 +1,3 @@
-//! A scripted loopback HTTP server (the pa-models `tests/common` pattern): answers from a queue of
-//! raw responses and records every request head (headers included). Nothing leaves loopback.
-
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -18,14 +15,10 @@ pub struct MockServer {
 }
 
 impl MockServer {
-    /// Start a server answering with `responses` in order; the last
-    /// response repeats when the queue drains.
     pub async fn start(responses: Vec<Vec<u8>>) -> Self {
         Self::start_scripted(responses.into_iter().map(Scripted::Response).collect()).await
     }
 
-    /// Start a server answering with `scripts` in order (raw, delayed, or
-    /// held connections); the queue draining answers 500.
     pub async fn start_scripted(scripts: Vec<Scripted>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -52,8 +45,6 @@ impl MockServer {
 
 type ResponseQueue = Arc<Mutex<VecDeque<Scripted>>>;
 
-/// One scripted server behavior: raw bytes, raw bytes after a delay (a slow catalog fetch), or a
-/// held connection that never answers (a fetch that never settles).
 pub enum Scripted {
     Response(Vec<u8>),
     Delayed(Vec<u8>, std::time::Duration),
@@ -100,8 +91,6 @@ async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQue
                     let _ = socket.write_all(&response).await;
                     let _ = socket.flush().await;
                 }
-                // A held connection: the request records, the fetch never
-                // settles (the caller's bounded wait must return first).
                 Scripted::Hang => {
                     tokio::time::sleep(std::time::Duration::from_hours(1)).await;
                     let _ = socket.write_all(&[]).await;
@@ -111,7 +100,6 @@ async fn run(listener: TcpListener, requests: RequestLog, responses: ResponseQue
     }
 }
 
-/// Convenience builders for raw HTTP responses.
 pub fn ok_json(body: &str, etag: Option<&str>) -> Vec<u8> {
     let etag = etag
         .map(|etag| format!("etag: {etag}\r\n"))

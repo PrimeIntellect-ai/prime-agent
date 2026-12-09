@@ -2,8 +2,6 @@ use super::*;
 use serde_json::json;
 use tokio::net::UnixListener;
 
-/// Minimal scripted supervisor used by client tests: hello on connect,
-/// canned responses keyed by command type.
 async fn spawn_mock_daemon(listener: UnixListener) {
     let (stream, _) = listener.accept().await.expect("accept");
     let (reader, mut writer) = stream.into_split();
@@ -28,7 +26,6 @@ async fn spawn_mock_daemon(listener: UnixListener) {
         let id = envelope["id"].as_str().unwrap().to_string();
         let command_type = envelope["command"]["type"].as_str().unwrap();
         if command_type == "prompt" {
-            // Stream an event before the response, like the real worker.
             let event = json!({
                 "type": "session_event",
                 "activeSessionId": "s1",
@@ -119,7 +116,6 @@ async fn request_timeout_reports_socket() {
     let dir = tempfile::TempDir::new().unwrap();
     let socket = dir.path().join("d.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    // A daemon that sends hello but never answers commands.
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut writer = stream;
@@ -164,7 +160,6 @@ async fn a_request_after_the_reader_died_refuses_instead_of_riding_the_budget() 
     let dir = tempfile::TempDir::new().unwrap();
     let socket = dir.path().join("d.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    // A daemon that greets, then drops the socket.
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut writer = stream;
@@ -180,9 +175,6 @@ async fn a_request_after_the_reader_died_refuses_instead_of_riding_the_budget() 
         drop(writer);
     });
     let (client, _events) = DaemonClient::connect(&socket).await.unwrap();
-    // Observable readiness: wait for the reader's death watch before
-    // sending (the failure pass has run by then, so the request would
-    // register after it — the exact race the refusal closes).
     let mut reader_dead = client.reader_dead();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !*reader_dead.borrow_and_update() {
@@ -194,9 +186,6 @@ async fn a_request_after_the_reader_died_refuses_instead_of_riding_the_budget() 
     })
     .await
     .expect("the reader death watch fires when the socket closes");
-    // A request budget far beyond the refusal bound: without the
-    // refusal the send would ride it out and this await would outlive
-    // the one-second failure bound.
     let error = tokio::time::timeout(
         Duration::from_secs(1),
         client.request_with_timeout(
@@ -223,9 +212,6 @@ async fn a_request_after_the_reader_died_refuses_instead_of_riding_the_budget() 
     assert!(error
         .to_string()
         .contains(socket.display().to_string().as_str()));
-    // The refusal is a transport failure: transient for the submit path
-    // (the pane stays mounted for the reconnect driver), never a daemon
-    // rejection.
     assert!(is_daemon_unreachable(&error));
     assert!(!is_daemon_rejection(&error));
 }
@@ -255,8 +241,6 @@ fn failed_response_is_a_typed_rejection() {
 
 #[test]
 fn model_catalog_changed_parses_to_the_refresh_event() {
-    // The worker's broadcast frame parses into the refresh event:
-    // unknown payloads stay None, this one never drops silently.
     let value = json!({"type": "model_catalog_changed"});
     assert!(matches!(
         client_event_from_value(&value),
@@ -264,8 +248,6 @@ fn model_catalog_changed_parses_to_the_refresh_event() {
     ));
 }
 
-/// The layout handoff keys the stash on the LATEST sequence the worker
-/// reported, so `meta.sequence` must ride the parsed session event.
 #[test]
 fn session_event_parses_the_meta_sequence_for_the_handoff_tracker() {
     let with_sequence = json!({
@@ -284,9 +266,6 @@ fn session_event_parses_the_meta_sequence_for_the_handoff_tracker() {
         }
         other => panic!("the frame must parse as a session event: {other:?}"),
     }
-    // The cursor's sequence is the fallback shape; a frame without
-    // either collapses to zero (the tracker's monotonic max ignores
-    // it - an unkeyed event never lowers the tracked sequence).
     let cursor_only = json!({
         "type": "session_event",
         "activeSessionId": "sess-1",
@@ -318,9 +297,6 @@ fn plain_errors_are_not_rejections() {
     assert!(!is_daemon_rejection(&error));
 }
 
-/// TS #2391 `update_restarting` wire round-trip: the typed info
-/// survives the wire to a `RequestRejected`, and an unrelated refusal
-/// never classifies as the update-restart transient state.
 #[test]
 fn update_restarting_rejection_round_trips_the_wire() {
     let line = serde_json::from_str::<DaemonResponse>(
@@ -350,11 +326,6 @@ fn update_restarting_rejection_round_trips_the_wire() {
     assert!(!is_update_restarting_rejection(&error));
 }
 
-/// The session-addressed lanes' kernel-not-running refusal (the
-/// `/factory off` guard's definitive-zero class): the exact wire string
-/// classifies through the plain-message predicate, and no other refusal
-/// does — the guard's zero read must not fire on an unknown-command or
-/// initializing refusal, which stay unreadable and fail closed.
 #[test]
 fn kernel_not_running_refusal_round_trips_the_wire() {
     let line = serde_json::from_str::<DaemonResponse>(
@@ -363,14 +334,12 @@ fn kernel_not_running_refusal_round_trips_the_wire() {
     .expect("refusal parses");
     let error = response_data_or_error("factory_activity", line).unwrap_err();
     assert!(is_kernel_not_running(&error));
-    // A refusal that merely embeds the phrase is not the class.
     let wrapped = serde_json::from_str::<DaemonResponse>(
         r#"{"type":"response","command":"factory_activity","success":false,"error":"the session reports: Kernel is not running for this lane"}"#,
     )
     .expect("unrelated refusal parses");
     let error = response_data_or_error("factory_activity", wrapped).unwrap_err();
     assert!(!is_kernel_not_running(&error));
-    // The adjacent unreadable classes never classify as the zero read.
     for message in [
         "Session is still initializing",
         "Unknown worker command: factory_activity",
@@ -382,16 +351,12 @@ fn kernel_not_running_refusal_round_trips_the_wire() {
         let error = response_data_or_error("factory_activity", unrelated).unwrap_err();
         assert!(!is_kernel_not_running(&error), "{message}");
     }
-    // A transport failure is not a refusal at all.
     let plain = anyhow!("the daemon connection is closed");
     assert!(!is_kernel_not_running(&plain));
 }
 
 #[test]
 fn fail_pending_resolves_a_transport_failure_not_a_refusal() {
-    // The reader task's dead-connection failure must stay on the
-    // transport half of the pending channel: a closed socket can never
-    // masquerade as a daemon refusal and keep the UI alive.
     let shared = Shared::default();
     let (tx, rx) = oneshot::channel();
     shared.register_pending("daemon_1".to_string(), tx, None);
@@ -401,8 +366,6 @@ fn fail_pending_resolves_a_transport_failure_not_a_refusal() {
     assert_eq!(error.to_string(), "the daemon connection closed");
 }
 
-/// A scripted worker socket for the direct-link tests: hello frame,
-/// `peer_auth` acceptance, one attach response, then one streamed event.
 async fn spawn_mock_worker(listener: tokio::net::UnixListener) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -478,7 +441,6 @@ async fn spawn_mock_worker(listener: tokio::net::UnixListener) {
             writer.write_all(&frame).await.unwrap();
         }
         if attached {
-            // Stream one event, then wait for the client to close.
             let event = serde_json::json!({
                 "type": "session_event",
                 "activeSessionId": "s1",
@@ -509,8 +471,6 @@ async fn direct_upgrade_routes_attach_and_streams_events() {
     let worker_listener = tokio::net::UnixListener::bind(&worker_socket).unwrap();
     tokio::spawn(async move { spawn_mock_worker(worker_listener).await });
 
-    // Scripted supervisor: advertises direct_peer_transport, answers the
-    // ticket request with a ticket for the mock worker socket.
     let ticket_socket = worker_socket.clone();
     let supervisor = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("supervisor accept");
@@ -618,9 +578,6 @@ async fn direct_upgrade_routes_attach_and_streams_events() {
 
 #[tokio::test]
 async fn dead_connection_fails_pending_requests_immediately() {
-    // The supervisor dies after the handshake while a request is in flight:
-    // the reader task must fail the pending request at once (the exit-hang
-    // class).
     let dir = tempfile::TempDir::new().unwrap();
     let socket = dir.path().join("d.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -636,14 +593,10 @@ async fn dead_connection_fails_pending_requests_immediately() {
         .to_string();
         hello.push('\n');
         writer.write_all(hello.as_bytes()).await.unwrap();
-        // Hold the accept open until the request is in flight, then
-        // close the socket (the supervisor process dies).
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(writer);
     });
     let (client, _events) = DaemonClient::connect(&socket).await.unwrap();
-    // The default timeout is 30s; the failure must land in well under a
-    // second because the socket died, not because a timer fired.
     let started = std::time::Instant::now();
     let error = client
         .request_ok(DaemonCommand::List {
@@ -661,7 +614,6 @@ async fn dead_connection_fails_pending_requests_immediately() {
         error.to_string().contains("the daemon connection closed"),
         "unexpected error: {error}"
     );
-    // The dead-connection failure is transport, never a daemon refusal.
     assert!(!is_daemon_rejection(&error));
     client.close();
     let _ = handle.await;

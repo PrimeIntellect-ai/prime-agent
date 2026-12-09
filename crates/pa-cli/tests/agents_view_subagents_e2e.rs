@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the subagent panel surface of the agents view:
-//! the headless plan expands the parent, drills into the child's transcript
-//! (pinning the `depth N` tray label), and returns — where the now-live
-//! resumed child stays a child row (TS parity: the persisted depth).
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -44,7 +36,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -55,7 +46,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -111,8 +102,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved-session fixture: a session header whose `parentSession`/`rlmDepth`
-/// give the catalog the subagent linkage, a display name, and an exchange.
 fn write_fixture(
     dir: &Path,
     id: &str,
@@ -147,7 +136,6 @@ fn write_fixture(
     path
 }
 
-/// The first frame showing `marker` (the state before the plan's later keystrokes mutate it).
 fn first_frame_of(frames: &[String], marker: &str) -> String {
     frames
         .iter()
@@ -212,8 +200,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The fixture roster: a parent orchestrator, one child under it, and a
-    // grandchild under the child (the linkage rides parentSession/rlmDepth).
     let parent_path = write_fixture(
         &session_dir,
         "orchestrator",
@@ -239,7 +225,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         &[("dig deeper", "nested work complete")],
     );
 
-    // View run 1: expand the parent, drill into the child.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2_000 },
@@ -259,8 +244,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
             .expect("agents view run")
             .outcome;
 
-    // Collapsed: the parent row and its `2 inactive subagents` line — the label
-    // aggregates the whole not-running descendant tree.
     let collapsed = first_frame_of(&view.frames, "orchestrator chat");
     assert!(
         collapsed.contains("\u{25b8} 2 subagents · 0 running"),
@@ -271,8 +254,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         "the child stays hidden until the parent expands:\n{collapsed}"
     );
 
-    // Expanded: the child detail row renders nested, and the child's own
-    // collapsed summary keeps the grandchild hidden until the child expands.
     let expanded = first_frame_of(&view.frames, "worker alpha");
     assert!(
         expanded.contains("\u{25be} 2 subagents · 0 running"),
@@ -283,8 +264,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         "the grandchild stays hidden until the child expands:\n{expanded}"
     );
 
-    // The drill-in opened the child's session file, carrying the ancestor chain for the return and
-    // the child's depth for its tray.
     assert_eq!(
         view.selection,
         Some(SessionSelection::Resume(child_path.clone())),
@@ -301,8 +280,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         "the child has the grandchild under it"
     );
 
-    // The drilled-in child's transcript: the tray carries the subagent session's `depth N` label
-    // (TS `getTrayLocationLabel`).
     let child_options = pa_tui::interactive::InteractiveOptions {
         socket_path: supervisor.socket.clone(),
         cwd: PathBuf::from("/tmp"),
@@ -363,12 +340,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         "the agents-back key returned to the view"
     );
 
-    // View run 2 (the flow's carried state): the drilled-in child is now a live
-    // session that STAYS a child row — the live runtime carries the opened
-    // file's spawn-time parent binding, so the view renders it behind the
-    // parent's summary with its persisted `rlmDepth` and saved descendants.
-    // Expand the parent from its own row (the child sits hidden behind the
-    // collapsed summary, so the carried selection falls back to the parent).
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2_000 },
@@ -393,8 +364,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
             .await
             .expect("agents view re-run")
             .outcome;
-    // The settled frame is the one the saved-catalog scan landed in (the first
-    // frame renders from the live roster alone — TS `applySessionList`).
     let returned = first_frame_of(&back.frames, "orchestrator chat");
     assert!(
         returned.contains("\u{25b8} 2 subagents · 0 running"),
@@ -421,8 +390,6 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
         expanded.contains("orchestrator chat"),
         "the parent stays reachable as its own saved-catalog row:\n{expanded}"
     );
-    // The carried selection restored onto the resumed child's live row: Enter
-    // re-opened that session, carrying the row's persisted depth for the tray.
     assert_eq!(
         back.selection,
         Some(SessionSelection::Attach(
@@ -440,16 +407,12 @@ async fn panel_expand_drill_in_and_back_re_expands_the_tree() {
     drop(supervisor);
 }
 
-/// A `keybindings.json` fixture rebinding the open action (`app.agents.open` right
-/// -> ctrl+g) — the hint renders the OVERRIDE key; it opens, the default key does not.
 #[tokio::test]
 async fn agents_view_fires_user_keybindings_from_settings() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
-    // The settings fixture: one agents-view binding overridden like a user's
-    // `~/.prime/agent/keybindings.json`, loaded through the CLI's manager path.
     std::fs::write(
         agent_dir.join("keybindings.json"),
         r#"{ "app.agents.open": "ctrl+g" }"#,
@@ -465,8 +428,6 @@ async fn agents_view_fires_user_keybindings_from_settings() {
         &[("hello", "ok")],
     );
 
-    // Run 1: the override opens the selection; the hint row renders it (TS `renderHints` keyText
-    // slots).
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2_000 },
@@ -497,7 +458,6 @@ async fn agents_view_fires_user_keybindings_from_settings() {
         "the default open hint is gone after the override:\n{hints}"
     );
 
-    // Run 2: the default key is inert — a plan pressing it ends without an open.
     let plan = AgentsHeadlessPlan {
         steps: vec![
             AgentsStep::WaitSettle { timeout_ms: 2_000 },

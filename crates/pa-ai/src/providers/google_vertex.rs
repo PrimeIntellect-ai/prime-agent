@@ -1,7 +1,3 @@
-//! Google Vertex AI streaming provider: project/location resolution, API-key or OAuth (ADC)
-//! authentication, the Vertex `streamGenerateContent` endpoint, and the shared Google stream
-//! processor.
-
 use serde_json::{json, Map, Value};
 
 use crate::event_stream::{
@@ -32,7 +28,6 @@ use crate::utils_inner::stream_failure::{
 pub const VERTEX_API_VERSION: &str = "v1";
 const GCP_VERTEX_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
 
-/// Provider-native options.
 #[derive(Clone, Default)]
 pub struct GoogleVertexOptions {
     pub base: StreamOptions,
@@ -90,11 +85,6 @@ fn resolve_location(options: &GoogleVertexOptions) -> Result<String, String> {
         })
 }
 
-/// Resolve an OAuth access token for Application Default Credentials.
-///
-/// Divergence from the TS google-auth-library ADC: the token comes from an explicit
-/// `GOOGLE_OAUTH_ACCESS_TOKEN` env var or the gcloud CLI's credential source; failures surface as
-/// provider errors.
 fn resolve_adc_access_token() -> Result<String, String> {
     if let Ok(token) = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN") {
         if !token.trim().is_empty() {
@@ -436,7 +426,6 @@ pub fn stream_simple_google_vertex(
     stream_google_vertex(model, context, Some(&stream_options))
 }
 
-/// Registry provider for the `google-vertex` API.
 pub struct GoogleVertexProvider;
 
 impl Provider for GoogleVertexProvider {
@@ -464,7 +453,6 @@ impl Provider for GoogleVertexProvider {
     }
 }
 
-// The GoogleOptions type import is kept for callers composing native options.
 #[allow(dead_code)]
 fn _options_marker() -> Option<GoogleOptions> {
     None
@@ -500,13 +488,10 @@ mod tests {
         }
     }
 
-    /// Gemma 4 on Vertex rides `thinkingLevel`, never `thinkingBudget` — the Gemini API answers a
-    /// budget for Gemma 4 with a 400 (TS #2946).
     #[test]
     fn gemma4_reasoning_uses_thinking_levels_not_budgets() {
         let model = gemma4_model();
 
-        // off -> the disabled arm: thinkingLevel MINIMAL, no includeThoughts.
         let opts = vertex_options(ModelThinkingLevel::Off);
         let params = build_params(&model, &Context::default(), &opts);
         assert_eq!(
@@ -514,7 +499,6 @@ mod tests {
             json!({ "thinkingLevel": "MINIMAL" })
         );
 
-        // low -> includeThoughts + thinkingLevel MINIMAL, no budget.
         let thinking = vertex_options(ModelThinkingLevel::Low).thinking;
         let thinking = thinking.as_ref().expect("thinking options");
         assert!(thinking.enabled);
@@ -526,7 +510,6 @@ mod tests {
             Some("MINIMAL")
         );
 
-        // high -> includeThoughts + thinkingLevel HIGH, no budget.
         let opts = vertex_options(ModelThinkingLevel::High);
         let params = build_params(&model, &Context::default(), &opts);
         assert_eq!(
@@ -535,8 +518,6 @@ mod tests {
         );
     }
 
-    /// Vertex shares the catalog-driven level routing: a level-mapped model outside the id
-    /// patterns sends its mapped `thinkingLevel`, and off sends the lowest level, not a budget.
     #[test]
     fn level_mapped_models_use_thinking_levels_on_vertex() {
         let model = serde_json::from_value::<Model>(json!({
@@ -575,8 +556,6 @@ mod tests {
         );
     }
 
-    /// The system prompt goes out as a `Content` object (`{"parts":[{"text":...}]}`), the shape
-    /// Vertex requires for `systemInstruction`.
     #[test]
     fn system_instruction_is_sent_as_content_parts() {
         let context = Context {
@@ -590,8 +569,6 @@ mod tests {
         );
     }
 
-    /// A budget-based model keeps the budget arm (the level list must not swallow the default
-    /// path).
     #[test]
     fn gemini2_keeps_the_budget_arm() {
         let model = serde_json::from_value::<Model>(json!({

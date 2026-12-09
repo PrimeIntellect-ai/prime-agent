@@ -1,7 +1,3 @@
-//! Cross-process bootstrap lock for the kernel venv: a `link(2)`-published
-//! lock file whose owner is a live pid; stale locks are renamed aside,
-//! verified, then reclaimed.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,17 +6,12 @@ use super::venv::{
     BOOTSTRAP_LOCK_NAME, BOOTSTRAP_LOCK_RETRY_MS, BOOTSTRAP_LOCK_STALE_WITHOUT_PID_MS,
 };
 
-// A PID-only lock cannot distinguish its original owner from an unrelated
-// process that later receives the same PID. Never evict a possibly live
-// bootstrap: bound the caller's wait instead, including for legacy locks.
 const BOOTSTRAP_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 fn is_process_alive(pid: u32) -> bool {
     crate::platform::process::pid_exists(pid)
 }
 
-/// A `link(2)`-published lock file: born with owner content, EEXIST the only
-/// collision signal.
 pub(crate) enum DirLockAttempt {
     Acquired,
     Held,
@@ -51,12 +42,10 @@ fn try_acquire_dir_lock(lock_path: &Path) -> anyhow::Result<DirLockAttempt> {
         let mut file = options.open(&temp_path)?;
         writeln!(file, "{}", std::process::id())?;
     }
-    // The primary signal: link() publishing the candidate under the lock path.
     if std::fs::hard_link(&temp_path, lock_path).is_ok() {
         let _ = std::fs::remove_file(&temp_path);
         return Ok(DirLockAttempt::Acquired);
     }
-    // Judge the incumbent: dead owner (or no owner readable) means stale.
     let judge = match std::fs::read_to_string(lock_path) {
         Ok(raw) => strict_pid(Some(&raw)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -64,7 +53,6 @@ fn try_acquire_dir_lock(lock_path: &Path) -> anyhow::Result<DirLockAttempt> {
             return Ok(DirLockAttempt::Reclaimed);
         }
         Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => {
-            // Legacy directory lock from the old protocol.
             let pid_file = lock_path.join("pid");
             match std::fs::read_to_string(pid_file) {
                 Ok(raw) => strict_pid(Some(&raw)),
@@ -113,8 +101,6 @@ fn lock_missing_pid_is_stale(lock_path: &Path) -> bool {
         .is_ok_and(|age| age.as_millis() as u64 > BOOTSTRAP_LOCK_STALE_WITHOUT_PID_MS)
 }
 
-/// Whether the bootstrap lock could not be created because the venv's directory
-/// denies writes to this user (`EACCES`/`EROFS` on the lock candidate).
 pub(crate) fn lock_creation_denied(error: &anyhow::Error) -> bool {
     error
         .root_cause()
@@ -179,7 +165,6 @@ pub(crate) fn sweep_stale_staging(dir: &Path, base: &str, kinds: &[&str], horizo
     }
 }
 
-/// Releases the bootstrap lock when the leader's guard drops.
 pub(crate) struct LockGuard(PathBuf);
 
 impl Drop for LockGuard {
@@ -213,12 +198,6 @@ fn recover_then_sweep(venv: &Path, lock_dir: &Path) {
     }
 }
 
-/// Serialize concurrent bootstraps across processes on the same venv.
-///
-/// Single flight: the caller that publishes the lock is the only builder.
-/// Every other caller polls `ready` while it waits and returns `None` once the
-/// leader's venv is usable, so waiters never rebuild and never fail a wait
-/// that the leader was about to win.
 pub(crate) async fn acquire_bootstrap_lock(
     venv: &Path,
     ready: &(dyn Fn() -> bool + Sync),
@@ -238,8 +217,6 @@ pub(crate) async fn acquire_bootstrap_lock(
                 return Ok(Some(lock_guard));
             }
             DirLockAttempt::Held | DirLockAttempt::Reclaimed => {
-                // The leader may have finished between attempts: a ready venv
-                // ends the wait without a second rebuild.
                 if ready() {
                     return Ok(None);
                 }
@@ -268,9 +245,6 @@ mod tests {
     use crate::kernel::bootstrap::kernel_venv_python;
     use crate::kernel::bootstrap::tests::write_complete_venv;
 
-    /// A pid that is certainly dead: a child that has already exited. A huge
-    /// constant will not do: the maximum pid casts to -1, and a signal probe
-    /// with -1 succeeds, so it would read as a live process.
     fn dead_pid() -> u32 {
         #[cfg(windows)]
         let mut child = std::process::Command::new("cmd")
@@ -290,7 +264,6 @@ mod tests {
     #[test]
     fn the_staging_sweep_removes_dead_entries_and_keeps_live_ones() {
         let root = tempfile::tempdir().unwrap();
-        // A pid that is certainly gone: every dead-pid leftover is swept.
         let dead = dead_pid();
         let partial = root.path().join(format!("kernel-venv.partial-{dead}-1111"));
         std::fs::create_dir_all(partial.join("bin")).unwrap();
@@ -298,12 +271,10 @@ mod tests {
             .path()
             .join(format!("kernel-venv.candidate-{dead}-2222"));
         std::fs::write(&candidate, "half-built").unwrap();
-        // This process is alive: its entry is not litter.
         let live = root
             .path()
             .join(format!("kernel-venv.candidate-{}-3333", std::process::id()));
         std::fs::create_dir_all(&live).unwrap();
-        // Unrelated siblings never match the staging kinds.
         let other = root.path().join("kernel-venv.elsewhere");
         std::fs::write(&other, "x").unwrap();
 
@@ -323,8 +294,6 @@ mod tests {
     #[test]
     fn the_staging_sweep_removes_entries_past_the_age_horizon() {
         let root = tempfile::tempdir().unwrap();
-        // No parseable pid: only age can condemn this entry. A zero horizon
-        // makes every entry at least as old as the horizon.
         let unnamed = root.path().join("kernel-venv.bootstrap.lock.stale-nopid");
         std::fs::write(&unnamed, "x").unwrap();
         sweep_stale_staging(
@@ -334,7 +303,6 @@ mod tests {
             Duration::ZERO,
         );
         assert!(!unnamed.exists(), "an entry past the horizon is swept");
-        // A retired venv copy is kept on purpose, however old.
         let retired = root.path().join("kernel-venv.stale-1");
         std::fs::create_dir_all(&retired).unwrap();
         sweep_stale_staging(
@@ -421,7 +389,6 @@ mod tests {
     async fn a_new_leader_keeps_a_complete_live_venv_over_an_old_aside() {
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join("kernel-venv");
-        // A swap killed after its second rename leaves both trees complete.
         let aside = root.path().join("kernel-venv.stale-1");
         write_complete_venv(&venv, "new interpreter");
         write_complete_venv(&aside, "old interpreter");
@@ -440,7 +407,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join("kernel-venv");
         let lock = root.path().join("kernel-venv.bootstrap.lock");
-        // An unrelated live PID is indistinguishable from a recycled owner.
         let owner = format!("{}\n", std::process::id());
         std::fs::write(&lock, &owner).unwrap();
 

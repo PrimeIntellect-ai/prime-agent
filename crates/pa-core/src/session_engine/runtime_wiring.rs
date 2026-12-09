@@ -1,8 +1,3 @@
-//! Wires the session runtime (goal + rlm-heartbeat host bridge) and the Python kernel
-//! into the session engine build (the product-path equivalent of the TS `AgentSession`
-//! host-request controllers): the kernel provisioner receives the host-handler registry,
-//! and the agent loop gains the `ipython` tool backed by that kernel.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -112,10 +107,6 @@ pub fn wire_session_runtime(
     goal_complete_purge: Option<QueuedGoalContextPurge>,
     cron_store: Option<KernelCronWiring>,
 ) -> SessionKernelWiring {
-    // The embedding's durable session identity overrides the in-memory manager's
-    // when supplied: kernel-created rlm heartbeats must bind the live session id the
-    // supervisor routes by, plus the durable id + file (the partition the store writes
-    // and the rebind pass moves onto live sessions).
     let fallback_binding = || {
         (
             session.get_session_id().to_string(),
@@ -143,10 +134,6 @@ pub fn wire_session_runtime(
         ),
         None => fallback_binding(),
     };
-    // An embedding-owned store, so kernel `rlm_heartbeat.*` writes reach
-    // the daemon catalog. Kernel heartbeat requests need the embedding's
-    // scheduler to fire the jobs they create: without cron wiring they
-    // stay unregistered (TS registers only with the heartbeat controller).
     let mutation_hook = cron_store
         .as_ref()
         .and_then(|wiring| wiring.mutation_hook.clone());
@@ -203,9 +190,6 @@ pub fn wire_session_runtime(
     let usage_store = rlm
         .usage_store
         .unwrap_or_else(|| Arc::new(super::usage_store::SessionUsageStore(session.clone())));
-    // The daemon supplies the child-session host; an embedding without
-    // one keeps the no-children behavior, whose self-rename appends the
-    // session's own `session_info` name row.
     let subagent_host = rlm
         .subagent_host
         .unwrap_or_else(|| Arc::new(super::rlm_host::NoRlmChildren::new(session.clone())));
@@ -256,7 +240,6 @@ pub fn model_visible_skills(skills: Vec<Skill>, handlers: &HostRequestHandlers) 
         .collect()
 }
 
-/// Kernel-side Python skill modules, pre-imported at bootstrap.
 #[must_use]
 pub fn kernel_python_skills(skills: &[Skill]) -> Vec<KernelPythonSkill> {
     get_python_skill_runtime_info(skills)
@@ -311,8 +294,6 @@ pub fn kernel_provisioner(
         "PRIME_AGENT_CODING_AGENT_DIR".to_string(),
         agent_dir.to_string_lossy().to_string(),
     );
-    // Always set: an unsaved session blanks an inherited id (a run started inside another
-    // session's kernel), so its persistent shells never join that session.
     let rlm_session_id = session_artifact_dir
         .as_deref()
         .and_then(std::path::Path::file_name)
@@ -335,8 +316,6 @@ pub fn kernel_provisioner(
             env.insert(key.to_string(), value.to_string_lossy().to_string());
         }
     }
-    // A refinement child proposes harness edits in its final message and
-    // its parent commits them: the kernel's harness writes refuse.
     if refine_child {
         env.insert("RLM_HARNESS_READ_ONLY".to_string(), "1".to_string());
     }
@@ -357,11 +336,7 @@ pub fn kernel_provisioner(
             session_id: Some(session_id),
             host_handlers: handlers,
             python_skills,
-            // Only persistent sessions (which have an artifact dir) get
-            // a revivable snapshot (TS `snapshotDir`).
             snapshot_dir: session_artifact_dir,
-            // The engine-resolved default cell wait budget (`None`: daemonless;
-            // the runtime bootstrap and state ops never arm it).
             cell_timeout_ms,
             cell_wake: Some(cell_wake),
             on_background_cell,
@@ -421,8 +396,6 @@ impl IpythonKernelProvisioner for KernelProvisioner {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>> {
         let this = self.clone();
         Box::pin(async move {
-            // The tool contract uses the raw cancellation token; the kernel
-            // wraps it in its own abort signal.
             let signal = signal.map(crate::kernel::cancellation::AbortSignal::from_token);
             let manager = this.ensure(on_progress, signal).await?;
             let cell_timeout_ms = this.cell_timeout_ms();
@@ -465,14 +438,10 @@ impl IpythonKernelProvisioner for KernelProvisioner {
     }
 }
 
-/// Adapts the kernel manager to the ipython tool's executor contract.
 struct KernelManagerExecutor {
     manager: crate::kernel::manager::ReplKernelManager,
-    /// The session's default cell wait budget (`None`: never armed; `0`: disabled).
     cell_timeout_ms: Option<u64>,
-    /// The session's shared cell wake (`None`: waits never end early).
     cell_wake: Option<Arc<crate::kernel::cell_wake::CellWake>>,
-    /// Receives auto-backgrounded cells' late completions (`None`: dropped).
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
 }
 
@@ -500,8 +469,6 @@ impl KernelExecutor for KernelManagerExecutor {
                 forwarded
             });
         let on_late_sent_agent_message = options.on_late_sent_agent_message;
-        // The session decides whether cells are budgeted at all; the model's
-        // per-call `timeout` only replaces the default budget.
         let cell_timeout_ms = self
             .cell_timeout_ms
             .filter(|ms| *ms > 0)
@@ -528,14 +495,6 @@ impl KernelExecutor for KernelManagerExecutor {
     }
 }
 
-/// Whether the cell time limit arms for this session: it arms exactly when a
-/// lane can deliver an auto-backgrounded cell's completion — the embedding's
-/// own `on_background_cell` sink (the daemon worker), or the in-process
-/// notice lane the engine defaults for a daemonless embedding with a wake
-/// (the print host). #3523's unbounded over-limit cell stays only where no
-/// lane exists at all (a daemonless embedding with neither sink nor wake):
-/// detaching there would silently drop the completion. `0` is the explicit
-/// disable and still reaches the executor as an armed zero budget.
 pub(crate) fn arm_cell_timeout_ms(
     on_background_cell: Option<&crate::kernel::shared::BackgroundCellCallback>,
     settings_ms: u64,
@@ -555,9 +514,6 @@ fn convert_status(
     }
 }
 
-/// The ONE kernel-to-tool settled-result conversion: the foreground tool
-/// result and the background completion notice both compose through it,
-/// so the two lanes share one result shape and one formatter.
 pub(crate) fn convert_execute_result(
     result: crate::kernel::shared::ExecuteResult,
 ) -> crate::tools::ipython::ExecuteResult {
@@ -593,7 +549,6 @@ pub(crate) fn convert_execute_result(
     }
 }
 
-/// Build the ipython tool options for a wired kernel provisioner.
 #[must_use]
 pub fn ipython_tool_options(
     provisioner: Arc<KernelProvisioner>,
@@ -620,8 +575,6 @@ mod tests {
         }
     }
 
-    /// An engine build without cron wiring (print/RPC) serves no
-    /// `rlm_heartbeat.*` requests: no scheduler fires the jobs they create.
     #[test]
     fn without_cron_wiring_the_rlm_heartbeat_handlers_stay_unregistered() {
         let dir = tempfile::tempdir().unwrap();
@@ -661,8 +614,6 @@ mod tests {
         }
     }
 
-    /// A controller-backed bundled skill whose host request is not
-    /// registered drops out; the registered ones and plain skills stay.
     #[test]
     fn model_visible_skills_follow_the_handler_registry() {
         let skills = vec![
@@ -699,9 +650,6 @@ mod tests {
         assert_eq!(visible.len(), 3);
     }
 
-    /// A rename mid-session is reflected on later board posts: the board
-    /// author resolves per request off the live session manager, not the
-    /// name captured at wiring time.
     #[tokio::test]
     async fn board_author_follows_a_rename() {
         use crate::kernel::shared::HostRequestPayload;
@@ -721,7 +669,6 @@ mod tests {
             .expect("the board handlers register")
             .clone();
 
-        // An unnamed session's posts carry the session id as the author.
         let first = post(HostRequestPayload {
             data: json!({ "topic": "ops", "message": "before the rename" }),
         })
@@ -729,7 +676,6 @@ mod tests {
         .unwrap();
         assert_eq!(first["post"]["author"], json!(session_id));
 
-        // `rlm.rename` appends the session-info name row the resolver reads.
         wiring
             .session
             .lock()
@@ -743,9 +689,6 @@ mod tests {
         .unwrap();
         assert_eq!(second["post"]["author"], json!("renamed"));
 
-        // The daemon-worker shape: a pathless engine manager over a
-        // durable file whose `session_info` row the worker's rename wrote
-        // directly (the manager never sees it) — the durable row answers.
         let durable = sessions.join("worker-session.jsonl");
         std::fs::copy(
             wiring.session.lock().await.get_session_file().unwrap(),
@@ -778,7 +721,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(third["post"]["author"], json!("renamed"));
-        // The worker's own rename writes only the durable row.
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&durable)
@@ -799,15 +741,9 @@ mod tests {
 
     #[test]
     fn cell_timeout_arms_exactly_when_a_completion_lane_exists() {
-        // T-0328: the budget keys on a deliverable completion lane, not on
-        // the daemon flag — the daemonless print host's in-process lane
-        // arms it too, while a daemonless embedding with no lane (no
-        // `on_background_cell` sink) keeps #3523's unbounded cell.
         let sink: crate::kernel::shared::BackgroundCellCallback = Arc::new(|_| {});
         assert_eq!(arm_cell_timeout_ms(Some(&sink), 60_000), Some(60_000));
         assert_eq!(arm_cell_timeout_ms(None, 60_000), None);
-        // A zero setting is the explicit disable: it must reach the
-        // executor as an armed zero budget, not fall back to a default.
         assert_eq!(arm_cell_timeout_ms(Some(&sink), 0), Some(0));
     }
 }

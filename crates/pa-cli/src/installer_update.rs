@@ -1,35 +1,17 @@
-//! The `prime-agent update` body: the TS->Rust migration path. One step —
-//! the update fetches the update channel's installer (stable: the official
-//! domain's `https://app.primeintellect.ai/prime-agent/install.sh`;
-//! nightly: the download base's `install-beta.sh`; never a GitHub raw or
-//! workflow URL) and runs it; the script uninstalls the
-//! TypeScript version, installs the latest Rust build of the update
-//! channel, and never touches `~/.prime/agent` (the sessions and
-//! configuration). The TUI's `/update` runs the same core out-of-band
-//! (`client_update.rs`); both consult pa-core's Homebrew detector before
-//! entering the installer funnel.
-
 use pa_core::update::homebrew;
 use pa_core::update::install::current_platform_alias;
 use pa_core::update::installer::{self, InstallerOutput};
 use pa_core::update::release::{artifact_for_platform, LatestRelease};
 use pa_core::update::version::UpdateChannel;
 
-/// TS self-update's no-install exit code: the package manager owns this update.
 const SELF_UPDATE_NOT_ATTEMPTED_EXIT_CODE: i32 = 75;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateOptions {
-    /// `--check`: print the latest release of the update channel vs the
-    /// running binary's version, without installing.
     pub check: bool,
-    /// `--nightly` / `--stable`: switch the update channel (persisted once
-    /// the update completes).
     pub channel: Option<UpdateChannel>,
 }
 
-/// The saved `updateChannel` setting (`/nightly on|off`, `--nightly`,
-/// `--stable`).
 fn saved_channel() -> Option<UpdateChannel> {
     let cwd = std::env::current_dir().ok()?;
     let saved = pa_core::settings::SettingsManager::create(&cwd, crate::config::get_agent_dir())
@@ -40,7 +22,6 @@ fn saved_channel() -> Option<UpdateChannel> {
     })
 }
 
-/// The installer's channel name for an update channel.
 fn installer_channel(channel: UpdateChannel) -> &'static str {
     match channel {
         UpdateChannel::Stable => "stable",
@@ -48,9 +29,6 @@ fn installer_channel(channel: UpdateChannel) -> &'static str {
     }
 }
 
-/// The update channel: the flag, else the saved `updateChannel` setting,
-/// else the install marker's channel, else the one the running version
-/// implies (a `-beta*` build is a nightly install).
 fn resolve_channel(
     flag: Option<UpdateChannel>,
     saved: Option<UpdateChannel>,
@@ -65,7 +43,6 @@ fn resolve_channel(
         .unwrap_or_else(|| pa_core::update::version::resolve_update_channel(running, None))
 }
 
-/// The channel `update`, `update --check`, and `/update` follow.
 fn update_channel(flag: Option<UpdateChannel>) -> UpdateChannel {
     resolve_channel(
         flag,
@@ -75,14 +52,11 @@ fn update_channel(flag: Option<UpdateChannel>) -> UpdateChannel {
     )
 }
 
-/// The installer's channel name for [`update_channel`].
 #[must_use]
 pub fn requested_installer_channel(flag: Option<UpdateChannel>) -> &'static str {
     installer_channel(update_channel(flag))
 }
 
-/// Run the update command: the funnel (the installer script owns the
-/// whole move) or the `--check` report. Returns the process exit code.
 pub fn run(options: &UpdateOptions) -> i32 {
     // `--check` is read-only and remains available to Homebrew installs.
     let homebrew_kind = if options.check {
@@ -95,9 +69,6 @@ pub fn run(options: &UpdateOptions) -> i32 {
     };
     if let Some(kind) = homebrew_kind {
         println!("{}", homebrew::upgrade_instruction(kind));
-        // The refusal must not depend on telemetry. A one-shot runtime is
-        // only needed when recording is enabled; failure to record never
-        // changes the instruction or the no-install exit code.
         if let Ok(cwd) = std::env::current_dir() {
             let agent_dir = crate::config::get_agent_dir();
             let settings = pa_core::settings::SettingsManager::create(&cwd, &agent_dir);
@@ -138,10 +109,6 @@ pub fn run(options: &UpdateOptions) -> i32 {
     if options.check {
         return runtime.block_on(run_check(options.channel));
     }
-    // The RESOLVED URL, not the const: a PRIME_AGENT_RUST_INSTALLER_URL
-    // pin (a test or a pinned install) changes where the funnel actually
-    // fetches from, and the banner must not claim a source the run will
-    // not use.
     let channel = requested_installer_channel(options.channel);
     println!(
         "Updating to the latest version — fetching the installer from {}:",
@@ -174,11 +141,6 @@ pub fn run(options: &UpdateOptions) -> i32 {
     }
 }
 
-/// The local operation on an installer install: `--rollback` restores the
-/// previous version the last install kept, `--archive` installs a local
-/// release archive. Both run the installer script bundled into this build
-/// against the prefix the running binary was installed under. Returns the
-/// process exit code.
 pub fn run_local(prefix: &std::path::Path, archive: Option<&std::path::Path>) -> i32 {
     let archive = match archive.map(std::path::absolute).transpose() {
         Ok(archive) => archive,
@@ -204,13 +166,6 @@ pub fn run_local(prefix: &std::path::Path, archive: Option<&std::path::Path>) ->
         Ok(installed) => {
             #[cfg(windows)]
             if handed_off {
-                // The handed-off child prints its own outcome to the
-                // inherited terminal after this process exits; this
-                // process never saw the landed version, so the "rolled
-                // back to" line would lie. The announcement rides here —
-                // the child is spawned by now, so a refused pre-flight
-                // (which returns Err below) never announced a background
-                // run that does not exist.
                 println!(
                     "the {} continues in the background after this command exits — Windows only releases the payload once this process does",
                     if archive.is_some() { "archive install" } else { "rollback" }
@@ -233,8 +188,6 @@ pub fn run_local(prefix: &std::path::Path, archive: Option<&std::path::Path>) ->
     }
 }
 
-/// Persist an explicit channel switch (`--nightly` / `--stable`) after a
-/// completed update.
 fn save_channel(channel: UpdateChannel) {
     let Ok(cwd) = std::env::current_dir() else {
         return;
@@ -250,8 +203,6 @@ fn save_channel(channel: UpdateChannel) {
     }
 }
 
-/// The `--check` report: the running version vs the update channel's
-/// published release (`latest.json` / `beta.json`). Nothing downloads.
 async fn run_check(flag: Option<UpdateChannel>) -> i32 {
     let target = match installer::current_target() {
         Ok(target) => target,
@@ -297,10 +248,6 @@ async fn run_check(flag: Option<UpdateChannel>) -> i32 {
     0
 }
 
-/// The `--check` verdict line: the channel's update policy decides (a
-/// channel switch accepts a same-base prerelease), an update needs a
-/// build for this platform, and the suggested command repeats the channel
-/// flag the check was given.
 fn check_verdict(
     latest: &LatestRelease,
     running: &str,
@@ -336,7 +283,6 @@ mod tests {
 
     use pa_core::update::release::ReleaseArtifact;
 
-    /// A release with a build for this platform.
     fn release(version: &str) -> LatestRelease {
         let platform = current_platform_alias();
         LatestRelease {
@@ -359,8 +305,6 @@ mod tests {
             check_verdict(&release("1.2.4"), "1.2.3", UpdateChannel::Stable, None),
             "An update is available — run `prime-agent update` to install it."
         );
-        // A switch onto nightly accepts the same-base prerelease the
-        // installer would install.
         assert_eq!(
             check_verdict(
                 &release("1.2.3-beta.5"),

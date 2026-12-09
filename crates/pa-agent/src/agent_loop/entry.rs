@@ -1,5 +1,3 @@
-//! Public entry points of the agent loop.
-
 use crate::abort::AbortSignal;
 use crate::stream::StreamFn;
 use crate::types::{AgentContext, AgentEvent, AgentMessage};

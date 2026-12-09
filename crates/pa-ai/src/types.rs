@@ -1,8 +1,3 @@
-//! AI surface types for providers.
-//!
-//! The wire/domain types live in [`pa_types::ai`] and are re-exported here for provider code; this
-//! module adds the provider-internal option structs and hooks that never cross the wire.
-
 use tokio_util::sync::CancellationToken;
 
 pub use pa_types::JsNumber;
@@ -69,15 +64,11 @@ pub fn user_block_payload(block: &UserOrToolContent) -> UserBlockPayload<'_> {
     UserBlockPayload::Opaque(json)
 }
 
-/// Hook invoked with the outbound provider payload before sending. Return None to keep the payload
-/// unchanged.
 pub type OnPayloadHook =
     std::sync::Arc<dyn Fn(serde_json::Value, &Model) -> Option<serde_json::Value> + Send + Sync>;
 
-/// Hook invoked after the HTTP response is received and before the body is read.
 pub type OnResponseHook = std::sync::Arc<dyn Fn(ProviderResponse, &Model) + Send + Sync>;
 
-/// Options shared by all providers.
 #[derive(Clone, Default)]
 pub struct StreamOptions {
     pub temperature: Option<f64>,
@@ -115,11 +106,9 @@ impl std::fmt::Debug for StreamOptions {
     }
 }
 
-/// Unified options with reasoning passed to `stream_simple()`/`complete_simple()`.
 #[derive(Clone, Default, Debug)]
 pub struct SimpleStreamOptions {
     pub base: StreamOptions,
-    /// Explicit model reasoning selection. Omit to preserve the provider default.
     pub reasoning: Option<ModelThinkingLevel>,
     pub thinking_budgets: Option<ThinkingBudgets>,
 }
@@ -135,15 +124,9 @@ impl SimpleStreamOptions {
     }
 }
 
-/// Provider-side helpers over [`Model`] (the TS `Model` methods live with the type definition; here
-/// they are an extension trait because `Model` itself is owned by `pa-types`).
 pub trait ModelExt {
-    /// Parsed compat overrides for this model, when present.
     fn compat_kind(&self) -> Option<CompatKind>;
-    /// Value mapped for a thinking level (provider-specific string); the outer Option is None when
-    /// the map is absent, the inner when the level is unsupported/absent.
     fn thinking_level_map_value(&self, level: ModelThinkingLevel) -> Option<Option<&String>>;
-    /// Whether the model accepts image input blocks.
     fn supports_image_input(&self) -> bool;
     /// Whether the model accepts video input blocks (declared as `"video"` input).
     fn supports_video_input(&self) -> bool;
@@ -188,7 +171,6 @@ pub fn done_reason(reason: StopReason) -> DoneStopReason {
     }
 }
 
-/// Map a [`StopReason`] to the terminal reason of an `error` event.
 #[must_use]
 pub fn error_reason(reason: StopReason) -> ErrorStopReason {
     match reason {
@@ -197,7 +179,6 @@ pub fn error_reason(reason: StopReason) -> ErrorStopReason {
     }
 }
 
-/// Role tag of a message on the wire (`user`, `assistant`, `toolResult`).
 pub trait MessageExt {
     fn role(&self) -> &'static str;
 }
@@ -212,7 +193,6 @@ impl MessageExt for Message {
     }
 }
 
-/// All-zero model cost ($0 per million tokens).
 #[must_use]
 pub fn zero_model_cost() -> ModelCost {
     ModelCost {
@@ -223,13 +203,11 @@ pub fn zero_model_cost() -> ModelCost {
     }
 }
 
-/// Zeroed usage.
 #[must_use]
 pub fn zeroed_usage() -> Usage {
     Usage::default()
 }
 
-/// Total billed tokens including cache traffic (`totalTokens`).
 #[must_use]
 pub fn usage_total_tokens(usage: &Usage) -> u64 {
     usage.input + usage.output + usage.cache_read + usage.cache_write

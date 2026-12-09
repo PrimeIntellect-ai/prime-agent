@@ -1,13 +1,9 @@
-//! The Prime Inference credential writes: the locked read/modify/write
-//! of the prime-inference credential, the api-key store with its team
-//! selection, the team rebind, and the stored team read.
-
-use super::*;
+use super::{
+    parse_storage_data, AuthCredential, AuthSource, AuthStorage, PrimeTeamAssignment,
+    PrimeTeamCredential, StoredPrimeTeam, PRIME_INFERENCE_PROVIDER_ID,
+};
 
 impl AuthStorage {
-    /// One locked read/modify/write of the prime-inference credential; an update returning `None`
-    /// leaves the document untouched. `true` when the locked run completed; callers must
-    /// not treat a failed run as applied.
     fn update_prime_inference_credential(
         &mut self,
         update: impl FnOnce(Option<AuthCredential>) -> Option<AuthCredential>,
@@ -25,8 +21,6 @@ impl AuthStorage {
                 return Ok(((), None));
             };
             data.insert(PRIME_INFERENCE_PROVIDER_ID, &credential);
-            // TS writes `primeTeam: null` explicitly for the personal account; serde's
-            // skip-if-none would omit it, so restore the key here.
             if let Some(serde_json::Value::Object(map)) =
                 data.0.get_mut(PRIME_INFERENCE_PROVIDER_ID)
             {
@@ -44,14 +38,12 @@ impl AuthStorage {
         true
     }
 
-    /// Store the key and its team selection.
     pub fn set_prime_inference_api_key(&mut self, api_key: &str, team: PrimeTeamAssignment) {
         let api_key = api_key.to_string();
         let applied = self.update_prime_inference_credential(|existing| {
             let prime_team = match team {
                 PrimeTeamAssignment::Team(team) => Some(team),
                 PrimeTeamAssignment::PersonalAccount => None,
-                // TS `undefined`: keep the stored team on the same key.
                 PrimeTeamAssignment::PreserveWhenKeyMatches => match existing {
                     Some(AuthCredential::ApiKey {
                         key,
@@ -65,15 +57,11 @@ impl AuthStorage {
                 prime_team,
             })
         });
-        // The stale clear never runs on a failed write: a failed
-        // replacement must not re-enable the server-rejected credential.
         if applied {
             self.clear_stale_auth_source(PRIME_INFERENCE_PROVIDER_ID, AuthSource::Stored);
         }
     }
 
-    /// Rebind the stored key's team; `expected_api_key: None` skips the
-    /// key check (TS `undefined`).
     pub fn set_prime_inference_team_selection(
         &mut self,
         team: Option<PrimeTeamCredential>,
@@ -95,8 +83,6 @@ impl AuthStorage {
         });
     }
 
-    /// The stored team selection, or [`StoredPrimeTeam::NotSelected`] when `PRIME_TEAM_ID`. Fleet
-    /// divergence (P5): the stored primeTeam survives overrides.
     pub fn get_prime_inference_team_selection(&self) -> StoredPrimeTeam {
         if self
             .env_credentials

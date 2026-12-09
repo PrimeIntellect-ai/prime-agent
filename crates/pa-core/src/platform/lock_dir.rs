@@ -1,30 +1,19 @@
-//! Cross-process directory locks, byte-compatible with the TS product's
-//! `proper-lockfile` 4.1.2 convention: ordinary locks are empty directories
-//! at `{file}.lock`; harness-state locks add an owner file for safe stale reclaim.
+//! Byte-compatible with the TS product's proper-lockfile 4.1.2 lock convention.
 
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Minimum staleness threshold, like proper-lockfile's floor.
 const MIN_STALE: Duration = Duration::from_secs(2);
 
-/// Upper bound on an owner record (`{pid} {token}.{uuid}` is about 85 bytes).
 const MAX_OWNER_BYTES: u64 = 256;
 
-/// The identity of a lock directory: its mtime. Every lock is created with a
-/// fresh probe mtime and is reclaimable only once that mtime is at least
-/// [`MIN_STALE`] old, so a successor never shares the identity of the stale
-/// lock it replaced. Device and inode numbers do not work here: filesystems
-/// hand a removed directory's inode to the next mkdir.
+// The lock's identity is its mtime: filesystems hand a removed directory's inode to the next mkdir.
 fn lock_identity(metadata: &fs::Metadata) -> io::Result<SystemTime> {
     metadata.modified()
 }
 
-/// The mtime bump proper-lockfile's precision probe writes: the next whole
-/// second plus 5ms, so a millisecond-precision filesystem records a time
-/// that is "not on the second".
 fn probe_mtime() -> (i64, i64) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -34,21 +23,15 @@ fn probe_mtime() -> (i64, i64) {
     (seconds, 5_000_000)
 }
 
-// The `libc::timespec` field names are the syscall's own vocabulary; the struct-literal shorthand
-// below is the point.
 #[allow(clippy::similar_names)]
 #[cfg(unix)]
 fn set_mtime(path: &Path, tv_sec: i64, tv_nsec: i64) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    // Lock paths come from agent-dir joins, but keep the NUL case an error
-    // instead of truncating the path inside libc.
     let path_c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let times = [
         libc::timespec { tv_sec, tv_nsec },
         libc::timespec { tv_sec, tv_nsec },
     ];
-    // Relative lock paths (a relative agent dir) resolve against the
-    // process cwd through AT_FDCWD.
     let result = unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), times.as_ptr(), 0) };
     if result != 0 {
         return Err(io::Error::last_os_error());
@@ -56,11 +39,7 @@ fn set_mtime(path: &Path, tv_sec: i64, tv_nsec: i64) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows: set the directory's last-write time via `CreateFileW` (with
-/// `FILE_FLAG_BACKUP_SEMANTICS`, the only way to open a directory) +
-/// `SetFileTime` - the mtime probe `utimensat` performs on Unix.
-// The `libc::timespec` field names are the syscall's own vocabulary; the struct-literal shorthand
-// below is the point.
+// FILE_FLAG_BACKUP_SEMANTICS is the only way to open a directory on Windows.
 #[allow(clippy::similar_names)]
 #[cfg(windows)]
 fn set_mtime(path: &Path, tv_sec: i64, tv_nsec: i64) -> io::Result<()> {
@@ -74,8 +53,6 @@ fn set_mtime(_path: &Path, _tv_sec: i64, _tv_nsec: i64) -> io::Result<()> {
     ))
 }
 
-/// The kernel32 file-time surface for the lock probe, hand-declared (repo
-/// policy: pinned constants/externs, no windows-sys dependency).
 #[cfg(windows)]
 mod win32 {
     #![allow(non_snake_case)]
@@ -85,16 +62,10 @@ mod win32 {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    /// `winbase.h`: required to open a directory handle.
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    /// `winbase.h`: write access to the file's times.
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-    /// `winnt.h` `FILE_SHARE_READ | WRITE | DELETE`: a concurrent stat of the lock dir must not be
-    /// blocked.
     const FILE_SHARE_ALL: u32 = 0x0000_0007;
-    /// `winbase.h` `OPEN_EXISTING`.
     const OPEN_EXISTING: u32 = 3;
-    /// `winbase.h`: `CreateFileW` returns this (not null) on failure.
     const INVALID_HANDLE_VALUE: isize = -1;
 
     /// A Win32 `FILETIME`: 100ns ticks since 1601-01-01 UTC, split 32/32.
@@ -126,11 +97,6 @@ mod win32 {
         ) -> i32;
     }
 
-    /// `(tv_sec, tv_nsec)` -> FILETIME. The Windows epoch trails the Unix
-    /// epoch by 11644473600 seconds; the sub-second part is nanoseconds
-    /// against FILETIME's 100ns ticks.
-    // `tv_sec`/`tv_nsec` are the POSIX timespec spellings the callers
-    // pass through; the pair is the domain's own vocabulary.
     #[allow(clippy::similar_names)]
     fn unix_to_filetime(tv_sec: i64, tv_nsec: i64) -> FileTime {
         const EPOCH_DELTA_TICKS: i64 = 11_644_473_600 * 10_000_000;
@@ -141,8 +107,6 @@ mod win32 {
         }
     }
 
-    /// Set the directory's last-write time. The `tv_sec`/`tv_nsec` pair
-    /// is the POSIX timespec vocabulary, same as `unix_to_filetime`.
     #[allow(clippy::similar_names)]
     pub(crate) fn set_last_write_time(path: &Path, tv_sec: i64, tv_nsec: i64) -> io::Result<()> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -177,18 +141,14 @@ mod win32 {
     }
 }
 
-/// An exclusive cross-process lock on `{path}.lock`, released on drop by
-/// removing the directory.
 #[derive(Debug)]
 pub struct LockDir {
     path: PathBuf,
     owner: Option<String>,
-    /// [`lock_identity`] of the directory this guard created.
     created: SystemTime,
 }
 
 impl LockDir {
-    /// Lock path for the guarded file.
     #[must_use]
     pub fn path_for(file: &Path) -> PathBuf {
         let mut path = file.as_os_str().to_os_string();
@@ -196,11 +156,6 @@ impl LockDir {
         PathBuf::from(path)
     }
 
-    /// Acquire exclusively: create `{file}.lock` as an empty directory and
-    /// bump its mtime. A fresh foreign lock surfaces as
-    /// [`io::ErrorKind::WouldBlock`] (the TS protocol's ELOCKED); a lock
-    /// older than `stale_after` is removed and retried once.
-    ///
     /// # Errors
     ///
     /// [`io::ErrorKind::WouldBlock`] for a fresh foreign lock; other I/O errors as-is.
@@ -221,12 +176,8 @@ impl LockDir {
                 owner,
                 created,
             }),
-            // Only an existing path is a lock collision; other failures
-            // (missing parent, permissions) are real errors, never contention.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Self::judge_and_reclaim(&path, stale_after)?;
-                // The judge path removed (or raced away) the incumbent: one
-                // fresh attempt; a reappearing rival is contention.
                 match Self::create(&path, owner.as_deref()) {
                     Ok(created) => Ok(LockDir {
                         path,
@@ -246,11 +197,6 @@ impl LockDir {
         }
     }
 
-    /// [`Self::acquire`] with a bounded retry: only a fresh foreign lock
-    /// (`WouldBlock`) is retried, sleeping `interval` between attempts;
-    /// any other error returns immediately, and the final `WouldBlock`
-    /// is returned after the last attempt.
-    ///
     /// # Errors
     ///
     /// The last [`io::ErrorKind::WouldBlock`] when all attempts contend;
@@ -277,9 +223,6 @@ impl LockDir {
         }
     }
 
-    /// Acquire a harness-state lock with a PID and per-process token.
-    /// Only a provably dead owner can be reclaimed after `stale_after`.
-    ///
     /// # Errors
     ///
     /// Returns lock contention or an I/O error from acquisition.
@@ -308,8 +251,6 @@ impl LockDir {
         }
     }
 
-    /// Check that an owned lock is still held before writing its state file.
-    ///
     /// # Errors
     ///
     /// Returns an error if the owner file no longer matches this guard.
@@ -331,8 +272,6 @@ impl LockDir {
         Self::read_owner(path).is_some_and(|recorded| recorded.trim() == owner)
     }
 
-    /// The lock's owner record; `None` when it is missing, unreadable, or
-    /// larger than [`MAX_OWNER_BYTES`].
     fn read_owner(path: &Path) -> Option<String> {
         let mut recorded = String::new();
         fs::File::open(path.join("owner"))
@@ -374,8 +313,6 @@ impl LockDir {
         }
     }
 
-    /// The mkdir is the acquisition signal: EEXIST is the only collision.
-    /// Returns the created lock's [`lock_identity`].
     #[cfg(any(unix, windows))]
     fn create(path: &Path, owner: Option<&str>) -> io::Result<SystemTime> {
         #[cfg(unix)]
@@ -414,20 +351,13 @@ impl LockDir {
         lock_identity(&fs::symlink_metadata(path)?)
     }
 
-    /// Decide the fate of an incumbent at `path`. Returns only when the
-    /// incumbent was removed (or vanished) and acquisition may be retried;
-    /// surfaces `WouldBlock` while a live or not-yet-stale lock holds it.
     fn judge_and_reclaim(path: &Path, stale_after: Duration) -> io::Result<()> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            // Removed meanwhile: retry the create.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
         if metadata.is_file() {
-            // A regular file is not a lock in this protocol (a pre-compat
-            // Rust build or foreign artifact): remove it and retry - but
-            // only when no live flock holder guards it.
             #[cfg(unix)]
             {
                 if Self::legacy_flock_held(path) {
@@ -439,7 +369,6 @@ impl LockDir {
             }
             match fs::remove_file(path) {
                 Ok(()) => return Ok(()),
-                // A racing reclaim removed it first: retry the create.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
             }
@@ -459,18 +388,12 @@ impl LockDir {
                 return Self::reclaim(path, lock_identity(&metadata)?);
             }
         }
-        // Live lock: contention.
         Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             format!("Lock file is already being held: {}", path.display()),
         ))
     }
 
-    /// Remove the stale lock judged as `observed`, unless a rival reclaimed
-    /// it and created a successor at `path` meanwhile. The identity is
-    /// compared once, right before the removals: removing `owner` bumps the
-    /// directory's mtime, which also fails any rival's pending compare. A
-    /// rival can still slip in between this compare and the `remove_dir`.
     fn reclaim(path: &Path, observed: SystemTime) -> io::Result<()> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if lock_identity(&metadata)? == observed => {}
@@ -480,7 +403,6 @@ impl LockDir {
                     format!("Lock file is already being held: {}", path.display()),
                 ));
             }
-            // A racing holder released it first.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         }
@@ -496,9 +418,6 @@ impl LockDir {
         }
     }
 
-    /// True while another process holds the pre-compat flock on a legacy
-    /// lock FILE. Its absence (or an unopenable path) means nobody guards
-    /// it, so the artifact can be reclaimed safely.
     #[cfg(unix)]
     fn legacy_flock_held(path: &Path) -> bool {
         use std::os::unix::io::AsRawFd;
@@ -509,12 +428,7 @@ impl LockDir {
             && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
     }
 
-    /// Release: remove the lock directory. A missing directory means someone
-    /// else already reclaimed it (the TS release tolerates ENOENT); other
-    /// failures go to the trace log (`Drop` cannot propagate).
     pub fn release(&self) {
-        // A guard whose stale lock was reclaimed must not remove the
-        // successor's lock. Compare before removing `owner` (which bumps the mtime).
         match fs::symlink_metadata(&self.path).and_then(|metadata| lock_identity(&metadata)) {
             Ok(identity) if identity == self.created => {}
             Ok(_) => return,
@@ -548,11 +462,6 @@ impl Drop for LockDir {
     }
 }
 
-/// Advisory exclusive lock on an open file, released on drop or process
-/// death — the platform-walled form of `std::fs::File::lock`. OS file locks
-/// (crash-released, no stale-lock reclaim) live here so platform-specific
-/// behavior stays auditable in one place, like the directory locks above.
-///
 /// # Errors
 ///
 /// `WouldBlock` (blocking form: after interruption) never applies; other I/O
@@ -561,10 +470,6 @@ pub fn lock_exclusive(file: &std::fs::File) -> io::Result<()> {
     file.lock()
 }
 
-/// Nonblocking [`lock_exclusive`]: contention surfaces as
-/// [`io::ErrorKind::WouldBlock`] (the wall's contention signal), any other
-/// I/O failure as the platform reports it.
-///
 /// # Errors
 ///
 /// [`io::ErrorKind::WouldBlock`] while a live lock holds the file; the
@@ -577,9 +482,6 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> io::Result<()> {
     }
 }
 
-/// Release an OS file lock without waiting for duplicated or inherited handles
-/// to close. The platform wall owns the Unix and Windows unlock semantics.
-///
 /// # Errors
 ///
 /// Returns the underlying OS error when unlocking fails. Unlocking a handle
@@ -651,7 +553,6 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         let stale = lock_of(&file);
         std::fs::create_dir(&stale).unwrap();
-        // Age it past the staleness threshold.
         set_mtime(&stale, 1, 0).unwrap();
         let guard = LockDir::acquire(&file, MIN_STALE).unwrap();
         let metadata = std::fs::metadata(&stale).unwrap();
@@ -715,7 +616,6 @@ mod tests {
         let file = dir.path().join("harness_state.json");
         let path = LockDir::path_for(&file);
         fs::create_dir(&path).unwrap();
-        // A live pid, padded past the cap.
         let padded = format!(
             "{} token{}",
             std::process::id(),
@@ -736,7 +636,6 @@ mod tests {
         fs::create_dir(&path).unwrap();
         set_mtime(&path, 1, 0).unwrap();
         let observed = lock_identity(&fs::symlink_metadata(&path).unwrap()).unwrap();
-        // A rival reclaims the stale lock first and now holds a fresh one.
         fs::remove_dir(&path).unwrap();
         let successor = LockDir::acquire(&file, MIN_STALE).unwrap();
         let error = LockDir::reclaim(&path, observed).unwrap_err();
@@ -751,8 +650,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("auth.json");
         let mut displaced = LockDir::acquire(&file, MIN_STALE).unwrap();
-        // The holder stalled past the staleness threshold, as if it had
-        // created the lock long ago.
         set_mtime(&displaced.path, 1, 0).unwrap();
         displaced.created = lock_identity(&fs::symlink_metadata(&displaced.path).unwrap()).unwrap();
         let successor = LockDir::acquire(&file, MIN_STALE).unwrap();
@@ -764,8 +661,6 @@ mod tests {
 
     #[test]
     fn legacy_lock_file_is_removed_not_choked_on() {
-        // A pre-compat Rust build left flock FILES at the lock path (the TS
-        // product rmdir()s them and dies with ENOTDIR): acquisition must heal.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("auth.json");
         std::fs::write(&file, "{}").unwrap();

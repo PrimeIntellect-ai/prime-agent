@@ -1,12 +1,5 @@
-//! http2 transport-failure classification for the bedrock h2 transports: the observable surface is
-//! bun's `node:http2` error text and codes, pinned byte-for-byte against the TS binary by the
-//! provider-error probe. This module turns `h2` crate errors (directly, or through a reqwest error
-//! chain) into the failure detail that composes those texts.
-
 use crate::utils_inner::stream_failure::H2Failure;
 
-/// The nghttp2 error-code name bun composes for a stream reset ("Stream closed with error code
-/// NGHTTP2_<NAME>").
 pub(crate) fn nghttp2_code_name(reason: h2::Reason) -> String {
     match reason {
         h2::Reason::NO_ERROR => "NGHTTP2_NO_ERROR",
@@ -30,25 +23,15 @@ pub(crate) fn nghttp2_code_name(reason: h2::Reason) -> String {
     .to_string()
 }
 
-/// The observable failure shape of an `h2` error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum H2ErrorShape {
-    /// A GOAWAY frame received from the peer (connection-level failure).
     RemoteGoAway { code: u32 },
-    /// A `RST_STREAM` frame received from the peer (stream-level failure).
     RemoteReset { reason: h2::Reason },
-    /// An h2 library-detected protocol violation (e.g. an HTTP/1.1 answer at a prior-knowledge peer
-    /// surfaces as a locally-initiated GOAWAY with the frame-size reason); bun surfaces these as
-    /// its generic protocol error.
     LibraryViolation { reason: h2::Reason },
-    /// A stream/socket failure (peer reset or close at the TCP layer).
     Io,
-    /// Any other h2 error kind.
     Other,
 }
 
-/// The observable shape of an h2 error: what initiated it (remote frame vs local detection vs
-/// socket) and its reason code, which decides the TS-visible failure detail.
 pub(crate) fn h2_error_shape(error: &h2::Error) -> H2ErrorShape {
     if error.is_go_away() {
         if error.is_remote() {
@@ -80,7 +63,6 @@ pub(crate) fn h2_error_shape(error: &h2::Error) -> H2ErrorShape {
     H2ErrorShape::Other
 }
 
-/// The failure detail a shape composes (see the TS evidence in `stream_failure::h2_failure_text`).
 pub(crate) fn classify_h2_shape(shape: &H2ErrorShape) -> H2Failure {
     match shape {
         H2ErrorShape::RemoteGoAway { code } => H2Failure::SessionClosed { code: *code },
@@ -92,13 +74,10 @@ pub(crate) fn classify_h2_shape(shape: &H2ErrorShape) -> H2Failure {
     }
 }
 
-/// The failure detail of an h2 error.
 pub(crate) fn classify_h2_error(error: &h2::Error) -> H2Failure {
     classify_h2_shape(&h2_error_shape(error))
 }
 
-/// Walk an error's source chain for the embedded `h2::Error` (reqwest wraps it in a `hyper::Error`,
-/// which the provider plumbing does not name).
 pub(crate) fn h2_error_from_chain<'a>(
     mut error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a h2::Error> {
@@ -110,9 +89,6 @@ pub(crate) fn h2_error_from_chain<'a>(
     }
 }
 
-/// The failure detail behind a reqwest transport error. When no h2 detail is reachable (raw
-/// TLS/socket failure), the stream failed at the socket: the TS h2 transport surfaces that as a
-/// canceled pending stream.
 pub(crate) fn classify_reqwest_error(error: &reqwest::Error) -> H2Failure {
     match h2_error_from_chain(error) {
         Some(h2_error) => classify_h2_error(h2_error),
@@ -126,14 +102,12 @@ mod tests {
 
     #[test]
     fn shape_classification() {
-        // A remote GOAWAY: bun composes the numeric session code.
         let detail = classify_h2_shape(&H2ErrorShape::RemoteGoAway { code: 1 });
         assert_eq!(
             detail,
             H2Failure::SessionClosed { code: 1 },
             "GOAWAY(PROTOCOL_ERROR) -> Session closed with error code 1"
         );
-        // A remote RST_STREAM: bun names the nghttp2 code.
         let detail = classify_h2_shape(&H2ErrorShape::RemoteReset {
             reason: h2::Reason::INTERNAL_ERROR,
         });
@@ -143,15 +117,12 @@ mod tests {
                 nghttp2_code: "NGHTTP2_INTERNAL_ERROR".to_string()
             }
         );
-        // An h2 library violation (HTTP/1.1 answer at a prior-knowledge peer): bun's generic
-        // protocol error.
         assert_eq!(
             classify_h2_shape(&H2ErrorShape::LibraryViolation {
                 reason: h2::Reason::FRAME_SIZE_ERROR
             }),
             H2Failure::Protocol
         );
-        // A socket failure: the canceled pending stream.
         assert_eq!(classify_h2_shape(&H2ErrorShape::Io), H2Failure::Canceled);
         assert_eq!(classify_h2_shape(&H2ErrorShape::Other), H2Failure::Protocol);
     }

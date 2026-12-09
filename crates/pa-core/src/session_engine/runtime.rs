@@ -1,8 +1,3 @@
-//! The session runtime: shared goal-driver + cron-store state with kernel
-//! host-handler registration — the wiring layer binding the
-//! goal/rlm-heartbeat host requests to a live session (the Rust
-//! equivalent of the `AgentSession` host-request controllers).
-
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -19,30 +14,18 @@ use super::host_requests::{
     SessionBinding,
 };
 
-/// The host-side purge of queued goal-context turns: the queue lanes live in the daemon
-/// worker, so the completing kernel host request invokes this seam — dropping a
-/// continuation queued while the goal was completing.
 pub type QueuedGoalContextPurge = Arc<dyn Fn() + Send + Sync>;
 
-/// Session-scoped runtime state the kernel bridge reaches.
 pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
     cron_store: Option<Arc<AgentCronJobStore>>,
     active_session_id: String,
     binding: SessionBinding,
-    /// Invoked after a kernel `goal.complete` settles the goal; `None`
-    /// when the embedding owns no queued goal contexts.
     goal_complete_purge: Option<QueuedGoalContextPurge>,
-    /// Invoked after a kernel `rlm_heartbeat.*` mutation; `None` when
-    /// the embedding owns no scheduler to re-arm.
     cron_mutation_hook: Option<RlmHeartbeatMutationHook>,
 }
 
 impl SessionRuntime {
-    /// Build a runtime around the embedding's cron store, rehydrating any
-    /// persisted goal. `None` is an embedding with no scheduler: kernel
-    /// `rlm_heartbeat.*` requests stay unregistered (TS gates on the
-    /// heartbeat controller).
     #[must_use]
     pub fn new(
         session: &SessionManager,
@@ -60,13 +43,10 @@ impl SessionRuntime {
         }
     }
 
-    /// Set the post-completion purge seam (the daemon worker's queue purge).
     pub fn set_goal_complete_purge(&mut self, purge: QueuedGoalContextPurge) {
         self.goal_complete_purge = Some(purge);
     }
 
-    /// Set the rlm heartbeat mutation hook (queued-fire withdrawal +
-    /// scheduler re-arm).
     pub fn set_cron_mutation_hook(&mut self, hook: RlmHeartbeatMutationHook) {
         self.cron_mutation_hook = Some(hook);
     }
@@ -76,15 +56,11 @@ impl SessionRuntime {
         &self.goal_driver
     }
 
-    /// The embedding's cron store; `None` when no scheduler is wired.
     #[must_use]
     pub fn cron_store(&self) -> Option<&Arc<AgentCronJobStore>> {
         self.cron_store.as_ref()
     }
 
-    /// Register the `goal.*` and `rlm_heartbeat.*` handlers onto a handler
-    /// map; the heartbeat handlers register only on a runtime that serves
-    /// them (embeddings with cron wiring).
     pub fn register_host_handlers(
         &self,
         session: Arc<Mutex<SessionManager>>,
@@ -92,8 +68,6 @@ impl SessionRuntime {
     ) {
         let driver = self.goal_driver.clone();
         let goal_session = session;
-        // TS `_completeGoalFromHost` clears the queued goal contexts: a continuation
-        // queued behind the completing turn never runs post-completion.
         let goal_complete_purge = self.goal_complete_purge.clone();
         for request_type in ["goal.get", "goal.create", "goal.complete"] {
             let driver = driver.clone();
@@ -128,7 +102,6 @@ impl SessionRuntime {
                 }),
             );
         }
-        // Scheduler-less embeddings expose goals but cannot create heartbeat jobs.
         let Some(store) = self.cron_store.clone() else {
             return;
         };
@@ -172,8 +145,6 @@ impl SessionRuntime {
                             &active_session_id,
                             &binding,
                         )?;
-                        // The embedding's post-mutation work: withdraw the
-                        // queued fire and re-arm the cron scheduler.
                         if let Some(mutation) = outcome.mutation {
                             if let Some(hook) = &mutation_hook {
                                 hook(mutation).await;
@@ -209,7 +180,6 @@ mod tests {
         HostRequestPayload { data }
     }
 
-    /// The purge seam fires only for `goal.complete`, never on the way in.
     #[tokio::test]
     async fn goal_complete_purge_runs_only_after_goal_complete() {
         let session = Arc::new(Mutex::new(persisted_session()));
@@ -357,7 +327,6 @@ mod tests {
         assert_eq!(jobs.len(), 1);
     }
 
-    /// Catalog reads announce nothing.
     #[tokio::test]
     async fn rlm_heartbeat_mutations_invoke_the_cron_mutation_hook() {
         let session = Arc::new(Mutex::new(persisted_session()));
@@ -386,7 +355,6 @@ mod tests {
         let mut handlers = HostRequestHandlers::default();
         runtime.register_host_handlers(session, &mut handlers);
 
-        // Create announces the job (never withdrawing a queued fire).
         let create = handlers.get("rlm_heartbeat.create").unwrap().clone();
         let response = create(payload(serde_json::json!({
             "type": "rlm_heartbeat.create",
@@ -403,7 +371,6 @@ mod tests {
         assert!(!seen[0].drop_queued);
         drop(seen);
 
-        // A catalog read announces nothing.
         let list = handlers.get("rlm_heartbeat.list").unwrap().clone();
         let response = list(payload(serde_json::json!({ "type": "rlm_heartbeat.list" })))
             .await
@@ -411,7 +378,6 @@ mod tests {
         assert_eq!(response["heartbeats"].as_array().unwrap().len(), 1);
         assert_eq!(mutations.lock().await.len(), 1);
 
-        // A pause withdraws the queued fire (TS `updateRlmHeartbeatForState`).
         let update = handlers.get("rlm_heartbeat.update").unwrap().clone();
         update(payload(serde_json::json!({
             "type": "rlm_heartbeat.update",
@@ -425,7 +391,6 @@ mod tests {
         assert!(seen[1].drop_queued);
         drop(seen);
 
-        // A delete always withdraws it.
         let delete = handlers.get("rlm_heartbeat.delete").unwrap().clone();
         delete(payload(serde_json::json!({
             "type": "rlm_heartbeat.delete",

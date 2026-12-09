@@ -1,7 +1,3 @@
-//! Translate the released TypeScript restart checkpoint into the Rust restore roster.
-//! The create command deliberately mirrors the TS restore call: configuration,
-//! client environment, and runtime metadata belong to the resumed session.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -31,7 +27,7 @@ struct LegacyQueue {
     actions: Value,
 }
 
-#[allow(clippy::struct_excessive_bools)] // The released TS wire format has independent activity flags.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacySession {
@@ -58,7 +54,6 @@ struct LegacySession {
     had_accepted_prompt_in_flight: bool,
 }
 
-// Keep the wire-to-roster field mapping together so omissions are reviewable.
 #[allow(clippy::too_many_lines)]
 pub(super) fn convert(
     manifest: &Value,

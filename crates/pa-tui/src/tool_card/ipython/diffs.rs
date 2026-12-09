@@ -1,7 +1,3 @@
-//! Edit diffs in the cell card: one `╰─ <path> +N -M` summary line per edited file, always
-//! shown, and the numbered diff rows when edit diffs are expanded. Each `details.diffs` entry
-//! carries pa-core's edit-tool diff text, so the card only splits it into rows.
-
 use std::path::Path;
 
 use super::{highlight, Line, RowOutput, Span, Theme, ThemeColor, Value};
@@ -13,7 +9,6 @@ use crate::width::{
 const SUMMARY_PREFIX: &str = "    \u{2570}\u{2500} ";
 const DIFF_INDENT: &str = " ";
 
-/// Edits grouped by path in first-seen order, after a spacer row when code is shown.
 /// Returns the row range of the summary and diff lines (excluding the blank spacer row).
 pub(super) fn render_diffs(
     lines: &mut RowOutput,
@@ -49,7 +44,6 @@ pub(super) fn render_diffs(
     start..lines.len()
 }
 
-/// The summary line, then (expanded) each edit's rows with a `⋮` separator between edits.
 fn render_file(
     lines: &mut RowOutput,
     path: &str,
@@ -87,7 +81,6 @@ fn render_file(
     }
 }
 
-/// The raw path, truncated with `…` so the counts stay visible.
 fn summary_line(path: &str, added: usize, removed: usize, theme: &Theme, width: usize) -> Line {
     let dim = theme.fg_style(ThemeColor::Dim);
     let added = format!("+{added}");
@@ -130,9 +123,6 @@ enum RowKind {
     Context,
 }
 
-/// One diff line split into kind, gutter, and text. Lines have the form
-/// `{prefix}{number:>w} {text}`; skip rows put spaces in the number column and `...` as text.
-/// Anything else renders whole as context behind a blank gutter.
 fn split_row(line: &str) -> (RowKind, String, &str) {
     split_numbered(line).unwrap_or((RowKind::Context, " ".to_string(), line))
 }
@@ -160,8 +150,6 @@ fn split_numbered(line: &str) -> Option<(RowKind, String, &str)> {
     ))
 }
 
-/// Row background, gutter color, and the text color that replaces syntax colors when the
-/// terminal lacks truecolor (changed rows are then marked by text color, not background).
 fn row_colors(kind: RowKind, truecolor: bool) -> (ThemeBg, ThemeColor, Option<ThemeColor>) {
     let (block, color) = match kind {
         RowKind::Added => (ThemeBg::ToolDiffAddedBg, ThemeColor::ToolDiffAdded),
@@ -175,7 +163,6 @@ fn row_colors(kind: RowKind, truecolor: bool) -> (ThemeBg, ThemeColor, Option<Th
     }
 }
 
-/// Full-width rows: the gutter, then the text wrapped onto blank-gutter continuation rows.
 fn diff_rows(
     lines: &mut RowOutput,
     diff: &str,

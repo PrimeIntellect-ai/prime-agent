@@ -1,9 +1,5 @@
-//! Text segmentation and word wrap: grapheme segments, atomic paste/image
-//! markers, and width-aware chunking used by rendering and cursor movement.
-
 use crate::width::{is_whitespace_char, str_width};
 
-/// One layout line produced for rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutLine {
     pub text: String,
@@ -27,7 +23,6 @@ pub struct TextChunk {
     pub end_index: usize,
 }
 
-/// Grapheme segment with char-scalar offset, mirroring Intl.Segmenter data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     pub segment: String,
@@ -43,10 +38,6 @@ pub(crate) fn graphemes(text: &str) -> Vec<Segment> {
                 segment: g.to_string(),
                 index,
             };
-            // Char-scalar offset, mirroring Intl.Segmenter code-unit offsets in TS.
-            // The editor cursor model (`cursor_col`) is char-based, so every offset
-            // that crosses the segment/chunk boundary must be char-based too; byte
-            // offsets are only ever used for slicing.
             index += g.chars().count();
             seg
         })
@@ -54,7 +45,6 @@ pub(crate) fn graphemes(text: &str) -> Vec<Segment> {
 }
 
 fn is_paste_marker(seg: &str) -> bool {
-    // [paste #N (+L lines | C chars)]
     if !seg.starts_with("[paste #") || !seg.ends_with(']') {
         return false;
     }
@@ -78,7 +68,6 @@ fn rest_is_empty(body: &str) -> bool {
 }
 
 fn is_image_marker(seg: &str) -> bool {
-    // [image #N]
     if !seg.starts_with("[image #") || !seg.ends_with(']') {
         return false;
     }
@@ -91,9 +80,6 @@ pub fn is_atomic_marker(seg: &str) -> bool {
     seg.len() >= 10 && (is_paste_marker(seg) || is_image_marker(seg))
 }
 
-/// Parse the well-formed paste marker heading `s` (TS
-/// `PASTE_MARKER_REGEX`): the parsed id and the marker's byte length; a
-/// malformed head yields `None`.
 pub(crate) fn parse_paste_marker(s: &str) -> Option<(usize, usize)> {
     let rest = s.strip_prefix("[paste #")?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -105,7 +91,6 @@ pub(crate) fn parse_paste_marker(s: &str) -> Option<(usize, usize)> {
     if rest[digits..].starts_with(']') {
         return Some((id, bare));
     }
-    // ` (+<N> lines | <N> chars)]`
     let suffix = rest[digits..].strip_prefix(' ')?;
     let suffix_len = if let Some(tail) = suffix.strip_prefix('+') {
         let n = tail.bytes().take_while(u8::is_ascii_digit).count();
@@ -123,7 +108,6 @@ pub(crate) fn parse_paste_marker(s: &str) -> Option<(usize, usize)> {
     Some((id, "[paste #".len() + digits + suffix_len))
 }
 
-/// Segment text merging valid paste markers and image markers into atomic units.
 pub(crate) fn segment_with_markers(
     text: &str,
     valid_paste_ids: &dyn Fn(usize) -> bool,
@@ -141,9 +125,6 @@ pub(crate) fn segment_with_markers(
     while i < text.len() {
         if bytes[i] == b'[' {
             let rest = &text[i..];
-            // The TS regexes match a STRICT marker grammar: `split`-style
-            // id extraction would keep `[paste #1 junk]` atomic where TS
-            // rejects it (PASTE_MARKER_REGEX), so the parse is exact.
             if let Some((id, len)) = parse_paste_marker(rest) {
                 if has_paste && valid_paste_ids(id) {
                     markers.push(marker_span(text, i, len));
@@ -158,9 +139,6 @@ pub(crate) fn segment_with_markers(
                 i += len;
                 continue;
             }
-            // A miss advances one char: TS matchAll finds inner markers
-            // (`[[paste #1]]` keeps the inner one), never skipping ahead
-            // to the first `]`.
         }
         i += 1;
     }
@@ -192,8 +170,6 @@ pub(crate) fn segment_with_markers(
     result
 }
 
-/// `[image #N]` (the TS `IMAGE_MARKER_REGEX` grammar): the byte length of
-/// the marker, or `None` when the head is malformed.
 fn parse_image_marker(s: &str) -> Option<usize> {
     let rest = s.strip_prefix("[image #")?;
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -203,15 +179,11 @@ fn parse_image_marker(s: &str) -> Option<usize> {
     Some("[image #".len() + digits + 1)
 }
 
-/// Byte and char-scalar bounds of one atomic marker within the source text.
 struct MarkerSpan {
     byte: (usize, usize),
     char: (usize, usize),
 }
 
-/// One accepted marker's span at byte `start`: byte offsets slice the
-/// marker text, char-scalar offsets index it in the same space as the
-/// grapheme `Segment.index` values it is matched against.
 fn marker_span(text: &str, start: usize, len: usize) -> MarkerSpan {
     let end = start + len;
     MarkerSpan {
@@ -220,13 +192,10 @@ fn marker_span(text: &str, start: usize, len: usize) -> MarkerSpan {
     }
 }
 
-/// Char-scalar offset of a byte offset into `text` (byte must be a char
-/// boundary; markers and segment bounds always are).
 fn char_offset(text: &str, byte: usize) -> usize {
     text.char_indices().take_while(|(b, _)| *b < byte).count()
 }
 
-/// Split a line into word-wrapped chunks.
 pub fn word_wrap_line(
     line: &str,
     max_width: usize,
@@ -247,9 +216,6 @@ pub fn word_wrap_line(
         }];
     }
     let segments = segments.unwrap_or_else(|| graphemes(line));
-    // Segments tile the line, so their byte lengths yield the byte boundary
-    // of every segment start. Chunk indices stay char-scalar offsets (the
-    // editor cursor model); byte offsets are only ever used to slice `line`.
     let mut seg_bytes = Vec::with_capacity(segments.len() + 1);
     let mut byte = 0usize;
     for seg in &segments {
@@ -300,11 +266,6 @@ pub fn word_wrap_line(
         }
 
         if g_width > max_width {
-            // Atomic segment wider than the viewport: visual-only re-wrap.
-            // A lone grapheme cannot be segmented further — the TS original
-            // recurses on the identical input and dies with a RangeError
-            // (stack overflow) there — so it renders as one oversized
-            // chunk instead of recursing forever.
             let sub_chunks = if graphemes(grapheme).len() == 1 {
                 vec![TextChunk {
                     text: grapheme.clone(),
@@ -368,9 +329,6 @@ mod tests {
         assert_eq!(joined, "hello world this wraps");
     }
 
-    // Audit repro: a CJK draft wider than the editor panicked with
-    // `byte index ... is not a char boundary` (`Segment.index` held grapheme
-    // ordinals while `word_wrap_line` sliced `line` with them as byte offsets).
     #[test]
     fn cjk_wider_than_editor_does_not_panic() {
         let line = "你好世界，这是一段很长的中文文本，超过了编辑器的宽度，会触发换行逻辑。";
@@ -382,9 +340,6 @@ mod tests {
         }
     }
 
-    // A lone grapheme wider than max_width recursed on its own input
-    // forever (the TS original dies with a RangeError there);
-    // multi-grapheme atomic segments keep the TS grapheme-granular re-wrap.
     #[test]
     fn oversized_lone_grapheme_wraps_without_recursion() {
         let chunks = word_wrap_line("你", 1, None);
@@ -417,8 +372,6 @@ mod tests {
                 },
             ]
         );
-        // A multi-grapheme atomic segment still re-wraps at grapheme granularity (the TS recursion
-        // path).
         let marker = "[image #12]";
         let chunks = word_wrap_line(
             marker,
@@ -460,7 +413,6 @@ mod tests {
                 str_width(&c.text)
             );
         }
-        // Chunk bounds are char-scalar offsets in the editor cursor model.
         let line_chars = line.chars().count();
         for c in &chunks {
             assert!(c.start_index <= c.end_index);
@@ -481,15 +433,8 @@ mod tests {
     fn wide_and_zero_width_graphemes_wrap() {
         assert_wraps_back_to_source("日本語 テキスト は 長い 長い 長い", 6);
         assert_wraps_back_to_source("hello 안녕하세요 world 안녕", 7);
-        // Emoji (width 2) ZWJ family and flags: single graphemes, wider than
-        // the width-3 budget forces grapheme-granular breaks mid-line.
         assert_wraps_back_to_source("word 👨‍👩‍👧‍👦 word 🇯🇵 end", 3);
-        // Combining marks: e + U+0301 is one grapheme of two chars.
         assert_wraps_back_to_source("cafe\u{301} cafe\u{301} cafe\u{301} tail", 4);
-        // Halfwidth katakana voicing mark is width 1 (see
-        // width::char_width), so each cluster is 3 columns. A single grapheme
-        // wider than the viewport re-wraps into itself — the TS binary has the
-        // identical edge, kept for parity.
         assert_wraps_back_to_source("カ\u{ff9e}キ\u{ff9e}ク\u{ff9e}ケ\u{ff9e}", 3);
         let chunks = assert_wraps_back_to_source("👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦", 5);
         assert!(chunks.len() >= 2);
@@ -498,8 +443,6 @@ mod tests {
 
     #[test]
     fn wrap_indices_track_char_offsets_for_cjk() {
-        // The editor cursor model is char-based, so chunk bounds must be
-        // char offsets, not byte offsets or grapheme ordinals.
         let line = "ab你好 cd";
         let chunks = word_wrap_line(line, 4, None);
         let joined: String = chunks.iter().map(|c| c.text.clone()).collect();
@@ -514,8 +457,6 @@ mod tests {
 
     #[test]
     fn marker_segmentation_with_non_ascii_prefix() {
-        // segment_with_markers must index markers in the same space as the grapheme segments it
-        // merges them into.
         let segs = segment_with_markers("前[paste #1 +2 lines]后", &|_| true);
         assert_eq!(segs.len(), 3);
         assert_eq!(segs[0].segment, "前");
@@ -523,9 +464,8 @@ mod tests {
         assert_eq!(segs[1].segment, "[paste #1 +2 lines]");
         assert_eq!(segs[1].index, 1);
         assert_eq!(segs[2].segment, "后");
-        assert_eq!(segs[2].index, 20); // 1 char prefix + 19-char marker
+        assert_eq!(segs[2].index, 20);
 
-        // The merged marker stays atomic through word wrap (chunk bounds in char offsets).
         let line = "(prefix)[image #1](suffix)";
         let chunks = assert_wraps_back_to_source(line, 6);
         assert!(chunks.len() > 1);
@@ -534,22 +474,17 @@ mod tests {
     #[test]
     fn fuzz_mixed_width_wrap() {
         let alphabets: [&str; 8] = [
-            "ab cd ef gh ",                // ascii words/spaces
-            "あいうえお、",                // CJK width 2 + punctuation
-            "한국어 텍스트",               // Hangul
-            "🎉🎊✨",                      // emoji
-            "👨‍👩‍👧‍👦🇺🇸",                        // multi-char grapheme clusters
-            "e\u{301}\u{302}x y\u{301}z ", // combining marks
-            "\u{200b}\u{feff} zw\u{200d}", // zero-width chars
-            "\r\n ",                       // control/whitespace
-                                           // NB: no tab graphemes here — a tab is 3 columns wide,
-                                           // and a single grapheme wider than maxWidth re-wraps
-                                           // into itself (the TS binary has the identical edge,
-                                           // kept for parity).
+            "ab cd ef gh ",
+            "あいうえお、",
+            "한국어 텍스트",
+            "🎉🎊✨",
+            "👨‍👩‍👧‍👦🇺🇸",
+            "e\u{301}\u{302}x y\u{301}z ",
+            "\u{200b}\u{feff} zw\u{200d}",
+            "\r\n ",
         ];
         let mut seed: u64 = 0x2f7f_e921_8843_1a55;
         let mut rng = move || {
-            // xorshift64*
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
@@ -561,8 +496,6 @@ mod tests {
             for _ in 0..len {
                 let alphabet = alphabets[(rng() % alphabets.len() as u64) as usize];
                 let bytes = alphabet.as_bytes();
-                // Pick a random (possibly non-boundary) cut; the next char
-                // boundary keeps the pushed substring well-formed.
                 let cut = (rng() as usize) % bytes.len();
                 let next_boundary = alphabet
                     .char_indices()
@@ -574,8 +507,6 @@ mod tests {
             for width in 2..=12 {
                 assert_wraps_back_to_source(&line, width);
             }
-            // Also via the marker-aware segmentation path (markers absent,
-            // so this exercises the plain-grapheme segment branch).
             let segments = segment_with_markers(&line, &|_| false);
             let chunks = word_wrap_line(&line, 5, Some(segments));
             let joined: String = chunks.iter().map(|c| c.text.clone()).collect();
@@ -586,11 +517,6 @@ mod tests {
         }
     }
 
-    /// Golden wrap cases generated from the TS `wordWrapLine` (the parity
-    /// ground truth) over the lane's Unicode corpus, with plain-grapheme
-    /// segmentation: marker merging belongs to the callers that pass
-    /// `Some(segments)`. Chunk bounds are char-scalar offsets (the TS
-    /// values are UTF-16 code units; converted 1:1 at grapheme boundaries).
     type WrapCase<'a> = (&'a str, usize, Vec<(&'a str, usize, usize)>);
 
     #[test]
@@ -746,9 +672,6 @@ mod tests {
     }
     #[test]
     fn ascii_wrap_matches_ts_golden() {
-        // Byte-exact ASCII regression against the TS binary's `wordWrapLine`;
-        // chunk text AND indices must match (code units == chars on ASCII).
-        // Guards the wrap-opportunity/backtrack behavior against drift.
         let raw = include_str!("../../tests/fixtures/ascii-wrap-golden.json");
         let cases: Vec<serde_json::Value> = serde_json::from_str(raw).expect("fixture parses");
         assert!(cases.len() >= 100, "corpus shrank: {}", cases.len());

@@ -1,8 +1,3 @@
-//! The outbound request-body capture: one bounded background writer under
-//! `<agentDir>/logs/request-payloads/`, best-effort throughout. Captured
-//! bodies are complete transcripts: on Unix the ring is owner-only and a
-//! symlinked component disables the capture; on Windows it is disabled.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -13,33 +8,20 @@ use serde_json::{json, Map, Value};
 use crate::platform::perms;
 use crate::session::manager::format_iso;
 
-/// The capture is Unix-only, so its tests are too.
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
 
-/// Serializes the tests that record through the process's one writer
-/// (the shared queue bound would otherwise drop each other's bodies).
 #[cfg(all(test, unix))]
 pub(crate) static WRITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// One file per request, so long-context payloads never grow without
-/// bound in an always-on daemon's diagnostics dir.
 pub(crate) const REQUEST_PAYLOAD_CAPTURE_KEEP: usize = 64;
 
-/// A writer that falls behind drops the overflow instead of growing.
 const WRITE_QUEUE_CAPACITY: usize = REQUEST_PAYLOAD_CAPTURE_KEEP;
 
-/// The retained-bytes bound of the queue: a stalled writer must not
-/// accumulate unbounded resident memory.
 pub(crate) const REQUEST_PAYLOAD_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The process-global file-name counter (wire sequence numbers restart
-/// per wiring, and sessions share the agent dir).
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// One queued capture, as the dispatch path hands it off. Unix-only at
-/// the readers (the writer machinery below); the capture is disabled on
-/// non-Unix by the confidentiality design, so the fields read only there.
 #[cfg_attr(not(unix), allow(dead_code))]
 struct CaptureJob {
     root: PathBuf,
@@ -50,20 +32,13 @@ struct CaptureJob {
     session_id: Option<String>,
     request_seq: u64,
     now_ms: u128,
-    /// The process-unique file-name counter (see [`CAPTURE_SEQ`]).
     capture_seq: u64,
-    /// The payload's byte estimate (see [`payload_bytes`]): released once written.
     estimate: u64,
 }
 
-/// The process's single capture writer handle.
 struct CaptureWriter {
     sender: SyncSender<CaptureJob>,
-    /// Reserved slots: the reservation precedes the payload clone; the writer releases each
-    /// slot, a rejected handoff its own — never underflows, saturation needs a full queue.
     queued: Arc<AtomicUsize>,
-    /// The retained payload bytes: the budget reservation precedes the
-    /// clone; the writer releases each estimate once its write settles.
     retained: Arc<AtomicU64>,
 }
 
@@ -101,8 +76,6 @@ impl CaptureWriter {
         if !reserved {
             return;
         }
-        // Reserve the payload's bytes before cloning it: a stalled writer must not accumulate
-        // unbounded resident memory; a body past the budget drops here, its slot releasing.
         let estimate = payload_bytes(payload);
         let budgeted = self
             .retained
@@ -181,8 +154,6 @@ fn capture_writer() -> Option<&'static CaptureWriter> {
         .as_ref()
 }
 
-/// The capture's configuration — ring directory, keep count, and the
-/// trust root — handed to the single writer by the payload hook.
 #[derive(Debug, Clone)]
 pub(crate) struct RequestPayloadCapture {
     root: PathBuf,
@@ -191,8 +162,6 @@ pub(crate) struct RequestPayloadCapture {
 }
 
 impl RequestPayloadCapture {
-    /// The capture under `<agentDir>/logs/request-payloads/`, keeping the newest bodies.
-    /// `agent_dir` is the trust root; the capture refuses to follow a symlink.
     #[must_use]
     pub(crate) fn new(agent_dir: &Path) -> Self {
         Self::at_rooted(
@@ -202,8 +171,6 @@ impl RequestPayloadCapture {
         )
     }
 
-    /// The capture at an explicit directory and ring size (tests): the
-    /// directory's parent is the trust root.
     #[cfg(all(test, unix))]
     #[must_use]
     pub(crate) fn at(dir: impl Into<PathBuf>, keep: usize) -> Self {
@@ -256,11 +223,8 @@ fn drain_writer(queued: &Arc<AtomicUsize>, retained: &Arc<AtomicU64>, jobs: &Rec
     }
 }
 
-/// The payload's byte estimate: an UPPER BOUND on what one accepted
-/// capture allocates; the budget is an OOM guard, so overcounting is the point.
 pub(crate) fn payload_bytes(value: &Value) -> u64 {
     const NODE: u64 = 32;
-    /// The transient full-body copies one accepted capture allocates.
     const TRANSIENT_COPIES: u64 = 3;
     fn tree(value: &Value) -> u64 {
         match value {
@@ -278,8 +242,6 @@ pub(crate) fn payload_bytes(value: &Value) -> u64 {
     tree(value).saturating_mul(TRANSIENT_COPIES)
 }
 
-/// The capture's correlation envelope: correlates with the request-timing
-/// timeline by sequence number; empty or absent fields stay omitted.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn capture_envelope(job: &CaptureJob) -> Value {
     let mut envelope = Map::new();
@@ -302,25 +264,14 @@ fn capture_envelope(job: &CaptureJob) -> Value {
     Value::Object(envelope)
 }
 
-/// Persist one capture: refuse any symlinked path component from the
-/// trust root down (a redirected private-mode write is a disclosure, not
-/// a diagnostic), owner-only directory and file modes (a shared or
-/// permissively created agent dir must not expose the request bodies to
-/// other local users), the durable rename through the platform wall,
-/// then the ring prune. Best-effort: every failure is the caller's to
-/// swallow — and a failed write takes its temp file with it.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn write_capture(root: &Path, dir: &Path, keep: usize, job: &CaptureJob) -> std::io::Result<()> {
     use std::io::Write;
     refuse_symlinked_components(root, dir)?;
     perms::create_dir_all_private(dir)?;
-    // The directory can pre-exist with permissive modes (a shared agentDir, a different
-    // umask): the restriction re-applies every write, not only at creation.
     perms::restrict_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(&capture_envelope(job))
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-    // The epoch lead keeps lexical order chronological; the
-    // process-unique counter keeps the name unique across wirings.
     let name = format!(
         "{}-{}-{:08}.json",
         job.now_ms,
@@ -330,8 +281,6 @@ fn write_capture(root: &Path, dir: &Path, keep: usize, job: &CaptureJob) -> std:
     let target = dir.join(&name);
     let temp = dir.join(format!("{name}.tmp"));
     let mut options = std::fs::OpenOptions::new();
-    // Exclusive creation: a pre-existing path (an attacker's symlink at
-    // the predictable name) fails the open instead of being followed.
     options.write(true).create_new(true);
     perms::set_private_mode(&mut options);
     let write = (|| -> std::io::Result<()> {
@@ -344,8 +293,6 @@ fn write_capture(root: &Path, dir: &Path, keep: usize, job: &CaptureJob) -> std:
         crate::platform::rename_onto(&temp, &target)
     })();
     if write.is_err() {
-        // A failed write cleans up its temp so repeated failures do not
-        // accumulate partial bodies.
         let _ = std::fs::remove_file(&temp);
     }
     write?;
@@ -353,16 +300,8 @@ fn write_capture(root: &Path, dir: &Path, keep: usize, job: &CaptureJob) -> std:
     Ok(())
 }
 
-/// Refuse any symlinked path component from `root` down to `dir`: the
-/// capture's owner-only modes are path-based, so a symlinked `logs` or
-/// ring directory would redirect the private writes into an
-/// attacker-owned tree. `symlink_metadata` inspects each component
-/// without following it; a missing component is fine (the create below
-/// makes it, privately), but a symlink ends the capture.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn refuse_symlinked_components(root: &Path, dir: &Path) -> std::io::Result<()> {
-    // Only the components below the trust root are walked (its own symlinks
-    // are the user's choice); anything not under it is refused outright.
     let mut current = root.to_path_buf();
     for component in dir.strip_prefix(root).map_err(|_| {
         std::io::Error::new(
@@ -393,11 +332,6 @@ fn refuse_symlinked_components(root: &Path, dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Keep only the newest `keep` files: names sort chronologically (the
-/// epoch-ms lead), so the oldest leave first. A stale temp file (a
-/// crashed write's leftover) counts as one of the ring's files and ages
-/// out the same way; a mid-write temp file carries the newest name and
-/// never evicts.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn prune(dir: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {

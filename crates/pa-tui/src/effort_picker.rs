@@ -1,9 +1,5 @@
-//! The `/effort` command dispatch: the session's thinking levels and their
-//! descriptions, opened in the shared [`ChoicePicker`] or applied directly.
-
 use crate::choice_picker::ChoicePicker;
 
-/// The reasoning-level descriptions the TS selector lists under each level.
 #[must_use]
 pub fn level_description(level: &str) -> &'static str {
     match level {
@@ -18,25 +14,19 @@ pub fn level_description(level: &str) -> &'static str {
     }
 }
 
-/// The outcome of dispatching `/effort [level]`.
 #[derive(Debug)]
 pub(crate) enum EffortCommandOutcome {
-    /// Open the picker over the session's levels.
     Open(ChoicePicker),
-    /// The model cannot think: the TS status note.
     Unsupported,
-    /// The requested level is not one of the model's: the TS error.
     Unknown {
         requested: String,
         levels: Vec<String>,
     },
-    /// The requested level is valid: apply it directly.
-    Apply { level: String },
+    Apply {
+        level: String,
+    },
 }
 
-/// Dispatch `/effort [level]`: `levels` are the session's available
-/// thinking levels (empty when the model cannot think), `current` is the
-/// session's active level.
 pub(crate) fn effort_command(
     levels: &[String],
     current: Option<&str>,

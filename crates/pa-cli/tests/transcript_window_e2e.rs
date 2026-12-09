@@ -1,12 +1,8 @@
-// Casts: bounded fixture arithmetic.
 #![allow(
     clippy::too_many_lines,
     clippy::large_futures,
     clippy::cast_possible_truncation
 )]
-
-//! Long-session transcript scrolling through a real daemon: a session file with
-//! thousands of rows and a compaction, attached headlessly and scrolled to the top.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -24,15 +20,10 @@ use pa_tui::interactive::{
 use pa_types::daemon::DaemonCommand;
 use serde_json::{json, Value};
 
-/// Turns in the fixture; each turn writes a user prompt, a tool-calling assistant
-/// message, its tool result, and a closing assistant message.
 const TURNS: usize = 900;
-/// The compaction lands after this turn and keeps the last ten turns before it.
 const COMPACTED_AFTER_TURN: usize = 600;
 const FIRST_KEPT_TURN: usize = 590;
 const SUMMARY_TEXT: &str = "fixture compaction summary";
-/// Turns the window keeps resident above the tail (eight 256-message chunks of
-/// four-message turns), with slack.
 const RESIDENT_TURNS: usize = 520;
 
 struct Supervisor {
@@ -102,7 +93,6 @@ fn marker(turn: usize) -> String {
     format!("turn-{turn:05}")
 }
 
-/// The fixture session file: `TURNS` tool-calling turns with one compaction.
 fn write_long_session(path: &Path, id: &str) {
     let mut out = String::new();
     let mut line = |value: Value| {
@@ -306,7 +296,6 @@ fn key(code: crossterm::event::KeyCode) -> HeadlessStep {
     ))
 }
 
-/// The turn markers of a frame, top to bottom, one per run of rows.
 fn turn_markers(frame: &str) -> Vec<usize> {
     let mut seen: Vec<usize> = Vec::new();
     for token in frame.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
@@ -319,8 +308,6 @@ fn turn_markers(frame: &str) -> Vec<usize> {
     seen
 }
 
-/// `batches` repetitions of `key`, pausing between batches so arrived pages apply
-/// between keystrokes as they do for a user.
 fn paced_keys(code: crossterm::event::KeyCode, batches: usize) -> Vec<HeadlessStep> {
     let mut steps = Vec::new();
     for _ in 0..batches {
@@ -342,7 +329,6 @@ const SUMMARY_ROW: &str = "Context compacted";
 #[tokio::test]
 async fn the_top_of_a_long_session_is_its_first_message_across_a_compaction() {
     let session = open_long_session().await;
-    // The top key jumps to the session start.
     let mut steps = attached();
     steps.push(HeadlessStep::ScrollTop);
     steps.push(HeadlessStep::WaitRender {
@@ -356,7 +342,6 @@ async fn the_top_of_a_long_session_is_its_first_message_across_a_compaction() {
         Some(&0),
         "the top key must reach the session's first message:\n{last}"
     );
-    // Paging walks there too, through the compaction.
     let mut steps = attached();
     steps.extend(paced_keys(crossterm::event::KeyCode::PageUp, 200));
     let frames = run_plan(&session, steps, 40).await;
@@ -375,8 +360,6 @@ async fn the_top_of_a_long_session_is_its_first_message_across_a_compaction() {
 #[tokio::test]
 async fn the_compaction_summary_renders_once_across_eviction_and_refetch() {
     let session = open_long_session().await;
-    // Climb far enough above the compaction that its chunk is evicted, then descend
-    // past it again so it is refetched.
     let mut steps = attached();
     steps.extend(paced_keys(crossterm::event::KeyCode::PageUp, 140));
     steps.extend(paced_keys(crossterm::event::KeyCode::PageDown, 110));
@@ -407,8 +390,6 @@ async fn the_compaction_summary_renders_once_across_eviction_and_refetch() {
             );
         }
     }
-    // At the boundary the summary sits once between the last compacted turn and the
-    // first later one, on the way up and again on the way back down.
     let boundary = |frame: &str| {
         let before = frame.find(&format!("{} answer", marker(COMPACTED_AFTER_TURN)));
         let summary = frame.find(SUMMARY_ROW);

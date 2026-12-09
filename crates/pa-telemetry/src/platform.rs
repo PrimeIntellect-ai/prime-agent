@@ -1,30 +1,21 @@
-//! Base properties for every telemetry event, plus the platform-fidelity set.
-//!
-//! Fidelity probes are cheap bounded reads, memoised per process; failures
-//! degrade to `"unknown"` and values are never faked.
-
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
 use crate::properties::Properties;
 
-/// Current schema version stamped on every event (the catalog's version).
 pub use crate::catalog::SCHEMA_VERSION;
 
 const UNKNOWN: &str = "unknown";
 const MAX_VERSION_LENGTH: usize = 64;
 
-/// The catalog's property-rule revision (additive rule changes bump it).
 pub const SCHEMA_REVISION: u64 = 3;
 
-/// The `cpu_baseline` values.
 const CPU_AVX2: &str = "avx2";
 const CPU_NO_AVX2: &str = "no_avx2";
 const CPU_AVX2_ASSUMED: &str = "avx2_assumed";
 const CPU_NOT_APPLICABLE: &str = "not_applicable";
 
-/// The platform-fidelity set (memoised: probes run at most once per process).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlatformFidelity {
     libc: &'static str,
@@ -34,7 +25,6 @@ struct PlatformFidelity {
     os_product_version: String,
 }
 
-/// Base properties for one event, with the given `execution_mode`.
 #[must_use]
 pub fn base_properties(execution_mode: &str) -> Properties {
     let fidelity = fidelity();
@@ -62,8 +52,6 @@ pub fn base_properties(execution_mode: &str) -> Properties {
     properties
 }
 
-/// The OS in the TS product's vocabulary (Node `os.platform()`), so the
-/// Rust and TS populations land in the same `os_family` buckets.
 fn os_family() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
@@ -72,7 +60,6 @@ fn os_family() -> &'static str {
     }
 }
 
-/// The CPU architecture in the TS product's vocabulary (Node `os.arch()`).
 fn architecture() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "x64",
@@ -84,8 +71,6 @@ fn architecture() -> &'static str {
     }
 }
 
-/// The build channel: debug builds are `development`, versions carrying a
-/// `beta` prerelease are `prerelease`, everything else `release`.
 fn build_channel() -> &'static str {
     if cfg!(debug_assertions) {
         return "development";
@@ -97,9 +82,6 @@ fn build_channel() -> &'static str {
     "release"
 }
 
-/// `PRIME_AGENT_TELEMETRY_ORIGIN=internal|test` wins; otherwise interactive
-/// is `interactive` and headless is `automated` (the mode alone never
-/// identifies internal populations).
 fn workload_origin(execution_mode: &str) -> &'static str {
     match std::env::var("PRIME_AGENT_TELEMETRY_ORIGIN")
         .ok()
@@ -122,7 +104,6 @@ fn fidelity() -> &'static PlatformFidelity {
     CACHE.get_or_init(detect_fidelity)
 }
 
-/// Run every probe; failures degrade to `unknown`, never panic.
 fn detect_fidelity() -> PlatformFidelity {
     PlatformFidelity {
         libc: detect_libc(),
@@ -133,7 +114,6 @@ fn detect_fidelity() -> PlatformFidelity {
     }
 }
 
-/// C library family, from the compile-time target env.
 fn detect_libc() -> &'static str {
     if cfg!(target_os = "linux") {
         if cfg!(target_env = "musl") {
@@ -146,10 +126,6 @@ fn detect_libc() -> &'static str {
     }
 }
 
-/// The running glibc version (TS `glibcVersionRuntime`, e.g. `2.39`) on
-/// glibc Linux builds: the loaded `libc.so.6` (found in `/proc/self/maps`)
-/// carries its banner `... stable release version 2.39.`; `unknown`
-/// elsewhere or when the probe fails.
 fn detect_libc_version() -> String {
     if cfg!(all(target_os = "linux", target_env = "gnu")) {
         loaded_glibc_version().unwrap_or_else(|| UNKNOWN.to_string())
@@ -184,8 +160,6 @@ fn glibc_banner_version(library: &[u8]) -> Option<String> {
     (!version.is_empty()).then(|| version.to_string())
 }
 
-/// AVX2 availability via /proc/cpuinfo on `x86_64` Linux; `not_applicable`
-/// off `x86_64`, `unknown` without a probe.
 fn detect_cpu_baseline() -> &'static str {
     if cfg!(target_arch = "x86_64") {
         if cfg!(target_os = "linux") {
@@ -203,7 +177,7 @@ fn detect_cpu_baseline() -> &'static str {
                 None => UNKNOWN,
             }
         } else if cfg!(target_os = "macos") {
-            // TS parity: every Intel Mac that runs a supported macOS has
+            // Every Intel Mac that runs a supported macOS has
             // AVX2; the distinct value keeps the inference visible.
             CPU_AVX2_ASSUMED
         } else {
@@ -214,8 +188,6 @@ fn detect_cpu_baseline() -> &'static str {
     }
 }
 
-/// The kernel release (TS `os.release()`: `uname -r` on Linux and macOS);
-/// `unknown` on Windows, where this build has no probe.
 fn detect_os_release() -> String {
     #[cfg(unix)]
     {
@@ -230,7 +202,6 @@ fn detect_os_release() -> String {
     }
 }
 
-/// macOS product version from SystemVersion.plist; `unknown` elsewhere.
 fn detect_os_product_version() -> String {
     if cfg!(target_os = "macos") {
         let Some(plist) =
@@ -252,8 +223,6 @@ fn detect_os_product_version() -> String {
     }
 }
 
-/// Up to `max_bytes` of a text file. Reads until EOF or the cap: procfs
-/// files answer one page per `read`, so a single read would truncate them.
 fn read_text_prefix(path: &str, max_bytes: usize) -> Option<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).ok()?;
@@ -336,7 +305,6 @@ mod tests {
         }
     }
 
-    /// The TS (Node) vocabulary the existing dashboards group by.
     #[test]
     fn platform_names_use_the_ts_vocabulary() {
         let os = os_family();

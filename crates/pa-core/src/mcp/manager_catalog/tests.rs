@@ -1,5 +1,3 @@
-//! The manager-catalog unit battery: the resolution order, the endpoint
-//! pinning, the paste install, and the demand-driven verification.
 use super::*;
 use crate::mcp::catalog_schema::{parse_plugins_catalog, McpServiceEntry};
 use crate::mcp::catalog_views::{fresh_mcp_login_allowed, is_pasteable_token_service};
@@ -11,7 +9,6 @@ use crate::mcp::McpServerConfig;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// The REAL shipped catalog payload projected to the v2 client contract.
 const REAL_PAYLOAD: &str = include_str!("../../../tests/fixtures/mcp/plugins-catalog.v2.json");
 
 fn real_catalog() -> crate::mcp::catalog_schema::PluginsCatalog {
@@ -63,8 +60,6 @@ fn no_user_servers() -> Box<dyn Fn() -> Option<HashMap<String, McpServerConfig>>
 
 fn manager_with_remote(agent_dir: PathBuf, remote: Vec<McpServiceEntry>) -> McpManager {
     McpManager::new(McpManagerOptions {
-        // File-backed store in the agent dir: credentials persist across
-        // manager instances like the product paths.
         auth_storage: crate::auth::AuthStorage::create(&agent_dir),
         get_user_servers: no_user_servers(),
         begin_login: None,
@@ -82,7 +77,6 @@ fn manager_with_remote(agent_dir: PathBuf, remote: Vec<McpServiceEntry>) -> McpM
     })
 }
 
-/// Resolution order, first wins per id: builtins > local > remote.
 #[test]
 fn resolution_order_builtins_local_remote() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -147,8 +141,6 @@ fn resolution_order_builtins_local_remote() {
     assert!(descriptors
         .iter()
         .any(|service| service.service_id == "remote-only"));
-    // The remote-only entry is never connectable through a user server
-    // shadow until the user owns the id.
     let remote_only = descriptors
         .iter()
         .find(|service| service.service_id == "remote-only")
@@ -156,8 +148,6 @@ fn resolution_order_builtins_local_remote() {
     assert!(fresh_mcp_login_allowed(remote_only));
 }
 
-/// Local sources cannot shadow a bundled id: a local `linear` entry is
-/// refused at load time with a visible diagnostic (TS loader parity).
 #[test]
 fn local_sources_cannot_shadow_builtins() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -200,8 +190,6 @@ fn local_sources_cannot_shadow_builtins() {
     );
 }
 
-/// ENDPOINT PINNING: an installed connection keeps its approved record endpoint
-/// even when the catalog URL changes afterwards.
 #[test]
 fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -221,7 +209,6 @@ fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
         ))
         .map_err(|_| ())
         .unwrap();
-    // A verified past handshake: store the OAuth grant bound to endpoint A.
     {
         let mut record = store.get("pinned-service").cloned().unwrap();
         record.status = RecordStatus::Connected;
@@ -275,8 +262,6 @@ fn installed_connections_are_endpoint_pinned_across_catalog_url_changes() {
     assert!(pinned.connected);
 }
 
-/// A vanished source keeps a durable pin built from the record: the
-/// connection stays manageable and is NEVER one-click connectable.
 #[test]
 fn vanished_sources_pin_from_the_record_and_stay_manageable() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -313,8 +298,6 @@ fn vanished_sources_pin_from_the_record_and_stay_manageable() {
     assert!(!is_pasteable_token_service(pinned));
 }
 
-/// The pinned-definition hint needs PROOF: a record whose service is missing from a VALIDATED
-/// remote snapshot is genuinely gone,.
 #[test]
 fn pinned_hint_shows_when_a_snapshot_proves_the_service_gone() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -350,8 +333,6 @@ fn pinned_hint_shows_when_a_snapshot_proves_the_service_gone() {
     );
 }
 
-/// Without a validated snapshot a pinned record CANNOT prove its source is unavailable — TS never
-/// claims absence it cannot prove — so the card stays silent.
 #[test]
 fn pinned_hint_stays_silent_without_a_snapshot() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -391,8 +372,6 @@ fn pinned_hint_stays_silent_without_a_snapshot() {
     assert!(!view.connectable, "a pin is never one-click connectable");
 }
 
-/// A snapshot that still defines the service is not a pin at all: the
-/// record resolves against the catalog and no hint renders.
 #[test]
 fn pinned_hint_stays_hidden_when_the_snapshot_defines_the_service() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -427,8 +406,6 @@ fn pinned_hint_stays_hidden_when_the_snapshot_defines_the_service() {
     );
 }
 
-/// A fake probe: records the (url, token) pairs it verified in a shared
-/// log the test asserts over.
 struct FakeProbe {
     log: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     tool_count: usize,
@@ -518,8 +495,6 @@ async fn paste_flow_installs_a_bearer_token_service_end_to_end() {
         probed,
         vec![(endpoint.to_string(), "ghp_pasted-token-value".to_string())]
     );
-    // The post-install view reads the auth store (blocking): the daemon
-    // wraps the read in spawn_blocking; the test does the same.
     let (views, roster, credential) = {
         let manager = std::sync::Arc::clone(&manager);
         tokio::task::spawn_blocking(move || {
@@ -592,8 +567,6 @@ async fn paste_flow_installs_a_bearer_token_service_end_to_end() {
     }
 }
 
-/// The GitHub alias pair from the REAL payload resolves to exactly ONE credential, and the derived
-/// prompt label reads "GitHub personal access token".
 #[test]
 fn real_github_entry_is_pasteable_with_one_aliased_credential() {
     let catalog = real_catalog();
@@ -620,8 +593,6 @@ fn real_github_entry_is_pasteable_with_one_aliased_credential() {
     );
 }
 
-/// The full real catalog flows through the manager: 68 descriptors
-/// resolve (builtins first, discovery rows connected-first).
 #[test]
 fn the_real_catalog_resolves_through_the_manager() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -640,10 +611,6 @@ fn the_real_catalog_resolves_through_the_manager() {
     );
 }
 
-/// The `/mcp` view's api-key credential rows: the catalog entry renders
-/// with its honest configured state from the shared auth store (the
-/// `serper` slot the websearch runtime reads), and only a stored API key
-/// marks it configured.
 #[test]
 fn api_key_credential_views_read_the_shared_store() {
     let agent_dir = tempfile::tempdir().expect("tempdir");
@@ -675,7 +642,6 @@ fn api_key_credential_views_read_the_shared_store() {
         ],
         "the api-key credential catalog serves the web-search entries"
     );
-    // A stored API key at the slot marks the row configured.
     {
         let storage = manager.auth_storage_handle();
         let mut auth = futures::executor::block_on(storage.lock());
@@ -696,7 +662,6 @@ fn api_key_credential_views_read_the_shared_store() {
             .configured,
         "a stored API key marks the credential configured"
     );
-    // A non-API-key value at the slot never reads configured.
     {
         let storage = manager.auth_storage_handle();
         let mut auth = futures::executor::block_on(storage.lock());
@@ -749,8 +714,6 @@ fn api_key_credential_views_see_a_cross_instance_write_after_the_reload() {
             .configured,
         "the fresh store holds no key"
     );
-    // The interactive client's `/mcp` key flow stores through its OWN
-    // storage instance (a different process writing the same auth.json).
     {
         let mut client_side = crate::auth::AuthStorage::create(agent_dir.path());
         client_side.set(
@@ -761,7 +724,6 @@ fn api_key_credential_views_see_a_cross_instance_write_after_the_reload() {
             },
         );
     }
-    // Without the reload the manager's cached copy stays stale.
     assert!(
         !manager
             .api_key_credential_views()
@@ -770,7 +732,6 @@ fn api_key_credential_views_see_a_cross_instance_write_after_the_reload() {
             .configured,
         "the cached copy does not see the other instance's write"
     );
-    // The view open's reload picks the stored key up.
     manager.reload_auth_storage().expect("the reload applies");
     assert!(
         manager

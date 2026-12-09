@@ -1,19 +1,11 @@
-//! The attach surface: the telemetry attach guard and the chunked-snapshot
-//! attach stream (begin/chunk/end) against live TS goldens.
-
 use super::*;
 
-/// A telemetry-disabled client may not attach to a telemetry-enabled
-/// worker (TS error text); attaching to a disabled worker stays allowed.
 #[test]
 fn telemetry_disabled_attach_guard_matches_ts_error() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // Clear `.cargo/config.toml`'s `DO_NOT_TRACK=1` so this test explicitly
-    // exercises a telemetry-enabled daemon refusing `telemetryDisabled: true`
-    // attach (debug builds never contact the analytics endpoint).
     let _daemon = spawn_daemon_with_env(
         &socket,
         &agent_dir,
@@ -100,8 +92,6 @@ fn telemetry_disabled_attach_guard_matches_ts_error() {
         "disabled attach to disabled worker failed: {attached2}"
     );
 
-    // A session whose worker is gone wakes on a telemetry-disabled attach with the
-    // client's opt-out, so the attach that woke it is admitted.
     let durable_id2 = created2["data"]["sessionId"]
         .as_str()
         .expect("durable session id in create 2 response")
@@ -137,12 +127,6 @@ fn telemetry_disabled_attach_guard_matches_ts_error() {
     );
 }
 
-/// Provider-free lifecycle verification for `T-0297` (#3516):
-/// 1. Under `PI_OFFLINE=1`, plain `create` (no wire flag) and `create(telemetryDisabled: false)`
-///    both persist `telemetryDisabled: true` on the worker descriptor, in `createCommand.telemetryDisabled`,
-///    and in roster snapshots, and admit `attach(telemetryDisabled: true)`.
-/// 2. Under settings-only opt-out (`settings.json` `telemetry.enabled = false`, no env opt-out),
-///    plain `create` keeps `telemetryDisabled` absent (dynamic) and the attach guard stays fail-closed.
 #[test]
 fn env_enforced_create_retains_telemetry_disabled_and_keeps_settings_only_dynamic() {
     let dir1 = tempfile::TempDir::new().expect("temp dir 1");
@@ -286,9 +270,6 @@ fn env_enforced_create_retains_telemetry_disabled_and_keeps_settings_only_dynami
     );
 }
 
-/// Chunked snapshot streaming on the attach path (live TS goldens in
-/// `tests/goldens/chunked-attach-live-ts.json`): begin/chunk/end records
-/// whose reassembly equals the full snapshot legacy clients receive.
 #[test]
 fn chunked_snapshot_attach_streams_begin_chunk_end() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -300,8 +281,6 @@ fn chunked_snapshot_attach_streams_begin_chunk_end() {
         serde_json::from_str(include_str!("../goldens/chunked-attach-live-ts.json"))
             .expect("golden fixture");
 
-    // A scripted turn whose answer is large enough to split the transcript
-    // into several chunks under the 512 KiB budget.
     let script_path = dir.path().join("script.json");
     std::fs::write(
         &script_path,
@@ -331,8 +310,6 @@ fn chunked_snapshot_attach_streams_begin_chunk_end() {
         .expect("session id in create response")
         .to_string();
 
-    // A plain (capability-less) client attaches first so the turn's events
-    // stream; its result is also the no-capability echo golden.
     client.send_command(
         "a0",
         &serde_json::json!({ "type": "attach", "activeSessionId": session_id }),
@@ -354,7 +331,6 @@ fn chunked_snapshot_attach_streams_begin_chunk_end() {
     );
     let (prompt_ack, mut turn_lines) = client.read_response_and_lines("p1");
     assert_eq!(prompt_ack["success"], true, "prompt failed");
-    // The turn_end event may precede the prompt reply (TS order).
     let _ = client.take_session_event(&mut turn_lines, "turn_end");
 
     let caps = serde_json::json!([
@@ -449,8 +425,6 @@ fn chunked_snapshot_attach_streams_begin_chunk_end() {
     );
     assert_eq!(begin["activeSessionId"], serde_json::json!(session_id));
 
-    // Snapshot id: <activeSessionId>-<generation>-<sequence> from the event
-    // cursor, shared by the response descriptor and every record.
     let cursor = &end["lastEventCursor"];
     assert_eq!(
         snapshot_id,
@@ -465,8 +439,6 @@ fn chunked_snapshot_attach_streams_begin_chunk_end() {
         assert_eq!(record["snapshotId"], serde_json::json!(snapshot_id));
     }
 
-    // Chunks: sequential indices, each record within the byte budget
-    // (a single oversized message travels alone).
     let golden_chunk_keys: Vec<String> = golden["chunk"]["keys"]
         .as_array()
         .expect("golden chunk keys")

@@ -1,20 +1,11 @@
-//! E2e for the agents-view thinking-level roster push: a
-//! `thinking_level_change` must reach the roster surfaces immediately, in
-//! the same turn-free window the TS worker covers
-//! (`ROSTER_SESSION_EVENT_TRIGGERS` includes `thinking_level_changed`).
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -61,9 +52,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -77,8 +65,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     }
 }
 
-/// A roster subscriber that keeps every `roster_update` push: the push
-/// and the command response race, and either order is valid.
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -118,7 +104,6 @@ impl Client {
         }
     }
 
-    /// None on the read timeout: the quiet-window assertions poll with it.
     fn try_read_line(&mut self) -> Option<Value> {
         let mut line = String::new();
         self.reader
@@ -172,8 +157,6 @@ impl Client {
         if let Some(index) = self.roster_updates.iter().position(&accept) {
             return self.roster_updates.remove(index);
         }
-        // Poll (not block in read_line): the deadline assertion is the
-        // repro's failure message, so it must fire inside this loop.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(
@@ -191,9 +174,6 @@ impl Client {
         }
     }
 
-    /// Drain until the socket stays quiet for the window: the create's
-    /// `SessionCreated` re-registration refresh is a benign idempotent
-    /// push that can land any time after the create.
     fn drain_roster_pushes(&mut self, quiet: Duration) {
         self.roster_updates.clear();
         let mut last_line = Instant::now();
@@ -240,9 +220,6 @@ fn setup(name: &str) -> Harness {
     let agent_dir = dir.path().join("agent");
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
-    // `mock-1` reasons without a thinkingLevelMap (off..high); `mock-2`
-    // does not reason at all, so a switch to it clamps the level to `off`.
-    // No prompt ever runs.
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -329,7 +306,6 @@ impl Harness {
     }
 }
 
-/// A model switch that clamps the level flushes the roster too.
 #[test]
 fn thinking_level_changes_reach_the_roster_push() {
     let mut harness = setup("thinking-roster");

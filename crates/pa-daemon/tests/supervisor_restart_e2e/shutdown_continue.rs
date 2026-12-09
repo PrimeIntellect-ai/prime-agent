@@ -1,9 +1,5 @@
-//! Graceful daemon shutdown regressions: an interrupted turn continues after
-//! the restart, a lost shutdown verdict never archives the session, and a
-//! revived user-parked queue stays parked.
 use super::*;
 
-/// The first tool's delay outlasts the shutdown or abort that lands mid-turn.
 fn busy_turn() -> Value {
     json!({
         "text": "busy-turn",
@@ -14,8 +10,6 @@ fn busy_turn() -> Value {
     })
 }
 
-/// Boot a supervisor in `dir`, create one scripted session, and prompt it:
-/// (daemon, client, session id, session file).
 fn boot_with_prompted_session(dir: &Path) -> (Daemon, Client, String, String) {
     let sessions_dir = dir.join("agent").join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
@@ -101,15 +95,11 @@ fn shut_down(client: &mut Client, daemon: &mut Daemon) {
 fn graceful_shutdown_continues_the_aborted_turn_after_restart() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (mut daemon, mut client, _session, session_file) = boot_with_prompted_session(dir.path());
-    // The shutdown lands during call-1, so call-2 never starts and the turn
-    // ends aborted, not completed.
     wait_for_assistant_row(&session_file);
     shut_down(&mut client, &mut daemon);
 
     let mut daemon = spawn_supervisor(&dir.path().join("daemon.sock"), &dir.path().join("agent"));
     wait_socket_ready(&dir.path().join("daemon.sock"));
-    // The revived worker runs the continuation prompt: a second user row
-    // followed by an assistant reply that was not aborted.
     wait_for("the interrupted turn never continued", || {
         let rows = rows(&session_file);
         let Some(continuation) = rows
@@ -129,8 +119,6 @@ fn graceful_shutdown_continues_the_aborted_turn_after_restart() {
     shut_down(&mut client, &mut daemon);
 }
 
-/// The daemon-wide shutdown persists the resumable stop tombstone, so a
-/// boot that finishes the stop after the verdict was lost keeps the session.
 #[test]
 fn a_lost_shutdown_verdict_never_archives_the_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -138,8 +126,6 @@ fn a_lost_shutdown_verdict_never_archives_the_session() {
     let (mut daemon, mut client, session, session_file) = boot_with_prompted_session(dir.path());
     wait_for_busy_journal_evidence(&agent_dir, &socket, &session);
 
-    // SIGSTOP freezes the worker: the routed shutdown is never answered and
-    // no verdict is written.
     let worker_pid = child_pids_of(daemon.child.id())[0];
     freeze(worker_pid);
     let worker_pid = worker_pid.to_string();
@@ -154,8 +140,6 @@ fn a_lost_shutdown_verdict_never_archives_the_session() {
             .is_some_and(|descriptor| descriptor["stopRequestedAt"].is_string())
     });
 
-    // Both processes die inside the stop pass; the worker's SIGKILL writes
-    // no verdict.
     daemon.child.kill().expect("kill supervisor");
     daemon.child.wait().expect("reap supervisor");
     Command::new("kill")
@@ -163,7 +147,6 @@ fn a_lost_shutdown_verdict_never_archives_the_session() {
         .status()
         .expect("kill -9 the worker");
 
-    // The next boot finishes the tombstoned stop (the descriptor goes away).
     let mut daemon = spawn_supervisor(&socket, &agent_dir);
     wait_socket_ready(&socket);
     wait_for("the tombstoned stop never finished", || {
@@ -177,9 +160,6 @@ fn a_lost_shutdown_verdict_never_archives_the_session() {
     shut_down(&mut client, &mut daemon);
 }
 
-/// A crash after a user abort revives the session from the abort-settle
-/// journal row; its restored queue keeps the suspension instead of running
-/// the parked prompt.
 #[test]
 fn a_revived_user_parked_queue_stays_parked() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -202,8 +182,6 @@ fn a_revived_user_parked_queue_stays_parked() {
     });
     let parked_rows = message_rows(&session_file);
 
-    // kill -9 the supervisor first (a live one would settle the journal on
-    // the worker's death), then the worker: the abort-settle row remains.
     let worker_pid = child_pids_of(daemon.child.id())[0].to_string();
     daemon.child.kill().expect("kill supervisor");
     daemon.child.wait().expect("reap supervisor");
@@ -239,9 +217,6 @@ fn a_revived_user_parked_queue_stays_parked() {
     shut_down(&mut client, &mut daemon);
 }
 
-/// SIGSTOP the worker and wait until every one of its threads is parked:
-/// `kill` returns once the stop is queued, and a runtime thread still running
-/// serves the next command before it stops.
 fn freeze(pid: u32) {
     let status = Command::new("kill")
         .arg("-STOP")
@@ -256,7 +231,6 @@ fn freeze(pid: u32) {
     }
 }
 
-/// Whether every `/proc/<pid>/task/<tid>/stat` reads `T` (stopped).
 fn all_threads_stopped(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;

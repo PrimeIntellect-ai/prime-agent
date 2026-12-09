@@ -1,8 +1,3 @@
-//! OAuth discovery for MCP servers: RFC 9728 protected-resource metadata before the
-//! origin-level authorization-server fallback, RFC 8414/OIDC metadata, dynamic client
-//! registration, PKCE, and token exchange. Every request goes through the [`OAuthHttp`]
-//! seam; validation errors carry the TS wording.
-
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -10,12 +5,9 @@ use url::Url;
 
 use super::oauth_http::{OAuthHttp, OAuthHttpMethod, OAuthHttpRequest};
 
-/// The MCP endpoint's label in validation errors.
 const ENDPOINT_LABEL: &str = "MCP endpoint";
-/// Bearer-token expiry head start: a token never dies mid-request.
 pub(crate) const TOKEN_EXPIRY_BUFFER_MS: i64 = 5 * 60 * 1000;
 
-/// An absolute HTTPS URL without credentials or a fragment.
 pub(crate) fn validated_https_url(value: &str, name: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|_| anyhow!("{name} must be an absolute HTTPS URL"))?;
     if url.scheme() != "https"
@@ -28,8 +20,6 @@ pub(crate) fn validated_https_url(value: &str, name: &str) -> Result<Url> {
     Ok(url)
 }
 
-/// The RFC 9728 resource indicator for an MCP endpoint: the origin when the
-/// path is the root and no query is present, else origin+path+query.
 pub(crate) fn canonical_resource(url: &Url) -> String {
     if url.path() == "/" && url.query().is_none() {
         return url.origin().ascii_serialization();
@@ -43,10 +33,8 @@ pub(crate) fn canonical_resource(url: &Url) -> String {
     resource
 }
 
-/// RFC 8414 + pathful OIDC metadata candidates for one issuer.
 fn authorization_server_metadata_urls(issuer: &Url) -> Vec<String> {
     if issuer.query().is_some() {
-        // The caller rejects query-carrying issuers before this runs.
         return Vec::new();
     }
     let path = if issuer.path() == "/" {
@@ -66,7 +54,6 @@ fn authorization_server_metadata_urls(issuer: &Url) -> Vec<String> {
     ]
 }
 
-/// Authorization-server metadata (RFC 8414 shape).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AuthServerMetadata {
     pub issuer: String,
@@ -76,7 +63,6 @@ pub(crate) struct AuthServerMetadata {
     pub scopes_supported: Option<Vec<String>>,
 }
 
-/// Validate one metadata document against its issuer.
 fn authorization_server_metadata(
     value: &serde_json::Value,
     issuer: &str,
@@ -89,9 +75,7 @@ fn authorization_server_metadata(
         bail!("Authorization server metadata for {issuer} is missing its issuer");
     };
     if require_exact_issuer {
-        // One trailing slash is the only tolerated difference: some servers advertise
-        // `https://host/` and publish `"issuer": "https://host"` (both forms fetch the
-        // same metadata URL). Origin, path, and query still match exactly.
+        // One trailing slash is the only tolerated difference: some servers advertise `https://host/` and publish `"issuer": "https://host"`.
         if metadata_issuer.strip_suffix('/').unwrap_or(metadata_issuer)
             != issuer.strip_suffix('/').unwrap_or(issuer)
         {
@@ -145,7 +129,6 @@ fn authorization_server_metadata(
     })
 }
 
-/// A JSON metadata document: 200 with an `application/json` body.
 fn json_metadata(
     response: &super::oauth_http::OAuthHttpResponse,
     url: &str,
@@ -160,8 +143,6 @@ fn json_metadata(
         .map_err(|_| anyhow!("GET {url} did not return application/json"))
 }
 
-/// Discover the authorization-server metadata for an issuer, trying both
-/// candidate locations (404 continues to the next).
 async fn discover_authorization_server(
     http: &dyn OAuthHttp,
     issuer: &str,
@@ -202,30 +183,20 @@ async fn discover_authorization_server(
     )
 }
 
-/// Protected-resource metadata (RFC 9728 shape; schema-validated,
-/// servers non-empty by policy).
 #[derive(Debug, Clone)]
 pub(crate) struct ProtectedResourceMetadata {
-    /// The DECLARED resource audience, sent as the `resource` parameter
-    /// (never the endpoint's own canonical string).
     pub resource: String,
     pub authorization_servers: Vec<String>,
-    /// SEP-835: the default scope source when the config has no scopes.
     pub scopes_supported: Option<Vec<String>>,
 }
 
-/// How the resource declared by protected-resource metadata associates with
-/// the configured endpoint (the TS `AudienceMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudienceMode {
-    /// Component-equal to the configured endpoint (origin, path, query).
     Exact,
-    /// The endpoint's bare HTTPS origin.
     Origin,
 }
 
 impl AudienceMode {
-    /// The TS storage shape ("exact" | "origin").
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             AudienceMode::Exact => "exact",
@@ -234,18 +205,12 @@ impl AudienceMode {
     }
 }
 
-/// Narrow audience policy (the TS `resourceAudienceMode`): the resource
-/// declared by protected-resource metadata must be the exact configured
-/// endpoint or the endpoint's exact HTTPS origin — component-compared,
-/// never a string prefix. Anything else fails closed.
 fn resource_audience_mode(endpoint: &Url, declared: &str) -> Result<AudienceMode> {
     let resource = validated_https_url(declared, "Protected-resource resource")?;
     let same_origin = resource.origin() == endpoint.origin();
     if same_origin && resource.path() == endpoint.path() && resource.query() == endpoint.query() {
         return Ok(AudienceMode::Exact);
     }
-    // The TS check also allows an empty pathname; a parsed `Url` always
-    // normalizes the root path to "/".
     let origin_level = same_origin
         && (resource.path() == "/" || resource.path().is_empty())
         && resource.query().is_none();
@@ -302,7 +267,6 @@ fn resource_metadata(
     })
 }
 
-/// The RFC 9728 well-known location for one resource.
 fn resource_metadata_url(resource: &Url) -> String {
     let path = if resource.path() == "/" {
         String::new()
@@ -320,8 +284,6 @@ fn resource_metadata_url(resource: &Url) -> String {
     url
 }
 
-/// The `resource_metadata` pointer in a `WWW-Authenticate` header, with the
-/// quoted-pair escapes removed.
 fn header_resource_metadata(value: Option<&str>) -> Option<String> {
     static POINTER: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
     let pointer = POINTER.get_or_init(|| {
@@ -345,24 +307,14 @@ fn header_resource_metadata(value: Option<&str>) -> Option<String> {
     Some(out)
 }
 
-/// What discovery resolved for one MCP endpoint.
 pub(crate) struct Discovery {
     pub metadata: AuthServerMetadata,
-    /// RFC 9728 metadata when present; the source of default scopes
-    /// (SEP-835).
     pub protected_resource: Option<ProtectedResourceMetadata>,
-    /// The RFC 9728 resource audience declared by the protected resource,
-    /// sent as the `resource` parameter when the login is PRM-based.
     pub resource: Option<String>,
-    /// The RFC 8414/OIDC issuer a PRM-based login selected.
     pub issuer: Option<String>,
-    /// How the declared resource associates with the configured endpoint;
-    /// present exactly when `protected_resource` is.
     pub audience_mode: Option<AudienceMode>,
 }
 
-/// Discover RFC 9728 protected-resource metadata before the origin-level
-/// authorization-server fallback.
 pub(crate) async fn discover(http: &dyn OAuthHttp, url: &str) -> Result<Discovery> {
     let resource_url = validated_https_url(url, ENDPOINT_LABEL)?;
     let protected = try_protected_resource_metadata(http, &resource_url).await?;
@@ -393,14 +345,10 @@ pub(crate) async fn discover(http: &dyn OAuthHttp, url: &str) -> Result<Discover
 
 type ProtectedDiscovery = Option<ProtectedResourceMetadata>;
 
-/// Probe protected-resource metadata:`resource_metadata` pointer first, then the RFC well-known
-/// location. `None` when the server serves no RFC 9728 metadata.
 async fn try_protected_resource_metadata(
     http: &dyn OAuthHttp,
     resource_url: &Url,
 ) -> Result<ProtectedDiscovery> {
-    // This probe deliberately has no Authorization header; it must never leak an existing token. A
-    // failing probe is not an error.
     let probe = OAuthHttpRequest {
         method: OAuthHttpMethod::Get,
         url: resource_url.to_string(),
@@ -429,7 +377,6 @@ async fn try_protected_resource_metadata(
     Ok(Some(metadata))
 }
 
-/// RFC 7591 dynamic client registration.
 pub(crate) async fn register_client(
     http: &dyn OAuthHttp,
     registration_endpoint: &str,
@@ -467,7 +414,6 @@ pub(crate) async fn register_client(
     }
 }
 
-/// A token endpoint response: the fields the flow persists.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TokenResponse {
     pub access_token: String,
@@ -475,7 +421,6 @@ pub(crate) struct TokenResponse {
     pub expires_in: Option<i64>,
 }
 
-/// POST one token grant; the response is validated the way the TS flow does.
 pub(crate) async fn exchange_token(
     http: &dyn OAuthHttp,
     token_endpoint: &str,
@@ -529,7 +474,6 @@ pub(crate) async fn exchange_token(
     })
 }
 
-/// URL-safe random bytes (the TS `btoa`-style encoding, padding stripped).
 fn base64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -540,21 +484,16 @@ fn random_bytes(len: usize) -> Vec<u8> {
     bytes
 }
 
-/// A PKCE pair: the verifier is the token-exchange secret, the challenge
-/// travels in the authorization URL.
 pub(crate) fn generate_pkce() -> (String, String) {
     let verifier = base64url(&random_bytes(32));
     let challenge = base64url(Sha256::digest(verifier.as_bytes()).as_slice());
     (verifier, challenge)
 }
 
-/// A random, URL-safe CSRF `state`, independent of the PKCE verifier.
 pub(crate) fn random_state() -> String {
     base64url(&random_bytes(32))
 }
 
-/// The pasted authorization input: a full redirect URL, a query string, or
-/// a bare code. A `state` that disagrees with the login's own is an error.
 pub(crate) fn parse_redirect_input(input: &str, expected_state: &str) -> Result<(String, String)> {
     let value = input.trim();
     let (code, state) = if let Ok(url) = Url::parse(value) {
@@ -763,7 +702,6 @@ mod tests {
     #[test]
     fn protected_resource_metadata_audience_policy() {
         let endpoint = Url::parse("https://mcp.example/mcp").unwrap();
-        // A cross-origin declared resource fails closed.
         let error = resource_metadata(
             &serde_json::json!({
                 "resource": "https://other/mcp",
@@ -778,7 +716,6 @@ mod tests {
             "Protected-resource metadata resource does not match the configured endpoint \
              https://mcp.example/mcp or its origin"
         );
-        // A same-origin resource with a different path fails closed too.
         let error = resource_metadata(
             &serde_json::json!({
                 "resource": "https://mcp.example/other",
@@ -803,8 +740,6 @@ mod tests {
             error,
             "Protected-resource metadata has no authorization_servers"
         );
-        // The Vercel shape: a root endpoint whose declared resource keeps
-        // the trailing slash — component-equal, not string-equal.
         let root = Url::parse("https://mcp.example").unwrap();
         let metadata = resource_metadata(
             &serde_json::json!({
@@ -825,8 +760,6 @@ mod tests {
             resource_audience_mode(&root, "https://mcp.example/").unwrap(),
             AudienceMode::Exact
         );
-        // The Notion/Slack shape: an origin-level declared resource serves
-        // a pathful endpoint.
         assert_eq!(
             resource_audience_mode(&endpoint, "https://mcp.example").unwrap(),
             AudienceMode::Origin

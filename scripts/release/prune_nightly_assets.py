@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""Prune old versioned beta assets from the rolling GitHub ``nightly`` release.
-
-GitHub enforces a hard limit of 1,000 assets per release. Each nightly beta
-refresh uploads ~13 uniquely named versioned assets that ``gh release upload
---clobber`` never removes. Running this helper before uploading keeps the
-rolling release bounded and self-heals releases already near or at the cap.
-
-Retention policy:
-  * Never delete unversioned channel files (``beta.json``, ``manifest.json``,
-    ``SHA256SUMS``, ``install*.sh``, etc.).
-  * Parse versioned beta asset filenames (``prime-agent-<X.Y.Z-beta.N>...`` and
-    ``sbom-spdx-<X.Y.Z-beta.N>...``) and order versions by semantic version
-    tuple ``(major, minor, patch, beta_num)``.
-  * Keep the union of ``{current_beta_json_version, target_release_version}``
-    (for whichever are provided) plus the top ``keep_versions`` (default 3)
-    newest beta versions.
-  * Delete every versioned beta asset whose version is not in that keep set.
-"""
 
 from __future__ import annotations
 
@@ -31,9 +13,6 @@ from typing import Any, Callable, Iterable
 
 BETA_VERSION_RE = re.compile(r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)-beta\.(?P<beta>\d+)$")
 
-# Matches versioned beta release artifacts only. Unversioned channel files
-# (beta.json, manifest.json, SHA256SUMS, install*.sh, unversioned debug/sbom
-# files) and stable release artifacts never match.
 VERSIONED_BETA_ASSET_RE = re.compile(
     r"^(?:prime-agent|sbom-spdx)-"
     r"(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)-beta\.(?P<beta>\d+)"
@@ -165,7 +144,6 @@ def plan_prune(
         else:
             delete_pairs.append((version, asset["name"], asset["id"], asset))
 
-    # Delete oldest versions first for deterministic output and safest partial progress.
     delete_pairs.sort(key=lambda item: (item[0], item[1], item[2]))
     delete_assets = [item[3] for item in delete_pairs]
 

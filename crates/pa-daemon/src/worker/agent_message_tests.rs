@@ -41,8 +41,6 @@ fn queue_texts(core: &Mutex<SessionCore>, lane: Lane) -> Vec<String> {
     .collect()
 }
 
-/// Receipt shape: id, source, target, sender echo, delivered status + timestamp,
-/// and the rendered prompt on the steering lane.
 #[tokio::test]
 async fn deliver_message_answers_the_ts_receipt_shape() {
     let worker = created_worker().await;
@@ -99,8 +97,6 @@ async fn deliver_message_answers_the_ts_receipt_shape() {
     assert!(queue_texts(&worker.core, Lane::FollowUp).is_empty());
 }
 
-/// The row's content is the rendered prompt; the details carry the identity the
-/// collapsed card reads, and the marker still targets `agent_messages_clear`/`pause`.
 #[tokio::test]
 async fn deliver_message_carries_the_agent_message_custom_row() {
     let worker = created_worker().await;
@@ -115,8 +111,6 @@ async fn deliver_message_carries_the_agent_message_custom_row() {
                     "sessionId": "source-file",
                     "sessionName": "research-lane",
                     "runtimeKind": "subagent",
-                    // The child label derives from this parent edge,
-                    // never from the runtime kind alone.
                     "parentActiveSessionId": "target-session",
                 },
             }),
@@ -137,7 +131,6 @@ async fn deliver_message_carries_the_agent_message_custom_row() {
             item.preview.clone(),
         )
     };
-    // The queue strip serves the TS labeled preview.
     assert_eq!(
         preview.as_deref(),
         Some("Agent message received: the research is done")
@@ -157,13 +150,10 @@ async fn deliver_message_carries_the_agent_message_custom_row() {
         custom["details"]["target"]["activeSessionId"],
         "target-session"
     );
-    // The turn still runs on the rendered prompt, and the marker the
-    // clear/pause arms read is untouched.
     assert_eq!(message, prompt);
     assert_eq!(agent_message.as_deref(), Some("the research is done"));
 }
 
-/// An explicit `follow_up` delivery queues behind current work instead of steering.
 #[tokio::test]
 async fn deliver_message_follow_up_lane_and_subagent_sender() {
     let worker = created_worker().await;
@@ -177,8 +167,6 @@ async fn deliver_message_follow_up_lane_and_subagent_sender() {
                     "activeSessionId": "source-session",
                     "sessionName": "source-agent",
                     "runtimeKind": "subagent",
-                    // The child label derives from this parent edge,
-                    // never from the runtime kind alone.
                     "parentActiveSessionId": "target-session",
                 },
                 "deliveryMode": "follow_up",
@@ -196,7 +184,6 @@ async fn deliver_message_follow_up_lane_and_subagent_sender() {
     assert!(queue_texts(&worker.core, Lane::Steering).is_empty());
 }
 
-/// A busy session reports `queued` with `queuedAt` (`queueIfBusy`).
 #[tokio::test]
 async fn deliver_message_while_busy_queues() {
     let worker = created_worker().await;
@@ -221,8 +208,6 @@ async fn deliver_message_while_busy_queues() {
     );
 }
 
-/// Agent-message deliveries admit as background work: later user input jumps
-/// them, FIFO behind earlier user input, on both lanes.
 #[tokio::test]
 async fn user_input_jumps_parked_agent_message_deliveries() {
     for (command, delivery_mode, lane) in [
@@ -271,7 +256,6 @@ async fn user_input_jumps_parked_agent_message_deliveries() {
     }
 }
 
-/// The pending-capacity guard fails with the TS error string.
 #[tokio::test]
 async fn deliver_message_respects_the_pending_capacity() {
     let worker = created_worker().await;
@@ -311,8 +295,6 @@ async fn deliver_message_respects_the_pending_capacity() {
     );
 }
 
-/// TS `createAttachResult` key order: the slim response carries the messages
-/// exactly once; the non-slim duplicate is byte-identical to the copy.
 #[tokio::test]
 async fn attach_response_wire_bytes_keep_the_ts_key_order() {
     let worker = created_worker().await;
@@ -431,19 +413,16 @@ async fn attach_response_wire_bytes_keep_the_ts_key_order() {
     }
 }
 
-/// `clear_queue` bounces each dropped agent-message row to its sender over
-/// the supervisor `send_message` route; the cleared user prompt sends
-/// nothing (unix: the link endpoint is an `AF_UNIX` socket).
 #[cfg(unix)]
 #[tokio::test]
 async fn clear_queue_bounces_dropped_agent_messages_to_their_senders() {
-    assert_clear_queue_bounces(/*restore_queue*/ false).await;
+    assert_clear_queue_bounces(false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn clear_queue_bounces_recovered_agent_messages_to_their_senders() {
-    assert_clear_queue_bounces(/*restore_queue*/ true).await;
+    assert_clear_queue_bounces(true).await;
 }
 
 #[cfg(unix)]
@@ -465,8 +444,6 @@ async fn assert_clear_queue_bounces(restore_queue: bool) {
         script: Some(json!({ "responses": ["ack"] })),
     };
     let worker = Arc::new(Worker::new(config, None));
-    // Production opens the recovery sink in serve(); direct-dispatch fixtures
-    // must install it before admission so checkpoints persist synchronously.
     *worker.recovery.lock().unwrap() =
         Some(WorkerRecoveryJournal::open(&worker.config.recovery_journal_path).unwrap());
     let created = worker
@@ -476,7 +453,6 @@ async fn assert_clear_queue_bounces(restore_queue: bool) {
         )
         .await;
     assert!(created.success, "create failed: {created:?}");
-    // Busy parks both rows in their lanes.
     worker.core.lock().unwrap().busy = true;
     let delivered = worker
         .dispatch(
@@ -497,17 +473,11 @@ async fn assert_clear_queue_bounces(restore_queue: bool) {
         .await;
     assert!(queued.success, "follow_up failed: {queued:?}");
     if restore_queue {
-        // Reopen the persisted journal as a respawn would: the marker must
-        // survive alongside the custom row for clear/pause/status handling.
-        // A respawn acquires ownership after the old worker releases it.
-        // Dropping the sink releases the journal lock; the durable admissions
-        // above have already completed their synchronous checkpoint writes.
         drop(worker.recovery.lock().unwrap().take());
         let journal = WorkerRecoveryJournal::open(&worker.config.recovery_journal_path).unwrap();
         let (steering, follow_up, _) = restore_queue_snapshot(&journal, "target-session");
         assert_eq!(steering.len(), 1, "agent row checkpoint must be durable");
         assert_eq!(follow_up.len(), 1, "prompt checkpoint must be durable");
-        // The replacement worker owns the reopened sink for clear's checkpoint.
         *worker.recovery.lock().unwrap() = Some(journal);
         let mut core = worker.core.lock().unwrap();
         core.steering = steering;
@@ -530,8 +500,6 @@ async fn assert_clear_queue_bounces(restore_queue: bool) {
         json!(["plain queued prompt"]),
         "the response shape is unchanged: {data}"
     );
-    // Exactly one bounce leaves for the agent row's sender; the cleared
-    // user prompt sends nothing.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let sends = loop {
         let recorded: Vec<Value> = sends

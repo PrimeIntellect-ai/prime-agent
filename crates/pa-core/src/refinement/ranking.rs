@@ -1,6 +1,3 @@
-//! Harness relevance ranking and prompt rendering (query terms, scoring,
-//! digest formatting).
-
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
@@ -11,7 +8,6 @@ use super::{
     DEFAULT_OVERVIEW_REFINEMENT_LIMIT, REFINEMENT_KINDS,
 };
 
-/// Term -> weight, built from task signal (goal, recent messages).
 pub type HarnessQueryTerms = HashMap<String, f64>;
 
 fn is_cjk(char: char) -> bool {
@@ -33,9 +29,6 @@ fn is_cjk(char: char) -> bool {
         | 0x323b0..=0x3347f)
 }
 
-/// Tokenize text into lowercase query terms: word runs of letters/digits/marks
-/// (>= 4 chars), CJK runs as overlapping bigrams.
-///
 /// # Panics
 ///
 /// The `next().unwrap()` cannot fire: the run is checked non-empty first.
@@ -70,7 +63,6 @@ pub fn harness_query_terms(text: &str) -> Vec<String> {
         }
     }
     flush_run(&mut run, &mut terms);
-    // Distinct terms, order preserved.
     let mut seen: Vec<String> = Vec::new();
     terms.retain(|term| {
         if seen.contains(term) {
@@ -101,9 +93,6 @@ fn push_segment(segment: &str, is_cjk_segment: bool, terms: &mut Vec<String>) {
     }
 }
 
-/// Inverse document frequency per query term over the entries being ranked:
-/// `ln(1 + documents / matches)` — rare distinctive terms outrank ubiquitous
-/// ones; terms matching no entry are absent (they cannot score anything).
 #[must_use]
 pub fn harness_query_term_idf(
     entries: &[HarnessEntry],
@@ -136,10 +125,6 @@ pub fn harness_query_term_idf(
     idf
 }
 
-/// Score one entry against query terms: weighted per-term overlap across
-/// title/content/identifier fields (coverage weighted, not repetition),
-/// each term discounted by its document frequency in the ranked corpus
-/// (`idf`; a missing map weights every term at 1).
 #[must_use]
 pub fn score_harness_entry_for_query(
     entry: &HarnessEntry,
@@ -189,8 +174,6 @@ pub struct HarnessStatePromptOptions {
     pub query_terms: Option<HarnessQueryTerms>,
 }
 
-/// Render the harness state as the model-facing digest block. Strings must
-/// stay byte-identical with the TS formatter.
 #[must_use]
 pub fn format_harness_state_for_prompt(
     state: &HarnessState,
@@ -240,9 +223,6 @@ pub fn format_harness_state_for_prompt(
             .get(&kind_for(kind))
             .cloned()
             .unwrap_or_default();
-        // The ranked corpus is the kind's own entries: they compete for the
-        // same top-k slots, so document frequency discounts terms ubiquitous
-        // within the kind rather than across unrelated kinds.
         let mut entries: Vec<HarnessEntry> = entries.into_values().collect();
         let ranked_idf = match query_terms.as_ref() {
             Some(terms) if !terms.is_empty() => Some(harness_query_term_idf(&entries, terms)),
@@ -369,13 +349,8 @@ pub fn format_harness_state_for_prompt(
     lines.join("\n").trim().to_string()
 }
 
-/// Bump when the fingerprinted material or its canonical serialization
-/// changes, so fingerprints minted under different versions never compare
-/// equal.
 pub const HARNESS_DIGEST_FINGERPRINT_VERSION: u32 = 1;
 
-/// The render flags the digest actually reads: the relevance query terms
-/// are excluded — the digest stays frozen per delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HarnessDigestRenderFlags {
     pub include_ipython_examples: bool,
@@ -400,18 +375,11 @@ fn refinement_kind_name(kind: RefinementKind) -> &'static str {
     }
 }
 
-/// Stable fingerprint of the harness material a digest renders (TS
-/// `harnessDigestFingerprint`): equal states produce equal fingerprints,
-/// so cold boundaries skip re-delivery with a state comparison instead of
-/// a rendered-text comparison that query-term relevance keeps invalidating.
 #[must_use]
 pub fn harness_digest_fingerprint(
     state: &HarnessState,
     render_flags: HarnessDigestRenderFlags,
 ) -> String {
-    // The section key is the renderer's grouping: an entry moved between
-    // sections renders differently and must invalidate the digest, even
-    // when its `kind` field disagrees with its section.
     let mut entries: Vec<(&'static str, &HarnessEntry)> = state
         .entries
         .iter()
@@ -438,8 +406,6 @@ pub fn harness_digest_fingerprint(
         material.insert("path".to_string(), serde_json::json!(entry.path));
         material.insert("version".to_string(), serde_json::json!(entry.version));
         material.insert("content".to_string(), serde_json::json!(entry.content));
-        // Only skills render the kernel call contract, so another kind can
-        // change these fields without changing a single digest byte.
         if entry.kind == RefinementKind::Skill {
             material.insert(
                 "reference".to_string(),
@@ -452,8 +418,6 @@ pub fn harness_digest_fingerprint(
         }
         serde_json::Value::Object(material)
     };
-    // Refinements keep their stored order: the formatter renders the newest
-    // tail, so an order-only change renders differently.
     let refinement_material = state
         .refinements
         .iter()
@@ -466,8 +430,6 @@ pub fn harness_digest_fingerprint(
             serde_json::Value::Object(material)
         })
         .collect::<Vec<_>>();
-    // The shell call-contract renders only when IPython examples are
-    // absent: fingerprint only the flags the render reads.
     let effective_shell_examples = if render_flags.include_ipython_examples {
         false
     } else {
@@ -538,10 +500,9 @@ mod tests {
         let terms = harness_query_terms("fix the worktree? then 修复登录问题");
         assert!(terms.contains(&"worktree".to_string()));
         assert!(terms.contains(&"then".to_string()));
-        // CJK bigrams overlap so 登录 matches entries mentioning 登录故障.
         assert!(terms.contains(&"修复".to_string()));
         assert!(terms.contains(&"登录".to_string()));
-        assert!(!terms.contains(&"fix".to_string())); // short runs drop
+        assert!(!terms.contains(&"fix".to_string()));
         let dupes = harness_query_terms("alpha alpha alpha");
         assert_eq!(dupes.iter().filter(|t| *t == "alpha").count(), 1);
     }
@@ -583,7 +544,6 @@ mod tests {
         };
         let mut terms = HarnessQueryTerms::new();
         terms.insert("web".to_string(), 1.0);
-        // web matches title + content + identifier: 3 fields -> 1.0*(1+1.0) = 2.
         let score = score_harness_entry_for_query(&entry, &terms, None);
         assert!((score - 2.0).abs() < 1e-9);
         terms.insert("absent".to_string(), 1.0);
@@ -600,24 +560,18 @@ mod tests {
         let common0 = make_entry("common0", "Session notes", "session text", "general");
         let common1 = make_entry("common1", "Session notes", "session text", "general");
         let rare = make_entry("rare", "Quantum note", "quantum text", "general");
-        // "session" matches 2 of 3 entries, "quantum" 1 of 3, "missing" none.
         let corpus = [common0.clone(), common1.clone(), rare.clone()];
         let idf = harness_query_term_idf(&corpus, &terms);
         assert_eq!(idf.len(), 2);
         let documents: f64 = 3.0;
         assert!((idf["session"] - (1.0 + documents / 2.0).ln()).abs() < 1e-9);
         assert!((idf["quantum"] - (1.0 + documents / 1.0).ln()).abs() < 1e-9);
-        // The discount scales the weighted overlap: "quantum" covers 2 fields of 1 entry.
         let rare_score = score_harness_entry_for_query(&rare, &terms, Some(&idf));
         assert!((rare_score - (1.0 + documents / 1.0).ln() * 1.5).abs() < 1e-9);
-        // A term in every entry still weighs ln(2); degenerate corpora stay
-        // inert, and empty terms or corpora score nothing.
         let solo_idf = harness_query_term_idf(std::slice::from_ref(&rare), &terms);
         assert!((solo_idf["quantum"] - 2.0_f64.ln()).abs() < 1e-9);
         assert!(harness_query_term_idf(&[], &terms).is_empty());
         assert!(harness_query_term_idf(&corpus, &HarnessQueryTerms::new()).is_empty());
-        // A rare distinctive term outranks a common-term-dense entry in the
-        // rendered window, regardless of updated_at recency.
         let mut state = empty_harness_state();
         for entry in [common0, common1, rare] {
             state
@@ -643,9 +597,6 @@ mod tests {
 
     #[test]
     fn factory_digest_line_renders_with_the_run_watch_stop_hint() {
-        // TS shape: the factory line renders only when entries exist and
-        // IPython examples are on (the await forms follow the accepted
-        // review fix for the coroutine-object pitfall).
         let mut state = empty_harness_state();
         let mut factory = make_entry("sweep", "PR review sweep", "Sweep review.", "review");
         factory.kind = RefinementKind::Factory;
@@ -667,7 +618,6 @@ mod tests {
             "factory: 1 (state-machine workflow specs; run one with `await rlm.factory.run('<id>')`; watch with `await rlm.factory.status(run_id)`, stop with `await rlm.factory.stop(run_id)`, resume a paused run with `await rlm.factory.resume(run_id)`)"
         ));
         assert!(rendered.contains("- [global:sweep] PR review sweep (review, v1): Sweep review."));
-        // Without IPython examples the hint line stays a plain count.
         let plain = format_harness_state_for_prompt(
             &state,
             &HarnessStatePromptOptions {
@@ -678,7 +628,6 @@ mod tests {
             },
         );
         assert!(plain.contains("\nfactory: 1\n"));
-        // An empty factory section renders no invoke hint.
         let empty = empty_harness_state();
         let rendered_empty = format_harness_state_for_prompt(
             &empty,
@@ -691,10 +640,6 @@ mod tests {
         );
         assert!(rendered_empty.contains("\nfactory: 0\n"));
         assert!(!rendered_empty.contains("rlm.factory.run"));
-        // Fingerprint stability: a factory entry participates like any
-        // other kind; its content change re-fingerprints (arguments render
-        // only for skills, so an arguments-only change stays inert, exactly
-        // like the TS fingerprint material).
         let flags = HarnessDigestRenderFlags {
             include_ipython_examples: true,
             include_shell_examples: false,
@@ -734,8 +679,6 @@ mod tests {
             include_refine_examples: false,
         };
         let baseline = harness_digest_fingerprint(&state, flags);
-        // Kind iteration order is normalized away, as is the invisible
-        // metadata/source/timestamps bookkeeping.
         let mut reordered = empty_harness_state();
         let entry = state.entries[&RefinementKind::Memory]["alpha"].clone();
         reordered
@@ -750,7 +693,6 @@ mod tests {
             .unwrap()
             .insert("zeta".to_string(), entry);
         assert_eq!(harness_digest_fingerprint(&reordered, flags), baseline);
-        // A content change re-fingerprints (the digest would differ).
         let mut changed = state.clone();
         changed
             .entries
@@ -761,16 +703,12 @@ mod tests {
             .content
             .push_str(" more");
         assert_ne!(harness_digest_fingerprint(&changed, flags), baseline);
-        // The shell flag cannot change the digest while IPython examples
-        // take precedence: it is normalized out of the material.
         let shell_on = HarnessDigestRenderFlags {
             include_ipython_examples: true,
             include_shell_examples: true,
             include_refine_examples: false,
         };
         assert_eq!(harness_digest_fingerprint(&state, shell_on), baseline);
-        // Without IPython examples the shell contract renders, so the flag
-        // participates; so does the refine flag while IPython is on.
         let shell_only = HarnessDigestRenderFlags {
             include_ipython_examples: false,
             include_shell_examples: true,
@@ -818,8 +756,6 @@ mod tests {
             include_refine_examples: true,
         };
         let baseline = harness_digest_fingerprint(&state, flags);
-        // The skill's call contract participates; the same fields on a
-        // memory entry never render, so they stay out of the material.
         let mut contract_changed = state.clone();
         contract_changed
             .entries
@@ -842,15 +778,10 @@ mod tests {
                 "m".to_string(),
                 make_entry("m", "M", "memory content", "general"),
             );
-        // A new memory entry changes the digest, so the fingerprint moves.
         assert_ne!(harness_digest_fingerprint(&memory_touched, flags), baseline);
-        // Refinements keep their stored order: a reorder renders a
-        // different newest tail and must not reuse the fingerprint.
         let mut reordered = state.clone();
         reordered.refinements.reverse();
         assert_ne!(harness_digest_fingerprint(&reordered, flags), baseline);
-        // The material keys `kind` by the printed SECTION: an entry moved
-        // between sections renders differently and must invalidate.
         let mut moved = state.clone();
         let moved_skill = moved
             .entries

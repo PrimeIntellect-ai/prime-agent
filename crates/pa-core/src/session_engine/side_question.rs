@@ -1,8 +1,3 @@
-//! Side questions: a side thread cloned from the main conversation that answers without
-//! interrupting the main work. Each run clones the live main conversation into a fresh loop
-//! (KV-cacheable prefix preserved); earlier side turns replay after the clone, tools are
-//! blocked (`before_tool_call`), a turn cap is the backstop; results never enter history.
-
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -21,8 +16,6 @@ use super::provider_retry::{
     provider_stream_failure_status, ProviderRetryDelay, ProviderRetryPolicy,
 };
 
-/// Sink receiving partial side-question answers while the run streams.
-/// Returning `false` requests the run to abort.
 pub type SideQuestionSink = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 const SIDE_QUESTION_INSTRUCTION: &str = "The user asked this via `/btw` — a temporary side thread cloned from the main conversation to answer a question without interrupting the main work. Tools (including `python_repl`) are deactivated in this side thread and return an error if called; answer using only the conversation context above. The user may send follow-up side questions. Nothing here is added to the main session, so don't start or plan main-session work from this thread.";
@@ -30,11 +23,8 @@ const SIDE_QUESTION_INSTRUCTION: &str = "The user asked this via `/btw` — a te
 const SIDE_QUESTION_TOOL_BLOCKED: &str =
     "Tools are deactivated in this side thread. Answer from the conversation context.";
 
-/// Backstop for a model that keeps calling deactivated tools instead of answering.
 const SIDE_QUESTION_MAX_TURNS: u32 = 3;
 
-/// Prompt sent to the side loop: the question wrapped in a side-question tag,
-/// with the side-thread instruction prepended on the first turn.
 #[must_use]
 pub fn side_question_prompt(question: &str, is_first_turn: bool) -> String {
     let body = if is_first_turn {
@@ -45,7 +35,6 @@ pub fn side_question_prompt(question: &str, is_first_turn: bool) -> String {
     format!("<side_question>\n{body}\n</side_question>")
 }
 
-/// One completed side-question exchange, replayed into a follow-up run.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SideQuestionTurn {
     pub question: String,
@@ -64,7 +53,6 @@ pub struct SideQuestionResult {
     pub status: SideQuestionStatus,
     pub answer: String,
     pub error_message: Option<String>,
-    /// The run's model calls summed (every turn and retry, whatever the outcome).
     pub usage: Option<ModelUsage>,
 }
 
@@ -88,7 +76,6 @@ impl SideQuestionResult {
     }
 }
 
-/// Text of an assistant message (text blocks joined).
 fn assistant_text(message: &AssistantMessage) -> String {
     message
         .content
@@ -100,15 +87,6 @@ fn assistant_text(message: &AssistantMessage) -> String {
         .collect()
 }
 
-/// Run one side question against a clone of the parent conversation.
-///
-/// The side calls run on `stream_fn` (TS `unwrapSemanticEdgeStreamFn`: the
-/// parent's pre-semantic fn, so a side call carries no request id and its
-/// ledger stays untouched). The run streams partial answers to `sink`
-/// (returning `false` aborts the run), honors `signal` for external
-/// aborts, and retries provider failures per `retry_policy`. It never
-/// mutates the parent agent or its history.
-///
 /// # Panics
 ///
 /// Panics if the usage tally mutex is poisoned.
@@ -129,8 +107,6 @@ pub async fn run_side_question(
         );
     }
 
-    // Each turn re-clones the live main conversation, so follow-ups always see
-    // the newest main-thread context; earlier side turns replay after it.
     let mut messages = parent_state.messages.clone();
     for (index, turn) in previous_turns.iter().enumerate() {
         messages.push(pa_agent::types::AgentMessage::Standard(Message::User(
@@ -162,8 +138,6 @@ pub async fn run_side_question(
             },
         )));
     }
-    // A turn-capped run can end on tool results, so its outcome lives in the
-    // assistant turns it appended rather than in its last message.
     let cloned_message_count = messages.len();
 
     let turn_count = Arc::new(AtomicU32::new(0));
@@ -201,16 +175,11 @@ pub async fn run_side_question(
         stream_fn: Some(stream_fn),
         before_tool_call: Some(before_tool_call),
         should_stop_after_turn: Some(should_stop_after_turn),
-        // TS `side-question.ts`: the side call keeps the parent's identity so it reads the main
-        // conversation's prompt cache, and rides SSE so it never takes the session's Codex
-        // socket or its continuation.
         session_id: parent.session_id().map(str::to_string),
         transport: Some(pa_agent::types::Transport::Sse),
         ..Default::default()
     }));
 
-    // Streaming events carry one partial turn at a time, so they only fill in
-    // text as it arrives; the answer of the whole run is derived at the end.
     let (update_tx, update_rx) = std::sync::mpsc::channel::<String>();
     let update_tx = Arc::new(update_tx);
     let billed = Arc::new(std::sync::Mutex::new(pa_types::ai::Usage::default()));
@@ -224,7 +193,6 @@ pub async fn run_side_question(
                     message: pa_agent::types::AgentMessage::Standard(Message::Assistant(assistant)),
                 } = &event
                 {
-                    // The session-file usage shape: both types serialize the TS `Usage`.
                     if let Ok(usage) = serde_json::to_value(&assistant.usage)
                         .and_then(serde_json::from_value::<pa_types::ai::Usage>)
                     {
@@ -273,9 +241,6 @@ pub async fn run_side_question(
     result
 }
 
-/// The retrying completion cycle: prompt (first attempt), then drop the failed
-/// assistant turn and continue, with the shared provider retry policy (standalone side
-/// runs bypass the session auto-retry loop, so retry here).
 #[allow(clippy::too_many_arguments)]
 async fn run_attempts(
     side_agent: &Arc<Agent>,
@@ -343,7 +308,6 @@ async fn run_attempts(
         let ProviderRetryDelay::Wait { delay_ms } = delay else {
             break Ok(Some(message));
         };
-        // A cancel that raced the failure is an abort, not a provider failure.
         if race_with_abort(
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)),
             signal,
@@ -368,8 +332,6 @@ async fn run_attempts(
             .unwrap_or_else(|| "Side question produced no assistant message".to_string());
         return SideQuestionResult::failed(answer, error);
     }
-    // A run that ends on a tool turn was answered in an earlier turn; a
-    // textless final turn without tool calls is a genuinely empty answer.
     let final_answer = if message
         .content
         .iter()
@@ -398,9 +360,6 @@ enum AttemptOutcome {
     Aborted,
 }
 
-/// One attempt: prompt (or recover by dropping the failed assistant turn and
-/// continuing), stream partial answers into `sink` while the run settles,
-/// and stop early on an external abort or a cancelled sink.
 #[allow(clippy::too_many_arguments)]
 async fn run_attempt(
     side_agent: &Arc<Agent>,
@@ -416,7 +375,6 @@ async fn run_attempt(
         let side_agent = Arc::clone(side_agent);
         tokio::spawn(async move {
             let admitted: anyhow::Result<()> = if prompted {
-                // Session-loop recovery: drop the failed assistant turn and re-run.
                 let state = side_agent.state().await;
                 let mut messages = state.messages;
                 messages.pop();
@@ -460,13 +418,10 @@ async fn run_attempt(
     }
     match result {
         Ok(Ok(message)) => AttemptOutcome::Finished(Box::new(message)),
-        // The attempt task only errors when the prompt was rejected; the
-        // outcome then lives in the agent's error state.
         Ok(Err(_)) | Err(_) => AttemptOutcome::Finished(Box::new(None)),
     }
 }
 
-/// The assistant messages the side run appended after the cloned prefix.
 async fn assistant_turns_after(
     side_agent: &Arc<Agent>,
     cloned_message_count: usize,
@@ -517,7 +472,6 @@ mod tests {
         }
     }
 
-    /// A parent agent with one completed main-thread exchange.
     fn parent_agent(provider: &Arc<ScriptedProvider>) -> Arc<Agent> {
         parent_agent_with_tools(provider, Vec::new())
     }
@@ -626,8 +580,6 @@ mod tests {
         assert_eq!(result.answer, "the side answer");
         assert_eq!(result.error_message, None);
 
-        // The side loop saw the cloned main conversation plus the wrapped
-        // question (instruction on the first turn).
         let context = context_text(&provider);
         assert!(context.contains("main thread context"));
         assert!(context.contains("main thread reply"));
@@ -635,7 +587,6 @@ mod tests {
         assert!(context.contains("deactivated in this side thread"));
         assert!(context.contains("what is the answer?"));
 
-        // Side results never touch the parent history.
         assert_eq!(parent.state().await.messages.len(), 2);
     }
 
@@ -703,8 +654,6 @@ mod tests {
         assert_eq!(result.status, SideQuestionStatus::Complete);
         assert_eq!(result.answer, "follow-up answer");
 
-        // The replayed turn carries the instruction; the new question does not
-        // (it is not the first turn anymore).
         let context = context_text(&provider);
         assert!(context.contains("first question"));
         assert!(context.contains("first answer"));
@@ -736,9 +685,6 @@ mod tests {
         let parent = parent_agent(&provider);
         let sink: SideQuestionSink = Arc::new(|_| true);
         let result = run(&parent, "fail me", &[], &AbortSignal::never(), &sink).await;
-        // Two stream failures retry (transient); the third attempt exhausts
-        // the scripted provider, which the loop records as an agent lifecycle
-        // failure (never retried) and the run fails with.
         assert_eq!(result.status, SideQuestionStatus::Error);
         assert_eq!(provider.calls().len(), 3);
         assert!(result
@@ -775,7 +721,6 @@ mod tests {
         let parent = parent_agent(&provider);
         let controller = AbortController::new();
         let signal = controller.signal();
-        // The first partial answer cancels the run.
         let sink: SideQuestionSink = Arc::new(str::is_empty);
         let result = run(&parent, "cancel me", &[], &signal, &sink).await;
         assert_eq!(result.status, SideQuestionStatus::Cancelled);
@@ -800,7 +745,6 @@ mod tests {
             &sink,
         )
         .await;
-        // The backstop stops the run at the turn cap; no tool ever executed.
         assert_eq!(provider.calls().len(), 3);
         assert!(!executed.load(Ordering::SeqCst));
         assert_eq!(result.status, SideQuestionStatus::Complete);

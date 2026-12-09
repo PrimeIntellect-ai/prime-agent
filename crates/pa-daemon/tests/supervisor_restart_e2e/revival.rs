@@ -1,13 +1,5 @@
-//! The revival-fixture regressions: the parked/stopped/given-up/fresh
-//! busy-evidence shapes.
 use super::*;
 
-/// One captured-shape revival fixture: a durable session file, a dead
-/// worker's descriptor, and the worker's recovery journal — the on-disk
-/// state a supervisor boots into. The shapes mirror the captured
-/// artifacts: descriptor `daemon-workers/<socket-key>/<workerId>.json`,
-/// journal `<workerId>.recovery.jsonl`, and a session file with an
-/// explicit `session_state` row.
 struct RevivalFixture {
     worker_id: String,
     session_file: PathBuf,
@@ -37,8 +29,6 @@ fn write_revival_fixture(
     session.rewrite().expect("session file");
     let session_bytes = std::fs::read(&session_file).expect("session bytes");
 
-    // A script the relaunched create would drive; the gate must park the
-    // worker instead of reviving it.
     let script = dir.join(format!("{worker_id}-script.json"));
     std::fs::write(
         &script,
@@ -106,10 +96,6 @@ fn boot_and_observe(agent_dir: &Path, socket: &Path) -> (Daemon, PathBuf, String
     wait_socket_ready(socket);
     let log_path = pa_daemon::paths::daemon_log_path(socket, agent_dir);
     let boot_before = pa_daemon::util::now_iso();
-    // The adoption pass runs concurrently with the accept loop; give it a
-    // bounded window to reach every descriptor before the assertions read
-    // the log. A boot that revives never writes the line and falls
-    // through — the park assertions carry the failure.
     let deadline = Instant::now() + Duration::from_secs(5);
     while !std::fs::read_to_string(&log_path)
         .unwrap_or_default()
@@ -168,8 +154,6 @@ fn plain_boot_parks_stale_busy_evidence() {
     );
 }
 
-/// Even FRESH busy evidence must not revive a session whose durable state
-/// is the stop lifecycle's `archived` belt (#2592).
 #[test]
 fn plain_boot_never_revives_a_stopped_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -214,8 +198,6 @@ fn plain_boot_never_revives_a_stopped_session() {
     );
 }
 
-/// The give-up verdict is durable: a descriptor the supervisor already
-/// gave up on never relaunches at a later boot.
 #[test]
 fn plain_boot_never_revives_a_given_up_worker() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -255,8 +237,6 @@ fn plain_boot_never_revives_a_given_up_worker() {
     );
 }
 
-/// The no-false-negative half of #2584's contract: fresh busy evidence,
-/// an active session, no give-up, no lease holder — still relaunches.
 #[test]
 fn plain_boot_still_revives_fresh_busy_evidence() {
     let dir = tempfile::TempDir::new().expect("temp dir");

@@ -1,10 +1,6 @@
-//! The rlm-children tests (the persisted max-depth scan, the settled-child release probe).
 use super::*;
 use pa_core::session_engine::rlm_host::persisted_rlm_max_depth;
 
-/// The reference reader the depth scan replaced, verbatim: the whole-file
-/// read plus a full `parse_session_entries` walk. The scan
-/// (`rlm_host::persisted_rlm_max_depth`) must match it on every class.
 fn persisted_rlm_max_depth_reference(path: Option<&str>) -> Option<u64> {
     let path = std::path::Path::new(path?);
     let content = std::fs::read_to_string(path).ok()?;
@@ -36,10 +32,6 @@ fn depth_override_row(id: &str, depth: &serde_json::Value) -> String {
     .to_string()
 }
 
-/// The depth scan matches the reference reader over every row class:
-/// absent, present (last/mid-file), a non-`u64` bound, malformed lines,
-/// the shape-loose row, the marker-text false-positive gate, CRLF,
-/// multi-byte content, invalid UTF-8, and the fallthroughs.
 #[test]
 fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
     let header = || {
@@ -63,8 +55,6 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
         })
         .to_string()
     };
-    // The shape-loose row: parses as a raw `Value` but would fail the
-    // typed `SessionEntry` reader (no `id`) — the scan must see it too.
     let shape_loose = || {
         json!({
             "type": "custom",
@@ -106,7 +96,6 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
             ]
             .join("\n"),
         ),
-        // A non-`u64` bound must not stop the scan: the older valid row wins.
         (
             "non_u64_bound_continues",
             [
@@ -162,15 +151,11 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
             ]
             .join("\n"),
         ),
-        // The escaped-marker classes (the union gate's `\u` arm): an
-        // escaped marker character is the reference's row after decoding
-        // (the scan honors it), and an escaped NON-marker stays rejected.
         (
             "escaped_customType_honored",
             [
                 header(),
                 message(),
-                // Raw (never re-serialized): `\u0073` decodes to `s`.
                 r#"{"type":"custom","id":"e1","timestamp":"2026-01-01T00:00:05.000Z","customType":"rlm_max_depth_\u0073tate","data":{"maxDepth":13}}"#
                     .to_string(),
             ]
@@ -181,7 +166,6 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
             [
                 header(),
                 message(),
-                // `\u0041` decodes to `A`: NOT the marker — both readers return `None`.
                 r#"{"type":"custom","id":"e2","timestamp":"2026-01-01T00:00:06.000Z","customType":"totally_other_\u0041type","data":{"maxDepth":13}}"#
                     .to_string(),
             ]
@@ -205,7 +189,6 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
             "depth class {name}"
         );
     }
-    // An invalid UTF-8 byte voids the override for both readers.
     {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("session.jsonl");
@@ -230,7 +213,6 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
             "invalid utf8 voids the override"
         );
     }
-    // Missing file and absent path: both readers keep the create-carried bound.
     assert_eq!(persisted_rlm_max_depth(None), None);
     assert_eq!(
         persisted_rlm_max_depth(None),
@@ -243,9 +225,6 @@ fn persisted_rlm_max_depth_scan_matches_reference_across_classes() {
     );
 }
 
-/// The settled-child kernel release policy (TS #2483): with no registered
-/// jobs the release probe fires; a jobs probe reporting this session's jobs
-/// defers it.
 #[test]
 fn release_settled_child_kernel_defers_to_scheduled_jobs_and_fires_the_release_probe() {
     let _faux = FAUX_TEST_LOCK
@@ -281,12 +260,6 @@ fn release_settled_child_kernel_defers_to_scheduled_jobs_and_fires_the_release_p
     assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// The whole-worker idle passivation gate accepts exactly when the
-/// kernel release would fire under the shared settled gates, plus the
-/// worker-only registry rule: a child record keeps the worker resident
-/// (a revival rebuilds only settled ledger rows; the passivation stop
-/// closes every row) while the kernel release still fires — releasing
-/// a kernel keeps the worker and its registry resident.
 #[test]
 fn can_passivate_worker_mirrors_the_release_gates_and_adds_the_registry_rule() {
     let _faux = FAUX_TEST_LOCK
@@ -356,10 +329,6 @@ fn can_passivate_worker_mirrors_the_release_gates_and_adds_the_registry_rule() {
         .registered_jobs_probe
         .lock()
         .expect("registered jobs probe lock") = None;
-    // A settled child record keeps the worker resident (a revival
-    // rebuilds only settled ledger rows; the passivation stop closes
-    // every row) while the kernel release still fires: the registry
-    // rule is whole-worker only.
     let children = engine.children.clone().expect("children registry");
     engine.runtime.block_on(async {
         children

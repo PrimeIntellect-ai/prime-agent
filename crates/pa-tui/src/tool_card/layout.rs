@@ -1,5 +1,3 @@
-//! Shared tool-card row traversal: painting retains rows; geometry only counts them.
-
 use ratatui::style::Style;
 
 use super::{eligible_images, image_rows, panel_header, panel_line, ToolCallCard, ToolResultView};
@@ -120,7 +118,6 @@ mod tests {
     use crate::theme::ColorMode;
 
     #[test]
-    // deliberate decomposed/non-NFC fixtures: the width engine must measure the raw sequences
     #[allow(clippy::unicode_not_nfc)]
     fn count_sink_skips_paint_and_matches_panel_geometry() {
         let theme = Theme::builtin("prime", ColorMode::TrueColor);

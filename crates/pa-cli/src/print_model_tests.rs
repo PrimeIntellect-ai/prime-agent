@@ -168,8 +168,6 @@ async fn print_model_unauthenticated_default_does_not_switch_to_another_gateway(
     assert!(select_model(&mut registry, &config, None).await.is_err());
 }
 
-/// One open session's active context: a message plus, when given, the
-/// session's saved model.
 fn session_context(model: Option<(&str, &str)>) -> SessionContext {
     SessionContext {
         messages: vec![AgentMessage::User(UserMessage {
@@ -309,16 +307,11 @@ async fn print_model_provider_flag_never_picks_live_prime_inference_model() {
         "seeded cache must populate live Prime Inference models"
     );
 
-    // (a) With `--provider anthropic` and no explicit/saved model, select_model
-    // resolves to the anthropic default, never a live Prime Inference model.
     config.provider = Some("anthropic".into());
     let scoped = select_model(&mut registry, &config, None).await.unwrap();
     assert_eq!(scoped.provider, "anthropic");
     assert_eq!(scoped.id, "claude-opus-4-7");
 
-    // (b) Without `--provider`, the live Prime Inference preference still wins
-    // when the compiled default (glm-5.3) is unserved, while skipping
-    // `claude-fable-*` even when it sorts first in the live catalog.
     config.provider = None;
     let expected_live = live
         .iter()

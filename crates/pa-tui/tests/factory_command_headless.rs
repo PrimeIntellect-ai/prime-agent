@@ -1,39 +1,13 @@
-//! Headless e2e for the `/factory` command (the factory's opt-in gate):
-//! the status arm reports the disabled default, `on`/`off` persist the
-//! gate through the settings seam (a stub seam: the write lands in
-//! memory; the persisted settings-file shape is covered by the pa-cli
-//! seam round-trip test), and a bad argument gets the usage error. The
-//! harness daemon advertises no `factory_activity` lane, so the dock
-//! mounts no factory group anywhere while it stays unadvertised (the
-//! opt-in contract's off surface). The lane-advertised battery below
-//! drives the off guard end to end, and the page battery opens the
-//! dock's factory group into the live page and pins the picker keys'
-//! repaint contract (the input loop paints every dispatched input — the
-//! moved selection lands on the arrow's own repaint, never waiting for
-//! the refresh poll).
 #![cfg(unix)]
-// Pedantic-gate exceptions (every other pedantic warning in this crate is
-// fixed in place; each exception carries its one-line justification):
-// - the casts: terminal-layout arithmetic narrows structurally bounded
-//   values (screen coordinates, byte counts, timestamps); guarded
-//   conversions would add panic paths the bounds guarantee away.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// - the render routes are flat tables (one arm per route); splitting them
-//   would add indirection without changing the flow.
 #![allow(clippy::too_many_lines)]
-// - widget state structs carry independent flag bits; a nested struct
-//   would add indirection without changing the shape.
 #![allow(clippy::struct_excessive_bools, clippy::fn_params_excessive_bools)]
-// - the futures are bounded by the surface's lifetime; boxing them would
-//   add an allocation to the steady-state loop.
 #![allow(clippy::large_futures)]
-// - the wrappers preserve a uniform Result-returning API surface; unwrap
-//   removals would ripple through the callers without changing behavior.
 #![allow(clippy::unnecessary_wraps)]
 
 mod support;
@@ -53,15 +27,8 @@ use support::{
 
 struct MockSupervisor {
     listener: UnixListener,
-    /// The hello's advertised capabilities (the default hello advertises
-    /// none, so the factory lane stays unadvertised).
     server_capabilities: Vec<String>,
-    /// The `factory_activity` graph reply the mock answers while the
-    /// lane is advertised: `None` answers every action with empty data.
     factory_graph: Option<Value>,
-    /// The daemon refusal the mock answers the `graph` action with
-    /// (`None` keeps the success path): the worker arm's exact wire
-    /// shape for a session whose kernel is not built.
     factory_graph_error: Option<String>,
 }
 
@@ -80,8 +47,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one connection: attach an empty session, then answer the
-    /// loop's requests.
     fn serve(self) {
         let MockSupervisor {
             listener,
@@ -91,8 +56,6 @@ impl MockSupervisor {
         } = self;
         let (stream, _) = listener.accept().expect("accept");
         let capabilities: Vec<&str> = server_capabilities.iter().map(String::as_str).collect();
-        // A page stop also stops the mock's session: the daemon's `session_closed` follows the
-        // stop's reply, and the closed session's graph lane answers a refusal from then on.
         let mut session_closed = false;
         let mut node_requests = 0;
         serve_connection(
@@ -256,9 +219,6 @@ impl MockSupervisor {
     }
 }
 
-/// A minimal settings seam for the harness: the factory gate reads and
-/// writes through a recording cell (the opt-in default is disabled), and
-/// every other getter returns its TS default with no-op writes.
 #[derive(Default)]
 struct RecordingSettings {
     factory_enabled: std::sync::Mutex<bool>,
@@ -418,9 +378,6 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     run_plan_config(Vec::new(), None, steps)
 }
 
-/// The harness entry with a configured mock daemon: the hello's
-/// advertised capabilities and the `factory_activity` graph reply (the
-/// `/factory off` lifecycle guard's lane).
 fn run_plan_config(
     server_capabilities: Vec<String>,
     factory_graph: Option<Value>,
@@ -429,8 +386,6 @@ fn run_plan_config(
     run_plan_config_with_graph_error(server_capabilities, factory_graph, None, steps)
 }
 
-/// The full mock configuration: the graph action can also answer a daemon
-/// refusal (the kernel-not-running wire shape) instead of a runs reply.
 fn run_plan_config_with_graph_error(
     server_capabilities: Vec<String>,
     factory_graph: Option<Value>,
@@ -457,8 +412,6 @@ fn run_plan_config_with_graph_error(
     outcome.frames
 }
 
-/// The frames wrap notes to the frame width, so an assertion reads the
-/// rendered text with the wraps collapsed.
 fn flat_text(frames: &[String]) -> String {
     frames
         .join("\n")
@@ -467,10 +420,6 @@ fn flat_text(frames: &[String]) -> String {
         .join(" ")
 }
 
-/// `/factory status` (and a bare `/factory`) report the disabled default,
-/// and the dock never mounts a factory group while the daemon's hello
-/// advertises no `factory_activity` lane: no `⚙` segment renders anywhere
-/// (the opt-in contract's off surface).
 #[test]
 fn factory_status_reports_the_disabled_default_without_a_factory_group() {
     let steps = vec![
@@ -494,9 +443,6 @@ fn factory_status_reports_the_disabled_default_without_a_factory_group() {
     );
 }
 
-/// `/factory on` persists the gate and the status arm reads the new state
-/// back; `/factory off` disables it again, and a bad argument keeps the
-/// usage error.
 #[test]
 fn factory_on_and_off_round_trip_the_gate_through_the_seam() {
     let steps = vec![
@@ -541,11 +487,6 @@ fn factory_on_and_off_round_trip_the_gate_through_the_seam() {
     );
 }
 
-/// One factory run row in the wire shape the kernel's graph lane sends
-/// (camelCase): the state a `running` row counts as live, a `done` row
-/// with `running` children in flight counts (the resident lifecycle —
-/// the dock's own liveness rule), and a terminal `done` row with none
-/// does not.
 fn factory_run_row(id: &str, state: &str, running_children: u64) -> Value {
     json!({
         "runId": id,
@@ -558,13 +499,6 @@ fn factory_run_row(id: &str, state: &str, running_children: u64) -> Value {
     })
 }
 
-/// `/factory off` refuses while the session's kernel reports live runs
-/// (the lifecycle guard, end to end through the daemon lane): the
-/// refusal names the live count, and the gate stays enabled — the runs
-/// keep their stop and visibility path (the page, `rlm.factory.stop`)
-/// until the user stops them. The live count reads the dock's own
-/// liveness rule: a `running` run and a `done` run with children still
-/// in flight both count; a fully terminal run never does.
 #[test]
 fn factory_off_refuses_while_runs_are_live() {
     let graph = json!({
@@ -600,9 +534,6 @@ fn factory_off_refuses_while_runs_are_live() {
     );
 }
 
-/// The complement: once no run is live (a fully terminal history), the
-/// off write proceeds — the guard refuses only while the kernel reports
-/// runs that still need their stop path.
 #[test]
 fn factory_off_proceeds_once_no_runs_are_live() {
     let graph = json!({
@@ -628,12 +559,6 @@ fn factory_off_proceeds_once_no_runs_are_live() {
     );
 }
 
-/// The same refusal on a client whose hello predates the gate: a client
-/// started while the factory was off keeps its unadvertised hello (the
-/// running connection never re-reads the advertisement), but `/factory
-/// on` opens the kernel gate immediately — runs started after the toggle
-/// are live in that same client, so the off guard must read the lane even
-/// without the advertisement and refuse while they run.
 #[test]
 fn factory_off_refuses_on_a_client_whose_hello_predates_the_gate() {
     let graph = json!({
@@ -645,7 +570,6 @@ fn factory_off_refuses_on_a_client_whose_hello_predates_the_gate() {
         HeadlessStep::Submit("/factory off".to_string()),
         HeadlessStep::WaitMs(400),
     ];
-    // The hello advertises nothing; the daemon still answers the lane.
     let frames = run_plan_config(Vec::new(), Some(graph), steps);
     let all = flat_text(&frames);
     assert!(
@@ -656,12 +580,6 @@ fn factory_off_refuses_on_a_client_whose_hello_predates_the_gate() {
     );
 }
 
-/// The None path never blocks the client whose hello predates the lane
-/// (the fail-open half of the unreadable-count rule): a daemon that
-/// cannot report runs — an older daemon answers the unknown command with
-/// a failure, a session without a kernel refuses — carries no live runs,
-/// so the write proceeds; only the lane-advertised client fails closed
-/// (the pin below).
 #[test]
 fn factory_off_proceeds_when_the_lane_cannot_report() {
     let steps = vec![
@@ -670,7 +588,6 @@ fn factory_off_proceeds_when_the_lane_cannot_report() {
         HeadlessStep::Submit("/factory off".to_string()),
         HeadlessStep::WaitMs(400),
     ];
-    // The mock answers every factory action with empty data: no runs list.
     let frames = run_plan_config(Vec::new(), None, steps);
     let all = flat_text(&frames);
     assert!(
@@ -683,10 +600,6 @@ fn factory_off_proceeds_when_the_lane_cannot_report() {
     );
 }
 
-/// The advertised lane fails closed on an unreadable count: a timed-out
-/// or malformed graph reply cannot prove zero live runs, so the off write
-/// refuses (an unknown liveness never opens the gate) and names the
-/// unreadable count; the gate stays enabled for the retry.
 #[test]
 fn factory_off_refuses_when_the_advertised_lane_cannot_count() {
     let steps = vec![
@@ -697,8 +610,6 @@ fn factory_off_refuses_when_the_advertised_lane_cannot_count() {
         HeadlessStep::Submit("/factory status".to_string()),
         HeadlessStep::WaitMs(200),
     ];
-    // The lane is advertised; the mock answers every factory action with
-    // empty data (a malformed reply the guard reads as an unreadable count).
     let frames = run_plan_config(vec!["factory_activity".to_string()], None, steps);
     let all = flat_text(&frames);
     assert!(
@@ -713,13 +624,6 @@ fn factory_off_refuses_when_the_advertised_lane_cannot_count() {
     );
 }
 
-/// The kernel-not-running class never fails closed: the lane never
-/// builds a kernel, and the kernel owns its run registry in memory, so a
-/// session without a kernel cannot host live runs — the count reads as a
-/// definitive zero even on the lane-advertised client (the refusal's
-/// "try again once it answers" would never resolve otherwise: the lane
-/// answers the same refusal until some other action boots the kernel,
-/// so the advertised client could never disable an idle factory).
 #[test]
 fn factory_off_proceeds_when_the_kernel_is_not_running() {
     let steps = vec![
@@ -730,8 +634,6 @@ fn factory_off_proceeds_when_the_kernel_is_not_running() {
         HeadlessStep::Submit("/factory status".to_string()),
         HeadlessStep::WaitMs(200),
     ];
-    // The lane is advertised; the mock answers the graph read with the
-    // worker arm's exact kernel-not-running refusal.
     let frames = run_plan_config_with_graph_error(
         vec!["factory_activity".to_string()],
         None,
@@ -857,10 +759,6 @@ fn factory_page_picker_keys_paint_the_moved_selection_on_the_key() {
             needle: "run: first-run".to_string(),
             timeout_ms: 5_000,
         },
-        // Down moves the selection onto the run's state row, and Esc
-        // closes the page on the very next input — no poll cycle can
-        // land between the two, so the moved frame below can only be
-        // the arrow's own repaint.
         HeadlessStep::Key(down()),
         HeadlessStep::Key(escape()),
         HeadlessStep::WaitMs(200),
@@ -962,9 +860,6 @@ fn a_paste_on_the_machines_page_stays_out_of_the_hidden_editor() {
     );
 }
 
-/// A session the daemon stops while its factory page is open leaves no stale run cards: the
-/// close clears the dock's run cache and the mounted run page with it (the machine page's
-/// all-session rows are not the closed session's cache; they stay).
 #[test]
 fn a_closed_session_clears_the_run_cards_and_the_run_page() {
     let graph = json!({ "runs": [factory_page_run("run-1", "only-run")] });
@@ -983,8 +878,6 @@ fn a_closed_session_clears_the_run_cards_and_the_run_page() {
             needle: "run: only-run".to_string(),
             timeout_ms: 5_000,
         },
-        // The first stop press arms the selected run, the second stops it; the mock's daemon
-        // then closes the session.
         HeadlessStep::Key(ctrl_x()),
         HeadlessStep::Key(ctrl_x()),
         HeadlessStep::WaitRender {

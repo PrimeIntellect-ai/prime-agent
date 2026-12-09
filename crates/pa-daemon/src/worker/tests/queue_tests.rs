@@ -1,4 +1,3 @@
-//! Queue lane priority, snapshot, and arming tests.
 use super::*;
 
 fn priority_test_item(message: &str, policy: TurnPolicy) -> QueuedItem {
@@ -86,7 +85,7 @@ fn queue_priority_interleaves_lanes_fifo_and_preserves_explicit_order() {
         session_snapshot(&core).follow_ups,
         ["human follow 1", "human follow 2", "machine follow 1"]
     );
-    core.steering.swap(0, 2); // explicit user reorder crosses priority boundary
+    core.steering.swap(0, 2);
     add(
         &mut core,
         Lane::Steering,
@@ -224,7 +223,7 @@ async fn waiting_rpc_prompt_overtakes_background_steer_and_settles() {
     assert!(pause.success, "pause failed: {pause:?}");
     {
         let mut core = worker.core.lock().unwrap();
-        core.busy = true; // a prompt admitted behind work is queue-visible
+        core.busy = true;
         let mut background = priority_test_item("machine steer", TurnPolicy::Injected);
         background.priority = QueuePriority::Background;
         enqueue_priority(&mut core.steering, background);
@@ -314,8 +313,6 @@ fn queue_snapshot_round_trips_through_the_recovery_journal() {
     std::fs::create_dir_all(&dir).unwrap();
     let journal_path = dir.join("recovery.jsonl");
     let mut journal = WorkerRecoveryJournal::open(&journal_path).unwrap();
-    // A parked heartbeat rides the journal with its full delivery row, so a
-    // respawned worker restores the heartbeat component, not a plain user row.
     let content = "[heartbeat: every 10m run#0]\n\nnudge the mission";
     let labeled_preview = format!(
         "{}: {content}",
@@ -357,7 +354,6 @@ fn queue_snapshot_round_trips_through_the_recovery_journal() {
             false,
         )
         .unwrap();
-    // A reopen (respawned worker) reads the latest snapshot per session.
     drop(journal);
     let reloaded = WorkerRecoveryJournal::open(&journal_path).unwrap();
     let (steering, follow_up, _) = restore_queue_snapshot(&reloaded, "session-a");
@@ -371,8 +367,6 @@ fn queue_snapshot_round_trips_through_the_recovery_journal() {
     assert_eq!(follow_up.len(), 1);
     assert_eq!(follow_up[0].message, "follow-me");
     assert_eq!(follow_up[0].priority, QueuePriority::Human);
-    // Compaction (triggered by an all-idle record) keeps the snapshot
-    // with its full rows.
     drop(reloaded);
     let mut compacting = WorkerRecoveryJournal::open(&journal_path).unwrap();
     compacting
@@ -386,7 +380,6 @@ fn queue_snapshot_round_trips_through_the_recovery_journal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A version-1 queue snapshot (pre-item text lanes a prior binary wrote).
 #[test]
 fn a_version_one_queue_snapshot_restores_as_plain_rows() {
     let dir = std::env::temp_dir().join(format!("pa-worker-{}", uuid::Uuid::new_v4()));
@@ -410,8 +403,6 @@ fn a_version_one_queue_snapshot_restores_as_plain_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Only the visible plain-user steering items arm; agent-message deliveries
-/// and injected custom rows never join, and an empty lane arms nothing.
 #[tokio::test]
 async fn forced_batch_arming_classifies_the_visible_plain_rows() {
     let worker = created_dispatch_worker().await;
@@ -488,8 +479,6 @@ async fn forced_batch_arming_classifies_the_visible_plain_rows() {
             "only the visible plain-user rows armed: {armed:?}"
         );
     }
-    // A lane with nothing armable arms nothing new — the armed state
-    // itself persists until a pump selection consumes or disarms it.
     worker.core.lock().unwrap().steering.clear();
     assert!(
         !worker.arm_forced_all_steering(),
@@ -505,9 +494,6 @@ async fn forced_batch_arming_classifies_the_visible_plain_rows() {
     }
 }
 
-/// The "all" steering mode co-delivers the whole parked run as ONE batch: the
-/// wake may move the delivery moment earlier (a steer ends a running cell's
-/// wait), but the batch rule itself is unchanged.
 #[test]
 fn steering_all_mode_co_delivers_the_whole_parked_run() {
     let mut core = SessionCore::test_core(None, "/tmp".to_string());

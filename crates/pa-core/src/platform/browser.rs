@@ -1,7 +1,3 @@
-//! Browser launch for OAuth login URLs: the platform opener (the TS
-//! login dialog's command table — darwin `open`, Windows
-//! `rundll32 url.dll,FileProtocolHandler`, otherwise `xdg-open`).
-
 use std::process::{Command, Stdio};
 
 #[cfg(target_os = "macos")]
@@ -16,8 +12,6 @@ fn opener(url: &str) -> (&'static str, Vec<String>) {
 
 #[cfg(windows)]
 fn opener(url: &str) -> (String, Vec<String>) {
-    // Absolute System32 path (the TS dialog resolves it from
-    // `SystemRoot`, defaulting to `C:\Windows`).
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let rundll32 = std::path::Path::new(&system_root)
         .join("System32")
@@ -28,9 +22,6 @@ fn opener(url: &str) -> (String, Vec<String>) {
     )
 }
 
-/// Open `url` in the user's browser. Fire-and-forget like the TS dialog:
-/// the caller also shows the URL itself, so a failed launch never fails
-/// the login.
 pub fn open_in_browser(url: &str) {
     let (program, args) = opener(url);
     let _ = Command::new(program)

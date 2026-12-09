@@ -1,7 +1,3 @@
-//! The inbox routing's queue tests: an arrival lands one short steering
-//! notice (the message in the durable store), busy-window arrivals
-//! coalesce into one queued row, a delivered row frees the next batch,
-//! and the periodic reminder repeats while the inbox stays unread.
 use super::queue::{refresh_inbox_wake_rows, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY};
 use super::*;
 use pa_core::session_engine::inbox::SessionInbox;
@@ -35,8 +31,6 @@ fn inbox_notice(class: &'static str, text: &str) -> pa_core::session_engine::inb
     }
 }
 
-/// One bash-done arrival with the meta the withdrawal matches (the
-/// command's pid and command disambiguate the completion).
 fn bash_done_notice(pid: u32, command: &str) -> pa_core::session_engine::inbox::InboxNotice {
     pa_core::session_engine::inbox::InboxNotice {
         class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
@@ -46,8 +40,6 @@ fn bash_done_notice(pid: u32, command: &str) -> pa_core::session_engine::inbox::
     }
 }
 
-/// One test's routing state: a journal-backed worker core plus a fresh
-/// inbox store (the session dir the worker's journal lives under).
 pub(super) type InboxRoutingState = (
     Arc<Worker>,
     Arc<SessionInbox>,
@@ -91,8 +83,6 @@ pub(super) fn steering_rows(worker: &Worker) -> Vec<(String, Option<String>, boo
         .collect()
 }
 
-/// An idle session's arrival: the message lands in the store, one
-/// invisible injected notice row queues on the steering lane.
 #[tokio::test]
 async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -133,11 +123,6 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
         Some(INBOX_ARRIVAL_QUEUE_KEY),
         "the notice row carries the coalescing key: {queue_key:?}"
     );
-    // THE CUSTOM TWIN: the notice rides as the inbox system's attributed
-    // custom row — never a plain user message — its content the
-    // model-visible notice text, byte-identical (the class the TUI renders
-    // as its own row). Whole-object equality against the builder: every
-    // field at once, no extra keys, the admission timestamp read back.
     let (_, expected_text) = super::inbox_router::notice_text(&arrivals.lock().unwrap(), 1);
     let row = custom_message
         .as_ref()
@@ -165,7 +150,6 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
     let (count, _, classes) = inbox.count();
     assert_eq!(count, 1);
     assert_eq!(classes[pa_types::inbox_notice::INBOX_CLASS_BASH_DONE], 1);
-    // The arrival is journal busy evidence.
     assert!(
         WorkerRecoveryJournal::read_interrupted(&worker.config.recovery_journal_path),
         "the notice admission is live work"
@@ -173,8 +157,6 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// Busy-window arrivals coalesce: while a notice row stays queued, a
-/// later arrival replaces it with one row covering the whole batch.
 #[tokio::test]
 async fn busy_window_arrivals_coalesce_into_one_queued_row() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -230,8 +212,6 @@ async fn busy_window_arrivals_coalesce_into_one_queued_row() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A delivered notice row frees the batch: the next arrival starts a
-/// fresh one instead of growing the old window.
 #[tokio::test]
 async fn a_delivered_row_starts_a_fresh_batch() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -247,7 +227,6 @@ async fn a_delivered_row_starts_a_fresh_batch() {
         || false,
         None,
     );
-    // The delivery: the turn runner pops the row off the lane.
     let delivered = worker.core.lock().unwrap().steering.pop_front();
     assert!(delivered.is_some());
     let _ = admit_inbox_notice(
@@ -278,14 +257,10 @@ async fn a_delivered_row_starts_a_fresh_batch() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// The reminder: an empty inbox admits nothing, an unread inbox steers
-/// one reminder row, and a later reminder replaces the queued one.
 #[tokio::test]
 async fn the_reminder_repeats_while_the_inbox_stays_unread() {
     let (worker, inbox, _arrivals, notify) = routing_state();
     worker.dispatch("clear_queue", &json!({})).await;
-    // The admission verdict gates the reminder's cell wake: a cycle that
-    // queues nothing must not end a running cell's wait.
     assert!(
         !admit_inbox_reminder(
             &worker.recovery,
@@ -339,10 +314,6 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
         Some("inbox:reminder"),
         "the reminder carries its coalescing key: {queue_key:?}"
     );
-    // The reminder's custom twin: the same inbox-notice row, class
-    // `reminder`, its content the model-visible reminder text —
-    // whole-object equality against the builder, the admission
-    // timestamp read back.
     let row = custom_message
         .as_ref()
         .expect("the reminder row carries its custom twin");
@@ -365,13 +336,6 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A read that drains the store withdraws the queued wake rows AT THE
-/// DRAIN (`rlm.inbox.read` fires the queue sweep inside the cell): the
-/// arrival's turn read everything, so a reminder left behind the same
-/// busy window carries a dead count and never wakes. An unread store
-/// keeps the queued rows — the sweep is the emptied-store rule, never an
-/// unconditional one — and the withdrawal checkpoints the lanes so the
-/// swept rows cannot revive as interrupted work.
 #[tokio::test]
 async fn a_drained_read_withdraws_its_queued_wake_rows() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -401,8 +365,6 @@ async fn a_drained_read_withdraws_its_queued_wake_rows() {
         2,
         "the arrival row and the reminder row queue behind the busy turn"
     );
-    // The turn's cell called rlm.inbox.read(): the store drains and the
-    // drain seam (the kernel host handler) fires the sweep.
     let drained = inbox.drain();
     assert_eq!(drained.len(), 1, "the read drained the waiting message");
     withdraw_drained_inbox_notice(
@@ -416,9 +378,6 @@ async fn a_drained_read_withdraws_its_queued_wake_rows() {
         steering_rows(&worker).is_empty(),
         "the arrival row and the stale reminder both withdrew at the drain"
     );
-    // The durable side: the recovery snapshot lost the swept rows while
-    // the turn still runs (mid-turn the busy verdict stays true — the
-    // turn IS live work — but a crash must revive no stale wake row).
     let (steering, follow_up, _) = WorkerRecoveryJournal::read_queue_snapshot(
         &worker.config.recovery_journal_path,
         "target-session",
@@ -429,8 +388,6 @@ async fn a_drained_read_withdraws_its_queued_wake_rows() {
         steering.is_empty() && follow_up.is_empty(),
         "the swept rows left the durable snapshot: {steering:?} {follow_up:?}"
     );
-    // Control: an unread store keeps the queued rows — the sweep is the
-    // emptied-store rule, never an unconditional one.
     inbox.push(
         inbox_notice(
             pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
@@ -466,13 +423,6 @@ async fn a_drained_read_withdraws_its_queued_wake_rows() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// THE DRAIN-WINDOW PIN: an arrival landing between the read's drain and
-/// its sweep (the store drain runs outside the core lock, the sweep
-/// takes it) refills the store — the sweep must never leave the queued
-/// reminder at its pre-read count. The live count re-renders the queued
-/// reminder row, its custom twin, and the durable snapshot (the
-/// consumed-bash withdrawal's `count > 0` rule); the racing arrival's
-/// own row stays queued.
 #[tokio::test]
 async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
     const SENTINEL_TIMESTAMP: u64 = 1;
@@ -509,12 +459,8 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
         || false,
         None,
     );
-    // The busy cell's read drained the store; the queued reminder still
-    // promises its pre-read count of two.
     let drained = inbox.drain();
     assert_eq!(drained.len(), 2, "the read drained both waiting messages");
-    // A third completion lands inside the drain window — after the
-    // drain, before the sweep — refilling the store.
     let _ = admit_inbox_notice(
         &worker.recovery,
         &worker.core,
@@ -526,13 +472,6 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
         || false,
         None,
     );
-    // The queued reminder's twin keeps its identity across the re-render
-    // (sender, class, timestamp — the re-render moves only its content).
-    // Pin the timestamp half without racing the millisecond clock:
-    // stamp a sentinel into the queued twin's timestamp BEFORE the
-    // sweep, then expect the sentinel back — a rebuild with
-    // `now_millis()` goes red deterministically (the class half pins
-    // identically).
     {
         let mut guard = worker.core.lock().unwrap();
         let core = &mut *guard;
@@ -545,7 +484,6 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
             .expect("the queued reminder carries its custom twin");
         twin["timestamp"] = json!(SENTINEL_TIMESTAMP);
     }
-    // The sweep: the live count re-renders the queued reminder.
     withdraw_drained_inbox_notice(
         &worker.recovery,
         &worker.core,
@@ -567,11 +505,6 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
                 .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
             "the reminder re-rendered over the live count: {reminder:?}"
         );
-        // THE TWIN-SYNC (the stale-twin trap): the re-render rewrote the
-        // row's text, and the twin keeps its identity (sender, class,
-        // timestamp — the sentinel stamped in BEFORE the sweep) while
-        // its content moves with the row — whole-object equality against
-        // the builder.
         let row = reminder
             .custom_message
             .as_ref()
@@ -599,8 +532,6 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
             "the racing arrival's own row stays queued"
         );
     }
-    // The re-render reached the recovery journal: a crash now revives
-    // the live-count reminder, not the pre-read count.
     let (steering, follow_up, _) = WorkerRecoveryJournal::read_queue_snapshot(
         &worker.config.recovery_journal_path,
         "target-session",
@@ -616,24 +547,12 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-// The test-only scheduler gate inside the reminder admission's critical
-// section, AFTER the count (`queue.rs` calls
-// [`pause_inbox_reminder_after_count`] there): the reminder thread arms
-// the gate and pauses — its count snapshotted, the core lock held —
-// until the probe releases it. The gate changes no payload, count,
-// lock, or state — it pins the admission's critical-section order
-// against a concurrent drain.
 thread_local! {
     static INBOX_REMINDER_CORE_LOCK_GATE:
         std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The armed thread asserts the core lock is held (the count ran inside
-/// the critical section — any order that counts outside the lock fails
-/// deterministically at the pause), signals the probe, then blocks at
-/// the gate until the release (no gate armed: a plain no-op, the
-/// ordinary admission).
 pub(super) fn pause_inbox_reminder_after_count(core: &Arc<Mutex<SessionCore>>) {
     INBOX_REMINDER_CORE_LOCK_GATE.with(|gate| {
         if let Some((observed, release)) = gate.borrow_mut().take() {
@@ -649,16 +568,6 @@ pub(super) fn pause_inbox_reminder_after_count(core: &Arc<Mutex<SessionCore>>) {
     });
 }
 
-/// THE SERIALIZATION PIN (the drain sweep's lock-order family): a
-/// reminder paused INSIDE its admission critical section — the count
-/// snapshotted, the core lock held — while a busy turn's cell drains
-/// the inbox through the PRODUCTION `rlm.inbox.read` host handler must
-/// never leave its row behind the drain's sweep. The count, the render,
-/// and the push share the admission's one critical section: the resumed
-/// reminder enqueued ahead of the parked sweep (its row drops with the
-/// rest), and the gate's held-lock assert fails any order that counts
-/// outside the lock. The live lanes AND the durable snapshot keep no
-/// dead-count wake.
 #[tokio::test]
 async fn a_reminder_racing_a_drained_read_never_queues_a_dead_count() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -675,9 +584,6 @@ async fn a_reminder_racing_a_drained_read_never_queues_a_dead_count() {
         || false,
         None,
     );
-    // The reminder thread arms the gate on its own thread, then admits:
-    // it pauses inside the critical section, AFTER the count, holding
-    // the core lock (the gate asserts it).
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let reminder = {
@@ -734,8 +640,6 @@ async fn a_reminder_racing_a_drained_read_never_queues_a_dead_count() {
             .expect("the read answered");
         read_reply_tx.send(reply).expect("the read reply returns");
     });
-    // The store drains under the paused admission; the parked sweep
-    // cannot drop any queued row yet — it waits on the held lock.
     let mut store_drained = false;
     for _ in 0..2_000 {
         if inbox.count().0 == 0 {
@@ -748,9 +652,6 @@ async fn a_reminder_racing_a_drained_read_never_queues_a_dead_count() {
         store_drained,
         "the read drained the store under the paused admission"
     );
-    // The paused reminder resumes: its count predates the drain, but its
-    // push enqueued ahead of the parked sweep, which drops the row with
-    // the rest — no dead count survives onto the emptied lanes.
     release_tx.send(()).expect("the probe releases the gate");
     let reply = read_reply_rx
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -778,11 +679,6 @@ async fn a_reminder_racing_a_drained_read_never_queues_a_dead_count() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// The collected-handle pin: the kernel read the finished command through
-/// its handle (`bash.consumed`), so its withdrawal drains the pushed inbox
-/// message without an explicit read — the count drops to zero — and an
-/// emptied inbox drops every queued wake row (the arrival row and a stale
-/// reminder both promised it).
 #[tokio::test]
 async fn a_collected_handle_drains_its_message_and_drops_the_queued_wake_rows() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -831,7 +727,6 @@ async fn a_collected_handle_drains_its_message_and_drops_the_queued_wake_rows() 
         steering_rows(&worker).is_empty(),
         "the arrival row and the stale reminder both dropped"
     );
-    // The sweep settled the busy evidence with the rows.
     assert!(
         !WorkerRecoveryJournal::read_interrupted(&worker.config.recovery_journal_path),
         "no queued row still promises a wake"
@@ -839,9 +734,6 @@ async fn a_collected_handle_drains_its_message_and_drops_the_queued_wake_rows() 
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A withdrawal inside a covered batch re-renders the queued row over the
-/// trimmed batch, re-renders a queued reminder with the live count, and
-/// refreshes the recovery snapshot the revival replays.
 #[tokio::test]
 async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
     const SENTINEL_TIMESTAMP: u64 = 1;
@@ -881,13 +773,6 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
         || false,
         None,
     );
-    // Each queued twin keeps its identity across the re-render (sender,
-    // class, timestamp — the re-render moves only its content). Pin the
-    // timestamp half without racing the millisecond clock: stamp one
-    // sentinel into every queued inbox twin's timestamp BEFORE the
-    // withdrawal, then expect the sentinel back — a rebuild with
-    // `now_millis()` goes red deterministically (the class half pins
-    // identically).
     {
         let mut guard = worker.core.lock().unwrap();
         let core = &mut *guard;
@@ -938,13 +823,6 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
             .starts_with("<harness_notice kind=\"inbox_reminder\">1 message still waiting"),
         "the reminder re-rendered with the live count: {rows:?}"
     );
-    // THE TWIN-SYNC PIN (the stale-twin trap): the re-render rewrote the
-    // queued rows' texts, and every twin keeps its identity (sender,
-    // class, timestamp — the sentinel stamped in BEFORE the withdrawal)
-    // while its content moves with the row — whole-object equality
-    // against the builder. A twin left at its pre-render content, or
-    // one rebuilt with the other class or a fresh timestamp, fails
-    // here.
     {
         let core = worker.core.lock().unwrap();
         for item in core.steering.iter().chain(core.follow_up.iter()) {
@@ -978,8 +856,6 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
             );
         }
     }
-    // The re-render reached the recovery journal: a crash now revives
-    // the re-rendered text and its twin, not the admission's.
     let (steering, _, _) = WorkerRecoveryJournal::read_queue_snapshot(
         &worker.config.recovery_journal_path,
         "target-session",
@@ -1082,8 +958,6 @@ async fn a_withdrawal_reconciles_the_batch_against_the_live_waiting_set() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A queued arrival row that covered only the withdrawn message drops its
-/// now-empty wake while older waiting messages keep the reminder.
 #[tokio::test]
 async fn a_withdrawal_of_the_last_message_of_its_batch_drops_the_batches_row() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -1102,7 +976,6 @@ async fn a_withdrawal_of_the_last_message_of_its_batch_drops_the_batches_row() {
         || false,
         None,
     );
-    // The older message's row delivered; its message stays waiting.
     let delivered = worker.core.lock().unwrap().steering.pop_front();
     assert!(delivered.is_some());
     let _ = admit_inbox_notice(
@@ -1243,9 +1116,6 @@ async fn a_withdrawal_from_a_replaced_store_leaves_the_successors_rows_alone() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A collection racing an arrival must not deadlock: the consumed
-/// withdrawal and the arrival admission run on separate host-request
-/// tasks, and the withdrawal takes the locks in the admission's order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawal_racing_an_arrival_settles_both() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -1346,8 +1216,6 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
         .parent()
         .unwrap()
         .join(pa_core::session_engine::inbox::INBOX_JOURNAL_FILE);
-    // A directory in the journal's place fails the append even when the
-    // tests run as root (chmod alone does not).
     std::fs::remove_file(&journal).unwrap();
     std::fs::create_dir(&journal).unwrap();
     let _ = admit_inbox_notice(
@@ -1369,7 +1237,6 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
             .contains(pa_core::session_engine::inbox::INBOX_PERSISTENCE_ERROR_CLAUSE),
         "the arrival notice carries the clause: {rows:?}"
     );
-    // The reminder wakes with the clause too.
     admit_inbox_reminder(
         &worker.recovery,
         &worker.core,
@@ -1433,10 +1300,6 @@ async fn a_journal_failure_marks_the_notice_memory_only() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// The withdrawal's re-renders keep the memory-only clause: a trimmed
-/// batch's arrival row and a live-count reminder never lose the
-/// degradation their rows were queued with (a re-render that rebuilt the
-/// bare text would silence a failed journal's visibility).
 #[tokio::test]
 async fn a_withdrawals_rerender_keeps_the_persistence_error_clause() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -1448,8 +1311,6 @@ async fn a_withdrawals_rerender_keeps_the_persistence_error_clause() {
         .parent()
         .unwrap()
         .join(pa_core::session_engine::inbox::INBOX_JOURNAL_FILE);
-    // A directory in the journal's place fails the append even when the
-    // tests run as root (chmod alone does not).
     std::fs::remove_file(&journal).unwrap();
     std::fs::create_dir(&journal).unwrap();
     let _ = admit_inbox_notice(
@@ -1528,8 +1389,6 @@ async fn a_withdrawals_rerender_keeps_the_persistence_error_clause() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A closed session drops the arrival's wake: no row, no crash, and the
-/// store stays honest.
 #[tokio::test]
 async fn a_closed_session_refuses_the_arrival() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -1553,8 +1412,6 @@ async fn a_closed_session_refuses_the_arrival() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// One cell-completion arrival (a `[cell-done]` message the
-/// backgrounded cell's terminal notice pushed).
 fn cell_done_notice(cell_id: &str) -> pa_core::session_engine::inbox::InboxNotice {
     pa_core::session_engine::inbox::InboxNotice {
         class: pa_types::inbox_notice::INBOX_CLASS_CELL_DONE,
@@ -1564,8 +1421,6 @@ fn cell_done_notice(cell_id: &str) -> pa_core::session_engine::inbox::InboxNotic
     }
 }
 
-/// The arrival row's stored bits: the wake eligibility and the pending
-/// cell-delivery flag.
 fn arrival_row_bits(worker: &Worker) -> Option<(bool, bool)> {
     worker
         .core
@@ -1588,9 +1443,6 @@ fn arrival_row_bits(worker: &Worker) -> Option<(bool, bool)> {
         })
 }
 
-/// A cell-done-only batch never marks its row wakeable (its delivery waits
-/// for its own turn boundary), but it IS the covered cell's pending
-/// delivery: the quiescence observation must count it.
 #[tokio::test]
 async fn a_cell_done_only_batch_is_unwakeable_but_counts_as_a_pending_delivery() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -1638,9 +1490,6 @@ async fn a_cell_done_only_batch_is_unwakeable_but_counts_as_a_pending_delivery()
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// Withdrawing the only wakeable message from a mixed batch flips the
-/// stored eligibility bit with the row: the batch's cell completion stays
-/// covered, the row stops being wakeable input.
 #[tokio::test]
 async fn a_withdrawal_of_the_only_wakeable_message_flips_the_rows_eligibility() {
     let (worker, inbox, arrivals, notify) = routing_state();
@@ -1700,16 +1549,11 @@ async fn a_withdrawal_of_the_only_wakeable_message_flips_the_rows_eligibility() 
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// A full `[cell-done]` row queued on the steering lane counts as a
-/// pending delivery too (the inbox-disabled lane), and a delivered or
-/// swept row stops counting: the observation follows the rows, never
-/// every historical unread inbox entry.
 #[tokio::test]
 async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     let (worker, inbox, arrivals, notify) = routing_state();
     worker.dispatch("clear_queue", &json!({})).await;
     worker.core.lock().unwrap().busy = true;
-    // A bash-only batch is wakeable but nobody's cell delivery.
     let _ = admit_inbox_notice(
         &worker.recovery,
         &worker.core,
@@ -1730,7 +1574,6 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
         0,
         "a bash-only inbox arrival is the bash lane's own count, not a cell delivery"
     );
-    // The full-row lane: one queued `[cell-done]` row counts.
     let mut core = worker.core.lock().unwrap();
     core.steering.push_back(QueuedItem {
         priority: QueuePriority::Background,
@@ -1786,7 +1629,6 @@ fn arrival_rows(worker: &Worker) -> usize {
         .count()
 }
 
-/// One agent-message delivery to the faux worker's session.
 async fn deliver_agent_message(worker: &Worker, message: &str) -> DaemonResponse {
     worker
         .dispatch(
@@ -1800,8 +1642,6 @@ async fn deliver_agent_message(worker: &Worker, message: &str) -> DaemonResponse
         .await
 }
 
-/// Write the `agentInbox` settings under one agent dir (the reminder
-/// loop reads this file every cycle).
 fn write_inbox_settings(agent_dir: &std::path::Path, inbox: &Value) {
     std::fs::create_dir_all(agent_dir).unwrap();
     std::fs::write(
@@ -1811,20 +1651,12 @@ fn write_inbox_settings(agent_dir: &std::path::Path, inbox: &Value) {
     .unwrap();
 }
 
-/// One paused-clock reminder poll: advance the clock and yield, so the
-/// spawned reminder task completes a cycle.
 async fn run_reminder_cycles(cycle: std::time::Duration) {
     tokio::time::advance(cycle).await;
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
 }
 
-/// A reminder row on the follow-up lane still coalesces: the next
-/// reminder replaces it there instead of stacking a second row that
-/// could deliver as its own turn. The daemon refuses a replace of any
-/// row that carries the custom twin, so a live mutation never moves one
-/// across lanes — the hand-move stands in for a journal-revived
-/// follow-up row (a journal written before the upgrade).
 #[tokio::test]
 async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
     let (worker, inbox, _arrivals, notify) = routing_state();
@@ -1841,8 +1673,6 @@ async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
         || false,
         None,
     );
-    // A journal-revived row: the reminder sits on the follow-up lane,
-    // its coalescing key preserved.
     let moved_key = {
         let mut core = worker.core.lock().unwrap();
         let moved = core.steering.pop_front().expect("the reminder row queued");
@@ -1875,9 +1705,6 @@ async fn a_reminder_row_moved_to_follow_up_still_coalesces() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// The reminder loop with the interval disabled
-/// (`reminderIntervalMs: 0`): a non-empty inbox never steers a row, and
-/// the loop keeps polling settings — a later flip re-arms it.
 #[tokio::test(start_paused = true)]
 async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
     let (worker, inbox, _arrivals, notify) = routing_state();
@@ -1914,7 +1741,6 @@ async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
         &worker.recovery,
         &agent_dir,
     );
-    // Several poll cycles with the reminder disabled: nothing admits.
     for _ in 0..3 {
         run_reminder_cycles(std::time::Duration::from_millis(60_000)).await;
     }
@@ -1922,7 +1748,6 @@ async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
         reminder_rows(&worker) == 0,
         "the disabled reminder never admits a row"
     );
-    // The flip re-arms the poll: the next cycle steers the reminder.
     write_inbox_settings(&agent_dir, &json!({ "reminderIntervalMs": 30_000 }));
     for _ in 0..3 {
         run_reminder_cycles(std::time::Duration::from_millis(60_000)).await;
@@ -1931,9 +1756,6 @@ async fn the_disabled_interval_reminder_never_admits_but_keeps_polling() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// The reminder loop under the kill switch
-/// (`agentInbox.enabled: false`): the unread inbox never steers a row,
-/// and re-enabling arms the next cycle.
 #[tokio::test(start_paused = true)]
 async fn the_disabled_inbox_never_admits_a_reminder() {
     let (worker, inbox, _arrivals, notify) = routing_state();
@@ -1980,7 +1802,6 @@ async fn the_disabled_inbox_never_admits_a_reminder() {
         reminder_rows(&worker) == 0,
         "the kill switch never admits a reminder"
     );
-    // Re-enabling arms the next cycle: the reminder steers again.
     write_inbox_settings(&agent_dir, &json!({ "reminderIntervalMs": 30_000 }));
     for _ in 0..3 {
         run_reminder_cycles(std::time::Duration::from_millis(60_000)).await;
@@ -3093,11 +2914,6 @@ async fn a_recovered_empty_arrivals_batch_keeps_the_remaining_wake_after_bash_co
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// The wake predicate classifies the queued rows: a bash-done arrival row
-/// is wakeable input, a cell-done-only arrival row is not (its own turn
-/// boundary delivers it), a backgrounded cell's full completion row is
-/// not, and a restored arrival row without the stored bit stays
-/// conservatively wakeable.
 #[test]
 fn the_wake_predicate_classifies_the_queued_rows() {
     fn item(custom_message: Option<serde_json::Value>) -> QueuedItem {
@@ -3116,9 +2932,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
             forced_batch: false,
         }
     }
-    // A plain user row (no custom twin) is wakeable.
     assert!(row_wakes_a_cell(&item(None)));
-    // A bash-done arrival row (the stored bit from a wakeable batch) is wakeable.
     let bash_arrival = pa_core::session_engine::inbox::create_inbox_notice_row(
         "[inbox 12:00 UTC] 1 new message (bash-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
@@ -3129,7 +2943,6 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1_730_000_000_000,
     );
     assert!(row_wakes_a_cell(&item(Some(bash_arrival))));
-    // A cell-done-only arrival batch never ends a running cell's wait.
     let cell_only_arrival = pa_core::session_engine::inbox::create_inbox_notice_row(
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
@@ -3140,7 +2953,6 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1_730_000_000_000,
     );
     assert!(!row_wakes_a_cell(&item(Some(cell_only_arrival))));
-    // A backgrounded cell's own completion row never wakes a later cell.
     let cell_done_row = serde_json::to_value(
         pa_core::session_engine::messages::create_background_cell_completion_message(
             "cell-1",
@@ -3154,8 +2966,6 @@ fn the_wake_predicate_classifies_the_queued_rows() {
     )
     .unwrap();
     assert!(!row_wakes_a_cell(&item(Some(cell_done_row))));
-    // A restored arrival row without the eligibility bit is conservatively
-    // wakeable: one extra detach, never a lost steer.
     let mut restored = pa_core::session_engine::inbox::create_inbox_notice_row(
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,

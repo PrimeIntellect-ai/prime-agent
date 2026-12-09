@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Lock-artifact compatibility through the production call sites: the backends must leave the TS
-//! `proper-lockfile` artifacts — an empty DIRECTORY at `{file}.lock` (a holder removes it on
-//! release, a crashed holder leaves it stale, a contender judges staleness) — and heal a pre-compat
-//! regular FILE at the lock path (`ENOTDIR`).
 #![cfg(unix)]
 
 use std::path::Path;
@@ -20,14 +14,12 @@ use std::time::Duration;
 use pa_core::auth::{AuthStorageBackend, FileAuthStorageBackend};
 use pa_core::settings::{FileSettingsStorage, SettingsScope, SettingsStorage};
 
-/// Every staleness threshold in play is far below this.
 const STALE: Duration = Duration::from_secs(10);
 
 fn lock_path(file: &Path) -> std::path::PathBuf {
     pa_core::platform::LockDir::path_for(file)
 }
 
-/// Set a path's mtime far in the past, the way a crashed holder's artifact looks after a while.
 fn age(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path to cstring");
@@ -40,7 +32,6 @@ fn age(path: &Path) {
     assert_eq!(result, 0, "aging {}", path.display());
 }
 
-/// Hold a pre-compat flock on the artifact FILE the way the legacy Rust builds did.
 struct Flock {
     file: std::fs::File,
 }
@@ -149,9 +140,6 @@ fn auth_write_heals_a_pre_compat_lock_file_artifact() {
 
 #[test]
 fn auth_write_waits_on_a_live_legacy_flock_holder() {
-    // A live pre-compat Rust build still holds the flock on the artifact
-    // FILE: reclaiming it mid-write would corrupt that process's write, so
-    // the heal must treat a held flock as contention, not as garbage.
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("auth.json");
     let lock = lock_path(&auth);

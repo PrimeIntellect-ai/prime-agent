@@ -1,7 +1,3 @@
-//! TS shutdown admission keeps old clients from relaunching a competing
-//! supervisor while the Rust coordinator restores their socket. The record
-//! and empty `.guard` directory follow shipped proper-lockfile clients.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,8 +48,6 @@ impl Admission {
         if let Some(start_id) = identity.process_start_id {
             admission.record["processStartId"] = json!(start_id);
         }
-        // Acquisition never overwrites an active foreign lease. If the second
-        // registry is busy, release the first before waiting and retry both.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let mut blocked = false;
@@ -175,8 +169,6 @@ fn record_is_active(record: &Value) -> bool {
         (Some(expected), Some(observed)) if expected != observed)
 }
 
-/// No foreign stale guard is reclaimed here. TS owns that recovery protocol;
-/// an abandoned guard produces a bounded failure rather than an unsafe write.
 async fn guarded<T>(directory: &Path, operation: impl FnOnce() -> Result<T>) -> Result<T> {
     let path = directory.join(".guard");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -194,8 +186,6 @@ async fn guarded<T>(directory: &Path, operation: impl FnOnce() -> Result<T>) -> 
             Err(error) => return Err(error.into()),
         }
     }
-    // Keep this section synchronous and much shorter than TS's five-second
-    // stale threshold. Never remove a guard another process has replaced.
     let modified = std::fs::metadata(&path)?.modified()?;
     let result = operation();
     anyhow::ensure!(

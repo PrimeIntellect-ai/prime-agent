@@ -175,12 +175,10 @@ fn assistant_updates_stream_live_while_the_turn_runs() {
         last.checked_sub(first).unwrap() >= std::time::Duration::from_millis(200),
         "updates must spread across the stream, got {first:?}..{last:?}"
     );
-    // Content grows monotonically: every update carries the full partial.
     let lengths: Vec<usize> = updates.iter().map(|(_, len)| *len).collect();
     let mut monotonic = lengths.clone();
     monotonic.sort_unstable();
     assert_eq!(lengths, monotonic, "partial message lengths regress");
-    // The settled final message arrives too (message_end, not just updates).
     let final_len = lengths.last().copied().unwrap_or(0);
     assert!(final_len >= 40 * 3, "final partial is the full text");
 }

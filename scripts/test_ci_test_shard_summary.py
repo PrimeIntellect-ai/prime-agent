@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline regression cases for selecting rerun shard manifests."""
 
 import importlib.util
 import json

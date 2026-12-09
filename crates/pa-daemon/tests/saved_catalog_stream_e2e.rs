@@ -1,20 +1,11 @@
-//! The saved-catalog stream is per-file DURING the scan (TS
-//! `listSessionsFromDir`'s `onSession`/`onProgress`): rows reach the client
-//! while the scan still has work left; the stream is mtime-newest-first,
-//! so the newest session is the FIRST frame.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -83,7 +74,7 @@ impl Client {
             reader: BufReader::new(stream),
             writer: write_stream,
         };
-        let _ = client.read_line(); // daemon_hello
+        let _ = client.read_line();
         client
     }
 
@@ -166,22 +157,14 @@ fn write_fixture(
     path
 }
 
-/// The FIRST `session_list_item` frame must arrive well before the final
-/// response (the grown file's fold is the scan's tail); the ratio catches
-/// the batched form without a wall-clock budget (self-calibrating).
 #[test]
 fn the_saved_catalog_streams_per_file_during_the_scan() {
-    // The scan's head: small newest-first rows, stamped in increasing
-    // recency so the mtime order is deterministic. One INVALID file: the
-    // gate skips it without a row.
     const SMALL_FILES: usize = 30;
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    // The scan's tail: one grown file (its fold is the dominant cost),
-    // stamped the OLDEST so the mtime order scans it LAST.
     let base = SystemTime::now() - Duration::from_hours(24);
     write_fixture(&sessions_dir, "grown-store", "grown store", 60_000, base);
     for index in 0..SMALL_FILES {
@@ -292,7 +275,6 @@ fn the_saved_catalog_streams_per_file_during_the_scan() {
     );
 }
 
-/// Read the stream up to the terminal response and return its `data`.
 fn list_saved(client: &mut Client, id: &str, command: &serde_json::Value) -> serde_json::Value {
     client.send_command(id, command);
     loop {
@@ -317,8 +299,6 @@ fn sidecar_count(dir: &Path) -> usize {
         .count()
 }
 
-/// A paged catalog folds only the newest `limit` files (each fold backfills its sidecar), and the
-/// cursor walks the rest of the store down to the oldest session.
 #[test]
 fn a_paged_catalog_folds_the_newest_page_and_the_cursor_reaches_the_oldest() {
     const FILES: usize = 400;

@@ -1,5 +1,3 @@
-//! The refine planner: proposal parsing, edit validation, application, and rollback.
-
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -51,8 +49,6 @@ pub struct RefinementProposal {
     pub edits: Vec<RefinementEdit>,
 }
 
-/// Whether a JSON candidate ends mid-value (unterminated string, unclosed
-/// object/array): a truncated reply, as opposed to a malformed-but-balanced one.
 #[must_use]
 pub fn is_incomplete_json(candidate: &str) -> bool {
     let mut depth = 0i64;
@@ -81,11 +77,6 @@ pub fn is_incomplete_json(candidate: &str) -> bool {
     in_string || depth > 0
 }
 
-/// Escape unescaped control characters (U+0000..=U+001F) that appear inside JSON
-/// string literals, so a complete reply carrying a raw newline or tab in a string
-/// can be retried. Characters outside string literals are copied unchanged.
-/// Returns `None` when the candidate has no such character, so a retry would be
-/// the identical string.
 fn escape_control_chars_in_strings(candidate: &str) -> Option<String> {
     let mut out = String::with_capacity(candidate.len());
     let mut in_string = false;
@@ -144,9 +135,6 @@ fn parse_json_candidate(candidate: &str) -> Result<serde_json::Value, String> {
             if is_incomplete_json(candidate) {
                 return Err(TRUNCATED_JSON_ERROR.to_string());
             }
-            // Strict parsing and truncation detection run first; only a complete
-            // candidate rejected for a raw control character inside a string gets
-            // the escape-and-retry pass.
             if let Some(value) = parse_with_escaped_control_chars(candidate) {
                 return Ok(value);
             }
@@ -155,9 +143,6 @@ fn parse_json_candidate(candidate: &str) -> Result<serde_json::Value, String> {
     }
 }
 
-/// Extract the proposal JSON from a reply: direct, fenced, or brace-sliced
-/// out of prose (with truncation diagnosed against the original text).
-///
 /// # Errors
 ///
 /// Human-readable error: no JSON object, an invalid candidate, or a truncated reply.
@@ -166,7 +151,6 @@ pub fn extract_json_object(text: &str) -> Result<serde_json::Value, String> {
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return parse_json_candidate(trimmed);
     }
-    // Fenced block: ``` or ```json ... ```.
     if let Some(start) = trimmed.find("```") {
         let after_fence = &trimmed[start + 3..];
         let after_lang = after_fence.trim_start_matches("json").trim_start();
@@ -194,8 +178,6 @@ pub fn extract_json_object(text: &str) -> Result<serde_json::Value, String> {
     Err("Refiner did not return a JSON object".to_string())
 }
 
-/// Normalize an untrusted proposal, preserving invalid edit fields for
-/// apply-time validation.
 #[must_use]
 pub fn normalize_refinement_proposal(value: &serde_json::Value) -> RefinementProposal {
     let record = value.as_object().cloned().unwrap_or_default();
@@ -225,8 +207,6 @@ pub fn normalize_refinement_proposal(value: &serde_json::Value) -> RefinementPro
     }
 }
 
-/// Parse and normalize a refinement proposal from a model reply.
-///
 /// # Errors
 ///
 /// Error when the JSON cannot be extracted or the top level is not an object.
@@ -256,7 +236,6 @@ fn slug(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Validation errors mirror the TS messages exactly.
 fn validate_edit(edit: &RefinementEdit, computed_id: Option<&str>) -> Option<String> {
     let Some(action) = edit.action else {
         return Some("unsupported action".to_string());
@@ -325,15 +304,7 @@ fn validate_edit(edit: &RefinementEdit, computed_id: Option<&str>) -> Option<Str
         && kind == RefinementKind::Factory
         && (action == RefinementAction::Create || edit.arguments.is_some())
     {
-        // Structural check only: the kernel validator (`rlm.factory`) enforces
-        // the full machine semantics at write time; do not reimplement it here.
-        // A create requires its spec; an update may omit `arguments` entirely
-        // and keep the stored spec (apply preserves `before.arguments`),
-        // exactly like update_factory treats dag/machine.
         let arguments = edit.arguments.as_ref();
-        // JSON null is treated as absent, exactly like the kernel's Python
-        // writers (arguments.get("machine") returning None): a supplied
-        // "machine": null never counts as the machine form.
         let dag = arguments
             .and_then(|args| args.get("dag"))
             .filter(|value| !value.is_null());
@@ -359,18 +330,10 @@ pub struct ApplyOptions {
     pub id: String,
     pub rollback_of: Option<String>,
     pub scope: Option<HarnessScope>,
-    /// Target-scope state captured before planning; edits whose entry changed
-    /// since the baseline are rejected.
     pub baseline_state: Option<HarnessState>,
-    /// The resolved `factory.enabled` opt-in (default off). While it is off,
-    /// factory create/update edits refuse with the one disabled message, the
-    /// same gate the kernel-side factory writers raise
-    /// (`rlm.factory.require_factory_enabled`).
     pub factory_enabled: bool,
 }
 
-/// Apply a proposal to the state (mutating entries and recording the event).
-///
 /// # Panics
 ///
 /// The unwraps cannot fire: validation runs first; the state pre-populates every kind map.
@@ -437,13 +400,6 @@ pub fn apply_refinement_proposal(
             applied_edits.push(row);
             continue;
         }
-        // The opt-in gate, the host-side mirror of the kernel writers'
-        // one refusal (`require_factory_enabled`): while `factory.enabled`
-        // is off, a refinement cannot author or re-author factory entries,
-        // exactly like every kernel factory write. The refusal precedes
-        // the create/update existence checks, so the disabled message is
-        // unconditional while off. A delete is not authoring: cleanup
-        // stays available, the gate's documented split.
         if kind == RefinementKind::Factory
             && action != RefinementAction::Delete
             && !options.factory_enabled
@@ -567,7 +523,6 @@ pub fn apply_refinement_proposal(
     }
 }
 
-/// The proposal that reverts a previously applied result.
 #[must_use]
 pub fn rollback_proposal(target: &super::RefinementResult) -> RefinementProposal {
     let mut edits: Vec<RefinementEdit> = Vec::new();
@@ -631,14 +586,10 @@ fn kind_name(kind: RefinementKind) -> &'static str {
     }
 }
 
-/// Byte-based input token bound (one token per UTF-8 byte).
 fn refinement_input_token_bound(text: &str) -> u64 {
     text.len() as u64
 }
 
-/// Fit the refinement request into the model context: trim conversation from
-/// the front (binary search) and clamp output tokens.
-///
 /// # Errors
 ///
 /// Error when even the trimmed prompt leaves no room for output tokens.
@@ -663,7 +614,6 @@ pub fn refinement_request(
     {
         let prompt_for_length = |length: usize| -> String {
             let start = conversation_text.len().saturating_sub(length);
-            // Avoid splitting a UTF-8 sequence (the TS surrogate skip).
             let mut start = start.min(conversation_text.len());
             while start < conversation_text.len() && !conversation_text.is_char_boundary(start) {
                 start += 1;
@@ -722,10 +672,8 @@ mod tests {
         assert_eq!(fenced.summary, "fenced");
         let prose = parse_proposal("Here you go:\n{\"summary\":\"sliced\"}\nAll set.").unwrap();
         assert_eq!(prose.summary, "sliced");
-        // Truncated JSON reports the output-budget cause.
         let error = parse_proposal(r#"{"summary":"cut","edits":[{"action":"cre"#).unwrap_err();
         assert_eq!(error, TRUNCATED_JSON_ERROR);
-        // Non-JSON text reports missing JSON.
         assert_eq!(
             parse_proposal("no json here").unwrap_err(),
             "Refiner did not return a JSON object"
@@ -734,14 +682,11 @@ mod tests {
 
     #[test]
     fn json_extraction_escapes_control_chars_inside_strings() {
-        // A complete reply whose JSON string carries a raw LF byte (the model
-        // emitted a literal newline instead of \n) was dropped instead of parsed.
         let reply = "{\"summary\":\"line one\nline two\",\"edits\":[]}";
         let parsed = parse_proposal(reply).unwrap();
         assert_eq!(parsed.summary, "line one\nline two");
         assert!(parsed.edits.is_empty());
 
-        // The retry covers every string field, not only the summary.
         let with_edit = "{\"summary\":\"ok\",\"edits\":[{\"action\":\"create\",\"kind\":\"memory\",\"id\":\"m\",\"title\":\"T\",\"content\":\"first\nsecond\tthird\"}]}";
         let parsed = parse_proposal(with_edit).unwrap();
         assert_eq!(parsed.edits.len(), 1);
@@ -760,7 +705,6 @@ mod tests {
         let mut edit = create_memory_edit("m", "t", "c");
         edit.action = None;
         assert!(validate_edit(&edit, None).is_some());
-        // base_system_prompt is not editable.
         let mut prompt_edit = RefinementEdit {
             action: Some(RefinementAction::Update),
             kind: Some(RefinementKind::Prompt),
@@ -773,7 +717,6 @@ mod tests {
             validate_edit(&prompt_edit, None),
             Some("base system prompt is not editable".to_string())
         );
-        // Skill edits require python reference + arguments + callable.
         let mut skill_edit = RefinementEdit {
             action: Some(RefinementAction::Create),
             kind: Some(RefinementKind::Skill),
@@ -809,8 +752,6 @@ mod tests {
 
     #[test]
     fn factory_edits_accept_exactly_one_spec_form() {
-        // Structural check only (TS shape): the kernel validator enforces
-        // the full machine semantics at write time.
         let machine = serde_json::json!({
             "states": [{ "id": "collect", "entry": true, "subagent": "worker" }],
             "transitions": []
@@ -824,14 +765,11 @@ mod tests {
             content: Some("Sweep review across changed files.".into()),
             ..Default::default()
         };
-        // A dag object passes.
         edit.arguments = Some(serde_json::from_value(serde_json::json!({ "dag": dag })).unwrap());
         assert_eq!(validate_edit(&edit, None), None);
-        // A machine object passes.
         edit.arguments =
             Some(serde_json::from_value(serde_json::json!({ "machine": machine })).unwrap());
         assert_eq!(validate_edit(&edit, None), None);
-        // Both forms at once are rejected with the kernel wording.
         edit.arguments = Some(
             serde_json::from_value(serde_json::json!({ "dag": dag, "machine": machine })).unwrap(),
         );
@@ -839,7 +777,6 @@ mod tests {
             validate_edit(&edit, None),
             Some("pass either dag or machine form, not both".to_string())
         );
-        // Neither form (or a non-object spec) is rejected.
         edit.arguments = Some(serde_json::Map::default());
         assert_eq!(
             validate_edit(&edit, None),
@@ -856,20 +793,14 @@ mod tests {
         assert!(validate_edit(&edit, None)
             .unwrap()
             .contains("requires a dag or machine object"));
-        // Delete edits carry no spec requirement.
         edit.action = Some(RefinementAction::Delete);
         assert_eq!(validate_edit(&edit, None), None);
-        // An update that omits `arguments` keeps the stored spec (apply
-        // preserves `before.arguments`), exactly like update_factory.
         edit.action = Some(RefinementAction::Update);
         edit.arguments = None;
         assert_eq!(validate_edit(&edit, None), None);
-        // An update that does supply arguments gets the same shape checks.
         edit.arguments =
             Some(serde_json::from_value(serde_json::json!({ "machine": machine })).unwrap());
         assert_eq!(validate_edit(&edit, None), None);
-        // JSON null is absent, exactly like the kernel's Python writers: a
-        // valid dag with "machine": null is a dag-form edit, not both forms.
         edit.arguments = Some(
             serde_json::from_value(serde_json::json!({ "dag": dag, "machine": null })).unwrap(),
         );
@@ -962,16 +893,11 @@ mod tests {
             },
         );
         assert!(rolled.applied_edits[0].applied);
-        // r1 created m1 with no before snapshot, so the rollback deletes it.
         assert!(!state.entries[&RefinementKind::Memory].contains_key("m1"));
     }
 
     #[test]
     fn factory_edits_refuse_while_the_opt_in_is_disabled() {
-        // The opt-in gate on the apply path: while `factory.enabled` is
-        // off, a refinement cannot author or re-author factory entries —
-        // the same refusal, byte for byte, the kernel-side factory
-        // writers raise (`rlm.factory.require_factory_enabled`).
         let machine = serde_json::json!({
             "states": [{ "id": "collect", "entry": true, "subagent": "worker" }],
             "transitions": []
@@ -1011,8 +937,6 @@ mod tests {
             Some(super::super::FACTORY_DISABLED_MESSAGE)
         );
         assert!(state.entries[&RefinementKind::Factory].is_empty());
-        // An update of a stored entry refuses too: cleanup is not
-        // authoring, but re-authoring while disabled is.
         state
             .entries
             .get_mut(&RefinementKind::Factory)
@@ -1051,8 +975,6 @@ mod tests {
             refused_update.applied_edits[0].error.as_deref(),
             Some(super::super::FACTORY_DISABLED_MESSAGE)
         );
-        // A delete is not authoring: cleanup stays available while
-        // disabled (the gate's documented split).
         let cleanup = apply_refinement_proposal(
             &mut state,
             &proposal(vec![{

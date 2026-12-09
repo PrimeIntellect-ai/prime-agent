@@ -1,8 +1,3 @@
-//! Daemon wire protocol (TS `daemon-protocol.ts`, `daemon-worker-protocol.ts`): the local JSONL
-//! transport between clients (TUI/CLI), the supervisor, and per-session workers; shapes match the
-//! TS
-//! wire exactly, payloads owned by other subsystems ride as opaque [`Value`]s.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -38,9 +33,6 @@ pub struct DaemonEventCursor {
     pub sequence: DaemonEventSequence,
 }
 
-/// Resume cursor accepted on attach. The TS wire shape is a union (`DaemonEventCursor`, or a bare
-/// `eventSequence`, each with optional `activeSessionId`); this optional-field struct accepts both
-/// forms and serializes each back to its original shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonResumeCursor {
@@ -138,7 +130,6 @@ pub use worker::{
     DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 };
 
-/// Round-trip helper: a parsed type must serialize back to the exact original value.
 #[cfg(test)]
 pub(crate) fn rt<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(json: &str) {
     let original: serde_json::Value = serde_json::from_str(json).unwrap();

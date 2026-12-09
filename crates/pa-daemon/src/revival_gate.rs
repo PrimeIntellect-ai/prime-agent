@@ -1,35 +1,16 @@
-//! The boot-revival ownership gate: whether a dead worker's descriptor
-//! may be relaunched at a supervisor boot (#2584, #2592) — a stopped
-//! session must never come back through the daemon's automatic paths.
-//! Four vetoes in check order (see [`RevivalVeto`]; kept roster rows exempt).
-
 use std::path::Path;
 
 use pa_types::daemon::{DaemonWorkerDescriptor, DaemonWorkerLifecycle};
 
-/// How long a `busy` recovery record still proves interrupted live work;
-/// beyond the bound the session reopens through the next client create.
 pub(crate) const REVIVAL_BUSY_EVIDENCE_MAX_AGE_MS: u64 = 30 * 60 * 1000;
 
-/// Freshness tolerates only this much wall-clock skew between the
-/// journal's writer and the boot reading it. A far-future stamp must
-/// not zero the age through `saturating_sub` — uncertainty never revives.
 pub(crate) const REVIVAL_CLOCK_SKEW_MS: u64 = 60 * 1000;
 
-/// One veto against relaunching a dead descriptor, with the park's log reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RevivalVeto {
-    /// The supervisor already gave up on this worker (`lifecycle: failed`):
-    /// the give-up verdict is durable — a later boot re-runs it, never the relaunch.
     GaveUp,
-    /// The session's durable state is `archived`: the stop lifecycle's belt
-    /// (#2592) is durable stop intent — no automatic path may flip it back active.
     SessionArchived,
-    /// A live lease holds the session file: another worker process (this daemon's or another
-    /// daemon's, on a shared agent dir) owns the session — one owning daemon, one owning worker.
     LiveLeaseHeld { pid: u32 },
-    /// The newest `busy` record predates the freshness bound: the evidence of interrupted work is
-    /// residue of an era that already ended, not a crash this boot must heal.
     StaleBusyEvidence { recorded_at: String },
 }
 
@@ -54,10 +35,6 @@ impl RevivalVeto {
     }
 }
 
-/// Whether a boot may relaunch one dead descriptor. `kept_by_update` is
-/// the update roster's kept set (exempt from the freshness bound);
-/// `busy_recorded_at` is the newest `busy` record's timestamp when the
-/// journal proves live work (a kept row may carry `None`).
 pub(crate) fn revival_veto(
     agent_dir: &Path,
     descriptor: &DaemonWorkerDescriptor,
@@ -77,9 +54,6 @@ pub(crate) fn revival_veto(
         }
     }
     if !kept_by_update {
-        // The busy-evidence path: the journal's proof must be fresh. A
-        // missing timestamp cannot prove freshness — uncertainty must not
-        // revive a session.
         let recorded_at = busy_recorded_at?;
         let now = crate::util::now_ms();
         let fresh = crate::util::iso_to_unix_ms(recorded_at).is_some_and(|at| {
@@ -95,8 +69,6 @@ pub(crate) fn revival_veto(
     None
 }
 
-/// The session file's durable state is the archived belt: an unreadable
-/// state does not prove a stop, so it does not veto (the create replay's own load decides there).
 fn session_is_archived(session_file: &Path) -> bool {
     crate::session_store::read_session_info(session_file)
         .and_then(|info| info.state)
@@ -183,7 +155,6 @@ mod tests {
     #[test]
     fn stale_busy_evidence_vetoes_the_revival() {
         let file = session_file(Some("active"));
-        // The storm shape: a busy record written five hours before the boot.
         let recorded_at = iso_from_unix_ms(now_ms() - 5 * 60 * 60 * 1000);
         let agent_dir = agent_dir();
         let veto = revival_veto(
@@ -208,8 +179,6 @@ mod tests {
     #[test]
     fn a_future_dated_evidence_timestamp_vetoes_the_revival() {
         let file = session_file(Some("active"));
-        // A far-future stamp (clock rollback or a bad write) must not
-        // zero the age through saturating_sub: uncertainty never revives.
         let recorded_at = iso_from_unix_ms(now_ms() + 2 * 60 * 60 * 1000);
         let agent_dir = agent_dir();
         let veto = revival_veto(
@@ -225,8 +194,6 @@ mod tests {
     #[test]
     fn evidence_within_the_clock_skew_bound_still_passes() {
         let file = session_file(Some("active"));
-        // Two daemons on one store can disagree slightly; a stamp within
-        // the skew bound is still the fresh proof it claims to be.
         let recorded_at = iso_from_unix_ms(now_ms() + 30 * 1000);
         let agent_dir = agent_dir();
         assert!(
@@ -265,7 +232,6 @@ mod tests {
 
     #[test]
     fn the_archived_belt_vetoes_even_fresh_busy_evidence() {
-        // The zombie shape: a stopped session whose journal still holds a busy record.
         let file = session_file(Some("archived"));
         let recorded_at = iso_from_unix_ms(now_ms());
         let agent_dir = agent_dir();
@@ -281,8 +247,6 @@ mod tests {
 
     #[test]
     fn the_archived_belt_vetoes_a_kept_update_row() {
-        // A stop that landed during the update window is durable intent:
-        // the roster's kept set cannot override it.
         let file = session_file(Some("archived"));
         let agent_dir = agent_dir();
         let veto = revival_veto(&agent_dir, &descriptor(Some(&file)), true, None)
@@ -295,8 +259,6 @@ mod tests {
         let file = session_file(Some("active"));
         let recorded_at = iso_from_unix_ms(now_ms());
         let agent_dir = agent_dir();
-        // A live lease written the way another daemon's worker writes it
-        // (this test process holds it): the file is owned elsewhere.
         std::env::set_var(crate::lease::SESSION_LEASES_ENABLED_ENV, "1");
         let lease = crate::lease::acquire_runtime_session_lease(&file, &agent_dir);
         std::env::remove_var(crate::lease::SESSION_LEASES_ENABLED_ENV);
@@ -316,9 +278,6 @@ mod tests {
         let file = session_file(Some("active"));
         let recorded_at = iso_from_unix_ms(now_ms());
         let agent_dir = agent_dir();
-        // A lease whose owner is long dead is stale ownership, not a live
-        // one: the gate must not park genuinely interrupted work behind a
-        // dead holder's record.
         std::env::set_var(crate::lease::SESSION_LEASES_ENABLED_ENV, "1");
         let lease = crate::lease::acquire_runtime_session_lease(&file, &agent_dir);
         std::env::remove_var(crate::lease::SESSION_LEASES_ENABLED_ENV);

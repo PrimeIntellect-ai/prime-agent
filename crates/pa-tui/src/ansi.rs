@@ -1,15 +1,7 @@
-//! ANSI encoding of styled lines (used by debug output and tests) and the general-purpose ANSI
-//! stripper (TS `stripAnsi` in utils.ts).
-
 use crate::{Line, Span};
 use ratatui::style::{Color, Modifier};
 use std::fmt::Write;
 
-/// Remove all escape sequences (CSI, OSC, DCS, APC/PM/SOS, two-char escapes), leaving plain
-/// text — the exact port of TS `stripAnsi`: the common CSI form goes first (its regex fast
-/// path), then the shared scanner handles the wider grammar. An ESC immediately before a line
-/// separator stays (TS strips neither half of `ESC \n`).
-///
 /// # Panics
 ///
 /// Cannot panic for any valid `str`: the internal `expect`s guard byte-scan invariants.
@@ -18,8 +10,6 @@ pub fn strip_ansi(text: &str) -> String {
     if !text.contains('\u{1b}') {
         return text.to_string();
     }
-    // COMMON_CSI_REGEX: `\x1b\[[0-9;:?<=>]*[\x40-\x7e]`, anywhere in the string (including
-    // inside control strings — TS strips those too).
     let mut common_csi_stripped = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -87,7 +77,6 @@ fn bg_code(color: Color) -> Option<String> {
     })
 }
 
-/// Encode a line as an ANSI string with SGR sequences.
 #[must_use]
 pub fn line_to_ansi(line: &Line) -> String {
     let mut out = String::new();
@@ -145,13 +134,11 @@ fn sgr_codes(span: &Span) -> Option<String> {
     }
 }
 
-/// Plain-text version of a line.
 #[must_use]
 pub fn line_to_plain(line: &Line) -> String {
     line.iter().map(|s| s.content.as_str()).collect()
 }
 
-/// Render lines to an ANSI text block (with newlines). Pads to `width`.
 #[must_use]
 pub fn lines_to_ansi_block(lines: &[Line], width: usize) -> String {
     let mut out = String::new();
@@ -188,9 +175,6 @@ mod tests {
         );
     }
 
-    /// Goldens generated from the live TS `stripAnsi` binary (the parity ground truth): the
-    /// common CSI fast path, OSC-8 (BEL- and ST-terminated), DCS, APC with astral content,
-    /// SOS, the two-char rule, ESC-before-newline preserved, and malformed CSI.
     #[test]
     fn strip_ansi_matches_ts_goldens() {
         let cases: Vec<(&str, &str)> = vec![

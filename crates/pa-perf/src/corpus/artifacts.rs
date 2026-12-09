@@ -1,8 +1,3 @@
-//! The session-artifact trees: per-session artifact dirs (kernel-state
-//! stubs, harness state, retired heartbeat jobs), the subagent session
-//! files, and the ledger edges that make them roster-visible — all through
-//! the product's own writers where they exist.
-
 use std::path::{Path, PathBuf};
 
 use pa_core::refinement::{
@@ -14,8 +9,6 @@ use serde_json::json;
 use crate::corpus::rows::SessionSpec;
 use crate::rng::{iso_from_millis, Rng};
 
-/// The subagent tree shape: fanout per level, total depth, and the row count
-/// of each child session file, plus whether to populate artifact partitions.
 pub(crate) struct SubagentTree {
     pub fanout: usize,
     pub max_depth: u32,
@@ -23,7 +16,6 @@ pub(crate) struct SubagentTree {
     pub artifacts: bool,
 }
 
-/// The worker-name bank for subagent ledger edges.
 const WORKER_NAMES: [&str; 12] = [
     "worker",
     "helper",
@@ -39,13 +31,8 @@ const WORKER_NAMES: [&str; 12] = [
     "optimizer",
 ];
 
-/// A valid empty-dict pickle payload (protocol 4): the kernel-state sidecar
-/// stub unpickles cleanly to zero restored names.
 const EMPTY_PICKLE: &[u8] = b"\x80\x04}\x94.";
 
-/// Write one session's artifact partition: the kernel-state manifest and
-/// payload, plus (per `rng`) a local harness store and a retired heartbeat.
-///
 /// # Errors
 ///
 /// Propagates filesystem failures.
@@ -151,17 +138,10 @@ pub(crate) fn write_artifact_dir(
     Ok(())
 }
 
-/// One subagent tree node's spawn: the child session dir + file, its own
-/// artifact partition, the ledger edge, and the recursion into grandchildren.
-/// The child session file lives at
-/// `<agent>/session-artifacts/<parent-session-id>/sub-<childId>/` (the
-/// product's `rlm_child_session_dir` layout); grandchildren key on the
-/// child's own session id at the artifact root.
-///
 /// # Errors
 ///
 /// Propagates ledger and filesystem failures.
-#[allow(clippy::too_many_arguments)] // one node carries the ledger, parent identity and tree-generation context
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_child(
     ledger: &RlmSpawnLedger,
     artifacts_root: &Path,
@@ -199,7 +179,6 @@ pub(crate) fn spawn_child(
             rng,
         )?;
         crate::corpus::set_mtime(&child_file, child_start + 10_000)?;
-        // The child's OWN artifact partition sits under the parent's tree.
         if tree.artifacts {
             write_artifact_dir(
                 &artifacts_root

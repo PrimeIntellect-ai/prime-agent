@@ -1,11 +1,3 @@
-//! The kernel notice seam (the TS async-bash-completion wake): the
-//! `bash.completed`/`bash.consumed` notices plus the `factory.progress`
-//! run-milestone notice that rides the same steering delivery. Here live
-//! the shared notice types, the TS payload validation, and the
-//! host-handler registration, plus the in-process sinks a daemonless
-//! embedding uses — the notice row steers onto the session's own agent
-//! and the embedding's wake fires.
-
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
@@ -20,27 +12,18 @@ use super::messages::{
 };
 use super::{session_message_to_loop, SessionAgentMessage};
 
-/// One kernel notice the host admits as a steering row (TS
-/// `_promptInjectedMessage` with `streamingBehavior: "steer"`,
-/// `queueIfBusy`, and `resumeIfIdle`): a detached bash completion
-/// (`bash.completed`) or a factory run milestone (`factory.progress`).
 #[derive(Debug, Clone)]
 pub struct KernelNotice {
-    /// The durable custom row the woken or steered turn carries.
     pub row: CustomMessage,
-    /// The queue strip's label for the row's preview.
     pub preview_label: &'static str,
 }
 
 impl KernelNotice {
-    /// The completion notice for one finished detached command.
     #[must_use]
     pub fn bash_completion(pid: u32, command: &str, exit_code: i64) -> Self {
         Self::bash_completion_with_provenance(pid, command, exit_code, false)
     }
 
-    /// The completion notice for one finished detached command, carrying
-    /// explicit-stop provenance.
     #[must_use]
     pub fn bash_completion_with_provenance(
         pid: u32,
@@ -141,9 +124,6 @@ pub fn register_kernel_notice_host_handlers(
             let completion = completion.clone();
             Box::pin(async move {
                 let notice = validate_completion(&payload.data)?;
-                // Any closed-session gate is the sink's (the daemon
-                // worker refuses injections after kill/shutdown like TS
-                // `_disposed`; the in-process sinks bind a weak agent).
                 completion(notice);
                 Ok(serde_json::json!({}))
             })
@@ -203,8 +183,6 @@ fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
     Ok(notice)
 }
 
-/// TS `createAsyncBashConsumedHostHandler` validation: a positive integer pid and a
-/// non-empty command (pids are reused across handles, so the command disambiguates).
 fn validate_consumed(data: &Value) -> anyhow::Result<BashConsumedNotice> {
     let pid = data
         .get("pid")
@@ -221,9 +199,6 @@ fn validate_consumed(data: &Value) -> anyhow::Result<BashConsumedNotice> {
     Ok(BashConsumedNotice { pid, command })
 }
 
-/// The kernel factory executor's milestone payload (`FactoryExecutor._milestone`
-/// in `rlm/factory.py`): non-empty `run_id`, `kind`, and `detail` strings, and
-/// an optional non-empty `node` string.
 fn validate_factory_progress(data: &Value) -> anyhow::Result<KernelNotice> {
     let text = |key: &str| {
         data.get(key)
@@ -248,18 +223,8 @@ fn validate_factory_progress(data: &Value) -> anyhow::Result<KernelNotice> {
     })
 }
 
-/// The session's agent through which the in-process sinks steer and
-/// withdraw: late-bound because the handlers register before the agent
-/// exists, and weak so the handler -> agent -> kernel -> handler graph
-/// stays acyclic (a dropped session's handlers bind nothing).
 pub type BashNoticeAgentSlot = Arc<Mutex<Option<Weak<pa_agent::agent::Agent>>>>;
 
-/// The in-process sinks over one session's own agent (the daemonless
-/// embeddings): a notice steers its row (`[bash-done]` or
-/// `[factory-progress]`) onto the agent's steering queue and fires the
-/// embedding's wake (TS `queueIfBusy: true` + `resumeIfIdle: true` — the
-/// row rides the steering lane and the embedding resumes the idle run); a
-/// consumed notice withdraws the queued completion row.
 pub fn register_in_process_kernel_notice_handlers(
     wake: &BashNoticeWake,
     agent_slot: &BashNoticeAgentSlot,
@@ -271,9 +236,6 @@ pub fn register_in_process_kernel_notice_handlers(
         let Some(agent) = bound_agent(&consumed_slot) else {
             return;
         };
-        // One read withdraws one notice (TS 5865-5869; the daemon's
-        // front-most rule): pid reuse can queue an identical key twice
-        // and the read belongs to the older handle.
         let withdrawn = std::cell::Cell::new(false);
         agent.remove_queued_messages(|row| {
             !withdrawn.get() && is_queued_completion_row(row, &notice) && {
@@ -285,12 +247,6 @@ pub fn register_in_process_kernel_notice_handlers(
     register_kernel_notice_host_handlers(notice, consumed, handlers);
 }
 
-/// The in-process notice sink over one session's own agent: a notice steers
-/// its row onto the agent's steering queue and fires the embedding's wake
-/// (TS `queueIfBusy: true` + `resumeIfIdle: true` — the row rides the
-/// steering lane and the embedding resumes the idle run). Shared by the
-/// `bash.completed` host handler and the daemonless background-cell lane,
-/// so every kernel notice a daemonless embedding admits rides one path.
 fn in_process_notice_sink(
     wake: &BashNoticeWake,
     agent_slot: &BashNoticeAgentSlot,
@@ -309,12 +265,6 @@ fn in_process_notice_sink(
     })
 }
 
-/// The daemonless embedding's default `on_background_cell` sink (T-0328): an
-/// auto-backgrounded cell's completion rides the same in-process lane the
-/// `bash.completed` notices do — its `[cell-done]` row steers onto this
-/// session's own agent and the embedding's wake fires — instead of vanishing
-/// with no daemon worker to admit it. Wiring this lane is what lets the
-/// daemonless cell wait budget arm.
 pub fn in_process_background_cell_sink(
     wake: &BashNoticeWake,
     agent_slot: &BashNoticeAgentSlot,
@@ -327,7 +277,6 @@ pub fn in_process_background_cell_sink(
     )
 }
 
-/// The bound agent behind the late slot, when the session still lives.
 fn bound_agent(slot: &BashNoticeAgentSlot) -> Option<Arc<pa_agent::agent::Agent>> {
     slot.lock()
         .expect("bash notice agent slot lock")
@@ -335,8 +284,6 @@ fn bound_agent(slot: &BashNoticeAgentSlot) -> Option<Arc<pa_agent::agent::Agent>
         .and_then(Weak::upgrade)
 }
 
-/// Whether one queued loop row is the completion notice for this
-/// pid+command (the row's details carry both — pids alone are reused).
 fn is_queued_completion_row(row: &AgentMessage, notice: &BashConsumedNotice) -> bool {
     let AgentMessage::Custom(custom) = row else {
         return false;
@@ -396,8 +343,6 @@ mod tests {
         (agent, slot, wakes, handlers)
     }
 
-    /// One settled cell result for the notice tests: the identity fields
-    /// of the notice under test, every other field empty.
     fn settled_result(
         status: crate::kernel::shared::ExecuteStatus,
         duration_ms: u64,
@@ -422,7 +367,6 @@ mod tests {
         }
     }
 
-    /// One auto-backgrounded cell's outcome for the notice tests.
     fn outcome(
         cell_id: &str,
         reason: crate::kernel::shared::DetachReason,
@@ -435,10 +379,6 @@ mod tests {
         }
     }
 
-    /// A rich completion carries its image attachments as content blocks
-    /// (the inbox declines block content, so it rides the full-row lane);
-    /// the row's details keep the cell's identity only (the structured
-    /// result details are the foreground tool result's own).
     #[test]
     fn a_rich_completion_carries_images_as_blocks() {
         let mut result = settled_result(
@@ -492,7 +432,6 @@ mod tests {
         );
     }
 
-    /// A text-only completion stays a plain text row (the inbox route).
     #[test]
     fn a_text_completion_stays_plain_text() {
         for attachments in [None, Some(vec![])] {
@@ -708,8 +647,6 @@ mod tests {
             .get("bash.completed")
             .expect("the completion handler registered")
             .clone();
-        // Pid reuse queues an identical key twice (the read belongs to
-        // the older handle).
         dispatch(&completed, completed_payload(4321, "sleep 1", 0))
             .await
             .expect("the first notice is accepted");
@@ -836,7 +773,6 @@ mod tests {
         assert_eq!(details["exitCode"], 1);
         assert!(details.get("stopped").is_none());
 
-        // Exit 0 stays normal even if stopped is true on the wire.
         let zero = validate_completion(&serde_json::json!({
             "type": "bash.completed",
             "pid": 4321,

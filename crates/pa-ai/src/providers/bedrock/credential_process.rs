@@ -1,7 +1,3 @@
-//! AWS `credential_process` support: a profile in the AWS config file names a command that prints
-//! version 1 credential JSON (`AccessKeyId`, `SecretAccessKey`, `SessionToken`, `Expiration`). The
-//! result is cached per profile and command until shortly before it expires.
-
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -9,29 +5,22 @@ use serde_json::Value;
 
 use crate::providers::bedrock::auth::{profile_section_matches, AwsCredentials};
 
-/// Refresh this long before the credentials expire so a request never signs with a dead token.
 const REFRESH_MARGIN_SECS: u64 = 300;
 
 struct CachedCredentials {
     credentials: AwsCredentials,
-    /// `None` when the process reported no `Expiration` (non-expiring credentials).
     expires_at: Option<u64>,
 }
 
-/// Keyed by profile name and command, so an edited `credential_process` never serves the old
-/// command's credentials.
 static CACHE: LazyLock<Mutex<HashMap<String, CachedCredentials>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// When the process output's `Expiration` says the credentials lapse.
 enum Expiry {
     Never,
     At(u64),
-    /// Present but not a timestamp we can read: use the credentials once, never cache them.
     Unknown,
 }
 
-/// The `credential_process` command of `profile` in an AWS config file.
 fn find_command(config: &str, profile: &str) -> Option<String> {
     let mut in_section = false;
     for line in config.lines() {
@@ -52,8 +41,6 @@ fn find_command(config: &str, profile: &str) -> Option<String> {
     None
 }
 
-/// Seconds since the Unix epoch for an RFC 3339 timestamp (`Z` or a `±HH:MM` offset); fractional
-/// seconds are ignored.
 fn parse_rfc3339(text: &str) -> Option<u64> {
     let (date, rest) = text.trim().split_once(['T', 't'])?;
     let (time, offset_secs) = if let Some(time) = rest.strip_suffix(['Z', 'z']) {
@@ -89,7 +76,6 @@ fn parse_rfc3339(text: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs).ok()
 }
 
-/// Parse what a `credential_process` prints (the AWS version 1 JSON document).
 fn parse_output(stdout: &[u8]) -> Option<(AwsCredentials, Expiry)> {
     let value: Value = serde_json::from_slice(stdout).ok()?;
     let field = |name: &str| {
@@ -111,9 +97,6 @@ fn parse_output(stdout: &[u8]) -> Option<(AwsCredentials, Expiry)> {
     Some((credentials, expiry))
 }
 
-/// Dropping the returned future kills the spawned shell (and the command, when the shell runs it
-/// in place), so a caller that stops waiting (cancellation, timeout) is not tied to a stalled
-/// `credential_process`.
 async fn run(command: &str) -> Option<Vec<u8>> {
     // Like Node's `exec` (the TS SDK's runner): `cmd /d /s /c "<command>"` passed verbatim, since
     // cmd.exe does not understand the MSVC quoting `arg` applies, which breaks quoted paths.
@@ -132,7 +115,6 @@ async fn run(command: &str) -> Option<Vec<u8>> {
         process.args(["-c", command]);
         process
     };
-    // `output()` closes stdin and captures stderr, so neither reaches the TUI.
     let output = process.kill_on_drop(true).output().await.ok()?;
     if !output.status.success() {
         tracing::warn!(
@@ -151,8 +133,6 @@ fn unix_now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-/// Credentials from `profile`'s `credential_process` in the AWS config file text, served from the
-/// cache while they stay valid for more than `REFRESH_MARGIN_SECS`.
 pub(crate) async fn credentials_from_process(
     profile: &str,
     config: &str,
@@ -233,8 +213,6 @@ mod tests {
         path
     }
 
-    /// A profile whose only credential source is a `credential_process` stub script resolves to
-    /// the script's credentials, and a second request is served from the cache.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_credential_process_profile_runs_its_stub_script_once() {
@@ -269,7 +247,6 @@ mod tests {
         assert_eq!(runs.lines().count(), 1);
     }
 
-    /// Credentials inside the refresh margin are fetched again rather than reused.
     #[cfg(unix)]
     #[tokio::test]
     async fn expiring_process_credentials_are_refreshed() {
@@ -297,8 +274,6 @@ mod tests {
         assert_eq!(runs.lines().count(), 2);
     }
 
-    /// Editing a profile's `credential_process` runs the new command instead of serving the old
-    /// command's cached credentials.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_changed_command_does_not_reuse_the_old_commands_credentials() {
@@ -333,14 +308,11 @@ mod tests {
         );
     }
 
-    /// A caller that stops waiting on a stalled process (cancellation or timeout drops the future)
-    /// kills it rather than leaving it running.
     #[cfg(unix)]
     #[tokio::test]
     async fn dropping_a_stalled_resolution_kills_the_process() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("pid");
-        // The shell records its own pid, then becomes the stalled command in place.
         let config = format!(
             "[profile cp-stub-stalled]\ncredential_process = echo $$ > '{}'; exec sleep 600\n",
             pid_file.display()
@@ -362,7 +334,6 @@ mod tests {
             } => pid,
         };
 
-        // The resolution future is dropped once the select returns; its process must exit.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let state = std::process::Command::new("ps")
@@ -381,8 +352,6 @@ mod tests {
         }
     }
 
-    /// The AWS docs' Windows form: a quoted script path plus a quoted argument with spaces reaches
-    /// the script intact.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_quoted_windows_command_path_and_argument_run() {

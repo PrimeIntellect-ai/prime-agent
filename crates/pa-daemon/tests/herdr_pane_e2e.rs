@@ -1,16 +1,3 @@
-//! The built-in Herdr connector e2e: the session-scoped pane reporting
-//! proven against the TS boot-context bug class. The harness boots the
-//! real supervisor — and so its worker children — inside a HOSTILE
-//! Herdr ambient env (`w0:boot`, the pane the daemon itself "runs in"),
-//! while the session's pane identity travels on the create payload only.
-//! Every report on the fake pane-state socket must carry the payload
-//! pane, never the boot pane, across the whole lifecycle: idle at the
-//! create (with the session file reference and the resume argv), working
-//! at the turn start, idle at the settle, and the release as the kill's
-//! last write. The env-less session stays silent (no boot-context bleed
-//! — the TS daemon's shared-process failure mode cannot recur here) until
-//! its attach adopts the pane identity (adopt-if-absent).
-// Pedantic-gate dispositions (fleet-uniform ruling; see create_join_e2e).
 #![allow(clippy::large_futures)]
 #![allow(
     clippy::cast_possible_truncation,
@@ -47,9 +34,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python (the same resolution the MCP product-path e2e
-/// uses): an explicit `PA_E2E_KERNEL_PYTHON`, else the machine's live
-/// install. Skipped (with a note) on machines without one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -74,10 +58,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Spawn the real supervisor inside a HOSTILE Herdr ambient env: the
-/// daemon (and every worker it spawns) "boots" in pane `w0:boot` — the
-/// boot-context bug class setup. The session's own pane identity must
-/// come from the create payload, never from here.
 fn spawn_supervisor(
     socket: &Path,
     agent_dir: &Path,
@@ -96,15 +76,9 @@ fn spawn_supervisor(
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
-        // THE HOSTILE BOOT CONTEXT: a Herdr pane identity in the daemon's
-        // own process env. If the reporter ever read the ambient env (the
-        // TS bug class), every report would carry `w0:boot`.
         .env("HERDR_ENV", "1")
         .env("HERDR_SOCKET_PATH", herdr_socket)
         .env("HERDR_PANE_ID", "w0:boot")
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -127,9 +101,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// The fake Herdr pane-state socket: one JSON request line per
-/// connection (the connector's wire contract — one request, one
-/// response byte, close), every request recorded in arrival order.
 fn fake_herdr(socket: &Path) -> Arc<Mutex<Vec<Value>>> {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let listener = UnixListener::bind(socket).expect("bind the fake herdr socket");
@@ -173,7 +144,6 @@ fn wait_for_requests(requests: &Arc<Mutex<Vec<Value>>>, count: usize) {
     }
 }
 
-/// Every record must carry the payload pane — the boot pane never wins.
 fn assert_no_boot_pane(requests: &Arc<Mutex<Vec<Value>>>, expected_pane: &str) {
     let frames = requests.lock().unwrap();
     for frame in frames.iter() {
@@ -184,7 +154,6 @@ fn assert_no_boot_pane(requests: &Arc<Mutex<Vec<Value>>>, expected_pane: &str) {
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -248,8 +217,6 @@ fn write_faux_script(dir: &Path, responses: &Value) -> PathBuf {
     path
 }
 
-/// The payload pane identity (what the client sends on the create): the
-/// allowlist the connector consumes, the socket under the test's control.
 fn pane_env(herdr_socket: &Path, pane_id: &str) -> Value {
     json!({
         "HERDR_ENV": "1",
@@ -260,11 +227,6 @@ fn pane_env(herdr_socket: &Path, pane_id: &str) -> Value {
     })
 }
 
-/// The pane-reporting lifecycle against the TS boot-context bug class:
-/// the session created inside the hostile ambient env reports ONLY for
-/// the pane its create payload carried — idle with the session file
-/// reference at the create, working at the turn start, idle at the
-/// settle, and the release as the kill's last write, with silence after.
 #[test]
 fn the_session_reports_its_payload_pane_across_the_lifecycle() {
     let Some(kernel_python) = kernel_python() else {
@@ -284,8 +246,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // CREATE: the client that owns the pane sends its identity on the
-    // create payload only.
     let created = client.request(
         "create-a",
         &json!({
@@ -311,8 +271,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
         .expect("session file")
         .to_string();
 
-    // The create's idle report: the payload pane (never the boot pane),
-    // the session file reference, the resume argv, a live seq.
     wait_for_requests(&requests, 1);
     let report = requests.lock().unwrap()[0].clone();
     assert_eq!(report["method"], "pane.report_agent");
@@ -330,7 +288,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
     assert!(params["seq"].as_u64().expect("seq") > 0);
     assert_no_boot_pane(&requests, "w1:payload");
 
-    // A scripted turn: working at the run start, idle at the settle.
     let prompted = client.request(
         "prompt-a",
         &json!({ "type": "prompt", "activeSessionId": session_id, "message": "run the turn" }),
@@ -349,7 +306,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
             "the settle never reported idle: {}",
             frames[2]
         );
-        // The seq chain is monotonic.
         let seqs: Vec<u64> = frames
             .iter()
             .map(|frame| frame["params"]["seq"].as_u64().expect("seq"))
@@ -361,7 +317,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
     }
     assert_no_boot_pane(&requests, "w1:payload");
 
-    // THE STOP: the kill's release is the last write on the wire.
     let killed = client.request(
         "kill-a",
         &json!({ "type": "kill", "activeSessionId": session_id }),
@@ -382,7 +337,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
             "the release seq must stay above the last report's"
         );
     }
-    // Silence after the release: nothing may reclaim the pane.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(
         requests.lock().unwrap().len(),
@@ -392,10 +346,6 @@ fn the_session_reports_its_payload_pane_across_the_lifecycle() {
     );
 }
 
-/// The env-less session (the cron-created case): it stays silent — the
-/// hostile ambient env never produces a boot-context report — until the
-/// pane that opens it attaches its identity, which the session ADOPTS
-/// (adopt-if-absent), reports for, and releases at its stop.
 #[test]
 fn an_envless_session_stays_silent_until_its_attach_adopts_the_pane() {
     let Some(kernel_python) = kernel_python() else {
@@ -415,8 +365,6 @@ fn an_envless_session_stays_silent_until_its_attach_adopts_the_pane() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // CREATE with NO env: the session runs, and nothing reports for the
-    // boot pane — the ambient env cannot reach the reporter.
     let created = client.request(
         "create-b",
         &json!({
@@ -443,9 +391,6 @@ fn an_envless_session_stays_silent_until_its_attach_adopts_the_pane() {
         requests.lock().unwrap()
     );
 
-    // ATTACH carrying the pane identity: the session adopts it
-    // (adopt-if-absent — the reporter was disabled, never bound to
-    // another pane) and force-publishes its current state.
     let attached = client.request(
         "attach-b",
         &json!({
@@ -462,7 +407,6 @@ fn an_envless_session_stays_silent_until_its_attach_adopts_the_pane() {
     assert_eq!(report["params"]["state"], "idle");
     assert_no_boot_pane(&requests, "w2:adopted");
 
-    // The stop releases the adopted pane — the last write.
     let killed = client.request(
         "kill-b",
         &json!({ "type": "kill", "activeSessionId": session_id }),

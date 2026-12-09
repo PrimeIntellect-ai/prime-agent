@@ -1,4 +1,3 @@
-"""Mocked ownership/cleanup guards; no product binaries or kernels are started."""
 from pathlib import Path
 import signal
 import unittest

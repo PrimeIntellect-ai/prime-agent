@@ -1,18 +1,11 @@
-//! Direct-attach transport e2e: a client attaches through a supervisor-
-//! issued ticket, streams over the worker's OWN socket, survives a
-//! supervisor `kill -9` mid-stream, and reattaches after a restart; also
-//! verifies the peer gate (single-use grants, session-plane allowlist).
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -52,9 +45,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers: the worker's
-        // supervisor-lost exit (TS `exitIfSupervisorOrphanedForTooLong`) runs on this short
-        // window, not the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -213,7 +203,6 @@ impl WorkerClient {
         }
     }
 
-    /// The next session-event frame payload, or `None` once the connection closes.
     fn next_event(&mut self, timeout: Duration) -> Option<Value> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -294,7 +283,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    // Turn 1 is slow so it is streaming when the supervisor dies; turn 2 proves the reattach works.
     let script_path = dir.path().join("script.json");
     std::fs::write(
         &script_path,
@@ -355,8 +343,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         "ticket TTL is the TS 10s window"
     );
 
-    // The grant is registered in the worker's memory: peer_auth admits the ticket, and
-    // the grant burns on first use.
     let (mut worker, _hello) = WorkerClient::connect(&identity.socket_path);
     let auth = peer_auth(&mut worker, &ticket);
     assert_eq!(auth["success"], true, "peer auth failed: {auth}");
@@ -366,7 +352,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         identity.worker_instance_id
     );
 
-    // Replay of the same grant on a second connection is rejected.
     let (mut replay, _hello2) = WorkerClient::connect(&identity.socket_path);
     let replay_auth = peer_auth(&mut replay, &ticket);
     assert_eq!(
@@ -392,7 +377,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
     assert_eq!(attach["data"]["activeSessionId"], session_id);
     assert!(attach["data"]["snapshot"].is_object(), "snapshot present");
 
-    // Control-plane commands never ride the peer link.
     let denied = worker.request("list", &json!({ "type": "list" }));
     assert_eq!(
         denied["success"], false,
@@ -403,8 +387,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         "TS gate string"
     );
 
-    // Turn 1 streams over the DIRECT socket; the supervisor dies mid-stream and
-    // the stream must not even hiccup.
     let prompt = worker.request(
         "prompt",
         &json!({
@@ -414,9 +396,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         }),
     );
     assert_eq!(prompt["success"], true, "direct prompt failed: {prompt}");
-    // The accepted user message arrives as a message_start + message_end pair at turn
-    // start; the scripted reply arrives after its delayMs, so killing at the user row
-    // is still mid-turn.
     let mut saw_message_start = false;
     let event = loop {
         let event = worker
@@ -449,8 +428,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         }
     }
 
-    // Restart the supervisor on the same socket path; the roster rebuilds from the
-    // worker's re-registration.
     let mut daemon2 = spawn_supervisor(&socket, &agent_dir);
     wait_socket_ready(&socket);
     let (mut client2, _hello) = Client::connect(&socket);
@@ -473,8 +450,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
     };
     assert_eq!(roster.len(), 1, "roster rebuilt with the same session");
 
-    // A NEW ticket for the same session from the restarted supervisor, and a fresh
-    // direct attach with it.
     let ticket2 = get_ticket(&mut client2, &session_id);
     assert_eq!(ticket2["activeSessionId"], session_id);
     assert_ne!(
@@ -515,8 +490,6 @@ fn direct_attach_ticket_streams_across_supervisor_kill9() {
         let event = worker2
             .next_event(Duration::from_secs(10))
             .expect("second turn event");
-        // The user row arrives as its own message_end pair first; the answer is the
-        // assistant's final message_end.
         if event["event"]["type"] == "message_end"
             && event["event"]["message"]["role"] == "assistant"
         {
@@ -571,7 +544,7 @@ fn unused_ticket_expires() {
         .expect("session id")
         .to_string();
     let identity = load_worker_identity(&agent_dir, &socket, &session_id);
-    let _ = &daemon; // kept alive until the end; reaped by the Drop guard
+    let _ = &daemon;
 
     let ticket = get_ticket(&mut client, &session_id);
     let expires = pa_daemon::util::iso_to_unix_ms(ticket["expiresAt"].as_str().expect("expiry"))
@@ -586,8 +559,6 @@ fn unused_ticket_expires() {
         "an expired grant must not authenticate: {auth}"
     );
 
-    // A fresh ticket still works: expiry is per grant (the rejected connection was closed
-    // by the worker, so the fresh grant presents on a new connection).
     let fresh = get_ticket(&mut client, &session_id);
     let (mut worker2, _hello) = WorkerClient::connect(&identity.socket_path);
     let auth_fresh = peer_auth(&mut worker2, &fresh);

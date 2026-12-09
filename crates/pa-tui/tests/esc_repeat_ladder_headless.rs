@@ -1,9 +1,4 @@
-//! Headless e2e for the double-Escape repeat ladder's termination
-//! (operator report 2026-09-29): repeated Escape at the empty editor
-//! converges to the inert empty state — the repeat's tree action is one
-//! shot per input chain, and any non-Escape key re-arms the gesture.
 #![cfg(unix)]
-// The mock supervisor's request loop is one arm per wire command; splitting adds indirection.
 #![allow(clippy::too_many_lines)]
 
 mod support;
@@ -19,8 +14,6 @@ use support::{
 };
 
 impl MockSupervisor {
-    /// Serve one connection: the tree answer carries two entries so the selector actually mounts
-    /// (the empty-tree arm only notes "No entries").
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(stream, &[], |writer, Request { id, kind, .. }| {
@@ -98,8 +91,6 @@ impl MockSupervisor {
     }
 }
 
-/// A minimal settings seam for the harness: every getter returns its TS default, writes succeed
-/// without persistence.
 struct StubSettings;
 
 impl pa_tui::client_settings::ClientSettings for StubSettings {
@@ -248,9 +239,6 @@ fn esc() -> HeadlessStep {
     HeadlessStep::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
 }
 
-/// Run one plan against a fresh mock supervisor and return the captured frames. The headless
-/// capture dedupes consecutive identical frames, so each tree-selector mount lands as its own
-/// frame.
 fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     let outcome = run_headless(
         HeadlessPlan {
@@ -270,11 +258,8 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
     outcome.frames
 }
 
-/// The tree-selector pane's title row (the mount's needle).
 const TREE_PANE: &str = "Session Tree";
 
-/// Sixty Escape presses at the empty editor: the repeat's tree action fires exactly once and the
-/// ladder terminates instead of cycling the selector every second press.
 #[test]
 fn repeated_escape_converges_to_the_inert_empty_state() {
     let mut steps = vec![HeadlessStep::WaitMs(300)];
@@ -304,17 +289,12 @@ fn repeated_escape_converges_to_the_inert_empty_state() {
     );
 }
 
-/// A non-Escape key re-arms the gesture: after the converged inert tail, one arrow press starts a
-/// fresh input chain and the next double-Esc opens the selector again.
 #[test]
 fn a_non_escape_key_re_arms_the_double_escape_gesture() {
     let mut steps = vec![HeadlessStep::WaitMs(300)];
     for _ in 0..60 {
         steps.push(esc());
     }
-    // A real interaction with no side effect: the editor's right arrow
-    // (a cursor motion that stays put at the empty editor). Down would
-    // move the focus into the activity dock below the prompt.
     steps.push(HeadlessStep::Key(KeyEvent::new(
         KeyCode::Right,
         KeyModifiers::NONE,

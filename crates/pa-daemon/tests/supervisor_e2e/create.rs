@@ -1,19 +1,11 @@
-//! The create-command contract at the daemon wire: provider/model flags
-//! riding the config, the duplicate-name refusal, and the continue-recent
-//! refusal.
-
 use super::*;
 
-/// Explicit `--provider`/`--model` flags are authoritative for the worker's
-/// model resolution — no process-wide fallback may answer instead.
 #[test]
 fn create_config_model_flags_reach_the_worker_engine() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let socket = dir.path().join("daemon-flags.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // A models.json custom provider whose name has no env-key mapping: the
-    // only way the worker can resolve it is the wire config.
     std::fs::write(
         agent_dir.join("models.json"),
         serde_json::json!({
@@ -102,8 +94,6 @@ fn create_path_duplicate_name_fails_with_current_ts_string() {
     let created = client.read_response("c1");
     assert_eq!(created["success"], true, "first create failed: {created}");
 
-    // The TS string (`formatAgentSessionNameUnavailable`): the CLI's
-    // auto-rename retry keys off the `Agent name "..." is unavailable` prefix.
     client.send_command(
         "c2",
         &serde_json::json!({
@@ -127,7 +117,6 @@ fn create_path_duplicate_name_fails_with_current_ts_string() {
         "Agent name \"dup\" is unavailable: an agent of that name already exists at depth 0 under this parent"
     );
 
-    // An empty name keeps its own error (worker-side parity string).
     client.send_command(
         "c3",
         &serde_json::json!({
@@ -148,10 +137,6 @@ fn create_path_duplicate_name_fails_with_current_ts_string() {
     assert_eq!(empty["error"], "Session name cannot be empty");
 }
 
-/// A sanctioned divergence: the TS worker resolves `continueRecent` to the
-/// newest saved session for the cwd (any session on a shared dir, including
-/// one whose context and scheduled jobs resurrect); the daemon refuses the
-/// blind-resume form, and a create without the field still succeeds.
 #[test]
 fn create_with_continue_recent_is_refused() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -162,8 +147,6 @@ fn create_with_continue_recent_is_refused() {
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
 
-    // A saved session exists, so the refusal is the contract, not the
-    // empty-dir error it replaces.
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("sessions dir");
     let cwd = dir.path().display().to_string();
@@ -224,9 +207,6 @@ fn create_with_continue_recent_is_refused() {
     );
 }
 
-/// A cold reopen must discover project resources in the saved directory, even
-/// when the caller (Agents View inline Reply) sends no cwd. An explicit fallback
-/// or override must still win.
 #[test]
 fn cold_reopen_uses_saved_cwd_unless_explicitly_overridden() {
     let dir = tempfile::tempdir_in("/tmp").expect("temp dir");
@@ -381,7 +361,6 @@ fn missing_saved_cwd_requires_an_explicit_fallback() {
     assert_eq!(client.read_response("shutdown")["success"], true);
 }
 
-/// Uses a real Python kernel; only provider responses are scripted.
 #[test]
 #[ignore = "requires PRIME_AGENT_KERNEL_PYTHON with the kernel runtime installed"]
 fn cold_reopen_python_kernel_uses_saved_cwd_and_explicit_override() {

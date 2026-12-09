@@ -76,12 +76,6 @@ def observe(binary, root, receipt):
                                             instructions='Fixture no-op refinement')
             assert receipt['result'].get('refinementChildSpawned'), receipt['result']
             assert server.error is None, server.error
-            # The refine wire is fire-and-wake: the spawned refinement child
-            # plans asynchronously after the RPC returns (the synchronous
-            # in-process refiner call this check was written for is gone),
-            # so the planning request is awaited on the handler's readiness
-            # signal — the sibling checks' Condition pattern, never a
-            # sleep poll that can only fail on a later assert.
             with server.ready:
                 assert server.ready.wait_for(lambda: bool(server.requests), timeout=60), \
                     f'the planning POST never arrived: {server.error}' 
@@ -91,8 +85,6 @@ def observe(binary, root, receipt):
             expected = {'authorization': 'Bearer fixture-only', 'x-prime-team-id': 'team-1'}
             receipt['identity'] = actual
             assert actual == expected, actual
-            # The one request is the refinement child's (it answers with
-            # the proposal at once).
             assert server.requests[0]['auxiliary'], server.requests
             receipt['refine_verified'] = True
         finally:

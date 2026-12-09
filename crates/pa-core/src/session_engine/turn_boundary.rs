@@ -1,8 +1,3 @@
-//! The turn-boundary host-request surface: `model.info`, `compact.*`, and
-//! `refine.*`, reached by the kernel-side skill modules through `rlm.host_request`.
-//! `compact.run`/`refine.run` only SCHEDULE: executing inside the active turn
-//! would abort the requesting run, so the pending request is stored here.
-
 use std::sync::Arc;
 
 use pa_agent::agent::Agent;
@@ -18,44 +13,31 @@ use pa_types::usage::{calculate_context_tokens, estimate_tokens, valid_assistant
 use super::compact_session::{prepare_compaction, CompactSkip};
 use super::engine::SessionEngine;
 
-/// A scheduled compaction (kernel `compact.run`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingCompaction {
     pub instructions: Option<String>,
 }
 
-/// A scheduled refinement (kernel `refine.run`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingRefine {
     pub instructions: Option<String>,
     pub global: bool,
 }
 
-/// The model facts `model.info` reports (TS answers nulls when the session
-/// has no model; the Rust engine always resolves one).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelInfo {
     pub id: String,
     pub provider: String,
-    /// Input modalities (empty when the resolved model did not declare
-    /// any, e.g. harness-converted minimal models).
     pub input: Vec<pa_types::ai::ModelInput>,
 }
 
-/// The runtime the handlers read once the session is assembled;
-/// `create_session` binds this before returning.
 pub struct TurnBoundaryRuntime {
     pub agent: Arc<Agent>,
     pub session: Arc<Mutex<SessionManager>>,
-    /// The resolved model's context window; `None` when unknown (compact
-    /// status answers null tokens then).
     pub context_window: Option<u64>,
     pub model_info: ModelInfo,
 }
 
-/// Estimated context usage (TS `getContextUsage`): the last valid assistant
-/// usage plus trailing message estimates; `tokens`/`percent` are `None`
-/// right after a compaction without a usable post-compaction usage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextUsage {
     pub tokens: Option<u64>,
@@ -63,13 +45,9 @@ pub struct ContextUsage {
     pub percent: Option<f64>,
 }
 
-/// The turn-boundary state: pending requests plus the late-bound runtime,
-/// shared between the host bridge and the turn loop; build it in `Arc` form.
 #[derive(Default)]
 pub struct TurnBoundaryRequests {
     pub(super) refinement_settings: std::sync::OnceLock<crate::settings::SettingsManager>,
-    /// The late-bound runtime; `bind` is first-wins, and `rebind_model_facts`
-    /// swaps the model facts after a live model switch.
     runtime: std::sync::RwLock<Option<Arc<TurnBoundaryRuntime>>>,
     compaction: Mutex<Option<PendingCompaction>>,
     refine: Mutex<Option<PendingRefine>>,
@@ -86,7 +64,6 @@ impl TurnBoundaryRequests {
         Self::default()
     }
 
-    /// Bind the assembled session runtime (first bind wins).
     pub fn bind(&self, runtime: TurnBoundaryRuntime) {
         let mut cell = self
             .runtime
@@ -97,7 +74,6 @@ impl TurnBoundaryRequests {
         }
     }
 
-    /// `None` until the session is assembled.
     pub fn bound(&self) -> Option<Arc<TurnBoundaryRuntime>> {
         self.runtime
             .read()
@@ -111,8 +87,6 @@ impl TurnBoundaryRequests {
         let _ = self.refinements_in_flight.set(in_flight);
     }
 
-    /// Re-bind the model facts after a live model switch (the agent and
-    /// session cells stay).
     pub fn rebind_model_facts(&self, model_info: ModelInfo, context_window: Option<u64>) {
         let Some(current) = self.bound() else {
             return;
@@ -129,13 +103,10 @@ impl TurnBoundaryRequests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(updated));
     }
 
-    /// Take the pending compaction (the turn boundary consumes it once).
     pub async fn take_compaction(&self) -> Option<PendingCompaction> {
         self.compaction.lock().await.take()
     }
 
-    /// Schedule a compaction for the next turn boundary: the request's
-    /// instructions win, an absent one keeps what was already scheduled.
     pub async fn schedule_compaction(&self, instructions: Option<String>) {
         let mut slot = self.compaction.lock().await;
         let merged = PendingCompaction {
@@ -147,50 +118,36 @@ impl TurnBoundaryRequests {
         *slot = Some(merged);
     }
 
-    /// Whether a compaction is scheduled (TS `compact.status` `scheduled`).
     pub async fn compaction_scheduled(&self) -> bool {
         self.compaction.lock().await.is_some()
     }
 
-    /// The scheduled compaction without consuming it (the consumer
-    /// announces the run with the pending instructions first).
     pub async fn scheduled_compaction(&self) -> Option<PendingCompaction> {
         self.compaction.lock().await.clone()
     }
 
-    /// Take the pending refinement (the turn boundary consumes it once).
     pub async fn take_refine(&self) -> Option<PendingRefine> {
         self.refine.lock().await.take()
     }
 
-    /// Schedule a refinement for the next turn boundary; the caller owns the
-    /// merge contract (an absent field keeps the pending request's value).
     pub async fn schedule_refine(&self, pending: PendingRefine) {
         *self.refine.lock().await = Some(pending);
     }
 
-    /// Drop both pending requests (an aborted turn never services them;
-    /// a stale request must not leak into the next turn).
     pub async fn clear_pending(&self) {
         *self.compaction.lock().await = None;
         *self.refine.lock().await = None;
     }
 
-    /// Whether a refinement is queued (TS `refine.status` `pending`).
     pub async fn refine_pending(&self) -> bool {
         self.refine.lock().await.is_some()
     }
 
-    /// Register `model.info` (always present, like the TS `_hostHandlers`
-    /// default map).
     pub fn register_model_info_handler(
         self: &Arc<Self>,
         handlers: &mut HostRequestHandlers,
         model_info: ModelInfo,
     ) {
-        // Weak: the kernel holds these handlers for its whole life, so a
-        // strong capture here loops the ownership graph and pins a dropped
-        // session's kernel process until exit.
         let requests = Arc::downgrade(self);
         handlers.register(
             "model.info",
@@ -198,9 +155,6 @@ impl TurnBoundaryRequests {
                 let requests = requests.clone();
                 let model_info = model_info.clone();
                 Box::pin(async move {
-                    // The bound runtime is authoritative once live; the
-                    // registration-time facts cover pre-bind probes and a
-                    // dropped session (model.info always answers).
                     let model_info = requests
                         .upgrade()
                         .and_then(|requests| {
@@ -221,8 +175,6 @@ impl TurnBoundaryRequests {
         );
     }
 
-    /// Register `compact.status`/`compact.run`, gated by the compaction `agentCallable`
-    /// setting; `create_session` passes the resolved keep-recent budget.
     pub fn register_compact_handlers(
         self: &Arc<Self>,
         handlers: &mut HostRequestHandlers,
@@ -289,8 +241,6 @@ impl TurnBoundaryRequests {
                             "no active turn; compaction can only be requested while a turn is running",
                         ));
                     }
-                    // TS `prepareCompaction`: only schedule a compaction
-                    // that has history to summarize.
                     let entries = runtime.session.lock().await.retained_entries().to_vec();
                     if let Some(reason) =
                         compaction_request_skip_reason(&entries, keep_recent_tokens)
@@ -307,8 +257,6 @@ impl TurnBoundaryRequests {
         );
     }
 
-    /// Register `refine.status`/`refine.run`, gated by the depth-0-with-
-    /// local-harness-dir equivalent; `create_session` decides.
     pub fn register_refine_handlers(self: &Arc<Self>, handlers: &mut HostRequestHandlers) {
         let requests = Arc::downgrade(self);
         handlers.register(
@@ -394,9 +342,6 @@ impl TurnBoundaryRequests {
 }
 
 impl SessionEngine {
-    /// Consume a pending model-requested compaction at a turn boundary; taken regardless
-    /// of outcome, so a failed run is not silently re-run. `abort` cancels the run,
-    /// surfacing the abort marker error the consumer maps to its cancelled outcome.
     pub async fn consume_pending_compaction(
         &self,
         model: &pa_types::ai::Model,
@@ -404,7 +349,6 @@ impl SessionEngine {
         abort: Option<&pa_agent::abort::AbortSignal>,
     ) -> Option<anyhow::Result<super::compact_session::CompactOutcome>> {
         let pending = self.turn_boundary.take_compaction().await?;
-        // `compact` owns the cancel boundary: `abort` stops it only before the commit.
         Some(
             self.session
                 .compact(pending.instructions.as_deref(), model, api_key, abort)
@@ -433,8 +377,6 @@ impl SessionEngine {
     }
 }
 
-/// An optional string field with the exact TS validation message on a
-/// non-string value; `None` for absent/null.
 fn string_field(data: &Value, key: &str, error: &'static str) -> anyhow::Result<Option<String>> {
     match data.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -443,13 +385,10 @@ fn string_field(data: &Value, key: &str, error: &'static str) -> anyhow::Result<
     }
 }
 
-/// The `{ scheduled: false, reason }` give-up shape.
 fn no_active_turn(reason: &'static str) -> Value {
     json!({ "scheduled": false, "reason": reason })
 }
 
-/// The `compact.run` reason for a session that cannot prepare a
-/// compaction, distinct from the `/compact` skip message.
 fn compaction_request_skip_reason(
     entries: &[FileEntry],
     keep_recent_tokens: u64,
@@ -459,11 +398,6 @@ fn compaction_request_skip_reason(
         .map(CompactSkip::request_reason)
 }
 
-/// Estimated context usage: the last valid assistant usage anchors the
-/// estimate; messages after it use the chars/4 heuristic. `None` when
-/// the context window is unknown; `tokens`/`percent` `None` right
-/// after a compaction without a usable post-compaction usage.
-///
 /// # Panics
 ///
 /// The `expect` on the anchoring usage cannot fire: the index came from a
@@ -471,8 +405,6 @@ fn compaction_request_skip_reason(
 pub fn context_usage(entries: &[FileEntry], context_window: Option<u64>) -> Option<ContextUsage> {
     let context_window = context_window.filter(|window| *window > 0)?;
 
-    // Only usage from an assistant that responded after the latest
-    // compaction boundary is trustworthy.
     if let Some(compaction_index) = entries
         .iter()
         .rposition(|entry| matches!(entry, FileEntry::Compaction { .. }))
@@ -518,7 +450,6 @@ pub fn context_usage(entries: &[FileEntry], context_window: Option<u64>) -> Opti
     })
 }
 
-/// A message entry as raw JSON (the shared usage helpers read the wire shape).
 fn message_value(entry: &FileEntry) -> Option<Value> {
     match entry {
         FileEntry::Message { message, .. } => serde_json::to_value(message).ok(),

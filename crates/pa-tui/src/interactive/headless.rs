@@ -1,18 +1,10 @@
-//! The headless source: the scripted plan's vocabulary and the exit gate's settle snapshot - the
-//! verifier seam that drives the identical attach/submit/stream/render path without a TTY.
-
 use super::{AgentView, SessionUi};
 
-/// How the UI is driven.
 pub enum UiMode {
-    /// Raw-mode terminal on stdout.
     Terminal,
-    /// Headless plan: submitted prompts plus idle barriers, with rendered
-    /// frames captured for assertions.
     Headless(HeadlessPlan),
 }
 
-/// A scripted headless run.
 #[derive(Debug, Clone)]
 pub struct HeadlessPlan {
     pub steps: Vec<HeadlessStep>,
@@ -92,16 +84,10 @@ pub(super) struct HeadlessSettle {
     pub(super) auth_panel_open: bool,
     pub(super) traces_login_pending: bool,
     pub(super) mcp_auth_pending: bool,
-    /// The Anthropic subscription warning's `mark_anthropic_warning_shown`
-    /// write is still in flight (fire-and-forget in the product — the run
-    /// must still not end with the durable write un-acked; a lost mark
-    /// costs a repeated warning on the session's next open).
     pub(super) anthropic_warning_mark_pending: bool,
 }
 
 impl HeadlessSettle {
-    /// Read the gate's members off the loop state (the gate's exact conditions, in the
-    /// same order the gate historically checked them).
     pub(super) fn snapshot(
         session: &SessionUi,
         view: &AgentView,
@@ -125,12 +111,10 @@ impl HeadlessSettle {
         }
     }
 
-    /// Whether every settle member drained (the exit gate).
     pub(super) fn settled(&self) -> bool {
         self.blockers().is_empty()
     }
 
-    /// The members holding the run open (empty when settled).
     pub(super) fn blockers(&self) -> Vec<String> {
         let mut blockers = Vec::new();
         if self.pending_inputs > 0 {

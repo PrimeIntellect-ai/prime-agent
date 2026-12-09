@@ -1,5 +1,3 @@
-/// The version run parsed from a model id: every digit group, kept as text so components longer
-/// than `u64` still compare by numeric value; ids without digits parse to an empty run.
 pub(super) fn version_key(id: &str) -> Vec<String> {
     id.split(|character: char| !character.is_ascii_digit())
         .filter(|run| !run.is_empty())
@@ -7,9 +5,6 @@ pub(super) fn version_key(id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Version-descending order for the search sort's recency tier: higher versions first, over an
-/// equal prefix the longer run (the dated snapshot over its alias) first, ids without a version
-/// last. Components compare by numeric value, so no `u64` bound applies.
 pub(super) fn version_desc(a: &[String], b: &[String]) -> std::cmp::Ordering {
     for (a_part, b_part) in a.iter().zip(b.iter()) {
         let a_part = a_part.trim_start_matches('0');
@@ -25,7 +20,6 @@ pub(super) fn version_desc(a: &[String], b: &[String]) -> std::cmp::Ordering {
     b.len().cmp(&a.len())
 }
 
-/// Numeric-aware string compare: digit runs compare by value, everything else by characters.
 pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     fn split_run(text: &str) -> Option<(&str, bool)> {
         let first = text.chars().next()?;

@@ -1,9 +1,3 @@
-//! Literal-address URL checks for the MCP catalog validator and the local source loader. Structural
-//! checks only: NOT DNS, redirect, or rebinding SSRF enforcement — request-time network policy
-//! stays with the host/runtime.
-
-/// True when the host is a literal private, loopback, link-local or
-/// unspecified address (structural check only).
 pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
     let bare = hostname
         .trim_start_matches('[')
@@ -50,7 +44,6 @@ pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
                 if (words[0] & 0xffc0) == 0xfe80 {
                     return true;
                 }
-                // IPv6 unique-local fc00::/7.
                 if (words[0] & 0xfe00) == 0xfc00 {
                     return true;
                 }
@@ -60,8 +53,6 @@ pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
     false
 }
 
-/// A dotted-quad IPv4 literal: `Ok` for a canonical quad, `Refused` for a malformed
-/// or out-of-range quad (refused like TS), `None` when the host is not quad-shaped.
 enum ParsedIpv4 {
     Quad([u8; 4]),
     Refused,
@@ -76,7 +67,6 @@ fn parse_ipv4(host: &str) -> Option<ParsedIpv4> {
     for (index, part) in parts.iter().enumerate() {
         let value: u32 = part.parse().ok()?;
         if value > 255 {
-            // Out-of-range quad: refuse (matching TS Number.isInteger/<=255).
             return Some(ParsedIpv4::Refused);
         }
         octets[index] = value as u8;
@@ -84,8 +74,6 @@ fn parse_ipv4(host: &str) -> Option<ParsedIpv4> {
     Some(ParsedIpv4::Quad(octets))
 }
 
-/// Expand an IPv6 address into eight numeric 16-bit words; `None` when
-/// malformed (the caller refuses malformed addresses).
 fn expand_ipv6(address: &str) -> Option<[u16; 8]> {
     let (head, tail) = match address.split_once("::") {
         Some((head, tail)) => (head, Some(tail)),
@@ -103,7 +91,6 @@ fn expand_ipv6(address: &str) -> Option<[u16; 8]> {
     let total = head_parts.len() + tail_parts.len();
     let mut words = [0u16; 8];
     let fill = if tail.is_none() {
-        // No "::": all eight groups must be present and non-empty.
         if total != 8 || head_parts.iter().any(|part| part.is_empty()) {
             return None;
         }
@@ -151,8 +138,8 @@ mod tests {
             "[fc00::1]",
             "[fd12::1]",
             "[::ffff:127.0.0.1]",
-            "999.1.1.1", // malformed quads refuse
-            "[zz::1]",   // malformed v6 refuses
+            "999.1.1.1",
+            "[zz::1]",
         ] {
             assert!(
                 is_literal_private_or_loopback_host(host),

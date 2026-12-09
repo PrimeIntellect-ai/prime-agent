@@ -22,7 +22,6 @@ pub struct Contract {
 }
 
 impl Contract {
-    /// The contract for one state's declared outputs.
     #[must_use]
     pub fn for_outputs(machine: &Machine, outputs: &[Output]) -> Self {
         let mut records = Records::default();
@@ -48,8 +47,6 @@ impl Contract {
         }
     }
 
-    /// `{"outputs": [{"name", "type"}], "records": {name: [[field, type]]}}`
-    /// with types written in the machine.toml grammar (`text?` when optional).
     #[must_use]
     pub fn to_json(&self) -> Value {
         let outputs: Vec<Value> = self
@@ -72,8 +69,6 @@ impl Contract {
         json!({"outputs": outputs, "records": records})
     }
 
-    /// Read a contract back from [`Contract::to_json`]'s form.
-    ///
     /// # Errors
     /// Returns the first malformed part.
     pub fn from_json(value: &Value) -> Result<Self, String> {
@@ -136,9 +131,6 @@ impl Contract {
             .map(|(_, slot)| slot)
     }
 
-    /// Check each named value against its port. Unknown ports and wrong
-    /// values are all reported; nothing is partial.
-    ///
     /// # Errors
     /// Returns one `<port path>: <reason>` line per problem.
     pub fn check(&self, values: &Map<String, Value>) -> Result<(), Vec<String>> {
@@ -176,7 +168,6 @@ impl Contract {
         }
     }
 
-    /// The required ports `emitted` does not carry yet.
     #[must_use]
     pub fn missing(&self, emitted: &Map<String, Value>) -> Vec<&str> {
         self.outputs

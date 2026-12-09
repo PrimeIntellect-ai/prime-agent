@@ -1,5 +1,3 @@
-//! The `pa-perf` CLI: `corpus`, `bench`, `run`, and `report`.
-
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -16,119 +14,84 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate a deterministic corpus under an isolated agent dir.
     Corpus(CorpusArgs),
-    /// Drive the real release binary under a pty and measure one scenario.
     Bench(BenchArgs),
-    /// Generate the corpora and run every scenario on the corpus state it
-    /// needs (the CI and `make perf` entry point).
     Run(RunArgs),
-    /// Compare result JSONs against the baseline; fail on >2x regressions.
     Report(ReportArgs),
 }
 
 #[derive(clap::Args)]
 struct CorpusArgs {
-    /// The named profile providing the default knob values.
     #[arg(long, value_enum, default_value_t = Profile::Small)]
     profile: Profile,
-    /// The corpus root: created, then canonicalized (macOS /tmp -> /private/tmp).
     #[arg(long)]
     out: PathBuf,
-    /// The deterministic seed.
     #[arg(long, default_value_t = 7)]
     seed: u64,
-    /// Top-level sessions in the sessions dir.
     #[arg(long)]
     sessions: Option<usize>,
-    /// Rows per session.
     #[arg(long)]
     rows: Option<usize>,
-    /// Rows per subagent child session.
     #[arg(long)]
     child_rows: Option<usize>,
-    /// Rows of the one huge session.
     #[arg(long)]
     huge_rows: Option<usize>,
-    /// Subagent children per parent per level.
     #[arg(long)]
     fanout: Option<usize>,
-    /// Subagent tree depth.
     #[arg(long)]
     depth: Option<u32>,
-    /// How many sessions grow a subagent tree.
     #[arg(long)]
     tree_parents: Option<usize>,
-    /// One parent grows this many direct children (0 disables).
     #[arg(long)]
     wide_children: Option<usize>,
-    /// Sessions in sessions-archive/.
     #[arg(long)]
     archive: Option<usize>,
-    /// Files in the generated project dir.
     #[arg(long)]
     cwd_files: Option<usize>,
-    /// Write the per-session artifact partitions.
     #[arg(long, default_value_t = true)]
     artifacts: bool,
-    /// Write the window-cache sidecars via the product's window-store open.
     #[arg(long, value_enum, default_value_t = CacheMode::Cold)]
     cache: CacheMode,
 }
 
 #[derive(clap::Args)]
 struct BenchArgs {
-    /// The release binary under test.
     #[arg(long, default_value = "target/release/prime-agent")]
     binary: PathBuf,
-    /// The corpus root (holds corpus.json).
     #[arg(long)]
     corpus: PathBuf,
-    /// The scenario to measure.
     #[arg(long, value_enum)]
     scenario: Scenario,
-    /// Sampled runs (a warm-up run is always discarded first).
     #[arg(long, default_value_t = 10)]
     runs: usize,
-    /// Where the result JSON is written.
     #[arg(long)]
     json: PathBuf,
-    /// The per-run liveness deadline (seconds).
     #[arg(long, default_value_t = 180)]
     liveness_secs: u64,
 }
 
 #[derive(clap::Args)]
 struct RunArgs {
-    /// The release binary under test.
     #[arg(long, default_value = "target/release/prime-agent")]
     binary: PathBuf,
-    /// The named corpus profile for both generated corpora.
     #[arg(long, value_enum, default_value_t = Profile::Small)]
     profile: Profile,
-    /// The output root: the two corpora and results/ land under it.
     #[arg(long, default_value = "target/perf")]
     out: PathBuf,
-    /// The deterministic seed.
     #[arg(long, default_value_t = 7)]
     seed: u64,
-    /// Sampled runs per scenario (a warm-up run is always discarded first).
     #[arg(long, default_value_t = 10)]
     runs: usize,
-    /// The per-run liveness deadline (seconds).
     #[arg(long, default_value_t = 180)]
     liveness_secs: u64,
 }
 
 #[derive(clap::Args)]
 struct ReportArgs {
-    /// One or more bench result JSONs.
     #[arg(long, num_args = 1..)]
     results: Vec<PathBuf>,
-    /// The committed baseline file.
     #[arg(long, default_value = "crates/pa-perf/baseline.json")]
     baseline: PathBuf,
-    /// Where the markdown table is written (stdout when absent).
     #[arg(long)]
     markdown: Option<PathBuf>,
 }

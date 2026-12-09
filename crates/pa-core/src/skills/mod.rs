@@ -1,5 +1,3 @@
-//! Skill discovery, validation, and prompt formatting.
-
 pub mod diagnostics;
 pub mod discovery;
 pub mod frontmatter;
@@ -10,9 +8,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-/// Max name length per the Agent Skills spec.
 pub const MAX_NAME_LENGTH: usize = 64;
-/// Max description length per the Agent Skills spec.
 pub const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
 pub use diagnostics::{ResourceCollision, ResourceDiagnostic};
@@ -24,7 +20,6 @@ pub use prompt_templates::{
     LoadPromptTemplatesOptions, PromptTemplate,
 };
 
-/// Source provenance for a resource (the TS source-info shape).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceInfo {
@@ -50,9 +45,6 @@ pub enum SourceOrigin {
     TopLevel,
 }
 
-/// Markdown entry test: the file name carries a lowercase `.md` extension
-/// (TS `endsWith('.md')` parity: mixed-case suffixes stay undiscovered, and
-/// a bare `.md` name has no extension and does not count).
 #[must_use]
 pub fn skill_markdown_name(name: &str) -> bool {
     std::path::Path::new(name)
@@ -75,7 +67,6 @@ pub fn create_synthetic_source_info(
     }
 }
 
-/// Python runtime metadata for a Python-backed skill.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillPythonMetadata {
@@ -84,7 +75,6 @@ pub struct SkillPythonMetadata {
     pub pyproject_path: PathBuf,
 }
 
-/// A discovered skill.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Skill {
@@ -111,8 +101,6 @@ impl Skill {
         self.kind == SkillKind::Python
     }
 
-    /// The kind label the prompt inventory and telemetry share
-    /// (`<type>` in `format_skills_for_prompt`, `skill_kind` in events).
     #[must_use]
     pub fn kind_label(&self) -> &'static str {
         if self.is_python() {
@@ -123,7 +111,6 @@ impl Skill {
     }
 }
 
-/// Runtime info for kernel-side Python skill preparation.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PythonSkillRuntimeInfo {
@@ -133,8 +120,6 @@ pub struct PythonSkillRuntimeInfo {
     pub pyproject_path: PathBuf,
 }
 
-/// The runtime info for every Python skill in the list.
-///
 /// # Panics
 ///
 /// The `expect` cannot fire: a skill is marked `Python` only when its metadata was parsed.
@@ -203,8 +188,6 @@ pub(crate) fn validate_description(description: &str) -> Vec<String> {
 pub(crate) use validate_description as validate_skill_description;
 pub(crate) use validate_name as validate_skill_name;
 
-/// Format skills for a system prompt (Agent Skills XML standard); skills
-/// with `disable-model-invocation` are excluded.
 #[must_use]
 pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     let visible: Vec<&Skill> = skills
@@ -255,8 +238,6 @@ pub(crate) fn escape_xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// The `<skill ...>` message block for a skill: its file's body,
-/// frontmatter stripped. `None` when the file cannot be read.
 fn skill_block(skill: &Skill) -> Option<String> {
     let content = std::fs::read_to_string(&skill.file_path).ok()?;
     let body = frontmatter::strip_frontmatter(&content).trim().to_string();
@@ -269,14 +250,6 @@ fn skill_block(skill: &Skill) -> Option<String> {
     ))
 }
 
-/// Expand the `/skill:<name>` references of a message into `<skill ...>`
-/// blocks, each skill once (hidden skills included). A message that starts
-/// with a known `/skill:<name>` becomes its block followed by the rest of
-/// the message after a blank line; references elsewhere (standalone words
-/// outside code, see [`pa_types::skill_blocks::skill_references`]) prepend
-/// their blocks and leave the user's text as written. Unknown names, an
-/// unreadable skill file, and an already-expanded message pass through.
-/// Returns the skills the expansion used.
 #[must_use]
 pub fn expand_skill_command<'a>(text: &str, skills: &'a [Skill]) -> (String, Vec<&'a Skill>) {
     if pa_types::skill_blocks::parse_skill_block(text).is_some() {
@@ -373,8 +346,6 @@ mod tests {
         assert_eq!(used, vec![&skills[0]]);
         let parsed = pa_types::skill_blocks::parse_skill_block(&expanded).expect("parses");
         assert_eq!(parsed.name, "web-search");
-        // TS block shape: the references note rides inside the body,
-        // ahead of the frontmatter-stripped skill content.
         assert_eq!(
             parsed.content,
             format!(
@@ -397,8 +368,6 @@ mod tests {
 
     #[test]
     fn an_empty_frontmatter_block_is_a_warned_skip_not_a_panic() {
-        // TS no-frontmatter semantics: the whole document is the body, the
-        // description is missing, the skill is NOT loaded (warning).
         let dir = tempfile::tempdir().expect("tempdir");
         let skill_dir = dir.path().join("bare");
         std::fs::create_dir_all(&skill_dir).expect("mkdir");
@@ -413,9 +382,6 @@ mod tests {
 
     #[test]
     fn invalid_yaml_frontmatter_reports_the_parse_error() {
-        // An unquoted `: ` inside a plain scalar (the shipped factory skill's
-        // old description) is invalid YAML: the warning carries the parser's
-        // error instead of a misleading missing-description complaint.
         let dir = tempfile::tempdir().expect("tempdir");
         let skill_dir = dir.path().join("colon");
         std::fs::create_dir_all(&skill_dir).expect("mkdir");
@@ -439,7 +405,6 @@ mod tests {
 
     #[test]
     fn an_empty_frontmatter_name_falls_back_to_the_parent_directory() {
-        // TS `frontmatter.name || parentDirName`.
         let dir = tempfile::tempdir().expect("tempdir");
         let skill_dir = dir.path().join("named-dir");
         std::fs::create_dir_all(&skill_dir).expect("mkdir");

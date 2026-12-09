@@ -1,16 +1,3 @@
-//! The Decision API's shared decision path: the `decisionModel`
-//! settings reference resolved through the model registry exactly like
-//! `imageModel`, one decision request (state + one typed choice question)
-//! served in a single pass, and the answer protocol (choice, confidence,
-//! per-action probabilities). The decision child spawned by
-//! `rlm.spawn(kind="decision")` runs every message through this path; the
-//! model may be an ordinary chat model (one completion over the decision
-//! prompt) or a structured-decision endpoint (`api: "systemone"`, Prime
-//! Inference's `/systemone`), whose transport lives here — internal to the
-//! decision path, never a registered provider. The setting is the gate:
-//! unset (or unresolvable) and every decision refuses with an actionable
-//! message naming the setting.
-
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -20,30 +7,21 @@ use serde_json::{json, Value};
 
 use crate::models::{find_exact_model_reference_match, ModelRegistry};
 
-/// The default decision instructions (the choice question's default).
 const DEFAULT_INSTRUCTIONS: &str =
     "Choose the next action that best advances the goal given the observation.";
-/// One decision's output budget: the answer is a single small JSON object.
 const DECISION_MAX_TOKENS: u64 = 512;
-/// One decision call's wall-clock bound.
 const DECISION_TIMEOUT_MS: u64 = 30_000;
-/// The request's image cap.
 const MAX_IMAGES: usize = 4;
-/// The error body's bounded excerpt.
 const ERROR_BODY_CHARS: usize = 500;
 
-/// One parsed decision request: what the decision model is asked.
 #[derive(Debug, Clone)]
 struct DecisionRequest {
     state: Value,
     instructions: String,
-    /// (action name, when it applies), in request order.
     criteria: Vec<(String, String)>,
-    /// (mime type, base64 data) data-URL images, at most [`MAX_IMAGES`].
     images: Vec<(String, String)>,
 }
 
-/// Validate one decision request body into a [`DecisionRequest`].
 fn parse_decision_request(
     mut request: serde_json::Map<String, Value>,
 ) -> anyhow::Result<DecisionRequest> {
@@ -145,7 +123,6 @@ fn parse_decision_request(
     })
 }
 
-/// Split one `data:<mime>;base64,<data>` URL into its parts.
 fn parse_image_data_url(url: &str) -> anyhow::Result<(String, String)> {
     let invalid =
         || anyhow!("decision images must be data URL strings like \"data:image/png;base64,...\"");
@@ -163,15 +140,12 @@ fn parse_image_data_url(url: &str) -> anyhow::Result<(String, String)> {
     Ok((mime.to_string(), data.to_string()))
 }
 
-/// The actionable refusal when `decisionModel` is unset.
 fn unconfigured_message() -> String {
     "decisionModel is not set in settings.json. Set it to the decision model \
      reference (\"provider/model-id\" or a bare id), e.g. \"prime-inference/clef\"."
         .to_string()
 }
 
-/// The actionable refusal when the configured reference does not resolve to
-/// an available, authenticated model (the `imageModel` refusal shape).
 fn unusable_message(reference: &str) -> String {
     format!(
         "decisionModel \"{reference}\" could not be resolved to an available, \
@@ -292,8 +266,6 @@ pub fn resolve_decision_model(
     })
 }
 
-/// The system prompt every ordinary (non-structured) decision model runs
-/// with: the answer protocol.
 const DECISION_SYSTEM_PROMPT: &str = "You are System 1, the decision model of a real-time control \
 loop. Each request gives one situation (the state) and the actions available. Pick exactly one \
 action and reply with a single JSON object, nothing else:\n\n{\"action\": {\"choice\": \
@@ -302,7 +274,6 @@ action and reply with a single JSON object, nothing else:\n\n{\"action\": {\"cho
 confident you are that the choice is best. \"probabilities\" assigns a share to the action names. \
 Reply with JSON only: no prose, no markdown, no code fences.";
 
-/// The user half of one decision request.
 fn decision_user_text(request: &DecisionRequest) -> String {
     use std::fmt::Write as _;
     let mut text = String::with_capacity(256);
@@ -321,8 +292,6 @@ fn decision_user_text(request: &DecisionRequest) -> String {
     text
 }
 
-/// Build the completion context for one decision request: one user message
-/// (text plus image blocks for vision-capable models).
 fn build_decision_context(request: &DecisionRequest) -> pa_types::ai::Context {
     let content = if request.images.is_empty() {
         pa_types::ai::UserContent::Text(decision_user_text(request))
@@ -356,8 +325,6 @@ fn build_decision_context(request: &DecisionRequest) -> pa_types::ai::Context {
     }
 }
 
-/// The protocol asks for JSON only; tolerate a fenced or chatty reply by
-/// slicing to the outermost object before repair-parsing.
 fn parse_reply_json(raw: &str) -> anyhow::Result<Value> {
     let candidate = match (raw.find('{'), raw.rfind('}')) {
         (Some(start), Some(end)) if end > start => &raw[start..=end],
@@ -367,17 +334,10 @@ fn parse_reply_json(raw: &str) -> anyhow::Result<Value> {
         .map_err(|error| anyhow!("the decision model's reply was not valid JSON ({error}): {raw}"))
 }
 
-/// Parse the model's reply into the `answers.action` object: the choice must
-/// name one of the requested actions; confidence clamps to `0..=1`.
 fn parse_decision_answer(reply: &str, criteria: &[(String, String)]) -> anyhow::Result<Value> {
     decision_answer(&parse_reply_json(reply.trim())?, criteria)
 }
 
-/// Validate the parsed `answers` value into its `action` object: the choice
-/// must name one of the requested actions; confidence clamps to `0..=1`;
-/// probabilities must be finite, within `0..=1`, and named among the
-/// requested actions — a share outside that contract refuses the answer
-/// instead of passing a degenerate choice through.
 fn decision_answer(answers: &Value, criteria: &[(String, String)]) -> anyhow::Result<Value> {
     let actions: Vec<&str> = criteria.iter().map(|(name, _)| name.as_str()).collect();
     let Some(answer) = answers.get("action").and_then(Value::as_object) else {
@@ -427,20 +387,12 @@ fn decision_answer(answers: &Value, criteria: &[(String, String)]) -> anyhow::Re
     }))
 }
 
-/// `None` for non-finite numbers, so no `NaN`/`Infinity` crosses the bridge.
 fn finite_or_none(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-/// The api identifier of the System One structured-decision protocol: the
-/// decision request body POSTs to the model's baseUrl + `/systemone` and
-/// the reply envelope carries the answers (Prime Inference's hosted clef).
 const SYSTEMONE_API: &str = "systemone";
 
-/// Cancels the provider's detached task when the decision serve drops its
-/// reader — its own timeout, or a caller aborting the race — so the
-/// orphaned request releases its response and its connection instead of
-/// running on.
 struct CancelOnDrop(tokio_util::sync::CancellationToken);
 
 impl Drop for CancelOnDrop {
@@ -498,8 +450,6 @@ async fn serve_decision(
         return serve_systemone(resolved, &auth, deadline, request).await;
     }
     let context = build_decision_context(request);
-    // The request's cancellation token: the guard above cancels it when
-    // this serve drops, wherever the drop comes from.
     let signal = tokio_util::sync::CancellationToken::new();
     let _cancel_on_drop = CancelOnDrop(signal.clone());
     let options = pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
@@ -687,11 +637,6 @@ async fn serve_systemone(
     Ok(ServedDecision { action, usage })
 }
 
-/// The settings decision model's resolved selector (`"provider/id"`):
-/// the spawn seam uses this for the decision child's model, refusing with
-/// the same actionable messages as a decision when the setting is unset or
-/// unresolvable.
-///
 /// # Errors
 ///
 /// Returns the unset/unresolvable-setting refusal.
@@ -735,14 +680,11 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
 
-    /// Serve one decision synchronously over the fixture dirs.
     async fn decide(request: Value, dir: &Path) -> anyhow::Result<ServedDecision> {
         let resolved = resolve_decision_model(dir, dir).map_err(anyhow::Error::msg)?;
         serve_decision_request(request, &resolved).await
     }
 
-    /// A fixture agent dir: settings.json naming the decision model and a
-    /// custom registry provider carrying it.
     fn fixture_agent_dir(
         dir: &Path,
         decision_model: Option<&str>,
@@ -782,7 +724,6 @@ mod tests {
         } } });
         let error =
             |request: Value| async { decide(request, dir.path()).await.unwrap_err().to_string() };
-        // An unset reference and an unresolvable one name the setting.
         fixture_agent_dir(dir.path(), None, r#"["text"]"#).unwrap();
         assert_eq!(
             error(request.clone()).await,
@@ -802,8 +743,6 @@ mod tests {
             refusal.contains("or authenticate the provider"),
             "the refusal names the recovery: {refusal}"
         );
-        // A configured but unauthenticated reference is unusable too: the
-        // provider has no key, so the model never becomes available.
         std::fs::write(
             dir.path().join("models.json"),
             r#"{ "providers": { "fixture-decisions": {
@@ -1008,15 +947,8 @@ mod tests {
         );
     }
 
-    /// The timeout cancels the in-flight provider request, not just this
-    /// reader: the request carries a cancellation token (the factory step
-    /// captures it), and the timeout that drops the completion future
-    /// cancels it, so the detached provider task stops instead of holding
-    /// the response and its connection.
     #[tokio::test(start_paused = true)]
     async fn decision_timeouts_cancel_the_in_flight_provider_request() {
-        // A private api name: the faux provider registry is global, so a
-        // shared name would race the other decision tests' response queues.
         let registration =
             pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
                 api: Some("faux-decision-cancel".to_string()),
@@ -1026,8 +958,6 @@ mod tests {
                     input: Some(vec![ModelInput::Text]),
                     ..Default::default()
                 }]),
-                // The paced answer streams for far longer than the decision
-                // bound, the way a slow body stream does.
                 tokens_per_second: Some(0.1),
                 ..Default::default()
             });
@@ -1047,8 +977,6 @@ mod tests {
             } } }"#,
         )
         .unwrap();
-        // The factory captures the request's cancellation token and returns
-        // an answer whose pacing holds the stream past the bound.
         let captured = std::sync::Arc::new(std::sync::Mutex::new(
             Option::<tokio_util::sync::CancellationToken>::None,
         ));
@@ -1073,9 +1001,6 @@ mod tests {
         } } });
         let error = decide(request, dir.path()).await.unwrap_err().to_string();
         assert_eq!(error, "the decision model request timed out");
-        // The completion future is dropped; the token is the only cancellation
-        // the detached provider task ever sees, so the timeout must have
-        // cancelled it.
         let signal = captured
             .lock()
             .unwrap()
@@ -1087,10 +1012,6 @@ mod tests {
         );
     }
 
-    /// One decision round trip through the registry resolution and the
-    /// ordinary chat transports, with the faux provider standing in for
-    /// the wire: the answer's contract (choice, confidence, probabilities)
-    /// and the request's reach (actions, state, images, key) are pinned.
     #[tokio::test]
     async fn decisions_serve_one_round_trip_through_the_registry_and_provider() {
         static FAUX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1112,8 +1033,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fixture_agent_dir(dir.path(), Some("decision-model"), r#"["text", "image"]"#).unwrap();
 
-        // The served reply names an unrequested action: the refusal proves
-        // the criteria reached the parse and the choice check is enforced.
         registration.set_responses(vec![pa_ai::faux::FauxResponseStep::Message(
             pa_ai::faux::faux_assistant_text_message(
                 r#"{"action": {"choice": "jump", "confidence": 0.9}}"#,
@@ -1131,8 +1050,6 @@ mod tests {
              right"
         );
 
-        // The good path: a fenced reply with an out-of-range confidence,
-        // normalized by the decision path.
         let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let seen_writer = std::sync::Arc::clone(&seen);
         registration.set_responses(vec![pa_ai::faux::FauxResponseStep::Factory(
@@ -1193,8 +1110,6 @@ mod tests {
         assert!(seen.contains("\"x\""), "{seen}");
         assert!(seen.contains("<image>"), "{seen}");
         let received = registration.received_api_keys();
-        // The failure message carries nothing derived from the keys
-        // (CodeQL: no key material, not even a count of it, in a log).
         let keys_reached_the_provider = received.len() >= 2
             && received
                 .iter()
@@ -1205,8 +1120,6 @@ mod tests {
         );
     }
 
-    /// The fixture registry recipe with the System One decision api pointing
-    /// at one loopback endpoint, plus the settings reference.
     fn write_systemone_registry(dir: &Path, base: &str) -> anyhow::Result<()> {
         std::fs::write(
             dir.join("settings.json"),
@@ -1225,8 +1138,6 @@ mod tests {
         Ok(())
     }
 
-    /// The one-request-per-connection loopback fixture: every connection
-    /// closes after one served request.
     async fn systemone_fixture(
         dir: &Path,
         reply: Value,
@@ -1320,9 +1231,6 @@ mod tests {
         ] {
             assert!(parse_decision_answer(bad, &criteria).is_err(), "{bad}");
         }
-        // Probabilities validate like the choice: a share for an
-        // unrequested action, a non-number, and a number outside `0..=1`
-        // all refuse instead of passing a degenerate answer through.
         for bad in [
             r#"{"action": {"choice": "right", "probabilities": {"jump": 0.5}}}"#,
             r#"{"action": {"choice": "right", "probabilities": {"right": "half"}}}"#,
@@ -1333,18 +1241,12 @@ mod tests {
         }
     }
 
-    /// One decision over the System One protocol, hermetic: the decision
-    /// path builds the protocol request, POSTs it to the model's
-    /// `/systemone` endpoint with the merged auth, and the reply envelope
-    /// parses through the same answer validation.
     #[tokio::test]
     async fn decisions_serve_the_systemone_protocol_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let envelope = json!({
             "model": "fixture-decisions/systemone-model",
-            // The real endpoint shape (clef's live reply): two token
-            // counts, no cost, no Usage fields.
             "usage": {"input_tokens": 11, "output_tokens": 0},
             "answers": {"action": {"choice": "left", "confidence": 0.9, "probabilities": {"left": 0.9, "right": 0.1}}}
         });
@@ -1356,10 +1258,6 @@ mod tests {
         } }, "images": ["data:image/png;base64,AA=="] });
         let answer = decide(request, dir.path()).await.unwrap();
         assert_eq!(answer.action["choice"], "left", "{answer:?}");
-        // The endpoint's two token counts map into the typed Usage the
-        // cost ledger bills (the raw shape parses as no usage, so every
-        // clef decision would read as a free call), priced through the
-        // resolved model.
         assert_eq!((answer.usage.input, answer.usage.output), (11, 0));
         assert!(
             (0.003..0.004).contains(&answer.usage.cost.total.as_f64()),

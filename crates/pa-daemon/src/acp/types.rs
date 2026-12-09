@@ -1,13 +1,6 @@
-//! ACP wire types: the method surface, `session/update` payload shapes,
-//! and prompt-block parsing. The served surface is the TS product's plus
-//! the stable `session/list` and `session/load`; other ACP-spec methods
-//! (`session/resume`, `session/read`, `session/clone`, cwd adoption) are
-//! not served.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The `initialize` result payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
@@ -18,7 +11,6 @@ pub struct InitializeResult {
     pub meta: Value,
 }
 
-/// What the agent can do, advertised in `initialize`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
@@ -47,11 +39,9 @@ pub struct SessionCapabilities {
     pub list: ListCapability,
 }
 
-/// `{}`: present means `session/close` is served.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CloseCapability {}
 
-/// `{}`: present means `session/list` is served.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ListCapability {}
 
@@ -63,7 +53,6 @@ pub struct AgentInfo {
     pub version: String,
 }
 
-/// The agent-facing classification of a tool call (`kind` field).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcpToolKind {
     #[serde(rename = "read")]
@@ -87,8 +76,6 @@ pub enum AcpToolKind {
 }
 
 impl AcpToolKind {
-    /// The kind map: the model-facing tool is the Python REPL; bash is the
-    /// secondary escape hatch.
     pub fn of_tool(tool_name: &str) -> AcpToolKind {
         match tool_name {
             name if pa_types::ai::is_python_tool_name(name) => AcpToolKind::Execute,
@@ -100,7 +87,6 @@ impl AcpToolKind {
     }
 }
 
-/// The lifecycle status of a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpToolStatus {
@@ -110,7 +96,6 @@ pub enum AcpToolStatus {
     Failed,
 }
 
-/// The terminal stop reason of a `session/prompt` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcpStopReason {
     #[serde(rename = "end_turn")]
@@ -125,7 +110,6 @@ pub enum AcpStopReason {
     Cancelled,
 }
 
-/// Cumulative session cost (ACP `Cost`, matching `agent-client-protocol`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpCost {
@@ -133,8 +117,6 @@ pub struct AcpCost {
     pub currency: String,
 }
 
-/// Aggregated token usage for a `session/prompt` turn (ACP `Usage`, matching
-/// `agent-client-protocol`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpUsage {
@@ -150,7 +132,6 @@ pub struct AcpUsage {
 }
 
 impl AcpUsage {
-    /// Fold one assistant model call's usage into this turn's totals.
     pub fn add(&mut self, call: &super::wire_events::AssistantUsage) {
         self.input_tokens = self.input_tokens.saturating_add(call.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(call.output_tokens);
@@ -166,7 +147,6 @@ impl AcpUsage {
     }
 }
 
-/// The `session/prompt` result (`PromptResponse`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AcpStopReasonResponse {
     #[serde(rename = "stopReason")]
@@ -177,31 +157,23 @@ pub struct AcpStopReasonResponse {
     pub meta: Option<Value>,
 }
 
-/// The `session/update` payload body (the `update` object).
-///
-/// Every variant carries its TS `sessionUpdate` tag; fields are the exact
-/// wire names ACP clients read.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "sessionUpdate")]
 pub enum AcpSessionUpdate {
-    /// A user message of a replayed conversation (`session/load`).
     #[serde(rename = "user_message_chunk")]
     UserMessageChunk { content: TextBlock },
-    /// A streaming chunk of the assistant's visible answer.
     #[serde(rename = "agent_message_chunk")]
     AgentMessageChunk {
         #[serde(rename = "messageId")]
         message_id: String,
         content: TextBlock,
     },
-    /// A streaming chunk of the assistant's reasoning.
     #[serde(rename = "agent_thought_chunk")]
     AgentThoughtChunk {
         #[serde(rename = "messageId")]
         message_id: String,
         content: TextBlock,
     },
-    /// A tool call started executing.
     #[serde(rename = "tool_call")]
     ToolCall {
         #[serde(rename = "toolCallId")]
@@ -212,7 +184,6 @@ pub enum AcpSessionUpdate {
         #[serde(rename = "rawInput")]
         raw_input: Value,
     },
-    /// A tool call progressed or finished.
     #[serde(rename = "tool_call_update")]
     ToolCallUpdate {
         #[serde(rename = "toolCallId")]
@@ -224,20 +195,16 @@ pub enum AcpSessionUpdate {
         #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<Value>,
     },
-    /// Namespaced prime-agent state (compaction, quiescence, ...).
     #[serde(rename = "session_info_update")]
     SessionInfoUpdate {
         #[serde(rename = "_meta")]
         meta: Value,
     },
-    /// The session's configuration options changed (TS #2455): the
-    /// full set with current values, connection-scoped.
     #[serde(rename = "config_option_update")]
     ConfigOptionUpdate {
         #[serde(rename = "configOptions")]
         config_options: Vec<super::config_options::SessionConfigOption>,
     },
-    /// Context-window usage and cumulative session cost (ACP `UsageUpdate`).
     #[serde(rename = "usage_update")]
     UsageUpdate {
         used: u64,
@@ -248,15 +215,11 @@ pub enum AcpSessionUpdate {
 }
 
 impl AcpSessionUpdate {
-    /// Serialize to the wire value. `ToolCallUpdate::meta` carries a
-    /// namespaced `_meta` payload (see [`meta::prime_agent_meta`]); the
-    /// producer merges its correlation fields into that payload afterwards.
     pub fn to_bare_value(&self) -> Value {
         serde_json::to_value(self).expect("session updates serialize")
     }
 }
 
-/// `{ "type": "text", "text": ... }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextBlock {
     #[serde(rename = "type")]
@@ -273,7 +236,6 @@ impl TextBlock {
     }
 }
 
-/// Content blocks carried inside an ACP `tool_call_update` content wrapper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ToolCallContentBlock {
@@ -287,7 +249,6 @@ pub enum ToolCallContentBlock {
     },
 }
 
-/// `{ "type": "content", "content": { ... } }` — the tool-call update shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallContent {
     #[serde(rename = "type")]
@@ -314,18 +275,12 @@ impl ToolCallContent {
     }
 }
 
-/// A prompt whose blocks could not be admitted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PromptBlockError {
     #[error("image block requires base64 `data` and `mimeType` strings")]
     InvalidImage,
 }
 
-/// Split ACP prompt blocks into the text and images the agent accepts.
-///
-/// Image, embedded-resource, and resource-link blocks are advertised in
-/// `initialize`, so they must actually reach the model: dropping them would
-/// let a client believe a pasted screenshot was accepted.
 pub fn parse_prompt_blocks(
     prompt: &[Value],
 ) -> Result<(String, Vec<ImageBlock>), PromptBlockError> {
@@ -373,14 +328,12 @@ pub fn parse_prompt_blocks(
     Ok((texts.join("\n"), images))
 }
 
-/// An image block admitted into a prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageBlock {
     pub data: String,
     pub mime_type: String,
 }
 
-/// The prompt content admitted into a turn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmittedPrompt {
     pub text: String,
@@ -394,7 +347,6 @@ impl AdmittedPrompt {
     }
 }
 
-/// The `session/new` request params.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSessionParams {
     pub cwd: Option<String>,
@@ -402,8 +354,6 @@ pub struct NewSessionParams {
 }
 
 impl NewSessionParams {
-    /// Parse `session/new` params. Unknown fields are ignored, matching the
-    /// TS SDK's tolerance of forward-compatible params.
     pub fn parse(params: &Value) -> NewSessionParams {
         NewSessionParams {
             cwd: params.get("cwd").and_then(Value::as_str).map(String::from),
@@ -416,7 +366,6 @@ impl NewSessionParams {
     }
 }
 
-/// The `session/prompt` request params.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptParams {
     pub session_id: String,
@@ -488,7 +437,6 @@ impl SteeringParams {
     }
 }
 
-/// The `session/set_config_option` request params.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetConfigOptionParams {
     pub session_id: String,
@@ -497,9 +445,6 @@ pub struct SetConfigOptionParams {
 }
 
 impl SetConfigOptionParams {
-    /// Parse `session/set_config_option` params. The value stays raw: the
-    /// handler treats a non-string value as an invalid option (the TS
-    /// handler's `typeof value === "string"` gate).
     pub fn parse(params: &Value) -> SetConfigOptionParams {
         SetConfigOptionParams {
             session_id: params
@@ -540,7 +485,6 @@ impl RenameSessionParams {
     }
 }
 
-/// The initialize result with the served capability set.
 pub fn initialize_result(product_version: &str) -> InitializeResult {
     InitializeResult {
         protocol_version: 1,

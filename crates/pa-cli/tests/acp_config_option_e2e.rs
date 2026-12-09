@@ -1,6 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only. Casts: 64-bit targets; narrowing sits at bounded
-// OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,20 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! ACP picker e2e (the TS #2455 port): `session/new` advertises the
-//! standard `model` and `thought_level` select options, and
-//! `session/set_config_option` applies selections — the effort select
-//! offers the session model's supported levels, invalid values are
-//! `-32602` invalid params, and real selections publish the
-//! `config_option_update` notification. Model switches are observable:
-//! the faux worker resolves a switched selection through the registry
-//! (a models.json faux-api model streams through the same scripted
-//! provider), so the pickers follow the switch.
-//!
-//! The daemon-attached transport covers the surface: the pickers ride
-//! the worker's own wire commands, with a models.json fixture in the
-//! agent dir for discovery.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
@@ -38,7 +21,6 @@ struct AcpChild {
     stdin: std::process::ChildStdin,
     lines: Receiver<String>,
     next_id: u64,
-    /// Held (never read) so the child's cwd outlives the process.
     _home: tempfile::TempDir,
 }
 
@@ -102,7 +84,6 @@ fn initialize_params() -> Value {
     })
 }
 
-/// The `config_option_update` notifications seen among a frame batch.
 fn config_updates(notifications: &[Value]) -> Vec<Value> {
     notifications
         .iter()
@@ -129,8 +110,6 @@ fn shutdown_sandboxed_daemon(socket: &std::path::Path) {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-/// The models.json fixture: a second faux-provider model the pickers can
-/// discover and switch to (under the stable `faux` api).
 fn faux_models_fixture() -> serde_json::Value {
     json!({
         "providers": {
@@ -157,8 +136,6 @@ fn faux_models_fixture() -> serde_json::Value {
                         "maxTokens": 4_096,
                     },
                     {
-                        // #2858's `gpt-5.3-chat-latest` shape: the coarse `reasoning` flag is
-                        // false, but the map addresses `xhigh`.
                         "id": "map-model",
                         "name": "Map Model",
                         "api": "faux",
@@ -174,19 +151,12 @@ fn faux_models_fixture() -> serde_json::Value {
     })
 }
 
-/// The daemon-attached transport: the pickers ride the worker's own wire
-/// commands — advertised at `session/new`, the effort selection applied
-/// through `set_thinking_level`, invalid values refused, and a real
-/// model switch observable (the plain model drops the effort picker, the
-/// map model accepts `xhigh`, and the turn after a switch settles).
 #[test]
 fn acp_daemon_attached_config_option_pickers() {
     let home = tempfile::TempDir::new().unwrap();
     let socket = home.path().join("daemon.sock");
     let agent_dir = home.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
-    // The worker inherits the CLI's agent dir, so the fixture models ride
-    // the same discovery.
     std::fs::write(
         agent_dir.join("models.json"),
         faux_models_fixture().to_string(),
@@ -261,10 +231,6 @@ fn acp_daemon_attached_config_option_pickers() {
     );
     let session_id = result["sessionId"].as_str().unwrap().to_string();
 
-    // Both pickers advertised off the worker's connection state: the
-    // model select (current model always selectable, the discovered
-    // fixture model listed) and the effort select on the reasoning
-    // model's supported levels.
     let options = &result["configOptions"];
     assert_eq!(options.as_array().map(Vec::len), Some(2), "{options}");
     let model_option = &options[0];
@@ -294,8 +260,6 @@ fn acp_daemon_attached_config_option_pickers() {
         .collect();
     assert_eq!(levels, vec!["off", "minimal", "low", "medium", "high"]);
 
-    // An effort selection applies through the worker's switch and
-    // publishes the change.
     let select = client.request(
         "session/set_config_option",
         &select_params(&session_id, "thought_level", &json!("high")),
@@ -313,7 +277,6 @@ fn acp_daemon_attached_config_option_pickers() {
         "the change publishes config_option_update: {notifications:?}"
     );
 
-    // Unsupported levels and models are refused with the TS reasons.
     for (config_id, value, reason) in [
         (
             "thought_level",
@@ -345,9 +308,6 @@ fn acp_daemon_attached_config_option_pickers() {
         response["error"]["data"]["reason"],
         "Unknown ACP session: missing-session"
     );
-    // A real model switch: the plain model drops the effort picker (its
-    // supported levels are `off` only) and the effort selection now
-    // refuses.
     let plain = r#"["faux","plain-model"]"#;
     let select = client.request(
         "session/set_config_option",
@@ -375,7 +335,6 @@ fn acp_daemon_attached_config_option_pickers() {
         "Unsupported reasoning effort: high"
     );
 
-    // The provider target followed the switch: the next prompt streams on the selected model.
     let prompt = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "hello" }] }),
@@ -383,7 +342,6 @@ fn acp_daemon_attached_config_option_pickers() {
     let (prompt_response, _) = client.wait_response(prompt, Duration::from_mins(2));
     assert_eq!(prompt_response["result"]["stopReason"], "end_turn");
 
-    // Switching back restores the effort picker at the persisted default.
     let reasoner = r#"["faux","faux-1"]"#;
     let select = client.request(
         "session/set_config_option",
@@ -405,8 +363,6 @@ fn acp_daemon_attached_config_option_pickers() {
         reasoner
     );
 
-    // #2858's map-driven capability: the map model (`reasoning: false` with an
-    // addressable `xhigh`) serves its effort picker.
     let map = r#"["faux","map-model"]"#;
     let select = client.request(
         "session/set_config_option",
@@ -444,7 +400,6 @@ fn acp_daemon_attached_config_option_pickers() {
         "the mapped level publishes config_option_update: {notifications:?}"
     );
 
-    // The switched level survives a turn: the prompt still settles.
     let prompt = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "Name a river." }] }),

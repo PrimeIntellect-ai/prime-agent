@@ -1,9 +1,3 @@
-"""Minimal CPython REPL runtime speaking newline-delimited JSON over stdio.
-
-Entry point: ``python -m rlm.repl``. The protocol is documented in repl.md
-next to this file. Cells execute with top-level await in one persistent
-``__main__`` namespace on a single asyncio event loop.
-"""
 
 from __future__ import annotations
 
@@ -42,8 +36,6 @@ PROTOCOL_VERSION = 3
 DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
 DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
 
-# Plain ASCII, never a pickle start: _restore_state sniffs it to tell v2 framed
-# payloads from legacy (single dill-pickled dict) ones.
 _SNAPSHOT_MAGIC = b"PRIME-AGENT-KERNEL-SNAPSHOT-V2\n"
 
 # Stream writes must fit one protocol frame: the host buffers whole lines
@@ -89,28 +81,16 @@ _current_cell: contextvars.ContextVar[str | None] = contextvars.ContextVar("_cur
 _current_cell_execution: contextvars.ContextVar[_CellExecution | None] = contextvars.ContextVar(
     "_current_cell_execution", default=None
 )
-# Running cell body tasks by request id. A backgrounded cell keeps its entry
-# while a newer cell runs beside it; both share the loop at await points.
 _active: dict[str, asyncio.Task[Any]] = {}
 _interrupted: set[str] = set()
 _cell_counter = 0
 _pending_host: dict[str, "asyncio.Future[dict[str, Any]]"] = {}
-# Synchronous host requests by id: [reply-ready event, reply]. The reader
-# thread fills them directly, so a blocked loop thread is no obstacle.
 _pending_host_sync: dict[str, list[Any]] = {}
 _host_sync_closed = False
-# Set on the loop thread once stdin hits EOF or a shutdown request arrives; no
-# host reply can arrive after that, so waiting (and future) host_request calls fail.
 _host_closed = False
 
-# In-flight dedicated-lane MCP status requests (the eager settle and the
-# connections view ride this lane): the serve loop hands them off instead of
-# awaiting them inline, so a hanging server bounds its own request while the
-# execution queue stays free for the user's cells. Shutdown cancels the set
-# before closing the MCP registry.
 _mcp_status_tasks: "set[asyncio.Task[None]]" = set()
 
-# Interrupt bookkeeping shared between the reader thread and the loop thread.
 _interrupt_lock = threading.Lock()
 _inflight: set[str] = set()
 _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
@@ -120,14 +100,8 @@ _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
 _sigint_targets: set[str] = set()
 _finishing_rid: str | None = None
 _handoff_interrupted: set[str] = set()
-# Execute handlers run as tasks so a new cell can start while a backgrounded
-# one waits at an await point; shutdown cancels the set.
 _cell_tasks: "set[asyncio.Task[None]]" = set()
-# The request behind each running cell's `<cell-N>` code file: names the cell
-# that holds the kernel in a KernelBusy refusal.
 _cell_files: dict[str, str] = {}
-# How long a new cell waits for a running cell's synchronous code to reach
-# an await point before the kernel refuses it.
 _SYNC_CELL_ADMISSION_WAIT_S = 5.0
 _KERNEL_BUSY_SYNC_CELL = (
     "cell '{holder}' is running blocking code and holds the kernel, so this cell did not run. "
@@ -140,18 +114,6 @@ _KERNEL_BUSY_UNKNOWN_CELL = (
 
 
 def _send(event: dict[str, Any]) -> None:
-    """Write one protocol frame; the locked single write keeps frames atomic.
-
-    The frame is atomic against the interrupt path too: SIGINT is blocked on
-    the main thread for the write, so an abort signal that
-    arrives meanwhile stays pending and lands after the last byte. Without
-    that mask, a KeyboardInterrupt raised inside the write loop leaves a
-    partial frame on the wire, and the next frame's bytes complete a corrupt
-    line that the host answers by replacing the kernel. The interrupt path
-    targets the main thread, so other threads need no mask; platforms without
-    `pthread_sigmask` (Windows) park the Python SIGINT handler across the
-    write and re-deliver any deferred interrupt once the frame finishes.
-    """
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
     on_main = threading.current_thread() is threading.main_thread()
     mask_sigint = on_main and hasattr(signal, "pthread_sigmask")
@@ -198,14 +160,6 @@ def _send(event: dict[str, Any]) -> None:
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:
-    """Fail the calling cell when a `data` payload would not fit one protocol frame.
-
-    Strict-dumps validation: default allow_nan=True would let NaN/Infinity
-    serialize as non-JSON text and tear the host's protocol framing (a
-    non-serializable value raises TypeError here before any bytes are
-    written, so NaN is the only corruption vector). The encoded length
-    enforces the frame cap; _send re-serializes.
-    """
     if len(json.dumps(data, allow_nan=False)) > _PAYLOAD_CAP:
         raise ValueError(f"{event} payload exceeds the {_PAYLOAD_CAP}-character frame cap")
 
@@ -249,12 +203,6 @@ def active_cell_task() -> asyncio.Task[Any] | None:
 
 
 def _loop_cell_files() -> list[str]:
-    """The `<cell-N>` code files on the loop thread's stack, innermost first.
-
-    A cell waiting at an await point has no frame on the main thread's
-    stack; a cell running synchronous code (or blocked in a sync call) does.
-    Read from the reader thread, so the answer is a snapshot.
-    """
     files: list[str] = []
     frame = sys._current_frames().get(threading.main_thread().ident)  # noqa: SLF001
     while frame is not None:
@@ -273,11 +221,6 @@ def _beside_sync_cell() -> bool:
 
 
 def _kernel_busy_message() -> str:
-    """The refusal naming the cell whose code holds the loop thread.
-
-    The outermost running cell's frame names it: inner frames can belong to
-    functions defined by earlier cells, finished or still running.
-    """
     files = _loop_cell_files()
     with _interrupt_lock:
         holders = [_cell_files[name] for name in files if name in _cell_files]
@@ -287,13 +230,6 @@ def _kernel_busy_message() -> str:
 
 
 def _admit_beside_sync_cell(req: dict[str, Any], queue: asyncio.Queue[dict[str, Any]]) -> None:
-    """The one guard on concurrent cells, on its own thread.
-
-    The loop thread is inside a running cell's synchronous code, so a new
-    cell cannot start until that code reaches an await point. Wait a bounded
-    time for it, then refuse instead of queueing behind code that may never
-    yield. An interrupt for the waiting cell ends the wait at once.
-    """
     assert _loop is not None
     rid = req["id"]
     deadline = time.monotonic() + _SYNC_CELL_ADMISSION_WAIT_S
@@ -354,20 +290,16 @@ def host_request_sync(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fail_pending_sync_host_requests() -> None:
-    """Reader-thread half of teardown for synchronous waiters: no reply can
-    arrive anymore, and their thread may be the loop thread itself."""
     global _host_sync_closed
     _host_sync_closed = True
     for slot in list(_pending_host_sync.values()):
         if slot[0].is_set():
-            continue  # its reply already arrived
+            continue
         slot[1] = {"status": "error", "error": "host connection closed; host_request cannot be answered"}
         slot[0].set()
 
 
 def _fail_pending_host_requests() -> None:
-    """Loop-thread half of teardown: no host reply can arrive anymore, so every
-    awaiting cell must unblock or the queued shutdown would never be served."""
     global _host_closed
     _host_closed = True
     for future in _pending_host.values():
@@ -386,7 +318,6 @@ def teardown_started() -> bool:
 
 
 def _resolve_host_reply(rid: str, data: dict[str, Any]) -> None:
-    """Reader-thread half of the host bridge; late/unknown replies are dropped."""
     assert _loop is not None
     slot = _pending_host_sync.get(rid)
     if slot is not None:
@@ -403,11 +334,9 @@ def _resolve_host_reply(rid: str, data: dict[str, Any]) -> None:
 
 
 class _Pump:
-    """Reads one captured-output pipe and ships its bytes as stream events."""
 
     def __init__(self, read_fd: int, write_fd: int, stream: str) -> None:
         self._read_fd = read_fd
-        # Private write end: a cell closing/reclaiming fd 1/2 cannot hijack drain tokens.
         self._token_fd = os.dup(write_fd)
         self._stream = stream
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -418,14 +347,12 @@ class _Pump:
         self._thread.start()
 
     def drain(self) -> None:
-        """Block until every byte written to the fd so far has been shipped."""
         token = b"\xff<drain:" + uuid.uuid4().hex.encode() + b">\xff"
         seen = threading.Event()
         with self._lock:
             self._watch = (token, seen)
         try:
             os.write(self._token_fd, token)
-            # Backstop only: a dead pump (read end closed under it) can never set seen.
             while not seen.wait(0.1):
                 if not self._thread.is_alive():
                     return
@@ -462,7 +389,6 @@ class _Pump:
             self._finish_decode()
             seen.set()
             data = data[i + len(token) :]
-        # Hold back a tail that could be the start of a token split across reads.
         hold = 0
         for k in range(min(len(data), len(token) - 1), 0, -1):
             if data.endswith(token[:k]):
@@ -478,8 +404,6 @@ class _Pump:
             return
         text = self._decoder.decode(data)
         if text:
-            # Raw fd bytes have no provable owner (os.write, C extensions,
-            # subprocesses, threads from earlier cells): never credit a cell.
             _send({"event": self._stream, "id": None, "text": text})
 
     def _finish_decode(self) -> None:
@@ -490,12 +414,6 @@ class _Pump:
 
 
 class _TaggedBuffer(io.RawIOBase):
-    """Binary proxy for _TaggedWriter.buffer: bytes go to the raw fd channel.
-
-    Byte ownership cannot be proven at this layer, so buffer writes ride the
-    captured pipe and surface as id:null stream events (drained before done
-    like any other raw fd write).
-    """
 
     def __init__(self, fallback_fd: int) -> None:
         self._fallback_fd = fallback_fd
@@ -520,20 +438,10 @@ class _TaggedBuffer(io.RawIOBase):
 
 
 class _TaggedWriter(io.TextIOBase):
-    """sys.stdout/sys.stderr replacement tagging writes with the writer's cell id.
-
-    Python-level writes carry write-time provenance from the _current_cell
-    contextvar (asyncio tasks inherit the spawning cell's id; user threads see
-    None) and ship straight to the protocol, bypassing the fd pipe. fileno()
-    and .buffer expose the captured pipe so subprocesses, C-level writers, and
-    sys.stdout.buffer.write() keep working through the raw channel
-    (null-attributed).
-    """
 
     def __init__(self, stream: str, fallback_fd: int) -> None:
         self._stream = stream
         self._fallback_fd = fallback_fd
-        # Keeps one write()'s frames contiguous under concurrent writers.
         self._frame_lock = threading.Lock()
         self._buffer = _TaggedBuffer(fallback_fd)
 
@@ -659,12 +567,10 @@ def _request_interrupt(target: str | None) -> None:
     else:
         _thread.interrupt_main()
     if _loop is not None:
-        # Wake the selector so a cancel scheduled by the handler runs promptly.
         _loop.call_soon_threadsafe(lambda: None)
 
 
 def _consume_pending_interrupt(rid: str) -> bool:
-    """Check-and-clear any interrupt parked for this request."""
     pending = _pending_interrupts["any"] or rid in _pending_interrupts["ids"]
     _pending_interrupts["any"] = False
     _pending_interrupts["ids"].discard(rid)
@@ -672,7 +578,6 @@ def _consume_pending_interrupt(rid: str) -> bool:
 
 
 def _consume_handoff_interrupt(rid: str) -> bool:
-    """Check-and-clear an interrupt that landed in the done-task handoff."""
     with _interrupt_lock:
         pending = rid in _handoff_interrupted
         _handoff_interrupted.discard(rid)
@@ -706,10 +611,6 @@ _RUNTIME_FILE = __file__
 
 
 def _cell_stack(stack: traceback.StackSummary) -> traceback.StackSummary | None:
-    """Frames from the first cell frame on, minus runtime-internal frames.
-
-    Returns None when no cell frame exists (e.g. a compile-time SyntaxError).
-    """
     start = next((i for i, f in enumerate(stack) if f.filename.startswith("<cell-")), None)
     if start is None:
         return None
@@ -730,11 +631,6 @@ def _cap_text(text: str) -> str:
 
 
 def _cap_traceback_lines(lines: list[str]) -> list[str]:
-    """Bound the aggregate, not just each entry: an exception chain can carry
-    thousands of entries, and per-entry caps alone would still let one error
-    event exceed the host's protocol line limit. Keep the newest entries — the
-    outermost exception carries the actionable failure — and lead with a
-    truncation marker."""
     total = sum(len(line) for line in lines)
     if total <= _RESULT_TEXT_CAP:
         return lines
@@ -743,7 +639,6 @@ def _cap_traceback_lines(lines: list[str]) -> list[str]:
     for line in reversed(lines):
         if len(line) > remaining:
             if not kept:
-                # Never drop the newest entry: it names the raised exception.
                 kept.append(line)
             break
         kept.append(line)
@@ -758,7 +653,6 @@ def _cap_traceback_lines(lines: list[str]) -> list[str]:
 
 
 def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
-    # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
     te = traceback.TracebackException.from_exception(exc)
     stack = _cell_stack(te.stack)
     if stack is None:
@@ -776,7 +670,6 @@ def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
 
 
 def _interrupt_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
-    """Report a cancelled await-suspended cell as a KeyboardInterrupt."""
     stack = _cell_stack(traceback.extract_tb(exc.__traceback__))
     lines = []
     if stack:
@@ -787,7 +680,6 @@ def _interrupt_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
 
 
 def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]:
-    """Compile a cell; a trailing expression compiles separately in eval mode."""
     linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
     tree = ast.parse(code, filename)
     trailing: ast.Expression | None = None
@@ -812,12 +704,10 @@ async def _run_codes(codes: list[types.CodeType], ns: dict[str, Any]) -> Any:
 
 
 async def _run_guarded(task: asyncio.Task[Any], rid: str) -> tuple[str, Any, dict[str, Any] | None]:
-    """Await a request task; returns (status, value, error event or None)."""
     with _interrupt_lock:
         _interrupted.discard(rid)
         _active[rid] = task
         if _consume_pending_interrupt(rid):
-            # Interrupt parked before activation: cancel before the first step.
             _interrupted.add(rid)
             task.cancel()
     try:
@@ -876,8 +766,6 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
         result_text: str | None = None
         try:
             if _consume_handoff_interrupt(cell_id) and status == "ok":
-                # SIGINT landed between the task's completion and the finishing
-                # phase: it targeted this request, so cancel its remaining work.
                 status, error = "error", _error_event(cell_id, KeyboardInterrupt())
             if status == "ok" and has_trailing and value is not None:
                 try:
@@ -889,8 +777,6 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
                 result_text = _cap_text(result_text)
             _drain_output()
         finally:
-            # Close the interrupt window before the protocol sends so a
-            # handler-raised KeyboardInterrupt can never tear a frame mid-_send.
             _finish_request(cell_id)
         if result_text is not None:
             _send({"event": "result", "id": cell_id, "text": result_text})
@@ -942,10 +828,6 @@ class _CappedWriter:
 
 
 def _read_snapshot_records(fh: Any, max_bytes: int, max_variable_bytes: int) -> dict[str, bytes]:
-    """Framing damage is a corrupt snapshot: a restore error, never a partial namespace.
-    Length fields are bounds-checked before their reads, so a corrupt header cannot force a huge
-    allocation; the writer's own per-record and aggregate caps bound every blob read, so a
-    sparse multi-gigabyte file cannot OOM the process either."""
     fh.seek(0, os.SEEK_END)
     size = fh.tell()
     fh.seek(len(_SNAPSHOT_MAGIC))
@@ -958,10 +840,6 @@ def _read_snapshot_records(fh: Any, max_bytes: int, max_variable_bytes: int) -> 
         name_len = int.from_bytes(header, "little")
         if fh.tell() + name_len + 8 > size:
             raise ValueError("truncated snapshot record")
-        # The name is bounded by the same aggregate cap as the blobs: a
-        # corrupt or sparse snapshot declaring a multi-gigabyte name must
-        # fail the cap BEFORE the read allocates it (the same OOM class
-        # the blob caps close).
         if name_len > max_bytes:
             raise ValueError("snapshot record name exceeds the aggregate byte cap")
         name = fh.read(name_len)
@@ -1016,7 +894,7 @@ def _snapshot_state(
         try:
             return os.fdopen(fd, mode), name
         except BaseException:
-            os.close(fd)  # fdopen never took ownership: the raw fd would leak
+            os.close(fd)
             raise
 
     def discard_temps() -> None:
@@ -1026,8 +904,6 @@ def _snapshot_state(
             except OSError:
                 pass
 
-    # Stage both temps before replacing anything: any failure up to the first
-    # replace leaves the previous payload+manifest pair fully intact.
     stage = "write"
     parked: list[int] = []
     handler_installed = False
@@ -1048,7 +924,6 @@ def _snapshot_state(
                         continue
                     value = ns.get(name, missing)
                     if value is missing:
-                        # A background thread deleted the name after the key listing.
                         skipped.append({"name": name, "reason": "deleted during snapshot"})
                         continue
                     try:
@@ -1080,7 +955,6 @@ def _snapshot_state(
                         skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
                         continue
                     if total + 12 + len(encoded) + len(blob) > max_bytes:
-                        # Only reachable in prune mode, where the measurement cap ignores the budget.
                         skipped.append({"name": name, "reason": "exceeds aggregate snapshot size cap"})
                         continue
                     fh.write(len(encoded).to_bytes(4, "little"))
@@ -1106,12 +980,9 @@ def _snapshot_state(
                     json.dump(manifest, fh)
         except BaseException as err:  # noqa: BLE001 - Exception -> error dict, rest propagates
             if not isinstance(err, Exception):
-                raise  # e.g. KeyboardInterrupt: clean up (outer finally), then propagate
+                raise
             return {"error": f"{stage} failed: {err}"}
 
-        # A SIGINT-raised KeyboardInterrupt anywhere from the first commit through the
-        # last cleanup removal would desync payload/manifest/namespace or misreport a
-        # committed snapshot: park SIGINT until the end; it is consumed, see below.
         previous = signal.signal(signal.SIGINT, lambda signum, frame: parked.append(signum))
         handler_installed = True
         try:
@@ -1121,28 +992,18 @@ def _snapshot_state(
         try:
             os.replace(manifest_tmp, manifest_path)
         except OSError as err:
-            # Fail before the prune deletions so a bad manifest path never destroys state.
             return {"error": f"manifest write failed: {err}"}
         for name in pruned:
             ns.pop(name, None)
         result = {"saved": saved, "skipped": skipped, "pruned": pruned, "bytes": total}
-        # Publish while still parked: a later KeyboardInterrupt into this task finds the committed result (see _handle_state).
         if committed is not None:
             committed.append(result)
     finally:
-        # The one guaranteed cleanup point (unique owned names: after a successful
-        # commit the renamed temps no longer exist, so this is a no-op). It runs with
-        # SIGINT still parked; the nested finally makes the restore the guaranteed
-        # last action even when cleanup itself fails.
         try:
             discard_temps()
         finally:
             if handler_installed:
                 signal.signal(signal.SIGINT, previous)
-                # The parked SIGINT is consumed, not re-raised: with the manifest committed and
-                # the namespace pruned, the destructive snapshot has succeeded, and re-raising
-                # would misreport it as failed and risk the host discarding the only copy of
-                # the pruned variables. The interrupt targeted this now-complete request.
     return result
 
 
@@ -1152,9 +1013,6 @@ def _revive_with_live_globals(
     backfill: list[tuple[str, Any]] | None = None,
     memo: dict[int, Any] | None = None,
 ) -> Any:
-    """Rebind restored __main__ callables onto the live namespace, collecting
-    names their saved globals carry but ns lacks as backfill for the caller
-    to apply at commit (live ns values always win)."""
     import functools
 
     if memo is None:
@@ -1166,8 +1024,6 @@ def _revive_with_live_globals(
         return _revive_with_live_globals(dep, ns, backfill, memo)
 
     if isinstance(value, functools.partial):
-        # No placeholder memo entry: a partial is immutable, so it could never be patched;
-        # every cycle passes through a function, which is memoized before recursing.
         rebuilt = revive(value.func)
         changed = rebuilt is not value.func
         args = []
@@ -1181,18 +1037,10 @@ def _revive_with_live_globals(
             changed = changed or revived is not arg
             keywords[key] = revived
         if not changed:
-            # An unchanged partial still carries its original attributes:
-            # __main__ callables there would keep frozen snapshot globals, so
-            # revive them in place. Memoize first — an attribute can cycle
-            # back to this partial.
             memo[id(value)] = value
             value.__dict__.update({key: revive(attr) for key, attr in value.__dict__.items()})
             return value
         rebuilt_partial = functools.partial(rebuilt, *args, **keywords)
-        # Memoize before the attribute walk: attributes can hold the partial
-        # itself (a self-cycle or mutual partials), and unlike the function
-        # branch below there is no outer memo entry yet. Once set, the
-        # not-changed fast path also returns the rebuilt one.
         memo[id(value)] = rebuilt_partial
         rebuilt_partial.__dict__.update({key: revive(attr) for key, attr in value.__dict__.items()})
         return rebuilt_partial
@@ -1201,8 +1049,6 @@ def _revive_with_live_globals(
     if value is ns:
         return value
     if isinstance(value, (list, dict, set)):
-        # Memoized before recursing and revived in place: cycles and identity come for free.
-        # Skipping atoms keeps the walk over million-element containers near dill.loads cost.
         memo[id(value)] = value
         if isinstance(value, set):
             # Iterate a snapshot: discard+add during iteration would skip members.
@@ -1217,9 +1063,6 @@ def _revive_with_live_globals(
                 if revived is not item:
                     value[key] = revived
         else:
-            # Keys can be __main__ callables too: revive them, or lookups
-            # through the dict keep observing frozen globals. The snapshot
-            # tolerates the delete+reinsert a rebuilt key needs.
             for key, item in list(value.items()):
                 revived = item if type(item) in atoms else revive(item)
                 revived_key = key if type(key) in atoms else revive(key)
@@ -1281,12 +1124,6 @@ def _revive_with_live_globals(
 
 
 class _RestoredFileStub(io.IOBase):
-    """Closed placeholder for a file handle that a snapshot restore revived.
-
-    Keeps the saved name and mode for inspection; read, write and the other
-    I/O calls raise ValueError("I/O operation on closed file.") like any
-    closed file. It never touches the path it names.
-    """
 
     def __init__(self, name: Any, mode: Any) -> None:
         super().__init__()
@@ -1305,16 +1142,6 @@ class _RestoredFileStub(io.IOBase):
 
 
 def _snapshot_unpickler(dill: Any) -> type:
-    """Unpickler that never reopens a pickled file handle in this kernel.
-
-    dill saves a file object as _create_filehandle(name, mode, ...), and its
-    revival reopens name with the saved mode: "w"/"w+" truncate the user's
-    file (even for a handle that was closed when saved), "x" fails the name
-    when the file exists and creates it when it does not, and a pipe/socket-backed
-    file comes back as its raw fd NUMBER, which reopening and closing kills
-    for whatever owns that fd now (e.g. the event loop's self-pipe). Raw fd
-    records fail just that name; path records revive as a closed stub.
-    """
     create_filehandle = dill._dill._create_filehandle
 
     def stub_filehandle(name: Any, mode: Any, *args: Any) -> Any:
@@ -1376,15 +1203,10 @@ def _restore_state(
             staged[name] = unpickler(io.BytesIO(blob)).load()
         except Exception as err:  # noqa: BLE001 - revive every other name regardless
             failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
-    # Revive every staged name before parking: a failure must never abort the
-    # apply halfway and leave the namespace half old, half new.
     prepared: dict[str, Any] = {}
     backfill: list[tuple[str, Any]] = []
     revive_failed: list[dict[str, str]] = []
     for name, value in staged.items():
-        # The backfill entries a name's revival produced merge only if THAT
-        # name revives: a failed revival adds nothing (its saved globals
-        # would partially restore state the failure report says failed).
         name_backfill: list[tuple[str, Any]] = []
         try:
             prepared[name] = _revive_with_live_globals(value, ns, name_backfill)
@@ -1393,16 +1215,13 @@ def _restore_state(
             continue
         backfill.extend(name_backfill)
     result = {"restored": sorted(prepared), "failed": failed + revive_failed}
-    # Park SIGINT across the whole apply so it is all-or-nothing; the parked interrupt is consumed by the commit (as in snapshot).
     previous = signal.signal(signal.SIGINT, lambda signum, frame: None)
     try:
         for name, value in prepared.items():
             ns[name] = value
         for name, value in backfill:
-            # prepared names already sit in ns here: a restored value always beats backfill.
             if name not in ns:
                 ns[name] = value
-        # Publish while still parked: a later KeyboardInterrupt into this task finds the committed result (see _handle_state).
         if committed is not None:
             committed.append(result)
     finally:
@@ -1411,7 +1230,6 @@ def _restore_state(
 
 
 async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
-    """Run snapshot/restore as an interruptible task and reply in the done event."""
     rid = req["id"]
     committed: list[dict[str, Any]] = []
 
@@ -1421,8 +1239,6 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if not isinstance(prune, bool):
                 return {"error": "prune_oversized must be a boolean"}
             for field in ("max_bytes", "max_variable_bytes"):
-                # Any present value must be a non-negative int; a JSON null is not a valid way to ask
-                # for the default, and a negative cap would prune every user variable from ns.
                 if field in req and (
                     isinstance(req[field], bool) or not isinstance(req[field], int) or req[field] < 0
                 ):
@@ -1455,19 +1271,11 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
     try:
         outcome = await _run_guarded(task, rid)
         interrupted = rid in _interrupted
-        _finish_request(rid)  # no post-run repr/drain: close the interrupt window now
+        _finish_request(rid)
     except KeyboardInterrupt:
-        # A finishing-targeted SIGINT can raise anywhere between _run_guarded's
-        # finally publishing _finishing_rid and _finish_request clearing it; the
-        # handler only raises once _finishing_rid is set, so the task is already
-        # complete (destructively so for a pruning snapshot). Consume the
-        # interrupt and report the task's real outcome; escaping to the backstop
-        # would misreport a committed snapshot as failed.
         interrupted = rid in _interrupted
         _finish_request(rid)
         if outcome is None:
-            # The KeyboardInterrupt pre-empted _run_guarded's return: recover
-            # the completed task's outcome with _run_guarded's failure mapping.
             try:
                 outcome = ("ok", task.result(), None)
             except asyncio.CancelledError as exc:
@@ -1482,7 +1290,6 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
         and error is not None
         and error.get("ename") == "KeyboardInterrupt"
     ):
-        # Recover only a protocol interrupt that landed after the commit; a user KeyboardInterrupt keeps interrupted reporting.
         status, result, error = "ok", committed[0], None
     if status != "ok":
         reason = "interrupted" if error and error.get("ename") == "KeyboardInterrupt" else (
@@ -1502,13 +1309,6 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
             "max_variable_bytes": req.get("max_variable_bytes", DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES),
         }
     elif not result.get("failed"):
-        # A clean restore completion is the factory arm's FIRST release:
-        # every saved name revived, so the persisted runs may arm. A
-        # partial restore (lost names) leaves them frozen — the resumed
-        # namespace is degraded and the runs wait for an explicit
-        # command. This replaces the boot-time arm (a kernel booted to
-        # read a payload must never collect runs before the read is
-        # proven; the first execute below is the other release).
         from .factory import boot_arm_persisted_runs
 
         boot_arm_persisted_runs()
@@ -1516,15 +1316,6 @@ async def _handle_state(req: dict[str, Any], ns: dict[str, Any]) -> None:
 
 
 def _flush_final_snapshot(ns: dict[str, Any]) -> None:
-    """EOF-only best-effort final snapshot before exit.
-
-    The host died without a graceful dispose (crash, SIGKILL, worker exit
-    path that skipped `shutdown`), so its debounced snapshots stop at the
-    last one. Flush the current namespace to the last-known target so a
-    resume revives state up to the EOF instead of up to the debounce.
-    Atomic staging (temp + rename) means an interrupted flush leaves the
-    previous payload intact, never a torn one.
-    """
     target = _last_snapshot_target
     if target is None:
         return
@@ -1573,15 +1364,11 @@ async def _handle_request(
     req: dict[str, Any],
     ns: dict[str, Any],
 ) -> None:
-    # Backstop: one broken request (e.g. RecursionError in compile) fails alone, never the serve loop.
     try:
         await handler(req, ns)
     except BaseException as exc:  # noqa: BLE001 - any per-request failure becomes error+done
         rid = req["id"]
         with _interrupt_lock:
-            # Only a still-inflight request (never reached _run_guarded, e.g. compile
-            # failure) owns a parked interrupt; after _run_guarded finished it, a parked
-            # "any" belongs to the next request and must survive.
             if rid in _inflight:
                 _consume_pending_interrupt(rid)
             _finish_locked(rid)
@@ -1590,13 +1377,6 @@ async def _handle_request(
 
 
 async def _mcp_status_lane(req: dict[str, Any], ns: dict[str, Any]) -> None:
-    """One dedicated-lane `mcp_status` request.
-
-    The failure shape mirrors `_handle_request`'s backstop (one broken
-    request fails alone, never the lane, never the serve loop); a
-    shutdown cancellation is silent by design — the host is already
-    tearing the kernel down and owns the deadline.
-    """
     try:
         await _handle_mcp_status(req, ns)
     except asyncio.CancelledError:
@@ -1611,19 +1391,6 @@ async def _mcp_status_lane(req: dict[str, Any], ns: dict[str, Any]) -> None:
 
 
 def _spawn_mcp_status_lane(req: dict[str, Any], ns: dict[str, Any]) -> None:
-    """Hand one `mcp_status` request to the dedicated lane.
-
-    `mcp_status` opens and lists the configured generic servers (the eager
-    background settle and the connections view both ride it), and a slow or
-    unreachable server can hold it for the whole per-server timeout. Awaiting
-    it inline on the execution queue would park the user's first python cell
-    behind a server handshake that no cell asked for (finding: the eager
-    settle must never contend with the user's first-turn path; the join point
-    stays at first use through the registry's per-server locks). The lane task
-    runs on the same loop (the registry dispatch joins concurrent listings
-    and an early user call onto the same in-flight open), so ordering between
-    cells is untouched — only status work stops occupying the cell queue.
-    """
     task = asyncio.get_running_loop().create_task(_mcp_status_lane(req, ns))
     _mcp_status_tasks.add(task)
     task.add_done_callback(_mcp_status_tasks.discard)
@@ -1632,32 +1399,18 @@ def _spawn_mcp_status_lane(req: dict[str, Any], ns: dict[str, Any]) -> None:
 async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> None:
     while True:
         req = await queue.get()
-        # A cell (or a snapshot-restored prior handler) may have rebound SIGINT; the
-        # protocol handler must own it before each request. Mid-cell rebinds remain
-        # that cell's own problem for that cell only.
         signal.signal(signal.SIGINT, _sigint_handler)
         rtype = req.get("type")
         if rtype == "shutdown":
             rid = req.get("id")
-            # Captured before any await: a cell that settles during the waits
-            # below leaves `_cell_tasks` but still needs the second flush.
             cells = set(_cell_tasks)
             if req.get("eof"):
-                # Host stdin closed without a shutdown request: the host
-                # process is gone, so this is the last chance to persist.
                 _flush_final_snapshot(ns)
-            # The dedicated MCP status lane goes first: a still-listing
-            # server is cancelled (bounded, silent) so the registry close
-            # below cannot race an in-flight open under the host's 5s
-            # shutdown deadline.
             if _mcp_status_tasks:
                 for task in list(_mcp_status_tasks):
                     task.cancel()
                 await asyncio.wait(set(_mcp_status_tasks), timeout=1.0)
                 _mcp_status_tasks.clear()
-            # A cell still running at shutdown gets a short grace (a cell
-            # whose host request just failed finishes with that error), then
-            # its handler reports the cancellation as its error and done.
             if cells:
                 await asyncio.wait(cells, timeout=0.5)
                 if _cell_tasks:
@@ -1665,9 +1418,6 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
                         task.cancel()
                     await asyncio.wait(set(_cell_tasks), timeout=0.5)
                 if req.get("eof"):
-                    # The first flush ran before these cells settled; it stays
-                    # first because the owner watchdog may exit at any moment.
-                    # Persist the settled cells' last writes too.
                     _flush_final_snapshot(ns)
             # MCP children must close before the loop dies; close() is internally bounded under the host's 5s deadline.
             mcp_mod = sys.modules.get("rlm.mcp")
@@ -1682,9 +1432,6 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
                 _send({"event": "done", "id": rid, "status": "ok"})
             return
         if rtype == "execute":
-            # A task, not an inline await: a new cell may start while a
-            # backgrounded one waits at an await point. The host admits a
-            # second execute only beside a backgrounded cell.
             task = asyncio.get_running_loop().create_task(_handle_request(_handle_execute, req, ns))
             _cell_tasks.add(task)
             task.add_done_callback(_cell_tasks.discard)
@@ -1693,13 +1440,10 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
         elif rtype == "list_names":
             await _handle_request(_handle_list_names, req, ns)
         elif rtype == "mcp_status":
-            # The dedicated lane (see `_spawn_mcp_status_lane`): status/open
-            # work never occupies the execution queue.
             _spawn_mcp_status_lane(req, ns)
 
 
 def _handle_bash_activity(req: dict[str, Any]) -> None:
-    """Out-of-band: a running cell must not block inspection or cancellation."""
     from .bash import activity_request
 
     rid = req["id"]
@@ -1713,13 +1457,6 @@ def _handle_bash_activity(req: dict[str, Any]) -> None:
 
 
 def _cap_bash_activity_frame(frame: dict[str, Any]) -> None:
-    """Keep the serialized response under the 16 KiB wire cap.
-
-    json escaping can expand one character to six bytes (uXXXX-style), so
-    the byte slices in `activity_request` cannot bound the frame alone. Trim
-    from the oldest end: a tail keeps its newest lines, a list keeps its
-    newest rows.
-    """
     from .bash import _cap_activity_rows, _cap_tail_text
 
     tail = frame.get("tail")
@@ -1737,8 +1474,6 @@ _REQUIRED_FIELDS = {
     "snapshot": ("id", "path", "manifest_path"),
     "restore": ("id", "path"),
     "list_names": ("id",),
-    # mcp_status's server list is a JSON array, so only its id is a
-    # string-required field; the handler validates the list itself.
     "mcp_status": ("id",),
     "bash_activity": ("id", "action"),
     "factory_activity": ("id", "action"),
@@ -1763,8 +1498,6 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
         _request_interrupt(req.get("id"))
         return
     if rtype == "host_reply":
-        # Bypass the FIFO queue: the awaiting cell IS the in-flight
-        # execute, so a queued reply would deadlock behind it.
         rid = req.get("id")
         data = req.get("data")
         if isinstance(rid, str) and isinstance(data, dict):
@@ -1787,12 +1520,8 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
             _protocol_error("bash activity tail/kill requires string activityId")
             return
         if len(req["id"]) > 256 or len(req.get("activityId") or "") > 256:
-            # Frame metadata rides every response: an unbounded id would
-            # leave no room for the capped payload.
             _protocol_error("bash activity ids must stay under 256 characters")
             return
-        # Like host_reply, this bypasses the cell FIFO. Handles remain owned
-        # by the runtime, not by an arbitrary PID supplied by the client.
         _handle_bash_activity(req)
         return
     if rtype == "factory_activity":
@@ -1818,18 +1547,13 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
         if len(req["id"]) > 256:
             _protocol_error("factory activity ids must stay under 256 characters")
             return
-        # Like bash_activity, this bypasses the cell FIFO: the factory view
-        # must answer while a cell runs. The handler schedules the async
-        # activity on this loop and replies when it settles.
         _loop.call_soon_threadsafe(schedule_activity, req)
         return
     if rtype in ("execute", "snapshot", "restore"):
         with _interrupt_lock:
-            # A reused in-flight id would corrupt interrupt/finish bookkeeping.
             duplicate = req["id"] in _inflight
             if not duplicate:
                 _inflight.add(req["id"])
-        # The protocol write can block on backpressure: never send under the lock.
         if duplicate:
             _protocol_error(f"duplicate in-flight request id: {req['id']!r}")
             return
@@ -1837,8 +1561,6 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
         threading.Thread(target=_admit_beside_sync_cell, args=(req, queue), daemon=True).start()
         return
     if rtype == "shutdown":
-        # No host reply follows a shutdown; a cell awaiting host_request
-        # must fail now or it would block _serve from ever consuming this.
         _fail_pending_sync_host_requests()
         _loop.call_soon_threadsafe(_fail_pending_host_requests)
     _loop.call_soon_threadsafe(queue.put_nowait, req)
@@ -1852,15 +1574,9 @@ def _read_requests(stdin_fd: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
             if not raw:
                 continue
             try:
-                # The whole per-line handling sits inside the backstop: hostile
-                # input (RecursionError from pathological nesting, unhashable
-                # field types, ...) must never kill the reader thread.
                 _handle_request_line(raw, queue)
             except BaseException as err:  # noqa: BLE001
                 _protocol_error(f"{type(err).__name__}: {_safe_str(err)}")
-    # Host closed stdin: shut the runtime down. The marker distinguishes
-    # this from the host's explicit shutdown request (which runs after the
-    # host flushed its own final snapshot, so no runtime-side flush runs).
     _fail_pending_sync_host_requests()
     _loop.call_soon_threadsafe(_fail_pending_host_requests)
     _loop.call_soon_threadsafe(queue.put_nowait, {"type": "shutdown", "eof": True})
@@ -1885,7 +1601,7 @@ def _owner_alive_posix(owner: int, initial_ppid: int) -> bool:
     except ProcessLookupError:
         return False
     except OSError:
-        pass  # EPERM etc.: alive but unprobeable
+        pass
     return True
 
 
@@ -1911,7 +1627,7 @@ def _wait_owner_posix(owner: int, initial_ppid: int) -> None:
             poller.register(os.pidfd_open(owner), select.POLLIN)
             wait_for_exit = poller.poll
     except ProcessLookupError:
-        return  # already gone
+        return
     except (AttributeError, OSError):
         # Slow fallback, only where exit notification is unavailable: Linux
         # before 5.3, a seccomp filter denying pidfd_open, a CPython built
@@ -1939,7 +1655,7 @@ def _wait_owner_windows(owner: int) -> None:
     k32.CloseHandle.restype = wintypes.BOOL
     handle = k32.OpenProcess(SYNCHRONIZE, False, owner)
     if not handle:
-        return  # already gone (or unprobeable): exit rather than run ownerless
+        return
     try:
         k32.WaitForSingleObject(handle, INFINITE)
     finally:
@@ -1951,8 +1667,6 @@ def _owner_watchdog(owner: int, initial_ppid: int) -> None:
         _wait_owner_windows(owner)
     else:
         _wait_owner_posix(owner, initial_ppid)
-    # Event-loop-independent by design: a synchronous cell monopolizes the
-    # loop, so the queued EOF shutdown can never run; hard-exit from here.
     try:
         _kill_live_handles()
     except BaseException:  # noqa: BLE001
@@ -1971,7 +1685,6 @@ _pump_err: _Pump
 
 
 def _setup_fds() -> int:
-    """Reserve stdout for the protocol; route fds 1/2 through captured pipes."""
     global _protocol_fd, _pump_out, _pump_err, _host_stderr_fd
     _protocol_fd = os.dup(1)
     os.set_inheritable(_protocol_fd, False)
@@ -1989,7 +1702,7 @@ def _setup_fds() -> int:
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)
     os.close(devnull)
-    sys.stdin = open(os.devnull, "r")  # user input() sees EOF, never protocol frames
+    sys.stdin = open(os.devnull, "r")
     _pump_out = _Pump(out_r, 1, "stdout")
     _pump_err = _Pump(err_r, 2, "stderr")
     return stdin_fd

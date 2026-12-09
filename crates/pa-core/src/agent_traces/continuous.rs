@@ -1,5 +1,3 @@
-//! Consent-gated automatic delivery. The detached process-wide runtime owns all
-//! reads, recovery and delivery; hosts only record bounded intent and wake it.
 use super::*;
 use std::io::Read;
 use std::sync::{Mutex, OnceLock, Weak};
@@ -60,9 +58,6 @@ impl Schedule {
     }
 }
 
-// The generation captures a snapshot so a poisoned metadata read fails closed
-// at persist time; a changed settings generation only re-arms delivery, and
-// parsing/reloading (the consent verdict) stays in the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ConsentGeneration(Vec<Result<Option<(u64, SystemTime)>, std::io::ErrorKind>>);
 
@@ -88,21 +83,16 @@ impl ConsentGeneration {
     }
 }
 
-/// Consent captured around the host's settings load. The generation must be
-/// captured before parsing so a concurrent settings change fails closed.
 #[derive(Clone)]
 pub struct TraceConsentSnapshot {
     enabled: bool,
     generation: ConsentGeneration,
 }
 
-/// Session-owned installation. Dropping the last host reference cancels delivery;
-/// no host shutdown awaits this worker or its retry timers.
 pub struct ContinuousTraceUpload {
     cwd: PathBuf,
     agent_dir: Arc<PathBuf>,
     consent: Mutex<(bool, ConsentGeneration)>,
-    // The path is passed by the writer: forks/rebindings cannot upload a stale path.
     pending: Mutex<Option<(PathBuf, Schedule)>>,
     wake: Arc<tokio::sync::Notify>,
     cancel: TraceUploadCancel,
@@ -124,8 +114,6 @@ impl Drop for ContinuousTraceUpload {
 }
 
 impl ContinuousTraceUpload {
-    /// Reuse this settings load for the host's other settings. Only two bounded
-    /// metadata reads are added; parsing is the existing host configuration load.
     #[must_use]
     pub fn load_settings(
         cwd: &Path,
@@ -157,8 +145,6 @@ impl ContinuousTraceUpload {
         }
     }
 
-    /// Retire this installation and bind its registry slot to a replacement.
-    /// A cwd change starts with consent off until background verification.
     #[must_use]
     pub fn rebind(&self, cwd: &Path, path: &Path) -> Option<Arc<Self>> {
         let controller =
@@ -171,7 +157,6 @@ impl ContinuousTraceUpload {
         }
     }
 
-    /// Fork within this installation's cwd, admitting a distinct installation.
     #[must_use]
     pub fn forked(&self, path: &Path) -> Option<Arc<Self>> {
         Self::install(
@@ -199,10 +184,6 @@ impl ContinuousTraceUpload {
         })
     }
 
-    /// Install without scanning the outbox or waiting for networking. Consent
-    /// is captured around the host's existing settings load.
-    /// Returns `None` when the bounded registry cannot admit this installation.
-    /// No persist hook may be attached to a rejected installation.
     #[must_use]
     pub fn install(
         cwd: &Path,
@@ -220,9 +201,6 @@ impl ContinuousTraceUpload {
         }
     }
 
-    /// Called only after a successful transcript write. This performs no
-    /// transcript read, settings parse, directory scan or network. Only the small
-    /// pending record is serialized synchronously.
     pub fn persisted(&self, session_file: &Path) {
         if session_file.as_os_str().is_empty() || self.cancel.is_cancelled() {
             return;
@@ -260,8 +238,6 @@ impl ContinuousTraceUpload {
 fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
     let primary = agent_trace_outbox_entry_path(agent_dir, session_file);
     let mutation = outbox_mutation_lock(&primary)?;
-    // Never wait behind a pruner or cursor writer on the host thread. A stable
-    // fallback marker retains intent even if the primary is about to be pruned.
     let acquired = crate::platform::try_lock_exclusive(&mutation).is_ok();
     let entry = if acquired {
         primary
@@ -272,7 +248,6 @@ fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(agent_trace_outbox_dir(agent_dir))?;
-    // Publish a complete record without replacing a racing successful cursor.
     let temp = entry.with_extension(format!(
         "{}.{}.tmp",
         std::process::id(),
@@ -300,8 +275,6 @@ fn mark_pending(agent_dir: &Path, session_file: &Path) -> std::io::Result<()> {
 }
 
 fn prune_entry(entry: &Path, observed: &str, missing_session: Option<&Path>) {
-    // Fallback markers are deliberately retained: another process can publish
-    // intent there without waiting while the primary's short lease is held.
     if entry
         .file_name()
         .is_some_and(|name| name.to_string_lossy().ends_with(".pending.json"))
@@ -377,8 +350,6 @@ impl Service {
         let Ok(mut registrations) = self.controllers.lock() else {
             return false;
         };
-        // Only the background service acknowledges dead descriptors, preserving
-        // retirements between ticks. Rejection never returns a usable controller.
         if registrations.len() >= MAX_CONTROLLERS {
             return false;
         }
@@ -401,8 +372,6 @@ impl Service {
         else {
             return false;
         };
-        // Reuse exactly one slot. The flag retains retirement even when neither
-        // predecessor nor replacement survives until the next service tick.
         *slot = Registration::of(controller);
         slot.retired_predecessor = true;
         source.cancel.cancel();
@@ -419,8 +388,6 @@ fn service() -> &'static Service {
             controllers: Mutex::new(Vec::new()),
             wake: tokio::sync::Notify::new(),
         };
-        // Detached OS threads do not extend process lifetime. The host's Tokio
-        // blocking pool is never used by uploads or outbox recovery.
         if let Err(error) = std::thread::Builder::new()
             .name("trace-upload".into())
             .spawn(|| {
@@ -443,13 +410,11 @@ fn service() -> &'static Service {
     })
 }
 
-// Recovery phases: 0 pending, 1 running/cooling down, 2 completed.
 struct RecoveryRun {
     cancel: TraceUploadCancel,
     state: Arc<std::sync::atomic::AtomicU8>,
     replay_needed: Arc<AtomicBool>,
     not_before: Arc<Mutex<Option<Instant>>>,
-    // Weak identities pin allocations, so retirement detection cannot reuse addresses.
     hosts: Vec<Weak<ContinuousTraceUpload>>,
 }
 
@@ -511,8 +476,6 @@ fn acknowledge_retired_registrations(
     registrations: &mut Vec<Registration>,
     retired: &[Weak<ContinuousTraceUpload>],
 ) {
-    // The retained Weak handles pin allocations until acknowledgement finishes.
-    // Hosts retiring after the snapshot remain registered for the next tick.
     let identities: std::collections::HashSet<_> =
         retired.iter().map(|weak| weak.as_ptr() as usize).collect();
     registrations
@@ -525,7 +488,6 @@ fn acknowledge_replacements(registrations: &mut [Registration], snapshot: &[Regi
         .filter(|registration| registration.retired_predecessor)
         .map(|registration| registration.controller.as_ptr() as usize)
         .collect();
-    // Snapshot Weak handles pin identity; a later replacement keeps its flag.
     for registration in registrations {
         if identities.contains(&(registration.controller.as_ptr() as usize)) {
             registration.retired_predecessor = false;
@@ -552,7 +514,6 @@ fn rearm_retired_recovery(run: &RecoveryRun) {
 async fn run_service() {
     let service = service();
     let permits = Arc::new(tokio::sync::Semaphore::new(4));
-    // Recovery belongs to all live hosts sharing this directory, not its first host.
     let mut recovered = RecoveryRuns::new();
     loop {
         let registrations = service.controllers.lock().unwrap().clone();
@@ -580,7 +541,6 @@ async fn run_service() {
                     {
                         let cwd = controller.cwd.clone();
                         let agent_dir = controller.agent_dir.as_ref().clone();
-                        // Clear only on admission: retirement during completion must survive.
                         run.replay_needed.store(false, Ordering::Release);
                         let cancel = run.cancel.clone();
                         let state = run.state.clone();
@@ -625,8 +585,6 @@ async fn settle_recovery_run(
     cancel: &TraceUploadCancel,
 ) {
     if !complete {
-        // Mixed-consent directories may need another background sweep. Keep its
-        // state running during cooldown; the service rechecks consent before rearm.
         let due = (Instant::now() + MIN_INTERVAL).max(not_before.unwrap_or_else(Instant::now));
         tokio::select! {
             () = tokio::time::sleep_until(due) => {},
@@ -690,10 +648,8 @@ async fn run_controller(
             .and_then(|(_, s)| s.due);
         let wake = controller.wake.clone();
         let cancel = controller.cancel.clone();
-        // Weak ownership during waits is essential: timers cannot keep a session alive.
         drop(controller);
         if !enabled || due.is_none_or(|due| due > Instant::now()) {
-            // Overdue work must not spin or acquire capacity while consent is off.
             let wait = if enabled {
                 due.map_or(DEBOUNCE, |due| {
                     due.saturating_duration_since(Instant::now()).min(DEBOUNCE)
@@ -718,7 +674,6 @@ async fn run_controller(
             continue;
         };
         let Some(_delivery_lease) = delivery_lease(&controller.agent_dir, &path) else {
-            // A busy lease must not hold delivery capacity while waiting.
             drop(permit);
             drop(controller);
             tokio::select! { () = tokio::time::sleep(DEBOUNCE) => {}, () = cancel.wait() => return }
@@ -837,8 +792,6 @@ enum RecoveryRead {
     Header,
 }
 
-// Keep fault injection at the I/O boundary so deterministic recovery tests can
-// exercise transient failures without changing filesystem permissions or users.
 #[allow(clippy::too_many_arguments)]
 async fn recover_with_io(
     cwd: PathBuf,
@@ -854,8 +807,6 @@ async fn recover_with_io(
     if !settings.errors().is_empty() || !settings.get_agent_traces_enabled() {
         return (false, None);
     }
-    // Workers share an agent directory: only one startup sweep may deliver it
-    // at a time. OS locks release on crashes without stale-directory retries.
     let Some(_recovery_lease) = delivery_lease(&agent_dir, &agent_dir.join("catch-up")) else {
         return (false, None);
     };
@@ -880,9 +831,6 @@ async fn recover_with_io(
             Ok(Some(entry)) => entry,
             Ok(None) => break,
             Err(error) => {
-                // A transient directory-iteration failure must not let the
-                // sweep complete: unexamined markers stay eligible and the
-                // bounded cooldown re-arms another sweep.
                 tracing::warn!(%error, "trace outbox iteration failed");
                 complete = false;
                 break;
@@ -894,7 +842,6 @@ async fn recover_with_io(
         if entry.path().extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        // Outbox records contain only a path/cursor; bound corrupt record reads.
         let record_metadata = async {
             before_read(RecoveryRead::RecordMetadata, &entry.path())?;
             entry.metadata().await
@@ -918,7 +865,6 @@ async fn recover_with_io(
         let raw = match read_entry.await {
             Ok(raw) => raw,
             Err(error) => {
-                // Invalid UTF-8 is terminal data, not a transient filesystem fault.
                 complete &= error.kind() == std::io::ErrorKind::InvalidData;
                 continue;
             }
@@ -941,7 +887,6 @@ async fn recover_with_io(
             prune_entry(&entry.path(), &raw, None);
             continue;
         };
-        // Fulfilled cursor entries owe no bytes even when their owner opted out.
         if TraceUploadSignature::of(&path).is_some_and(|signature| {
             read_agent_trace_outbox_entry(&agent_dir, &path) == Some(signature)
         }) {
@@ -981,15 +926,12 @@ async fn recover_with_io(
                 prune_entry(&entry.path(), &raw, Some(&path));
                 continue;
             }
-            // A transient metadata error must not let the sweep complete.
             Err(_) => {
                 complete = false;
                 continue;
             }
         }
         let Some(_delivery_lease) = delivery_lease(&agent_dir, &path) else {
-            // Another process owns this delivery; a skipped marker must not
-            // complete the sweep or it strands when that process fails.
             complete = false;
             continue;
         };
@@ -1016,7 +958,6 @@ async fn recover_with_io(
             cancel: Some(&cancel),
             on_upload_delay: None,
         };
-        // Bound catch-up retries per entry; exhaustion leaves its durable marker.
         let mut schedule = Schedule::default();
         for attempt in 0..3 {
             let permit = tokio::select! { p = permits.clone().acquire_owned() => p.unwrap(), () = cancel.wait() => return (false, None) };
@@ -1028,9 +969,6 @@ async fn recover_with_io(
                 result,
                 TraceUploadResult::Disabled | TraceUploadResult::MissingCredentials
             ) {
-                // A revoked project must not block other opted-in projects, and
-                // missing credentials may arrive later. Retain the marker and
-                // rearm the shared sweep at a bounded rate.
                 complete = false;
                 break;
             }
@@ -1042,8 +980,6 @@ async fn recover_with_io(
                 break;
             };
             if attempt == 2 {
-                // Exhausted per-entry retries with work still due: the durable
-                // marker is retained, so the sweep must rearm, not complete.
                 complete = false;
                 break;
             }

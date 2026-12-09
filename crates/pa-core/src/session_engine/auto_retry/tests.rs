@@ -1,5 +1,3 @@
-//! The auto-retry unit battery: the retry-loop event surface, the
-//! park seam, and the stream-drop retry pins.
 use super::super::provider_retry::UNBOUNDED_BACKOFF_MS;
 use super::*;
 use pa_agent::types::{AssistantContent, AssistantMessageDiagnostic, TextContent, Usage};
@@ -70,9 +68,6 @@ fn fast_policy() -> ProviderRetryPolicy {
     }
 }
 
-/// A `rate_limit` failure whose server-requested wait exceeds the cap
-/// parks the session when the park seam reports a park: the give-up
-/// status becomes the parked sentence (TS #2375).
 #[tokio::test]
 async fn quota_reset_beyond_cap_parks_through_the_seam() {
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -84,8 +79,6 @@ async fn quota_reset_beyond_cap_parks_through_the_seam() {
         let abort = abort.to_string();
         Box::pin(async move {
             parked_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // The seam sees the failed message and the give-up
-            // sentence; the park answers with the parked status.
             assert_eq!(message.stop_reason, StopReason::Error);
             assert!(abort.contains("Provider requested a 4363s wait"));
             Some(
@@ -123,7 +116,6 @@ async fn quota_reset_beyond_cap_parks_through_the_seam() {
         "the park seam runs exactly once at the give-up"
     );
     let events = events.lock().unwrap().clone();
-    // One parked end, no retry starts.
     assert_eq!(events.len(), 1, "one parked end: {events:?}");
     let final_error = match events.as_slice() {
         [AutoRetryEvent::End {
@@ -137,8 +129,6 @@ async fn quota_reset_beyond_cap_parks_through_the_seam() {
     assert!(final_error.contains("Session parked until 2026-09-24T00:00:00.000Z"));
 }
 
-/// A park seam that declines keeps the give-up: the surfaced status
-/// stays the plain exceeds-cap sentence.
 #[tokio::test]
 async fn quota_reset_beyond_cap_keeps_the_give_up_when_the_seam_declines() {
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -179,9 +169,6 @@ async fn quota_reset_beyond_cap_keeps_the_give_up_when_the_seam_declines() {
     assert!(!final_error.contains("Session parked"));
 }
 
-/// The park seam is only consulted for quota failures: a
-/// server-requested wait on a non-quota failure keeps the give-up
-/// even when a park is armed (TS parks only from the usage path).
 #[tokio::test]
 async fn non_quota_exceeds_cap_never_consults_the_park_seam() {
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -254,9 +241,6 @@ async fn transient_failure_is_retried_until_success_with_events() {
     .unwrap();
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(message.stop_reason, StopReason::Stop);
-    // Two retry starts (one per retry) and one success end. The delays
-    // sit in the jitter band around the 5ms/10ms ladder steps
-    // (jittered: [4, 7] and [8, 14] with the ±20% rounding headroom).
     let events = events.lock().unwrap().clone();
     assert_eq!(events.len(), 3, "two starts + one end: {events:?}");
     let shape_matches = matches!(
@@ -329,7 +313,6 @@ async fn exhausted_retries_surface_the_final_error() {
     )
     .await
     .unwrap();
-    // One initial attempt plus three retries.
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert_eq!(message.stop_reason, StopReason::Error);
     let events = events.lock().unwrap().clone();
@@ -343,11 +326,9 @@ async fn exhausted_retries_surface_the_final_error() {
             restored_model: None,
         })
     );
-    assert_eq!(events.len(), 4); // three starts + one end
+    assert_eq!(events.len(), 4);
 }
 
-/// A failed turn carrying the `stream_drop` class (the provider ended
-/// the response stream mid-block without a stop signal).
 fn stream_drop_message() -> AssistantMessage {
     let details = serde_json::json!({
         "kind": "stream_drop",
@@ -380,9 +361,6 @@ fn stream_drop_message() -> AssistantMessage {
     }
 }
 
-/// The stream-drop pin (a): a provider that ends the stream mid-block
-/// (the retryable `stream_drop` class) is retried — the re-issued turn
-/// completes on the retry, never settling as the silent empty turn.
 #[tokio::test]
 async fn stream_drop_retries_until_the_turn_completes() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -419,7 +397,6 @@ async fn stream_drop_retries_until_the_turn_completes() {
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(message.stop_reason, StopReason::Stop);
     let events = events.lock().unwrap().clone();
-    // One retry start (naming the class), one success end.
     assert!(
         matches!(
             events.as_slice(),
@@ -443,9 +420,6 @@ async fn stream_drop_retries_until_the_turn_completes() {
     );
 }
 
-/// The stream-drop pin (b): when the drop exhausts the retries, the
-/// failure row names the `stream_drop` class — never a silent empty
-/// turn.
 #[tokio::test]
 async fn stream_drop_exhausts_retries_surfacing_the_class() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -475,7 +449,6 @@ async fn stream_drop_exhausts_retries_surfacing_the_class() {
     )
     .await
     .unwrap();
-    // One initial attempt plus three retries.
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert_eq!(message.stop_reason, StopReason::Error);
     let events = events.lock().unwrap().clone();
@@ -493,13 +466,9 @@ async fn stream_drop_exhausts_retries_surfacing_the_class() {
         final_error.contains("stream_drop") && final_error.contains("thinking block"),
         "the failure row names the stream_drop class: {final_error}"
     );
-    assert_eq!(events.len(), 4); // three starts + one end
+    assert_eq!(events.len(), 4);
 }
 
-/// SANCTIONED DIVERGENCE (the 402 diagnosis): a permanent provider
-/// failure on the first attempt still emits the failure-scoped
-/// `auto_retry_end` (attempt 0) — the disclosure row must fire for
-/// every provider failure, not only retry episodes.
 #[tokio::test]
 async fn permanent_failures_never_retry_but_disclose() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -531,8 +500,6 @@ async fn permanent_failures_never_retry_but_disclose() {
     .unwrap();
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(message.stop_reason, StopReason::Error);
-    // No retry happened, but the failure still discloses at attempt 0:
-    // the outcome row is failure-scoped, not episode-scoped.
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
@@ -545,12 +512,6 @@ async fn permanent_failures_never_retry_but_disclose() {
     );
 }
 
-/// THE 402 REGRESSION (the diagnosis's variant B): a wallet-drain 402
-/// (the `payment_required` kind, classified by status regardless of
-/// the body's `error.type` text) is permanent on the FIRST attempt —
-/// no retry ladder burns 13-15s on a dead wallet — and the
-/// failure-scoped disclosure still fires, so the turn never settles
-/// as a silent empty message.
 #[tokio::test]
 async fn payment_failures_settle_once_with_the_disclosure() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -594,9 +555,6 @@ async fn payment_failures_settle_once_with_the_disclosure() {
     );
 }
 
-/// TS #2472: a safety-filter failure (e.g. a `content_filter`
-/// rejection) is a deterministic rejection — one attempt, no retry
-/// loop — with the failure-scoped disclosure (attempt 0).
 #[tokio::test]
 async fn safety_failures_are_permanent_never_retry_but_disclose() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -632,7 +590,6 @@ async fn safety_failures_are_permanent_never_retry_but_disclose() {
         "a safety rejection must not retry"
     );
     assert_eq!(message.stop_reason, StopReason::Error);
-    // The failure-scoped disclosure still fires at attempt 0.
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
@@ -645,9 +602,6 @@ async fn safety_failures_are_permanent_never_retry_but_disclose() {
     );
 }
 
-/// A context overflow can never succeed unchanged (TS
-/// `_isRetryableError`'s overflow guard): the turn surfaces the error
-/// immediately so the compact-and-retry recovery owns it.
 #[tokio::test]
 async fn context_overflow_never_enters_the_retry_loop() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -714,7 +668,6 @@ async fn cancelled_wait_aborts_with_retry_cancelled() {
     .unwrap();
     assert_eq!(attempts, 1);
     assert_eq!(message.stop_reason, StopReason::Aborted);
-    // TS `_retryAfterDelay`'s abort path closes the started retry.
     assert_eq!(
         events.lock().unwrap().last(),
         Some(&AutoRetryEvent::End {
@@ -830,9 +783,6 @@ async fn server_retry_after_over_cap_ends_the_loop() {
     )
     .await
     .unwrap();
-    // The cap (50ms) rejects the server's 500ms wait on the first retry
-    // request; the loop stops and reports the refused wait (TS
-    // `exceeds-cap` end event, attempt 0 because no retry finished).
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(message.stop_reason, StopReason::Error);
     assert_eq!(
@@ -850,8 +800,6 @@ async fn server_retry_after_over_cap_ends_the_loop() {
     );
 }
 
-/// A disabled retry policy never retries, but a provider failure
-/// still settles with the failure-scoped disclosure (attempt 0).
 #[tokio::test]
 async fn disabled_policy_never_retries_but_discloses() {
     let policy = ProviderRetryPolicy {
@@ -916,10 +864,6 @@ async fn attempt_errors_propagate() {
     assert_eq!(error.to_string(), "turn crashed");
 }
 
-/// The router's tool-use 404 ("No endpoints found that support tool
-/// use") is a permanent capability mismatch: the turn surfaces after
-/// one attempt with the failure-scoped disclosure (attempt 0), like
-/// the other non-retryable provider failures.
 #[tokio::test]
 async fn unsupported_tool_failures_surface_with_the_disclosure() {
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -954,8 +898,6 @@ async fn unsupported_tool_failures_surface_with_the_disclosure() {
     .unwrap();
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(message.stop_reason, StopReason::Error);
-    // A provider rejection with a recorded stream failure discloses
-    // even though no retry ran.
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
@@ -1359,9 +1301,6 @@ async fn an_empty_reply_recovers_on_a_later_retry() {
     }
 }
 
-/// Persistent empty replies fail cleanly after the full budget: the
-/// final message settles as the turn's error with the incomplete-reply
-/// kind.
 #[tokio::test]
 async fn persistent_empty_replies_fail_after_the_full_budget() {
     use crate::session_engine::provider_retry::{
@@ -1398,7 +1337,6 @@ async fn persistent_empty_replies_fail_after_the_full_budget() {
     )
     .await
     .unwrap();
-    // One failed attempt plus MAX_EMPTY_REPLY_RETRIES retries.
     assert_eq!(
         attempts.load(std::sync::atomic::Ordering::SeqCst),
         MAX_EMPTY_REPLY_RETRIES as usize + 1

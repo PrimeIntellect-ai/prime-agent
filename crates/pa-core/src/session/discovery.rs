@@ -1,15 +1,9 @@
-//! Session discovery: header-only session scans and the `--resume` selector
-//! resolver: the CLI turns a user selector into a concrete session file
-//! path, or a typed selector error the caller renders.
-
 use std::path::{Path, PathBuf};
 
 use super::manager::read_session_header;
 
-/// The minimum normalized length before a "did you mean" suggestion is offered.
 const SUGGESTION_MIN_LENGTH: usize = 4;
 
-/// One line of a session header, as the resolver needs it.
 #[derive(Debug, Clone)]
 pub struct SessionHeaderInfo {
     pub path: PathBuf,
@@ -17,26 +11,19 @@ pub struct SessionHeaderInfo {
     pub cwd: String,
 }
 
-/// Where a `--resume` selector resolved to, mirroring `ResolvedSession`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedSession {
-    /// The selector was path-like and is used as-is.
     Path(PathBuf),
-    /// A saved session whose cwd matches the current one.
     Local(PathBuf),
-    /// A saved session belonging to a different project.
     Global { path: PathBuf, cwd: PathBuf },
 }
 
-/// A `--resume` selector failure, mirroring `SessionSelectorError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionSelectorError {
-    /// No session matched; may carry a "did you mean" suggestion.
     NotFound {
         selector: String,
         suggestion: Option<String>,
     },
-    /// More than one session matched.
     Ambiguous {
         selector: String,
         matches: Vec<String>,
@@ -44,7 +31,6 @@ pub enum SessionSelectorError {
 }
 
 impl SessionSelectorError {
-    /// The error message body, matching the TS constructor text.
     #[must_use]
     pub fn message(&self) -> String {
         match self {
@@ -60,7 +46,6 @@ impl SessionSelectorError {
         }
     }
 
-    /// The suggestion sentence main appends to a not-found error.
     #[must_use]
     pub fn suggestion(&self) -> Option<String> {
         match self {
@@ -85,14 +70,12 @@ fn normalize_session_id(id: &str) -> String {
     id.replace('-', "").to_lowercase()
 }
 
-/// Hex session ids normalize to bare alphanumeric; other ids stay text.
 fn normalize_hex_session_id(id: &str) -> Option<String> {
     let normalized = normalize_session_id(id);
     (!normalized.is_empty() && normalized.bytes().all(|b| b.is_ascii_hexdigit()))
         .then_some(normalized)
 }
 
-/// Separators or a `.jsonl` suffix mean a path.
 #[must_use]
 pub fn looks_like_session_path(selector: &str) -> bool {
     selector.contains('/')
@@ -102,7 +85,6 @@ pub fn looks_like_session_path(selector: &str) -> bool {
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jsonl"))
 }
 
-/// An absolute path without symlink resolution.
 fn normalize_cwd(cwd: &Path) -> PathBuf {
     std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
@@ -111,7 +93,6 @@ fn header_matches_cwd(header: &SessionHeaderInfo, cwd: &Path) -> bool {
     !header.cwd.is_empty() && normalize_cwd(Path::new(&header.cwd)) == normalize_cwd(cwd)
 }
 
-/// Scan a session directory for valid session headers (invalid files skip).
 #[must_use]
 pub fn scan_session_headers(session_dir: &Path) -> Vec<SessionHeaderInfo> {
     let mut headers = Vec::new();
@@ -137,7 +118,6 @@ pub fn scan_session_headers(session_dir: &Path) -> Vec<SessionHeaderInfo> {
     headers
 }
 
-/// The newest session file in `session_dir` whose header cwd matches, or None.
 #[must_use]
 pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = scan_session_headers(session_dir)
@@ -154,7 +134,6 @@ pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &Path) -> Optio
     candidates.into_iter().map(|(_, path)| path).next()
 }
 
-/// Hex ids match by prefix or suffix; plain ids match by prefix only.
 fn matches_saved_session_selector(candidate: &str, selector: &str) -> bool {
     let normalized_candidate = normalize_hex_session_id(candidate);
     let normalized_selector = normalize_hex_session_id(selector);
@@ -164,7 +143,6 @@ fn matches_saved_session_selector(candidate: &str, selector: &str) -> bool {
     candidate.starts_with(selector)
 }
 
-/// Resolve one resolved session among the matching tier, erroring on ties.
 fn resolve_unique_match(
     selector: &str,
     matches: Vec<SessionHeaderInfo>,
@@ -179,10 +157,6 @@ fn resolve_unique_match(
     }
 }
 
-/// Resolve a `--resume` selector against the session directory:
-/// path-like selectors pass through, then exact and partial matches are
-/// tried local-first, global second.
-///
 /// # Errors
 ///
 /// [`SessionSelectorError::Ambiguous`] on ties; `NotFound` when no
@@ -252,7 +226,6 @@ pub fn resolve_session_path(
     })
 }
 
-/// The unique closest id within the tolerance, if any.
 fn find_closest_session_id(
     selector: &str,
     local: &[SessionHeaderInfo],
@@ -300,7 +273,6 @@ fn find_closest_session_id(
     }
 }
 
-/// Edit distance over char slices, so multi-byte ids stay in-bounds.
 fn edit_distance(left: &[char], right: &[char]) -> usize {
     let left_len = left.len();
     let right_len = right.len();
@@ -392,8 +364,6 @@ mod tests {
         write_session(dir.path(), "aaaa0001", "/work");
         write_session(dir.path(), "aaaa0002", "/work");
         let error = resolve_session_path("aaaa", Path::new("/work"), dir.path()).unwrap_err();
-        // Directory scan order is filesystem-dependent (TS readdir is too):
-        // compare the match set, not its order.
         match &error {
             SessionSelectorError::Ambiguous { selector, matches } => {
                 assert_eq!(selector, "aaaa");
@@ -405,8 +375,6 @@ mod tests {
                 panic!("expected an ambiguous error, got {other:?}")
             }
         }
-        // The rendered message lists matches in scan order; only the shape is
-        // order-independent to assert here.
         let message = error.message();
         assert!(message.starts_with("Ambiguous saved session \"aaaa\": matches "));
         assert!(message.contains("aaaa0001"));
@@ -441,7 +409,6 @@ mod tests {
         let dir = temp_dir();
         let older = write_session(dir.path(), "older", "/work");
         let newer = write_session(dir.path(), "newer", "/work");
-        // Same mtime granularity: nudge the newer file forward in time.
         let future = std::time::SystemTime::now() + std::time::Duration::from_mins(1);
         let file = std::fs::File::options().append(true).open(&newer).unwrap();
         file.set_modified(future).unwrap();

@@ -1,14 +1,3 @@
-//! Headless e2e for the live tool-call timer (operator feature
-//! 2026-10-03): while a tool call executes with no stream events, its card
-//! shows the elapsed time ticking up, and once the result lands the
-//! ticking stops and the card shows the final static duration — the
-//! exact `Took` row the settled card always rendered. The red first:
-//! a running card showed no duration until the first partial result
-//! arrived, so a quiet tool run (no output) left the card with no
-//! timing at all.
-// - the mock's serve loop is one flat request table (one arm per
-// command); splitting it would add indirection without changing the
-// flow.
 #![allow(clippy::too_many_lines)]
 #![cfg(unix)]
 
@@ -22,38 +11,18 @@ use pa_tui::interactive::{
 };
 use serde_json::{json, Value};
 
-/// One mock daemon: serves one client connection, answering the attach
-/// with a mid-turn snapshot and then running one quiet tool call — a
-/// `tool_execution_start` frame, a silent window, the final
-/// `tool_execution_end`, and `turn_end`.
 struct MockSupervisor {
     listener: UnixListener,
-    /// The scripted frame sequence the mock daemon streams after the
-    /// attach (one scenario per test).
     scenario: Scenario,
 }
 
-/// The attach-then-stream scenarios: which frames the mock writes decides
-/// which settle path the test drives.
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
-    /// The quiet bash run: start, silent window, end, `turn_end`.
     Quiet,
-    /// A streamed call never receives its execution-start frame before turn end.
     Queued,
-    /// A completed call is repeated by a later streaming assistant update.
     CompletedRestream,
-    /// The bash straggler: the end frame is dropped, so the turn's settle
-    /// freezes the card; then a late end frame and a late start (the
-    /// retick probe) must both land on nothing.
     Straggler,
-    /// The `python_repl` straggler: same shape with the ipython shell, so
-    /// the summary's duration slot freezes instead of vanishing.
     IpythonStraggler,
-    /// The lost turn: turn one's call never ends and its `turn_end`
-    /// never lands; turn two's `turn_start` settles turn one's leftover
-    /// card (partial preserved, stale timer stopped) and runs to its
-    /// own settle.
     LostTurn,
 }
 
@@ -65,8 +34,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one client connection until it goes quiet (bounded, so the
-    /// plan teardown join always finishes).
     fn serve(self) {
         self.listener
             .set_nonblocking(true)
@@ -333,7 +300,6 @@ fn write_json(writer: &mut UnixStream, value: &Value) {
     writer.flush().expect("flush mock frame");
 }
 
-/// One session event frame on the mock socket.
 fn event(writer: &mut UnixStream, payload: &Value) {
     write_json(
         writer,
@@ -345,7 +311,6 @@ fn event(writer: &mut UnixStream, payload: &Value) {
     );
 }
 
-/// The `tool_execution_start` frame for one call id.
 fn tool_start(writer: &mut UnixStream, call_id: &str, tool: &str, args: &Value) {
     event(
         writer,
@@ -358,7 +323,6 @@ fn tool_start(writer: &mut UnixStream, call_id: &str, tool: &str, args: &Value) 
     );
 }
 
-/// The `tool_execution_end` frame for one call id.
 fn tool_end(writer: &mut UnixStream, call_id: &str, tool: &str, text: &str) {
     event(
         writer,
@@ -374,10 +338,6 @@ fn tool_end(writer: &mut UnixStream, call_id: &str, tool: &str, text: &str) {
     );
 }
 
-/// The drain barrier: a visible user row whose render is the observable
-/// proof the frames written just before it on the same socket were
-/// processed first, so the tests' negative assertions cannot pass
-/// vacuously when the plan finishes early.
 fn drain_barrier(writer: &mut UnixStream) {
     event(
         writer,
@@ -391,9 +351,6 @@ fn drain_barrier(writer: &mut UnixStream) {
     );
 }
 
-/// The attach result: a streaming mid-turn snapshot whose prompt landed
-/// just now, so the working loader (and the turn) is active when the
-/// tool call starts.
 fn attach_data(id: &str) -> Value {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -474,11 +431,8 @@ fn options(socket: PathBuf) -> InteractiveOptions {
     }
 }
 
-/// How long the mock's tool call runs with no stream events.
 const TOOL_RUN_MS: u64 = 1200;
 
-/// The duration one card row paints, in tenths of a second: the `X.Y`
-/// of an `Elapsed X.Ys` (or `Took X.Ys`) row.
 fn row_tenths(frame: &str, label: &str) -> Option<u64> {
     let line = frame.lines().find(|line| line.contains(label))?;
     let value = line.split(label).nth(1)?;
@@ -501,10 +455,6 @@ fn a_running_tool_card_ticks_and_settles_to_the_final_duration() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    // No input during the run: the loader's own phase wake repaints the
-    // running card, and the live timer rides those paints. The plan holds
-    // on observable conditions, not wall-clock guesses: the first live
-    // tick, then the settled card's static row.
     let plan = HeadlessPlan {
         steps: vec![
             HeadlessStep::WaitRender {
@@ -524,8 +474,6 @@ fn a_running_tool_card_ticks_and_settles_to_the_final_duration() {
         .expect("interactive run");
     handle.join().expect("mock supervisor finished");
 
-    // The ticking phase: every frame that shows the running card paints
-    // its elapsed, and the painted values advance with the repaints.
     let ticks: Vec<u64> = outcome
         .frames
         .iter()
@@ -546,9 +494,6 @@ fn a_running_tool_card_ticks_and_settles_to_the_final_duration() {
         "the live duration advances through the run: {ticks:?}"
     );
 
-    // The settle: the final result lands and the ticking stops — the
-    // settled card carries the static `Took` row and never an `Elapsed`
-    // row again.
     let settle = outcome
         .frames
         .iter()
@@ -573,12 +518,6 @@ fn a_running_tool_card_ticks_and_settles_to_the_final_duration() {
     );
 }
 
-/// The straggler: a tool call whose end frame never lands still gets its
-/// timer frozen at the turn's settle — the `turn_end` sweep settles the card
-/// the way the failed-frame sweep does (a terminal error result, the
-/// settle instant, the aborted stamp): the frozen `Took` row renders, the
-/// panel header is terminal (no running spinner), no later paint ticks
-/// `Elapsed`, and the late end frame lands on nothing.
 #[test]
 fn a_straggler_tool_card_freezes_at_the_turn_settle() {
     std::env::remove_var("TMUX");
@@ -600,10 +539,6 @@ fn a_straggler_tool_card_freezes_at_the_turn_settle() {
                 needle: "Took ".to_string(),
                 timeout_ms: 5000,
             },
-            // The drain barrier: the late end frame is followed on the
-            // same socket by the marker render, so waiting for the marker
-            // proves the late frame was processed first — the
-            // no-resurrection assertion cannot pass vacuously.
             HeadlessStep::WaitRender {
                 needle: "late-probe-drained".to_string(),
                 timeout_ms: 5000,
@@ -622,9 +557,6 @@ fn a_straggler_tool_card_freezes_at_the_turn_settle() {
         .iter()
         .position(|frame| frame.contains("Took "))
         .expect("the straggler's timer froze at the turn settle");
-    // A timed-out WaitRender only notes; assert the barrier rendered,
-    // so the negatives below are read only after the late frame
-    // demonstrably drained.
     assert!(
         outcome.frames[settle..]
             .iter()
@@ -650,12 +582,6 @@ fn a_straggler_tool_card_freezes_at_the_turn_settle() {
     );
 }
 
-/// The lost turn: turn one's call never ends and its `turn_end` never
-/// lands. Turn two's `turn_start` is the definitive end of turn one: its
-/// leftover pending card settles there — the streamed partial output
-/// preserved, the card terminal, its stale timer and header stopped from
-/// ticking into turn two's paints — while the pending-scoped turn-end
-/// sweep never stamps a card the turn did not track.
 #[test]
 fn a_lost_turns_card_settles_when_the_next_turn_starts() {
     std::env::remove_var("TMUX");
@@ -690,9 +616,6 @@ fn a_lost_turns_card_settles_when_the_next_turn_starts() {
         .block_on(run_interactive(options(socket), UiMode::Headless(plan)))
         .expect("interactive run");
     handle.join().expect("mock supervisor finished");
-    // The barrier rendered: the assertions below are read only after turn
-    // two's settle demonstrably drained — both calls are terminal by then,
-    // so no card may tick or spin past it.
     let barrier = outcome
         .frames
         .iter()
@@ -717,11 +640,6 @@ fn a_lost_turns_card_settles_when_the_next_turn_starts() {
     );
 }
 
-/// The `python_repl` straggler: the summary's duration slot ticks while the
-/// cell runs, and at the settle it FREEZES on the run's honest duration
-/// (from the card timestamps) instead of vanishing — the
-/// bash panel keeps its static `Took` row from the same timestamps, and
-/// the ipython summary keeps its duration segment.
 #[test]
 fn a_python_repl_straggler_freezes_its_duration_slot() {
     std::env::remove_var("TMUX");
@@ -739,8 +657,6 @@ fn a_python_repl_straggler_freezes_its_duration_slot() {
                 needle: "\u{2191} 1 lines".to_string(),
                 timeout_ms: 5000,
             },
-            // The settle marker: the terminal error status replaces the
-            // working spinner.
             HeadlessStep::WaitRender {
                 needle: "\u{2717}".to_string(),
                 timeout_ms: 5000,
@@ -770,8 +686,6 @@ fn a_python_repl_straggler_freezes_its_duration_slot() {
         "the drain barrier rendered:\n{}",
         outcome.frames[settle..].join("\n===")
     );
-    // The frozen duration: the summary's last segment on the settled
-    // frame parses as the run's duration from the card timestamps.
     let settled = &outcome.frames[settle..];
     let with_duration = settled
         .iter()
@@ -803,7 +717,6 @@ fn a_python_repl_straggler_freezes_its_duration_slot() {
     );
 }
 
-/// A queued streamed call must settle even when execution never started.
 #[test]
 fn a_queued_tool_card_settles_at_the_turn_boundary() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -840,7 +753,6 @@ fn a_queued_tool_card_settles_at_the_turn_boundary() {
     );
 }
 
-/// Later assistant updates repeat completed tool IDs; turn end must keep their success.
 #[test]
 fn a_completed_tool_repeated_by_a_streaming_update_stays_successful() {
     let dir = tempfile::TempDir::new().expect("temp dir");

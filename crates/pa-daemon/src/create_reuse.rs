@@ -1,8 +1,3 @@
-//! The create-open reuse seam (TS `createOrReuseWorker`'s reuse half): a
-//! create that targets a session file a live worker already serves answers
-//! THE LIVE WORKER instead of launching over the same file (the second
-//! worker's create would bounce off the live one's session lease).
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,28 +10,17 @@ use crate::backpressure::RouteAdmission;
 use crate::registry::ResidentWorker;
 use crate::supervisor::{Supervisor, ROUTE_TIMEOUT_MS, WORKER_NOT_CONNECTED};
 
-/// How many settled teardown waits one open re-checks before it answers the typed
-/// `worker is {state}` error (a holder that never dies must not ping-pong the open).
 const SETTLED_WAIT_ROUNDS: usize = 2;
 
-/// How long an open waits for a stopping worker's teardown before it answers
-/// the `worker is stopping` error (the dying process still holds the lease).
 const STOP_SETTLE_WAIT: Duration = Duration::from_secs(10);
 const STOP_SETTLE_POLL: Duration = Duration::from_millis(50);
-/// How long a concurrent open waits for the per-file single-flight before it answers the
-/// `worker is starting` shape (a sibling's whole launch holds the lock).
 const OPENING_LOCK_WAIT: Duration = Duration::from_mins(2);
 
-/// What reusing one resident answered: the live binding's summary, or a
-/// holder whose teardown frees the file.
 enum ReuseAnswer {
     Summary(Value),
     HolderGone,
 }
 
-/// The held per-file single-flight. Dropping it releases the mutex and then
-/// retires the map entry when no other opener is waiting (else a
-/// history-heavy daemon leaks one entry per session file ever opened).
 pub(crate) struct OpeningGuard<'a> {
     supervisor: &'a Supervisor,
     key: String,
@@ -45,27 +29,18 @@ pub(crate) struct OpeningGuard<'a> {
 
 impl Drop for OpeningGuard<'_> {
     fn drop(&mut self) {
-        // The mutex releases first: a concurrent opener's count keeps the entry alive, so the
-        // retirement below only lands when this was the last one.
         self.guard.take();
         self.supervisor.retire_opening_entry(&self.key);
     }
 }
 
-/// The residents registered for one session file, by reuse class.
 #[derive(Default)]
 struct ReuseCandidates {
-    /// Connected, create completed, and not stopping: reused now.
     ready: Option<Arc<ResidentWorker>>,
-    /// Neither stopping nor retired: a replacement may still be coming
-    /// (crash backoff, create replay), so an open waits it out.
     waitable: Option<Arc<ResidentWorker>>,
-    /// Stopping or retired: the launch must wait out its teardown.
     stopping: Option<Arc<ResidentWorker>>,
 }
 
-/// The single-flight key for one session file (the registry's comparison
-/// rule: canonicalize when the path exists, keep the raw path otherwise).
 fn canonical_opening_key(path: &Path) -> String {
     path.canonicalize().map_or_else(
         |_| path.to_string_lossy().to_string(),
@@ -73,9 +48,6 @@ fn canonical_opening_key(path: &Path) -> String {
     )
 }
 
-/// Whether one resident's process is provably gone, identity-aware: a recycled
-/// pid is a DIFFERENT process, so the original holder is gone and its file is
-/// free. A pid the platform cannot answer for counts as alive.
 async fn resident_process_alive(resident: &Arc<ResidentWorker>) -> bool {
     let (pid, start_id) = {
         let descriptor = resident.descriptor.lock().await;
@@ -96,8 +68,6 @@ async fn resident_process_alive(resident: &Arc<ResidentWorker>) -> bool {
     }
 }
 
-/// The create's target session file, resolved once for the whole open (the single-flight
-/// key and the reuse lookup share one resolution); `Ok(None)` for creates with no file.
 fn create_target_file(command: &DaemonCommand) -> Result<Option<PathBuf>> {
     let DaemonCommand::Create {
         session_path,
@@ -118,9 +88,6 @@ fn create_target_file(command: &DaemonCommand) -> Result<Option<PathBuf>> {
 }
 
 impl Supervisor {
-    /// The per-file open single-flight (TS `openingWorkers`'s join): one create at a time
-    /// per session file, so a concurrent open finds the first open's worker, not a race.
-    /// `Ok(None)` for creates that address no existing file.
     pub(crate) async fn opening_guard(
         &self,
         command: &DaemonCommand,
@@ -138,9 +105,6 @@ impl Supervisor {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        // A sibling open holds the lock for its whole launch; the wait is bounded so a wedged
-        // sibling answers the TS `worker is starting` shape instead of parking the client forever.
-        // A timed-out wait drops its Arc, so it never pins the map entry.
         let guard = tokio::time::timeout(OPENING_LOCK_WAIT, lock.lock_owned())
             .await
             .map_err(|_| anyhow!("Session \"{}\" worker is starting", path.to_string_lossy()))?;
@@ -151,8 +115,6 @@ impl Supervisor {
         }))
     }
 
-    /// Retire a released guard's map entry when no other opener is waiting
-    /// on the file: the Arc's strong count is the coordination truth.
     fn retire_opening_entry(&self, key: &str) {
         let mut map = self
             .opening_files
@@ -165,9 +127,6 @@ impl Supervisor {
         }
     }
 
-    /// TS `createOrReuseWorker`'s reuse half: when a resident already serves the create's
-    /// session file, answer the LIVE binding (the resident's root summary — the create response
-    /// shape the client's attach consumes) instead of launching over the same file.
     pub(crate) async fn reuse_live_worker_for_create(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -181,9 +140,6 @@ impl Supervisor {
         };
         let path_text = path.to_string_lossy().to_string();
 
-        // Each wait re-checks the file's residents before launching over it:
-        // a settled teardown may have handed the file to a concurrent opener's
-        // successor.
         let mut settled_waits = 0;
         loop {
             let residents = self.registry.list_by_session_file(&path_text).await;
@@ -199,9 +155,6 @@ impl Supervisor {
                 }
             }
 
-            // The live binding answers first: a route-ready resident is the
-            // session's current worker; a resident whose replacement is still
-            // coming is waited out, then reused the same way.
             for class in [&candidates.ready, &candidates.waitable] {
                 let Some(resident) = class else {
                     continue;
@@ -213,9 +166,6 @@ impl Supervisor {
                 }
                 match self.reuse_summary_or_holder(resident, &path_text).await? {
                     ReuseAnswer::Summary(summary) => return Ok(Some(summary)),
-                    // The routed resident went away with no successor: its teardown must
-                    // settle, then the fresh classification re-checks the file (including any
-                    // waitable successor).
                     ReuseAnswer::HolderGone => {
                         settled_waits += 1;
                         if settled_waits > SETTLED_WAIT_ROUNDS {
@@ -229,11 +179,7 @@ impl Supervisor {
                 }
             }
 
-            // A stopping or retired resident still owns the lease until its process dies: wait
-            // out the settle window so the fresh launch lands on a free file.
             let Some(holder) = candidates.stopping.clone() else {
-                // No resident serves the file: the launch path (a stale binding
-                // rebinds through `record_session_binding` at create success).
                 return Ok(None);
             };
             settled_waits += 1;
@@ -247,9 +193,6 @@ impl Supervisor {
         }
     }
 
-    /// The summary a reused worker answers the create with: the live binding's
-    /// root state. The route is replacement-aware, so an open landing mid-replay
-    /// attaches once the replacement's create replay completed.
     async fn reuse_summary_or_holder(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -275,8 +218,6 @@ impl Supervisor {
                     )),
                 }
             }
-            // The worker retired with no successor in flight: its registry row may be gone while
-            // its process still holds the lease, so the caller waits for the confirmed death.
             Err(error) if error.to_string() == WORKER_NOT_CONNECTED => Ok(ReuseAnswer::HolderGone),
             Err(_) => {
                 let state = self.effective_reuse_state(resident).await;
@@ -293,9 +234,6 @@ impl Supervisor {
         }
     }
 
-    /// Wait until a holder that will not serve the create again is confirmed gone: only the
-    /// process death frees the session file (the registry row leaves first); past the settle
-    /// budget the open answers the TS `worker is {state}` shape — never the lease rejection.
     async fn await_holder_gone(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -316,8 +254,6 @@ impl Supervisor {
         }
     }
 
-    /// TS `effectiveWorkerState` for a reuse answer (the peer-tickets
-    /// definition stays the one source).
     async fn effective_reuse_state(&self, resident: &Arc<ResidentWorker>) -> &'static str {
         let connected = resident.route_state().connected;
         let lifecycle = resident.descriptor.lock().await.lifecycle;
@@ -329,11 +265,6 @@ impl Supervisor {
     }
 }
 
-/// TS `assertWorkerCreateOwner`: only an explicit client-owned create is exclusive. A
-/// client-owned open reuses only its own client's worker; any other resident (another
-/// client's, or an unowned one) keeps the `SessionAlreadyActiveError` rejection — naming
-/// the LIVE binding's active id, never the stale lease id. The check runs under the
-/// per-file open single-flight, so it is atomic with the create.
 async fn client_owned_conflict(
     resident: &Arc<ResidentWorker>,
     lifecycle: Option<DaemonSessionLifecycle>,

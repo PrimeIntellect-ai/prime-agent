@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end print-runtime verification: the real binary, an isolated
-//! HOME, and the scripted faux provider drive the complete pipeline from
-//! CLI parse to headless terminal selection, deterministically.
 
 use std::process::Command;
 
@@ -91,7 +84,6 @@ fn print_mode_json_streams_ts_shaped_events() {
 
 #[test]
 fn print_mode_reports_provider_errors_as_exit_one() {
-    // No responses queued: the faux provider returns an error stop reason.
     let script = serde_json::json!({ "responses": [] });
     let (stdout, stderr, code) = run(&["-p", "hi"], &script);
     assert_eq!(code, 1);
@@ -134,8 +126,6 @@ fn print_mode_refine_command_failure_exits_one() {
     }
 }
 
-// Session persistence (headless print sessions must land on disk).
-
 /// Under the canonical temp root: sessions record the canonical cwd, and
 /// macOS temp dirs sit behind the /var -> /private/var symlink.
 fn isolated_home() -> tempfile::TempDir {
@@ -152,7 +142,6 @@ fn run_in_home(
         .args(args)
         .env("HOME", home)
         .env("PRIME_AGENT_FAUX_SCRIPT", script.to_string())
-        // Keep the isolated HOME authoritative: ambient dir overrides stay out.
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("PRIME_AGENT_SESSION_DIR")
         .env_remove("PRIME_AGENT_CODING_AGENT_SESSION_DIR")
@@ -191,8 +180,6 @@ fn read_entries(path: &std::path::Path) -> Vec<serde_json::Value> {
         .unwrap()
 }
 
-/// The goal cap's text-mode end state: the capped run exits 1 with the reason, and a later
-/// resume of the capped session answers normally — the persisted cap never swallows a run.
 #[test]
 fn print_mode_goal_cap_reports_the_reason_and_exits_one() {
     let home = isolated_home();
@@ -220,8 +207,6 @@ fn print_mode_goal_cap_reports_the_reason_and_exits_one() {
     assert_eq!(stdout, "follow-up answer\n");
 }
 
-/// The session files holding a runtime lease right now (the owner records
-/// under the agent dir's `session-leases`).
 fn leased_session_files(home: &std::path::Path) -> Vec<String> {
     let mut leased = Vec::new();
     let Ok(entries) = std::fs::read_dir(home.join(".prime/agent/session-leases")) else {
@@ -302,7 +287,6 @@ fn print_mode_resume_appends_to_the_same_session_file() {
         .to_string();
     let before = read_entries(&files[0]).len();
 
-    // A uuid-v7 prefix selects the saved session.
     let selector = &session_id[..8];
     let script = serde_json::json!({ "responses": ["second answer"] });
     let (stdout, stderr, code) = run_in_home(
@@ -344,8 +328,6 @@ fn print_mode_continue_recent_reuses_the_latest_session() {
     );
 }
 
-/// A finished print run releases the session file's runtime lease: the run
-/// exits and no owner record survives under `session-leases`.
 #[test]
 fn print_mode_releases_the_session_lease_when_the_run_ends() {
     let home = isolated_home();
@@ -379,11 +361,9 @@ fn print_mode_resume_unknown_selector_fails_with_browse_hint() {
     );
 }
 
-/// `--thinking max` on a reasoning faux model must persist the clamped effective level.
 #[test]
 fn print_mode_thinking_max_persists_the_clamped_high_level() {
     let home = isolated_home();
-    // No thinkingLevelMap: the supported levels end at high, so max clamps.
     let script = serde_json::json!({ "reasoning": true, "responses": ["clamped answer"] });
     let (stdout, stderr, code) =
         run_in_home(home.path(), &["-p", "--thinking", "max", "hello"], &script);
@@ -400,7 +380,6 @@ fn print_mode_thinking_max_persists_the_clamped_high_level() {
     assert_eq!(level["thinkingLevel"], "high");
 }
 
-/// The clamp also applies on the way down: a non-reasoning model maps any requested level to off.
 #[test]
 fn print_mode_thinking_clamps_to_off_for_non_reasoning_models() {
     let home = isolated_home();
@@ -420,17 +399,12 @@ fn print_mode_thinking_clamps_to_off_for_non_reasoning_models() {
     assert_eq!(level["thinkingLevel"], "off");
 }
 
-// Overflow compact-and-retry (TS `_checkCompaction` Case 1 in print mode).
-
-/// Compaction settings into the isolated home's agent dir.
 fn write_compaction_settings(home: &std::path::Path, settings: &serde_json::Value) {
     let agent = home.join(".prime/agent");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
 
-/// The TS overflow error shape; `delayMs` paces the retried turn's
-/// timestamp past the compaction boundary.
 fn overflow_error(delay_ms: u64) -> serde_json::Value {
     let mut entry = serde_json::json!({
         "content": [{ "type": "text", "text": "" }],
@@ -443,19 +417,14 @@ fn overflow_error(delay_ms: u64) -> serde_json::Value {
     entry
 }
 
-/// `keepRecentTokens` keeps ~10 tokens, so recovery with pre-cut history summarizes it.
 fn compactable_settings() -> serde_json::Value {
     serde_json::json!({
         "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 }
     })
 }
 
-/// The reported-overflow failure text (TS `_checkCompaction` verbatim).
 const OVERFLOW_RECOVERY_FAILED: &str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
 
-/// The full compact-and-retry cycle (verified against the TS binary): an
-/// overflow drops the failed turn, compacts once, re-issues, and the second
-/// overflow ends the run, exit 1.
 #[test]
 fn print_mode_overflow_compacts_retries_once_then_reports() {
     let home = isolated_home();
@@ -491,8 +460,6 @@ fn print_mode_overflow_compacts_retries_once_then_reports() {
         .filter(|entry| entry["type"] == "compaction")
         .count();
     assert_eq!(compactions, 1, "one compaction entry");
-    // A custom-row file entry flattens its payload: `customType` and the
-    // details sit at the top level of the line.
     let outcome = entries
         .iter()
         .find(|entry| entry["customType"] == "compaction_outcome")
@@ -508,7 +475,6 @@ fn print_mode_overflow_compacts_retries_once_then_reports() {
     assert_eq!(users, 2, "the retry re-issued without re-adding the prompt");
 }
 
-/// The retry on the compacted context recovers the turn (exit 0).
 #[test]
 fn print_mode_overflow_retry_recovers_the_turn() {
     let home = isolated_home();
@@ -519,8 +485,6 @@ fn print_mode_overflow_retry_recovers_the_turn() {
             overflow_error(0),
             {"text": "the summary"},
             {"text": "recovered reply"},
-            // The compact-trigger auto-refine review the recovered turn's
-            // checkpoint runs: a decline, so the review stays silent.
             r#"{"shouldRefine": false, "rationale": "one-off tool output"}"#,
         ]
     });
@@ -545,8 +509,6 @@ fn print_mode_overflow_retry_recovers_the_turn() {
     );
 }
 
-/// A skipped recovery (nothing compactable) surfaces the warning row and
-/// exits 0 — the TS text-mode contract.
 #[test]
 fn print_mode_overflow_skip_surfaces_the_warning_row() {
     let home = isolated_home();
@@ -570,10 +532,6 @@ fn print_mode_overflow_skip_surfaces_the_warning_row() {
     );
 }
 
-/// The json-mode event stream for the compact-and-retry cycle (verified
-/// against the TS binary): the `compaction_start`/`compaction_end` pair with
-/// `willRetry: true`, the retried turn without a new user message,
-/// and the reported failure surface.
 #[test]
 fn print_mode_overflow_json_streams_the_compaction_events() {
     let home = isolated_home();
@@ -669,13 +627,9 @@ fn print_mode_overflow_json_streams_the_compaction_events() {
     );
 }
 
-/// The stale-overflow recovery across runs (the `--continue` shape,
-/// verified against the TS binary): the resumed run's pre-turn arm compacts
-/// the stale overflow before the admitted prompt.
 #[test]
 fn print_mode_stale_overflow_recovers_before_the_next_prompt_after_a_resume() {
     let home = isolated_home();
-    // Run one: compaction disabled, the probe overflows.
     write_compaction_settings(
         home.path(),
         &serde_json::json!({
@@ -691,14 +645,11 @@ fn print_mode_stale_overflow_recovers_before_the_next_prompt_after_a_resume() {
     assert_eq!(code, 1, "stderr: {stderr}");
     assert!(stdout.is_empty());
 
-    // Run two: compaction enabled — the pre-turn arm compacts the stale overflow.
     write_compaction_settings(home.path(), &compactable_settings());
     let script = serde_json::json!({
         "responses": [
             {"text": "the stale recovery summary"},
             {"text": "recovered after the resume"},
-            // The compact-trigger auto-refine review the recovered turn's
-            // checkpoint runs: a decline, so the review stays silent.
             r#"{"shouldRefine": false, "rationale": "one-off tool output"}"#,
         ]
     });
@@ -717,10 +668,6 @@ fn print_mode_stale_overflow_recovers_before_the_next_prompt_after_a_resume() {
     assert_eq!(compactions, 1, "the pre-turn recovery compacted");
 }
 
-// The json event stream's TS parity surface (verified against the TS binary).
-
-/// The harness digest pair (TS commit-time injection): the first turn
-/// streams the digest pair between `turn_start` and the user pair.
 #[test]
 fn print_mode_json_streams_the_harness_digest_pair() {
     let home = isolated_home();
@@ -779,8 +726,6 @@ fn print_mode_json_streams_the_harness_digest_pair() {
     );
 }
 
-/// The streaming deltas (TS `message_update`): the wire carries the slim
-/// deltas (`partial` never rides the wire).
 #[test]
 fn print_mode_json_streams_the_message_update_deltas() {
     let home = isolated_home();
@@ -821,8 +766,6 @@ fn print_mode_json_streams_the_message_update_deltas() {
     }
     assert_eq!(updates[0]["message"]["content"][0]["text"], "");
     assert_eq!(last["message"]["content"][0]["text"], "a streamed answer");
-    // The field order matches the TS stream — the JSON map preserves
-    // insertion order, so this is the wire byte order.
     let keys: Vec<&str> = updates[0]
         .as_object()
         .unwrap()
@@ -832,9 +775,6 @@ fn print_mode_json_streams_the_message_update_deltas() {
     assert_eq!(keys, ["type", "message", "assistantMessageEvent"]);
 }
 
-/// The threshold compaction arm (TS `_checkCompaction` Case 3): a settled
-/// turn crossing the reserve headroom streams the `compaction_start`/
-/// `compaction_end` pair with the `threshold` reason.
 #[test]
 fn print_mode_json_streams_the_threshold_compaction_pair() {
     let home = isolated_home();
@@ -844,9 +784,6 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
             "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 }
         }),
     );
-    // The session-scoped faux cache counts the ~8.1k seed prompt as input
-    // plus cache-write tokens. It stays below the 23_808 ceiling (32k -
-    // 4_096 output - 4_096 headroom); the crossing turn exceeds it.
     let script = serde_json::json!({
         "contextWindow": 32000,
         "responses": [
@@ -911,7 +848,6 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
     );
 }
 
-/// Run the binary in the isolated HOME but a different working directory.
 fn run_in_home_cwd(
     home: &std::path::Path,
     cwd: &std::path::Path,
@@ -937,9 +873,6 @@ fn run_in_home_cwd(
     )
 }
 
-/// TS `createSessionManager`'s fork arm: `--fork <selector>` copies the
-/// source session into a NEW file (TS `SessionManager.forkFrom`), the run
-/// continues the copy, and the fork header parents at the source.
 #[test]
 fn print_mode_fork_copies_the_session_into_a_new_file() {
     let home = isolated_home();
@@ -952,7 +885,6 @@ fn print_mode_fork_copies_the_session_into_a_new_file() {
     let source = &files[0];
     let session_id = read_entries(source)[0]["id"].as_str().unwrap().to_string();
 
-    // Fork by the same prefix selector shape resume uses.
     let selector = session_id[..8].to_string();
     let script = serde_json::json!({ "responses": ["second answer"] });
     let (stdout, stderr, code) = run_in_home(
@@ -992,8 +924,6 @@ fn print_mode_fork_copies_the_session_into_a_new_file() {
     assert!(texts.contains(&"second answer"));
 }
 
-/// `--fork` is the cross-project path: another project's session forks
-/// into the CURRENT cwd (the TS GLOBAL arm); `--resume` refuses it.
 #[test]
 fn print_mode_fork_imports_a_global_session_into_this_cwd() {
     let home = isolated_home();
@@ -1062,12 +992,9 @@ fn print_mode_fork_imports_a_global_session_into_this_cwd() {
     assert!(texts.contains(&"continue here"));
 }
 
-/// TS `forkFrom`'s failure contract: an empty source file errors with the
-/// TS message, and `--fork` still refuses its conflicting flags.
 #[test]
 fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     let home = isolated_home();
-    // An empty session file, addressed by path.
     let sessions = home.path().join(".prime/agent/sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
     let empty = sessions.join("empty-session.jsonl");
@@ -1085,7 +1012,6 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
         "stderr: {stderr}"
     );
 
-    // The flag conflicts still refuse (TS validateForkFlags).
     let (stdout, stderr, code) = run_in_home(
         home.path(),
         &[

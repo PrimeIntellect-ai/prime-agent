@@ -1,5 +1,3 @@
-//! Branch summarization for tree navigation.
-
 use std::collections::HashSet;
 
 use pa_types::session::{AgentMessage, CompactionSummaryMessage, FileEntry};
@@ -11,7 +9,6 @@ use super::compaction_utils::{
 };
 use super::messages::{convert_to_llm, BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX};
 
-/// Details stored on a branch summary entry.
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchSummaryDetails {
@@ -19,7 +16,6 @@ pub struct BranchSummaryDetails {
     pub modified_files: Vec<String>,
 }
 
-/// The result of generating a branch summary.
 #[derive(Debug, Default, Clone)]
 pub struct BranchSummaryResult {
     pub summary: Option<String>,
@@ -28,12 +24,9 @@ pub struct BranchSummaryResult {
     pub aborted: bool,
     pub error: Option<String>,
     pub usage: Option<pa_types::ai::Usage>,
-    /// The model that served the summary call: the caller persists it, so the
-    /// cost fold bills the model that billed it, not the branch timeline.
     pub model: Option<(String, String)>,
 }
 
-/// Prepared summarization inputs.
 #[derive(Debug, Default)]
 pub struct BranchPreparation {
     pub messages: Vec<AgentMessage>,
@@ -41,7 +34,6 @@ pub struct BranchPreparation {
     pub total_tokens: u64,
 }
 
-/// Entry-path info between two tree positions.
 #[derive(Debug, Default)]
 pub struct CollectEntriesResult {
     pub entries: Vec<FileEntry>,
@@ -61,8 +53,6 @@ fn parent_path(entries: &[FileEntry], leaf_id: &str) -> Vec<String> {
     path
 }
 
-/// Entries to summarize when navigating old-leaf -> target: the old path back
-/// to (excluding) the common ancestor with the target path.
 pub fn collect_entries_for_branch_summary(
     entries: &[FileEntry],
     old_leaf_id: Option<&str>,
@@ -101,12 +91,9 @@ pub fn collect_entries_for_branch_summary(
     }
 }
 
-/// The message an entry contributes to summarizer input (compaction entries
-/// become their summary message; bookkeeping entries contribute nothing).
 fn get_message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
     match entry {
         FileEntry::Message { message, .. } => match message {
-            // Tool results stay attached to their assistant tool call.
             AgentMessage::ToolResult(_) => None,
             _ => Some(message.clone()),
         },
@@ -147,11 +134,9 @@ fn get_message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
     }
 }
 
-/// Prepare entries under a token budget: newest-to-oldest until the budget
-/// is hit. File ops are collected from ALL entries (cumulative tracking).
 #[must_use]
 pub fn prepare_branch_entries(entries: &[FileEntry], token_budget: u64) -> BranchPreparation {
-    prepare_branch_entries_with_refinements(entries, token_budget, /*enabled*/ true)
+    prepare_branch_entries_with_refinements(entries, token_budget, true)
 }
 
 fn prepare_branch_entries_with_refinements(
@@ -160,7 +145,6 @@ fn prepare_branch_entries_with_refinements(
     enabled: bool,
 ) -> BranchPreparation {
     let mut file_ops = FileOperations::default();
-    // Cumulative tracking from prior branch summaries (never hooked ones).
     for entry in entries {
         if let FileEntry::BranchSummary { payload, .. } = entry {
             if payload.from_hook != Some(true) {
@@ -179,7 +163,6 @@ fn prepare_branch_entries_with_refinements(
         let Some(message) = get_message_from_entry(entry) else {
             continue;
         };
-        // Disabled harness content must not consume budget or terminate selection.
         let message = if enabled {
             Some(message)
         } else {
@@ -193,7 +176,6 @@ fn prepare_branch_entries_with_refinements(
         extract_file_ops_from_message(&message, &mut file_ops);
         let tokens = estimate_tokens(&message);
         if token_budget > 0 && total_tokens + tokens > token_budget {
-            // Compaction/branch summaries squeeze in under 90% budget.
             let boundary = matches!(
                 entry,
                 FileEntry::Compaction { .. } | FileEntry::BranchSummary { .. }
@@ -218,7 +200,6 @@ const BRANCH_SUMMARY_PREAMBLE: &str = "The user explored a different conversatio
 
 const BRANCH_SUMMARY_PROMPT: &str = "Create a structured summary of this conversation branch for context when returning later.\n\nUse this EXACT format:\n\n## Goal\n[What was the user trying to accomplish in this branch?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Work that was started but not finished]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Outstanding Work\n- [Running subagents: name / task / status (recovery pointer: rlm.list_subagents())]\n- [Background bash handles: command / status (recovery: the background shell completion notice; a lost handle cannot be re-awaited)]\n- [Active heartbeats and the goal: schedule / objective (recovery pointers: rlm_heartbeat.list() and goal.get())]\n- [Or \"(none)\" if nothing is in flight]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [What should happen next to continue this work]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
-/// Build the branch-summary request messages for the model.
 #[must_use]
 pub fn build_branch_summary_request(
     entries: &[FileEntry],
@@ -231,7 +212,7 @@ pub fn build_branch_summary_request(
         token_budget,
         custom_instructions,
         replace_instructions,
-        /*enabled*/ true,
+        true,
     )
 }
 
@@ -266,7 +247,6 @@ fn build_branch_summary_request_with_refinements(
     (messages, preparation)
 }
 
-/// Assemble the final summary text from a model response.
 #[must_use]
 pub fn finalize_branch_summary(
     response_text: &str,
@@ -290,33 +270,20 @@ pub fn finalize_branch_summary(
     }
 }
 
-/// Options for one branch-summary generation run.
 pub struct GenerateBranchSummaryOptions<'a> {
     pub model: &'a pa_types::ai::Model,
     pub api_key: Option<String>,
     pub custom_instructions: Option<&'a str>,
-    /// Replace the default prompt instead of appending the custom focus.
     pub replace_instructions: bool,
-    /// Tokens reserved for prompt + response (TS default 16384).
     pub reserve_tokens: u64,
-    /// When present, the summary call resolves its model through the
-    /// `auxiliaryModel` setting with a context-window fit check.
     pub auxiliary: Option<&'a super::auxiliary_model::AuxiliaryModelContext>,
-    /// The owning conversation's id (TS `branch-summarization.ts` passes `sessionId`), so
-    /// providers that route by conversation (opencode's `x-opencode-session`) accept the call.
     pub session_id: Option<&'a str>,
 }
 
-/// The default reserve budget.
 pub const DEFAULT_BRANCH_RESERVE_TOKENS: u64 = 16_384;
 
-/// The summarizer call cap.
 const BRANCH_SUMMARY_MAX_TOKENS: u64 = 2048;
 
-/// Estimate the context window the branch-summary request needs, using the
-/// same entry-slicing budget and prompt builder as the wire call. The larger
-/// of the request body and the reserve decides whether the auxiliary model
-/// fits; a non-positive budget is treated as unlimited.
 #[must_use]
 pub fn estimate_branch_summary_request_tokens(
     entries: &[FileEntry],
@@ -349,8 +316,6 @@ pub fn estimate_branch_summary_request_tokens(
         .max(prompt_tokens.saturating_add(reserve_tokens))
 }
 
-/// Generate the abandoned-branch summary: prepare the entries under the
-/// context budget, run the summarizer, and fold in the file-ops block.
 pub async fn generate_branch_summary(
     entries: &[FileEntry],
     options: GenerateBranchSummaryOptions<'_>,
@@ -364,11 +329,6 @@ pub async fn generate_branch_summary(
         auxiliary,
         session_id,
     } = options;
-    // The branch summary runs with its own prompt prefix, so on the session model it
-    // re-reads the whole branch — route it to the auxiliary model when its known window fits.
-    // The fit check estimates the request the SESSION model would issue; the
-    // routed model re-slices with its own window. The resolution reads
-    // settings/models/auth, so it runs on the blocking pool.
     let (routed_model, api_key, summary_headers) = match auxiliary {
         Some(context) => {
             let required = estimate_branch_summary_request_tokens(
@@ -392,8 +352,6 @@ pub async fn generate_branch_summary(
                     )
                 })
             };
-            // A JoinError (the closure panicked) degrades to the session
-            // fallback, which keeps the merged headers.
             let routed = join.await.unwrap_or_else(|_| {
                 super::auxiliary_model::session_fallback_with_headers(
                     context,
@@ -463,8 +421,6 @@ pub async fn generate_branch_summary(
             max_tokens: Some(BRANCH_SUMMARY_MAX_TOKENS),
             api_key,
             session_id: session_id.map(str::to_string),
-            // One-off prompts ride SSE: they keep the conversation id (cache key, opencode routing)
-            // but never take or replace the session's Codex WebSocket and its continuation.
             transport: Some(pa_ai::types::Transport::Sse),
             headers: summary_headers.map(|headers| headers.into_iter().collect()),
             ..Default::default()
@@ -510,7 +466,6 @@ pub async fn generate_branch_summary(
     result
 }
 
-/// The presentation message users see for a branch summary.
 #[must_use]
 pub fn branch_summary_presentation(summary: &str) -> String {
     format!("{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}")
@@ -551,7 +506,7 @@ mod tests {
             .append_custom_message(
                 "refinement_notice",
                 pa_types::ai::UserContent::Text("saved refinement ".repeat(500)),
-                /*display*/ false,
+                false,
                 None,
             )
             .unwrap();
@@ -559,8 +514,8 @@ mod tests {
             session.retained_entries(),
             50,
             None,
-            /*replace_instructions*/ false,
-            /*enabled*/ false,
+            false,
+            false,
         );
         assert_eq!(preparation.messages, vec![conversation]);
         assert!(!request.is_empty());
@@ -568,8 +523,8 @@ mod tests {
             session.retained_entries(),
             50,
             None,
-            /*replace_instructions*/ false,
-            /*enabled*/ true,
+            false,
+            true,
         );
         assert!(
             enabled_request.is_empty(),
@@ -589,7 +544,7 @@ mod tests {
                     None,
                     Some(&["stacked_kernel_var".to_string()]),
                 )),
-                /*display*/ false,
+                false,
                 None,
             )
             .unwrap();
@@ -606,8 +561,6 @@ mod tests {
 
     #[test]
     fn collects_old_branch_to_common_ancestor() {
-        // root -> u1 -> a1 -> u2 (old leaf)
-        //        \\-> u3 (target)
         let entries = vec![
             entry("u1", None, user("start")),
             entry("a1", Some("u1"), user("assistant turn")),
@@ -631,8 +584,6 @@ mod tests {
                 user(&format!("message {i} with padding")),
             ));
         }
-        // Each message estimates to ~6 tokens; a 6-token budget keeps
-        // only the newest one.
         let preparation = prepare_branch_entries(&entries, 6);
         assert_eq!(preparation.messages.len(), 1);
         let tight = prepare_branch_entries(&entries, 1);
@@ -710,8 +661,6 @@ mod tests {
 
     #[tokio::test]
     async fn generates_summary_through_the_faux_provider() {
-        // One faux provider per test (a process-global registry); the
-        // guard is released before the awaited model call.
         static FAUX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let registration = {
             let _guard = FAUX_LOCK
@@ -777,8 +726,6 @@ mod tests {
         assert!(result.error.is_none());
     }
 
-    /// A selector equal to the session model keeps it, and a selector
-    /// that resolves to no model falls back the same way.
     #[tokio::test]
     async fn branch_summary_auxiliary_selector_falls_back_to_the_session_model() {
         static FAUX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -845,7 +792,6 @@ mod tests {
             .await;
             assert!(result.error.is_none(), "error: {:?}", result.error);
             assert!(result.summary.is_some());
-            // The routed call still carries the owning conversation's id.
             assert_eq!(
                 seen_models.lock().unwrap().as_slice(),
                 [("faux-1".to_string(), Some("conversation".to_string()), true)]
@@ -854,12 +800,8 @@ mod tests {
         }
     }
 
-    /// The window estimate mirrors `generate_branch_summary`'s slicing
-    /// and prompt exactly.
     #[test]
     fn branch_window_estimate_shapes() {
-        // An entry too large for the slice budget: no wire request, but
-        // the estimate still requires a window above the reserve.
         let big = vec![entry("e0", None, user(&"x".repeat(100_000)))];
         assert_eq!(
             estimate_branch_summary_request_tokens(
@@ -871,8 +813,6 @@ mod tests {
             ),
             DEFAULT_BRANCH_RESERVE_TOKENS + 1
         );
-        // The larger of the request body and the reserve draw wins, so
-        // a bigger reserve grows the estimate.
         let entries = vec![entry("e0", None, user("explore the widget"))];
         let big_reserve = estimate_branch_summary_request_tokens(
             &entries,

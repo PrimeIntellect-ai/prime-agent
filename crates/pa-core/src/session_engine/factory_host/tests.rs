@@ -1,8 +1,3 @@
-//! The factory host bridge battery: the declared-selector extraction, the
-//! `run` preflight (catalog resolution, the allowlist pin, request auth, the
-//! session-model fallback), and the request validation (#3184 battery
-//! style).
-
 use std::path::Path;
 
 use serde_json::{json, Map};
@@ -72,8 +67,6 @@ fn harness_entry(id: &str, kind: RefinementKind, arguments: &serde_json::Value) 
     }
 }
 
-/// Write one harness state file: global entries in `agent_dir/harness`, an
-/// optional local overlay in `<dir>/local`.
 fn write_harness_state(
     agent_dir: &Path,
     global_entries: &[HarnessEntry],
@@ -109,8 +102,6 @@ fn factory_entry(spec_id: &str, spec: &serde_json::Value) -> HarnessEntry {
     harness_entry(spec_id, RefinementKind::Factory, spec)
 }
 
-/// One factory entry's on-disk shape: the spec rides under `machine` (the
-/// dag sugar under `dag`), exactly like `create_factory` stores it.
 fn machine_entry(spec_id: &str, spec: &serde_json::Value) -> HarnessEntry {
     factory_entry(spec_id, &json!({ "machine": spec }))
 }
@@ -143,10 +134,6 @@ fn host(
         allowed_models,
     })
 }
-
-/// The declared selectors: an inline subagent object's `model`, and a
-/// referenced harness subagent entry's `metadata.model`, from both spec
-/// forms, deduped.
 
 #[test]
 fn declared_model_selectors_cover_both_subagent_forms_and_spec_forms() {
@@ -200,16 +187,9 @@ fn declared_model_selectors_cover_both_subagent_forms_and_spec_forms() {
             "otherprov/shared-id".to_string()
         ]
     );
-    // An unknown spec reads as None: the preflight passes through (the
-    // kernel's own `run()` reports unknown specs).
     assert!(bridge.spec_model_selectors("missing").is_none());
 }
 
-/// A stored `"machine": null` beside a `dag` is the dag form — the
-/// null-is-absent read every settled seam makes — so the preflight must
-/// fall through to the dag's declared models, never read the null as an
-/// empty machine (which exempted the dag's inline model selections from
-/// the allowlist and auth checks before any child spawned).
 #[test]
 fn a_null_machine_falls_through_to_the_dag_spec() {
     let dir = tempfile::tempdir().unwrap();
@@ -217,10 +197,6 @@ fn a_null_machine_falls_through_to_the_dag_spec() {
     write_harness_state(
         dir.path(),
         &[
-            // The poisoned shape only the /refine writer can store: the
-            // kernel's Python `create_factory` writes exactly one of the
-            // two keys; the planner's null-is-absent validation accepts
-            // the dag form with an explicit null machine.
             factory_entry(
                 "swept",
                 &json!({
@@ -233,8 +209,6 @@ fn a_null_machine_falls_through_to_the_dag_spec() {
                     "machine": serde_json::Value::Null,
                 }),
             ),
-            // The bare null-dag mirror: the machine form wins, the null
-            // dag must not shadow it.
             factory_entry(
                 "machined",
                 &json!({
@@ -261,9 +235,6 @@ fn a_null_machine_falls_through_to_the_dag_spec() {
         vec!["testprov/declared-model".to_string()],
         "the null dag never shadows the machine form"
     );
-    // End to end: the allowlist blocks the dag's declared model, so the
-    // preflight must refuse the run (before the fix the read answered no
-    // declared models and the preflight passed).
     let gated = host(
         dir.path(),
         None,
@@ -277,8 +248,6 @@ fn a_null_machine_falls_through_to_the_dag_spec() {
     );
 }
 
-/// One subagent entry with an explicit title and model (the shared
-/// helper hard-codes both to the id).
 fn titled_subagent(id: &str, title: &str, model: &str) -> HarnessEntry {
     let mut metadata = Map::new();
     metadata.insert("model".to_string(), json!(model));
@@ -299,20 +268,12 @@ fn titled_subagent(id: &str, title: &str, model: &str) -> HarnessEntry {
     }
 }
 
-/// The kernel's own resolution order, tier by tier — the id, then the
-/// title, within a tier before the next tier — so a local TITLED
-/// subagent wins over a global ID of the same name: the old id-first
-/// sweep matched the global id while the kernel's harness `get` +
-/// title scan spawns the local titled subagent, so the preflight
-/// validated (and allowlisted) the wrong model.
 #[test]
 fn a_local_title_wins_over_a_global_id_of_the_same_name() {
     let dir = tempfile::tempdir().unwrap();
     write_catalog(dir.path());
     write_harness_state(
         dir.path(),
-        // Global: the id "researcher", a model the allowlist would
-        // happily allow while the kernel spawns another.
         &[
             titled_subagent("researcher", "g-titled", "testprov/other-model"),
             machine_entry(
@@ -322,14 +283,6 @@ fn a_local_title_wins_over_a_global_id_of_the_same_name() {
                 }),
             ),
         ],
-        // Local: the TITLE "researcher" under a different id, the model
-        // the kernel's tier order actually spawns — and the SAME spec
-        // entry the run names, because the kernel's unprefixed spec
-        // lookup reads one store (its harness `get` has no
-        // local-then-global fall-through): a spec stored only globally
-        // is an UNKNOWN SPEC to the kernel, so the run the end-to-end
-        // allowlist pins judge would reject before any spawn — the
-        // bypass scenario must run a spec the kernel actually accepts.
         &[
             titled_subagent("titled-researcher", "researcher", "testprov/declared-model"),
             machine_entry(
@@ -346,11 +299,6 @@ fn a_local_title_wins_over_a_global_id_of_the_same_name() {
         vec!["testprov/declared-model".to_string()],
         "the local titled subagent's model is the one the preflight reads"
     );
-    // End to end, the allowlist pins the model the kernel actually
-    // spawns (the local-title model): a gate that allows only the
-    // global-id model must REFUSE the run — the exact bypass the old
-    // id-first sweep produced, letting a blocked model spawn — and a
-    // gate that allows the local-title model passes it.
     let allows_only_global_id = host(
         dir.path(),
         None,
@@ -373,10 +321,6 @@ fn a_local_title_wins_over_a_global_id_of_the_same_name() {
     );
 }
 
-/// Among duplicate titles within a tier, the kernel's title scan reads
-/// `harness.list` — sorted by (kind, path, title, id) — so it picks the
-/// (path, id)-least entry; the preflight must read the same one, not
-/// whichever entry the harness map's iteration order happens to offer.
 #[test]
 fn a_duplicate_title_resolves_the_kernel_list_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -388,8 +332,6 @@ fn a_duplicate_title_resolves_the_kernel_list_order() {
         dir.path(),
         &[
             machine_entry("spec", &spec),
-            // Two same-title locals; the kernel's sorted title scan picks
-            // the (path, id)-least: path "", id "aaa-worker".
             titled_subagent("zzz-worker", "researcher", "testprov/other-model"),
         ],
         &[
@@ -405,8 +347,6 @@ fn a_duplicate_title_resolves_the_kernel_list_order() {
     );
 }
 
-/// The local overlay shadows the global spec by id (the merge's `local:`
-/// rule keeps the shadowed global reachable under its own id).
 #[test]
 fn local_state_shadows_the_global_spec() {
     let dir = tempfile::tempdir().unwrap();
@@ -422,11 +362,8 @@ fn local_state_shadows_the_global_spec() {
             &inline_machine("missingprov/model-x"),
         )],
     );
-    // The bridge without the local dir sees the global spec.
     let global_only = host(dir.path(), None, None, false);
     global_only.preflight_run("spec").unwrap();
-    // With the local dir, the shadowed spec's unresolvable model fails
-    // the preflight loudly.
     let with_local = host(dir.path(), None, None, true);
     let error = with_local.preflight_run("spec").unwrap_err().to_string();
     assert!(
@@ -435,12 +372,6 @@ fn local_state_shadows_the_global_spec() {
     );
 }
 
-/// An unresolvable subagent reference skips only its own state's read
-/// (the kernel's `run()` owns the unknown-reference error): every other
-/// state's declared models still preflight — one unknown reference must
-/// not exempt a spec's declared models from the catalog, allowlist, and
-/// auth checks (the mutation check on the best-effort read: the whole-spec
-/// `None` read would pass both specs through untouched).
 #[test]
 fn an_unknown_reference_skips_only_its_own_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -467,7 +398,6 @@ fn an_unknown_reference_skips_only_its_own_state() {
         &[],
     );
     let bridge = host(dir.path(), None, None, false);
-    // The sibling state's declared model still preflights loudly.
     assert_eq!(
         bridge.spec_model_selectors("mixed").unwrap(),
         vec!["missingprov/model-x".to_string()]
@@ -477,8 +407,6 @@ fn an_unknown_reference_skips_only_its_own_state() {
         error.starts_with("Requested factory model \"missingprov/model-x\" is unavailable"),
         "{error}"
     );
-    // A spec whose only reference is unknown stays best-effort clean: the
-    // kernel's own `run()` owns the unknown-reference error.
     assert_eq!(
         bridge.spec_model_selectors("allghost").unwrap(),
         Vec::<String>::new()
@@ -486,11 +414,6 @@ fn an_unknown_reference_skips_only_its_own_state() {
     bridge.preflight_run("allghost").unwrap();
 }
 
-/// Scoped ids (`local:`/`global:`) resolve their own store, exactly like
-/// the kernel harness's `_strip_scope_prefix`: a scoped run preflights
-/// against the exact entry it will execute (the mutation check: raw-map
-/// lookups miss scoped ids entirely, so a scoped run would skip the
-/// whole preflight).
 #[test]
 fn scoped_ids_preflight_their_own_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -515,7 +438,6 @@ fn scoped_ids_preflight_their_own_store() {
         )],
     );
     let bridge = host(dir.path(), None, None, true);
-    // The global-scoped id preflights the GLOBAL spec's declared model.
     let error = bridge
         .preflight_run("global:global-scoped")
         .unwrap_err()
@@ -524,13 +446,11 @@ fn scoped_ids_preflight_their_own_store() {
         error.starts_with("Requested factory model \"missingprov/model-x\" is unavailable"),
         "{error}"
     );
-    // The local-scoped id resolves the LOCAL store's spec.
     assert_eq!(
         bridge.spec_model_selectors("local:local-scoped").unwrap(),
         vec!["testprov/other-model".to_string()]
     );
     bridge.preflight_run("local:local-scoped").unwrap();
-    // A scoped subagent reference resolves its own store's entry.
     assert_eq!(
         bridge.spec_model_selectors("byref-scoped").unwrap(),
         vec!["testprov/declared-model".to_string()],
@@ -538,8 +458,6 @@ fn scoped_ids_preflight_their_own_store() {
     );
 }
 
-/// The `run` preflight: a declared model resolves through the catalog
-/// (exact form and the TS short form) and passes with request auth.
 #[test]
 fn preflight_resolves_exact_and_short_form_selectors() {
     let dir = tempfile::tempdir().unwrap();
@@ -556,7 +474,6 @@ fn preflight_resolves_exact_and_short_form_selectors() {
     let bridge = host(dir.path(), None, None, false);
     bridge.preflight_run("exact").unwrap();
     bridge.preflight_run("short").unwrap();
-    // A bare id naming two models stays unresolved.
     let error = bridge.preflight_run("ambiguous").unwrap_err().to_string();
     assert!(
         error.starts_with("Requested factory model \"shared-id\" is unavailable"),
@@ -564,8 +481,6 @@ fn preflight_resolves_exact_and_short_form_selectors() {
     );
 }
 
-/// The allowlist pin refuses a resolved declared model outside the pin,
-/// exactly like the #3184 router handler.
 #[test]
 fn the_allowlist_pin_refuses_a_resolved_declared_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -584,7 +499,6 @@ fn the_allowlist_pin_refuses_a_resolved_declared_model() {
         error,
         "Requested factory model \"testprov/declared-model\" is blocked by the model allowlist"
     );
-    // A selector inside the pin resolves.
     let bridge = host(
         dir.path(),
         None,
@@ -594,9 +508,6 @@ fn the_allowlist_pin_refuses_a_resolved_declared_model() {
     bridge.preflight_run("spec").unwrap();
 }
 
-/// The session-model fallback: a declared selector naming the session's own
-/// model (which the catalog does not carry) passes unless its provider is
-/// stale or expired — the #3184 gate.
 #[test]
 fn the_session_model_fallback_gates_on_the_stale_provider() {
     let dir = tempfile::tempdir().unwrap();
@@ -611,9 +522,7 @@ fn the_session_model_fallback_gates_on_the_stale_provider() {
     );
     let bridge = host(dir.path(), Some(session_model()), None, false);
     bridge.preflight_run("named").unwrap();
-    // A declared selector the catalog carries never reaches the fallback.
     bridge.preflight_run("foreign").unwrap();
-    // Without a session model, the catalog-miss selector fails loudly.
     let bridge = host(dir.path(), None, None, false);
     let error = bridge.preflight_run("named").unwrap_err().to_string();
     assert!(
@@ -622,8 +531,6 @@ fn the_session_model_fallback_gates_on_the_stale_provider() {
     );
 }
 
-/// A spec whose states declare no models passes: every state rides the
-/// spawn path's default chain, resolved per spawn.
 #[test]
 fn a_spec_without_declared_models_preflights_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -690,9 +597,6 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
             selector: None,
         }
     );
-    // the library action's target-free pair: the list takes no target,
-    // and the graph read names the machine through `specId` (never a
-    // `runId`, which the library never reads).
     assert_eq!(
         parse("library", None, None, None).unwrap(),
         FactoryActivityRequest {
@@ -779,12 +683,10 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
     ] {
         assert_eq!(node(entry, instance).unwrap_err().to_string(), error);
     }
-    // unknown action
     assert_eq!(
         parse("bogus", None, None, None).unwrap_err().to_string(),
         "unknown factory activity action"
     );
-    // required targets
     assert_eq!(
         parse("status", None, None, None).unwrap_err().to_string(),
         "factory activity status requires runId"
@@ -818,7 +720,6 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
             .to_string(),
         "factory activity peek takes no runId or specId"
     );
-    // the watch bound
     assert!(parse("watch", Some("r"), None, Some(60_000)).is_ok());
     let error = parse("watch", Some("r"), None, Some(60_001))
         .unwrap_err()
@@ -826,8 +727,6 @@ fn factory_activity_requests_validate_like_the_kernel_frame() {
     assert_eq!(error, "factory activity timeoutMs must be at most 60000");
 }
 
-/// `factory.compile` loads a machine directory with the shared Rust loader
-/// and answers the canonical spec, or every load problem in one error.
 #[tokio::test]
 async fn factory_compile_answers_the_spec_or_every_problem() {
     let dir = tempfile::tempdir().unwrap();
@@ -1341,8 +1240,6 @@ fn factory_compile_resolves_names_through_the_library_scan() {
     );
 }
 
-/// `factory.validate` answers the spec's errors (structure, then limits),
-/// then the name's and description's, and the `max_transitions` bound.
 #[tokio::test]
 async fn factory_validate_checks_a_spec_and_its_export_fields() {
     let mut handlers = crate::kernel::shared::HostRequestHandlers::default();

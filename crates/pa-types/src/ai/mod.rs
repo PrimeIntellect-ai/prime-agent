@@ -1,8 +1,3 @@
-//! Model-facing AI message surface, ported from `packages/ai/src/types.ts`.
-//!
-//! Field names and JSON shapes match the TypeScript wire format exactly
-//! (camelCase keys, `type`-tagged content blocks, `role`-tagged messages).
-
 pub mod thinking_levels;
 
 pub use thinking_levels::{
@@ -16,7 +11,6 @@ use serde_json::Value;
 
 use crate::{JsNumber, JsonMap};
 
-/// APIs with first-class support in the TS provider registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KnownApi {
@@ -31,13 +25,10 @@ pub enum KnownApi {
     GoogleVertex,
 }
 
-/// TS `Api = KnownApi | (string & {})`. The wire value is an arbitrary string.
 pub type Api = String;
 
-/// The Prime Inference provider id (the catalog's provider key).
 pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
 
-/// Providers with well-known identifiers in the TS model registry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KnownProvider {
@@ -91,10 +82,8 @@ pub enum KnownProvider {
     XiaomiTokenPlanSgp,
 }
 
-/// TS `Provider = KnownProvider | string`.
 pub type Provider = String;
 
-/// Reasoning effort levels accepted by the model-facing surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingLevel {
@@ -106,7 +95,6 @@ pub enum ThinkingLevel {
     Max,
 }
 
-/// `ThinkingLevel` plus the explicit `off` value used by agent state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelThinkingLevel {
@@ -120,8 +108,6 @@ pub enum ModelThinkingLevel {
 }
 
 impl ModelThinkingLevel {
-    /// The wire name shared by the `thinkingLevelMap` keys, the CLI `--thinking` values, and the
-    /// daemon `create` config.
     #[must_use]
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -136,11 +122,8 @@ impl ModelThinkingLevel {
     }
 }
 
-/// Maps thinking levels to provider/model-specific values; `None` marks a level as unsupported.
-/// Ordered (`BTreeMap`): serializes into wire JSON; unordered iteration would leak key order.
 pub type ThinkingLevelMap = std::collections::BTreeMap<ModelThinkingLevel, Option<String>>;
 
-/// Token budgets for each thinking level (token-based providers only).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingBudgets {
@@ -172,8 +155,6 @@ pub enum Transport {
     Auto,
 }
 
-/// TS `ServiceTier = "auto" | "default" | "flex" | "scale" | "priority" | null`.
-/// The wire value can be absent or an explicit null, both mapping to `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceTier {
@@ -184,29 +165,22 @@ pub enum ServiceTier {
     Priority,
 }
 
-/// HTTP response metadata handed to the `onResponse` hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderResponse {
     pub status: u16,
-    /// Ordered (`BTreeMap`): can serialize into failure diagnostics on the wire.
     pub headers: std::collections::BTreeMap<String, String>,
 }
 
-/// Text content block (`type: "text"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextContent {
     pub text: String,
-    /// `OpenAI` Responses metadata: a legacy id string or a [`TextSignatureV1`] JSON payload (TS
-    /// wire key `textSignature`; the camelCase rename keeps it attached across the pa-ai <->
-    /// pa-agent round trips, which have no catch-all).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_signature: Option<String>,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// `OpenAI` Responses text signature payload (`textSignature` holds its JSON).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextSignatureV1 {
@@ -223,24 +197,18 @@ pub enum TextSignaturePhase {
     FinalAnswer,
 }
 
-/// Thinking content block (`type: "thinking"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingContent {
     pub thinking: String,
-    /// Provider reasoning item id, or the encoded reasoning-details payload for redacted blocks (TS
-    /// wire key `thinkingSignature`; the camelCase rename keeps it attached across the pa-ai <->
-    /// pa-agent round trips, where a `snake_case` key was silently dropped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_signature: Option<String>,
-    /// True when the thinking content was redacted by safety filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redacted: Option<bool>,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// Image content block (`type: "image"`); data is base64.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageContent {
     pub data: String,
@@ -273,31 +241,23 @@ pub fn is_python_tool_name(name: &str) -> bool {
     matches!(name, PYTHON_TOOL_NAME | "python" | "ipython")
 }
 
-/// Tool call content block (`type: "toolCall"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: JsonMap,
-    /// Google-specific opaque signature for reusing thought context (TS
-    /// wire key `thoughtSignature`; see [`ThinkingContent`] for the rename).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// Content blocks allowed in user and tool-result messages. Live session files also carry untagged
-/// text blocks and unknown block kinds; those are preserved verbatim as [`UserContentBlock::Raw`]
-/// so
-/// a load never fails - the same catch-all contract [`crate::session::FileEntry`] applies.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserContentBlock {
     Text(TextContent),
     Image(ImageContent),
     Video(VideoContent),
-    /// Un-modeled block (missing/unknown `type` tag or other JSON shape); serialized verbatim.
     Raw(Value),
 }
 
@@ -312,8 +272,6 @@ impl Serialize for UserContentBlock {
     }
 }
 
-/// Serialize a known block as its flat wire object: the content fields plus
-/// the `type` tag (same output as the derived tagged form).
 fn serialize_tagged_block<T: Serialize, S: serde::Serializer>(
     tag: &str,
     content: &T,
@@ -352,8 +310,6 @@ impl<'de> Deserialize<'de> for UserContentBlock {
     }
 }
 
-/// Copy of the block without its `type` tag, so the tag is not captured
-/// into the content catch-all map.
 fn strip_block_tag(value: &Value) -> Value {
     let mut payload = value.clone();
     if let Some(map) = payload.as_object_mut() {
@@ -363,10 +319,6 @@ fn strip_block_tag(value: &Value) -> Value {
 }
 
 impl UserContentBlock {
-    /// Text for provider payload conversion: modeled text, or the `text` string of an un-modeled
-    /// bare `{"text": ...}` block (a provider prompt must not silently lose them); image blocks and
-    /// raw blocks without `text` return `None`. TS display stays tag-strict ([`UserContent::text`]
-    /// does not use this helper).
     pub fn text(&self) -> Option<&str> {
         match self {
             Self::Text(content) => Some(content.text.as_str()),
@@ -375,8 +327,6 @@ impl UserContentBlock {
         }
     }
 
-    /// Base64 data and mime type for provider payload conversion: the
-    /// modeled image, or the `data`/`mimeType` fields of an un-modeled block.
     pub fn image(&self) -> Option<(&str, &str)> {
         match self {
             Self::Image(content) => Some((content.data.as_str(), content.mime_type.as_str())),
@@ -390,7 +340,6 @@ impl UserContentBlock {
     }
 }
 
-/// Content blocks allowed in assistant messages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AssistantContentBlock {
@@ -399,7 +348,6 @@ pub enum AssistantContentBlock {
     ToolCall(ToolCall),
 }
 
-/// User/tool-result content: a plain string or a list of text/image blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserContent {
@@ -408,9 +356,6 @@ pub enum UserContent {
 }
 
 impl UserContent {
-    /// Concatenated text of all text blocks (string content returned as-is).
-    /// Tag-strict like TS (`block.type === "text"`): Raw blocks contribute
-    /// nothing even when they carry a bare `text` field.
     #[must_use]
     pub fn text(&self) -> String {
         match self {
@@ -460,16 +405,12 @@ pub struct Usage {
 pub enum StopReason {
     Stop,
     Length,
-    /// Terminal reason of a turn that ended in tool calls; also accepts the
-    /// raw `OpenAI` wire value `tool_calls` (TS keeps any `stopReason`
-    /// string, so foreign session files never lose assistant rows).
     #[serde(alias = "tool_calls")]
     ToolUse,
     Error,
     Aborted,
 }
 
-/// Terminal reason of a successful stream (`done` events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DoneStopReason {
@@ -478,7 +419,6 @@ pub enum DoneStopReason {
     ToolUse,
 }
 
-/// Terminal reason of a failed stream (`error` events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorStopReason {
@@ -498,13 +438,11 @@ pub enum Message {
 #[serde(rename_all = "camelCase")]
 pub struct UserMessage {
     pub content: UserContent,
-    /// Unix timestamp in milliseconds.
     pub timestamp: u64,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// One redacted provider/runtime diagnostic attached to an assistant message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessageDiagnostic {
@@ -517,7 +455,6 @@ pub struct AssistantMessageDiagnostic {
     pub details: Option<JsonMap>,
 }
 
-/// Error info captured inside a diagnostic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticErrorInfo {
@@ -526,7 +463,6 @@ pub struct DiagnosticErrorInfo {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<String>,
-    /// TS `string | number`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<DiagnosticCode>,
     #[serde(flatten)]
@@ -547,23 +483,18 @@ pub struct AssistantMessage {
     pub api: Api,
     pub provider: Provider,
     pub model: String,
-    /// Concrete `chunk.model` when different from the requested model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
-    /// Provider-specific response identifier, when exposed upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
-    /// Redacted provider/runtime diagnostics for failures and recoveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<AssistantMessageDiagnostic>>,
     pub usage: Usage,
     pub stop_reason: StopReason,
-    /// Provider's raw stop/finish reason when it mapped to `"error"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason_raw: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
-    /// Unix timestamp in milliseconds.
     pub timestamp: u64,
     #[serde(flatten)]
     pub rest: JsonMap,
@@ -573,24 +504,18 @@ pub struct AssistantMessage {
 #[serde(rename_all = "camelCase")]
 pub struct ToolResultMessage {
     pub tool_call_id: String,
-    /// The tool's name. A session file from a foreign tool or older build
-    /// may omit it (the TS loader keeps such rows), so the field defaults;
-    /// an empty name is not re-serialized, keeping it lossless.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool_name: String,
     pub content: Vec<UserContentBlock>,
-    /// Structured details for logs or UI rendering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     #[serde(rename = "isError")]
     pub is_error: bool,
-    /// Unix timestamp in milliseconds.
     pub timestamp: u64,
     #[serde(flatten)]
     pub rest: JsonMap,
 }
 
-/// Tool definition sent to providers. `parameters` is a TypeBox/JSON schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
@@ -599,7 +524,6 @@ pub struct Tool {
     pub parameters: Value,
 }
 
-/// Conversation context handed to a provider stream call.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Context {
@@ -610,8 +534,6 @@ pub struct Context {
     pub tools: Option<Vec<Tool>>,
 }
 
-/// Event protocol for assistant message streams: `start` before partial
-/// updates, then `done` (success) or `error` (`stopReason` `"error"`/`"aborted"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -677,7 +599,6 @@ pub enum AssistantMessageEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCost {
-    /// $/million tokens.
     pub input: JsNumber,
     pub output: JsNumber,
     #[serde(rename = "cacheRead")]
@@ -715,15 +636,11 @@ pub use routing::{
     DataCollection, NumOrString, OpenRouterMaxPrice, OpenRouterRouting, OpenRouterSort,
     OpenRouterThreshold, VercelGatewayRouting,
 };
-/// `skip_serializing_if` predicate for [`Model::max_tokens_explicit`]: the
-/// wire/catalog JSON stays byte-identical for catalog models (the flag
-/// serializes only when set).
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip predicate ABI takes the field by reference
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Unified model descriptor for the model registry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Model {
@@ -742,13 +659,8 @@ pub struct Model {
     pub context_window: u64,
     #[serde(rename = "maxTokens")]
     pub max_tokens: u64,
-    /// Set when `maxTokens` came from explicit configuration rather than the
-    /// model catalog (a models.json entry, a per-model override). An explicit
-    /// value bypasses the 32 000 default output ceiling so a configured cap
-    /// reaches the provider unchanged; catalog values stay capped.
     #[serde(default, skip_serializing_if = "is_false")]
     pub max_tokens_explicit: bool,
-    /// Flagship model surfaced above non-featured models of the same provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub featured: Option<bool>,
     /// Prime Inference serving class: `Some(Hosted)` on Prime's clusters,
@@ -756,16 +668,12 @@ pub struct Model {
     /// provider and unlabeled entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving: Option<ModelServing>,
-    /// Extra request headers. Ordered (`BTreeMap`): serializes into wire JSON (the model catalog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<std::collections::BTreeMap<String, String>>,
-    /// Compatibility overrides; auto-detected from `baseUrl` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<ModelCompat>,
 }
 
-/// TS `supportsServiceTier` over the eligibility fields; the Model-typed [`supports_service_tier`]
-/// delegates here, so connection-state surfaces share one predicate.
 #[must_use]
 pub fn supports_service_tier_fields(
     provider: &str,
@@ -802,15 +710,11 @@ pub fn supports_service_tier_fields(
     tier == ServiceTier::Flex && eligible_id && openai_responses
 }
 
-/// TS `supportsServiceTier`: whether a provider accepts a requested service tier; the single
-/// predicate behind the `/tier` command, the settings row, and the `/fast` toggle.
 #[must_use]
 pub fn supports_service_tier(model: &Model, tier: ServiceTier) -> bool {
     supports_service_tier_fields(&model.provider, &model.api, &model.id, tier)
 }
 
-/// Clamp a requested tier to `default` when the model does not support it; an absent model clamps
-/// every non-default tier (TS `model == null`), an unset preference passes through.
 #[must_use]
 pub fn clamp_service_tier(model: Option<&Model>, tier: Option<ServiceTier>) -> Option<ServiceTier> {
     match tier {
@@ -822,8 +726,6 @@ pub fn clamp_service_tier(model: Option<&Model>, tier: Option<ServiceTier>) -> O
     }
 }
 
-/// TS `supportsFastMode` (now `supportsServiceTier(model, "priority")`): the
-/// fast-mode tier on the eligible ids over the `OpenAI` Responses APIs.
 #[must_use]
 pub fn supports_fast_mode(model: &Model) -> bool {
     supports_service_tier(model, ServiceTier::Priority)

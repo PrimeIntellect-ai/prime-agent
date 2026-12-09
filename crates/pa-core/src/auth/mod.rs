@@ -1,5 +1,3 @@
-//! Auth subsystem: credential storage, resolution priority, stale-marking.
-
 pub(crate) mod manager;
 pub(crate) mod prime_inference;
 pub(crate) mod prime_inference_login;

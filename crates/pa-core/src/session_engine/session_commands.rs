@@ -1,8 +1,3 @@
-//! Session slash-command execution: the daemon-side behavior behind
-//! `/compact`, `/refine`, `/goal`, and `/autonomous`. The host runtime owns
-//! persistence of what this returns; errors carry the exact TS message and
-//! the host renders the `Command failed: ...` result row.
-
 use std::sync::Arc;
 
 use pa_types::session::CustomMessage;
@@ -89,8 +84,6 @@ fn now_millis() -> u64 {
         .unwrap_or_default()
 }
 
-/// The durable command echo row. Public for the host transports that
-/// emit the echo before execution.
 #[must_use]
 pub fn session_command_echo_row(command: &SessionSlashCommand) -> CustomMessage {
     CustomMessage {
@@ -103,7 +96,6 @@ pub fn session_command_echo_row(command: &SessionSlashCommand) -> CustomMessage 
     }
 }
 
-/// The command description carried by echo and result rows.
 fn command_details(command: &SessionSlashCommand) -> serde_json::Value {
     serde_json::json!({
         "command": {
@@ -114,8 +106,6 @@ fn command_details(command: &SessionSlashCommand) -> serde_json::Value {
     })
 }
 
-/// Hosts append it so the transcript still records the failed
-/// attempt.
 #[must_use]
 pub fn session_command_failure_row(command: &SessionSlashCommand, error: &str) -> CustomMessage {
     slash_command_result(
@@ -128,7 +118,6 @@ pub fn session_command_failure_row(command: &SessionSlashCommand, error: &str) -
     )
 }
 
-/// The durable result row (`session_slash_command_result`).
 #[must_use]
 pub fn slash_command_result(
     command: &SessionSlashCommand,
@@ -154,7 +143,6 @@ pub fn slash_command_result(
     }
 }
 
-/// The goal status line.
 fn goal_status_text(state: &crate::goals::GoalState) -> String {
     match &state.objective {
         Some(objective) if state.status != GoalStatus::Idle => {
@@ -164,8 +152,6 @@ fn goal_status_text(state: &crate::goals::GoalState) -> String {
     }
 }
 
-/// Execute one session command. The echo row is durable whether the command
-/// succeeds or fails; a failure appends the failure row and reports `error`.
 pub async fn execute_session_command(
     engine: &SessionEngine,
     params: &mut SessionCommandParams<'_>,
@@ -173,8 +159,6 @@ pub async fn execute_session_command(
     images: &[pa_agent::types::ImageContent],
 ) -> SessionCommandExecution {
     let mut execution = SessionCommandExecution::default();
-    // The echo row is recorded BEFORE the command runs, so the command's
-    // own work sees it in the session branch.
     let echo = session_command_echo_row(command);
     execution.push_message(echo.clone());
     if let Err(error) = persist_rows(engine, std::iter::once(&echo)).await {
@@ -208,7 +192,6 @@ pub async fn execute_session_command(
         ));
         execution.error = Some(message);
     }
-    // The echo row is already durable; the rest follow in order.
     if let Err(error) = persist_rows(engine, execution.messages.iter().skip(1)).await {
         execution.error = Some(error);
     }
@@ -230,17 +213,12 @@ pub async fn execute_session_command(
     execution
 }
 
-/// The live agent context mirrors the durable rows (so the next admitted
-/// turn's request carries them); the rebuild is idempotent — the compaction
-/// path rebuilds mid-execution, the refinement path pushes rows mid-execution.
 async fn sync_live_context(engine: &SessionEngine) {
     let session = engine.session.session_handle().clone();
     let rebuilt = {
         let session = session.lock().await;
         session.active_context().messages
     };
-    // The raw session messages (not the LLM view): custom rows keep their
-    // wire identity in the live context, like TS's state push.
     let loop_messages: Vec<pa_agent::types::AgentMessage> = rebuilt
         .iter()
         .filter_map(super::session_message_to_loop)
@@ -248,7 +226,6 @@ async fn sync_live_context(engine: &SessionEngine) {
     engine.session.agent().set_messages(loop_messages).await;
 }
 
-/// `/compact`: summarize and cut, or skip silently (TS `CompactionSkippedError`).
 async fn execute_compact(
     engine: &SessionEngine,
     params: &SessionCommandParams<'_>,
@@ -267,7 +244,6 @@ async fn execute_compact(
         .await
     {
         Ok(outcome) => outcome,
-        // TS `_performCompaction` throws "Compaction cancelled" on abort.
         Err(error) if pa_agent::abort::is_abort_error(&error) => {
             execution.compaction_aborted = true;
             return Err("Compaction cancelled".to_string());
@@ -323,8 +299,6 @@ async fn execute_goal(
     execution: &mut SessionCommandExecution,
 ) -> Result<(), String> {
     let goal = parse_goal_command(&command.args)?;
-    // The goal command's fixed choice for the feature-outcome seam
-    // (captured before the driver arm moves the command's fields).
     let goal_choice = match goal {
         GoalCommand::Status => "status",
         GoalCommand::Clear => "clear",
@@ -338,15 +312,9 @@ async fn execute_goal(
     {
         let mut driver = driver.lock().await;
         let mut session = session.lock().await;
-        // The clear's reply reflects the action, not the post-clear state
-        // (the operator's 2026-09-25 bug report): a clear that removed a goal
-        // record answers "Goal cleared."; nothing-to-clear keeps the plain status.
         let mut cleared_goal = false;
         match goal {
             GoalCommand::Status => {}
-            // TS `_clearGoal`/`_pauseGoal`/`_startGoal` route through
-            // `_clearQueuedGoalContexts` first: a minted continuation
-            // waiting in the queue never runs behind the state change.
             GoalCommand::Clear => {
                 engine.purge_queued_goal_contexts();
                 cleared_goal =
@@ -374,8 +342,6 @@ async fn execute_goal(
                 let state = driver
                     .start(&mut session, &objective, token_budget)
                     .map_err(|error| format!("{error:#}"))?;
-                // TS `_startGoal`: only the objective-start context takes the
-                // prompt's attached images; the other goal arms ignore them.
                 context_message = Some(
                     create_goal_context_message(&state, GoalContextKind::Continuation, images)
                         .map_err(|error| format!("{error:#}"))?,
@@ -396,20 +362,13 @@ async fn execute_goal(
             true,
         ));
     }
-    // The goal-context row becomes the turn's primary record (an
-    // injected custom row), never an early durable row — the loop
-    // admission appends it once.
     execution.continuation_message = context_message;
-    // The goal command's observed result at this seam (the driver applied
-    // the action), counted as `feature_goal_completed_count`.
     if let Some(telemetry) = engine.telemetry.as_ref() {
         telemetry.note_feature_outcome("goal", "completed", Some(goal_choice));
     }
     Ok(())
 }
 
-/// `/autonomous`: status, on (with budget flags), off; emits the
-/// durable `autonomous_status` row.
 fn execute_autonomous(
     params: &mut SessionCommandParams<'_>,
     command: &SessionSlashCommand,
@@ -436,8 +395,6 @@ fn execute_autonomous(
     Ok(())
 }
 
-/// The rows are durable in the session's own entry chain: the live context
-/// rebuild and a later `/compact` see the same rows the host runtime persists.
 async fn persist_rows<'a>(
     engine: &SessionEngine,
     messages: impl Iterator<Item = &'a CustomMessage>,
@@ -540,7 +497,6 @@ mod tests {
 
     #[tokio::test]
     async fn autonomous_status_row_emitted() {
-        // The autonomous branch touches only the runtime state.
         let mut autonomous = crate::autonomous::create_autonomous_runtime_state(None, None);
         let mut execution = SessionCommandExecution::default();
         execute_autonomous(

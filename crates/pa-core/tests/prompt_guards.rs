@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Prompt guard tests: cache safety (static layers never contain dynamic content; the cached prefix
-//! is byte-identical across sessions) and tool surface (the core layer's documented tools match the
-//! real registered surface; a tool change without a prompt update fails here).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,8 +19,6 @@ use pa_core::resources::{ContextFile, LoadedResources};
 use pa_core::settings::{Settings, SettingsManager};
 use pa_core::skills::{load_skills_from_dir, Skill};
 
-/// The workspace bundled skills directory (source-checkout layout):
-/// pa-core lives at `<root>/crates/pa-core`.
 fn bundled_skills_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -73,10 +66,6 @@ fn session_options<'a>(
     }
 }
 
-// Cache safety
-
-/// Strings that only dynamic segments generate. If one of these ever appears in a static layer
-/// file, the cached prefix has started leaking per-session content.
 const DYNAMIC_ONLY_MARKERS: &[&str] = &[
     "Working directory:",
     "Conversation log:",
@@ -180,28 +169,17 @@ fn cached_prefix_is_stable_across_sessions() {
     }
 }
 
-// Tool surface
-
-/// Host-request types that are host-internal plumbing, not model-facing
-/// programmatic tools (the prompt must not document them).
 const INTERNAL_HOST_REQUESTS: &[&str] = &[
     "model.info",
     "mcp.config",
     "mcp.refresh",
     "mcp.begin_login",
-    // The runtime's detached-bash notice pair (the kernel's bash module
-    // fires them; the model never calls them).
     "bash.completed",
     "bash.consumed",
-    // The factory module reports run milestones; the model never calls it.
     "factory.progress",
-    // The bash module queries the host's live active subagent count for
-    // dynamic await window scaling; the model never calls it.
     "rlm.active_subagent_count",
 ];
 
-/// Map one registered host-request type to the prompt token that documents
-/// it. `None` when the request is host-internal.
 fn prompt_token_for_host_request(request: &str) -> Option<String> {
     if INTERNAL_HOST_REQUESTS.contains(&request) {
         return None;
@@ -222,8 +200,6 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
     )
 }
 
-/// Kernel-side programmatic tools implemented by the vendored `prime-agent-runtime` package
-/// (generic MCP calls). Update together with the runtime sidecar.
 const KERNEL_LOCAL_TOKENS: &[&str] = &[
     "mcp.list_tools",
     "mcp.call_tool",
@@ -231,9 +207,6 @@ const KERNEL_LOCAL_TOKENS: &[&str] = &[
     "mcp.describe_tool",
 ];
 
-/// The vendored runtime's harness-state API (`rlm.harness` CRUD and
-/// `rlm.get_harness_state`) plus its sanctioned terminal turn call
-/// (`rlm.end_turn`). Update together with the runtime sidecar.
 const HARNESS_TOKENS: &[&str] = &[
     "rlm.end_turn",
     "rlm.harness.create_memory",
@@ -255,7 +228,6 @@ const HARNESS_TOKENS: &[&str] = &[
     "rlm.get_harness_state",
 ];
 
-/// A host-request type literal: lowercase dotted name (`rlm.collect`).
 fn is_request_type_literal(literal: &str) -> bool {
     !literal.is_empty()
         && literal
@@ -268,9 +240,6 @@ fn is_request_type_literal(literal: &str) -> bool {
         && literal.contains('.')
 }
 
-/// Scan the pa-core sources for every host-request type the session engine
-/// registers: `handlers.register("<type>", ...)` literals plus
-/// `for request_type in [ "<type>", ... ]` loop tables.
 fn registered_host_requests() -> BTreeSet<String> {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = BTreeSet::new();
@@ -289,10 +258,6 @@ fn registered_host_requests() -> BTreeSet<String> {
                 continue;
             }
             let source = std::fs::read_to_string(&path).expect("read source");
-            // Direct registrations: the request type is the FIRST
-            // argument of each `.register(` — a literal right at the
-            // call's head counts; anything after a non-literal first
-            // argument is not the request type.
             for remainder in source.split(".register(").skip(1) {
                 let rest = remainder.trim_start();
                 if rest.starts_with('"') {
@@ -303,7 +268,6 @@ fn registered_host_requests() -> BTreeSet<String> {
                     }
                 }
             }
-            // Loop tables: `for request_type in [ "a.b", ... ]`.
             for remainder in source.split("for request_type in").skip(1) {
                 let Some(open) = remainder.find('[') else {
                     continue;
@@ -345,8 +309,6 @@ fn all_string_literals(text: &str) -> Vec<String> {
     literals
 }
 
-/// Kernel-bound REPL names from the real bootstrap code (`rlm`, `bash`,
-/// `mcp`), derived from `build_rlm_bootstrap_code`.
 fn kernel_bound_names() -> BTreeSet<String> {
     let code = pa_core::kernel::bootstrap::build_rlm_bootstrap_code(&[], false);
     let mut names = BTreeSet::new();
@@ -365,8 +327,6 @@ fn kernel_bound_names() -> BTreeSet<String> {
     names
 }
 
-/// One bundled Python skill's public module-level functions (column-zero
-/// `def`/`async def` only, so nested helpers stay out).
 fn python_skill_functions(package_path: &Path) -> Vec<String> {
     let mut functions = Vec::new();
     let mut stack = vec![package_path.to_path_buf()];
@@ -401,9 +361,6 @@ fn python_skill_functions(package_path: &Path) -> Vec<String> {
     functions
 }
 
-/// Bundled skills that are auth-gated builtin MCP integrations: they are disabled in sessions whose
-/// user is not logged into the integration, so the prompt documents them only through the dynamic
-/// skills inventory (and its generic "additional skills may exist" note), not as API surface.
 fn auth_gated_bundled_skills() -> BTreeSet<String> {
     pa_core::mcp::BUILTIN_MCP_CATALOG
         .iter()
@@ -447,8 +404,6 @@ fn bundled_python_skills() -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-/// The surface tokens the prompt is allowed to document: kernel-bound names, registered host
-/// requests, bundled Python skills, and the runtime-package (harness + generic MCP) API.
 fn allowed_surface_tokens() -> BTreeSet<String> {
     let mut allowed = BTreeSet::new();
     allowed.extend(kernel_bound_names());
@@ -469,8 +424,6 @@ fn allowed_surface_tokens() -> BTreeSet<String> {
     allowed
 }
 
-/// The surface tokens the prompt MUST document. Stricter than the allowed set: skill entry points
-/// (`run`/`status`) are callable through the module itself, so the module bullet suffices for them.
 fn required_surface_tokens() -> BTreeSet<String> {
     let mut required = BTreeSet::new();
     for request in registered_host_requests() {
@@ -570,12 +523,6 @@ fn core_layer_documents_the_real_tool_surface() {
     }
 }
 
-// Packaged-set discovery
-
-/// Every shipped skill directory is discoverable: the bundled `skills/` tree
-/// loads name-for-name through the real discovery path, so a broken SKILL.md
-/// (frontmatter that fails to parse, an empty description) fails here instead
-/// of silently vanishing from the prompt and `/skill:<name>` lookup.
 #[test]
 fn every_shipped_skill_is_discoverable() {
     let skills_dir = bundled_skills_dir();
@@ -618,8 +565,6 @@ fn every_shipped_skill_is_discoverable() {
     );
 }
 
-/// The bounded-await contract renders wherever the Python REPL does: every session kind, daemon
-/// or daemonless, registers the bash completion notice the degrade relies on.
 #[test]
 fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
     let skills = sorted_bundled_skills();
@@ -637,9 +582,6 @@ fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
     }
 }
 
-/// The generic mcp skill loads through the normal markdown discovery and renders in the
-/// `<available_skills>` inventory exactly like any other markdown skill: the `[skill name
-/// location]`-style XML the TS `formatSkillsForPrompt` emits, without a `python_import` line.
 #[test]
 fn generic_mcp_skill_renders_in_the_prompt_inventory() {
     let skills = sorted_bundled_skills();
@@ -676,11 +618,6 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
         .contains("await mcp.list_tools(\"notion\")"));
 }
 
-// Async turn discipline
-
-/// Since #3580 every session kind wakes on bash completion: daemonless runs
-/// get a queued `[bash-done]` turn, so the static usage layer must not carry
-/// the pre-#3580 rule to await commands before ending the turn.
 #[test]
 fn usage_layer_has_no_await_before_turn_end_rule() {
     assert!(

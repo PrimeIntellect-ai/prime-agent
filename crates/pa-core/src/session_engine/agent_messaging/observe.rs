@@ -1,12 +1,5 @@
-//! The agent-observe half: the family status and activity enums, the
-//! observe summary and preview types, the controller trait, the limit
-//! clamps, and the host-handler registration.
 use super::{host_handler, json, AgentFamilyRelationship, Future, HostRequestHandlers, Value};
 
-/// The family lifecycle status every observation row carries: `running`
-/// while the agent has work in flight, `idle` for a resident-but-quiet
-/// session, `inactive` for a family member with no live session in this
-/// daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentFamilyStatus {
     Running,
@@ -25,9 +18,6 @@ impl AgentFamilyStatus {
     }
 }
 
-/// What a resident session is doing right now (TS #2493
-/// `AgentObserveActivity`): a separate axis from the family lifecycle in
-/// [`AgentFamilyStatus`], absent for members with no live session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentObserveActivity {
     Tool,
@@ -53,8 +43,6 @@ impl AgentObserveActivity {
 }
 
 #[derive(Debug, Clone)]
-// The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface, not a refactor target).
 #[allow(clippy::struct_excessive_bools)]
 pub struct AgentObserveSummary {
     pub active_session_id: Option<String>,
@@ -62,41 +50,24 @@ pub struct AgentObserveSummary {
     pub session_name: Option<String>,
     pub relationship: Option<AgentFamilyRelationship>,
     pub runtime_kind: Option<String>,
-    /// The session's working directory (TS marks the field absent for
-    /// roster rows that carry none).
     pub cwd: Option<String>,
     pub status: AgentFamilyStatus,
-    /// The live activity of a resident session; `None` for family members
-    /// with no live session in this daemon (TS marks the field absent).
     pub activity: Option<AgentObserveActivity>,
     pub is_current: bool,
     pub is_streaming: bool,
     pub is_compacting: bool,
     pub attached_clients: usize,
-    /// The session's persisted message count.
     pub message_count: Option<u64>,
     pub queued_count: usize,
     pub is_session_active: bool,
-    /// The parent's live active session id (subagent summaries).
     pub parent_active_session_id: Option<String>,
-    /// The parent's persisted session id (subagent summaries).
     pub parent_session_id: Option<String>,
-    /// This subagent's child id under its parent.
     pub rlm_child_id: Option<String>,
-    /// The session's first user message, preview-capped (an inactive
-    /// child's identity signal; TS `firstMessage`).
     pub first_message: Option<String>,
-    /// The session's file: a transcript read of a member no worker holds opens it.
     pub session_file: Option<String>,
-    /// The last turn error (capped), when a turn settled with an error no
-    /// later clean turn cleared (operator directive 2026-12-06: a sibling
-    /// inspecting an errored session sees why it dropped to idle).
     pub last_error: Option<String>,
-    /// Epoch ms when `last_error` was recorded.
     pub last_error_at: Option<i64>,
-    /// The session's latest known context token count.
     pub context_tokens: Option<u64>,
-    /// The active model's context window, when known.
     pub context_window: Option<u64>,
 }
 
@@ -119,8 +90,6 @@ impl AgentObserveSummary {
         if let Some(activity) = self.activity {
             row["activity"] = json!(activity.as_str());
         }
-        // The TS summary spreads these facts in only when the row
-        // carries them.
         if let Some(cwd) = &self.cwd {
             row["cwd"] = json!(cwd);
         }
@@ -155,28 +124,21 @@ impl AgentObserveSummary {
     }
 }
 
-/// TS `AgentObserveListResult`: the caller's own summary plus the family
-/// roster, which excludes the caller.
 #[derive(Debug, Clone)]
 pub struct AgentObserveListResult {
     pub current: AgentObserveSummary,
     pub agents: Vec<AgentObserveSummary>,
 }
 
-/// TS `AgentObserveRecentMessagesResult`: the target's summary plus the
-/// bounded preview window and the clamped bounds.
 #[derive(Debug, Clone)]
 pub struct AgentObserveRecentMessagesResult {
     pub agent: AgentObserveSummary,
     pub messages: Vec<AgentObserveMessagePreview>,
     pub limit: usize,
     pub max_chars: usize,
-    /// Whether older messages exist beyond the returned window
-    /// (TS `truncated: startIndex > 0`).
     pub truncated: bool,
 }
 
-/// One bounded message preview.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct AgentObserveMessagePreview {
     pub index: usize,
@@ -188,7 +150,6 @@ pub struct AgentObserveMessagePreview {
     pub custom_type: Option<String>,
 }
 
-/// The controller the daemon supplies for `agent_observe.*` requests.
 pub trait AgentObserveController: Send + Sync {
     fn list_agents(&self) -> impl Future<Output = anyhow::Result<AgentObserveListResult>> + Send;
     fn get_agent(
@@ -201,8 +162,6 @@ pub trait AgentObserveController: Send + Sync {
         limit: usize,
         max_chars: usize,
     ) -> impl Future<Output = anyhow::Result<AgentObserveRecentMessagesResult>> + Send;
-    /// One slice of a family member's transcript (`rlm.session.messages(agent=...)`):
-    /// the `rlm.session.messages` reply plus `agent`, the member's display name.
     fn session_messages(
         &self,
         target: &str,
@@ -212,8 +171,6 @@ pub trait AgentObserveController: Send + Sync {
     ) -> impl Future<Output = anyhow::Result<Value>> + Send;
 }
 
-/// Clamp an observe limit (default 8, range 1..=50).
-///
 /// # Errors
 ///
 /// Returns an error when the limit falls outside 1..=50.
@@ -221,8 +178,6 @@ pub fn normalize_observe_limit(limit: Option<u64>) -> anyhow::Result<usize> {
     clamp_integer(limit.unwrap_or(8), 1, 50, "agent_observe limit")
 }
 
-/// Clamp an observe preview width (default 800, range 80..=2000).
-///
 /// # Errors
 ///
 /// Returns an error when the width falls outside 80..=2000.
@@ -371,7 +326,6 @@ fn preview_value(preview: &AgentObserveMessagePreview) -> Value {
     })
 }
 
-/// Register `agent_observe.*` handlers onto a handler map.
 pub fn register_agent_observe_host_handlers<C: AgentObserveController + 'static>(
     controller: std::sync::Arc<C>,
     handlers: &mut HostRequestHandlers,

@@ -1,18 +1,13 @@
-//! The loaded-session view: the branch walks, the window/settings reads, the
-//! compacted message fold and its scalars, and the wire-shape message helpers.
-
 use super::{
     json, HashMap, MessageWindowScalars, SessionEntry, SessionFile, SessionMessages,
     TranscriptPageRows, Value,
 };
 use pa_types::daemon::TranscriptPage;
 
-/// One display-transcript row: its entry id and wire message.
 type DisplayRow<'a> = (&'a str, std::borrow::Cow<'a, Value>);
 
 #[cfg(test)]
 thread_local! {
-    /// Steps the branch walk and the ancestor lookup took on this thread (the page-cost pin).
     pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -20,7 +15,6 @@ thread_local! {
 #[path = "page_walk_tests.rs"]
 mod page_walk_tests;
 
-/// Entry types that represent user intent (vs daemon bookkeeping).
 const CONTENT_ENTRY_TYPES: &[&str] = &[
     "message",
     "custom_message",
@@ -34,7 +28,6 @@ const CONTENT_ENTRY_TYPES: &[&str] = &[
     "branch_summary",
 ];
 
-/// One more `role` row in `counts`; the key is allocated only for a role's first row.
 pub(super) fn count_role(counts: &mut HashMap<String, usize>, role: &str) {
     if let Some(count) = counts.get_mut(role) {
         *count += 1;
@@ -43,11 +36,6 @@ pub(super) fn count_role(counts: &mut HashMap<String, usize>, role: &str) {
     }
 }
 
-/// Whether `entry` is the session's Anthropic subscription warning shown
-/// marker: a `custom` row carrying
-/// [`pa_core::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] with
-/// `data.shown == true` (the once-per-session-lifecycle gate's persisted
-/// state, written by [`SessionFile::mark_anthropic_warning_shown`]).
 pub(crate) fn is_warning_shown_row(entry: &SessionEntry) -> bool {
     entry.type_ == "custom"
         && entry.fields.get("customType").and_then(Value::as_str)
@@ -61,24 +49,12 @@ pub(crate) fn is_warning_shown_row(entry: &SessionEntry) -> bool {
 }
 
 impl SessionFile {
-    /// Whether this session has already drawn the Anthropic subscription
-    /// ban-risk warning (the once-per-session-lifecycle gate): hydrated from
-    /// the persisted marker row at open, flipped by
-    /// [`SessionFile::mark_anthropic_warning_shown`]; `get_state` serves it
-    /// as `SessionSummary::anthropic_warning_shown`.
     #[must_use]
     pub fn anthropic_warning_shown(&self) -> bool {
         self.anthropic_warning_shown
     }
 
-    /// Re-hydrate the warning gate from the in-memory entries: the fork
-    /// arms build their stores by ADOPTING copied rows (no file reopen),
-    /// so the gate must agree with the rows the new store itself carries —
-    /// a fork of a warned session answers its own file (the marker row
-    /// rides the copied branch), not the source's live flag.
     pub(crate) fn hydrate_anthropic_warning_flag(&mut self) {
-        // The active branch, exactly like the reopen paths: a marker on a
-        // sibling row never flips the gate.
         self.anthropic_warning_shown = self.branch().iter().copied().any(is_warning_shown_row);
     }
 
@@ -102,8 +78,6 @@ impl SessionFile {
         &self.header.id
     }
 
-    /// The header's RLM depth (TS `config.rlmDepth ?? header.rlmDepth`): a resumed
-    /// session inherits its persisted depth when the create payload does not carry one.
     #[must_use]
     pub fn rlm_depth(&self) -> Option<u32> {
         self.header
@@ -111,7 +85,6 @@ impl SessionFile {
             .and_then(|depth| u32::try_from(depth).ok())
     }
 
-    /// Walk the leaf-to-root entry path (the active branch), root first.
     #[must_use]
     pub fn branch(&self) -> Vec<&SessionEntry> {
         let mut path: Vec<&SessionEntry> = self
@@ -122,8 +95,6 @@ impl SessionFile {
         path
     }
 
-    /// Whether a windowed store's branch walk stops at `position`: a loaded row
-    /// outside the retained window.
     fn window_excludes(&self, position: usize) -> bool {
         self.window.as_ref().is_some_and(|window| {
             position < window.loaded_entries
@@ -131,7 +102,6 @@ impl SessionFile {
         })
     }
 
-    /// The active branch's newest position.
     fn branch_leaf(&self) -> Option<usize> {
         self.leaf_id
             .as_deref()
@@ -139,8 +109,6 @@ impl SessionFile {
             .filter(|&position| !self.window_excludes(position))
     }
 
-    /// The branch walk's one step: the parent, unless it starts a new chain or the window
-    /// excludes it.
     fn branch_parent(&self, position: usize) -> Option<usize> {
         #[cfg(test)]
         CHAIN_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -149,14 +117,10 @@ impl SessionFile {
             .filter(|&parent| !self.window_excludes(parent))
     }
 
-    /// Branch positions from `from` back to the branch start, newest first.
     fn walk_back(&self, from: Option<usize>) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(from, move |&position| self.branch_parent(position))
     }
 
-    /// Branch positions after `after` (exclusive; the branch start when `None`) through
-    /// `last`, oldest first. `after` must be an ancestor of `last`. Reads `last`'s
-    /// ancestors in chunks of doubling size, so the cost follows the rows consumed.
     fn walk_forward(&self, after: Option<usize>, last: usize) -> impl Iterator<Item = usize> + '_ {
         let top = self.chain[last].depth();
         let mut low = after.map_or(0, |after| self.chain[after].depth() + 1);
@@ -177,9 +141,6 @@ impl SessionFile {
         .flatten()
     }
 
-    /// Whether `position` is on the active branch: the leaf's ancestor at its depth. A
-    /// window's excluded rows precede every row it keeps, and parents precede children,
-    /// so no excluded row sits between a kept row and the leaf.
     fn on_branch(&self, position: usize) -> bool {
         self.branch_leaf().is_some_and(|leaf| {
             let depth = self.chain[position].depth();
@@ -189,7 +150,6 @@ impl SessionFile {
         })
     }
 
-    /// Whether entry `id` is on the active branch.
     #[must_use]
     pub fn branch_contains(&self, id: &str) -> bool {
         self.by_id
@@ -197,10 +157,6 @@ impl SessionFile {
             .is_some_and(|&position| self.on_branch(position))
     }
 
-    /// The leaf-to-root walk with parent gaps bridged: a parent id minted but
-    /// never persisted continues from the gap entry's file predecessor. The strict
-    /// [`Self::branch`] stays the model-facing truth; this walk serves the usage
-    /// accounting.
     #[must_use]
     pub fn branch_bridged(&self) -> Vec<&SessionEntry> {
         self.branch_bridged_positions()
@@ -209,8 +165,6 @@ impl SessionFile {
             .collect()
     }
 
-    /// [`Self::branch_bridged`] as file positions — the accounting walks restrict the chain
-    /// by file position.
     pub(crate) fn branch_bridged_positions(&self) -> Vec<usize> {
         let mut positions: Vec<usize> = Vec::new();
         let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -231,8 +185,6 @@ impl SessionFile {
                 .copied()
             {
                 Some(parent) => Some(parent),
-                // A minted-but-never-persisted parent: bridge to the file
-                // predecessor (the first entry has none, so the walk ends).
                 None if entry.parent_id.is_some() => (position > 0).then(|| position - 1),
                 None => None,
             };
@@ -241,8 +193,6 @@ impl SessionFile {
         positions
     }
 
-    /// The model in effect at the retained-window boundary (the newest
-    /// `model_change` in the discarded prefix; `None` on a full-history load).
     pub(crate) fn window_boundary_model(&self) -> Option<(String, String)> {
         self.window.as_ref()?.boundary_model.clone()
     }
@@ -337,7 +287,6 @@ impl SessionFile {
         }
     }
 
-    /// Session name from the latest `session_info` entry.
     pub fn session_name(&self) -> Option<&str> {
         self.entries()
             .iter()
@@ -349,7 +298,6 @@ impl SessionFile {
             .filter(|name| !name.is_empty())
     }
 
-    /// Lifecycle state from the latest `session_state` entry.
     pub fn state(&self) -> Option<String> {
         self.entries()
             .iter()
@@ -361,9 +309,6 @@ impl SessionFile {
             .map(normalize_state_status)
     }
 
-    /// The branch's conversation, compacted view first: a `compactionSummary`
-    /// message, the retained messages from `firstKeptEntryId`, then everything
-    /// appended after; without a compaction, the plain message list.
     #[must_use]
     pub fn messages(&self) -> Vec<Value> {
         let mut messages = Vec::new();
@@ -374,8 +319,6 @@ impl SessionFile {
         messages
     }
 
-    /// The summary scalars — the newest message timestamp and the window's message
-    /// count — without materializing the transcript: one borrowed walk.
     #[must_use]
     pub fn scan_message_scalars(&self) -> MessageWindowScalars {
         let mut scalars = MessageWindowScalars::default();
@@ -389,9 +332,6 @@ impl SessionFile {
         scalars
     }
 
-    /// The model-context message sequence behind [`Self::messages`] (`custom_message`
-    /// rows rejoin as their wire form, `role: "custom"`; a compaction window
-    /// prepends its summary message).
     fn walk_message_values<'a>(
         &'a self,
         mut visit: impl FnMut(std::borrow::Cow<'a, Value>) -> bool,
@@ -415,12 +355,9 @@ impl SessionFile {
             .get("firstKeptEntryId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // Counting pass: the summary message carries the retained count, so the kept
-        // prefix is counted before anything is visited (the bearing check borrows only).
         let mut keeping = false;
         let mut retained_count = 0usize;
         for entry in &branch[..compaction_position] {
-            // The durable cut can name bookkeeping, not just a message row.
             if !keeping && entry.id == first_kept_entry_id {
                 keeping = true;
             }
@@ -438,7 +375,6 @@ impl SessionFile {
         }
         let mut keeping = false;
         for entry in &branch[..compaction_position] {
-            // The durable cut can name bookkeeping, not just a message row.
             if !keeping && entry.id == first_kept_entry_id {
                 keeping = true;
             }
@@ -459,8 +395,6 @@ impl SessionFile {
         }
     }
 
-    /// One display-transcript row: a message-bearing entry, or a compaction as its summary
-    /// row in place, so every entry shows once.
     fn display_row(&self, position: usize) -> Option<DisplayRow<'_>> {
         let entry = &self.entries[position];
         let message = if entry.type_ == "compaction" {
@@ -471,7 +405,6 @@ impl SessionFile {
         Some((entry.id.as_str(), message))
     }
 
-    /// The position of page anchor `id`: a display row on the active branch.
     fn display_anchor(&self, id: &str) -> Option<usize> {
         let position = *self.by_id.get(id)?;
         let entry = &self.entries[position];
@@ -479,8 +412,6 @@ impl SessionFile {
             .then_some(position)
     }
 
-    /// One page of the display transcript; `None` when an anchor row is not on the branch.
-    /// The page walks from its anchor, so its cost follows the page, not the session.
     #[must_use]
     pub fn transcript_page(&self, page: &TranscriptPage) -> Option<TranscriptPageRows> {
         let (rows, more) = match page {
@@ -502,7 +433,6 @@ impl SessionFile {
         })
     }
 
-    /// The newest `limit` rows before the `before` row (the tail without it).
     fn end_page(&self, before: Option<&str>, limit: usize) -> Option<(Vec<DisplayRow<'_>>, bool)> {
         let before = before.map_or(Some(None), |id| self.display_anchor(id).map(Some))?;
         let from = match before {
@@ -512,8 +442,6 @@ impl SessionFile {
         let mut older = self
             .walk_back(from)
             .filter_map(|position| self.display_row(position));
-        // Newest first: the `before` row, the page, the run that moves its cut back,
-        // then the rows the cut's tool calls may pair with.
         let mut slice: Vec<DisplayRow<'_>> = before
             .and_then(|position| self.display_row(position))
             .into_iter()
@@ -533,15 +461,12 @@ impl SessionFile {
         slice.reverse();
         let end = slice.len() - usize::from(before.is_some());
         let start = settle_cut(&slice, slice.len() - from_cut);
-        // A windowed store's unloaded prefix is older history too.
         let more = start > 0 || self.window.is_some() || older.next().is_some();
         slice.truncate(end);
         slice.drain(..start);
         Some((slice, more))
     }
 
-    /// The oldest `limit` rows after the `after` row (the head without it), stopping
-    /// before the `until` row.
     fn start_page(
         &self,
         after: Option<&str>,
@@ -553,7 +478,6 @@ impl SessionFile {
         let Some(last) = until.or_else(|| self.branch_leaf()) else {
             return Some((Vec::new(), false));
         };
-        // The page, then up to `limit` rows past it (through the `until` row) for pairing.
         let mut newer = self
             .walk_forward(after, last)
             .filter_map(|position| Some((position, self.display_row(position)?)));
@@ -573,7 +497,6 @@ impl SessionFile {
         if limit == 0 {
             return Some((Vec::new(), true));
         }
-        // The `limit` rows before the page, for calls whose results the cut would split.
         let mut slice: Vec<DisplayRow<'_>> = self
             .walk_back(after)
             .filter_map(|position| self.display_row(position))
@@ -588,7 +511,6 @@ impl SessionFile {
             page.truncate(cut - page_start);
             return Some((page, true));
         }
-        // The cut fell back to the page start: the page runs to the `until` row.
         page.extend(newer.map(|(_, row)| row));
         if until.is_some() {
             page.pop();
@@ -596,12 +518,6 @@ impl SessionFile {
         Some((page, false))
     }
 
-    /// `rows[start:][:limit]` (Python slice semantics) over the active branch's display
-    /// transcript filtered to the roles `keep_role` accepts, each row with its index among
-    /// those rows. The total comes from the stored role counts; the walk starts at the
-    /// nearer end of a full store (a windowed one reads its window from the leaf) and only
-    /// the returned rows materialize. `None` when the slice reaches into a windowed store's
-    /// unloaded prefix: the caller hydrates and reads again.
     #[must_use]
     pub fn session_messages(
         &mut self,
@@ -667,7 +583,6 @@ impl SessionFile {
         Some(SessionMessages { rows, total })
     }
 
-    /// The active branch's display rows by role, recounted when a leaf move left them stale.
     fn branch_role_counts(&mut self) -> &HashMap<String, usize> {
         let counts = match self.branch_roles.take() {
             Some(counts) => counts,
@@ -676,8 +591,6 @@ impl SessionFile {
         self.branch_roles.insert(counts)
     }
 
-    /// The branch's display rows by role from a full walk: a window's prefix counts plus
-    /// every row it holds.
     fn recount_branch_roles(&self) -> HashMap<String, usize> {
         let mut counts = self
             .window
@@ -692,7 +605,6 @@ impl SessionFile {
         counts
     }
 
-    /// The role a branch position shows under in the display transcript.
     pub(super) fn display_role(&self, position: usize) -> Option<&str> {
         let entry = &self.entries[position];
         pa_core::session::window::display_role(
@@ -701,9 +613,6 @@ impl SessionFile {
         )
     }
 
-    /// The step in flight: the newest assistant row, while one of its tool calls is still
-    /// running. Only that row can hold a running call (the engine awaits every call before
-    /// the next model call); it is not transcript yet.
     fn in_flight(&self, running_calls: &std::collections::HashSet<String>) -> Option<usize> {
         if running_calls.is_empty() {
             return None;
@@ -728,8 +637,6 @@ impl SessionFile {
             })
     }
 
-    /// The newest user prompt's time on the branch (the attach snapshot's marker); the walk
-    /// reaches back only as far as that prompt.
     #[must_use]
     pub fn last_user_prompt_ms(&self) -> Option<u64> {
         self.walk_back(self.branch_leaf())
@@ -743,9 +650,6 @@ impl SessionFile {
             .and_then(prompt_timestamp_ms)
     }
 
-    /// The durable entry id the compaction cut keeps: the engine's
-    /// `firstKeptEntryId` references in-memory ids that never exist in the file —
-    /// the re-cut pins the boundary the file read recognizes.
     pub fn durable_first_kept_entry_id(&self, keep_recent_tokens: u64) -> Option<String> {
         let branch = self.branch();
         let entries: Vec<pa_types::session::FileEntry> = branch
@@ -753,7 +657,6 @@ impl SessionFile {
             .filter_map(|entry| serde_json::to_value(entry).ok())
             .filter_map(|value| serde_json::from_value(value).ok())
             .collect();
-        // The header is not a compact candidate (TS `prepareCompaction`).
         let start = usize::from(matches!(
             entries.first(),
             Some(pa_types::session::FileEntry::Header { .. })
@@ -789,11 +692,6 @@ impl SessionFile {
         }
     }
 
-    /// The session's persisted tool calls on the ACTIVE BRANCH (gap-bridged,
-    /// the same chain the usage accounting walks): `toolCall` blocks on
-    /// assistant messages, the window's folded prefix included (the
-    /// summary's `toolUseCount` seed; TS counts a child's assistant tool
-    /// calls over the active chain).
     #[must_use]
     pub fn tool_call_count(&self) -> u64 {
         let older = self
@@ -824,8 +722,6 @@ impl SessionFile {
             .filter(|t| !t.is_empty())
     }
 
-    /// True when the session holds user-meaningful persisted content: the
-    /// default model/thinking/service-tier creation prefix is skipped.
     #[must_use]
     pub fn has_user_content(&self) -> bool {
         let content: Vec<&SessionEntry> = self
@@ -851,7 +747,6 @@ pub(super) fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
-/// A row's wire message (`custom_message` rows rejoin as `role: "custom"`).
 fn entry_message(entry: &SessionEntry) -> Option<std::borrow::Cow<'_, Value>> {
     match entry.type_.as_str() {
         "message" => entry.fields.get("message").map(std::borrow::Cow::Borrowed),
@@ -870,7 +765,6 @@ fn entry_message(entry: &SessionEntry) -> Option<std::borrow::Cow<'_, Value>> {
     }
 }
 
-/// A user prompt's wall-clock time, mirroring the TUI's numeric/ISO timestamp contract.
 fn prompt_timestamp_ms(message: &Value) -> Option<u64> {
     match message.get("timestamp") {
         Some(Value::Number(number)) => number.as_u64().or_else(|| {
@@ -886,27 +780,14 @@ fn prompt_timestamp_ms(message: &Value) -> Option<u64> {
     }
 }
 
-/// Whether a row continues the run before it: a page never starts at one.
 fn continues_run(message: &Value) -> bool {
     matches!(message_role(message), Some("toolResult" | "custom"))
 }
 
-/// Move a page boundary earlier until the page below it starts at neither a tool
-/// result nor a custom row, and no tool call is split from its result.
-///
-/// `rows` is a local slice of the branch around the cut, not the whole branch: the
-/// page, the run before its first row, and up to `limit` rows past each side, the
-/// side toward the request's other anchor stopping at that anchor row. Calls pair
-/// with results only inside the slice, so a call more than a page from its result
-/// does not move the cut (else an orphan or aborted call drags every page to the root).
 fn settle_cut(rows: &[DisplayRow<'_>], mut cut: usize) -> usize {
     while cut > 0 && cut < rows.len() && continues_run(&rows[cut].1) {
         cut -= 1;
     }
-    // User bash and other message rows can land between a call and its
-    // result. Match the same last-pending call as transcript replay, then
-    // move only across pairs intersecting the cut. Reverse result order
-    // also catches an earlier pair exposed by moving the boundary back.
     let mut pending: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
     let mut pairs = Vec::new();
     for (index, (_, message)) in rows.iter().enumerate() {
@@ -943,9 +824,6 @@ fn settle_cut(rows: &[DisplayRow<'_>], mut cut: usize) -> usize {
     cut
 }
 
-/// Whether one entry contributes a message to the fold: `message` rows need
-/// their persisted message; `custom_message` rows rejoin as their wire form.
-/// The borrowing twin of the `entry_message` Some-ness.
 fn entry_bears_message(entry: &SessionEntry) -> bool {
     match entry.type_.as_str() {
         "message" => entry.fields.get("message").is_some(),
@@ -954,13 +832,8 @@ fn entry_bears_message(entry: &SessionEntry) -> bool {
     }
 }
 
-/// The `compactionSummary` message of a compaction entry; the context walk's
-/// copy carries its retained count.
 fn compaction_summary_message(entry: &SessionEntry, retained_count: Option<usize>) -> Value {
     let timestamp = crate::util::iso_to_unix_ms(&entry.timestamp).unwrap_or(0);
-    // The TS `compactionSummary` key order: role, summary, tokensBefore,
-    // retainedMessageCount, customInstructions?, harnessDigest?, timestamp —
-    // optional keys insert before `timestamp`.
     let mut message = json!({
         "role": "compactionSummary",
         "summary": entry.fields.get("summary").cloned().unwrap_or_default(),

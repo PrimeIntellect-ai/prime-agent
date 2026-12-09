@@ -1,8 +1,3 @@
-//! The daemon worker's MCP login surface behind the `mcp.begin_login` host
-//! request: browser + local callback only — the detached worker has no
-//! paste path; the interactive client surfaces its own login (`/mcp
-//! login`), and both persist to the same `auth.json`.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,26 +5,19 @@ use anyhow::{anyhow, Result};
 
 use pa_core::mcp::{McpLoginUi, McpManager};
 
-/// The environment path (when set) that additionally records each
-/// authorization URL. Headless verification drives the browser step from
-/// it; the product leaves it unset.
 const AUTH_URL_FILE_ENV: &str = "PA_MCP_LOGIN_URL_FILE";
 
-/// Browser + callback login UI for daemon workers.
 pub struct WorkerMcpLoginUi {
     auth_url_file: Option<PathBuf>,
 }
 
 impl WorkerMcpLoginUi {
-    /// The product UI. `PA_MCP_LOGIN_URL_FILE` (when set in the inherited
-    /// environment) records authorization URLs for headless verification.
     pub fn from_env() -> Self {
         WorkerMcpLoginUi {
             auth_url_file: std::env::var_os(AUTH_URL_FILE_ENV).map(PathBuf::from),
         }
     }
 
-    /// An explicit URL record path (tests).
     #[must_use]
     pub fn with_auth_url_file(path: Option<PathBuf>) -> Self {
         WorkerMcpLoginUi {
@@ -44,8 +32,6 @@ impl McpLoginUi for WorkerMcpLoginUi {
     }
 
     fn on_auth(&self, url: &str, instructions: &str) {
-        // The browser is the interface (the TS dialog tries the same
-        // fire-and-forget launch and keeps showing the URL on failure).
         pa_core::platform::browser::open_in_browser(url);
         eprintln!("pa-daemon: MCP login: {url} — {instructions}");
         if let Some(path) = &self.auth_url_file {
@@ -63,8 +49,6 @@ impl McpLoginUi for WorkerMcpLoginUi {
         _message: &str,
         _placeholder: &str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> {
-        // No prompt surface in the worker: this path only runs when the
-        // callback settled without a code, so the login is over.
         Box::pin(async { Err(anyhow!("Login cancelled")) })
     }
 
@@ -75,9 +59,6 @@ impl McpLoginUi for WorkerMcpLoginUi {
     }
 }
 
-/// Wire the worker login into a manager so its `mcp.begin_login` host
-/// request runs the full OAuth flow. Call before the session registers
-/// host handlers. Tests inject a capture-only UI through the same seam.
 pub fn wire_worker_mcp_login(
     manager: &Arc<std::sync::Mutex<McpManager>>,
     ui: Arc<dyn McpLoginUi>,
@@ -97,8 +78,6 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    /// A scripted transport (exact URL -> response); unknown URLs fail so
-    /// the flow cannot silently talk to the network.
     struct ScriptedHttp(HashMap<String, OAuthHttpResponse>);
 
     impl ScriptedHttp {
@@ -156,10 +135,6 @@ mod tests {
         }
     }
 
-    /// The test login surface (the TS tests' capture-only `onAuth`):
-    /// every progress message and authorization URL lands in the record,
-    /// nothing drives the browser, and the prompt refuses (the worker's
-    /// paste contract).
     struct RecordingLoginUi {
         auth_url_file: Option<PathBuf>,
         progress: Arc<std::sync::Mutex<Vec<String>>>,
@@ -209,8 +184,6 @@ mod tests {
         }
     }
 
-    /// The fixture OAuth server's responses answer through the scripted
-    /// transport; the real callback listener catches the redirect.
     #[tokio::test]
     async fn worker_begin_login_persists_creds_and_unlocks_gating() -> Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -253,8 +226,6 @@ mod tests {
             probe_override: None,
         });
         let manager = Arc::new(std::sync::Mutex::new(manager));
-        // Gating snapshots take the auth-store's blocking lock (the
-        // session engine runs them off the async runtime; same here).
         let gated = tokio::task::spawn_blocking({
             let manager = Arc::clone(&manager);
             move || {
@@ -270,8 +241,6 @@ mod tests {
             "the fixture server starts gated without credentials"
         );
 
-        // The exact wiring the worker engine applies, with the
-        // capture-only test UI standing in for the browser surface.
         let ui = Arc::new(RecordingLoginUi::new(Some(url_file.clone())));
         wire_worker_mcp_login(
             &manager,
@@ -289,8 +258,6 @@ mod tests {
             .await
         });
 
-        // The browser step: the recorded authorization URL carries the
-        // redirect URI and the state the callback must echo.
         let url = {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -312,7 +279,6 @@ mod tests {
         let redirect = query.get("redirect_uri").expect("redirect_uri").clone();
         let state = query.get("state").expect("state").clone();
 
-        // The simulated browser redirect lands on the real callback server.
         let mut stream = tokio::net::TcpStream::connect(
             redirect
                 .trim_start_matches("http://")
@@ -331,7 +297,6 @@ mod tests {
 
         login.await??;
 
-        // The authorization surface was captured, never launched.
         assert!(
             !ui.progress.lock().unwrap().is_empty(),
             "the login narrated its steps through the UI"
@@ -344,7 +309,6 @@ mod tests {
         );
         assert_eq!(auth_urls[0], url);
 
-        // The credential persisted (endpoint-bound, TS McpCredentials shape).
         let auth: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(agent.path().join("auth.json"))?)?;
         assert_eq!(auth["mcp:fixture"]["type"], "oauth");
@@ -360,8 +324,6 @@ mod tests {
         );
         assert_eq!(auth["mcp:fixture"]["clientId"], "fixture-client");
 
-        // Gating unlocks through the same manager the worker shares with
-        // the session engine's prompt build.
         let (gated, status) = tokio::task::spawn_blocking(move || {
             let manager = manager.lock().unwrap();
             (
@@ -380,8 +342,6 @@ mod tests {
         Ok(())
     }
 
-    /// An unknown server fails with the TS wording; the handler stays
-    /// registered so the kernel surfaces the error to the model.
     #[tokio::test]
     async fn worker_begin_login_rejects_unknown_servers() -> Result<()> {
         let agent = tempfile::tempdir()?;
@@ -420,8 +380,6 @@ mod tests {
         Ok(())
     }
 
-    /// The UI contract for the worker: no manual paste channel, and the
-    /// fallback prompt refuses (the callback is the only completion path).
     #[tokio::test]
     async fn worker_ui_has_no_paste_surface() {
         let ui = WorkerMcpLoginUi::with_auth_url_file(None);
@@ -434,8 +392,6 @@ mod tests {
         assert_eq!(error, "Login cancelled");
     }
 
-    /// `AuthCredential::Oauth` still serializes the binding fields the
-    /// persisted fixture credential shows above (shape regression fence).
     #[test]
     fn oauth_credential_serializes_ts_binding_fields() {
         let credential = AuthCredential::Oauth {

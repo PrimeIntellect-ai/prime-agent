@@ -1,50 +1,3 @@
-"""Factory harness entry kind: spec validation, dag compilation, and executor.
-
-Consolidated port of TS-era PRs #2397 (factory entry kind, validator, dag
-compiler) and #2401 (the executor: run/status/stop/resume, guarded
-transitions, re-entry, failure policies, budgets, rate-limit backoff, stop
-races) plus the accepted review findings from both:
-
-- a fan-in dag node's full dependency set compiles to ONE join transition
-  (never per-edge transitions that would let the node start after a single
-  parent settles);
-- a node reading its own output is rejected like depends_on: [self];
-- explicit JSON null on typed fields (run.max_parallel, state.retries,
-  state.max_entries, ...) is rejected with the field's own message instead
-  of surviving canonicalization as None;
-- port validation is linear in the port count (seen-sets and one
-  output-type map per source), so thousands of ports stay write-time cheap;
-- quiescence counts the INSTANCE layer: a failed foreach entry's still
-  running siblings are collected before the run ends, and a resident
-  entry's queued instances are admitted before completion is reported;
-  admitted resident instances alone never block completion;
-- queued siblings of a terminal (failed/cancelled) entry are never
-  admitted (_next_pending_instance serves running entries only);
-- the run budget is enforced before each admission, including run()'s and
-  resume()'s admission phase;
-- rate-limit backoff never blocks the sole control lane: admission defers
-  to a deadline and the loop waits it out in bounded slices while children
-  keep being collected;
-- concurrent stop() calls run one cancellation pass (the transitional
-  "stopping" state is guarded too);
-- resume() bumps the control-loop generation so the pause-path loop can
-  never continue as a second concurrent control loop;
-- long state ids disambiguate their spawn names with a digest, so two
-  states sharing a 20-character prefix never collide on the supervisor's
-  unique sibling-name requirement;
-- a configured inline subagent name labels the spawned children
-  run-scoped: the spawn label prefixes the configured name with the run
-  id (the supervisor's sibling names are per-parent-session and a parent
-  outlives its runs, so a verbatim name would collide with a prior run's
-  children), with the generated label's -i<n>/-a<n> suffixes on
-  re-entry, foreach fan-out, and retries; over-length names and names
-  duplicated across states are rejected at write time (Macroscope review
-  finding: the name was dropped, so children always got the generated
-  label);
-- milestone notices go to the host as validated "factory.progress"
-  payloads once per kind per run (resume re-arms the pause notice), and a
-  dead bridge leaves the milestone in the ledger instead of wedging the run.
-"""
 
 from __future__ import annotations
 
@@ -124,13 +77,7 @@ def tearDownModule() -> None:
     _VALIDATOR_PATCH.stop()
 
 
-# ---------------------------------------------------------------------------
-# Spec fixtures
-# ---------------------------------------------------------------------------
 
-#: The host's roster-preview cap (the daemon's ANSWER_PREVIEW_MAX_CHARS):
-#: the fake host mirrors it so the binding lane's full text is what
-#: distinguishes a binding that survives truncation from one that does not.
 HOST_ANSWER_PREVIEW_CHARS = 160
 
 
@@ -141,9 +88,6 @@ def state(state_id: str, **overrides: Any) -> dict[str, Any]:
 
 
 def valid_machine() -> dict[str, Any]:
-    """Review-loop machine: collect -> reviewing (max 4 entries) with a
-    guarded switch to fixing (max 3 entries) and a self-loop, fixing re-enters
-    reviewing."""
     return {
         "run": {"budget_ms": 600_000, "failure_policy": "continue", "max_parallel": 4, "max_transitions": 40},
         "states": [
@@ -210,9 +154,6 @@ def valid_dag() -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
-# Dag-form validation (write-time dry run)
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -402,9 +343,6 @@ class CanonicalizeFactorySpecTest(unittest.TestCase):
         self.assertEqual(machine["transitions"][0]["when"]["output"], "o")
 
 
-# ---------------------------------------------------------------------------
-# Machine-form validation
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -650,32 +588,16 @@ class ChildNameTest(unittest.TestCase):
         self.assertLessEqual(len(name), 64)
 
     def test_long_state_ids_disambiguate_with_a_digest(self) -> None:
-        # Review finding: truncating the state id to 20 characters made two
-        # states sharing a prefix collide on the supervisor's unique
-        # sibling-name requirement; the token now carries a digest of the
-        # full id.
         one = _child_name("0123456789abcdef", "collect-findings-pass-one", 0, 1)
         two = _child_name("0123456789abcdef", "collect-findings-pass-two", 0, 1)
         self.assertNotEqual(one, two)
         self.assertLessEqual(len(one), 64)
         self.assertLessEqual(len(two), 64)
-        # The instance index and the attempt disambiguate re-spawns.
         self.assertNotEqual(_child_name("r", "collect", 0, 1), _child_name("r", "collect", 1, 1))
         self.assertTrue(_child_name("r", "collect", 0, 2).endswith("-a2"))
 
 
 class SpawnLabelTest(unittest.TestCase):
-    """The configured inline subagent name labels spawned children run-scoped.
-
-    Every machine child label carries the run id prefix: the supervisor's
-    sibling names are per-parent-session, and a parent session outlives
-    its runs, so a verbatim configured name would collide with a prior
-    run's settled children (they stay registered for the run's life) —
-    the M1 unresolvable-pause class. Later instances and retries keep the
-    generated label's -i<n>/-a<n> suffixes, because the supervisor rejects
-    duplicate sibling names. (Macroscope review finding: the name was
-    dropped, so every child got the generated label.)
-    """
 
     def test_configured_name_labels_the_first_instance_run_scoped(self) -> None:
         self.assertEqual(
@@ -684,9 +606,6 @@ class SpawnLabelTest(unittest.TestCase):
         )
 
     def test_two_runs_of_one_machine_never_share_a_label(self) -> None:
-        # M1: machine child names are supervisor-global across runs; the
-        # run prefix keeps two runs of the same machine from colliding on
-        # the supervisor's unique sibling-name requirement.
         one = _spawn_label("impl-build", "0123456789abcdef", "implement", 0, 1)
         two = _spawn_label("impl-build", "fedcba9876543210", "implement", 0, 1)
         self.assertEqual(one, "012345-impl-build")
@@ -708,11 +627,6 @@ class SpawnLabelTest(unittest.TestCase):
         )
 
     def test_suffixed_labels_stay_within_the_host_cap(self) -> None:
-        # The run prefix costs 7 characters of the 64-character cap, so a
-        # long configured name never appears verbatim: a label that would
-        # pass the cap shrinks its base with a digest of the full prefixed
-        # name, like the generated labels do (Macroscope and Cursor review
-        # findings: the overflow would fail every later spawn admission).
         long_name = "x" * SUBAGENT_NAME_MAX_LENGTH
         prefixed_base = f"r-{long_name}"
         digest = hashlib.sha256(prefixed_base.encode("utf-8")).hexdigest()[:16]
@@ -723,13 +637,10 @@ class SpawnLabelTest(unittest.TestCase):
         self.assertLessEqual(len(second), SUBAGENT_NAME_MAX_LENGTH)
         self.assertTrue(second.endswith("-i1"))
         self.assertIn(digest, second)
-        # Truncation alone could collide (two long names sharing the
-        # prefix): the digest keeps them distinct.
         sharing_prefix = "x" * (SUBAGENT_NAME_MAX_LENGTH - 1) + "y"
         other = _spawn_label(sharing_prefix, "r", "a", 1, 1)
         self.assertNotEqual(second, other)
         self.assertLessEqual(len(other), SUBAGENT_NAME_MAX_LENGTH)
-        # Retry suffixes and both suffixes together fit as well.
         for instance_index, attempt in ((0, 2), (9, 12), (1000000, 99)):
             self.assertLessEqual(
                 len(_spawn_label(long_name, "r", "a", instance_index, attempt)),
@@ -739,22 +650,12 @@ class SpawnLabelTest(unittest.TestCase):
 
 
 class FactoryHelpTest(unittest.TestCase):
-    """rlm.factory.help(): the embedded authoring reference (PR #3199).
-
-    The full agent-facing reference — authoring rules, guards/joins/cycles,
-    foreach, budgets, stall detectors, and the API with worked examples —
-    is a module-level constant in rlm/factory.py; ``help()`` returns it
-    with no filesystem resolution, so packaged kernels (where the repo
-    layout is not adjacent) see the same guide.
-    """
 
     def test_factory_help_returns_the_full_reference(self) -> None:
         doc = rlm_module.rlm.factory.help()
         self.assertIsInstance(doc, str)
-        # help() returns the embedded constant, never a filesystem read.
         self.assertEqual(doc, factory_module.FACTORY_HELP)
 
-        # The shipped section structure: store, author, dag sugar, run, safety.
         for heading in (
             "# Factory",
             "## Store the spec",
@@ -765,11 +666,7 @@ class FactoryHelpTest(unittest.TestCase):
         ):
             self.assertIn(heading, doc)
 
-        # Prose sections wrap at ~76 columns; flatten before matching phrases.
         flat = " ".join(doc.split())
-        # The opt-in contract in the opening: disabled by default, the
-        # /factory on|off|status pointer, the exact refusal, and help()
-        # readable while disabled.
         self.assertIn("The factory is opt-in: it ships disabled", flat)
         self.assertIn("`/factory on` (`/factory off` disables it again, `/factory status` reports it;", flat)
         self.assertIn("the persisted setting is `factory.enabled` in the agent dir's settings.json", flat)
@@ -777,33 +674,24 @@ class FactoryHelpTest(unittest.TestCase):
         self.assertIn("every factory harness write (`create_factory` and updates of factory entries)", flat)
         self.assertIn(factory_module.FACTORY_DISABLED_MESSAGE, flat)
         self.assertIn("`help()` answers while disabled", flat)
-        # Guards: the op set evaluated over the from-state's latest settle.
         self.assertIn("`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `exists`, `contains`", flat)
         self.assertIn("over the from-state's latest settle", flat)
-        # foreach: one child per item of the named json input, clamped at max.
         self.assertIn('**foreach**: `{"over": "<input>", "max": 1..256}`', flat)
         self.assertIn("expands one entry into one child per item of the named `json` input", flat)
-        # max_parallel is the run's global budget, not a per-node limit.
         self.assertIn(
             "`run.max_parallel` (1..64, default 8) is the run's global budget of "
             "simultaneously running instances",
             flat,
         )
         self.assertIn("not a per-node limit", flat)
-        # Stall detectors: dead configurations fail loudly, never wedge.
         self.assertIn("Dead configurations fail loudly, never wedge", flat)
         self.assertIn("nothing in flight and nothing pending", flat)
-        # The stop/resume contract.
         self.assertIn("`stop(run_id)` cancels every running child of the run (idempotent)", flat)
         self.assertIn("`resume(run_id)` continues a paused run and raises on a non-paused one", flat)
 
-        # The run/status snippet, as the agent types it.
         self.assertIn('result = await rlm.factory.run("pr-manager")', doc)
         self.assertIn('status = await rlm.factory.status(result["run_id"])', doc)
 
-        # The worked examples bound their emitted payloads — captured answers
-        # are capped previews (~160-200 chars), so an unbounded json payload
-        # would truncate at the cap, fail to capture, and fail its state.
         self.assertIn('findings": ["at most three one-line findings"]', doc)
         self.assertIn("capped at the eight most relevant", doc)
         self.assertIn(
@@ -811,16 +699,9 @@ class FactoryHelpTest(unittest.TestCase):
             "and fails the producing state",
             flat,
         )
-        # The output-capture contract: a declared port that never binds
-        # fails the producing entry as a task failure.
         self.assertIn("is retried once and then FAILS the producing", flat)
         self.assertIn("the answer stays preserved under `needs_verify`", flat)
 
-        # The Discovery section ships the machine library as present (this
-        # branch merges it): the bundled location, the seed names, the CLI
-        # surface, and the run-from-library fallback — every phrase
-        # fact-checked against the machine-library code (parse/import
-        # gate/run fallback).
         self.assertIn(
             "The machine library: one folder per machine, either a machine directory "
             "(`machine.toml`) or a `MACHINE.md` file (frontmatter plus one fenced "
@@ -849,51 +730,27 @@ class FactoryHelpTest(unittest.TestCase):
         )
 
 
-        # The configured inline subagent name contract.
         self.assertIn("The optional `name` labels the spawned children", flat)
         self.assertIn("the spawn label is `<run6>-name`", flat)
         self.assertIn("unique across the machine's states", flat)
         self.assertIn("a name another state's name can suffix onto, `foo` vs `foo-i1`, is rejected at write time", flat)
 
     def test_help_advertises_only_calls_the_namespace_has(self) -> None:
-        # The guide and the namespace MUST agree exactly: every dotted
-        # `rlm.factory.<call>(...)` example the guide teaches must exist as
-        # an attribute on the namespace, or an agent following the returned
-        # reference hits an AttributeError (Macroscope review finding: the
-        # guide advertised watch()/graph() that the namespace did not carry;
-        # they arrive with the stacked live-view PR).
         doc = rlm_module.rlm.factory.help()
         flat = " ".join(doc.split())
         advertised = sorted(set(re.findall(r"rlm\.factory\.(\w+)\(", doc)))
         namespace = rlm_module.rlm.factory
         missing = [name for name in advertised if not hasattr(namespace, name)]
         self.assertEqual(missing, [])
-        # The core calls stay advertised (dotted examples) and the whole
-        # namespace surface stays implemented. This branch IS the stacked
-        # live-view PR: it ships the graph()/watch() implementations, so
-        # the guide teaches them as call examples and the namespace
-        # carries them (the same invariant the core pins on its own tree,
-        # which trims them because its namespace stops at resume()).
         for name in ("run", "status", "stop", "graph", "watch"):
             self.assertIn(name, advertised)
         for name in ("run", "status", "stop", "resume", "help", "graph", "watch"):
             self.assertTrue(hasattr(namespace, name), name)
 
 
-# ---------------------------------------------------------------------------
-# The opt-in settings seam: `factory.enabled` in the agent-dir settings file
-# ---------------------------------------------------------------------------
 
 
 class FactorySettingReadTest(unittest.TestCase):
-    """The settings seam behind the opt-in gate.
-
-    The gate resolves the agent dir the way the rest of the runtime does and
-    reads the same nested-camelCase settings document the daemon and TUI
-    settings surface write. The read is lenient like the Rust loader
-    (wrong-typed values read as unset) and fail-closed (a missing or corrupt
-    document leaves the factory disabled, never a crash).
-    """
 
     def setUp(self) -> None:
         temp = TemporaryDirectory()
@@ -914,10 +771,6 @@ class FactorySettingReadTest(unittest.TestCase):
         self.settings_path.write_text(json.dumps(document), encoding="utf-8")
 
     def test_round_trips_the_real_settings_document_shape(self) -> None:
-        # A settings file as the daemon writes it: flat camelCase keys and
-        # nested feature objects (agentTraces/telemetry/terminal); the
-        # factory key is shaped exactly like the other feature toggles.
-        # /factory on writes enabled true over the same document...
         document = {
             "defaultProvider": "prime-inference",
             "defaultModel": "internal/glm-5.3-fast",
@@ -930,33 +783,22 @@ class FactorySettingReadTest(unittest.TestCase):
         }
         self.write_settings(document)
         self.assertTrue(factory_module.factory_enabled())
-        # ...and /factory off writes enabled false, leaving the rest intact.
         document["factory"] = {"enabled": False}
         self.write_settings(document)
         self.assertFalse(factory_module.factory_enabled())
 
     def test_the_read_survives_its_first_call_and_rereads_on_a_rewrite(self):
-        # The stat-keyed cache behind the boot arm's per-execute read:
-        # the FIRST call (a missing settings file, an empty cache) must
-        # answer, never crash — the arm asks on every executed command
-        # while it keeps declining — and a rewrite moves the stat key so
-        # the next call re-reads the new document (an unconditional
-        # cache would serve the stale verdict forever).
         self.assertFalse(factory_module.factory_enabled())
         self.write_settings({"factory": {"enabled": True}})
         self.assertTrue(factory_module.factory_enabled())
         self.write_settings({"factory": {"enabled": False}})
         self.assertFalse(factory_module.factory_enabled())
-        # The unchanged-document re-read: repeated calls stay consistent.
         self.assertFalse(factory_module.factory_enabled())
 
     def test_missing_or_wrong_typed_settings_read_as_disabled(self) -> None:
-        # No settings file at all: the shipped default is off.
         self.assertFalse(factory_module.factory_enabled())
-        # A settings document without the factory key is the same default.
         self.write_settings({})
         self.assertFalse(factory_module.factory_enabled())
-        # Wrong-typed values read as unset, like the lenient Rust loader.
         for document in (
             {"factory": None},
             {"factory": "enabled"},
@@ -966,21 +808,15 @@ class FactorySettingReadTest(unittest.TestCase):
         ):
             self.write_settings(document)
             self.assertFalse(factory_module.factory_enabled(), str(document))
-        # An enabled object with unknown sibling keys still reads enabled.
         self.write_settings({"factory": {"enabled": True, "extra": "ignored"}})
         self.assertTrue(factory_module.factory_enabled())
-        # A corrupt document fails closed: a clean refusal, never a crash.
         self.settings_path.write_text("{ not json", encoding="utf-8")
         self.assertFalse(factory_module.factory_enabled())
 
 
-# ---------------------------------------------------------------------------
-# Executor test infrastructure
-# ---------------------------------------------------------------------------
 
 
 def async_test(coroutine):
-    """Run one async test method on a fresh event loop."""
 
     def wrapper(self):
         return asyncio.run(coroutine(self))
@@ -990,14 +826,12 @@ def async_test(coroutine):
 
 
 async def yield_loop_turn() -> None:
-    """Yield one event-loop turn: cooperative, with no wall-clock wait."""
     resumed = asyncio.Event()
     asyncio.get_running_loop().call_soon(resumed.set)
     await resumed.wait()
 
 
 class FakeClock:
-    """Injectable monotonic clock with optional per-collect advancement."""
 
     def __init__(self, start: float = 1000.0, advance_per_collect: float = 0.0) -> None:
         self.now = start
@@ -1011,12 +845,6 @@ class FakeClock:
 
 
 class ClockSleep:
-    """Injectable sleep that records delays and advances the fake clock.
-
-    Real sleep passes wall-clock time, so a recorded backoff slice also moves
-    the injected clock: a control loop waiting out a backoff deadline makes
-    progress without a real wait.
-    """
 
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
@@ -1028,14 +856,10 @@ class ClockSleep:
 
 
 async def turn_sleep(seconds: float) -> None:
-    """Injectable sleep that really waits (10ms slices, never advancing the
-    injected clock): a watch's re-arm loop yields to the event loop between
-    slices, so a concurrent mutation lands mid-wait."""
     await asyncio.sleep(0.01)
 
 
 class GatedSleep:
-    """Injectable sleep that suspends every call until released."""
 
     def __init__(self) -> None:
         self.sleeps: list[float] = []
@@ -1049,15 +873,6 @@ class GatedSleep:
 
 
 def _node_of_name(name: str) -> str:
-    """The factory node a spawn name belongs to.
-
-    Generated labels are "sw-<node id>-<run>-..."; a state with a
-    configured inline subagent name spawns children labeled
-    "<run6>-<configured>" (run-scoped), so a leading 6-hex run prefix keys
-    the node by the configured base with any trailing -i<n>/-a<n>
-    disambiguation parts stripped (the test machines' configured names
-    never end in those shapes).
-    """
     parts = name.split("-")
     if parts[0] == "sw" and len(parts) > 2:
         return parts[1]
@@ -1070,20 +885,6 @@ def _node_of_name(name: str) -> str:
 
 
 class FakeHost:
-    """Deterministic async host_request fake that routes by request type.
-
-    Child names carry the node id as their second dash-separated part (or
-    are a state's configured inline subagent name verbatim), so node ids
-    in these tests never contain "-". Collect outcomes are
-    scripted per child id first (``child_outcomes``), then per node id
-    (``outcomes``); a "running" outcome never settles. ``rate_limit_first``
-    / ``rate_limit_forever`` make spawn admissions for a node fail with a
-    429-style RuntimeError. ``gate("rlm.collect"|"rlm.delete_subagent"|"rlm.run"|"factory.progress", n)``
-    suspends the n-th call of that type on an asyncio.Event so tests can
-    reproduce races between the control loop and stop()/resume().
-    ``advance_per_run`` advances the injected clock on every admission (a
-    slow spawn), and ``advance_per_collect`` on every collect poll.
-    """
 
     def __init__(self, clock: FakeClock | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -1166,11 +967,6 @@ class FakeHost:
         if factory_task_busy is not None:
             entry["factory_task_busy"] = factory_task_busy
         if answer is not None:
-            # The real host hands the kernel a compact preview (about 160
-            # characters, whitespace-collapsed, ellipsis tail) plus the
-            # FULL final answer as the collect envelope's binding lane;
-            # the fake mirrors both, so a long fenced JSON binds from the
-            # full lane exactly like production.
             compact = " ".join(answer.split())
             entry["answer_preview"] = (
                 compact[:HOST_ANSWER_PREVIEW_CHARS - 3] + "..."
@@ -1196,13 +992,8 @@ class FakeHost:
         if gate is not None:
             await gate.wait()
         if request_type == "rlm.run":
-            # Count this node's prior admission calls before recording the
-            # current one, so rate_limit_first<n> fails exactly the first n.
             name = payload["kwargs"]["name"]
             node_id = _node_of_name(name)
-            # The supervisor rejects duplicate sibling names: a prior run's
-            # settled children stay registered, so a same-name admission
-            # fails exactly like the real host (the M1 class).
             if any(child["name"] == name for child in self.children.values()):
                 raise RuntimeError(
                     f'Agent name "{name}" is unavailable: an agent of that '
@@ -1247,8 +1038,6 @@ class FakeHost:
             for target in payload["targets"]:
                 child = self.children.get(target)
                 if target in self.deleted:
-                    # The real host answers a deleted factory child with a
-                    # settled cancelled envelope that owns no background jobs.
                     results.append(
                         self._entry(
                             child_id=target,
@@ -1311,9 +1100,6 @@ class FakeHost:
             child = self.children.pop(target, None)
             if child is not None:
                 self.deleted[target] = child
-            # The real host's delete receipt reports the row as cancelled
-            # (a live child's delete settles it cancelled), so the kernel's
-            # payload validation sees the same shape it sees in production.
             return {
                 "subagent": {
                     "rlm_child_id": target,
@@ -1351,7 +1137,6 @@ class FakeHost:
 
 
 class DeleteFailsHost(FakeHost):
-    """FakeHost whose rlm.delete_subagent always raises."""
 
     async def __call__(self, request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if request_type == "rlm.delete_subagent":
@@ -1361,8 +1146,6 @@ class DeleteFailsHost(FakeHost):
 
 
 class StaleCollectHost(FakeHost):
-    """FakeHost whose ``stale_collect``-th collect computes its results, then
-    suspends until ``release`` is set: the caller reads them stale."""
 
     def __init__(self, clock: "FakeClock | None" = None, *, stale_collect: int):
         super().__init__(clock=clock)
@@ -1379,9 +1162,6 @@ class StaleCollectHost(FakeHost):
 
 
 class LateAnswerHost(FakeHost):
-    """FakeHost whose FIRST collect of a late child settles it with no
-    captured answer (the host-side capture race); later collects return
-    the real answer."""
 
     def __init__(self, clock: "FakeClock | None" = None, late_children: "set[str] | frozenset[str]" = frozenset()):
         super().__init__(clock=clock)
@@ -1414,7 +1194,6 @@ class LateAnswerHost(FakeHost):
 
 
 class DeadNoticeHost(FakeHost):
-    """FakeHost whose factory.progress bridge is dead (every call raises)."""
 
     async def __call__(self, request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if request_type == "factory.progress":
@@ -1423,23 +1202,9 @@ class DeadNoticeHost(FakeHost):
         return await super().__call__(request_type, payload)
 
 
-# ---------------------------------------------------------------------------
-# Executor tests
-# ---------------------------------------------------------------------------
 
 
 class _ExecutorTestCase(unittest.TestCase):
-    """The scripted in-memory kernel every executor test runs against.
-
-    A temp-dir harness with a real subagent entry, an injected clock and
-    sleeps, a ``FakeHost`` behind the ``host_request`` patch seam, and the
-    per-test default executor. The factory opt-in gate reads the
-    ``factory.enabled`` setting from the agent dir's settings file, so the
-    agent dir points at a temp dir whose settings file the tests write in
-    the real document shape the daemon writes (``{"factory": {"enabled":
-    true}}``); every executor test then runs through the live gate with the
-    setting on, and the opt-in gate tests flip the file per case.
-    """
 
     def setUp(self) -> None:
         temp = TemporaryDirectory()
@@ -1453,8 +1218,6 @@ class _ExecutorTestCase(unittest.TestCase):
         previous_executor = factory_module._DEFAULT_EXECUTOR
         factory_module._DEFAULT_EXECUTOR = self.executor
         self.addCleanup(lambda: setattr(factory_module, "_DEFAULT_EXECUTOR", previous_executor))
-        # The fake is an async callable: patch it in directly (AsyncMock does
-        # not await async side effects), which preserves the patch seam.
         patcher = patch.object(rlm_module, "host_request", self.host)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1465,7 +1228,6 @@ class _ExecutorTestCase(unittest.TestCase):
         self._isolate_agent_dir(agent_temp.name)
 
     def write_settings(self, document: Any) -> None:
-        """Write the agent-dir settings document (the real file shape)."""
         self.settings_path.write_text(json.dumps(document), encoding="utf-8")
 
     def _isolate_agent_dir(self, agent_dir: str) -> None:
@@ -1481,7 +1243,6 @@ class _ExecutorTestCase(unittest.TestCase):
         self.addCleanup(restore)
 
     def disable_factory(self) -> None:
-        """Flip the settings file to the disabled default."""
         self.write_settings({"factory": {"enabled": False}})
 
     async def wait_until(self, predicate, *, max_polls: int = 50_000) -> None:
@@ -1491,7 +1252,6 @@ class _ExecutorTestCase(unittest.TestCase):
             await yield_loop_turn()
         self.fail("condition never became true")
 
-    # -- helpers shared with the opt-in gate tests ----------------------------
 
     def store_factory(self, dag: dict[str, Any], spec_id: str = "sw") -> None:
         self.harness.create_factory("Factory", "Factory content", id=spec_id, dag=dag)
@@ -1509,16 +1269,7 @@ class _ExecutorTestCase(unittest.TestCase):
 
 
 class FactoryOptInGateTest(_ExecutorTestCase):
-    """The opt-in gate: `factory.enabled` (default off) closes the namespace.
 
-    The factory ships disabled; the user turns it on with /factory on (the
-    persisted `factory.enabled` setting in the agent dir's settings.json).
-    While it is off, every rlm.factory call except help() and every factory
-    harness write refuses with ONE exact message, and nothing starts or
-    persists behind the refusal.
-    """
-
-    # -- namespace gate --------------------------------------------------------
 
     @async_test
     async def test_run_proceeds_when_the_enabled_setting_is_written(self) -> None:
@@ -1531,15 +1282,12 @@ class FactoryOptInGateTest(_ExecutorTestCase):
     @async_test
     async def test_empty_settings_refuse_run_with_the_exact_message(self) -> None:
         self.store_factory({"nodes": [self.node("a")]}, spec_id="sw")
-        # An empty settings document: the factory key absent reads as the
-        # disabled default, and the refusal precedes any spec resolution.
         self.write_settings({})
         with self.assertRaises(ValueError) as raised:
             await self.start()
         self.assertEqual(str(raised.exception), "the factory is disabled; run /factory on to enable it")
         self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
         self.assertEqual(self.host.calls, [])
-        # No settings file at all is the same disabled default.
         self.settings_path.unlink()
         with self.assertRaises(ValueError) as raised:
             await self.start()
@@ -1579,11 +1327,6 @@ class FactoryOptInGateTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_activity_lane_refuses_while_disabled(self) -> None:
-        # The daemon stops advertising the lane while the factory is off;
-        # the kernel seam fails closed behind the advertisement: a stale
-        # client that still speaks the lane gets the one refusal on every
-        # action -- run included, which would otherwise bypass the
-        # namespace's gate.
         self.store_factory({"nodes": [self.node("a")]}, spec_id="sw")
         result = await self.start()
         run_id = result["run_id"]
@@ -1604,7 +1347,6 @@ class FactoryOptInGateTest(_ExecutorTestCase):
         self.assertEqual(doc, factory_module.FACTORY_HELP)
         self.assertIn("The factory is opt-in", doc)
 
-    # -- harness write gate ----------------------------------------------------
 
     def test_create_factory_refuses_while_disabled(self) -> None:
         self.disable_factory()
@@ -1612,13 +1354,10 @@ class FactoryOptInGateTest(_ExecutorTestCase):
             self.harness.create_factory("Factory", "Never stores.", id="sw", dag={"nodes": [self.node("a")]})
         self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
         self.assertEqual(self.harness.list("factory"), [])
-        # The refusal precedes spec validation: an invalid spec never gets
-        # the spec error while the factory is off, only the one message.
         with self.assertRaises(ValueError) as raised:
             self.harness.create_factory("Broken", "Never stores.", id="bad", dag={"nodes": []})
         self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
         self.assertEqual(self.harness.list("factory"), [])
-        # The generic create path refuses identically.
         with self.assertRaises(ValueError) as raised:
             self.harness.create(
                 "factory",
@@ -1648,14 +1387,10 @@ class FactoryOptInGateTest(_ExecutorTestCase):
                 arguments={"dag": {"nodes": [self.node("a")]}},
             )
         self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
-        # The stored entry is untouched behind the refusals.
         self.assertEqual(self.harness.get("factory", "sw").content, "Factory content")
         self.assertEqual(self.harness.list("factory"), [self.harness.get("factory", "sw")])
 
     def test_delete_stays_available_while_disabled(self) -> None:
-        # Deleting is cleanup, not authoring or execution: the gate list is
-        # run/status/stop/resume (and the later graph/watch) plus creates and
-        # updates, so an operator can still clear stale entries while off.
         self.store_factory({"nodes": [self.node("a")]}, spec_id="sw")
         self.disable_factory()
         self.assertTrue(self.harness.delete_factory("sw"))
@@ -1664,11 +1399,8 @@ class FactoryOptInGateTest(_ExecutorTestCase):
 
 class FactoryExecutorTest(_ExecutorTestCase):
 
-    # -- helpers -------------------------------------------------------------
 
     def corrupt_stored_spec(self, spec_id: str, spec: Any, *, key: str = "dag") -> None:
-        """Bypass write-time validation the way a hand-edited or foreign
-        store would: mutate the stored entry's spec in memory."""
         entry = self.harness.get("factory", spec_id)
         entry.arguments = {key: spec}
 
@@ -1683,7 +1415,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         return [event for event in run.events if event["kind"] == kind]
 
     async def settle(self, run_result: dict[str, Any], *, max_polls: int = 50_000) -> dict[str, Any]:
-        """Yield to the control loop until the run leaves the running state."""
         run_id = run_result["run_id"]
         for _ in range(max_polls):
             run = self.executor._runs[run_id]
@@ -1695,13 +1426,9 @@ class FactoryExecutorTest(_ExecutorTestCase):
     def node_status(self, status: dict[str, Any], node_id: str) -> dict[str, Any]:
         return next(entry for entry in status["nodes"] if entry["id"] == node_id)
 
-    # -- dry run ---------------------------------------------------------------
 
     @async_test
     async def test_run_rejects_invalid_dag_and_starts_nothing(self) -> None:
-        # Write-time validation blocks create_factory, so corrupt the stored
-        # spec in memory (a hand-edited or foreign store) to prove run()
-        # re-validates on its own and starts nothing on any failure.
         self.store_factory({"nodes": [{"id": "a", "subagent": "worker"}]}, spec_id="empty")
         self.corrupt_stored_spec("empty", {"nodes": []})
         self.store_factory({"nodes": [{"id": "a", "subagent": "worker"}]}, spec_id="cyclic")
@@ -1768,7 +1495,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
             self.assertEqual(spawn[0]["prompt"], "Template by title.")
             self.assertEqual(spawn[0]["kwargs"]["model"], "pi/test-model")
             self.assertEqual(spawn[0]["kwargs"]["thinking"], "low")
-            # The run tag the host records on the child's ledger spawn edge.
             self.assertEqual(
                 spawn[0]["kwargs"]["factory"],
                 {"runId": result["run_id"], "specId": "sw", "stateId": node_id},
@@ -1776,12 +1502,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_inline_subagent_name_labels_the_spawned_child(self) -> None:
-        # Macroscope review finding: the inline subagent name was dropped by
-        # _resolve_subagents, so the child spawned with the generated label
-        # instead of the configured name. The name rides through run creation
-        # to the spawn call (run-scoped: prefixed with the run id), and the
-        # spawned event's ledger entry carries the same label — the label
-        # agents message the child by.
         self.store_factory(
             {
                 "run": {"failure_policy": "continue"},
@@ -1805,14 +1525,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_two_runs_of_one_machine_do_not_collide_on_child_names(self) -> None:
-        # M1: machine child names are supervisor-global across runs — a
-        # prior run's settled children stay registered for the run's life
-        # (and forever when their delete failed), so a verbatim configured
-        # name made a fresh run's spawn admission fail with "Agent name ...
-        # is unavailable" and the machine paused at spawn-zero. The
-        # run-scoped label prefix keeps run 2's admissions unique; the
-        # FakeHost rejects duplicate sibling names exactly like the real
-        # supervisor, so this test fails without the prefix.
         self.host.outcomes["impl"] = {"status": "done", "answer": "IMPL"}
         self.host.outcomes["check"] = {"status": "done", "answer": "CHECK"}
         self.store_machine(
@@ -1840,8 +1552,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         second = await self.start()
         second_status = await self.settle(second)
         self.assertEqual(second_status["state"], "done")
-        # Run 2's children spawn with distinct, run-scoped labels; neither
-        # admission collided with run 1's still-registered children.
         first_label = f"{first['run_id'][:6]}-impl-build"
         second_label = f"{second['run_id'][:6]}-impl-build"
         self.assertNotEqual(first_label, second_label)
@@ -1857,10 +1567,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_inline_subagent_name_disambiguates_reentry_and_foreach(self) -> None:
-        # One state's settled children stay registered for the run's life,
-        # and the supervisor rejects duplicate sibling names, so re-entry
-        # (max_entries > 1) and foreach fan-out keep the configured prefix
-        # with the same -i<n> suffix the generated labels use.
         self.store_machine(
             {
                 "run": {"failure_policy": "continue"},
@@ -1910,8 +1616,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         fan_result = await self.start("fan")
         status = await self.settle(fan_result)
         self.assertEqual(status["state"], "done")
-        # The first foreach instance keeps the configured name; the second
-        # disambiguates with the instance suffix.
         fan_prefix = fan_result["run_id"][:6]
         self.assertEqual(
             [
@@ -1950,7 +1654,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(status["usage"]["spawns"], 4)
         self.assertEqual(status["usage"]["settled"], 4)
 
-    # -- propagation and binding ------------------------------------------------
 
     @async_test
     async def test_propagation_binds_answer_into_prompt(self) -> None:
@@ -2027,11 +1730,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_unparseable_output_fails_the_producer_and_never_spawns_the_dependent(self) -> None:
-        # a's declared json output never parses: the capture failure fails a
-        # itself (defect C) instead of settling it valueless, so b's required
-        # input over the errored source fails at binding without ever
-        # spawning; c still ran and finished, so the run completes but
-        # reports failed.
         self.host.outcomes["a"] = {"status": "done", "answer": "not json at all"}
         self.store_factory(
             {
@@ -2087,9 +1785,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_two_parent_fan_in_binds_both_answers(self) -> None:
-        # Both parents settle in one collect batch; the join must fire ONCE
-        # (not once per source settle) and bind both captured answers into a
-        # single prompt.
         self.host.outcomes["a"] = {"status": "done", "answer": "ANSWER-A"}
         self.host.outcomes["b"] = {"status": "done", "answer": "ANSWER-B"}
         self.store_factory(
@@ -2118,17 +1813,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
             [call["prompt"] for call in self.host.spawn_calls("c")],
             ["Combine ANSWER-A and ANSWER-B."],
         )
-        # the join fired exactly once: one entry, one spawn, nothing blocked
         self.assertEqual(self.state_report(status, "c")["entries_used"], 1)
         self.assertEqual(len(self.host.spawn_calls("c")), 1)
         self.assertEqual(self.all_events_of(result, "transition_blocked"), [])
 
     @async_test
     async def test_fan_in_waits_for_every_parent_across_batches(self) -> None:
-        # Review finding (fan-in compiled as independent transitions): a
-        # control-only parent must hold the fan-in node back too. b settles
-        # first; d must not enter (nor spawn) until c settles, and it must
-        # never run with a missing input.
         self.host.child_outcomes["child-1"] = {"status": "done", "answer": "go"}
         self.host.child_outcomes["child-2"] = {"status": "done", "answer": "ANSWER-B"}
         self.host.child_outcomes["child-3"] = {"status": "running"}
@@ -2155,7 +1845,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        # b settled, c still running: d must never be entered or spawned.
         await self.wait_until(
             lambda: any(entry.is_settle for entry in run.states["b"].entries)
             and len(self.host.calls_of("rlm.collect")) >= 2
@@ -2164,7 +1853,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(
             [e for e in self.all_events_of(result, "state_entry") if e.get("node") == "d"], []
         )
-        # c settles now; only then may d run.
         self.host.child_outcomes["child-3"] = {"status": "done", "answer": "ANSWER-C"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
@@ -2193,12 +1881,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_json_output_longer_than_the_preview_cap_binds_from_the_full_answer(self) -> None:
-        # M2: the settle's declared fenced JSON was longer than the host's
-        # ~160-character roster preview, so the old preview-only capture
-        # truncated it mid-object and the downstream bind failed with "no
-        # JSON object containing output" although the child settled with
-        # exactly the fenced JSON. The collect envelope's full answer is
-        # the binding lane; the preview stays a preview.
         worktree = "/Users/x/Research/pa-worktrees/rp-3354-the-very-long-worktree-name"
         payload = {"worktree": worktree, "notes": "y" * 150}
         long_json = f"Intro prose.\n\n```json\n{json.dumps(payload)}\n```\n\nOutro."
@@ -2230,9 +1912,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         impl_prompt = self.host.spawn_calls("impl")[0]["prompt"]
         self.assertIn(f"- worktree: {json.dumps(worktree)}", impl_prompt)
         self.assertEqual(self.all_events_of(result, "output_capture_failed"), [])
-        # The event ledger previews compactly; the binding lane stays full:
-        # the captured answer is the raw final text (newlines intact), not
-        # the host's whitespace-collapsed roster preview.
         captured_event = self.all_events_of(result, "answer_captured")[0]
         self.assertLessEqual(len(captured_event["answer"]), ANSWER_CAPTURE_CAP)
         self.assertIn("```json\n", captured_event["answer"])
@@ -2240,17 +1919,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_fenced_json_output_at_the_binding_cap_binds(self) -> None:
-        # The binding lane stores a settled child's answer capped at
-        # ANSWER_BINDING_CAP, which sits at parity with the host's collect
-        # bound: the daemon's ANSWER_TEXT_MAX_CHARS
-        # (crates/pa-daemon/src/rlm_child_model.rs), 65,536 characters —
-        # the hard-coded literal below, not the factory constant, so a cap
-        # below the host bound fails the test. The old 8192 cap sat below
-        # that bound, so a valid fenced JSON between the two (a design
-        # node's ~27 KiB output, observed three times) was cut mid-object
-        # BEFORE the parse and failed capture deterministically. A fenced
-        # JSON exactly the host bound long binds whole; any smaller cap
-        # cuts it and fails.
         body = {"design": {"plan": "p"}}
         long_json = f"```json\n{json.dumps(body)}\n```"
         body["design"]["plan"] = "p" * (1 + 65_536 - len(long_json))
@@ -2281,18 +1949,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
         self.assertEqual(self.all_events_of(result, "output_capture_failed"), [])
-        # The port value bound whole: the dependent's prompt carries the
-        # entire cap-sized design, not a cut.
         build_prompt = self.host.spawn_calls("build")[0]["prompt"]
         self.assertIn(f"- design: {json.dumps(body['design'])}", build_prompt)
 
     @async_test
     async def test_json_output_binds_from_a_plain_text_tail_settle(self) -> None:
-        # The dogfooding parser-pause class (runs 55a2c852, 9ad9e794): a
-        # child settles after real work with its terminal JSON emitted as a
-        # plain-text tail after prose, no fence anywhere. The capture binds
-        # the declared port from the terminal object, so the run proceeds
-        # instead of failing the settle and burning a re-admission.
         self.host.outcomes["src"] = {
             "status": "done",
             "answer": 'Gate ran: fmt, the touched suites, and clippy are green.\n\n{"verdict": "pass", "head": "abc12345"}',
@@ -2328,11 +1989,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_json_null_output_is_a_captured_value_not_a_failure(self) -> None:
-        # Review finding (PR #3462): the capture-complete check conflated a
-        # port that parsed as JSON null with a missing port — a legit null
-        # output triggered the capture retry and recorded
-        # output_capture_failed although the bind succeeded. Presence of
-        # the key is the captured test, never the value.
         self.host.outcomes["src"] = {"status": "done", "answer": '```json\n{"data": null}\n```'}
         self.store_machine(
             {
@@ -2357,20 +2013,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
         self.assertEqual(self.all_events_of(result, "output_capture_failed"), [])
-        # The null was captured and bound: the dependent renders the JSON
-        # null, not the no-value sentinel path.
         self.assertIn("- data: null", self.host.spawn_calls("dep")[0]["prompt"])
 
     @async_test
     async def test_uncaptured_output_fails_the_producing_entry_instead_of_the_dependent(self) -> None:
-        # Defect C: a done settle whose declared output never bound (no
-        # parseable value after the one capture retry) used to settle the
-        # entry done and queue the settle -- the dependent's required input
-        # then failed over the valueless source, spending its entry budget
-        # on the producer's failure. The capture failure now fails the
-        # PRODUCING entry as a task failure at the origin: retries, then
-        # failure_policy, apply; no settle is queued, so escalate pauses at
-        # the producer and the dependent never enters.
         self.host.outcomes["setup"] = {"status": "done", "answer": "no json here"}
         self.store_machine(
             {
@@ -2398,30 +2044,20 @@ class FactoryExecutorTest(_ExecutorTestCase):
         setup = self.state_report(paused, "setup")
         self.assertEqual(setup["status"], "error")
         self.assertIn("config", setup["error"])
-        # the failed capture spent the one retry re-spawning the same
-        # prompt; the second capture failure is permanent
         self.assertEqual(len(self.host.spawn_calls("setup")), 2)
         self.assertEqual(len(self.all_events_of(result, "retry")), 1)
         self.assertEqual(len(self.all_events_of(result, "output_capture_failed")), 2)
-        # the dependent never entered on the unbound required input
         self.assertEqual(self.state_report(paused, "build")["entries_used"], 0)
         self.assertEqual(self.host.spawn_calls("build"), [])
         self.assertEqual(self.all_events_of(result, "transition_fired"), [])
-        # the settled answer is preserved as provisional, so the permanent
-        # failure surfaces needs_verify with the answer for review
         self.assertEqual(paused["needs_verify"], ["setup"])
         self.assertIn("no json here", setup["entries"][0]["provisional_answer"])
-        # the paused milestone tells the operator resume re-admits the entry
         paused_notice = next(n for n in self.host.notices if n["kind"] == "paused")
         self.assertIn("state setup failed", paused_notice["detail"])
         self.assertIn("re-admit", paused_notice["detail"])
 
     @async_test
     async def test_capture_failure_names_the_binding_cap_and_records_the_event(self) -> None:
-        # A declared json output bigger than the executor's binding cap
-        # fails to parse with the SIZE named in the error (not a bare
-        # missing-output sentence), and the settle records the failure in
-        # the ledger instead of passing silently.
         huge = f'{{"blob": "{"z" * (ANSWER_BINDING_CAP + 50)}"}}'
         self.host.outcomes["src"] = {"status": "done", "answer": f"```json\n{huge}\n```"}
         self.store_machine(
@@ -2445,15 +2081,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         status = await self.settle(result)
-        # The optional dependent still proceeds on the sentinel (the
-        # authored contract), but the source's capture failure is recorded.
         capture_failures = self.all_events_of(result, "output_capture_failed")
         self.assertEqual(len(capture_failures), 1)
         self.assertIn(str(ANSWER_BINDING_CAP), capture_failures[0]["error"])
         self.assertIn("keep the fenced JSON block compact", capture_failures[0]["error"])
 
 
-    # -- foreach ----------------------------------------------------------------
 
     def store_fan_factory(self, *, policy: str) -> None:
         self.host.outcomes["src"] = {"status": "done", "answer": '{"items": ["a", "b", "c", "d", "e"]}'}
@@ -2499,7 +2132,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "done")
         fan = self.node_status(status, "fan")
         self.assertEqual(fan["status"], "done")
-        # 5 items clamped to foreach.max 3; all instances settle -> node done.
         self.assertEqual(len(fan["instances"]), 3)
         self.assertEqual(
             sorted(call["prompt"] for call in self.host.spawn_calls("fan")),
@@ -2536,7 +2168,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
             "status": "done",
             "answer": '```json\n{"items": [1, 2, 3]}\n```',
         }
-        # src is child-1; the three fan instances are child-2, child-3, child-4.
         self.host.child_outcomes["child-2"] = {"status": "done", "answer": '```json\n{"result": 10}\n```'}
         self.host.child_outcomes["child-3"] = {"status": "done", "answer": '```json\n{"result": 20}\n```'}
         self.host.child_outcomes["child-4"] = {"status": "done", "answer": '```json\n{"result": 30}\n```'}
@@ -2640,8 +2271,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
             "status": "done",
             "answer": '```json\n{"items": [1, 2, 3]}\n```',
         }
-        # First pass: instance 0 (child-2) omits the json output while 1 (child-3)
-        # and 2 (child-4) succeed; retry must re-spawn ONLY instance 0 (child-5)!
         self.host.child_outcomes["child-2"] = {"status": "done", "answer": "forgot the json block"}
         self.host.child_outcomes["child-3"] = {"status": "done", "answer": '```json\n{"result": 20}\n```'}
         self.host.child_outcomes["child-4"] = {"status": "done", "answer": '```json\n{"result": 30}\n```'}
@@ -2681,10 +2310,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
     async def test_foreach_mixed_instances_escalate_pauses(self) -> None:
         self.store_fan_factory(policy="escalate")
         result = await self.start()
-        # src is child-1; the five fan instances are child-2..child-6.
-        # Instances 0-1 fail permanently; 2-4 succeed in the same collect
-        # batch. The node must reach error and the policy must apply even
-        # though the failures did not settle last.
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom-1"}
         self.host.child_outcomes["child-3"] = {"status": "error", "error": "boom-2"}
         status = await self.settle(result)
@@ -2698,9 +2323,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
     async def test_foreach_mixed_instances_fail_fast_cancels_siblings(self) -> None:
         self.store_fan_factory(policy="fail_fast")
         result = await self.start()
-        # instance 0 (child-2) fails first while its siblings are still in
-        # flight: fail_fast must cancel those siblings now, not after they
-        # settle.
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom"}
         for child_id in ("child-3", "child-4", "child-5", "child-6"):
             self.host.child_outcomes[child_id] = {"status": "running"}
@@ -2722,8 +2344,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom-1"}
         self.host.child_outcomes["child-3"] = {"status": "error", "error": "boom-2"}
         status = await self.settle(result)
-        # the node fails on the first permanent instance failure, the rest
-        # still settle, and the run finishes with the node error recorded
         self.assertEqual(status["state"], "failed")
         self.assertEqual(self.host.notice_kinds(), ["failed"])
         fan = self.node_status(status, "fan")
@@ -2733,12 +2353,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_foreach_failure_never_admits_queued_siblings_and_waits_for_running_ones(self) -> None:
-        # Review findings (two): (1) a terminal entry's queued instances are
-        # never admitted (_next_pending_instance serves running entries
-        # only), and (2) quiescence counts the INSTANCE layer, so a failed
-        # foreach entry's still-running siblings are collected before the
-        # run ends -- finalizing earlier would orphan them under the
-        # supervisor with no collector.
         self.host.outcomes["src"] = {"status": "done", "answer": '{"items": ["a", "b", "c", "d", "e"]}'}
         self.store_factory(
             {
@@ -2757,20 +2371,13 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        # src is child-1; max_parallel 2 admits fan instances child-2 and
-        # child-3 first (child-2 fails permanently, child-3 stays running),
-        # leaving three instances queued behind the cap.
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom"}
         self.host.child_outcomes["child-3"] = {"status": "running"}
         await self.wait_until(
             lambda: any(entry.status == "error" for entry in run.states["fan"].entries)
         )
-        # The entry is terminal error with a running sibling: the run is NOT
-        # complete yet, and nothing new may be admitted.
         self.assertEqual(run.state, "running")
         self.assertEqual(len(self.host.spawn_calls("fan")), 2)
-        # The running sibling settles now; the run ends only after applying
-        # its result, and the queued instances were cancelled, never run.
         self.host.child_outcomes["child-3"] = {"status": "done", "answer": "ok"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
@@ -2782,20 +2389,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         self.assertEqual(len(self.host.spawn_calls("fan")), 2)
         self.assertEqual(self.host.deleted_targets(), [])
-        # the never-admitted siblings carry their own cancelled ledger events
         cancelled = [e for e in self.all_events_of(result, "cancelled") if e.get("node") == "fan"]
         self.assertEqual(len(cancelled), 3)
         self.assertTrue(all(e.get("detail") == "entry failed before admission" for e in cancelled))
 
     @async_test
     async def test_foreach_sibling_failure_after_terminal_entry_settles_without_retry(self) -> None:
-        # Review finding (Cursor Bugbot): a foreach sibling failing with
-        # retries left AFTER its entry is already terminal was reset to
-        # pending -- _next_pending_instance serves running entries only, so
-        # the instance was never re-admitted, while _run_complete and the
-        # stall detector both counted it as in-flight: the control loop
-        # never finished the run. A terminal entry cannot re-admit a
-        # retry, so the sibling settles error instead.
         self.host.outcomes["src"] = {"status": "done", "answer": '{"items": ["a", "b"]}'}
         self.store_factory(
             {
@@ -2815,10 +2414,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        # src is child-1; fan instances are child-2 (i0) and child-3 (i1).
-        # i0 fails (attempt 1 <= retries 1 -> retry), is re-admitted as
-        # child-4, and fails again (attempt 2 > retries 1 -> the entry is
-        # terminal error while i1 is still running).
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom-1"}
         self.host.child_outcomes["child-4"] = {"status": "error", "error": "boom-2"}
         self.host.child_outcomes["child-3"] = {"status": "running"}
@@ -2826,8 +2421,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
             lambda: any(entry.status == "error" for entry in run.states["fan"].entries)
         )
         self.assertEqual(len(self.host.spawn_calls("fan")), 3)
-        # i1 fails now with retries remaining, but the entry is terminal:
-        # no retry is queued, the run finishes instead of hanging.
         self.host.child_outcomes["child-3"] = {"status": "error", "error": "boom-3"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
@@ -2835,12 +2428,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(fan["status"], "error")
         self.assertEqual([i["status"] for i in fan["instances"]], ["error", "error"])
         self.assertEqual([i["attempt"] for i in fan["instances"]], [2, 1])
-        # only i0's failure was ever retried; i1 settled without a re-spawn
         self.assertEqual(len(self.host.spawn_calls("fan")), 3)
         retries = [e for e in self.all_events_of(result, "retry") if e.get("node") == "fan"]
         self.assertEqual([e["instance"] for e in retries], [0])
 
-    # -- failure policies ---------------------------------------------------------
 
     @async_test
     async def test_a_busy_owner_adds_no_poll_sleep_while_another_child_runs(self) -> None:
@@ -2882,7 +2473,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.node_status(status, "a")["status"], "error")
         self.assertEqual(self.node_status(status, "b")["status"], "cancelled")
         self.assertEqual(self.node_status(status, "c")["status"], "cancelled")
-        # delete_subagent cascaded to both running children
         self.assertEqual(len(self.host.deleted_targets()), 2)
         self.assertEqual(self.host.notice_kinds(), ["failed"])
 
@@ -2901,7 +2491,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         status = await self.settle(result)
-        # a failed; b (depends_on a, no data edge) still ran and finished; c ran.
         self.assertEqual(self.node_status(status, "a")["status"], "error")
         self.assertEqual(self.node_status(status, "b")["status"], "done")
         self.assertEqual(self.node_status(status, "c")["status"], "done")
@@ -2911,13 +2500,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_escalate_resume_readmits_the_failed_entry(self) -> None:
-        # Defect A (live run fa1a8f1c): resume after an escalate pause fired
-        # the ERRORED settle forward -- the guard-less transition entered the
-        # dependent, its required input failed to bind over the errored
-        # source, and it spent one of its max_entries entries on nothing.
-        # The escalate pause now lands BEFORE the failure propagates, and
-        # resume re-admits the failed entry as a fresh attempt of the same
-        # rendered prompt in the same entry slot.
         self.host.child_outcomes["child-1"] = {"status": "error", "error": "boom"}
         self.host.child_outcomes["child-2"] = {"status": "done", "answer": "impl-done"}
         self.store_machine(
@@ -2945,8 +2527,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.node_status(paused, "implement")["status"], "error")
         self.assertEqual(self.node_status(paused, "review")["entries_used"], 0)
         self.assertIn("paused", self.host.notice_kinds())
-        # resume re-admits the failed entry: a fresh attempt of the same
-        # rendered prompt, the same entry slot -- no extra max_entries.
         resumed = await rlm_module.rlm.factory.resume(result["run_id"])
         self.assertEqual(resumed["state"], "running")
         final = await self.settle(result)
@@ -2961,16 +2541,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(review["entries_used"], 1)
         self.assertIn("impl-done", self.host.spawn_calls("review")[0]["prompt"])
         self.assertEqual(self.host.notice_kinds(), ["paused", "finished"])
-        # a second resume on the finished run must refuse
         with self.assertRaisesRegex(ValueError, "not paused"):
             await rlm_module.rlm.factory.resume(result["run_id"])
 
     @async_test
     async def test_escalate_pause_spends_no_downstream_entry(self) -> None:
-        # The pre-propagation pause: the errored settle never fires the
-        # guard-less transition, so the dependent's entry budget is never
-        # spent on the failure. Resume re-admits the failed entry, and its
-        # own failure re-pauses the run with the same reason.
         self.host.outcomes["implement"] = {"status": "error", "error": "boom"}
         self.store_machine(
             {
@@ -3018,33 +2593,21 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         paused = await self.settle(result)
         self.assertEqual(paused["state"], "paused")
-        # The rate limit hits a's re-admission, not b: escalate holds the
-        # failed entry unsettled and resume() re-admits it first.
         self.host.rate_limit_first["a"] = 3
         sleep_mark = len(self.sleeps.sleeps)
         resumed = await rlm_module.rlm.factory.resume(result["run_id"])
-        # resume() must not sleep in the calling turn: the rate-limited
-        # admission defers to the control loop's backoff, exactly like run()
         self.assertEqual(resumed["started"], [])
         self.assertEqual(self.sleeps.sleeps[sleep_mark:], [])
         final = await self.settle(result)
-        self.assertEqual(final["state"], "done")  # a redone, b done
+        self.assertEqual(final["state"], "done")
         self.assertEqual(self.node_status(final, "a")["status"], "done")
         self.assertEqual(self.node_status(final, "b")["status"], "done")
-        # a needed 4 admissions total: the failed first, one deferred at
-        # resume, one rate-limited retry inside the loop's backoff, then
-        # the success; b then runs once.
         self.assertEqual(len(self.host.spawn_calls("a")), 4)
         self.assertEqual(len(self.host.spawn_calls("b")), 1)
         self.assertEqual(self.sleeps.sleeps[sleep_mark:], [1.0])
 
     @async_test
     async def test_a_pause_after_resume_notifies_the_parent_again(self) -> None:
-        # A run that pauses, resumes, and pauses again (the escalate retry
-        # flow) records both pauses in the ledger AND tells the parent about
-        # both: resume() re-arms the paused notice.
-        # a fails once and its re-admitted retry succeeds, so the second
-        # pause is b's own failure.
         self.host.child_outcomes["child-1"] = {"status": "error", "error": "a boom"}
         self.host.outcomes["b"] = {"status": "error", "error": "b boom"}
         self.store_machine(
@@ -3060,7 +2623,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         first = await self.settle(result)
         self.assertEqual(first["state"], "paused")
-        self.assertEqual(len(self.events_of(first, "milestone")), 1)  # one pause so far
+        self.assertEqual(len(self.events_of(first, "milestone")), 1)
         await rlm_module.rlm.factory.resume(result["run_id"])
         second = await self.settle(result)
         self.assertEqual(second["state"], "paused")
@@ -3072,7 +2635,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.host.notice_kinds(), ["paused", "paused"])
         self.assertEqual([event["stage"] for event in milestones], ["shown", "shown"])
 
-    # -- retries --------------------------------------------------------------------
 
     @async_test
     async def test_retries_respawn_until_attempts_exhausted(self) -> None:
@@ -3085,23 +2647,14 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         status = await self.settle(result)
-        # retries=2 -> 3 admissions total, then the policy applies
         self.assertEqual(len(self.host.spawn_calls("a")), 3)
         self.assertEqual(self.node_status(status, "a")["attempts"], 3)
         self.assertEqual(self.node_status(status, "a")["status"], "error")
         self.assertEqual(status["state"], "failed")
 
-    # -- worker deaths (infra) --------------------------------------------------------
 
     @async_test
     async def test_worker_death_respawns_once_without_spending_retries_or_max_entries(self) -> None:
-        # Defect B (live run fa1a8f1c): "Child worker unreachable" consumed
-        # the entry and, with default retries=0, escalated into a pause --
-        # twenty minutes of child work discarded on an infra hiccup. A
-        # verified worker death is infra, not the task's failure: the
-        # executor liveness-verifies it itself (a short quiet period, then
-        # one re-collect) and re-spawns the same rendered prompt once,
-        # spending neither retries nor a fresh max_entries slot.
         self.host.child_outcomes["child-1"] = {
             "status": "error",
             "error": "Child worker unreachable",
@@ -3116,11 +2669,8 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(work["status"], "done")
         self.assertEqual(work["entries_used"], 1)
         self.assertEqual(len(self.host.spawn_calls("work")), 2)
-        # the dead attempt's exit text was dropped, not marked for verify:
-        # the respawn redid the work and the entry settled for real
         self.assertNotIn("needs_verify", status)
         self.assertNotIn("needs_verify", work)
-        # the executor verified the death itself before re-spawning
         self.assertIn(factory_module.INFRA_VERIFY_QUIET_SECONDS, self.sleeps.sleeps)
 
     @async_test
@@ -3154,9 +2704,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_second_worker_death_falls_through_retries_and_policy(self) -> None:
-        # Only ONE free respawn: a second verified death charges the normal
-        # retries budget (the free respawn consumed none) and then the
-        # failure_policy applies like any task failure.
         self.host.outcomes["work"] = {"status": "error", "error": "Child worker unreachable"}
         self.store_factory(
             {
@@ -3169,7 +2716,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "failed")
         work = self.node_status(status, "work")
         self.assertEqual(work["status"], "error")
-        # initial spawn, free respawn, one charged retry: three admissions
         self.assertEqual(len(self.host.spawn_calls("work")), 3)
         self.assertEqual(work["attempts"], 3)
         self.assertEqual(len(self.all_events_of(result, "infra_respawn")), 1)
@@ -3187,7 +2733,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
         ]})
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        await run.task  # finish the whole batch, including b after a pauses it
+        await run.task
         self.assertEqual(run.state, "paused")
         instance = run.states["b"].entries[0].instances[0]
         self.assertEqual(instance.status, "pending")
@@ -3225,9 +2771,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_worker_death_recheck_adopts_a_live_settle(self) -> None:
-        # The liveness re-check is not a rubber stamp: when the worker
-        # answers again during the quiet period, its fresh settle supersedes
-        # the error row and nothing is re-spawned.
         self.host.child_outcomes["child-1"] = {
             "status": "error",
             "error": "Child worker unreachable",
@@ -3235,8 +2778,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         host = self.host
 
         class ReviveSleep(ClockSleep):
-            """The executor's quiet-period sleep revives child-1: the
-            worker was never dead, and the re-read must see it settled."""
 
             async def __call__(self, seconds: float) -> None:
                 await super().__call__(seconds)
@@ -3253,10 +2794,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_resume_grants_fresh_retries_and_a_fresh_respawn(self) -> None:
-        # The approved resume semantics: a re-admitted entry restarts both
-        # budgets. The charged retry after the free respawn must be granted
-        # again, and an infra death of the re-admitted attempt must get its
-        # own free respawn instead of failing through a spent one.
         self.host.child_outcomes["child-1"] = {"status": "error", "error": "Child worker unreachable"}
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom"}
         self.host.child_outcomes["child-3"] = {"status": "error", "error": "boom"}
@@ -3264,15 +2801,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.store_factory({"nodes": [{"id": "work", "subagent": "worker", "retries": 1}]})
         result = await self.start()
         paused = await self.settle(result)
-        # infra death -> free respawn; the respawn's own task failure spent
-        # the one charged retry; the retry failed too -> escalate pause.
         self.assertEqual(paused["state"], "paused")
         self.assertEqual(len(self.host.spawn_calls("work")), 3)
         self.assertEqual(len(self.all_events_of(result, "infra_respawn")), 1)
         self.assertEqual(len(self.all_events_of(result, "retry")), 1)
-        # resume re-admits the entry with fresh budgets: the re-admitted
-        # attempt's infra death respawns free again, and this time it
-        # settles done.
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
@@ -3282,15 +2814,9 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(len(self.all_events_of(result, "retry")), 1)
         self.assertEqual(self.host.notice_kinds(), ["paused", "finished"])
 
-    # -- budgets ----------------------------------------------------------------------
 
     @async_test
     async def test_node_budget_marks_attempt_failed(self) -> None:
-        # The budget measures the CHILD'S OWN run time (the collect
-        # result's duration): a's child ran 2000ms against the node's
-        # 1000ms budget. The wall clock no longer drives the check (a
-        # pause between admission and settlement must not reject
-        # finished work).
         self.clock.advance_per_collect = 2.0
         self.host.outcomes["a"] = {"status": "done", "duration_ms": 2000}
         self.store_factory(
@@ -3307,9 +2833,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
         a = self.node_status(status, "a")
         self.assertEqual(a["status"], "error")
         self.assertIn("budget", a["error"])
-        # budget failures do not retry: exactly one admission for a
         self.assertEqual(len(self.host.spawn_calls("a")), 1)
-        # b (depends_on a, no data edge) still ran and finished
         self.assertEqual(self.node_status(status, "b")["status"], "done")
         self.assertEqual(status["state"], "failed")
 
@@ -3330,15 +2854,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(paused["state"], "paused")
         self.assertIn("budget_exceeded", self.host.notice_kinds())
         self.assertEqual(self.host.spawn_calls("b"), [])
-        # the pause reports the overshoot accounting: elapsed time past the
-        # budget, and that only new spawns stop.
         milestone = next(
             event for event in self.events_of(paused, "milestone") if event["milestone"] == "budget_exceeded"
         )
         self.assertIn("no new spawns", milestone["detail"])
         self.assertIn("2000ms", milestone["detail"])
         self.assertEqual(self.executor._runs[result["run_id"]].pause_reason, "run budget exceeded")
-        # resume continues despite the spent budget (reported once per run)
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
@@ -3347,11 +2868,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_admission_phase_stops_at_the_run_budget_boundary(self) -> None:
-        # Review finding: the run budget must be enforced before EACH
-        # admission, including run()'s own admission phase -- a slow spawn
-        # must not fill max_parallel with instances launched after the
-        # budget expired.
-        self.host.advance_per_run = 2.0  # every admission costs two seconds
+        self.host.advance_per_run = 2.0
         self.store_factory(
             {
                 "run": {"failure_policy": "continue", "budget_ms": 3000, "max_parallel": 8},
@@ -3363,21 +2880,15 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        # Admissions at t=1000 and t=1002 pass the budget check; the third
-        # would launch at t=1004 (4000ms elapsed > 3000ms budget), so the
-        # run pauses BEFORE admitting it.
         self.assertEqual(result["started"], ["a", "b"])
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
         status = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(status["state"], "paused")
         self.assertIn("budget_exceeded", self.host.notice_kinds())
-        # c was prepared but never admitted: its entry reports running, its
-        # instance is still pending, and no spawn call was made for it.
         c_report = self.node_status(status, "c")
         self.assertEqual(c_report["status"], "running")
         self.assertEqual(c_report["instances"][0]["status"], "pending")
         self.assertEqual(self.host.spawn_calls("c"), [])
-        # resume is the explicit operator decision: c runs, no second pause
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
@@ -3386,12 +2897,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_run_max_children_pauses_at_admission_then_resume_completes(self) -> None:
-        # Macroscope finding: foreach.max bounds per-entry expansion,
-        # max_transitions bounds transitions, and max_parallel bounds
-        # concurrency — nothing bounded TOTAL admissions over the run's
-        # life. run.max_children is that budget: enforced before each
-        # admission (run()'s own phase included), pause once at the
-        # boundary, resume continues past it (explicit operator decision).
         self.store_factory(
             {
                 "run": {"failure_policy": "continue", "max_children": 2},
@@ -3403,12 +2908,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        # run()'s admission phase admits a and b; c's spawn is refused.
         self.assertEqual(result["started"], ["a", "b"])
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
         status = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(status["state"], "paused")
-        # its OWN milestone kind, distinct from the run-budget pause
         self.assertIn("max_children_exceeded", self.host.notice_kinds())
         self.assertNotIn("budget_exceeded", self.host.notice_kinds())
         milestone = next(
@@ -3420,12 +2923,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.executor._runs[result["run_id"]].pause_reason, "max_children exceeded")
         self.assertEqual(status["usage"]["spawns"], 2)
         self.assertEqual(status["usage"]["max_children"], 2)
-        # c was prepared but never admitted: entry running, instance pending.
         c_report = self.node_status(status, "c")
         self.assertEqual(c_report["status"], "running")
         self.assertEqual(c_report["instances"][0]["status"], "pending")
         self.assertEqual(self.host.spawn_calls("c"), [])
-        # resume is the explicit operator decision: c runs, no second pause
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
@@ -3435,12 +2936,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_foreach_children_count_against_the_run_max_children_budget(self) -> None:
-        # The finding's scenario, pinned: nothing bounded the total
-        # children of repeated foreach expansion (10,000 transitions x
-        # foreach.max 256 = 2.56M admissions with no run budget). foreach
-        # expansions count against run.max_children: the run pauses
-        # mid-expansion with the exact error, and resume finishes the
-        # expansion exactly once past it.
         self.host.outcomes["src"] = {
             "status": "done",
             "answer": '```json\n{"items": ["w", "x", "y", "z"]}\n```',
@@ -3462,9 +2957,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         paused = await self.settle(result)
-        # src plus fan instance 0 hit the budget; the remaining fan
-        # instances wait: the executor refuses their spawns, it never
-        # wedges and never spends them.
         self.assertEqual(paused["state"], "paused")
         self.assertIn("max_children_exceeded", self.host.notice_kinds())
         self.assertEqual(self.executor._runs[result["run_id"]].pause_reason, "max_children exceeded")
@@ -3473,8 +2965,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(len(fan["instances"]), 4)
         self.assertEqual([instance["status"] for instance in fan["instances"]], ["running", "pending", "pending", "pending"])
         self.assertEqual(len(self.host.spawn_calls("fan")), 1)
-        # resume finishes the expansion: all four fan children run, no
-        # second child-budget pause fires.
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
@@ -3487,7 +2977,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.host.notice_kinds(), ["max_children_exceeded", "finished"])
 
 
-    # -- stop and rate limits -------------------------------------------------------------
 
     @async_test
     async def test_stop_cancels_children_and_pending_nodes(self) -> None:
@@ -3512,7 +3001,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "stopped")
         self.assertEqual(self.node_status(status, "a")["status"], "cancelled")
         self.assertEqual(self.node_status(status, "b")["status"], "cancelled")
-        # repeated stop is idempotent: same result, no duplicate ledger event
         again = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(again, {"run_id": result["run_id"], "state": "stopped", "cancelled": []})
         run_stopped_events = [e for e in self.executor._runs[result["run_id"]].events if e["kind"] == "run_stopped"]
@@ -3520,12 +3008,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_stop_delete_receipts_with_cancelled_status_complete_cleanly(self) -> None:
-        # M5: the host's delete receipt reports a cancelled row (a live
-        # child's delete settles it cancelled; a previously-cancelled
-        # settled child keeps the status verbatim), and the kernel's
-        # payload validation must accept it — the receipt raising
-        # "entry has invalid status" used to turn every factory stop into
-        # cancel_failed bookkeeping and make retirement look failed.
         self.host.outcomes["a"] = {"status": "running"}
         self.host.outcomes["b"] = {"status": "running"}
         self.store_factory(
@@ -3541,25 +3023,17 @@ class FactoryExecutorTest(_ExecutorTestCase):
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["state"], "stopped")
         self.assertEqual(sorted(stopped["cancelled"]), ["a", "b"])
-        # The delete receipts were accepted: no cancel_failed ledger rows,
-        # and both children released their name slots on the fake host.
         self.assertEqual(self.all_events_of(result, "cancel_failed"), [])
         self.assertEqual(
             [event.get("detail") for event in self.all_events_of(result, "cancelled")],
             [None, None],
         )
-        # A retire of the already-cancelled children (the operator's
-        # delete_subagent on a settled/cancelled row) does not raise.
         for child_id in ("child-1", "child-2"):
             deleted = await rlm_module.rlm.delete_subagent(child_id)
             self.assertEqual(deleted.status, "cancelled")
 
     @async_test
     async def test_concurrent_stop_runs_one_cancellation_pass(self) -> None:
-        # Review finding: two concurrent stop() calls would both pass a bare
-        # "stopped" check, issue duplicate delete_subagent requests, and
-        # record a second run_stopped event. The transitional "stopping"
-        # state is guarded too.
         self.host.outcomes["a"] = {"status": "running"}
         self.host.outcomes["b"] = {"status": "running"}
         self.store_factory(
@@ -3575,8 +3049,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         delete_gate = self.host.gate("rlm.delete_subagent", 1)
         stop_one = asyncio.ensure_future(rlm_module.rlm.factory.stop(result["run_id"]))
         await self.wait_until(lambda: self.executor._runs[result["run_id"]].state == "stopping")
-        # stop #2 lands while stop #1 is suspended mid-cancellation: it must
-        # early-return without starting a second pass.
         stop_two = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stop_two, {"run_id": result["run_id"], "state": "stopping", "cancelled": []})
         delete_gate.set()
@@ -3585,7 +3057,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(sorted(stopped["cancelled"]), ["a", "b"])
         status = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(status["state"], "stopped")
-        # one cancellation pass: each child deleted exactly once, one event
         self.assertEqual(sorted(self.host.deleted_targets()), ["child-1", "child-2"])
         self.assertEqual(len(self.host.deleted_targets()), 2)
         run_stopped_events = [e for e in self.executor._runs[result["run_id"]].events if e["kind"] == "run_stopped"]
@@ -3593,10 +3064,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_stop_window_admits_no_new_spawns_and_never_finalizes(self) -> None:
-        # max_parallel 2 with three ready nodes: c waits for a slot. The
-        # loop's first collect and stop()'s first delete are gated so the
-        # stop window opens mid-collect with free-able slots and a ready
-        # pending node: the loop must neither admit c nor finalize the run.
         self.store_factory(
             {
                 "run": {"max_parallel": 2},
@@ -3610,43 +3077,38 @@ class FactoryExecutorTest(_ExecutorTestCase):
         collect_gate = self.host.gate("rlm.collect", 1)
         delete_gate = self.host.gate("rlm.delete_subagent", 1)
         result = await self.start()
-        self.assertEqual(result["started"], ["a", "b"])  # c waits for a slot
+        self.assertEqual(result["started"], ["a", "b"])
         run = self.executor._runs[result["run_id"]]
-        await yield_loop_turn()  # the loop reaches collect#1 and suspends
+        await yield_loop_turn()
         stop_task = asyncio.ensure_future(rlm_module.rlm.factory.stop(result["run_id"]))
         for _ in range(1000):
             if run.state == "stopping":
                 break
             await yield_loop_turn()
         self.assertEqual(run.state, "stopping")
-        # release the collect: the loop settles a and b inside the stop window
         collect_gate.set()
-        await run.task  # the loop must exit on "stopping" without admitting c
+        await run.task
         delete_gate.set()
         stopped = await stop_task
         self.assertEqual(stopped["state"], "stopped")
         status = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(status["state"], "stopped")
-        # never finalized: no finished notice, and c was never admitted
         self.assertEqual(self.host.notice_kinds(), [])
         self.assertEqual(len(self.host.calls_of("rlm.run")), 2)
 
     @async_test
     async def test_stop_during_in_flight_admission_deletes_the_child(self) -> None:
-        # run() admission is deferred by a 429, the control loop retries, and
-        # stop() lands while that retry is still in flight: the child the
-        # suspended spawn returns must be deleted and never registered running.
         self.host.rate_limit_first["a"] = 1
         spawn_gate = self.host.gate("rlm.run", 2)
         gate_entered = self.host.gate_entered("rlm.run", 2)
         self.store_factory({"nodes": [{"id": "a", "subagent": "worker"}]})
         result = await self.start()
         self.assertEqual(result["started"], [])
-        await gate_entered.wait()  # the loop is suspended mid-spawn
+        await gate_entered.wait()
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["state"], "stopping")
         self.assertEqual(stopped["cancelled"], [])
-        spawn_gate.set()  # the admission returns a child into a stopping run
+        spawn_gate.set()
         run = self.executor._runs[result["run_id"]]
         await run.task
         status = await rlm_module.rlm.factory.status(result["run_id"])
@@ -3692,25 +3154,21 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.store_factory({"nodes": [{"id": "a", "subagent": "worker"}]})
         result = await self.start()
         self.assertEqual(result["started"], [])
-        await self.sleeps.entered.wait()  # the loop waits out the backoff slice
+        await self.sleeps.entered.wait()
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["cancelled"], ["a"])
-        self.sleeps.release.set()  # the backoff wakes into a stopped run
+        self.sleeps.release.set()
         run = self.executor._runs[result["run_id"]]
         await run.task
         status = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(status["state"], "stopped")
         self.assertEqual(self.node_status(status, "a")["instances"][0]["status"], "cancelled")
-        # the retry never happened: two admissions, both before the stop
         self.assertEqual(len(self.host.spawn_calls("a")), 2)
-        self.assertEqual(self.host.deleted_targets(), [])  # no child existed
+        self.assertEqual(self.host.deleted_targets(), [])
         self.assertEqual(status["usage"]["spawns"], 0)
 
     @async_test
     async def test_stop_cancels_an_in_flight_earlier_entry_of_a_reentered_state(self) -> None:
-        # x re-enters (max_entries 2): entry 1 settles while entry 0 is still
-        # running, so the state's latest entry reads done. stop() must still
-        # report and cancel the in-flight entry 0, not read the state as done.
         self.host.child_outcomes["child-3"] = {"status": "running"}
         self.host.child_outcomes["child-4"] = {"status": "done", "answer": "x-two"}
         self.store_machine(
@@ -3727,10 +3185,9 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         self.assertEqual(result["started"], ["a", "b"])
         run = self.executor._runs[result["run_id"]]
-        # entry 1 settles while entry 0's child stays running forever
         await self.wait_until(lambda: any(entry.status == "done" for entry in run.states["x"].entries))
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
-        self.assertEqual(stopped["cancelled"], ["x"])  # not []: entry 0 is in flight
+        self.assertEqual(stopped["cancelled"], ["x"])
         status = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(status["state"], "stopped")
         node = self.node_status(status, "x")
@@ -3740,11 +3197,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_concurrent_stop_during_fail_fast_deletes_each_child_once(self) -> None:
-        # Regression (bot review): fail_fast's cancellation cascade runs while
-        # the run is still "running", so a concurrent stop() started its own
-        # pass mid-cascade and issued a duplicate delete_subagent for a child
-        # the first pass already owned. The pass CLAIMS each instance before
-        # its await, so every child is deleted exactly once.
         self.host.outcomes["a"] = {"status": "error", "error": "boom"}
         delete_gate = self.host.gate("rlm.delete_subagent", 1)
         delete_entered = self.host.gate_entered("rlm.delete_subagent", 1)
@@ -3759,23 +3211,14 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        # a settles error -> fail_fast cancels b; the first delete is gated.
         await delete_entered.wait()
-        # stop() lands while the run is still "running" (fail_fast sets
-        # "failed" only after its cascade): its pass must skip b (claimed)
-        # and cancel c itself.
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["state"], "stopping")
         delete_gate.set()
-        # The gated delete resumes after the stop pass: the fail_fast
-        # cascade finishes inside the control-loop task, so the task-done
-        # barrier waits for BOTH deletions deterministically (an assert on
-        # the delete list alone could race the released call).
         run = self.executor._runs[result["run_id"]]
         await self.wait_until(lambda: run.task.done())
         final = await rlm_module.rlm.factory.status(result["run_id"])
         self.assertEqual(final["state"], "stopped")
-        # every child deleted exactly once, in one pass each
         self.assertEqual(sorted(self.host.deleted_targets()), ["child-2", "child-3"])
         self.assertEqual(
             len([event for event in self.all_events_of(result, "cancel_failed")]), 0
@@ -3808,20 +3251,13 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_rate_limit_at_admission_defers_to_backoff(self) -> None:
-        # First two admissions for a fail with a 429: one at run() admission
-        # (deferred, no sleep in the calling turn), one inside the loop
-        # (records the backoff deadline), then the loop waits out the
-        # deadline in bounded slices and the retry succeeds.
         self.host.rate_limit_first["a"] = 2
         self.store_factory({"nodes": [{"id": "a", "subagent": "worker"}]})
         result = await self.start()
         self.assertEqual(result["started"], [])
-        # run() itself never slept: the deferral is nonblocking.
         self.assertEqual(self.sleeps.sleeps, [])
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
-        # three host admissions in total: one deferred at run(), then one
-        # rate-limited retry inside the loop's backoff, then success
         self.assertEqual(len(self.host.spawn_calls("a")), 3)
         self.assertEqual(self.node_status(status, "a")["attempts"], 3)
         self.assertEqual(self.sleeps.sleeps, [1.0])
@@ -3840,32 +3276,18 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         status = await self.settle(result)
-        # BACKOFF_MAX_ATTEMPTS consecutive rate-limited admissions fail the
-        # node through its failure_policy.
         self.assertEqual(BACKOFF_MAX_ATTEMPTS, 5)
         self.assertEqual(len(self.host.spawn_calls("b")), 5)
         b = self.node_status(status, "b")
         self.assertEqual(b["status"], "error")
         self.assertIn("spawn admission failed", b["error"])
         self.assertEqual(status["state"], "failed")
-        # The backoff waits out its deadlines in bounded slices (each capped
-        # at the collect poll timeout), never one blocking sleep per delay:
-        # the sole control lane stays free for collection while admission
-        # backs off.
         self.assertTrue(self.sleeps.sleeps)
         self.assertTrue(all(delay <= POLL_TIMEOUT_MS / 1000 for delay in self.sleeps.sleeps))
-        self.assertEqual(sum(self.sleeps.sleeps), 1.0 + 2.0 + 4.0 + 8.0)  # 1,2,4,8s delays
-        # (Children keep being collected during a backoff when some are
-        # running -- test_backoff_keeps_collecting_running_children proves
-        # that property; here b backs off with nothing in flight.)
+        self.assertEqual(sum(self.sleeps.sleeps), 1.0 + 2.0 + 4.0 + 8.0)
 
     @async_test
     async def test_backoff_keeps_collecting_running_children(self) -> None:
-        # Review finding: a blocking backoff (one long sleep per retry)
-        # starves collection for the whole delay, so a sibling that
-        # completes during the backoff is observed late and can be
-        # misclassified against its own budget. The loop must keep polling
-        # children while admission waits out its deadline.
         self.host.outcomes["a"] = {"status": "running"}
         self.host.rate_limit_first["b"] = 3
         self.store_factory(
@@ -3879,24 +3301,18 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        self.assertEqual(result["started"], ["a"])  # b deferred at admission
-        # b's loop retry records the first backoff deadline.
+        self.assertEqual(result["started"], ["a"])
         await self.wait_until(lambda: any(e["kind"] == "spawn_backoff" for e in run.events))
         collects_at_backoff = self.host.collects
-        # a completes while b is still backed off (its 1s+2s+4s delays are
-        # waited out in slices, with collects between them).
         self.host.outcomes["a"] = {"status": "done", "answer": "late-but-collected"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
         self.assertEqual(self.node_status(status, "a")["status"], "done")
         self.assertEqual(self.node_status(status, "b")["status"], "done")
-        # a settled during the backoff window: collects continued past the
-        # deadline the loop was waiting out.
         self.assertGreater(self.host.collects, collects_at_backoff)
         settled = [e for e in self.all_events_of(result, "settled") if e.get("node") == "a" and e.get("status") == "done"]
         self.assertEqual(len(settled), 1)
 
-    # -- scale -----------------------------------------------------------------------------
 
     @async_test
     async def test_scale_chain_100_completes(self) -> None:
@@ -3928,7 +3344,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertTrue(all(entry["status"] == "done" for entry in status["nodes"]))
         self.assertLess(elapsed, 10.0)
 
-    # -- status, ledger, notices ----------------------------------------------------------
 
     @async_test
     async def test_status_marks_events_delivered_and_unknown_run_raises(self) -> None:
@@ -3936,23 +3351,16 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
         await self.wait_until(lambda: run.state != "running")
-        # Before any status() read: answers are arrived, the milestone is shown.
         stages = {event["kind"]: event["stage"] for event in run.events}
         self.assertEqual(stages["answer_captured"], "arrived")
         self.assertEqual(stages["milestone"], "shown")
         status = await rlm_module.rlm.factory.status(result["run_id"])
-        # Reading the ledger marks the unseen events delivered; the milestone
-        # keeps "shown" because its notice already reached the parent, so the
-        # stage taxonomy stays observable through status().
         after = {event["kind"]: event["stage"] for event in run.events}
         self.assertEqual(after["milestone"], "shown")
         self.assertEqual(after["answer_captured"], "delivered")
-        self.assertEqual(status["events"][-1]["stage"], "shown")  # the milestone
-        # EVENT_WINDOW: a state-machine run's ledger grows fast (the
-        # pr-manager happy path is ~43 events before any retry).
+        self.assertEqual(status["events"][-1]["stage"], "shown")
         self.assertEqual(EVENT_WINDOW, 200)
         self.assertLessEqual(len(status["events"]), EVENT_WINDOW)
-        # exactly one notice for the one milestone
         self.assertEqual(self.host.notice_kinds(), ["finished"])
         for call in ("status", "stop", "resume"):
             with self.assertRaisesRegex(ValueError, "unknown factory run"):
@@ -3960,10 +3368,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_milestone_notices_carry_validated_payloads(self) -> None:
-        # The TS-era host handler validated the payload; the kernel-side
-        # contract it validated is pinned here: run-level milestones send
-        # {run_id, kind, detail} (no node), node-level ones add "node", and
-        # every notice goes through one "factory.progress" host request.
         self.host.child_outcomes["child-1"] = {"status": "error", "error": "boom"}
         self.store_factory(
             {
@@ -3986,19 +3390,16 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(paused_notice["run_id"], result["run_id"])
         self.assertIn("state a failed", paused_notice["detail"])
         self.assertIn("resume", paused_notice["detail"])
-        self.assertEqual(paused_notice.get("node"), "a")  # node-level milestone
+        self.assertEqual(paused_notice.get("node"), "a")
         self.assertEqual(finished_notice["kind"], "finished")
         self.assertEqual(finished_notice["run_id"], result["run_id"])
-        self.assertIsNone(finished_notice.get("node"))  # run-level milestone
+        self.assertIsNone(finished_notice.get("node"))
         self.assertEqual(set(paused_notice.keys()), {"run_id", "kind", "detail", "node"})
         self.assertEqual(set(finished_notice.keys()), {"run_id", "kind", "detail"})
-        # one host request per notice, typed factory.progress
         self.assertEqual(len(self.host.calls_of("factory.progress")), 2)
 
     @async_test
     async def test_dead_bridge_keeps_the_milestone_in_the_ledger(self) -> None:
-        # A dead bridge cannot be told: the milestone stays in the ledger
-        # (stage "recorded") and status() still surfaces it to the parent.
         failing = DeadNoticeHost(clock=self.clock)
         patcher = patch.object(rlm_module, "host_request", failing)
         patcher.start()
@@ -4014,36 +3415,28 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        # a fails: escalate pauses the run while the bridge is dead, so the
-        # milestone lands in the ledger without ever being shown.
         await self.wait_until(lambda: run.state == "paused")
         await self.wait_until(lambda: any(event["kind"] == "milestone" for event in run.events))
         raw = [event for event in run.events if event["kind"] == "milestone"]
         self.assertEqual(len(raw), 1)
-        self.assertEqual(raw[0]["stage"], "recorded")  # never shown: bridge dead
+        self.assertEqual(raw[0]["stage"], "recorded")
         self.assertIn("state a failed", raw[0]["detail"])
-        # status() still surfaces the milestone to the parent: the read marks
-        # the unread ("recorded") event delivered, like any other ledger read.
         paused = await self.settle(result)
         self.assertEqual(paused["state"], "paused")
         milestones = [event for event in paused["events"] if event["kind"] == "milestone"]
         self.assertEqual(len(milestones), 1)
         self.assertEqual(milestones[0]["milestone"], "paused")
-        self.assertEqual(milestones[0]["stage"], "delivered")  # read via status()
+        self.assertEqual(milestones[0]["stage"], "delivered")
         self.assertIn("state a failed", milestones[0]["detail"])
-        # the run is not wedged: resume still works end to end.
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
         self.assertEqual(self.node_status(final, "b")["status"], "done")
 
 
-    # -- machine form: transitions, guards, re-entry, residents ---------------------
 
     @async_test
     async def test_machine_three_round_review_loop(self) -> None:
-        # review verdict approved=false twice, then true: the guarded switch
-        # alternates reviewing/fixing until approved, then quiesces as done.
         self.host.child_outcomes["child-1"] = {"status": "done", "answer": "DRAFT-1"}
         self.host.child_outcomes["child-2"] = {
             "status": "done",
@@ -4104,7 +3497,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(len(self.host.spawn_calls("reviewing")), 3)
         self.assertEqual(len(self.host.spawn_calls("fixing")), 2)
         self.assertEqual(status["usage"]["transitions_fired"], 5)
-        # the final approved verdict never fires the guarded transition
         fired = self.all_events_of(result, "transition_fired")
         self.assertEqual(len(fired), 5)
         self.assertEqual(self.all_events_of(result, "transition_blocked"), [])
@@ -4141,14 +3533,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         right = self.state_report(status, "right")
         self.assertEqual(left["status"], "done")
         self.assertEqual(left["entries_used"], 1)
-        # the exclusive guard never entered "right": quiescence ignores it
         self.assertEqual(right["entries_used"], 0)
         self.assertEqual(right["status"], "pending")
         self.assertEqual(self.host.spawn_calls("right"), [])
         self.assertEqual(status["usage"]["transitions_fired"], 1)
-        # The fired event and the last_fired edge carry the guard that
-        # fired: two guarded transitions may share one from+to pair, so
-        # the guard is the identity the diagram's fired marking reads.
         fired = self.all_events_of(result, "transition_fired")
         self.assertEqual(len(fired), 1)
         self.assertEqual(
@@ -4205,8 +3593,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         status = await self.settle(result)
-        # once settles once: sink is entered (one fire), the duplicate edge and
-        # the self-loop are blocked by max_entries, and the run quiesces done.
         self.assertEqual(status["state"], "done")
         once = self.state_report(status, "once")
         self.assertEqual(once["entries_used"], 1)
@@ -4274,10 +3660,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         paused = await self.settle(result)
-        # a->b fired (cap 1); b's settle pauses the run before b->c
         self.assertEqual(paused["state"], "paused")
-        # the max_transitions pause uses its OWN milestone kind, distinct from
-        # the run-budget pause's budget_exceeded (no kind collision)
         self.assertIn("max_transitions_exceeded", self.host.notice_kinds())
         self.assertNotIn("budget_exceeded", self.host.notice_kinds())
         self.assertEqual(paused["usage"]["transitions_fired"], 1)
@@ -4286,16 +3669,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
         resumed = await rlm_module.rlm.factory.resume(result["run_id"])
         self.assertEqual(resumed["state"], "running")
         final = await self.settle(result)
-        # resume is the explicit operator override: the remaining transition fires
         self.assertEqual(final["state"], "done")
         self.assertEqual(final["usage"]["transitions_fired"], 2)
         self.assertEqual(self.state_report(final, "c")["status"], "done")
 
     @async_test
     async def test_machine_max_transitions_pause_mid_settle_does_not_refire_on_resume(self) -> None:
-        # Regression (review finding): cap=1 with a fan-out settle
-        # [a->b, a->c]. The pause lands AFTER a->b fired; resume must
-        # continue with a->c only — a->b must never fire twice.
         self.store_machine(
             {
                 "run": {"max_transitions": 1, "failure_policy": "continue"},
@@ -4314,13 +3693,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
         paused = await self.settle(result)
         self.assertEqual(paused["state"], "paused")
         self.assertIn("max_transitions_exceeded", self.host.notice_kinds())
-        # a->b fired before the pause; a->c is the paused transition
         self.assertEqual(self.state_report(paused, "b")["entries_used"], 1)
         self.assertEqual(self.state_report(paused, "c")["entries_used"], 0)
         self.assertEqual(paused["usage"]["transitions_fired"], 1)
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
-        # exactly one entry of each target: the pre-pause fire is not repeated
         self.assertEqual(final["state"], "done")
         self.assertEqual(self.state_report(final, "b")["entries_used"], 1)
         self.assertEqual(self.state_report(final, "c")["entries_used"], 1)
@@ -4329,10 +3706,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_join_paused_at_max_transitions_fires_after_resume(self) -> None:
-        # Regression (bot review): a join transition that reaches the
-        # max_transitions boundary was marked fired BEFORE the pause, so
-        # the resume skipped it forever and the join target never entered.
-        # The provisional mark must be cleared when the settle is re-queued.
         self.store_machine(
             {
                 "run": {"max_transitions": 1, "failure_policy": "continue"},
@@ -4351,12 +3724,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         paused = await self.settle(result)
         self.assertEqual(paused["state"], "paused")
         self.assertIn("max_transitions_exceeded", self.host.notice_kinds())
-        # a->c fired before the pause; the join is the paused transition
         self.assertEqual(self.state_report(paused, "c")["entries_used"], 1)
         self.assertEqual(paused["usage"]["transitions_fired"], 1)
         await rlm_module.rlm.factory.resume(result["run_id"])
         final = await self.settle(result)
-        # the join fired after the resume: c has TWO entries, never one
         self.assertEqual(final["state"], "done")
         self.assertEqual(self.state_report(final, "c")["entries_used"], 2)
         joins = [e for e in self.all_events_of(result, "transition_fired") if e.get("from") == ["a", "b"]]
@@ -4366,8 +3737,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_guards_compare_json_strictly(self) -> None:
-        # eq: a bool never equals a number (true != 1) and a number never
-        # equals a string; numbers compare numerically (1 == 1.0).
         self.host.outcomes["pick"] = {
             "status": "done",
             "answer": '```json\n{"pick": {"approved": true}}\n```',
@@ -4417,7 +3786,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "done")
         self.assertEqual(self.state_report(status, "floats")["status"], "done")
 
-        # ne is the strict complement: true != 1 fires.
         self.host.outcomes["flag"] = {
             "status": "done",
             "answer": '```json\n{"flag": {"on": true}}\n```',
@@ -4441,44 +3809,29 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(self.state_report(status, "notone")["status"], "done")
 
     def test_json_output_binds_from_the_fence_that_carries_the_port(self) -> None:
-        # several fences: the port rides whichever block carries it, so a
-        # verdict fence followed by a summary fence still binds the port
         two_fences = '```json\n{"o": 1}\n```\n\n```json\n{"summary": "s"}\n```'
         self.assertEqual(_parse_json_output(two_fences, "o"), (1, None))
         self.assertEqual(_parse_json_output(two_fences, "summary"), ("s", None))
-        # a port in several fences binds from the trailing block
         both = '```json\n{"o": "first"}\n```\n\n```json\n{"o": "last"}\n```'
         self.assertEqual(_parse_json_output(both, "o"), ("last", None))
-        # no fence carries the port: fall back to the whole answer, then fail
         self.assertEqual(_parse_json_output('{"o": 2}', "o"), (2, None))
         value, error = _parse_json_output(two_fences, "missing")
         self.assertIsNone(value)
         self.assertIn("no JSON object containing output 'missing'", error)
 
     def test_json_output_binds_from_terminal_bare_and_dirty_tails(self) -> None:
-        # the settle shapes the strict fence rejected, every one binding the
-        # same declared port with the same output-name requirement: a JSON
-        # tail emitted as plain text after prose (the validate-class parser
-        # pause), a fence that lost its closing markers, and benign
-        # punctuation residue around the emit
         plain_tail = 'Gate ran clean on the worktree.\n\n{"verdict": "pass", "head": "abc"}'
         self.assertEqual(_parse_json_output(plain_tail, "verdict"), ("pass", None))
         unclosed = '```json\n{"verdict": "pass"}'
         self.assertEqual(_parse_json_output(unclosed, "verdict"), ("pass", None))
         dirty = '---\n{"verdict": "pass"}\n``` --'
         self.assertEqual(_parse_json_output(dirty, "verdict"), ("pass", None))
-        # braces inside string literals never break the balanced scan
         braces = 'note: {"verdict": "pass", "detail": "quoted } and { inside"}'
         self.assertEqual(_parse_json_output(braces, "verdict"), ("pass", None))
-        # a fence still wins over the bare tail (the authored contract), and
-        # the terminal emit is the LAST object when several are bare
         fenced_then_bare = '```json\n{"verdict": "fenced"}\n```\n\n{"verdict": "bare"}'
         self.assertEqual(_parse_json_output(fenced_then_bare, "verdict"), ("fenced", None))
         two_bare = '{"verdict": "stale"}\n.\n{"verdict": "last"}'
         self.assertEqual(_parse_json_output(two_bare, "verdict"), ("last", None))
-        # an object that trailing prose follows is not terminal and does not
-        # bind; a terminal object without the declared port fails; no JSON
-        # anywhere keeps the same failure sentence
         not_terminal = '{"verdict": "pass"}\n\nAll checks green, done.'
         value, error = _parse_json_output(not_terminal, "verdict")
         self.assertIsNone(value)
@@ -4495,24 +3848,16 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
 
     def test_terminal_object_survives_prose_delimiters(self) -> None:
-        # Macroscope + Bugbot (PR #3906): the scan applied JSON quote and
-        # brace rules from the start of the answer, so prose that left a
-        # quote or a brace open nested or hid a valid tail object; syntax
-        # tracks within candidate objects only, so a settle that mentions a
-        # block or leaves a quote open still binds
         stray_quote = 'The gate said "all green, and\n\n{"verdict": "pass"}'
         self.assertEqual(_parse_json_output(stray_quote, "verdict"), ("pass", None))
         stray_brace = 'here is the { stray brace in prose\n\n{"verdict": "pass"}'
         self.assertEqual(_parse_json_output(stray_brace, "verdict"), ("pass", None))
         between = '{"verdict": "stale"} and "so on\n\n{"verdict": "last"}'
         self.assertEqual(_parse_json_output(between, "verdict"), ("last", None))
-        # a truncated emit owns the tail: an unterminated object never
-        # binds its nested spans, and the same failure sentence reads
         truncated = '{"outer": {"verdict": "x"}'
         value, error = _parse_json_output(truncated, "verdict")
         self.assertIsNone(value)
         self.assertIn("no JSON object containing output 'verdict'", error)
-        # prose delimiters change nothing for the non-terminal contract
         not_terminal = '{"verdict": "pass"}\nAll checks green, "done."'
         value, error = _parse_json_output(not_terminal, "verdict")
         self.assertIsNone(value)
@@ -4521,33 +3866,24 @@ class FactoryExecutorTest(_ExecutorTestCase):
     def test_guard_primitives_json_strict_and_defensive(self) -> None:
         outputs = {"verdict": {"approved": True, "count": 1.0, "tags": ["a"]}}
         when = lambda **kw: {"output": "verdict", **kw}  # noqa: E731
-        # bool vs number never equal, either way
         self.assertFalse(_guard_passes(when(path="approved", op="eq", value=1), outputs))
         self.assertFalse(_guard_passes(when(path="approved", op="eq", value=0), outputs))
         self.assertTrue(_guard_passes(when(path="approved", op="ne", value=1), outputs))
-        # numbers compare numerically
         self.assertTrue(_guard_passes(when(path="count", op="eq", value=1), outputs))
         self.assertTrue(_guard_passes(when(path="count", op="lte", value=1.5), outputs))
-        # contains works on lists; an empty needle is defensively False
         self.assertTrue(_guard_passes(when(path="tags", op="contains", value=["a"]), outputs))
         self.assertFalse(_guard_passes(when(path="tags", op="contains", value=[]), outputs))
-        # a missing port fails every op except exists (explicitly false)
         self.assertFalse(_guard_passes(when(path="gone", op="ne", value=1), outputs))
         self.assertFalse(_guard_passes(when(path="gone", op="exists"), outputs))
         self.assertTrue(_guard_passes(when(path="approved", op="exists"), outputs))
-        # large JSON integers compare exactly: no lossy float conversion
-        # (9007199254740993 and 9007199254740992 are distinct under eq/ne)
         big = {"verdict": {"n": 9007199254740993}}
         self.assertTrue(_guard_passes(when(path="n", op="eq", value=9007199254740993), big))
         self.assertFalse(_guard_passes(when(path="n", op="eq", value=9007199254740992), big))
         self.assertTrue(_guard_passes(when(path="n", op="ne", value=9007199254740992), big))
-        # numeric cross-type equality stays exact too
         self.assertTrue(_guard_passes(when(path="count", op="eq", value=1.0), outputs))
 
     @async_test
     async def test_machine_stall_fails_with_the_pending_entry_reason(self) -> None:
-        # An entry whose input source is never entered cannot bind: the loop
-        # must end the run failed naming the stuck state, not hang or misreport.
         self.store_machine(
             {
                 "run": {"failure_policy": "continue"},
@@ -4572,9 +3908,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_optional_input_binds_null_then_the_real_settle(self) -> None:
-        # The closed review/fix loop shape: reviewing's fix-report input is
-        # optional, so its first entry binds the null sentinel before the
-        # fixer ever runs; the re-entry re-binds the real fix report.
         self.host.child_outcomes["child-1"] = {"status": "done", "answer": "GO"}
         self.host.child_outcomes["child-2"] = {
             "status": "done",
@@ -4623,10 +3956,8 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "done")
         rev_prompts = [call["prompt"] for call in self.host.spawn_calls("rev")]
         self.assertEqual(len(rev_prompts), 2)
-        # round 1: the fixer never settled, so the optional input bound null
         self.assertIn("null", rev_prompts[0])
         self.assertNotIn("AUDIT-A1", rev_prompts[0])
-        # round 2: the re-entry re-bound the fixer's captured fix report
         self.assertIn("AUDIT-A1", rev_prompts[1])
         rev = self.state_report(status, "rev")
         self.assertEqual(rev["entries_used"], 2)
@@ -4635,9 +3966,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_loop_back_into_entry_state_binds_null_then_the_real_settle(self) -> None:
-        # investigate -> check -> investigate: the entry state's optional
-        # input binds null on admission and the checker's objections on the
-        # loop-back entry.
         self.host.child_outcomes["child-1"] = {"status": "done", "answer": "FINDINGS-1"}
         self.host.child_outcomes["child-2"] = {
             "status": "done",
@@ -4689,12 +4017,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_optional_foreach_over_expands_empty_then_the_real_settle(self) -> None:
-        # Review finding (PR #3199): marking the foreach.over input
-        # optional used to hit "foreach entry did not resolve its over
-        # input" -- a hard failure where the required form only waits. The
-        # optional over input now expands to zero items when its source
-        # never settled (the same done-with-no-instances path as a settled
-        # empty list), and the re-entry binds the real list.
         self.host.outcomes["src"] = {
             "status": "done",
             "answer": '```json\n{"items": ["a", "b", "c"]}\n```',
@@ -4728,8 +4050,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
-        # round 1: src never settled, so the optional over input expanded to
-        # zero items -- the entry settled done with NO spawn and NO error.
         fan = self.state_report(status, "fan")
         self.assertEqual(fan["entries_used"], 2)
         self.assertEqual([entry["status"] for entry in fan["entries"]], ["done", "done"])
@@ -4742,9 +4062,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
             ],
             ["foreach expanded to zero items; nothing to run"],
         )
-        # round 2: the re-entry bound the real list and ran one instance
-        # per item (the fan->src transition after it is blocked by
-        # src's max_entries).
         self.assertEqual(
             [call["prompt"] for call in self.host.spawn_calls("fan")],
             ["Process item a.", "Process item b.", "Process item c."],
@@ -4754,14 +4071,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_optional_input_over_an_errored_source_binds_the_null_sentinel(self) -> None:
-        # Review finding (PR #3199): an optional input bound the null
-        # sentinel only while its source had NO settle. Once the source
-        # settled with an error, _prepare_entry still failed the dependent
-        # entry ("... unavailable (latest settle status 'error')"), so one
-        # failed fixer iteration killed the review/fix loop that the
-        # optional input exists to enable. An errored settle is not a
-        # value: the optional input binds the sentinel exactly like the
-        # never-settled case and the dependent re-enters.
         self.host.child_outcomes["child-1"] = {"status": "done", "answer": "GO"}
         self.host.child_outcomes["child-2"] = {
             "status": "done",
@@ -4804,9 +4113,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         status = await self.settle(result)
-        # The fixer failed, so the continue-policy run still reports
-        # failed -- but the reviewer RE-ENTERED and completed instead of
-        # dying at input binding over the errored source.
         self.assertEqual(status["state"], "failed")
         rev = self.state_report(status, "rev")
         self.assertEqual(rev["entries_used"], 2)
@@ -4815,8 +4121,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         fixer = self.state_report(status, "fixer")
         self.assertEqual(fixer["entries_used"], 1)
         self.assertEqual(fixer["error"], "fixer exploded")
-        # Round 1 bound the sentinel (the fixer had not settled); round 2
-        # bound the sentinel AGAIN over the errored settle.
         rev_prompts = [call["prompt"] for call in self.host.spawn_calls("rev")]
         self.assertEqual(len(rev_prompts), 2)
         self.assertIn("- fix: null", rev_prompts[0])
@@ -4825,10 +4129,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_optional_foreach_over_an_errored_source_expands_empty(self) -> None:
-        # The errored-settle sentinel carries to the optional foreach.over
-        # input: an errored source expands to zero items, the same
-        # done-with-no-instances path as the never-settled optional over --
-        # the entry proceeds instead of failing at binding.
         self.host.outcomes["src"] = {"status": "error", "error": "src exploded"}
         self.store_machine(
             {
@@ -4859,9 +4159,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
-        # Round 1: src never settled -> empty expansion. Round 2: src
-        # settled with an ERROR -> empty expansion again, never a spawn
-        # and never a binding failure on the fan entries.
         fan = self.state_report(status, "fan")
         self.assertEqual(fan["entries_used"], 2)
         self.assertEqual([entry["status"] for entry in fan["entries"]], ["done", "done"])
@@ -4884,12 +4181,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_optional_input_waits_for_a_live_upstream_before_spawning(self) -> None:
-        # M3: an optional input over ANOTHER state that is still running
-        # must not bind its null sentinel yet — the sentinel spawned the
-        # dependent while its upstream was in flight (the children exited
-        # "waiting" and the state bookkeeping counted them). The entry
-        # waits for the in-flight source's settle, then binds the real
-        # value; a source with no live entry keeps the loop-form sentinel.
         self.host.outcomes["impl"] = {"status": "running"}
         self.host.outcomes["validate"] = {"status": "done", "answer": "VALIDATED"}
         self.store_machine(
@@ -4917,12 +4208,9 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        # impl is admitted and still running; the loop must prepare nothing.
         await self.wait_until(lambda: len(self.host.spawn_calls("impl")) == 1)
         await self.wait_until(lambda: self.host.collects >= 3)
         self.assertEqual(self.host.spawn_calls("validate"), [])
-        # The upstream settles with a real value; validate spawns with it
-        # bound, never the null sentinel.
         self.host.outcomes["impl"] = {"status": "done", "answer": "WTREE-A1"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
@@ -4933,11 +4221,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_capture_retry_rebinds_a_settle_that_raced_the_answer_capture(self) -> None:
-        # M2: the host can settle a child with no captured answer yet (the
-        # capture recovers on a later refresh). The settle-capture retry
-        # re-collects the settled child once and re-runs the capture, so
-        # the declared output binds instead of leaving the settle empty
-        # and failing the downstream bind.
         self.host = LateAnswerHost(clock=self.clock, late_children={"child-2"})
         repatch = patch.object(rlm_module, "host_request", self.host)
         repatch.start()
@@ -4972,8 +4255,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
-        # The first collect of the build child settled it with no answer;
-        # the capture retry re-collected and the port bound.
         self.assertEqual(self.host.collects_of.get("child-2"), 1)
         self.assertEqual(
             [call["prompt"] for call in self.host.spawn_calls("use")],
@@ -5065,12 +4346,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_child_exit_captures_a_provisional_answer_and_marks_needs_verify(self) -> None:
-        # M4: a child that dies without reporting is distinguishable from
-        # completed work. The exit envelope's last assistant text is
-        # captured as a PROVISIONAL answer, the state's entry row reports
-        # needs_verify with that answer, and status() carries the
-        # root-visible needs_verify signal — the exit never silently
-        # counts as settled work.
         self.host.child_outcomes["child-1"] = {
             "status": "error",
             "error": "worker exited mid-flight",
@@ -5099,21 +4374,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
             [event["node"] for event in self.all_events_of(result, "needs_verify")],
             ["work"],
         )
-        # The exit is not silently counted as a settled answer: the usage
-        # stays a plain error settle and no answer_captured row lands.
         self.assertEqual(self.all_events_of(result, "answer_captured"), [])
         self.assertEqual(status["usage"]["settled"], 1)
 
     @async_test
     async def test_late_sibling_exit_after_terminal_entry_still_marks_needs_verify(self) -> None:
-        # Review finding (Macroscope): a foreach sibling exiting with a
-        # provisional answer AFTER its entry already went terminal (a
-        # sibling failed it first) hit _apply_entry_failure_policy's
-        # terminal guard before the needs_verify mark: the exit capture
-        # kept the answer on the instance, but entry.needs_verify stayed
-        # unset and no needs_verify event fired -- the late exit's work
-        # vanished from every verify surface. The mark now runs before the
-        # terminal guard, independently of the entry's failure policy.
         self.host.outcomes["src"] = {"status": "done", "answer": '{"items": ["a", "b"]}'}
         self.store_factory(
             {
@@ -5132,16 +4397,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
-        # src is child-1; the fan instances are child-2 (i0) and child-3
-        # (i1). i0 fails permanently with no answer: the entry goes error
-        # while i1 is still running.
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom-1"}
         self.host.child_outcomes["child-3"] = {"status": "running"}
         await self.wait_until(
             lambda: any(entry.status == "error" for entry in run.states["fan"].entries)
         )
-        # i1 exits NOW with a provisional answer; the entry is already
-        # terminal, so only a pre-guard verify mark can surface it.
         self.host.child_outcomes["child-3"] = {
             "status": "error",
             "error": "worker exited mid-flight",
@@ -5160,18 +4420,11 @@ class FactoryExecutorTest(_ExecutorTestCase):
             [event["node"] for event in self.all_events_of(result, "needs_verify")],
             ["fan"],
         )
-        # i0 failed with no answer; the entry failed exactly once, so the
-        # needs_verify event stays one-shot and no retry was queued.
         self.assertEqual(len(self.host.spawn_calls("fan")), 2)
         self.assertEqual(self.all_events_of(result, "retry"), [])
 
     @async_test
     async def test_paused_run_status_carries_the_last_error_and_remedy(self) -> None:
-        # M6: a paused run carries the LAST failed admission/bind error and
-        # a one-line remedy in its status payload — no root-side
-        # archaeology over pending-state lists to learn what failed. The
-        # pause here is src's own failed output capture (defect C): the
-        # failure lands at the producer, before the dependent's bind.
         self.host.outcomes["src"] = {"status": "done", "answer": "no json here"}
         self.store_machine(
             {
@@ -5206,11 +4459,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_required_input_over_an_errored_source_fails_the_dependent_entry(self) -> None:
-        # The boundary the authoring reference pins: "their required input
-        # over the failed source then fails the dependent entry". Only the
-        # optional form binds the sentinel; a required input over an
-        # errored source is a hard binding failure (binding failures never
-        # retry), so the dependent fails without ever spawning.
         self.host.outcomes["src"] = {"status": "error", "error": "src exploded"}
         self.store_machine(
             {
@@ -5254,11 +4502,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_optional_input_over_a_settled_source_with_no_captured_value_binds_the_null_sentinel(self) -> None:
-        # Review finding (PR #3199), second no-value condition: the source
-        # settled but captured no value for the declared port (an empty
-        # answer). The optional dependent proceeds on the null sentinel;
-        # only the required dependent over the same valueless settle fails
-        # its entry.
         self.host.outcomes["src"] = {"status": "done", "answer": ""}
         self.store_machine(
             {
@@ -5294,9 +4537,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
-        # the empty answer never captured the text port, so the capture
-        # failure failed the source entry itself (defect C) instead of
-        # settling it valueless
         src = self.state_report(status, "src")
         self.assertEqual([entry["status"] for entry in src["entries"]], ["error"])
         self.assertIn("captured no value", src["entries"][0]["error"])
@@ -5315,11 +4555,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_machine_optional_input_over_a_failed_json_capture_binds_the_null_sentinel(self) -> None:
-        # Review finding (PR #3199), third no-value condition: the source
-        # settled, declared a json port, but its answer never parsed for
-        # that port (a JSON capture failure). The optional dependent
-        # proceeds on the null sentinel; only the required dependent over
-        # the same failed capture fails its entry.
         self.host.outcomes["src"] = {"status": "done", "answer": "no json here"}
         self.store_machine(
             {
@@ -5355,8 +4590,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
-        # the failed json capture failed the source entry itself (defect C),
-        # and its settled answer stays preserved for review
         src = self.state_report(status, "src")
         self.assertEqual([entry["status"] for entry in src["entries"]], ["error"])
         self.assertIn("no JSON object containing output 'data'", src["entries"][0]["error"])
@@ -5389,15 +4622,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
         result = await self.start()
         self.assertEqual(result["started"], ["t", "watcher"])
         status = await self.settle(result)
-        # The task node settled; the run reports done while the resident stays
-        # alive under the supervisor (V1 wake source: its own prompt/tooling).
         self.assertEqual(status["state"], "done")
         self.assertEqual(self.node_status(status, "t")["status"], "done")
         resident = self.node_status(status, "watcher")
         self.assertEqual(resident["status"], "running")
         self.assertEqual(resident["lifecycle"], "resident")
         self.assertIn("finished", self.host.notice_kinds())
-        # stop() tears the resident child down.
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["cancelled"], ["watcher"])
         self.assertEqual(self.host.deleted_targets(), ["child-2"])
@@ -5405,14 +4635,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_resident_queued_instance_is_admitted_before_completion(self) -> None:
-        # Review finding: _run_complete reported quiescence while a resident
-        # running entry still had a PENDING instance (queued behind
-        # max_parallel), so the run finalized and the resident child was
-        # never admitted. A resident entry's pending instances block
-        # completion; its admitted running instances never do.
         self.host.outcomes["go"] = {"status": "running"}
-        # A resident child never settles: it stays alive under the parent
-        # session until stop() tears it down.
         self.host.outcomes["watcher"] = {"status": "running"}
         self.store_machine(
             {
@@ -5425,36 +4648,27 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        self.assertEqual(result["started"], ["go"])  # the resident queues behind the cap
+        self.assertEqual(result["started"], ["go"])
         run = self.executor._runs[result["run_id"]]
         await self.wait_until(lambda: self.host.collects >= 2)
         watcher = run.states["watcher"]
         self.assertEqual(watcher.entries[-1].status, "running")
         self.assertEqual(watcher.entries[-1].instances[-1].status, "pending")
-        # The task settles; the resident instance must be admitted next, and
-        # only then may the run report completion.
         self.host.outcomes["go"] = {"status": "done", "answer": "go-done"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
         resident = self.node_status(status, "watcher")
-        self.assertEqual(resident["status"], "running")  # admitted, still alive
+        self.assertEqual(resident["status"], "running")
         self.assertEqual(status["usage"]["spawns"], 2)
         self.assertEqual(len(self.host.spawn_calls("watcher")), 1)
         self.assertIn("finished", self.host.notice_kinds())
-        # the resident child is torn down by stop()
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["cancelled"], ["watcher"])
         self.assertEqual(self.host.deleted_targets(), ["child-2"])
 
     @async_test
     async def test_resident_saturated_cap_fails_the_run_instead_of_wedging(self) -> None:
-        # Cursor review finding (PR #3199): with every max_parallel slot held
-        # by resident instances, queued work can never be admitted -- a
-        # resident never settles, so no slot ever frees, _run_complete stays
-        # false, and the residents keep children in flight so the no-in-flight
-        # stall detector never fires. The loop would poll forever; it now
-        # fails the run with a deterministic executor error instead.
-        self.host.outcomes["r1"] = {"status": "running"}  # residents never settle
+        self.host.outcomes["r1"] = {"status": "running"}
         self.host.outcomes["r2"] = {"status": "running"}
         self.store_machine(
             {
@@ -5467,8 +4681,8 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        self.assertEqual(result["started"], ["r1"])  # the second resident queues behind the cap
-        status = await self.settle(result)  # never leaves "running" without the fix
+        self.assertEqual(result["started"], ["r1"])
+        status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
         errors = self.events_of(status, "executor_error")
         self.assertEqual(len(errors), 1)
@@ -5478,8 +4692,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
             "queued instances can never be admitted",
         )
         self.assertIn("failed", self.host.notice_kinds())
-        # The queued resident was never admitted; stop() still cancels its
-        # queued entry and tears the admitted child down.
         self.assertEqual(self.host.spawn_calls("r2"), [])
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["cancelled"], ["r1", "r2"])
@@ -5487,15 +4699,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_resident_in_flight_stall_fails_the_run_instead_of_wedging(self) -> None:
-        # Bugbot review finding (PR #3199): the dead-end stall check only ran
-        # with NOTHING in flight, but an admitted resident never settles, so a
-        # pending entry waiting on an input source that never settled kept the
-        # loop polling collect forever (in_flight true, _run_complete false,
-        # _resident_cap_starved false: it sees queued instances, not
-        # unprepared entries). Residents can never unblock a pending entry
-        # (no outputs, no outgoing transitions), so the stall detection must
-        # fire with only resident instances in flight too.
-        self.host.outcomes["watcher"] = {"status": "running"}  # residents never settle
+        self.host.outcomes["watcher"] = {"status": "running"}
         self.store_machine(
             {
                 "run": {"failure_policy": "continue"},
@@ -5510,7 +4714,7 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
         result = await self.start()
         self.assertEqual(result["started"], ["watcher", "a"])
-        status = await self.settle(result)  # never leaves "running" without the fix
+        status = await self.settle(result)
         self.assertEqual(status["state"], "failed")
         self.assertEqual(self.state_report(status, "b")["status"], "pending")
         stall_events = self.events_of(status, "executor_error")
@@ -5518,21 +4722,12 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertIn("pending entry of state 'b'", stall_events[0]["error"])
         self.assertIn("never settled", stall_events[0]["error"])
         self.assertIn("failed", self.host.notice_kinds())
-        # stop() still tears the resident child down and cancels the stuck
-        # entries; the never-entered source state c reads cancelled too.
         stopped = await rlm_module.rlm.factory.stop(result["run_id"])
         self.assertEqual(stopped["cancelled"], ["watcher", "b", "c"])
         self.assertEqual(self.host.deleted_targets(), ["child-1"])
 
     @async_test
     async def test_resume_bumps_the_loop_generation_no_double_admission(self) -> None:
-        # Review finding (resume race): the pause-path control loop can still
-        # be winding down (an in-flight milestone await) when resume() lands.
-        # resume() bumps the loop generation FIRST, so the old loop exits at
-        # its next check instead of continuing as a SECOND concurrent loop.
-        # The admission below is gated mid-spawn so a stale loop that wrongly
-        # continued would re-admit the SAME pending instance (a duplicate
-        # child) while the new loop's admission is still in flight.
         self.host.child_outcomes["child-1"] = {"status": "error", "error": "boom"}
         progress_gate = self.host.gate("factory.progress", 1)
         progress_entered = self.host.gate_entered("factory.progress", 1)
@@ -5545,31 +4740,18 @@ class FactoryExecutorTest(_ExecutorTestCase):
             }
         )
         result = await self.start()
-        # a fails: escalate pauses, and the pause-path loop suspends inside
-        # the gated milestone host request (still winding down).
         await progress_entered.wait()
         run = self.executor._runs[result["run_id"]]
         self.assertEqual(run.state, "paused")
         old_task = run.task
         self.assertIsNotNone(old_task)
         self.assertFalse(old_task.done())
-        # The rate limit hits a's re-admission: resume()'s admission defers
-        # once, and the new loop's retry is the gated mid-spawn.
         self.host.rate_limit_first["a"] = 2
-        # rlm.run call #1 is a's admission at run(); #2 is a's re-admission
-        # at resume() (rate limited, deferred nonblockingly); the gate holds
-        # call #3 -- the NEW loop's retry admission -- mid-spawn.
         spawn_gate = self.host.gate("rlm.run", 3)
-        # resume() bumps the generation, re-admits a's failed entry (the
-        # admission defers, rate limited, nonblocking), and starts the new
-        # loop.
         resumed = await rlm_module.rlm.factory.resume(result["run_id"])
         self.assertEqual(resumed["state"], "running")
         self.assertEqual(resumed["started"], [])
         self.assertIsNot(run.task, old_task)
-        # Releasing the milestone lets the old loop continue: with the
-        # generation bump it must exit without admitting anything (the new
-        # loop owns a's retry, suspended mid-admission at the spawn gate).
         progress_gate.set()
         await old_task
         self.assertTrue(old_task.done())
@@ -5577,10 +4759,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
         final = await self.settle(result)
         self.assertEqual(final["state"], "done")
         self.assertEqual(self.node_status(final, "b")["status"], "done")
-        # a has exactly three admissions: the failed first, the deferred
-        # one at resume() and the new loop's successful retry. A stale
-        # second loop would admit it once more while the gated spawn was
-        # in flight.
         self.assertEqual(len(self.host.spawn_calls("a")), 3)
         self.assertEqual(self.all_events_of(result, "executor_error"), [])
         self.assertEqual(
@@ -5589,10 +4767,6 @@ class FactoryExecutorTest(_ExecutorTestCase):
 
     @async_test
     async def test_long_state_ids_spawn_distinct_sibling_names(self) -> None:
-        # Review finding: truncating the state id to 20 characters made two
-        # states sharing a prefix produce the same sibling name, and the
-        # second admission failed the supervisor's unique-name requirement.
-        # The digest token keeps every admission name unique.
         self.store_machine(
             {
                 "run": {"max_parallel": 8},
@@ -5611,14 +4785,10 @@ class FactoryExecutorTest(_ExecutorTestCase):
         self.assertNotEqual(names[0], names[1])
         self.assertTrue(all(name.startswith("sw-collect-findings-") for name in names))
         self.assertTrue(all(len(name) <= 64 for name in names))
-        # both states ran to completion: neither admission failed
         self.assertEqual(self.node_status(status, "collect-findings-pass-one")["status"], "done")
         self.assertEqual(self.node_status(status, "collect-findings-pass-two")["status"], "done")
 
 
-# ---------------------------------------------------------------------------
-# Python states (a real isolated subprocess per call)
-# ---------------------------------------------------------------------------
 
 _PYTHON_TOOLS = """
 import time
@@ -5707,7 +4877,6 @@ class FactoryPythonStateTest(_ExecutorTestCase):
         status = await self.finish(result)
 
         self.assertEqual(status["state"], "done")
-        # Only the agent state spawned a child.
         self.assertEqual(self.host.calls_of("rlm.run"), self.host.spawn_calls("work"))
         self.assertEqual(len(self.host.spawn_calls("work")), 1)
         self.assertIn('["a", "b"]', self.host.spawn_calls("work")[0]["prompt"])
@@ -5911,7 +5080,6 @@ class FactoryPythonStateTest(_ExecutorTestCase):
             process = self.executor._runs[result["run_id"]].states["slow"].entries[0].instances[0].process
             try:
                 await asyncio.wait_for(collecting.wait(), 1)
-                # Bound failure well below the ordinary 2-second child poll.
                 await asyncio.wait_for(process.proc.wait(), 1)
                 self.assertIsNotNone(process.proc.returncode)
             finally:
@@ -5936,15 +5104,9 @@ class FactoryPythonStateTest(_ExecutorTestCase):
                     await process.stop()
 
 
-# ---------------------------------------------------------------------------
-# Graph and watch (the fused machine view + the bounded wait)
-# ---------------------------------------------------------------------------
 
 
 class FactoryMachineDirectoryTest(_ExecutorTestCase):
-    """Machine directories (machine.toml) run through the factory.compile
-    host request: the Rust loader's spec, with params bound into prompts and
-    python inputs, and python states imported from the directory."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -6000,9 +5162,6 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
             all(call == {"name": "review", "params": {"task": "ship it"}} for call in compile_calls),
             compile_calls,
         )
-        # The python state imported from the directory and received the
-        # params; the prompt rendered both, and no unused param was
-        # appended as an input.
         self.assertEqual(
             [call["prompt"] for call in self.host.spawn_calls("work")],
             ['Do ["ship it", 400] for ship it, at most 400 lines.'],
@@ -6034,9 +5193,6 @@ class FactoryMachineDirectoryTest(_ExecutorTestCase):
 
 
 class FactoryEmitTest(_ExecutorTestCase):
-    """Emit states (a machine directory's compiled states): outputs come
-    from what the child emitted, never from its answer text, and a child
-    that owes an output is steered once in its own session, never replaced."""
 
     EMIT = {
         "outputs": [{"name": "design", "type": "text"}, {"name": "risk", "type": "enum(low, high)"}],
@@ -6069,8 +5225,6 @@ class FactoryEmitTest(_ExecutorTestCase):
                 "transitions": [{"from": "design", "to": "build"}],
             }
         )
-        # The answer carries a JSON block a scraper would bind: emit
-        # states must ignore it.
         self.host.outcomes["design"] = {
             "status": "done",
             "answer": 'Done.\n```json\n{"design": "SCRAPED", "risk": "high"}\n```',
@@ -6278,7 +5432,6 @@ class FactoryEmitTest(_ExecutorTestCase):
         base = {"action": "node", "runId": run_id, "specId": "report"}
         latest = await self.executor.activity(base)
         self.assertEqual(latest["entry"]["index"], 0)
-        # The kernel frame's own "no selector" shape: both keys null.
         framed = await self.executor.activity({**base, "entry": None, "instance": None})
         self.assertEqual(framed["entry"], latest["entry"])
 
@@ -6581,9 +5734,6 @@ class FactoryEmitTest(_ExecutorTestCase):
 
 
 class FactoryKernelRestartTest(_ExecutorTestCase):
-    """A kernel restart must not orphan a run: the registry snapshot
-    rehydrates, the finished child's emitted outputs still route, and the
-    run continues to completion on the new kernel's executor."""
 
     EMIT = {"outputs": [{"name": "design", "type": "text"}], "records": {}}
 
@@ -6595,8 +5745,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         self.host.emitted["design"] = {"design": "the design"}
         self.store_machine(
             {
-                # A generous run budget: the restarted scenario advances the
-                # clock per admission, and the run must still complete.
                 "run": {"budget_ms": 3_600_000},
                 "states": [
                     {
@@ -6614,9 +5762,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
                 "transitions": [{"from": "design", "to": "build"}],
             }
         )
-        # The registry's durable home: the session artifact dir the host
-        # exports. A kernel restart is the executor swap below; the
-        # snapshot on disk is all the new kernel recovers.
         artifact_temp = TemporaryDirectory()
         self.addCleanup(artifact_temp.cleanup)
         self.runs_dir = Path(artifact_temp.name) / "factory-runs"
@@ -6710,11 +5855,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_snapshotted_run_rehydrates_and_the_childs_emit_still_routes(self) -> None:
-        # Advance the clock per admission: the spawn's ledger touch lands
-        # past the persist throttle, so the snapshot itself carries the
-        # running child. Suspend the loop inside its first collect: the
-        # design child is admitted and its emit landed, but the settle
-        # never applied.
         self.host.advance_per_run = 2.0
         gate = self.host.gate("rlm.collect", 1)
         result = await self.start()
@@ -6726,19 +5866,12 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         self.assertIsNotNone(design.child_id)
         self.assertTrue((Path(design.session_dir) / FACTORY_OUTPUTS_FILE).exists())
 
-        # The kernel restart: the old loop task dies with the kernel, a
-        # fresh executor (the new kernel's module state) rehydrates the
-        # registry off the artifact dir, and the namespace routes to it.
         run.task.cancel()
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
         factory_module._DEFAULT_EXECUTOR = restarted
         gate.set()
 
-        # The first status after the restart arms the rehydrated run: the
-        # status answers the run id (never "unknown factory run"), and the
-        # re-armed loop collects the child that stayed alive under the
-        # supervisor, reads its emitted outputs, and the run continues.
         [adopted] = restarted._runs[run_id].states["design"].entries[0].instances
         self.assertEqual(adopted.status, "running")
         self.assertEqual(adopted.child_id, design.child_id)
@@ -6770,8 +5903,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         factory_module._DEFAULT_EXECUTOR = restarted
         gate.set()
 
-        # The journal line rebuilds the entry around its admitted child:
-        # never orphaned, never re-admitted.
         rehydrated = restarted._runs[run_id]
         self.assertEqual(rehydrated.states["design"].entries_used, 1)
         [adopted] = rehydrated.states["design"].entries[0].instances
@@ -6791,9 +5922,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         result = await self.start()
         run_id = result["run_id"]
         await self.host.gate_entered("rlm.collect", 1).wait()
-        # stop() lands and its first child cancellation suspends on the
-        # delete gate; the kernel dies mid-stop. The snapshot must say
-        # "stopping" (the touch persists it), never "running".
         stop_task = asyncio.ensure_future(rlm_module.rlm.factory.stop(run_id))
         run = self.executor._runs[run_id]
         await self.host.gate_entered("rlm.delete_subagent", 1).wait()
@@ -6805,7 +5933,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         factory_module._DEFAULT_EXECUTOR = restarted
         self.assertEqual(restarted._runs[run_id].state, "stopping")
 
-        # The first factory use after the restart completes the stop.
         status = await rlm_module.rlm.factory.status(run_id)
         self.assertEqual(status["state"], "stopped")
         self.assertIn("child-1", self.host.deleted_targets())
@@ -6820,11 +5947,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_re_entered_states_second_entry_keeps_its_own_instance(self) -> None:
-        # The instance index is per-STATE, not per-entry: a cycle's second
-        # entry carries index 1 at list position 0. The journal replay must
-        # locate by index attribute (never pad by position), and the
-        # adopted index must never be reused (the next spawn label would
-        # collide with the still-registered earlier child).
         self.store_machine(
             {
                 "run": {"budget_ms": 3_600_000},
@@ -6840,8 +5962,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         result = await self.start("cycle")
         run_id = result["run_id"]
         await self.host.gate_entered("rlm.collect", 3).wait()
-        # a1 settled, b1 settled, a2 admitted: the third collect is the
-        # restart point, inside the throttle window for a2's admission.
         self.executor._runs[run_id].task.cancel()
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
@@ -6857,8 +5977,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         self.assertGreaterEqual(rehydrated.states["a"].instance_counter, 2)
         await rehydrated.task
         status = await rlm_module.rlm.factory.status(run_id)
-        # The cycle runs to its caps without a duplicate instance, a
-        # reused index, or a refused re-admission.
         self.assertEqual(status["state"], "done")
         self.assertEqual(len(self.host.spawn_calls("a")), 3)
         self.assertEqual(len(self.host.spawn_calls("b")), 2)
@@ -6871,10 +5989,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_foreachs_pending_siblings_survive_the_throttle_window(self) -> None:
-        # The prepare batch (the instances not admitted yet) is memory-only
-        # between snapshots: a restart inside the throttle window must
-        # replay the batch, not silently drop the pending fan items and
-        # complete having run one of four.
         self.store_factory(
             {
                 "run": {"max_parallel": 1},
@@ -6899,8 +6013,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         result = await self.start("fan")
         run_id = result["run_id"]
         await self.host.gate_entered("rlm.collect", 2).wait()
-        # src settled and the fan's first child is admitted; the other
-        # three instances are prepared and pending.
         self.executor._runs[run_id].task.cancel()
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
@@ -6919,8 +6031,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_fired_join_does_not_refire_after_the_restart(self) -> None:
-        # The join's last-fired signature rides the forced settle snapshot;
-        # the rehydrated run must not re-enter the join target.
         self.store_machine(
             {
                 "run": {"budget_ms": 3_600_000},
@@ -6933,14 +6043,10 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
             },
             spec_id="joined",
         )
-        # Both sources settle in ONE collect (the batch the join waits
-        # for), the join fires, c is admitted: the second collect is the
-        # restart point.
         gate = self.host.gate("rlm.collect", 2)
         result = await self.start("joined")
         await self.host.gate_entered("rlm.collect", 2).wait()
         run_id = result["run_id"]
-        # Both sources settled in one batch, the join fired, c is admitted.
         self.executor._runs[run_id].task.cancel()
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
@@ -6957,11 +6063,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_status_lane_rehydrates_through_the_default_executor(self) -> None:
-        # The production seam is default_factory_executor(): a fresh module
-        # state must load the registry itself, not a pre-assigned executor.
-        # The default executor keeps the REAL clock while the run's
-        # started_at came from the frozen one, so the budget must be
-        # generous enough to span both epochs.
         self.store_machine(
             {
                 "run": {"budget_ms": 10_000_000_000},
@@ -7000,8 +6101,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_persist_failure_is_one_ledger_row_and_never_a_wedge(self) -> None:
-        # An unwritable registry dir must not stop the run: one
-        # persist_failed row, the run keeps going and completes.
         blocked = TemporaryDirectory()
         self.addCleanup(blocked.cleanup)
         Path(blocked.name, "occupied").write_text("not a directory", encoding="utf-8")
@@ -7027,7 +6126,7 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
             encoding="utf-8",
         )
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
-        restarted.rehydrate_registry()  # neither file may crash the boot
+        restarted.rehydrate_registry()
         self.assertEqual(restarted._runs, {})
 
     @async_test
@@ -7057,8 +6156,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
             await asyncio.sleep(0)
         process = run.states["call"].entries[0].instances[0].process
         self.addCleanup(process._kill)
-        # The call is mid-flight and durable as running: the snapshot is
-        # the state the restart recovers.
         self.executor._persist_run(run)
         run.task.cancel()
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
@@ -7094,9 +6191,6 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
         loaded = factory_module._run_from_json(json.loads(json.dumps(factory_module._run_json(run))))
         self.assertEqual(loaded.run_id, run.run_id)
         self.assertEqual(loaded.join_fired, run.join_fired)
-        # The keys are the transition's CANONICAL machine position — a
-        # memory-bound id() key would "round-trip" as a dead number no
-        # future evaluation can ever match again.
         self.assertEqual(list(loaded.join_fired), [(0, "c")])
         self.assertEqual(loaded.transitions_fired, run.transitions_fired)
         self.assertEqual(loaded.order, run.order)
@@ -7105,21 +6199,11 @@ class FactoryKernelRestartTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_peek_lane_reads_a_rehydrated_run_without_arming_it(self) -> None:
-        # The all-session overview polls each owner's live runs through the
-        # ``peek`` action: the same compact unscoped graph ``graph``
-        # answers, minus the rehydration re-arm. A display refresh in one
-        # session must never complete another owner's interrupted flows,
-        # so the read leaves the rehydrated queue and the control loop
-        # untouched (the ``graph`` poll's arm is the first-use seam the
-        # owner's own surfaces keep).
         self.host.advance_per_run = 2.0
         gate = self.host.gate("rlm.collect", 1)
         result = await self.start()
         run_id = result["run_id"]
         await self.host.gate_entered("rlm.collect", 1).wait()
-        # While the run executes under its own control loop, the peek row
-        # carries no not-armed marker: only a run still queued for its
-        # re-arm does.
         healthy = await self.executor.activity({"action": "peek"})
         self.assertIsNone(
             healthy["runs"][0].get("armed"),
@@ -7345,7 +6429,6 @@ class FactoryEmitRetryTest(_ExecutorTestCase):
 
 
 class FactoryEmitApiTest(unittest.TestCase):
-    """The child-side API: rlm.factory.emit / rlm.factory.inputs."""
 
     @async_test
     async def test_emit_sends_paths_as_strings_and_names_wrong_fields(self) -> None:
@@ -7452,17 +6535,12 @@ class FactoryLibraryDrillInTest(_ExecutorTestCase):
 
 
 class FactoryGraphWatchTest(_ExecutorTestCase):
-    """The graph snapshot (structure fused with live state), the bounded
-    watch, and the host bridge's out-of-band activity handler. The shared
-    executor setUp isolates the agent dir and writes the enabled setting,
-    so every graph/watch/activity test runs through the live opt-in gate."""
 
     def setUp(self) -> None:
         super().setUp()
         self.harness.create_subagent("Researcher", "Collect the findings.", id="researcher")
         self.harness.create_factory("Factory", "Factory content", id="sw", machine=valid_machine())
 
-    # -- helpers -------------------------------------------------------------
 
     async def settle(self, run_result: dict[str, Any], *, max_polls: int = 50_000) -> dict[str, Any]:
         run_id = run_result["run_id"]
@@ -7473,7 +6551,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             await yield_loop_turn()
         self.fail(f"run {run_id} never left the running state")
 
-    # -- graph: structure fusion ---------------------------------------------
 
     @async_test
     async def test_graph_fuses_structure_and_live_state(self) -> None:
@@ -7481,13 +6558,11 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         run_id = result["run_id"]
         self.clock.advance(12.0)
         graph = await rlm_module.rlm.factory.graph(run_id)
-        # identity + live run state
         self.assertEqual(graph["run_id"], run_id)
         self.assertEqual(graph["spec_id"], "sw")
         self.assertEqual(graph["state"], "running")
         self.assertEqual(graph["elapsed_ms"], 12_000)
         self.assertEqual(graph["budget"], {"limit_ms": 600_000, "consumed_ms": 12_000})
-        # the static structure: states, transitions, order, run block
         machine = graph["machine"]
         self.assertEqual(machine["order"], ["collect", "reviewing", "fixing"])
         collect = next(s for s in machine["states"] if s["id"] == "collect")
@@ -7496,9 +6571,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(machine["run"]["max_parallel"], 4)
         self.assertEqual(machine["run"]["failure_policy"], "continue")
         self.assertEqual(machine["run"]["budget_ms"], 600_000)
-        # the machine block is the validated configuration: the declared
-        # run limits ride it (the fixture declares none, so the canonical
-        # default surfaces).
         self.assertEqual(machine["run"]["max_transitions"], 40)
         self.assertEqual(machine["run"]["max_children"], RUN_MAX_CHILDREN_DEFAULT)
         guarded = next(
@@ -7506,7 +6578,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         )
         self.assertEqual(guarded["from"], "reviewing")
         self.assertEqual(guarded["when"]["output"], "verdict")
-        # the live overlay rides the status() node shape
         self.assertEqual([n["id"] for n in graph["nodes"]], ["collect", "reviewing", "fixing"])
         self.assertIn("collect", graph["active_nodes"])
         self.assertEqual(graph["usage"]["spawns"], len(result["started"]))
@@ -7514,11 +6585,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_graph_machine_carries_the_declared_run_limits(self) -> None:
-        # Macroscope review finding: the machine block omitted the
-        # canonical `run.max_children` — the total-admission limit that
-        # governs execution — so a consumer could not reconstruct the
-        # validated configuration from the graph. The declared value
-        # rides beside max_parallel/max_transitions.
         self.store_machine(
             {
                 "run": {"max_children": 2},
@@ -7539,14 +6605,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_graph_nodes_carry_per_stage_agent_counts(self) -> None:
-        # The factory page reads as a page of machine diagrams with
-        # PER-STAGE AGENT COUNTS (how many agents run at each stage and
-        # how many queue behind them), so the graph reply's node rows
-        # carry the stage occupancy at the seam: ``running`` (admitted
-        # children in flight) and ``queued`` (prepared instances
-        # waiting for a parallel slot). Both keys are single words, so
-        # the activity lane's camelCase conversion carries them
-        # unchanged, and ``status()`` shares the same node shape.
         self.host.outcomes["collect"] = {"status": "running"}
         result = await self.start()
         run_id = result["run_id"]
@@ -7558,13 +6616,10 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(
             nodes["reviewing"]["queued"], 0, "the state waits on its input; nothing is prepared"
         )
-        # The wire lane carries the same counts under the same keys.
         listed = await factory_module.default_factory_executor().activity({"action": "graph"})
         wire_nodes = {node["id"]: node for node in listed["runs"][0]["nodes"]}
         self.assertEqual(wire_nodes["collect"]["running"], 1, "the count rides the wire")
         self.assertEqual(wire_nodes["collect"]["queued"], 0)
-        # A saturated run leaves prepared instances queued: two entry
-        # states under a one-slot cap admit one and queue the other.
         self.harness.create_factory(
             "Saturated",
             "Two entry states under a one-slot cap.",
@@ -7587,7 +6642,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(nodes["a"]["queued"], 0)
         self.assertEqual(nodes["b"]["running"], 0)
         self.assertEqual(nodes["b"]["queued"], 1, "b's prepared instance waits for the slot")
-        # Stopping the run drains every stage: no agent stays at a node.
         await rlm_module.rlm.factory.stop(sat_id)
         graph = await rlm_module.rlm.factory.graph(sat_id)
         nodes = {node["id"]: node for node in graph["nodes"]}
@@ -7597,12 +6651,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_graph_transition_from_lists_are_snapshot_owned(self) -> None:
-        # Regression (bot review): ``graph()`` exposed each transition's
-        # ``from`` list by reference, so a consumer mutating the snapshot's
-        # join row corrupted the active run's machine — an appended source
-        # made the join wait for a state that never settles, so the
-        # transition never fired. The snapshot owns its ``from``, exactly
-        # like the already-copied ``when`` guard.
         self.harness.create_factory(
             "Join",
             "Join content",
@@ -7622,7 +6670,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         graph = await rlm_module.rlm.factory.graph(run_id)
         join = next(t for t in graph["machine"]["transitions"] if t["to"] == "c")
         self.assertEqual(join["from"], ["a", "b"])
-        # A consumer corrupting the snapshot never touches the run.
         join["from"].append("ghost")
         self.assertEqual(
             self.executor._runs[run_id].machine["transitions"][0]["from"], ["a", "b"]
@@ -7639,12 +6686,9 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         run_id = result["run_id"]
         status = await self.settle(result)
         graph = await rlm_module.rlm.factory.graph(run_id)
-        # the fused snapshot reports exactly the status() node reports
         self.assertEqual(graph["nodes"], status["nodes"])
         self.assertEqual(graph["usage"], status["usage"])
         self.assertEqual(graph["state"], status["state"])
-        # ...but graph is a pure read: status() marks recorded events
-        # delivered, and a graph call must not consume that marking.
         self.executor._runs[run_id].events[0]["stage"] = "recorded"
         graph_again = await rlm_module.rlm.factory.graph(run_id)
         self.assertEqual(graph_again["events"][0]["stage"], "recorded")
@@ -7658,22 +6702,11 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         second = await self.start()
         listing = await rlm_module.rlm.factory.graph()
         self.assertEqual([run["run_id"] for run in listing["runs"]], [first["run_id"], second["run_id"]])
-        # the settled run has no active nodes; the fresh one has its entry
-        # state in flight
         self.assertEqual(listing["runs"][0]["active_nodes"], [])
         self.assertIn("collect", listing["runs"][1]["active_nodes"])
 
     @async_test
     async def test_graph_keeps_a_failed_foreach_entrys_stage_active_while_siblings_run(self) -> None:
-        # Macroscope review finding: active_nodes keyed on the aggregate
-        # entry status, so a foreach entry that failed permanently
-        # (failure_policy continue) while sibling instances still run
-        # dropped the stage from the overlay -- the snapshot claimed no
-        # node was active while its own node report carried the in-flight
-        # sibling (the occupancy keys) and the run stayed live to collect
-        # it. Activity rides the INSTANCE layer too, exactly like the
-        # occupancy counts, so a stage with a terminal entry but live
-        # children stays active.
         self.host.outcomes["src"] = {"status": "done", "answer": '{"items": ["a", "b", "c", "d", "e"]}'}
         self.store_machine(
             {
@@ -7698,9 +6731,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         )
         result = await self.start("fan")
         run = self.executor._runs[result["run_id"]]
-        # src is child-1; the two parallel slots admit fan's child-2 (fails
-        # permanently) and child-3 (stays running), leaving three queued
-        # behind the cap.
         self.host.child_outcomes["child-2"] = {"status": "error", "error": "boom"}
         self.host.child_outcomes["child-3"] = {"status": "running"}
         for _ in range(50_000):
@@ -7716,7 +6746,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(fan["queued"], 0)
         self.assertEqual(graph["state"], "running")
         self.assertEqual(graph["usage"]["running"], 1)
-        # the stage with only a terminal entry but live children is active
         self.assertIn("fan", graph["active_nodes"])
 
     @async_test
@@ -7766,19 +6795,15 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         graph = await rlm_module.rlm.factory.graph(run_id)
         fired = {(tuple(e["from"]) if isinstance(e["from"], list) else e["from"], e["to"]) for e in graph["last_fired"]}
         self.assertIn(("collect", "reviewing"), fired)
-        # the window bounds the report at LAST_FIRED_WINDOW edges
         self.assertLessEqual(len(graph["last_fired"]), factory_module.LAST_FIRED_WINDOW)
 
-    # -- watch: bounded change detection --------------------------------------
 
     @async_test
     async def test_watch_returns_the_snapshot_when_nothing_changes(self) -> None:
         result = await self.start()
         run_id = result["run_id"]
-        await self.settle(result)  # the run settles while no watcher waits
+        await self.settle(result)
         watched = await rlm_module.rlm.factory.watch(run_id, 0)
-        # the baseline is captured at watch entry, so an unchanged run
-        # reports changed=False and still returns the full snapshot
         self.assertFalse(watched["changed"])
         self.assertEqual(watched["run_id"], run_id)
         self.assertIn("machine", watched)
@@ -7790,13 +6815,9 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_watch_blocks_until_the_run_changes(self) -> None:
-        # A sleep that really waits (10ms slices, no clock advance): the
-        # watch's re-arm loop yields to the loop, so the stop lands mid-wait
-        # and the waiter resolves before the deadline could matter.
         self.executor._sleep_fn = turn_sleep
         result = await self.start_held_run()
         run_id = result["run_id"]
-        # a real change: stop the running child while the watch waits.
         async def stopper() -> None:
             for _ in range(5):
                 await yield_loop_turn()
@@ -7812,18 +6833,12 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
     async def test_watch_times_out_without_a_change(self) -> None:
         result = await self.start_held_run()
         run_id = result["run_id"]
-        # The injected sleep advances the injected clock, so the bounded
-        # timeout expires on the test lane without a wall-clock wait.
         watched = await rlm_module.rlm.factory.watch(run_id, 0.05)
         self.assertFalse(watched["changed"])
         self.assertEqual(watched["run_id"], run_id)
         self.assertEqual(watched["state"], "running")
 
     async def start_held_run(self) -> dict[str, Any]:
-        """A run whose single child never settles (the FakeHost keeps it
-        `running`), so the machine stays in flight until the test acts. The
-        state id carries no dash: the fake host routes outcomes by the
-        dash-split spawn name."""
         self.harness.create_subagent("Sleeper", "Never settles.", id="sleeper")
         self.harness.create_factory(
             "Held",
@@ -7843,21 +6858,14 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             await rlm_module.rlm.factory.watch(result["run_id"], -1)
         with self.assertRaisesRegex(ValueError, "timeout must be a non-negative number"):
             await rlm_module.rlm.factory.watch(result["run_id"], "soon")
-        # NaN passes every comparison (the arithmetic checks never trip),
-        # so it must be rejected by identity: a NaN deadline would reach
-        # asyncio.sleep, which raises instead of returning the bounded
-        # snapshot.
         with self.assertRaisesRegex(ValueError, "timeout must be a non-negative number"):
             await rlm_module.rlm.factory.watch(result["run_id"], float("nan"))
 
-    # -- the host bridge's activity handler ------------------------------------
 
     @async_test
     async def test_activity_routes_every_action(self) -> None:
         result = await self.start()
         run_id = result["run_id"]
-        # graph (all runs) / graph (one run) / graph (spec) — the reply
-        # carries the wire's camelCase keys (_wire_payload's contract)
         listed = await factory_module.default_factory_executor().activity(
             {"action": "graph"}
         )
@@ -7876,18 +6884,15 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             {"action": "graph", "specId": "sw"}
         )
         self.assertEqual(spec_graph["specId"], "sw")
-        # status
         status = await factory_module.default_factory_executor().activity(
             {"action": "status", "runId": run_id}
         )
         self.assertEqual(status["runId"], run_id)
         await self.settle(result)
-        # resume refuses a finished run from the activity lane
         with self.assertRaisesRegex(ValueError, "not paused"):
             await factory_module.default_factory_executor().activity(
                 {"action": "resume", "runId": run_id}
             )
-        # a fresh run through the activity lane can be stopped and resumed mid-run
         second = await factory_module.default_factory_executor().activity(
             {"action": "run", "specId": "sw"}
         )
@@ -7900,7 +6905,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
             {"action": "resume", "runId": second["runId"]}
         )
         self.assertIn(resumed["state"], ("running", "done"))
-        # watch through the activity lane answers with `changed` + snapshot
         watched = await factory_module.default_factory_executor().activity(
             {"action": "watch", "runId": second["runId"], "timeoutMs": 5}
         )
@@ -7909,14 +6913,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_activity_reply_carries_the_wire_keys(self) -> None:
-        # Regression (live probe): the activity lane's replies once
-        # carried the conversation API's snake_case keys while the TUI
-        # parsed camelCase wire keys, so every run row dropped at the
-        # identity guard and the factory view stayed empty regardless of
-        # live runs. The factory_activity protocol is camelCase end to
-        # end (the request frame's runId/specId/timeoutMs): the reply's
-        # result payload converts every nested key to the wire spelling,
-        # while the in-kernel conversation API stays snake_case.
         result = await self.start()
         run_id = result["run_id"]
         self.clock.advance(3.0)
@@ -7945,7 +6941,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertNotIn("run_id", row, "no snake_case keys ride the wire")
         self.assertNotIn("elapsed_ms", row)
         self.assertNotIn("tool_uses", row["usage"])
-        # watch and status answers ride the same wire conversion.
         watched = await factory_module.default_factory_executor().activity(
             {"action": "watch", "runId": run_id, "timeoutMs": 0}
         )
@@ -7957,8 +6952,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         )
         self.assertEqual(status["runId"], run_id)
         self.assertNotIn("run_id", status)
-        # The conversation API keeps its snake_case keys: only the wire
-        # lane converts.
         graph = await rlm_module.rlm.factory.graph(run_id)
         self.assertEqual(graph["run_id"], run_id)
         self.assertEqual(graph["elapsed_ms"], 3_000)
@@ -7967,12 +6960,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_run_activity_caps_the_error_reply(self) -> None:
-        # The error lane's reply rides the same wire cap as the success
-        # lane: a validation error joining thousands of rows (a stored spec
-        # corrupted the way a hand-edited store would be) must never
-        # exceed the transport bound — the cap's fallback names the wire
-        # cap (the mutation check: an uncapped error frame would carry
-        # the multi-hundred-kilobyte reason raw).
         self.harness.create_factory(
             "Good", "content", id="big-spec", machine=valid_machine()
         )
@@ -8002,11 +6989,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_activity_reply_carries_guards_verbatim(self) -> None:
-        # Regression (bot review): the wire conversion re-keyed EVERY dict,
-        # including a guard's comparison value — `when: {"value":
-        # {"snake_key": 1}}` came back as `{"snakeKey": 1}`, displaying a
-        # condition that no longer matches the executor's declared one. A
-        # guard dict (``output`` + ``op``) rides the wire verbatim.
         self.harness.create_factory(
             "Guarded",
             "Guarded content",
@@ -8048,13 +7030,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_unscoped_graph_bounds_the_terminal_history(self) -> None:
-        # Regression (bot review): the all-runs reply once constructed a
-        # snapshot for EVERY run the registry retained — completed runs
-        # accumulate forever, so one polling reply built an unbounded
-        # payload before the wire cap could trim it. Every live run
-        # reports; the terminal history keeps the newest
-        # GRAPH_RUNS_WINDOW runs (by-ref snapshots stay available for
-        # all of them).
         self.harness.create_factory(
             "Solo",
             "Solo content",
@@ -8073,7 +7048,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(len(ids), factory_module.GRAPH_RUNS_WINDOW)
         newest = {run["run_id"] for run in started[-factory_module.GRAPH_RUNS_WINDOW:]}
         self.assertEqual(set(ids), newest, "the newest terminal runs report")
-        # A live run reports regardless of the terminal window's bound.
         self.host.outcomes["a"] = {"status": "running"}
         live = await self.start("solo")
         listed = await factory_module.default_factory_executor().activity({"action": "graph"})
@@ -8083,15 +7057,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_done_run_with_children_in_flight_reports_live(self) -> None:
-        # Regression (bot review): liveness in the unscoped graph was
-        # state-shaped alone, so a ``done`` run whose resident child is
-        # still in flight (residents never block completion — the
-        # finished milestone tells the operator to ``rlm.factory.stop()``
-        # them) dropped out of the reply once it left the terminal-history
-        # window: the page lost the run and its stop control while the
-        # child kept running. A run with a child in flight is live: it
-        # reports regardless of the window, and the window holds only
-        # runs with no child in flight.
         self.harness.create_factory(
             "Resident",
             "One resident entry state.",
@@ -8110,8 +7075,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(status["state"], "done", "the resident never blocks completion")
         nodes = {node["id"]: node for node in status["nodes"]}
         self.assertEqual(nodes["watcher"]["running"], 1, "the resident child is still in flight")
-        # GRAPH_RUNS_WINDOW newer drained runs push the done run outside
-        # the terminal-history window; the in-flight child keeps it live.
         self.harness.create_factory(
             "Solo",
             "Solo content",
@@ -8132,8 +7095,6 @@ class FactoryGraphWatchTest(_ExecutorTestCase):
         self.assertEqual(resident_row["state"], "done")
         wire_nodes = {node["id"]: node for node in resident_row["nodes"]}
         self.assertEqual(wire_nodes["watcher"]["running"], 1, "the in-flight count rides the wire")
-        # Stopping drains the run: no child in flight, so the genuinely
-        # terminal run (older than the window's runs) leaves the reply.
         await rlm_module.rlm.factory.stop(resident_id)
         listed = await factory_module.default_factory_executor().activity({"action": "graph"})
         ids = [run["runId"] for run in listed["runs"]]
@@ -8195,10 +7156,6 @@ class FactoryFrameCapTest(unittest.TestCase):
         self.assertEqual(clean["status"], "ok")
 
     def test_an_oversized_error_frame_fails_loudly(self) -> None:
-        # The error lane rides the same wire cap: a multi-megabyte reason
-        # (an unknown id carrying a huge value) never exceeds the
-        # transport bound; the cap's fallback names the wire cap, and a
-        # small reason passes through untouched.
         huge_reason = "unknown factory run '" + "x" * 300_000 + "'"
         frame = {"event": "done", "id": "r", "status": "error", "reason": huge_reason}
         factory_module._cap_factory_frame(frame)
@@ -8218,23 +7175,16 @@ class FactoryFrameCapTest(unittest.TestCase):
         self.assertEqual(frame["status"], "ok")
         self.assertLess(len(frame["result"]["events"]), 50)
         self.assertEqual(frame["result"]["events"][-1]["seq"], 49)
-        # a single run that cannot fit under the cap keeps exactly one
-        # event before failing loudly (never a silent graph truncation)
         single = {"events": [{"big": "y" * 300_000}]}
         frame = {"event": "done", "id": "r", "status": "ok", "result": dict(single)}
         factory_module._cap_factory_frame(frame)
         self.assertEqual(frame["status"], "error")
         self.assertIn("wire cap", frame["reason"])
-        # a single-run graph that cannot fit under the cap fails loudly
         huge = {"result": {"machine": {"states": [{"id": "x" * 200}] * 2000}}}
         frame = {"event": "done", "id": "r", "status": "ok", **huge}
         factory_module._cap_factory_frame(frame)
         self.assertEqual(frame["status"], "error")
         self.assertIn("wire cap", frame["reason"])
-        # the all-runs reply sheds its own ladder: every row's event tail
-        # floors from the oldest end BEFORE any whole row drops (the
-        # by-ref trim rule applied per row), so this frame keeps all 40
-        # rows with their newest event instead of losing the oldest runs
         run = {"run_id": "r1", "events": [{"big": "y" * 4000}] * 20, "machine": {}}
         frame = {
             "event": "done",
@@ -8250,13 +7200,6 @@ class FactoryFrameCapTest(unittest.TestCase):
         self.assertTrue(all(len(row["events"]) == 1 for row in rows))
 
     def test_the_cap_drops_terminal_rows_before_live_ones(self) -> None:
-        # The live-exactness contract under the wire cap: the oldest row
-        # is LIVE (a resident run with children in flight, started before
-        # the terminal history), and the bulk is structural (the machine
-        # payload, not the event tail), so the tail lever cannot save the
-        # frame — the drop must take terminal rows oldest-first and keep
-        # the live row, never the blind oldest-first drop that would
-        # strand the live run's dock count, panel, and off-guard read.
         live = {
             "runId": "r-live",
             "state": "running",
@@ -8289,10 +7232,6 @@ class FactoryFrameCapTest(unittest.TestCase):
         self.assertLess(len(rows), 31, "terminal rows dropped oldest-first to fit")
 
     def test_a_live_row_never_silently_drops(self) -> None:
-        # The endgame: only live rows remain and the frame still cannot
-        # fit — the cap fails loudly instead of silently dropping a live
-        # row (a trimmed success would undercount the dock and lie to the
-        # `/factory off` guard; the honest answer is the loud failure).
         live_big = {
             "runId": "r-big",
             "state": "running",
@@ -8319,7 +7258,6 @@ class FactoryFrameCapTest(unittest.TestCase):
         self.assertNotIn("result", frame)
 
     def _reference_cap_factory_frame(self, frame: dict[str, Any]) -> None:
-        """Exact step-by-step reference oracle for wire-cap eviction order."""
         while len(json.dumps(frame)) > factory_module.FACTORY_FRAME_CAP:
             result = frame.get("result")
             events = result.get("events") if isinstance(result, dict) else None
@@ -8353,8 +7291,6 @@ class FactoryFrameCapTest(unittest.TestCase):
     def test_cap_factory_frame_bounded_dumps_and_exact_eviction_on_100_runs(self) -> None:
         import copy
 
-        # 100 runs with a mix of live rows (at start, middle, end) and terminal rows,
-        # triggering BOTH full tail flooring and oldest-first terminal row drops.
         runs = []
         for i in range(100):
             is_live = i in (0, 25, 99)
@@ -8404,7 +7340,6 @@ class FactoryFrameCapTest(unittest.TestCase):
     def test_cap_factory_frame_bounded_dumps_for_event_tail_only_shedding(self) -> None:
         import copy
 
-        # 100 runs where trimming event tails alone fits under the wire cap (no row drops).
         runs = [
             {
                 "runId": f"run-{i:03d}",
@@ -8591,7 +7526,6 @@ class MachineFileRenderTest(unittest.TestCase):
 
 
 class ExportMachineTest(unittest.TestCase):
-    """export_machine serializes library machines, entries, and runs."""
 
     def setUp(self) -> None:
         temp = TemporaryDirectory()
@@ -8605,17 +7539,12 @@ class ExportMachineTest(unittest.TestCase):
         self.executor = FactoryExecutor(harness=self.harness)
         factory_module._DEFAULT_EXECUTOR = self.executor
         self.addCleanup(lambda: setattr(factory_module, "_DEFAULT_EXECUTOR", self.previous_executor))
-        # The opt-in gate: create_factory (below) refuses while the
-        # `factory.enabled` setting is off, so the agent dir points at an
-        # isolated temp dir whose settings file writes the real document
-        # shape the daemon writes -- the core's enabled-fixture pattern.
         agent_temp = TemporaryDirectory()
         self.addCleanup(agent_temp.cleanup)
         self._isolate_agent_dir(agent_temp.name)
         self.write_settings({"factory": {"enabled": True}})
 
     def write_settings(self, document: Any) -> None:
-        """Write the agent-dir settings document (the real file shape)."""
         settings_path = Path(os.environ["PRIME_AGENT_CODING_AGENT_DIR"]) / "settings.json"
         settings_path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -8632,9 +7561,6 @@ class ExportMachineTest(unittest.TestCase):
         self.addCleanup(restore)
 
     def test_export_refuses_a_symlinked_target_without_following_it(self) -> None:
-        # The no-overwrite path creates the file exclusively, so a symlink
-        # planted at the target refuses instead of being followed and its
-        # victim keeps its bytes.
         self.harness.create_factory("Sweep", "A machine that sweeps.", id="sweep", dag=valid_dag())
         victim = self.out_dir / "victim.txt"
         victim.write_text("keep me", encoding="utf-8")
@@ -8647,9 +7573,6 @@ class ExportMachineTest(unittest.TestCase):
         self.assertTrue(link.is_symlink())
 
     def test_multiline_entry_content_exports_as_one_line(self) -> None:
-        # A stored entry's content is free prose; a machine description
-        # must be a single line, so the export collapses it instead of
-        # refusing a perfectly ordinary entry.
         self.harness.create_factory(
             "multiline", "First line of prose.\nSecond line of prose.\n\nThird paragraph.",
             machine={"states": [{"id": "a", "entry": True, "subagent": {"prompt": "P."}}]},
@@ -8751,7 +7674,6 @@ class ExportMachineTest(unittest.TestCase):
 
 
 class FactoryRunFromLibraryTest(unittest.TestCase):
-    """rlm.factory.run falls back to the machine library for machine names."""
 
     def setUp(self) -> None:
         temp = TemporaryDirectory()
@@ -8770,12 +7692,7 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         patcher = patch.object(rlm_module, "host_request", self.host)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # Isolate the library resolution from this machine's real home dir.
         agent_home = root / "agent-home"
-        # The library run routes through rlm.factory.run, so it inherits the
-        # opt-in gate: the isolated agent dir carries the same enabled
-        # settings document the core's executor tests write (the real file
-        # shape the daemon writes), or the disabled default refuses the run.
         agent_home.mkdir(parents=True, exist_ok=True)
         (agent_home / "settings.json").write_text(
             json.dumps({"factory": {"enabled": True}}), encoding="utf-8"
@@ -8872,11 +7789,6 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
 
     @async_test
     async def test_the_opt_in_gate_refuses_library_runs_while_disabled(self) -> None:
-        # The library run routes through rlm.factory.run, so it inherits the
-        # opt-in gate and the refusal precedes library resolution: while the
-        # setting is off, a stored library machine name is refused with the
-        # one disabled message -- never an unknown-spec error, never a run
-        # -- and nothing spawns.
         self.store_machine_file("sweep", {"nodes": [{"id": "a", "subagent": "worker"}]})
         agent_home = Path(os.environ["PRIME_AGENT_CODING_AGENT_DIR"])
         (agent_home / "settings.json").write_text(
@@ -8886,7 +7798,6 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
             await rlm_module.rlm.factory.run("sweep")
         self.assertEqual(str(raised.exception), factory_module.FACTORY_DISABLED_MESSAGE)
         self.assertEqual(self.host.calls, [])
-        # No settings file at all is the same disabled default.
         (agent_home / "settings.json").unlink()
         with self.assertRaises(ValueError) as raised:
             await rlm_module.rlm.factory.run("sweep")
@@ -8912,13 +7823,10 @@ class FactoryRunFromLibraryTest(unittest.TestCase):
         result = await rlm_module.rlm.factory.run("pipeline")
         self.assertEqual(result["machine"], "pipeline")
         run = self.executor._runs[result["run_id"]]
-        # The run executes the compiled machine, and the run's stashed
-        # machine is exactly the canonicalized template.
         self.assertIn("states", run.machine)
         self.assertNotIn("nodes", run.machine)
         self.assertEqual(run.machine, canonicalize_factory_spec(run.machine))
 
-    # helpers ------------------------------------------------------------------
 
     async def settle(self, run_result: dict[str, Any], *, max_polls: int = 50_000) -> dict[str, Any]:
         run_id = run_result["run_id"]
@@ -8942,10 +7850,6 @@ class FactoryJoinLiveSourcesTest(_ExecutorTestCase):
 
 
 class FactoryClockRebaseTest(_ExecutorTestCase):
-    """A host reboot restarts the monotonic clock; the snapshot's wall+mono
-    pair rebases every stored time field so a pre-reboot deadline reads as
-    passed exactly when its wall-clock moment passed (probe D: the rebooted
-    executor must not wait out the old boot's uptime)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -8973,9 +7877,6 @@ class FactoryClockRebaseTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_join_waits_for_a_source_still_running_its_round(self) -> None:
-        # The probe-A machine: a fans out to b and c, the join [b, c]
-        # enters d, and d loops back to a. Two rounds total (a's
-        # max_entries 2).
         self.store_machine(
             {
                 "states": [
@@ -9005,16 +7906,12 @@ class FactoryClockRebaseTest(_ExecutorTestCase):
             },
             spec_id="joinlive",
         )
-        # Round 2's c (child-7 by admission order) never settles until
-        # the test says so: the run stalls in round 2 with b settled and
-        # c live — exactly the window the join must not fire in.
         self.host.outcomes["b"] = {"status": "done", "answer": "B-ROUND-2"}
         self.host.outcomes["c"] = {"status": "done", "answer": "C-ROUND-1"}
         self.host.child_outcomes["child-7"] = {"status": "running"}
         result = await self.start("joinlive")
         run_id = result["run_id"]
         run = self.executor._runs[run_id]
-        # Wait for round 2's b to settle (the stall point: c live).
         deadline = time.monotonic() + 30
         while True:
             b_entries = run.states["b"].entries
@@ -9022,14 +7919,8 @@ class FactoryClockRebaseTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "round 2's b never settled"
             await asyncio.sleep(0)
-        # THE PIN: the join has NOT fired while c's round-2 entry runs —
-        # d stays at its single round-1 entry, and the run keeps running
-        # (the join waits for c, it does not bind c's stale round-1
-        # output).
         self.assertEqual(len(self.host.spawn_calls("d")), 1)
         self.assertEqual(run.state, "running")
-        # c's round-2 answer lands: NOW the join fires, once, with BOTH
-        # fresh round-2 outputs bound.
         self.host.child_outcomes["child-7"] = {"status": "done", "answer": "C-ROUND-2"}
         status = await self.settle(result)
         self.assertEqual(status["state"], "done")
@@ -9041,8 +7932,6 @@ class FactoryClockRebaseTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_rebooted_executor_rebases_pre_reboot_deadlines(self) -> None:
-        # A failing state with the escalate policy pauses the run: the
-        # snapshot persists (a terminal run retires its files).
         self.store_machine(
             {
                 "states": [{"id": "a", "entry": True, "subagent": "worker"}],
@@ -9083,9 +7972,6 @@ class FactoryClockRebaseTest(_ExecutorTestCase):
 
 
 class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
-    """The run budget excludes paused time; the state budget measures the
-    child's OWN run time (probes B and C: the owner's decision latency and
-    a pause window must not throw away finished work or spend the budget)."""
 
     async def settle(self, run_result: dict[str, Any], *, max_polls: int = 50_000) -> dict[str, Any]:
         run_id = run_result["run_id"]
@@ -9098,8 +7984,6 @@ class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_resume_after_a_long_pause_does_not_re_pause_on_the_budget(self) -> None:
-        # Probe B: the run budget (60s) must not count the 2 hours the run
-        # sat paused waiting for the owner.
         self.store_machine(
             {
                 "run": {"budget_ms": 60_000},
@@ -9111,7 +7995,6 @@ class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
         result = await self.start("budgetpause")
         status = await self.settle(result)
         self.assertEqual(status["state"], "paused")
-        # The owner waits 2 hours.
         self.clock.advance(7_200.0)
         resumed = await rlm_module.rlm.factory.resume(result["run_id"])
         self.assertEqual(
@@ -9119,10 +8002,6 @@ class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
             "running",
             f"the resume re-paused on the budget: {resumed}",
         )
-        # The fold: the 2-hour pause landed in paused_ms and the open
-        # marker cleared — so post-resume time counts as ACTIVE again.
-        # Without the fold the open marker would exclude every later
-        # second and the budget could never fire again.
         run = self.executor._runs[result["run_id"]]
         self.assertIsNone(run.pause_started_at)
         self.assertGreater(run.paused_ms, 7_000_000.0)
@@ -9163,10 +8042,6 @@ class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_finished_child_keeps_its_work_after_a_long_pause(self) -> None:
-        # Probe C: a fails (escalate pause) while b (budget 1h) is still
-        # in flight; b finishes in 20 minutes of its OWN run time; the
-        # owner resumes 2 hours later. b's done settle must NOT be thrown
-        # away by a wall reading that includes the pause.
         self.store_machine(
             {
                 "states": [
@@ -9182,23 +8057,16 @@ class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
             },
             spec_id="budgetwork",
         )
-        # a errors immediately (the escalate pause lands) while b is still
-        # running its review; the owner resumes 2 hours later and b
-        # finishes 20 minutes later — its own duration — but 2h20m on the
-        # wall.
         self.host.outcomes["a"] = {"status": "error", "error": "boom"}
         self.host.outcomes["b"] = {"status": "running"}
         result = await self.start("budgetwork")
         status = await self.settle(result)
         self.assertEqual(status["state"], "paused")
         self.clock.advance(7_200.0)
-        # Post-resume: a's re-admission succeeds, b finishes with 20
-        # minutes of its OWN run time.
         self.host.outcomes["a"] = {"status": "done", "answer": "fine"}
         self.host.outcomes["b"] = {"status": "done", "answer": "done", "duration_ms": 1_200_000}
         resumed = await rlm_module.rlm.factory.resume(result["run_id"])
         status = await self.settle(result)
-        # b's entry: done, output captured, never budget-rejected.
         run = self.executor._runs[result["run_id"]]
         b_entry = run.states["b"].entries[0]
         self.assertEqual(
@@ -9212,9 +8080,6 @@ class FactoryBudgetActiveTimeTest(_ExecutorTestCase):
 
 
 class FactoryBootRearmTest(_ExecutorTestCase):
-    """Persisted runs re-arm at KERNEL BOOT, not at the first factory call
-    (probe I: after a restart with no factory call, the run sat frozen and
-    the children settled uncollected)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -9267,9 +8132,6 @@ class FactoryBootRearmTest(_ExecutorTestCase):
             restarted = factory_module.default_factory_executor()
             self.assertIn(run_id, restarted._runs)
             self.assertIsNotNone(restarted._runs[run_id].task)
-            # The child (still settled-done under the fake host) is
-            # collected by the re-armed loop alone: the run completes with
-            # no factory API call.
             self.host.outcomes["a"] = {"status": "done", "answer": "done"}
             await restarted._runs[run_id].task
             status = await rlm_module.rlm.factory.status(run_id)
@@ -9280,13 +8142,6 @@ class FactoryBootRearmTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_graceful_kernel_teardown_leaves_an_in_flight_run_rearmable(self) -> None:
-        # The shutdown inversion: a graceful daemon shutdown closes the
-        # host bridge while a run is in flight, and the control loop's
-        # except arm used to write state "failed" — the boot arm then
-        # skipped the run at the next kernel boot, while a hard SIGKILL
-        # (which writes nothing) left the run re-armable. Graceful
-        # shutdown must never be worse than a kill: teardown-time bridge
-        # loss keeps the run nonterminal and the boot arm re-arms it.
         self.store_machine(
             {
                 "states": [{"id": "a", "entry": True, "subagent": "worker"}],
@@ -9301,10 +8156,6 @@ class FactoryBootRearmTest(_ExecutorTestCase):
         while not run.states["a"].entries[0].instances:
             assert time.monotonic() < deadline, "the child never admitted"
             await asyncio.sleep(0)
-        # The graceful shutdown's shape: the kernel's teardown flag is
-        # already set (its shutdown path sets it before the bridge goes),
-        # then the bridge raises inside the loop — the RuntimeError a
-        # closed bridge produces on every host request.
         async def closed_bridge(*_args, **_kwargs):
             raise RuntimeError(
                 "host connection closed; host_request cannot be answered"
@@ -9318,12 +8169,9 @@ class FactoryBootRearmTest(_ExecutorTestCase):
                     event["kind"] == "executor_error" for event in run.events
                 )
             )
-        # The interruption is evidence, not a verdict: no failed write.
         self.assertEqual(run.state, "running")
         errors = [event for event in run.events if event["kind"] == "executor_error"]
         self.assertEqual(len(errors), 1)
-        # The kill-restart control's outcome on the graceful path: the
-        # persisted run re-arms at the next kernel boot.
         run.task.cancel()
         self.executor._persist_run(run)
         previous = factory_module._DEFAULT_EXECUTOR
@@ -9344,9 +8192,6 @@ class FactoryBootRearmTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_teardown_time_loss_never_neuters_an_explicit_stop(self) -> None:
-        # The paired control: the teardown branch only declines the
-        # INVARIANT write; an explicit stop() still owns its terminal
-        # state after a teardown-time bridge loss.
         self.store_machine(
             {
                 "states": [{"id": "a", "entry": True, "subagent": "worker"}],
@@ -9380,10 +8225,6 @@ class FactoryBootRearmTest(_ExecutorTestCase):
 
 
 class FactoryAdmissionIntentTest(_ExecutorTestCase):
-    """The journal's retry admission REPLACES the snapshot's failed attempt
-    (probe E), and a mid-spawn kernel death's intent line names a child the
-    rehydrate deletes before the re-admission (probe F) - no orphaned child,
-    no name-collision pause."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -9402,9 +8243,6 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_retry_admission_replaces_the_snapshots_failed_attempt(self) -> None:
-        # Probe E: attempt 1's child is in the snapshot (it failed); the
-        # retry's admission (child-2, attempt 2) lands inside the persist
-        # throttle - the journal holds it, the snapshot does not.
         self.store_machine(
             {
                 "run": {"failure_policy": "continue"},
@@ -9412,11 +8250,6 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
             },
             spec_id="retryadmit",
         )
-        # Attempt 1: the child fails; the retry's spawn is GATED so the
-        # instance sits pending at attempt 1 while the snapshot is written
-        # (the snapshot predates the retry). Releasing the gate lets the
-        # retry admit (attempt 2, child-2, running) with only its
-        # journal line carrying it.
         self.host.outcomes["a"] = {"status": "error", "error": "boom"}
         retry_gate = self.host.gate("rlm.run", 2)
         result = await self.start("retryadmit")
@@ -9424,9 +8257,6 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
         await self.host.gate_entered("rlm.run", 2).wait()
         instance = run.states["a"].entries[0].instances[0]
         self.assertEqual(instance.status, "pending")
-        # `_admit` increments the attempt before the spawn: the gated
-        # retry already carries attempt 2, still holding the failed
-        # attempt's child id.
         self.assertEqual(instance.attempt, 2)
         self.executor._persist_run(run)
         retry_gate.set()
@@ -9447,9 +8277,6 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_mid_spawn_death_orphan_is_deleted_before_the_readmission(self) -> None:
-        # Probe F: an admitting intent line with no admission names a child
-        # the supervisor created while the kernel died before the reply.
-        # The rehydrate deletes it; the re-admission does not collide.
         self.store_machine(
             {
                 "states": [{"id": "a", "entry": True, "subagent": "worker"}],
@@ -9463,17 +8290,12 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
         while not run.states["a"].entries[0].instances:
             assert time.monotonic() < deadline, "the child never admitted"
             await asyncio.sleep(0)
-        # The child admitted (the intent + the admission lines both
-        # journaled). Now simulate the mid-spawn death SHAPE: rewrite the
-        # journal with an intent line whose admission never landed.
         import json as _json
 
         from rlm.factory import ADMISSIONS_JOURNAL_SUFFIX, _runs_dir
 
         directory = _runs_dir()
         journal = directory / f"{result['run_id']}{ADMISSIONS_JOURNAL_SUFFIX}"
-        # Keep the batch line + the intent, DROP the admission line: the
-        # death-before-reply shape.
         rows = [_json.loads(line) for line in journal.read_text().splitlines() if line.strip()]
         kept = [row for row in rows if row.get("kind") != "admission"]
         kept.append(
@@ -9486,17 +8308,10 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
                 "label": "sw-midspawn-child-99",
             }
         )
-        # A live child carrying that label (the supervisor created it).
         self.host.children["child-99"] = {"name": "sw-midspawn-child-99", "node": "a"}
         run.task.cancel()
-        # The snapshot FIRST (the persist absorbs the journal), then the
-        # orphan intent rides a fresh journal — the death-before-reply
-        # shape: the snapshot predates the intent, the admission never
-        # landed.
         self.executor._persist_run(run)
         journal.write_text("\n".join(_json.dumps(row) for row in kept))
-        # The fresh kernel: the resolver deletes the orphan before the
-        # re-admission can collide with its name.
         restarted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         restarted.rehydrate_registry()
         previous = factory_module._DEFAULT_EXECUTOR
@@ -9511,8 +8326,6 @@ class FactoryAdmissionIntentTest(_ExecutorTestCase):
         self.assertIn("orphan_reclaimed", kinds)
 
 class PerAttemptHost(FakeHost):
-    """Every child's collect answer carries its attempt number, so stale
-    round-1 bindings are distinguishable from fresh round-2 ones."""
 
     async def __call__(self, request_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if request_type == "rlm.collect":
@@ -9529,26 +8342,15 @@ class PerAttemptHost(FakeHost):
 
 
 class FactoryJoinQueuedArrivalTest(_ExecutorTestCase):
-    """Round-1 probe A3: a join source fed by TWO upstreams. In one
-    collect batch the second source settles before the arrival state,
-    so the join sees the source with no LIVE entry but a QUEUED
-    arrival — it must wait for the arrival's own round, not bind the
-    previous round's stale outputs."""
 
     @async_test
     async def test_a_join_waits_for_a_queued_arrival_into_its_source(self) -> None:
-        # The A3 machine: a join source (b) fed by TWO upstreams - the
-        # cycle's own a->z->b leg. In one collect batch c#2 settles
-        # before z#2 (the state that refreshes b), so the join sees b
-        # with no LIVE entry but a QUEUED arrival.
         self.host = PerAttemptHost(clock=self.clock)
         patcher = patch.object(rlm_module, "host_request", self.host)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.store_machine(
             {
-                # state order matters: c before z, so one collect batch
-                # queues c's settle ahead of z's.
                 "states": [
                     state("a", entry=True, max_entries=4),
                     state("c", max_entries=4, outputs=[{"name": "answer", "type": "text"}]),
@@ -9581,9 +8383,6 @@ class FactoryJoinQueuedArrivalTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, f"the run never settled: {await rlm_module.rlm.factory.status(result['run_id'])}"
             await asyncio.sleep(0)
         j_spawns = self.host.spawn_calls("j")
-        # ONE j entry per round, every rb binding FRESH (the attempt
-        # suffix of the b child that round), never a stale round-1
-        # binding ahead of the fresh one.
         for call in j_spawns:
             body = call["prompt"]
             rc_binding = re.findall(r"rc: (answer-c\+[^\n\s]+)", body)
@@ -9604,9 +8403,6 @@ def _instance_index(name: str) -> int:
 
 
 class GuardedSettlesHost(FakeHost):
-    """Per-instance tagged answers, a scripted z answer, and per-(node,
-    instance) first-collect delays, so one collect batch can split one
-    state's settle from another's (round-2 probe Q1's timing)."""
 
     def __init__(self, clock=None, delays=None, z_answer="stay"):
         super().__init__(clock=clock)
@@ -9639,11 +8435,6 @@ class GuardedSettlesHost(FakeHost):
 
 
 class FactoryJoinDeferredTest(_ExecutorTestCase):
-    """Round-2 probe Q1: a queued-arrival hold DEFERS, it does not skip.
-    The promise may never land (the guard fails, the target sits at
-    max_entries, a feeding join cannot complete) — the join re-runs once
-    the queue drains, so the machine runs its full rounds instead of
-    silently finalizing early."""
 
     def _install(self, host):
         self.host = host
@@ -9689,18 +8480,8 @@ class FactoryJoinDeferredTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_pause_after_a_defer_still_escalates(self) -> None:
-        # Round-3 probe R3B: c's round-2 settle defers the join (z's
-        # queued settle promises z->b), then c->d's fire hits the
-        # max_transitions cap and pauses the pass. The deferred hold is
-        # no longer call-local: the resume re-collects it at the next
-        # pass's drain, so the join still fires and the machine runs its
-        # full rounds (the resume's replay of the paused settle starts
-        # at c->d's position — PAST the join — so the stash is the join's
-        # only re-entry).
         self._install(GuardedSettlesHost(clock=self.clock, delays={("c", 1): 1}, z_answer="stay"))
         machine = self._guarded_machine()
-        # c's settle list gains a second transition AFTER the join, so a
-        # defer at the join leaves it to fire in the same main pass.
         machine["states"].append(
             {"id": "d", "subagent": "worker", "max_entries": 8,
              "outputs": [{"name": "answer", "type": "text"}]}
@@ -9716,26 +8497,17 @@ class FactoryJoinDeferredTest(_ExecutorTestCase):
             pauses += 1
             await rlm_module.rlm.factory.resume(result["run_id"])
             state = await self._drive(run)
-        # THE PIN: the full 8 rounds ran (the join fired every round —
-        # including the round whose defer straddled the pause).
         self.assertEqual(state, "done")
         self.assertEqual(len(run.states["a"].entries), 8)
         self.assertEqual(len(self.host.spawn_calls("j")), 8)
 
     @async_test
     async def test_a_guard_that_never_passes_does_not_strand_the_join(self) -> None:
-        # z always answers reentry: "stay", so z->b never fires — but the
-        # queued z settle still "promises" an arrival into b at scan time.
-        # c's round-2 settle shares a batch with z's (c first via the
-        # one-collect delay), the exact probe-Q1 timing.
         self._install(GuardedSettlesHost(clock=self.clock, delays={("c", 1): 1}, z_answer="stay"))
         self.store_machine(self._guarded_machine())
         result = await self.start()
         run = self.executor._runs[result["run_id"]]
         final = await self._drive(run)
-        # THE PIN: the machine runs its FULL 8 rounds — the join fires
-        # every round with fresh bindings (the deferred hold re-runs after
-        # the queue drains; the dead promise does not strand it).
         self.assertEqual(final, "done")
         self.assertEqual(len(run.states["a"].entries), 8)
         j_prompts = [c.get("prompt", "") for c in self.host.spawn_calls("j")]
@@ -9748,9 +8520,6 @@ class FactoryJoinDeferredTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_passing_guard_arrival_still_waits_for_the_fresh_source(self) -> None:
-        # The control: z answers reentry: "go" — the arrival really fires,
-        # b re-enters, and the join waits for the FRESH b round (the live
-        # rule; the defer must not weaken it).
         self._install(GuardedSettlesHost(clock=self.clock, delays={("c", 1): 1}, z_answer="go"))
         self.store_machine(self._guarded_machine())
         result = await self.start()
@@ -9767,10 +8536,6 @@ class FactoryJoinDeferredTest(_ExecutorTestCase):
 
 
 class FactoryJoinDeferredRestartTest(_ExecutorTestCase):
-    """Round-4 probe R4-01: the deferred-join stash must ride the SNAPSHOT.
-    A restart inside a max_transitions pause window (the wifi-outage shape)
-    rehydrates the run with its pending replay — which starts PAST the join
-    position — so the stash is the join's only re-entry."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -9870,8 +8635,6 @@ class FactoryJoinDeferredRestartTest(_ExecutorTestCase):
         finally:
             factory_module._DEFAULT_EXECUTOR = previous
         j_spawns = self.host.spawn_calls("j")
-        # THE PIN: 8 rounds, 8 escalations — the straddled round's join
-        # fired after the restart.
         self.assertEqual(
             (state_, len(reread.states["a"].entries), len(j_spawns)),
             ("done", 8, 8),
@@ -9879,9 +8642,6 @@ class FactoryJoinDeferredRestartTest(_ExecutorTestCase):
         )
 
 class FactoryForeachTruncationEventTest(_ExecutorTestCase):
-    """A foreach over more items than `max` spawns reports the drop (probe
-    H): one `foreach_truncated` ledger event with both counts — never a
-    silent 3-of-7."""
 
     @async_test
     async def test_a_foreach_over_max_items_emits_one_truncation_event(self) -> None:
@@ -9928,9 +8688,6 @@ from rlm.factory import FactoryRun
 
 
 class FactoryLedgerBoundsTest(_ExecutorTestCase):
-    """The in-memory ledger is capped (F-12): no unbounded event growth
-    on long runs, seqs never reuse, and the registry evicts the oldest
-    terminal runs past its bound."""
 
     async def settle(self, run_result: dict[str, Any], *, max_polls: int = 50_000) -> dict[str, Any]:
         run_id = run_result["run_id"]
@@ -9941,9 +8698,6 @@ class FactoryLedgerBoundsTest(_ExecutorTestCase):
             await asyncio.sleep(0)
         else:
             return await rlm_module.rlm.factory.status(run_id)
-        # Wait the loop task out: the finalize (its milestone) and the
-        # terminal-run eviction land after the state flips, inside the
-        # still-running task.
         run = self.executor._runs[run_id]
         if run.task is not None:
             await run.task
@@ -9959,12 +8713,9 @@ class FactoryLedgerBoundsTest(_ExecutorTestCase):
         self.assertEqual(seqs, sorted(seqs), "the window stays in order")
         self.assertEqual(len(set(seqs)), len(seqs), "no seq is ever reused")
         self.assertEqual(seqs[-1], factory_module.PERSISTED_EVENTS_CAP + 120)
-        # The watermark moved with the trim: the next event numbers above
-        # every event that ever existed.
         last_seq = seqs[-1]
         self.executor._event(run, "tick", detail="after the cap")
         self.assertEqual(run.events[-1]["seq"], last_seq + 1)
-        # The status window serves the trailing events with live stages.
         self.assertEqual(run.events[0]["detail"], f"event {121}")
 
     @async_test
@@ -9984,12 +8735,7 @@ class FactoryLedgerBoundsTest(_ExecutorTestCase):
                 status = await self.settle(result)
                 self.assertEqual(status["state"], "done")
                 ids.append(result["run_id"])
-                # Distinct started_at stamps: the eviction orders by start
-                # time, and the frozen clock would give every run the
-                # same stamp.
                 self.clock.advance(1.0)
-            # The registry keeps only the two newest terminal runs: the
-            # older two answer unknown, exactly like a previous boot's.
             self.assertIn(ids[3], self.executor._runs)
             self.assertIn(ids[2], self.executor._runs)
             self.assertNotIn(ids[0], self.executor._runs)
@@ -9999,10 +8745,6 @@ class FactoryLedgerBoundsTest(_ExecutorTestCase):
 
 
 class FactoryRound1PinsTest(_ExecutorTestCase):
-    """The round-1 re-inspection pins: a suspend does not rebase onto
-    the wall clock (probe D3), status elapsed is the budget's active
-    clock (probe B2), and the boot arm runs where the loop lives (the
-    repl's main, not a module import hook)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -10026,11 +8768,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_corrupt_marker_byte_costs_its_own_line_not_the_rehydrate(self) -> None:
-        # Round-7 probe R7-01: a marker with an invalid byte raised
-        # UnicodeDecodeError (a ValueError) past the recovery units — the
-        # corrupt run AND every run after it silently never loaded, and
-        # the boot arm armed nothing. errors='replace' costs the byte its
-        # own diagnostic; every run loads.
         import sys
         from io import StringIO
 
@@ -10062,17 +8799,11 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         with patch.object(sys, "stderr", stderr):
             rebooted.rehydrate_registry()
-        # EVERY run loads; the corrupt marker costs its own diagnostic.
         self.assertEqual(set(rebooted._runs), set(runs))
         self.assertIn("could not persist", stderr.getvalue())
 
     @async_test
     async def test_the_boot_arm_arms_everything_past_a_corrupt_marker(self) -> None:
-        # Round-7 probe R7-01's production shape (b2): the boot arm wired
-        # as the repl does, past a corrupt marker — the arm must survive
-        # and every run's registry entry must load (pre-fix: the arm died
-        # and later calls silently served a one-run partial registry
-        # forever).
         from rlm.factory import _runs_dir
 
         runs = []
@@ -10105,7 +8836,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             await asyncio.wait([task], timeout=10)
             executor = factory_module._DEFAULT_EXECUTOR
             assert executor is not None
-            # The FULL registry loaded — the partial-registry shape is gone.
             self.assertEqual(set(executor._runs), set(runs))
         finally:
             factory_module._DEFAULT_EXECUTOR = previous
@@ -10113,9 +8843,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_rehydrate_surfaces_a_stale_persist_failed_marker(self) -> None:
-        # Round-5 probe R5-01: the durable marker was write-only — nothing
-        # read it, so after a restart the loss was visible only to a human
-        # ls. The rehydrate path surfaces it loudly now.
         import sys
         from io import StringIO
 
@@ -10146,12 +8873,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_arm_door_survives_a_non_object_journal_line(self) -> None:
-        # Round-4 probe R4-02: the ARM reads the journal through
-        # _journal_lines (only ValueError skipped there), so a valid-JSON
-        # non-object line reached _resolve_admission_intents' line.get and
-        # killed the boot arm AND every later factory call (the raw
-        # AttributeError through _armed_executor). The hardening covers
-        # all three journal readers now.
         from rlm.factory import ADMISSIONS_JOURNAL_SUFFIX, _runs_dir
 
         runs = []
@@ -10181,12 +8902,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         previous = factory_module._DEFAULT_EXECUTOR
         factory_module._DEFAULT_EXECUTOR = None
         try:
-            # THE DOOR: the lazy first-call path — _armed_executor
-            # constructs, rehydrates, and arms INSIDE the namespace call
-            # (no boot task first). The corrupt line in the journal is
-            # read by the arm's intent resolver; unhardened, it raises
-            # AttributeError THROUGH the call (the inspector's red);
-            # hardened, both runs load and the status answers.
             status = await rlm_module.rlm.factory.status(runs[0])
             self.assertEqual(status["run_id"], runs[0])
             executor = factory_module._DEFAULT_EXECUTOR
@@ -10199,10 +8914,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_dead_disk_leaves_a_durable_persist_failed_marker(self) -> None:
-        # Round-4 probe R4-04: the in-memory persist_failed row warns "a
-        # kernel restart would lose it" and is itself lost to the restart
-        # it warns about. The marker survives it and names the loss — and a
-        # recovered write clears it.
         from rlm.factory import _runs_dir
 
         self.store_machine(
@@ -10219,9 +8930,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             await asyncio.sleep(0)
         run.task.cancel()
         runs_dir = _runs_dir()
-        # Block ONLY the snapshot write (the staging path as a directory
-        # makes the open raise IsADirectoryError), so the runs dir stays
-        # writable for the durable marker — the real disk-fault shape.
         blocker = runs_dir / f".{run_id}.json.tmp"
         blocker.mkdir()
         try:
@@ -10231,7 +8939,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             self.assertIn("persist_failed", kinds, "the failure left no ledger row")
             marker = runs_dir / f"{run_id}.persist-failed"
             self.assertTrue(marker.exists(), "the failure left no durable marker")
-            # A recovered write clears the stale marker.
             shutil.rmtree(blocker)
             self.executor._persist_failed.discard((run_id, "snapshot"))
             self.executor._persist_run(run)
@@ -10242,12 +8949,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_non_dict_journal_line_costs_one_run_not_the_arm(self) -> None:
-        # Round-3 probe R3D: a journal line that is valid JSON but NOT an
-        # object (`12345`) makes `row.get("kind")` raise AttributeError —
-        # in neither the per-line nor the per-run recovery tuple, so it
-        # escaped the widened try and killed the whole boot arm (the
-        # stderr guard named it, but no run loaded). The recovery boundary
-        # catches every exception a corrupt input file can raise now.
         import sys
         from io import StringIO
 
@@ -10272,7 +8973,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         self.host.outcomes = {}
         names = sorted(p.name for p in _runs_dir().glob("*.json"))
         self.assertEqual(len(names), 2)
-        # Corrupt the FIRST-sorted run's journal with a non-object line.
         first_run_file = names[0][: -len(".json")]
         journal_path = _runs_dir() / f"{first_run_file}{ADMISSIONS_JOURNAL_SUFFIX}"
         with open(journal_path, "a", encoding="utf-8") as handle:
@@ -10290,15 +8990,9 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 await asyncio.wait([task], timeout=10)
             executor = factory_module._DEFAULT_EXECUTOR
             assert executor is not None
-            # The corrupt LINE is skipped per-line (the run's own
-            # mutations stand): BOTH runs load, and the arm survives —
-            # the probe's pre-fix behavior was the arm dying with
-            # 'int' object has no attribute 'get' and NOTHING loading.
             loaded = [rid for rid in runs if rid in executor._runs]
             self.assertEqual(len(loaded), 2)
             for rid in loaded:
-                # Every loaded run got its arm outcome: a running run
-                # holds a loop task; a stopping run completed its stop.
                 rehydrated = executor._runs[rid]
                 self.assertIn(rehydrated.state, ("running", "stopped", "done"))
         finally:
@@ -10307,11 +9001,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_corrupt_journal_line_costs_one_run_not_the_arm(self) -> None:
-        # Round-2 probe Q5: one runs dir, TWO live runs, one journal with
-        # a valid-JSON but wrong-typed line. The boot arm must load the
-        # OTHER run and arm it (one run's corruption costs that run alone)
-        # instead of dying inside rehydrate_registry with the registry
-        # empty and nothing logged.
         import sys
         from io import StringIO
 
@@ -10332,9 +9021,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             self.executor._persist_run(run)
             runs.append(result["run_id"])
         self.host.outcomes = {}
-        # Corrupt the FIRST run's journal: a parsed line whose counters
-        # are the wrong type (no legal writer emits it; a torn tail is
-        # already skipped as invalid JSON).
         from rlm.factory import ADMISSIONS_JOURNAL_SUFFIX, _runs_dir
 
         journal_path = _runs_dir() / f"{runs[0]}{ADMISSIONS_JOURNAL_SUFFIX}"
@@ -10351,8 +9037,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 )
                 + "\n"
             )
-        # Boot the arm the way the repl wires it; the failure of the
-        # corrupt run must not take the healthy one down.
         factory_module._BOOT_ARM_TASK = None
         previous = factory_module._DEFAULT_EXECUTOR
         factory_module._DEFAULT_EXECUTOR = None
@@ -10362,15 +9046,10 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             self.assertTrue(armed, "the boot arm refused to schedule")
             task = factory_module._BOOT_ARM_TASK
             assert task is not None
-            # The patch must span the AWAIT: the arm schedules a detached
-            # task, and the print happens inside it.
             with patch.object(sys, "stderr", stderr):
                 await asyncio.wait([task], timeout=10)
             executor = factory_module._DEFAULT_EXECUTOR
             assert executor is not None
-            # The corrupt run is skipped LOUDLY; the healthy run loaded
-            # and armed (its loop task exists — the arm did not die at
-            # the corrupt journal).
             self.assertIn(runs[1], executor._runs)
             self.assertNotIn(runs[0], executor._runs)
             self.assertIsNotNone(executor._runs[runs[1]].task)
@@ -10381,12 +9060,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_real_kernel_arms_persisted_runs_at_boot(self) -> None:
-        # R1-01 (probe I, round 1), reworked to the round-9 release
-        # contract: the arm NEVER fires at the boot of the REAL kernel
-        # process (`python -m rlm.repl`, no IPython, no factory call) —
-        # a persisted live run stays frozen through a quiet boot window,
-        # and the FIRST EXECUTED COMMAND releases the arm, so its
-        # children collect and the snapshot moves with no factory call.
         import sys
         import tempfile
 
@@ -10395,8 +9068,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         agent_dir = Path(tempfile.mkdtemp(prefix="r1-boot-agent-"))
         session_dir = Path(tempfile.mkdtemp(prefix="r1-boot-session-"))
         (agent_dir / "settings.json").write_text(json.dumps({"factory": {"enabled": True}}))
-        # Phase 1 — write a live run snapshot the way a real kernel would:
-        # a->b with b's child still running, then the kernel dies.
         os.environ["PRIME_AGENT_CODING_AGENT_DIR"] = str(agent_dir)
         os.environ["RLM_SESSION_DIR"] = str(session_dir)
         harness = HarnessState(session_dir / "harness_state.json")
@@ -10434,18 +9105,10 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         finally:
             factory_module._DEFAULT_EXECUTOR = None
             rlm_module.host_request = self.host
-        # Phase 2 — boot the REAL kernel against the same session dir; the
-        # bridge answers the executor's collect with a done child. No
-        # factory call: the boot arm must do the collecting.
         env = {
             **{k: v for k, v in os.environ.items() if k.upper().startswith("RLM_")},
             "PRIME_AGENT_CODING_AGENT_DIR": str(agent_dir),
             "RLM_SESSION_DIR": str(session_dir),
-            # The kernel's harness state resolves through
-            # RLM_HARNESS_STATE_DIR FIRST (rlm.harness._state_file), so
-            # an outer session's value must never leak in: the run's
-            # machine resolves its subagent specs against the harness
-            # state beside the persisted run, in the session dir.
             "RLM_HARNESS_STATE_DIR": str(session_dir),
             "PATH": os.environ.get("PATH", ""),
             "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "src"),
@@ -10474,10 +9137,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                     answered.append(str(data.get("type")))
                     reply_data: dict[str, Any] = {}
                     if data.get("type") == "rlm.collect":
-                        # The collect envelope's row shape (FakeHost._entry):
-                        # the executor matches rows by rlm_child_id. The
-                        # frame spreads the payload at the top level
-                        # ({**payload, "type": ...}), not under "payload".
                         targets = data.get("targets", [])
                         reply_data = {
                             "results": [
@@ -10515,18 +9174,8 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 while not drained.is_set():
                     await read_frame()
 
-            # ONE drain lives for the whole phase: a cancelled drain leaves
-            # an orphaned `to_thread` reader that can swallow a frame
-            # nobody else can answer, so the quiet window and the execute
-            # window share this task (it is cancelled only after the
-            # movement polling ends, when no answer matters anymore).
             drained = asyncio.Event()
             drain_task = asyncio.get_running_loop().create_task(drain_frames())
-            # The boot NEVER arms (the round-9 release contract): a quiet
-            # window — no restore, no executed command, no factory call —
-            # leaves the persisted run exactly frozen. A boot-time arm
-            # (the reverted pattern) collects within this window and the
-            # frozen-snapshot assertion goes red.
             await asyncio.sleep(4)
             self.assertTrue(snapshot.exists(), "the run snapshot vanished before any release")
             self.assertEqual(
@@ -10535,15 +9184,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 "the boot armed the persisted run before any execute or proven restore",
             )
 
-            # The FIRST EXECUTED COMMAND is the release: no factory API
-            # call, no restore — the arm fires from the execute and the
-            # run advances while the kernel idles. The snapshot MOVES (a
-            # re-persist) or RETIRES (a terminal run's file); either
-            # proves the execute-released arm collected the child. The
-            # drain keeps answering the executor's collect frames while
-            # this side only polls the file: nobody else reads the
-            # kernel's stdout, and an unanswered host request wedges the
-            # arm's control loop.
             proc.stdin.write(json.dumps({"type": "execute", "id": "release", "code": "1 + 1"}) + "\n")
             proc.stdin.flush()
             moved = False
@@ -10562,10 +9202,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             finally:
                 drained.set()
                 drain_task.cancel()
-            # Shut the kernel down and read its stderr BEFORE the
-            # verdict: the arm's detached task prints its failures
-            # there ("factory boot arm failed: ..."), and an unread
-            # stderr pipe would block this read against a live kernel.
             proc.stdin.write(json.dumps({"type": "shutdown", "id": "bye"}) + "\n")
             proc.stdin.flush()
             try:
@@ -10586,11 +9222,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_suspend_does_not_charge_the_budget(self) -> None:
-        # Round-1 probe D3: a snapshot whose WALL clock reads 2h behind
-        # the real one while the monotonic reading barely advanced is a
-        # suspend (Linux pauses CLOCK_MONOTONIC through sleep; the wall
-        # clock walks) — NOT a restart. The budget keeps the snapshot's
-        # monotonic reading; only now < mono (a reboot/restore) shifts.
         self.store_machine(
             {
                 "run": {"budget_ms": 60_000},
@@ -10628,17 +9259,11 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         resumed.rehydrate_registry()
         rehydrated = resumed._runs[run_id]
         self.assertIsNotNone(rehydrated)
-        # THE PIN: the suspend shifted nothing — started_at keeps the
-        # snapshot's reading (the old drift guard moved it by the 7200s
-        # of wall time and blew the 60s budget).
         self.assertAlmostEqual(rehydrated.started_at, snapshot["started_at"], delta=1.0)
         self.assertFalse(resumed._run_budget_exceeded(rehydrated), "a suspend charged the run budget")
 
     @async_test
     async def test_status_elapsed_excludes_paused_time(self) -> None:
-        # Round-1 probe B2/R1-05: a 2h escalate pause must not read as
-        # elapsed budget. status()'s elapsed_ms is the budget's own
-        # active-time clock.
         self.store_machine(
             {
                 "run": {"budget_ms": 60_000},
@@ -10665,10 +9290,6 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
 
 
 class FactoryRegistryCorruptionTest(_ExecutorTestCase):
-    """Round-8 probes R8-01/R8-02 + their fixes: corruption that still
-    PARSES (a flipped bit, a stray copy, a hand-edited id) must cost its
-    own run one loud line at the shared surfaces — the arm loop, the
-    unscoped graph, the rehydrate — never the whole boot."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -10719,10 +9340,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_lone_lost_run_names_the_loss_at_boot(self) -> None:
-        # Round-9 probe R9-04: when the lost run is the session's ONLY
-        # run, the boot gate counted only *.json — no executor existed at
-        # boot and the loss line never printed (the R1-01 pattern small
-        # scale). The gate counts .persist-failed markers now.
         import sys
         from io import StringIO
 
@@ -10748,7 +9365,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
         run.revision += 1
         self.executor._persist_run(run)
         self.host.outcomes = {}
-        # The gate now opens on the marker alone.
         self.assertTrue(_runs_dir_snapshots(), "the boot gate stayed closed on a lone marker")
         factory_module._BOOT_ARM_TASK = None
         previous = factory_module._DEFAULT_EXECUTOR
@@ -10767,34 +9383,19 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             shutil.rmtree(blocker, ignore_errors=True)
 
     def test_the_loss_line_survives_an_undecodable_marker_name(self) -> None:
-        # Round-9 probe R9-01's sibling: every diagnostic the registry
-        # prints must ENCODE as UTF-8 — on Linux a flipped bit in a file
-        # NAME arrives as a lone surrogate (surrogateescape), and printing
-        # it raw put the escape into the kernel's stderr frame, which the
-        # host's serde_json rejects: "Kernel protocol error" for every
-        # cell, every boot. _shown renders the byte as printable text.
         import sys
         from io import StringIO
 
         from rlm.factory import _shown
 
-        undecodable_name = "\udcb5 lone.json"  # a Linux listing's surrogateescape
-        # THE PIN: the printed diagnostic must ENCODE as UTF-8 — the raw
-        # name cannot (the exact mechanism: the kernel frame carries the
-        # lone-surrogate escape and the host's serde_json rejects it —
-        # "Kernel protocol error" for every cell of the session).
+        undecodable_name = "\udcb5 lone.json"
         _shown(undecodable_name).encode("utf-8")
         self.assertIn("lone.json", _shown(undecodable_name))
-        # The raw form really is undecodable (the flip the fix renders).
         with self.assertRaises(UnicodeEncodeError):
             undecodable_name.encode("utf-8")
 
     @async_test
     async def test_a_scan_stat_fault_costs_nothing(self) -> None:
-        # Round-9 probe R9-02: the load-end marker scan ran OUTSIDE every
-        # recovery unit — a stat fault on a snapshot path killed the
-        # rehydrate AFTER the registry loaded (the boot arm armed nothing;
-        # the first lazy call raised raw).
         import errno
 
         first, middle, last = await self._three_paused_runs()
@@ -10803,7 +9404,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
         def exists(path: Path) -> bool:
             if path.name == f"{middle}.json":
-                # The scan stats the (absent) snapshot next to the marker.
                 raise OSError(errno.EIO, "Input/output error", str(path))
             return real_exists(path)
 
@@ -10814,13 +9414,9 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
         rebooted = self._fresh()
         with patch.object(Path, "exists", exists), patch.object(sys, "stderr", captured):
             rebooted.rehydrate_registry()
-        # All three runs load; the boot arm works afterwards.
         self.assertEqual(set(rebooted._runs), {first, middle, last})
 
     def test_an_unlistable_runs_dir_names_the_loss(self) -> None:
-        # Round-9 probe R9-08: a runs dir that cannot be listed read as
-        # "no runs" with no line — every run lost for the boot, nothing
-        # said so.
         import sys
         from io import StringIO
 
@@ -10835,15 +9431,10 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_graph_guard_prints_once_per_run_per_boot(self) -> None:
-        # Round-9 probe R9-03: the guard printed one line per POLL — a 2s
-        # TUI poll filled the kernel's 64 KiB background buffer with one
-        # repeated line in about 12 minutes. Once per run per boot now.
         import sys
         from io import StringIO
 
         first, _, last = await self._three_paused_runs()
-        # A chained run holds transition_fired events; the seq->sep flip
-        # is a parseable corruption that reaches the graph guard.
         self.store_machine(
             {
                 "states": [state("p", entry=True), state("q"), state("r")],
@@ -10880,9 +9471,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
 
     def test_the_lane_belt_refuses_a_lone_surrogate_frame(self) -> None:
-        # Round-11 R11-04 (MD): the belt had no pin. A frame carrying a
-        # lone surrogate — in a value OR a key — must trip the belt and
-        # refuse its result.
         from rlm.factory import _cap_factory_frame
 
         frame = {"status": "ok", "result": {"runs": [{"runId": "x", "label": "\udc55"}]}}
@@ -10897,18 +9485,12 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
         self.assertEqual(key_frame["status"], "error", "the belt skipped a KEY")
 
     def test_the_cleaner_survives_deep_legal_json(self) -> None:
-        # Round-11 probe R11-03: the recursive cleaner blew the stack on
-        # 500-level legal JSON. The shape-C cleaner carries the depth in C.
         from rlm.factory import _clean_surrogates
 
         deep = json.loads("[" * 500 + "1" + "]" * 500)
         self.assertIs(_clean_surrogates(deep), deep)
 
     def test_a_surrogate_snapshot_name_prints_safe_at_the_site(self) -> None:
-        # Round-11 R11-04 (M1): R9-01 had only a helper-level pin. The
-        # SITE: a rehydrate whose listing carries an undecodable name
-        # (a Linux surrogateescape) prints its skip line through _shown —
-        # the text is UTF-8 encodable (the protocol-safe shape).
         import sys
         from io import StringIO
 
@@ -10926,16 +9508,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_childs_surrogate_json_output_binds_clean_at_the_decode_point(self) -> None:
-        # Round-13 pin MB (the honest decode-point pin, the child's
-        # verified shape): a child's JSON output with a lone-surrogate
-        # KEY (R11-01's channel) — through the REAL _parse_json_output
-        # path — must bind as rendered text in the downstream spawn.
-        # (The earlier "child-output" pin tested the helper directly and
-        # its mutation left the suite green.)
-        # An EMIT-CONTRACT state: the input rides factoryContract.inputs
-        # in the rlm.run frame — the structured payload channel a lone
-        # surrogate KEY rides (R11-01's shape; a plain prompt-only
-        # binding renders through json.dumps and is dumps-safe).
         machine = {
             "states": [
                 {
@@ -10979,20 +9551,12 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_flipped_emoji_bit_costs_its_own_line_not_the_protocol(self) -> None:
-        # Round-10 probe R10-01 (trigger 1): one flipped bit in a persisted
-        # emoji escape keeps the JSON valid and leaves a LONE SURROGATE in
-        # the decoded snapshot — the kernel frame then carried the escape
-        # and the host's serde_json rejected it: "Kernel protocol error"
-        # for the session, every boot. The decode point cleans it now:
-        # the run loads, the status answer renders safe.
         import sys
         from io import StringIO
 
         first, middle, last = await self._three_paused_runs()
         snapshot = self._runs_dir() / f"{middle}.json"
         payload = json.loads(snapshot.read_text(encoding="utf-8"))
-        # Seed a rocket emoji into the run's name, persist, then flip one
-        # bit in its low escape (0x5c -> 0x7c breaks the pair).
         payload["name"] = "review 🚀 sweep"
         raw = json.dumps(payload)
         flipped = raw.replace("\\ud83d\\ude80", "\\ud83d|\\ude80", 1)
@@ -11003,9 +9567,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             rebooted.rehydrate_registry()
         self.assertEqual(set(rebooted._runs), {first, middle, last})
         status = await rebooted.status(middle)
-        # THE PIN: the decoded value carries no lone surrogate CODE POINT
-        # (the host's parser rejects the frame; the belt would trip, but
-        # the decode-point cleaner keeps the value itself safe).
         def _has_lone(value: Any) -> bool:
             if isinstance(value, str):
                 return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
@@ -11019,10 +9580,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_childs_lone_surrogate_output_binds_safely(self) -> None:
-        # Round-10 probe R10-01 (trigger 2) + round-11 R11-01 (the KEY
-        # channel): a child's JSON output carrying a lone-surrogate escape
-        # — in a VALUE or a KEY — used to flow raw into the binding and
-        # every downstream spawn request. The decode point cleans both.
         from rlm.factory import _clean_surrogates, _frame_has_lone_surrogate
 
         dirty = {"\udc55finding": "cut mid \ud83d emoji"}
@@ -11033,10 +9590,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_an_unlistable_runs_dir_names_the_loss_at_boot(self) -> None:
-        # Round-10 probe R10-03: the boot gate mapped every listdir
-        # OSError to False, so the R9-08 line never printed at boot. The
-        # gate opens for a listing fault now (except the fresh-session
-        # FileNotFoundError).
         import sys
         from io import StringIO
 
@@ -11048,10 +9601,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
                 self.assertTrue(_runs_dir_snapshots(), "the gate stayed closed on a listing fault")
 
     def test_the_arm_guard_row_reads_the_error_key(self) -> None:
-        # Round-10 probe R10-05: the arm-guard row stored its failure
-        # under `detail` while the control loop's three other
-        # executor_error rows use `error` — the lane and status read one
-        # shape now.
         src_text = factory_module.__dict__.get("__file__") or __import__("inspect").getsourcefile(factory_module)
         src_text = open(src_text, encoding="utf-8").read()
         guard_at = src_text.find("could not be re-armed after a kernel")
@@ -11063,12 +9612,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_journal_replay_cleans_a_pending_batch(self) -> None:
-        # Round-12 probe J2: a settle's batch lives ONLY in the journal
-        # (the snapshot predates it). One bit flip in its persisted emoji
-        # escape left a lone surrogate that the replay carried into the
-        # rehydrated run — the boot arm's first act was the poisoned
-        # rlm.run frame, every boot (a mid-spawn SIGKILL leaves the
-        # journal the only record). The replay decode point cleans.
         import sys
         from io import StringIO
 
@@ -11088,8 +9631,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             await asyncio.sleep(0)
         run.task.cancel()
         self.executor._persist_run(run)
-        # Seed the journal with a batch row whose content carries a lone
-        # surrogate (one flipped bit in an emoji escape).
         journal = _runs_dir() / f"{run_id}{ADMISSIONS_JOURNAL_SUFFIX}"
         row = json.dumps(
             {
@@ -11121,9 +9662,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
                     )
 
     def test_a_python_states_surrogate_output_binds_clean(self) -> None:
-        # Round-12 pin MP: the _python_outputs cleaner had no pin. A
-        # python state's stdout JSON carrying a lone surrogate (a key or a
-        # value) renders safe at the decode point.
         from rlm.factory import _frame_has_lone_surrogate, _python_outputs
 
         spec = {"outputs": [{"name": "plan", "type": "text"}]}
@@ -11134,10 +9672,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_marker_stat_error_costs_its_own_line(self) -> None:
-        # R8-02/F1: on the repo floor (3.11), Path.exists() re-raises
-        # every OSError outside ENOENT/ENOTDIR/EBADF/ELOOP — a metadata
-        # read error on exactly the marker's inode escaped the loop one
-        # line above the r7 read fix, killing the whole rehydrate.
         import errno
         import pathlib
 
@@ -11149,11 +9683,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
         def exists(path: pathlib.Path) -> bool:
             if path.name == f"{middle}.persist-failed":
-                # The repo floor's shape (3.11): Path.exists() re-raises
-                # OSError outside its ENOENT/ENOTDIR/EBADF/ELOOP set — a
-                # metadata read error on exactly the marker's inode. (On
-                # 3.13+ pathlib swallows it, so the raise is injected at
-                # the seam the guard actually owns.)
                 raise OSError(errno.EIO, "Input/output error", str(path))
             return real_exists(path)
 
@@ -11169,8 +9698,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_an_unhashable_run_id_costs_its_run_alone(self) -> None:
-        # R8-02/F2: a payload run_id that is not a string raised TypeError
-        # at the registry insert, OUTSIDE every recovery unit.
         import sys
         from io import StringIO
 
@@ -11188,11 +9715,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_flipped_order_bit_costs_its_run_alone(self) -> None:
-        # R8-01/F3: a snapshot whose JSON stays valid but whose order
-        # names a state that does not exist loads with no skip line and
-        # then raised a raw KeyError in the arm loop and the unscoped
-        # graph — the boot arm died arming NOTHING and the factory page
-        # errored for every run, all boot.
         import sys
         from io import StringIO
 
@@ -11212,14 +9734,10 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             armed = factory_module._DEFAULT_EXECUTOR
             assert armed is not None
             self.assertNotIn("factory boot arm failed", captured.getvalue())
-            # The corrupt run was REFUSED AT LOAD (the order/states check
-            # fires inside the recovery unit — a louder, earlier outcome
-            # than the arm-loop guard); the healthy runs still armed.
             self.assertNotIn(middle, armed._runs)
             self.assertIn(f"factory run snapshot {middle}.json is unreadable", captured.getvalue())
             for rid in (first, last):
                 self.assertIsNotNone(armed._runs[rid].task, f"{rid} not armed")
-            # The unscoped graph and the view lane answer the healthy runs.
             graph = armed.graph()
             self.assertTrue({first, last} <= {row["run_id"] for row in graph["runs"]})
             lane = await armed.activity({"action": "graph"})
@@ -11233,15 +9751,10 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_flipped_event_key_bit_costs_its_run_alone(self) -> None:
-        # R8-01/F4: a "seq" -> "sep" flip in one event makes the unscoped
-        # graph's edge sort raise TypeError for the WHOLE poll; with the
-        # per-run guard the healthy run still answers.
         import sys
         from io import StringIO
 
-        # A healthy paused run on both sides.
         first, _, last = await self._three_paused_runs()
-        # A chained run in the middle (it holds transition_fired events).
         self.store_machine(
             {
                 "states": [state("p", entry=True), state("q"), state("r")],
@@ -11275,10 +9788,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_stray_json_copy_does_not_shadow_the_live_snapshot(self) -> None:
-        # R8-04/C4: an operator backup left in the runs dir under a
-        # .json name used to silently REPLACE the live run (the registry
-        # keys by the payload id, not the file name). The stem check
-        # refuses it loudly.
         import sys
         from io import StringIO
 
@@ -11297,16 +9806,10 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_belt_names_an_unreadable_marker(self) -> None:
-        # R8-05/a2: the belt (the existence line) had no test — removing
-        # it kept the suite green. chmod 000 must print the exact line
-        # and never block the load.
         import sys
         from io import StringIO
 
         first, middle, last = await self._three_paused_runs()
-        # A marker that cannot be read (a directory at the path raises
-        # IsADirectoryError for ANY user — chmod 000 alone does not stop
-        # a root-owned container kernel).
         marker = self._runs_dir() / f"{middle}.persist-failed"
         marker.mkdir()
         self.addCleanup(lambda: shutil.rmtree(marker, ignore_errors=True))
@@ -11319,10 +9822,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_first_write_failure_names_the_lost_run(self) -> None:
-        # R8-03/C3: when the failed write is the run's FIRST, there is
-        # no snapshot to walk — the marker was read only by a human ls
-        # and the run was lost entirely (its children under the
-        # supervisor, no owner). The load-end scan names every such loss.
         import sys
         from io import StringIO
 
@@ -11339,11 +9838,8 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
             assert time.monotonic() < deadline, "the child never admitted"
             await asyncio.sleep(0)
         run.task.cancel()
-        # The FIRST write fails: the staging path is a directory.
         blocker = self._runs_dir() / f".{run_id}.json.tmp"
         blocker.mkdir()
-        # Remove the run's earlier snapshots/journals so this persist is
-        # the FIRST (the marker then names a run with no snapshot at all).
         for suffix in (".json", ".admissions.jsonl"):
             path = self._runs_dir() / f"{run_id}{suffix}"
             path.unlink(missing_ok=True)
@@ -11360,10 +9856,6 @@ class FactoryRegistryCorruptionTest(_ExecutorTestCase):
 
 
 class FactoryCrossLanePauseBudgetTest(_ExecutorTestCase):
-    """Round-3 probe R3A: the join refactor moved the max_transitions
-    pause into _fire_transition and silently dropped the budget layer's
-    _mark_paused call — a cross-lane regression only the merged shape
-    exposes (the join lane's base predates the budget layer)."""
 
     @async_test
     async def test_a_max_transitions_pause_excludes_its_wait_from_the_budget(self) -> None:
@@ -11389,7 +9881,6 @@ class FactoryCrossLanePauseBudgetTest(_ExecutorTestCase):
             await asyncio.sleep(0)
         self.assertEqual(run.pause_reason, "max_transitions exceeded")
         self.assertIsNotNone(run.pause_started_at, "the pause was never marked")
-        # The operator waits 2 hours.
         self.clock.advance(7_200.0)
         await rlm_module.rlm.factory.resume(result["run_id"])
         deadline = time.monotonic() + 30
@@ -11398,17 +9889,10 @@ class FactoryCrossLanePauseBudgetTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "the run never settled"
             await asyncio.sleep(0)
-        # THE PIN: the 2h pause never folded into the budget — the run
-        # completes, not re-paused on the budget.
         self.assertEqual(run.state, "done")
 
 
 class FactoryRunTombstoneTest(_ExecutorTestCase):
-    """Round-4 probe R4-03: a terminal run leaves a durable tombstone —
-    after any restart, status answers the retirement record instead of
-    'unknown factory run', so an owner can tell by-design retirement from
-    a lost registry (the incident that steered the false 'Part B failed'
-    verdict)."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -11449,14 +9933,10 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "the run never finished"
             await asyncio.sleep(0)
-        # The runs dir holds no live snapshot (terminal runs retire) —
-        # but the tombstone ledger holds the record.
         runs_dir = self.artifacts / "factory-runs"
         self.assertFalse((runs_dir / f"{run_id}.json").exists())
         ledger = runs_dir / "retired.jsonl"
         self.assertTrue(ledger.exists(), "the terminal run left no tombstone")
-        # The restart: a new executor; status must answer the RECORD, not
-        # 'unknown factory run'.
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         rebooted.rehydrate_registry()
         self.assertNotIn(run_id, rebooted._runs)
@@ -11464,15 +9944,11 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
         self.assertEqual(status["run_id"], run_id)
         self.assertEqual(status["state"], "done")
         self.assertTrue(status["retired"], "status did not answer the tombstone")
-        # A genuinely unknown id still raises.
         with self.assertRaises(ValueError):
             await rebooted.status("no-such-run")
 
     @async_test
     async def test_a_stopped_run_tombstones_its_reason(self) -> None:
-        # A run stopped MID-flight (the runner-t0013 shape: an owner stops
-        # a live run): the stop's terminal retire tombstones the state and
-        # the reason, so a post-restart status can answer it.
         self.store_machine(
             {"states": [{"id": "a", "entry": True, "subagent": "worker"}]},
             spec_id="tomb2",
@@ -11500,11 +9976,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
 
     @async_test
     async def test_the_retired_ledger_stays_bounded_and_answers_the_latest(self) -> None:
-        # Round-5 probes R5-02 + R5-03: the ledger compacts to its read
-        # window (no unbounded growth, no whole-file reads past the
-        # window), and the LAST tombstone line wins (a done -> stop()
-        # re-tombstone answers 'stopped' after the restart, matching the
-        # in-boot answer).
         from rlm.factory import RETIRED_RUNS_READ_LIMIT
 
         self.store_machine(
@@ -11521,15 +9992,11 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "the run never finished"
             await asyncio.sleep(0)
-        # THE BOUND: retire more runs than the read window; the ledger
-        # keeps only its trailing lines.
         for i in range(RETIRED_RUNS_READ_LIMIT + 50):
             self.executor._retire_run_files(run, self.artifacts / "factory-runs")
         ledger = (self.artifacts / "factory-runs" / "retired.jsonl").read_text(encoding="utf-8")
         line_count = len([line for line in ledger.splitlines() if line.strip()])
         self.assertLessEqual(line_count, RETIRED_RUNS_READ_LIMIT, "the ledger grew past its window")
-        # THE LATEST WINS: stop() on the done run re-tombstones 'stopped';
-        # a post-restart status answers the trailing record.
         await rlm_module.rlm.factory.stop(run_id)
         deadline = time.monotonic() + 30
         while True:
@@ -11544,11 +10011,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_corrupt_ledger_byte_never_kills_the_retire_path(self) -> None:
-        # Round-6 finding 1: one invalid-UTF-8 byte in retired.jsonl
-        # escaped the compaction's except OSError (UnicodeDecodeError is a
-        # ValueError) — every FUTURE terminal transition crashed with the
-        # snapshot already unlinked: no milestone, no tombstone, NO
-        # durable trace. The read decodes with replacement now.
         self.store_machine(
             {"states": [{"id": "a", "entry": True, "subagent": "worker"}]},
             spec_id="utf8",
@@ -11563,8 +10025,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "the run never finished"
             await asyncio.sleep(0)
-        # Seed the ledger with an invalid byte, then retire AGAIN: the
-        # retire must survive and tombstone.
         ledger = self.artifacts / "factory-runs" / "retired.jsonl"
         ledger.write_bytes(b'{"run_id": "seed", "state": "done"}\n\xff\xfe\n')
         self.executor._retire_run_files(run, self.artifacts / "factory-runs")
@@ -11572,10 +10032,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
         self.assertIn(run_id, text, "the retire crashed or lost the tombstone")
 
     def test_a_midwrite_fault_keeps_the_prior_tombstones(self) -> None:
-        # Round-6 finding 2: the ledger rewrite was an in-place
-        # truncate+write — a mid-write fault wiped prior tombstones and a
-        # mid-window reader saw an empty ledger. The rewrite stages and
-        # os.replace's now, atomic like the snapshot path.
         import unittest.mock as mock_mod
 
         ledger = self.artifacts / "factory-runs" / "retired.jsonl"
@@ -11585,20 +10041,14 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
             encoding="utf-8",
         )
         run = FactoryRun(run_id="r9", spec_id="s", name=None, machine={"states": [], "transitions": []})
-        # A write that faults mid-rewrite: os.replace raises.
         with mock_mod.patch("rlm.factory.os.replace", side_effect=OSError("disk full")):
             self.executor._retire_run_files(run, self.artifacts / "factory-runs")
-        # The prior ledger stands (the staging file was the only victim).
         text = ledger.read_text(encoding="utf-8")
         self.assertEqual(len([l for l in text.splitlines() if l.strip()]), 5,
                          "the mid-write fault wiped the prior tombstones")
 
     @async_test
     async def test_a_finished_run_whose_marker_outlived_it_is_not_called_lost(self) -> None:
-        # Round-9 probe R9-05: a run FINISHED but its marker unlink
-        # failed (a crash between the retire's unlinks, or a directory at
-        # the marker path). The next boot must not call a finished run
-        # lost — status answers its tombstone.
         import sys
         from io import StringIO
 
@@ -11616,8 +10066,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "the run never finished"
             await asyncio.sleep(0)
-        # The retire tombstoned the run; the marker unlink "failed" (a
-        # directory at the marker path).
         marker = self._runs_dir() / f"{run_id}.persist-failed"
         marker.mkdir()
         self.addCleanup(lambda: shutil.rmtree(marker, ignore_errors=True))
@@ -11638,11 +10086,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_crashed_unlink_keeps_the_tombstone(self) -> None:
-        # Round-10 probe R10-04: the tombstone used to write AFTER the
-        # unlinks — a crash between them left a FINISHED run with no
-        # durable record, and the load-end loss line called it lost at
-        # every boot. The tombstone writes FIRST now: a crashed unlink
-        # leaves it standing, and status answers the retirement.
         import sys
         from io import StringIO
 
@@ -11660,17 +10103,10 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
                 break
             assert time.monotonic() < deadline, "the run never finished"
             await asyncio.sleep(0)
-        # A retire whose unlinks all crash (the tombstone must have
-        # written FIRST): mock the unlink to raise.
         runs_dir = self._runs_dir()
         runs_dir_leg = runs_dir / "retired.jsonl"
-        # The finalize's own retire already tombstoned the run; clear the
-        # ledger so the pinned retire is the ONLY writer.
         runs_dir_leg.unlink(missing_ok=True)
         captured = StringIO()
-        # A process crash mid-retire (the power-loss shape): an
-        # UNcaught interruption between the first unlink and the rest.
-        # Tombstone-first keeps the record; unlinks-first loses it.
         os_module = __import__("os")
 
         def crashing_unlink(path, *args, **kwargs):
@@ -11682,7 +10118,7 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
             try:
                 self.executor._retire_run_files(run, runs_dir)
             except KeyboardInterrupt:
-                pass  # the crash the retire must survive in its ORDERING
+                pass
         self.assertTrue(runs_dir_leg.exists(), "the crashed unlinks lost the tombstone")
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         status = await rebooted.status(run_id)
@@ -11690,10 +10126,6 @@ class FactoryRunTombstoneTest(_ExecutorTestCase):
 
     @async_test
     async def test_a_lone_surrogate_in_a_tombstone_answers_safe(self) -> None:
-        # Round-11 probe R11-02 (the ledger decode point): a lone
-        # surrogate in a tombstone's name returned through status — a
-        # model print of it was rejected on the real kernel. The scan
-        # cleans its rows.
         from rlm.factory import RETIRED_RUNS_FILE, _runs_dir
 
         ledger = _runs_dir() / RETIRED_RUNS_FILE

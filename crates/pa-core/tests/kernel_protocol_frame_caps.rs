@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,12 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier integration test: an oversized protocol line poisons the child
-//! and lands in protocol repair instead of buffering until OOM. A fake
-//! runtime streams 33 Mi of unterminated output for one request and answers
-//! every other request normally, so the repair's child serves the follow-up.
-
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -23,11 +16,7 @@ use pa_core::kernel::shared::{
     ExecuteOptions, ExecuteStatus, HostRequestHandlers, KernelManagerOptions, KernelShutdownOptions,
 };
 
-/// Speaks protocol v3: ready, then per request the oversized unterminated
-/// line (the corruption under test), a multi-MiB blank line followed by a
-/// plain stdout frame (the linear-scan test), or a plain done frame.
 fn fake_runtime_path() -> std::path::PathBuf {
-    // An immutable program avoids writable executable descriptors during concurrent spawns.
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/protocol_caps_kernel.py")
 }
@@ -65,8 +54,6 @@ async fn oversized_unterminated_protocol_line_poisons_and_repairs() {
         "unexpected error: {error:#}"
     );
 
-    // The poisoned child is replaced by the protocol repair; the follow-up cell (the replacement
-    // also speaks the fake protocol) serves normally with a plain ok done frame.
     let follow = manager.execute("42", ExecuteOptions::default()).await;
     let follow = follow.expect("follow-up execute must not fail");
     assert_eq!(follow.status, ExecuteStatus::Ok);
@@ -78,8 +65,6 @@ async fn oversized_unterminated_protocol_line_poisons_and_repairs() {
 
 #[tokio::test]
 async fn normal_protocol_lines_still_stream_through_the_bounded_reader() {
-    // Multiple frames in one 64 Ki chunk plus a trailing partial line must
-    // all dispatch: the chunked reader only poisons past the ceiling.
     let manager = manager(fake_runtime_path());
     manager
         .start(KernelStartOptions::default())
@@ -92,8 +77,6 @@ async fn normal_protocol_lines_still_stream_through_the_bounded_reader() {
             .expect("execute must not fail");
         assert_eq!(result.status, ExecuteStatus::Ok);
     }
-    // The ASCII fast path must retain Unicode blank-line handling and continue
-    // dispatching the following nonblank stdout/done frames.
     let unicode = manager
         .execute("unicode-blank-frame", ExecuteOptions::default())
         .await
@@ -102,7 +85,6 @@ async fn normal_protocol_lines_still_stream_through_the_bounded_reader() {
         (unicode.status, unicode.stdout.as_str()),
         (ExecuteStatus::Ok, "big")
     );
-    // Give the teardown its full grace window (the fake lives until EOF).
     let _ = tokio::time::timeout(
         Duration::from_secs(10),
         manager.shutdown(KernelShutdownOptions::default()),
@@ -112,9 +94,6 @@ async fn normal_protocol_lines_still_stream_through_the_bounded_reader() {
 
 #[tokio::test]
 async fn multi_mib_blank_protocol_line_is_read_in_linear_time() {
-    // A 31 MiB blank line arrives in pipe reads of at most 64 KiB; rescanning
-    // the buffered prefix per read would scan >= 8 GB. Blank lines skip
-    // parse_event, so the fixed path pays only the one-pass scan.
     let manager = manager(fake_runtime_path());
     manager
         .start(KernelStartOptions::default())

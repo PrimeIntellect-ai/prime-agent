@@ -1,15 +1,9 @@
-//! Session-side slash-command handling: which commands execute in the
-//! session engine and how their arguments parse; the command table itself
-//! is shared vocabulary in `pa_types::slash_commands` (one table serves
-//! every surface).
-
 pub use pa_types::slash_commands::{
     find_slash_command_suggestion, is_session_slash_command_name, parse_slash_command,
     BuiltinSlashCommand, ResolvedSlashCommand, SlashCommandExecution, SlashCommandRegistry,
     SESSION_SLASH_COMMAND_NAMES,
 };
 
-/// A parsed session slash command (compact/refine/goal/autonomous).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSlashCommand {
     pub name: &'static str,
@@ -17,7 +11,6 @@ pub struct SessionSlashCommand {
     pub text: String,
 }
 
-/// Parse a session command from input; None for non-session commands.
 #[must_use]
 pub fn parse_session_command(
     registry: &SlashCommandRegistry,
@@ -34,7 +27,6 @@ pub fn parse_session_command(
     })
 }
 
-/// Parsed `/refine` options.
 #[derive(Debug, Default, PartialEq)]
 pub struct RefineCommandOptions {
     pub instructions: Option<String>,
@@ -42,8 +34,6 @@ pub struct RefineCommandOptions {
     pub global: bool,
 }
 
-/// Parse `/refine [--global] [instructions]` and `/refine rollback <id>`.
-///
 /// # Errors
 ///
 /// Returns a usage-error string when `rollback` is given without a refinement id.

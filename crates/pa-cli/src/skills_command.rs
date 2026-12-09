@@ -1,10 +1,5 @@
-//! `prime-agent skills`: list every discovered skill and why it is or is not
-//! part of a session started in a directory, from the same resolution the
-//! session and `prime-agent prompt` use.
-
 use crate::config::get_agent_dir;
 
-/// The command's parsed arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SkillsCommandArgs {
     cwd: Option<String>,
@@ -29,7 +24,6 @@ fn parse_args(args: &[String]) -> Result<SkillsCommandArgs, String> {
     Ok(parsed)
 }
 
-/// Run the `skills` command; returns the process exit code.
 pub fn run_skills_command(args: &[String]) -> i32 {
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,

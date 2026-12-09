@@ -1,10 +1,3 @@
-//! Read a machine directory into a [`Machine`].
-//!
-//! Loading parses `machine.toml`, reads every file it names, and checks each
-//! state on its own. [`crate::graph`] then checks how the states fit
-//! together. Both collect every problem instead of stopping at the first,
-//! so one `factory validate` run lists everything to fix.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -28,10 +21,6 @@ pub const CONTEXT_FILE: &str = "prompts/_context.md";
 const LABEL_MAX_CHARS: usize = 64;
 const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
 
-/// Entries of a TOML table in the order the file wrote them.
-///
-/// The workspace's `toml` keeps tables sorted, so order comes from the
-/// keys' spans.
 type Ordered<V> = BTreeMap<Spanned<String>, V>;
 
 fn in_file_order<V>(table: Ordered<V>) -> Vec<(String, V)> {
@@ -170,8 +159,6 @@ impl FileSource<'_> {
     }
 }
 
-/// Load and check one machine directory.
-///
 /// # Errors
 /// Returns every problem found, in file order.
 pub fn load_machine_dir(dir: &Path) -> Result<Machine, Vec<Diagnostic>> {
@@ -191,7 +178,6 @@ pub fn load_machine_dir(dir: &Path) -> Result<Machine, Vec<Diagnostic>> {
     }
 }
 
-/// Load and check an in-memory converted machine directory before writing it.
 pub(crate) fn load_machine_files(
     files: &[crate::convert::DirFile],
 ) -> Result<Machine, Vec<Diagnostic>> {
@@ -354,7 +340,6 @@ const PYTHON_KEYWORDS: [&str; 32] = [
     "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
 ];
 
-/// A name usable as a Python identifier and a prompt placeholder.
 pub(crate) fn is_identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars
@@ -608,7 +593,6 @@ enum Presence {
     Optional,
 }
 
-/// Read a UTF-8 file the machine names. The path stays inside the dir.
 fn read_text_file(
     source: FileSource<'_>,
     relative: &str,
@@ -1169,7 +1153,6 @@ fn build_route(
     })
 }
 
-/// The slot a route switches on, when it names a real output (and field).
 pub(crate) fn routed_slot<'a>(
     state: &'a State,
     route: &Route,

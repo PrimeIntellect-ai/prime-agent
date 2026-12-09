@@ -1,7 +1,3 @@
-//! Abort and settlement helpers for the agent loop: the `raceWithAbort`
-//! wrapper, `settlePostTurn`, `pollMessagesUnlessAborted`, and aborted
-//! assistant-message construction.
-
 use crate::abort::{is_abort_error, AbortSignal, ABORT_ERROR_MESSAGE};
 use crate::types::{AgentMessage, AssistantContent, AssistantMessage, StopReason};
 use std::future::Future;
@@ -25,7 +21,6 @@ pub(crate) enum PostTurnResult<T> {
     Aborted,
 }
 
-/// Abort rejections collapse into `Aborted`; every other error propagates.
 pub(crate) async fn settle_post_turn<T>(
     operation: impl Future<Output = anyhow::Result<T>>,
     signal: Option<&AbortSignal>,
@@ -59,8 +54,6 @@ fn clone_assistant_content(content: &[AssistantContent]) -> Vec<AssistantContent
     content
         .iter()
         .map(|part| match part {
-            // TS clones the arguments object per toolCall; Value::clone is a
-            // full copy, which is at least as safe.
             AssistantContent::ToolCall(tool_call) => AssistantContent::ToolCall(tool_call.clone()),
             AssistantContent::Text(text) => AssistantContent::Text(text.clone()),
             AssistantContent::Thinking(thinking) => AssistantContent::Thinking(thinking.clone()),

@@ -1,9 +1,3 @@
-//! The worker's RLM quiescence barrier e2e: `wait_for_headless_completion` with
-//! `waitForRlmQuiescence` owns the parent's idle, then every admitted descendant
-//! run's settlement, looping back through the idle wait (work may start at the
-//! child-settlement boundary). Skips on machines without a live install.
-// zombie_processes: the timeout panic path cannot wait on the child; the test
-// process exits immediately afterwards, reaping it.
 #![allow(clippy::zombie_processes)]
 #![cfg(unix)]
 
@@ -37,15 +31,10 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: the ambient env exports a real one; point fallbacks at
-        // the sandbox.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers into
-        // later test binaries: the supervisor-lost exit runs on this short window
-        // instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -58,8 +47,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -95,7 +82,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -160,7 +146,6 @@ impl Client {
     }
 }
 
-/// The parent's tracked-children wire surface (`get_rlm_children`).
 fn rlm_children_rows(client: &mut Client, id: &str, parent: &str) -> Vec<Value> {
     client.send_command(
         id,
@@ -208,8 +193,6 @@ fn await_receipt(receipt: &Path) -> String {
     }
 }
 
-/// The spawn turn's kernel cell: spawn one RLM child via the product `rlm.spawn` and
-/// record its child id.
 fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import json, traceback\ntry:\n    handle = await rlm.spawn(\"run the lane task\", name=\"kid\")\n    open({receipt:?}, \"w\").write(json.dumps({{\"rlm_child_id\": handle.rlm_child_id}}))\n    print(handle.rlm_child_id)\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -218,8 +201,6 @@ fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// One held response keeps the child's turn past the parent's idle, so the barrier
-/// must own it.
 fn write_child_script(dir: &Path) -> PathBuf {
     let script = dir.join("child.json");
     std::fs::write(
@@ -230,8 +211,6 @@ fn write_child_script(dir: &Path) -> PathBuf {
     script
 }
 
-/// The parent's faux script whose turns run the spawn cell; the third response
-/// answers the settled child's terminal-notice turn (the watcher queues it).
 fn write_parent_script(dir: &Path, first_cell: &str) -> PathBuf {
     let script = dir.join("parent.json");
     std::fs::write(
@@ -252,8 +231,6 @@ fn write_parent_script(dir: &Path, first_cell: &str) -> PathBuf {
     script
 }
 
-/// Create a scripted parent session through the supervisor. The create's
-/// `childScript` (harness seam) makes every `rlm.spawn` child a scripted worker.
 fn create_parent(
     client: &mut Client,
     dir: &Path,
@@ -281,7 +258,6 @@ fn create_parent(
     created["data"].clone()
 }
 
-/// The parent's messages as one JSON string (the barrier's answer-time read).
 fn messages_text(client: &mut Client, id: &str, parent_id: &str) -> String {
     client.send_command(
         id,
@@ -290,8 +266,6 @@ fn messages_text(client: &mut Client, id: &str, parent_id: &str) -> String {
     client.read_response(id)["data"].to_string()
 }
 
-/// One scripted lane with a held scripted child: the parent went idle with the
-/// child's 5s held turn in flight, ready for the barrier.
 struct HeldChildLane {
     _daemon: Daemon,
     _dir: tempfile::TempDir,
@@ -322,8 +296,6 @@ fn spawn_held_child_lane(kernel_python: &Path) -> HeldChildLane {
         .expect("parent active session id")
         .to_string();
 
-    // Turn 1: the kernel cell spawns the child; the parent settles while the child's
-    // held turn runs on.
     run_turn(&mut client, &parent_id, "spawn the kid", "t1");
     let spawned: Value =
         serde_json::from_str(&await_receipt(&spawn_receipt)).expect("spawn receipt json");
@@ -345,8 +317,6 @@ fn spawn_held_child_lane(kernel_python: &Path) -> HeldChildLane {
     }
 }
 
-/// The barrier must answer only after the held child turn settles and the terminal
-/// notice it queues drains; the pre-fix worker answered at the parent's idle.
 #[test]
 fn headless_completion_waits_for_rlm_quiescence() {
     let Some(kernel_python) = kernel_python() else {
@@ -384,9 +354,6 @@ fn headless_completion_waits_for_rlm_quiescence() {
     );
 }
 
-/// `wait_for_idle` with `waitForRlmQuiescence: true` is the same barrier:
-/// the parent's settle watcher waits on a child this way, so a child with
-/// running subagents is not idle until its whole subtree settled.
 #[test]
 fn wait_for_idle_waits_for_rlm_quiescence() {
     let Some(kernel_python) = kernel_python() else {
@@ -449,14 +416,6 @@ fn wait_for_idle_waits_for_rlm_quiescence() {
     );
 }
 
-/// The barrier reads the run's settlement, not the roster status: the
-/// roster flips terminal inside the watcher's settle grace, and the
-/// record only settles at the settle funnel - after the grace re-check,
-/// the usage emit, and the terminal-notice delivery (TS keeps
-/// `run.status` and `run.settled`, set in the run's `finally`, apart). A
-/// barrier sent once the roster says `done` must still hold for the
-/// terminal notice's parent turn; a status-reading barrier answers
-/// inside the settle window.
 #[test]
 fn headless_completion_holds_through_the_settle_window() {
     let Some(kernel_python) = kernel_python() else {
@@ -464,8 +423,6 @@ fn headless_completion_holds_through_the_settle_window() {
     };
     let mut lane = spawn_held_child_lane(&kernel_python);
 
-    // The roster says `done` here while the child's run has not settled yet: this is
-    // the settle window the barrier must hold through.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let rows = rlm_children_rows(&mut lane.client, "g1", &lane.parent_id);

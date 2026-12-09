@@ -1,20 +1,11 @@
-//! RLM children on a hard-killed parent worker (the #246 adjacent gap): TS hosts children
-//! IN the parent's process, so a `SIGKILLed` parent takes them down; the Rust redesign hosts
-//! each child as its own worker and the #246 close lives in the parent's teardown paths,
-//! all bypassed by SIGKILL — so the supervisor's worker-death monitoring performs the close
-//! (a plain stop; grandchildren cascade). Tests skip without a live kernel install.
-// Stack-resident futures by design; boxing for a lint tick is a perf regression.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; narrowing casts sit at bounded OS/protocol boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -48,7 +39,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -59,14 +49,10 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: the ambient environment exports a real
-        // agent dir; point every fallback at the test sandbox instead.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers into later
-        // test binaries: the supervisor-lost exit runs here.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -79,7 +65,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
     }
 }
 
-/// The kernel Python; `PA_E2E_KERNEL_PYTHON` points at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -115,7 +100,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -180,7 +164,6 @@ impl Client {
     }
 }
 
-/// Poll until a condition over the supervisor client yields a value.
 fn wait_until<T>(
     client: &mut Client,
     budget: Duration,
@@ -196,7 +179,6 @@ fn wait_until<T>(
     }
 }
 
-/// The supervisor roster's resident session summaries (the plain `list` wire surface).
 fn roster_summaries(client: &mut Client, id: &str) -> Vec<Value> {
     client.send_command(id, &json!({ "type": "list" }));
     let list = client.read_response(id);
@@ -207,7 +189,6 @@ fn roster_summaries(client: &mut Client, id: &str) -> Vec<Value> {
         .expect("sessions array")
 }
 
-/// The `list --all` surface: resident summaries plus the passive ledger rows.
 fn all_roster_summaries(client: &mut Client, id: &str) -> Vec<Value> {
     client.send_command(id, &json!({ "type": "list", "all": true }));
     let list = client.read_response(id);
@@ -218,7 +199,6 @@ fn all_roster_summaries(client: &mut Client, id: &str) -> Vec<Value> {
         .expect("sessions array")
 }
 
-/// The parent's tracked-children wire surface (`get_rlm_children`).
 fn rlm_children_rows(client: &mut Client, id: &str, parent: &str) -> Vec<Value> {
     client.send_command(
         id,
@@ -235,7 +215,6 @@ fn rlm_children_rows(client: &mut Client, id: &str, parent: &str) -> Vec<Value> 
         .expect("children array")
 }
 
-/// Run one turn (prompt + idle wait) on the session.
 fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     client.send_command(
         id,
@@ -252,8 +231,6 @@ fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     assert_eq!(idle["success"], true, "wait_for_idle failed: {idle}");
 }
 
-/// Poll for a kernel cell's receipt content (the cell writes its verdict;
-/// an empty read is the create-before-write window, not a verdict yet).
 fn await_receipt(receipt: &Path) -> String {
     let deadline = Instant::now() + Duration::from_mins(1);
     loop {
@@ -271,8 +248,6 @@ fn await_receipt(receipt: &Path) -> String {
     }
 }
 
-/// The kernel cell of the spawn turn: spawn one RLM child through the
-/// product `rlm.spawn` surface and record its child id.
 fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import json, traceback\ntry:\n    handle = await rlm.spawn(\"run the lane task\", name=\"kid\")\n    open({receipt:?}, \"w\").write(json.dumps({{\"rlm_child_id\": handle.rlm_child_id}}))\n    print(handle.rlm_child_id)\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -281,8 +256,6 @@ fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// The kernel cell that creates one depth-0 resident root session through
-/// the product `rlm.create_session` surface.
 fn create_session_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import json, traceback\ntry:\n    handle = await rlm.create_session(\"root session task\", name=\"rootkid\")\n    open({receipt:?}, \"w\").write(json.dumps({{\"name\": handle.name}}))\n    print(handle.name)\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -291,8 +264,6 @@ fn create_session_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// The child's scripted engine: one held response keeps its task turn running while
-/// the parent dies, so the death close lands on a live child.
 fn write_child_script(dir: &Path) -> PathBuf {
     let script = dir.join("child.json");
     std::fs::write(
@@ -303,7 +274,6 @@ fn write_child_script(dir: &Path) -> PathBuf {
     script
 }
 
-/// The parent's faux script whose turns run the spawn cell.
 fn write_parent_script(dir: &Path, first_cell: &str) -> PathBuf {
     let script = dir.join("parent.json");
     std::fs::write(
@@ -323,8 +293,6 @@ fn write_parent_script(dir: &Path, first_cell: &str) -> PathBuf {
     script
 }
 
-/// Create a scripted parent session through the supervisor. The create's `childScript`
-/// (the harness seam for the TS inherited `sessionConfig`) makes every child scripted.
 fn create_parent(
     client: &mut Client,
     dir: &Path,
@@ -352,8 +320,6 @@ fn create_parent(
     created["data"].clone()
 }
 
-/// The parent worker's process id, read from its durable descriptor; the environ check
-/// guards the kill against a stale pid.
 fn parent_worker_pid(agent_dir: &Path, socket: &Path, parent_id: &str) -> u32 {
     let descriptor_path =
         pa_daemon::descriptor::descriptor_dir(agent_dir, socket).join(format!("{parent_id}.json"));
@@ -373,8 +339,6 @@ fn parent_worker_pid(agent_dir: &Path, socket: &Path, parent_id: &str) -> u32 {
     pid
 }
 
-/// SIGKILL the parent worker (the failure class that bypasses every
-/// worker-side close path).
 fn sigkill(pid: u32) {
     let status = Command::new("kill")
         .arg("-9")
@@ -384,13 +348,6 @@ fn sigkill(pid: u32) {
     assert!(status.success(), "kill -9 {pid} failed: {status}");
 }
 
-/// A parent worker killed with SIGKILL cannot run any teardown (#246's
-/// closes all live in the worker), so the supervisor's death monitoring
-/// closes its resident children: the spawned child's worker leaves the
-/// roster, its session archives, the respawned parent relists the child
-/// as a settled row from the surviving spawn edge, and the child stays
-/// visible as a passive ledger row (the close is a plain stop - the
-/// spawn edge survives, no delete record).
 // The parent pid check reads /proc/<pid>/environ: Linux only.
 #[cfg(target_os = "linux")]
 #[test]
@@ -421,7 +378,6 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
         .to_string();
     let parent_session_id = parent["sessionId"].as_str().expect("parent session id");
 
-    // Turn 1: the kernel cell spawns the child through the parent's registry.
     run_turn(&mut client, &parent_id, "spawn the kid", "t1");
     let spawned: Value =
         serde_json::from_str(&await_receipt(&spawn_receipt)).expect("spawn receipt json");
@@ -439,7 +395,6 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
         std::fs::read_to_string(&spawn_error).unwrap_or_default()
     );
 
-    // The child runs: resident in the supervisor and tracked in the parent's registry.
     let child_row = wait_until(&mut client, Duration::from_mins(1), |client| {
         let rows = rlm_children_rows(client, "g1", &parent_id);
         rows.into_iter()
@@ -456,11 +411,9 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
         .expect("child active session id")
         .to_string();
 
-    // The hard kill: SIGKILL bypasses every worker-side close path.
     let pid = parent_worker_pid(&agent_dir, &socket, &parent_id);
     sigkill(pid);
 
-    // The supervisor's death monitoring closes the child: its worker leaves the roster.
     wait_until(&mut client, Duration::from_mins(1), |client| {
         let summaries = roster_summaries(client, "l2");
         summaries
@@ -469,8 +422,6 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
             .then_some(())
     });
 
-    // The close is the shutdown-close shape: the `shutdown` reason keeps the child's resume
-    // entry — NOT archived like a killed close (the stop lifecycle lane).
     let child_session_file = {
         let child_dir = agent_dir
             .join("session-artifacts")
@@ -491,17 +442,12 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
         "the parent-death close keeps the child's resume entry (no archive): {child_session}"
     );
 
-    // The respawned parent reseeds the spawn edge the death close kept.
-    // Its display still says running, so TS exposes the interrupted task
-    // as error rather than presenting it as a completed child.
     wait_until(&mut client, Duration::from_mins(1), |client| {
         rlm_children_rows(client, "g3", &parent_id)
             .into_iter()
             .find(|row| row["id"] == json!(child_id) && row["status"] == "error")
     });
 
-    // The passive row per TS: the spawn edge survived the close (a stop, not a delete),
-    // so `list --all` shows the child under the parent.
     let passive_row = wait_until(&mut client, Duration::from_secs(30), |client| {
         all_roster_summaries(client, "l3")
             .into_iter()
@@ -512,7 +458,6 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
     assert_eq!(passive_row["isSessionActive"], false);
     assert_eq!(passive_row["parentActiveSessionId"], json!(parent_id));
 
-    // The ledger carried the close as a stop, never a delete: no tombstone exists.
     let ledger_dir = agent_dir.join(pa_daemon::rlm_ledger::RLM_LEDGER_DIR);
     let ledger = std::fs::read_dir(&ledger_dir)
         .expect("ledger dir")
@@ -530,9 +475,6 @@ fn sigkill_closes_the_spawned_child_and_passivates_the_row() {
     );
 }
 
-/// `rlm.create_session` depth-0 roots are NOT parent-linked (TS `createRlmRootSession`
-/// carries no `parentActiveSessionId`, so `getChildActiveSessionStates` never matches
-/// them): a created root survives the parent's hard death.
 // The parent pid check reads /proc/<pid>/environ: Linux only.
 #[cfg(target_os = "linux")]
 #[test]
@@ -565,7 +507,6 @@ fn sigkill_keeps_a_created_root_session_running() {
         .expect("parent active session id")
         .to_string();
 
-    // Turn 1: the kernel cell creates the depth-0 root session.
     run_turn(&mut client, &parent_id, "create the root session", "t1");
     let created: Value =
         serde_json::from_str(&await_receipt(&create_receipt)).expect("create receipt json");
@@ -590,11 +531,8 @@ fn sigkill_keeps_a_created_root_session_running() {
             })
     });
 
-    // The hard kill: the supervisor restarts the parent, and its death
-    // close touches parent-linked children only.
     let pid = parent_worker_pid(&agent_dir, &socket, &parent_id);
     sigkill(pid);
-    // The respawn (and with it the death close) settles before the registry reads empty.
     wait_until(&mut client, Duration::from_mins(1), |client| {
         client.send_command(
             "g1",
@@ -608,7 +546,6 @@ fn sigkill_keeps_a_created_root_session_running() {
         .then_some(())
     });
 
-    // The created root session is still resident: the close touches parent-linked children only.
     let survivor = wait_until(&mut client, Duration::from_secs(30), |client| {
         roster_summaries(client, "l2")
             .into_iter()
@@ -617,8 +554,6 @@ fn sigkill_keeps_a_created_root_session_running() {
     assert_eq!(survivor["sessionName"], "rootkid");
 }
 
-/// The kernel cell of the spawn turn for the semantic-edge e2e: spawn one
-/// RLM child through the product surface and record its id + session dir.
 fn semantic_spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     format!(
         "import json, traceback\ntry:\n    handle = await rlm.spawn(\"child task text\", name=\"kid\")\n    open({receipt:?}, \"w\").write(json.dumps({{\"rlm_child_id\": handle.rlm_child_id, \"session_dir\": str(handle.session_dir)}}))\n    print(handle.rlm_child_id)\nexcept Exception:\n    open({error_receipt:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -627,9 +562,6 @@ fn semantic_spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// Parse one semantic-edge ledger file into its events. A file that does
-/// not exist yet reads as empty: the settle poll runs ahead of the
-/// parent's return recording.
 fn semantic_ledger(path: &Path) -> Vec<LedgerEvent> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -641,12 +573,6 @@ fn semantic_ledger(path: &Path) -> Vec<LedgerEvent> {
         .collect()
 }
 
-/// A spawned child's ledger names the spawning request, and the parent
-/// records the child's return before its next request starts (TS
-/// `semanticParentSessionId`/`spawnedByRequestId` +
-/// `recordChildReturned`; the spawn runs mid-turn through the product
-/// `rlm.spawn` surface, and both engines are real over the faux
-/// provider).
 #[test]
 fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_return() {
     let Some(kernel_python) = kernel_python() else {
@@ -661,9 +587,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
     let spawn_receipt = receipts.join("spawn.json");
     let spawn_error = receipts.join("spawn.error");
 
-    // A real-engine child over the faux provider (the same engine choice
-    // as the parent): it builds a session, records its own ledger, and
-    // settles with its scripted reply.
     let child_script = dir.path().join("child.json");
     std::fs::write(
         &child_script,
@@ -697,8 +620,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
         .expect("parent session file")
         .to_string();
 
-    // Turn 1: the kernel cell spawns the child mid-turn through the
-    // product `rlm.spawn` surface.
     run_turn(&mut client, &parent_id, "spawn the kid", "t1");
     let spawned: Value =
         serde_json::from_str(&await_receipt(&spawn_receipt)).expect("spawn receipt json");
@@ -716,10 +637,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
         .expect("child session dir")
         .to_string();
 
-    // The child settles (its scripted reply ends its run), then its
-    // no-reply notice rides the parent's follow-up route.
-    // The registry row carries the RAW run status (`done`, not the
-    // kernel roster's `completed`).
     let settle_deadline = Instant::now() + Duration::from_mins(2);
     loop {
         if rlm_children_rows(&mut client, "g1", &parent_id)
@@ -736,9 +653,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    // The ledger paths are spelled independently of the product's
-    // derivation on purpose: byte-compatible LOCATIONS are part of the TS
-    // parity contract this e2e pins.
     let parent_ledger_path = std::path::Path::new(&parent_session_file)
         .parent()
         .and_then(Path::parent)
@@ -746,10 +660,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
         .map(|artifacts| artifacts.join("semantic-edges.jsonl"))
         .expect("parent ledger path");
     let child_ledger_path = Path::new(&child_session_dir).join("semantic-edges.jsonl");
-    // The registry marks `done` before the parent records the return, and
-    // the notice's follow-up turn starts later still: poll until the
-    // parent ledger holds the return AND a later request (the same
-    // deadline; the terminal shape, not a fixed delay).
     let (parent_ledger, child_ledger) = loop {
         let parent_ledger = semantic_ledger(&parent_ledger_path);
         let child_ledger = semantic_ledger(&child_ledger_path);
@@ -771,8 +681,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
         std::thread::sleep(Duration::from_millis(200));
     };
 
-    // The parent's first turn is the spawning request (the cell runs
-    // inside it, so the anchor names it).
     let spawning_request = parent_ledger
         .iter()
         .find_map(|event| match event {
@@ -801,10 +709,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
             _ => None,
         })
         .expect("the child committed its reply turn");
-    // The parent recorded the child's return with the child's last
-    // committed request, after the spawning turn committed and BEFORE the
-    // notice's follow-up turn minted the parent's next request (the
-    // pending edge must exist before that turn's request_started).
     let returned_at = parent_ledger
         .iter()
         .position(|event| {
@@ -826,9 +730,6 @@ fn a_spawned_child_ledger_names_its_spawning_request_and_the_parent_records_the_
     );
 }
 
-/// The durable session id the child's `session_registered` names (the
-/// parent-side `child_returned` assertions pin the same id across both
-/// ledgers).
 fn child_ledger_session_id(ledger: &[LedgerEvent]) -> String {
     ledger
         .iter()

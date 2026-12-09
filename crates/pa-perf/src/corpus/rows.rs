@@ -1,8 +1,3 @@
-//! One session file's rows: the entry builders over the product's own
-//! serializers (pa-types payloads inside pa-daemon's `SessionEntry`), the
-//! conversation turn generator, and the marker discipline the bench
-//! needles read from the corpus manifest.
-
 use std::io::Write;
 use std::path::Path;
 
@@ -18,9 +13,7 @@ use pa_types::session::{
 
 use crate::rng::{iso_from_millis, Rng};
 
-/// The top-level tools the product exposes to the model.
 const TOOLS: [&str; 5] = ["bash", "edit", "python_repl", "websearch", "attach_image"];
-/// The `custom_message` customType bank (a measured real-session mix).
 const CUSTOM_TYPES: [&str; 8] = [
     "async_bash_completion",
     "heartbeat_prompt",
@@ -31,9 +24,6 @@ const CUSTOM_TYPES: [&str; 8] = [
     "provider_retry_outcome",
     "session_renamed",
 ];
-/// Providers and models a real store carries. No id contains the letter
-/// z: the switch-b row's `zqmark` name must be the only z in the corpus so
-/// the switch query can never fuzzy-match another row.
 const MODELS: [(&str, &str); 5] = [
     ("prime-inference", "glm-5.2"),
     ("prime-inference", "openai/gpt-5.6-sol"),
@@ -41,7 +31,6 @@ const MODELS: [(&str, &str); 5] = [
     ("openai", "gpt-5.4"),
     ("google", "gemini-4-pro"),
 ];
-/// The user-message word bank: plain lowercase words, joined into sentences.
 const WORDS: [&str; 49] = [
     "the",
     "quick",
@@ -93,7 +82,6 @@ const WORDS: [&str; 49] = [
     "frame",
     "needle",
 ];
-/// Bash-output shapes for tool results.
 const TOOL_OUTPUTS: [&str; 6] = [
     "warning: unused variable: `baseline`\n  --> src/lib.rs:42:13\n",
     "test result: ok. 96 passed; 0 failed; 3 ignored\n",
@@ -103,40 +91,25 @@ const TOOL_OUTPUTS: [&str; 6] = [
     "{\"median_ms\": 812.3, \"p95_ms\": 941.0, \"runs\": 10}\n",
 ];
 
-/// One session to generate.
 pub(crate) struct SessionSpec {
     pub id: String,
-    /// Session-start unix milliseconds; entry timestamps derive from it.
     pub start_ms: u64,
     pub cwd: String,
     pub rows: usize,
     pub name: Option<String>,
-    /// A unique string placed in the LAST user message (the bench needle:
-    /// the transcript paints the session tail on open). Its reply is one
-    /// short text line, so rows the product appends at attach cannot push
-    /// the marker off screen.
     pub marker: Option<String>,
     pub parent_session: Option<String>,
     pub rlm_depth: Option<u64>,
-    /// Prefix every generated text block with its ordinal (`ORDINAL_PREFIX` +
-    /// n, counting up in transcript order) so a scrolled screen names how far
-    /// up it is; the marker turn stays untagged.
     pub ordinals: bool,
 }
 
-/// The block-ordinal token: `ord` + the ordinal's digits. No generated
-/// word contains `ord`, so the token is unambiguous on any screen.
 pub const ORDINAL_PREFIX: &str = "ord";
 
-/// What one generated session produced.
 pub(crate) struct Written {
     pub rows: usize,
-    /// The final user-message text (the marker, when one was requested).
     pub last_user_text: String,
 }
 
-/// The deterministic uuid-v7-shaped id stream: timestamp prefix + rng tail
-/// with the version/variant nibbles v7 carries.
 pub(crate) fn session_id(rng: &mut Rng, start_ms: u64) -> String {
     let rand_a = (rng.next_u64() & 0xFFFF) as u32;
     let rand_b = rng.next_u64();
@@ -215,8 +188,6 @@ fn usage(rng: &mut Rng) -> Usage {
     }
 }
 
-/// The row writer: one `SessionEntry` line, exactly as the product's store
-/// serializes it (`type`, `id`, `parentId`, `timestamp`, then the payload).
 struct Rows {
     writer: std::io::BufWriter<std::fs::File>,
     counter: u64,
@@ -257,9 +228,6 @@ impl Rows {
     }
 }
 
-/// One session file: the header line, then the chained entries. Returns the
-/// row count and the last user-message text.
-///
 /// # Errors
 ///
 /// Propagates serialization and filesystem failures.
@@ -326,8 +294,6 @@ pub(crate) fn write_session_file(
         rows.push("session_info", serde_json::json!({ "name": name }), rng)?;
     }
 
-    // The conversation: fill to `rows`, keeping a compaction boundary near
-    // 60% for long sessions and the marker on the final user message.
     let target = spec.rows as u64;
     let mut ordinals = spec.ordinals.then_some(0u64..);
     let mut tag = |text: String| match ordinals.as_mut().and_then(Iterator::next) {
@@ -385,7 +351,6 @@ pub(crate) fn write_session_file(
         )?;
         last_user_text = text;
 
-        // The assistant turn: thinking + text + a tool call, then the result.
         let tool = (!marker_turn && rng.chance(45)).then(|| {
             let name = TOOLS[rng.below(TOOLS.len() as u64) as usize];
             let id = format!("call-{:08x}", rows.counter);

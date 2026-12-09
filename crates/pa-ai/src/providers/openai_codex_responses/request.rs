@@ -1,6 +1,3 @@
-//! Request assembly for the Codex Responses provider: URL resolution,
-//! headers (SSE and WebSocket), JWT account-id extraction, and request ids.
-
 use base64::Engine as _;
 use serde_json::Value;
 
@@ -33,7 +30,6 @@ pub fn resolve_codex_websocket_url(base_url: &str) -> String {
         .replacen("http://", "ws://", 1)
 }
 
-/// Decode the JWT payload and read the `chatgpt_account_id` claim.
 pub fn extract_account_id(token: &str) -> Result<String, String> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -110,7 +106,6 @@ pub fn build_websocket_headers(
     set_header(&mut headers, "originator", "pi");
     set_header(&mut headers, "User-Agent", &platform_user_agent());
     // The WebSocket handshake drops the SSE beta header (matches the TS `delete
-    // wsHeaders["OpenAI-Beta"]`).
     set_header(
         &mut headers,
         "OpenAI-Beta",
@@ -121,13 +116,11 @@ pub fn build_websocket_headers(
     headers
 }
 
-/// Case-insensitive header set (mirrors the `Headers` semantics in the TS).
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
     headers.push((name.to_string(), value.to_string()));
 }
 
-/// The `User-Agent` builder: `pi (<platform> <release>; <arch>)`.
 fn platform_user_agent() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;

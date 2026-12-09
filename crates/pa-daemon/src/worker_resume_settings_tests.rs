@@ -132,9 +132,6 @@ mod resume_settings_tests {
             );
             {
                 let selected = capture.selected.lock().unwrap();
-                // The live-selection adoption carries the create flags and the
-                // saved THINKING level only: the saved MODEL restores through the
-                // engine's session-model restore, so the capture double sees none.
                 assert_eq!(
                     (
                         selected.provider.as_deref(),
@@ -172,8 +169,6 @@ mod resume_settings_tests {
                     .window
                     .is_some());
             }
-            // The worker's core is Arc-shared with its handler seams, so an
-            // in-process drop never releases the store; `kill` is the real teardown.
             let killed = worker.dispatch("kill", &json!({})).await;
             assert!(killed.success, "{killed:?}");
             drop(worker);

@@ -1,12 +1,7 @@
-//! PKCE pair generation: a random 43-character verifier and its S256 challenge. The Codex flow
-//! keeps its own copy (TS duplicates the helper per module the same way).
-
 use base64::Engine as _;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 
-/// A PKCE pair: the verifier is the token-exchange secret, the
-/// challenge travels in the authorization URL.
 pub fn generate_pkce() -> (String, String) {
     let verifier = base64url(&random_bytes(32));
     let challenge = base64url(Sha256::digest(verifier.as_bytes()).as_slice());
@@ -35,7 +30,6 @@ mod tests {
         let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()).as_slice());
         assert_eq!(challenge, expected);
-        // A fresh pair is a fresh secret.
         assert_ne!(verifier, generate_pkce().0);
     }
 }

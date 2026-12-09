@@ -1,5 +1,3 @@
-//! Generic tool-panel rendering and count-only geometry share one preview traversal.
-
 use super::layout::{panel_content_width, RowOutput};
 use super::ToolCallCard;
 use crate::chat::Detail;
@@ -68,17 +66,11 @@ fn traverse(
         );
     }
     out.images(card.result.as_ref(), show_images, theme);
-    // The live timer (operator feature 2026-10-03): while the call runs,
-    // the panel carries the same `Elapsed x.xs` row the bash panel shows,
-    // ticking on the loader spinner's repaints. The settled card keeps
-    // its exact TS shape — the fallback panel renders no duration row —
-    // so the tick retires with the call.
     if super::live_started(card).is_some() {
         super::duration_row(card, theme, content_width, out);
     }
 }
 
-/// Preview the first three source lines, not the first three wrapped rows.
 fn fallback_preview(
     text: &str,
     expanded: bool,
@@ -115,7 +107,6 @@ mod tests {
         Theme::builtin("prime", ColorMode::TrueColor)
     }
 
-    /// The instant `ms` milliseconds ago: the live timer's start.
     fn started_ms_ago(ms: u64) -> std::time::Instant {
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(ms))
@@ -195,9 +186,6 @@ mod tests {
 
     #[test]
     fn running_card_renders_live_elapsed() {
-        // The live timer (operator feature 2026-10-03): a running call
-        // carries the same `Elapsed x.xs` row the bash panel shows,
-        // recomputed on every repaint.
         let card = ToolCallCard {
             id: "t".into(),
             name: "custom".into(),

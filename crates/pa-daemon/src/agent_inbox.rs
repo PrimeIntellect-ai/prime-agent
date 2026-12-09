@@ -1,9 +1,3 @@
-//! The daemon's agent-inbox seams: the settings gate (`agentInbox.*`), the
-//! engine's per-session store slot the worker's notice sink and reminder
-//! read, and the periodic unread-reminder task. The store itself, its
-//! journal, and the `rlm.inbox.*` host requests live in pa-core
-//! (`session_engine::inbox`).
-
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -13,16 +7,10 @@ use crate::agent_engine::AgentSessionEngine;
 use crate::journal::WorkerRecoveryJournal;
 use crate::worker::SessionCore;
 
-/// The poll period while the reminder is disabled (`reminderIntervalMs`
-/// of `0`): a later settings flip still arms it.
 const INBOX_REMINDER_DISABLED_POLL_MS: u64 = 60_000;
 
 impl AgentSessionEngine {
-    /// The current session's inbox store, set at every session build.
-    ///
     /// # Panics
-    ///
-    /// Panics when the inbox slot lock is poisoned.
     pub(crate) fn set_inbox(&self, inbox: Arc<SessionInbox>) {
         *self
             .inbox
@@ -69,11 +57,7 @@ impl AgentSessionEngine {
             .clone()
     }
 
-    /// The current session's inbox store, when a session is built.
-    ///
     /// # Panics
-    ///
-    /// Panics when the inbox slot lock is poisoned.
     pub(crate) fn inbox(&self) -> Option<Arc<SessionInbox>> {
         self.inbox
             .lock()
@@ -251,9 +235,6 @@ pub(crate) fn spawn_inbox_reminder(
                 interval_ms
             };
             tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-            // `0` disables the reminder: this cycle admits nothing; the
-            // poll re-reads the interval next cycle, so a later settings
-            // flip re-arms it.
             if interval_ms == 0 {
                 continue;
             }
@@ -275,9 +256,6 @@ pub(crate) fn spawn_inbox_reminder(
             let Some(inbox) = engine.inbox() else {
                 continue;
             };
-            // The kill switch re-reads each cycle: `agentInbox.enabled:
-            // false` never wakes the agent (the notice sink applies the
-            // same setting per notice).
             if !inbox_enabled(&engine.cwd(), &agent_dir) {
                 continue;
             }

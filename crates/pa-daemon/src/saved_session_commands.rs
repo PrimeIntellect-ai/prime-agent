@@ -1,7 +1,3 @@
-//! The saved-session catalog and peer-roster surface: the supervisor arms
-//! for `rename_saved_session`, `delete_saved_session`, and
-//! `list_agent_peers`; the worker arms the selector forms forward to.
-
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
@@ -22,8 +18,6 @@ pub(crate) fn name_unavailable_error(name: &str, depth: u32) -> String {
     )
 }
 
-/// The reservation key: the JSON-encoded `[depth, parentType, parentValue, name]` tuple - the
-/// parent keyed by its path, its persisted id, or the root scope.
 pub(crate) fn reservation_key(scope: &NameScope) -> String {
     let (parent_type, parent_value) = match (
         scope.depth,
@@ -42,10 +36,7 @@ pub(crate) fn reservation_key(scope: &NameScope) -> String {
     json!([scope.depth, parent_type, parent_value, scope.name]).to_string()
 }
 
-/// The name scope a rename target carries into the availability check;
-/// spawn admissions reserve under the same `[depth, parent, name]` key.
 pub(crate) struct NameScope {
-    /// The renamed session's own id (the availability check ignores it).
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) depth: u32,
@@ -53,8 +44,6 @@ pub(crate) struct NameScope {
     pub(crate) parent_session_path: Option<String>,
 }
 
-/// The roster summary's name-reservation fields, the one projection both
-/// rename scopes read (a saved row by file, a live row by active id).
 fn name_scope_from_summary(summary: &Value, name: String) -> NameScope {
     NameScope {
         id: summary
@@ -75,8 +64,6 @@ fn name_scope_from_summary(summary: &Value, name: String) -> NameScope {
     }
 }
 
-/// One family-catalog row (TS `AgentFamilyCatalogEntry`): the fields the
-/// name-availability assertion reads.
 struct FamilyRow {
     id: String,
     name: Option<String>,
@@ -84,7 +71,6 @@ struct FamilyRow {
     parent_session_path: Option<String>,
 }
 
-/// Depth-0 rows share one scope; deeper rows must share the parent path.
 fn same_name_parent(left: &FamilyRow, right: &NameScope) -> bool {
     if left.depth == 0 && right.depth == 0 {
         return true;
@@ -101,15 +87,10 @@ pub(crate) fn append_saved_session_name(path: &Path, name: &str) -> anyhow::Resu
     session.rewrite()
 }
 
-/// Delete a session file: try the `trash` CLI first, fall back to unlink,
-/// then the hook and the artifact partition removal.
 pub(crate) fn delete_session_file(path: &Path) -> Value {
     delete_session_file_after_file_removed(path, &|_| {})
 }
 
-/// `deleteSessionFile` with its `afterFileRemoved` hook: the hook runs
-/// once the file is gone but BEFORE the artifact partition's removal (the
-/// job-cancel hook needs the partition registered on the store).
 pub(crate) fn delete_session_file_after_file_removed(
     path: &Path,
     after_file_removed: &dyn Fn(&Path),
@@ -134,8 +115,6 @@ pub(crate) fn delete_session_file_after_file_removed(
     }
 }
 
-/// Remove the session's artifact partition
-/// `<root>/session-artifacts/<id>`, only once the session file is gone.
 pub(crate) fn remove_session_artifacts(session_path: &Path) {
     let Some(stem) = session_path
         .file_stem()
@@ -150,7 +129,6 @@ pub(crate) fn remove_session_artifacts(session_path: &Path) {
     let _ = std::fs::remove_dir_all(artifacts);
 }
 
-/// The RLM ledger rename for an offline saved-session rename (best effort).
 pub(crate) fn ledger_rename_by_child_path(
     agent_dir: &Path,
     sessions_dir: &Path,
@@ -178,9 +156,6 @@ pub(crate) fn capture_saved_session_delete(
     session_path: &str,
     known_runtime_kind: Option<&str>,
 ) -> SavedDeleteCapture {
-    // A non-regular file (a FIFO, a device, a directory) is never a
-    // session, and opening one for reading BLOCKS indefinitely on Linux —
-    // the capture reads nothing there.
     let regular = std::fs::metadata(Path::new(session_path)).is_ok_and(|meta| meta.is_file());
     let canonical_path = canonical_session_path(Path::new(session_path))
         .to_string_lossy()
@@ -222,8 +197,6 @@ pub(crate) fn tombstone_saved_session_delete_captured(
 }
 
 impl Supervisor {
-    /// The family-catalog rows: the roster rows plus the saved depth-0
-    /// sessions the roster does not know.
     fn family_rows(&self, extra_sessions_dir: Option<&Path>) -> Vec<FamilyRow> {
         let mut rows = Vec::new();
         {
@@ -252,8 +225,6 @@ impl Supervisor {
             }
         }
         if let Some(dir) = extra_sessions_dir {
-            // The catalog scan takes depth-0 rows only: a parented file
-            // without a recorded depth reads as -1 and stays out.
             for info in crate::session_store::list_sessions(dir) {
                 if info.rlm_depth != 0 || info.parent_session_path.is_some() {
                     continue;
@@ -269,7 +240,6 @@ impl Supervisor {
         rows
     }
 
-    /// A same-name, same-depth, same-parent row that is not the renamed session itself conflicts.
     fn assert_family_name_available(&self, scope: &NameScope) -> Result<(), String> {
         let rows = self.family_rows(self.sessions_dir_path().as_deref());
         for row in rows {
@@ -283,13 +253,10 @@ impl Supervisor {
         Ok(())
     }
 
-    /// The supervisor's sessions dir (the catalog's scan root).
     fn sessions_dir_path(&self) -> Option<PathBuf> {
         crate::paths::sessions_dir(&self.options.agent_dir).ok()
     }
 
-    /// The name-reservation input: the live roster row for the path, else
-    /// the saved session info; a miss answers `Session not found`.
     fn saved_session_name_scope(
         &self,
         session_path: &str,
@@ -322,8 +289,6 @@ impl Supervisor {
         }
     }
 
-    /// `rename_saved_session` (TS supervisor arm): the reservation ladder,
-    /// then the offline catalog rename or the forward to the live worker.
     pub(crate) async fn handle_rename_saved_session(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -363,15 +328,9 @@ impl Supervisor {
                 )
             }
         };
-        // The reservation ladder wraps the whole arm — the offline catalog
-        // rename and the live forward alike (TS `withSessionNameReservation`
-        // holds the key across both).
         match self
             .with_session_name_reservation(&scope, async {
                 if active_session_id.is_none() {
-                    // The offline catalog rename (TS `catalog.rename`):
-                    // append the session_info entry, the ledger rename,
-                    // and the roster row rewrite.
                     let path = Path::new(session_path);
                     if let Err(error) = append_saved_session_name(path, &scope.name) {
                         return (
@@ -393,10 +352,6 @@ impl Supervisor {
                         );
                     }
                     self.rewrite_roster_session_name(session_path, &scope.name);
-                    // The renamed session file can carry passive scheduled
-                    // rows: the catalog snapshot's rows key off the session
-                    // file (TS #2487 invalidates the shared snapshot on the
-                    // saved-session rename).
                     self.invalidate_passive_catalog();
                     return (
                         vec![response_line(&response_success(
@@ -407,8 +362,6 @@ impl Supervisor {
                         false,
                     );
                 }
-                // The live form forwards to the owning worker (TS rewrites
-                // the selector onto the resolved summary's ids).
                 self.route_client_command(
                     command,
                     client_id,
@@ -434,15 +387,6 @@ impl Supervisor {
         }
     }
 
-    /// The rename reservation ladder (TS `withSessionNameReservation` +
-    /// `assertSupervisorSessionNameAvailable`, the supervisor's
-    /// daemon-owned name uniqueness): reserve the scope's
-    /// `[depth, parent, name]` key, assert family name availability, run
-    /// `action` under the reservation, and release the key on every exit —
-    /// a same-key concurrent rename fails with the unavailability error,
-    /// and a family conflict fails before the action runs. The live
-    /// `rename`/`set_session_name` forwards and the saved-session arm
-    /// share this one ladder.
     pub(crate) async fn with_session_name_reservation<T>(
         &self,
         scope: &NameScope,
@@ -470,10 +414,6 @@ impl Supervisor {
         output
     }
 
-    /// The name-reservation scope for a LIVE session's rename forward
-    /// (TS `summaryNameReservationInput` over the routed worker's matched
-    /// summary): the target's roster row, the same fields
-    /// [`Self::saved_session_name_scope`] reads for a saved row.
     pub(crate) fn live_session_name_scope(
         &self,
         active_session_id: &str,
@@ -514,8 +454,6 @@ impl Supervisor {
         }
     }
 
-    /// `delete_saved_session` selector-less: refuse the active session, let a live connected worker
-    /// own the delete, tombstone the ledger, delete the file, drop the roster row.
     pub(crate) async fn handle_delete_saved_session(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -562,8 +500,6 @@ impl Supervisor {
                 );
             }
         }
-        // A worker still hosting the file owns the delete; another
-        // client's worker is invisible (the unknown-target error).
         if let Some(owner) = self.registry.find_by_session_file(session_path).await {
             let owner_id = {
                 let descriptor = owner.descriptor.lock().await;
@@ -585,8 +521,6 @@ impl Supervisor {
                     .forward_with_catalog_timeout(&owner, command, client_id)
                     .await;
                 response.id = Some(command_id.to_string());
-                // The owning worker deleted the file: its binding dies with
-                // it (no successor worker can ever take the file over).
                 if response
                     .data
                     .as_ref()
@@ -609,8 +543,6 @@ impl Supervisor {
             );
         }
         let sessions_dir = self.sessions_dir_path();
-        // Phase 1 while the file is alive; the tombstone waits for the
-        // removal to SUCCEED (see `capture_saved_session_delete`).
         let capture = capture_saved_session_delete(
             session_path,
             roster_entry
@@ -624,7 +556,6 @@ impl Supervisor {
         let result = delete_session_file(Path::new(session_path));
         let removed = result.get("ok").and_then(Value::as_bool) == Some(true);
         if removed {
-            // A deleted session file can carry passive scheduled rows: the catalog must rescan.
             self.invalidate_passive_catalog();
             tombstone_saved_session_delete_captured(
                 &self.options.agent_dir,
@@ -664,8 +595,6 @@ impl Supervisor {
         )
     }
 
-    /// `list_agent_peers`: the requester authenticates with its worker
-    /// token; every other live ready connected worker answers as a peer.
     pub(crate) async fn handle_list_agent_peers(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -721,8 +650,6 @@ impl Supervisor {
                     .map(|entry| entry.summary.clone())
             };
             if let Some(summary) = summary {
-                // A replacement may not have pushed yet. Never serve the old
-                // process's snapshot as the new resident's live state.
                 if summary
                     .get("workerInstanceId")
                     .and_then(Value::as_str)
@@ -744,7 +671,6 @@ impl Supervisor {
     }
 }
 
-/// The roster row's summary projected onto the agent-message peer shape.
 fn agent_peer_summary(summary: &Value) -> Value {
     let mut peer = json!({
         "activeSessionId": summary
@@ -777,8 +703,6 @@ fn agent_peer_summary(summary: &Value) -> Value {
         "parentActiveSessionId",
         "parentSessionId",
         "parentSessionPath",
-        // The child's live note and tool count ride the peer rows: the
-        // parent registry's roster read joins them onto its subagent rows.
         "progressNote",
         "toolUseCount",
         "workerInstanceId",
@@ -806,8 +730,6 @@ fn agent_peer_summary(summary: &Value) -> Value {
 }
 
 impl Worker {
-    /// `rename_saved_session`: a live target renames through the session's
-    /// own rename path (answering with no data); an offline file gets the catalog append.
     pub(crate) fn handle_rename_saved_session(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("rename_saved_session") {
             return response;
@@ -842,8 +764,6 @@ impl Worker {
             })
         };
         if own_file {
-            // The live form answers success with no data, unlike the
-            // `rename` command's summary.
             let mut payload = Map::new();
             payload.insert("name".to_string(), json!(name));
             let mut response = self.handle_rename("rename_saved_session", &Value::Object(payload));
@@ -865,8 +785,6 @@ impl Worker {
         }
     }
 
-    /// `delete_saved_session`: refuse the live session, tombstone the
-    /// ledger, delete the file and its artifacts, answer the delete result.
     pub(crate) async fn handle_delete_saved_session(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("delete_saved_session") {
             return response;
@@ -896,11 +814,7 @@ impl Worker {
         }
         let sessions_dir = crate::paths::sessions_dir(&self.config.agent_dir)
             .unwrap_or_else(|_| self.config.agent_dir.join("sessions"));
-        // Phase 1 while the file is alive; the tombstone waits for a
-        // successful removal (see `capture_saved_session_delete`).
         let capture = capture_saved_session_delete(session_path, None);
-        // The hook runs between the file's removal and the partition's
-        // removal — the durable job cancel (needs the partition registered).
         let result = delete_session_file_after_file_removed(path, &|deleted| {
             self.cancel_deleted_session_jobs(deleted);
         });
@@ -921,8 +835,6 @@ mod tombstone_usage_tests {
     use super::*;
     use serde_json::json;
 
-    /// The two phases in one call; the real delete handler keeps them
-    /// SPLIT. Only the tests use the combined shape.
     fn tombstone_saved_session_delete(
         agent_dir: &Path,
         sessions_dir: &Path,
@@ -1014,9 +926,6 @@ mod tombstone_usage_tests {
                 refine_child: false,
             })
             .unwrap();
-        // The delete goes through a final-component symlink: the capture
-        // happens while the link exists, then phase 2 must still key the
-        // edge at the target.
         let link = sessions_dir.join("link-to-child.jsonl");
         std::os::unix::fs::symlink(&child, &link).unwrap();
         let capture = capture_saved_session_delete(&link.to_string_lossy(), Some("subagent"));

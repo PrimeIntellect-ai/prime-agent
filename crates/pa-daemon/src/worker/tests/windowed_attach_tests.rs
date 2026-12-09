@@ -132,7 +132,6 @@ async fn full_messages(worker: &Worker) -> Vec<Value> {
         .clone()
 }
 
-/// One display-transcript page, optionally anchored to the attached branch leaf.
 async fn page(worker: &Worker, page: Value, leaf: Option<&str>) -> DaemonResponse {
     let mut payload = json!({ "page": page, "capabilities": TUI_CAPABILITIES });
     if let Some(leaf) = leaf {
@@ -345,7 +344,6 @@ async fn pages_continue_into_pre_compaction_history_with_one_summary() {
         "the display walk is the whole branch in order with the summary once at the compaction"
     );
 
-    // A zero limit is an empty page at either end, never a panic under the core lock.
     for empty in [
         json!({ "from": "end", "limit": 0 }),
         json!({ "from": "start", "until": tail_first, "limit": 0 }),
@@ -358,7 +356,6 @@ async fn pages_continue_into_pre_compaction_history_with_one_summary() {
         );
     }
 
-    // The head page and a newer page stop at their bounds.
     let head = page(
         &worker,
         json!({ "from": "start", "until": tail_first, "limit": 5 }),
@@ -386,8 +383,6 @@ async fn pages_continue_into_pre_compaction_history_with_one_summary() {
     );
 }
 
-/// `get_session_messages` reads a slice inside the window without hydrating, its indexes
-/// counting the unloaded prefix; a slice reaching into the prefix hydrates the store.
 #[tokio::test]
 async fn session_messages_hydrate_only_for_the_unloaded_prefix() {
     let dir = session_dir();
@@ -398,7 +393,6 @@ async fn session_messages_hydrate_only_for_the_unloaded_prefix() {
         id: 0,
     };
     let user = |text: &str| json!({ "role": "user", "content": text, "timestamp": 1000u64 });
-    // The window's walk reads the model from the newest assistant row.
     let assistant = |text: &str| {
         let mut message = assistant_message(text);
         message["provider"] = json!("p");
@@ -525,9 +519,6 @@ async fn a_windowed_attach_preserves_iso_and_fractional_prompt_times() {
     }
 }
 
-/// The chunked stream's advertised count is the transcript it carries:
-/// a windowed attach streams the tail alone, and the summary keeps the
-/// session total.
 #[tokio::test]
 async fn a_chunked_windowed_attach_streams_the_count_it_carries() {
     let dir = session_dir();
@@ -562,7 +553,6 @@ async fn a_chunked_windowed_attach_streams_the_count_it_carries() {
     assert_eq!(summary_count, 600);
     assert_eq!(snapshot["messages"].as_array().expect("tail").len(), 512);
 
-    // The supervisor's streaming step (routing.rs `streamed_attach_lines`).
     let (streamed, events) = crate::snapshot_stream::stream_attach(
         data,
         "windowed-session",
@@ -631,8 +621,6 @@ async fn a_windowed_attach_keeps_interleaved_tool_pairs_together() {
         if crossing {
             fixture.row(|prev, id| message_row(prev, id, &result(earlier_id)));
         }
-        // A user !command can finish while an agent tool is still running.
-        // Place this real message role exactly at the nominal 512-row cut.
         fixture.row(|prev, id| {
             message_row(
                 prev,
@@ -686,7 +674,7 @@ async fn branched_worker() -> (tempfile::TempDir, std::sync::Arc<Worker>) {
         id: 0,
     };
     fixture.content.push_str(&message_row(
-        /*prev*/ None,
+        None,
         "sibling",
         &assistant_message("other branch"),
     ));

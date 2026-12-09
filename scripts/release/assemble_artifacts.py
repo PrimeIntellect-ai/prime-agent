@@ -60,15 +60,9 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-# The bundled-catalog validation gate (same release-scripts directory).
 from bundle_catalog import BUNDLED_CATALOG_FILES, validate_bundled_catalog_dir
 from native_compat import stage_native_compat
 
-# Tarball-root payload order mirrors the TS `binaryAssets` list so the
-# installer lane can extract both distributions identically. The binary
-# entry name is platform-dependent (`binary_name_for_target`: the MSVC
-# build ships `prime-agent.exe`), so the list names the binary slot via
-# the placeholder resolved in `main`/`stage_tree`.
 BINARY_PLACEHOLDER = "prime-agent"
 # The licenses of every crate linked into the binary (`write_third_party_notices`).
 THIRD_PARTY_NOTICES = "THIRD-PARTY-NOTICES.txt"
@@ -82,36 +76,16 @@ STAGED_ENTRIES = [
     "LICENSE",
     THIRD_PARTY_NOTICES,
     "README.md",
-    # The bundled catalog assets (spec §3.2 layer 2): staged at the tarball
-    # root beside the binary — the runtime resolves <packageDir>/<name> (the
-    # TS binaryAssets ship them the same way).
     "models.bundled.json",
     "mcp-services.bundled.json",
 ]
 
 
 def binary_name_for_target(target: str) -> str:
-    """The staged binary name for `target`: `prime-agent.exe` on the MSVC
-    Windows target (the name Cargo's linker emits and the installer's
-    `.exe`-aware layout expects), `prime-agent` everywhere else.
-    """
     if "-windows-" in target:
         return "prime-agent.exe"
     return "prime-agent"
 
-# Shipped-content policy: what the installed tree carries beyond the binary.
-#
-# The runtime sidecar ships only what the kernel consumes. The venv
-# bootstrap installs it with `uv pip install <payload>/prime-agent-runtime`
-# (uv's pip interface builds the hatchling wheel, whose target packages
-# only `src/rlm`), and the venv cache identity hashes `src/rlm/*.py` + the
-# packaged machine library under `src/rlm/machines` + `pyproject.toml` — so
-# the pytest suite (`test/`) and the development
-# `uv.lock` (the pip interface never reads the project lockfile) are dead
-# weight in every installed tree, and dropping them changes neither the
-# built wheel nor the bootstrap-version identity. The cache names and
-# suffixes mirror package_release.py's EXCLUDED_* so a stale `.venv` or
-# `__pycache__` cannot ride the payload either.
 RUNTIME_EXCLUDED_NAMES = frozenset({
     "test",
     "uv.lock",
@@ -137,13 +111,6 @@ TARGET_ALIASES = {
 
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 
-# Split-debug decoder sidecars (prime-agent-*.debug / *.debug.gz) are release
-# assets for offline symbolication, NEVER install payload: the installer and
-# the update channel extract the tarball verbatim, so a decoder inside it
-# would ship DWARF bytes to every install. release.yml uploads the decoder
-# as a separate release asset; this assembly hard-fails if one appears in
-# the staging tree or the packed archive (guards the future, not just today:
-# a later staging mistake must fail the release step, not ride the tarball).
 DECODER_SUFFIXES = (".debug", ".debug.gz")
 
 
@@ -178,13 +145,8 @@ def fail_if_decoder_in_archive(archive_path: Path) -> None:
             f"payload): {', '.join(offenders)}"
         )
 
-# A git commit SHA as carried by `${GITHUB_SHA}` (full 40 hex chars, either
-# case accepted).
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
-# The continuous-build version stamp suffix
-# (the trailing SHA keeps the string inside semver prerelease syntax, which
-# both VERSION_RE and the TS installer's release-directory pattern accept).
 CONTINUOUS_SUFFIX = "continuous"
 
 
@@ -242,13 +204,6 @@ def validate_version(version: str) -> None:
 
 
 def continuous_version(version: str, sha: str) -> str:
-    """The stamped runtime version for a continuous build of `sha`.
-
-    The bare `--version` keeps the archive/asset names stable (the rolling
-    release overwrites same-named assets); only the binary's runtime version
-    manifest carries the commit, so `prime-agent --version` reports exactly
-    what was built.
-    """
     stamped = f"{version}-{CONTINUOUS_SUFFIX}.{sha.lower()}"
     if not VERSION_RE.match(stamped):
         fail(f"stamped version {stamped!r} is not valid semver")
@@ -261,10 +216,6 @@ def validate_sha(sha: str) -> None:
 
 
 def copy_runtime_tree(source: Path, target: Path) -> None:
-    """Copy the kernel sidecar, dropping the dev-only files
-    (RUNTIME_EXCLUDED_*): a plain-file, no-link tree like the rest of the
-    payload (symlinks still fail at pack time in `_deterministic_member`).
-    """
 
     def ignore(directory, names):
         return {
@@ -326,16 +277,6 @@ def write_third_party_notices(repo_root: Path, target: str, out: Path) -> None:
 
 
 def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | None) -> dict:
-    """Copy the tarball payload into the staging dir; return per-entry facts.
-
-    `stamped_version` overrides the plain release version in the always-staged
-    `package.json`. The binary reports it at runtime (the same exe-adjacent
-    manifest TS binaryAssets carry; Rust resolves it from `current_exe()`).
-
-    The runtime entry ships the curated content (see
-    RUNTIME_EXCLUDED_*); every other entry is a
-    verbatim copy.
-    """
     binary_name = binary_name_for_target(args.target)
     binary = resolve_binary(args)
     runtime_dir = args.runtime_dir or (args.repo_root / "prime-agent-runtime")
@@ -374,10 +315,6 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
     # exec bit the tar member filter re-pins below); on POSIX it makes the
     # staged binary executable for the `--version` probes.
     os.chmod(staging / binary_name, 0o755)
-    # The bundled catalog assets gate (spec §3.9): the release packer FAILS
-    # without validated assets — generate them first (network for CI, a local
-    # catalog checkout, or the offline --fixture snapshot) via
-    # scripts/release/bundle_catalog.py.
     if args.catalog_assets is None:
         fail(
             "missing bundled catalog assets: run "
@@ -404,8 +341,6 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
     payload.append("package.json")
     if "-windows-" not in args.target:
         payload.extend(stage_native_compat(staging))
-    # The payload guard runs on the staged tree BEFORE packing: a decoder
-    # sidecar staged by a later change fails here, not in the field.
     fail_if_decoder_in_tree(staging)
     return {
         "binary_name": binary_name,
@@ -416,11 +351,6 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
 
 
 def _deterministic_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
-    """tarfile `filter`: fixed mtime/owner, deterministic modes, no links.
-
-    Equivalent to GNU tar's `--sort=name --owner=0 --group=0 --numeric-owner
-    --mtime=@0`; the binary keeps its exec bit, everything else is 0644/0755.
-    """
     if member.issym() or member.islnk():
         raise ValueError(
             f"tarball payload contains a link entry {member.name!r}; "
@@ -441,11 +371,6 @@ def _deterministic_member(member: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def pack_tarball(staging: Path, out_path: Path, entries: list[str]) -> None:
-    """Deterministic tar.gz with files at the tarball root.
-
-    bsdtar vs GNU tar quirks are avoided by writing the archive through
-    Python's tarfile with explicit member metadata.
-    """
     staging_abs = staging.resolve()
     try:
         # Gzip mtime is pinned so two assemblies of identical input produce
@@ -467,7 +392,6 @@ def pack_tarball(staging: Path, out_path: Path, entries: list[str]) -> None:
 
 
 def debug_sections(binary: Path) -> list[str]:
-    """ELF .debug_* section names, so the split asserts on real evidence."""
     result = subprocess.run(["objdump", "-h", str(binary)], capture_output=True, text=True)
     if result.returncode != 0:
         fail(f"objdump -h failed on {binary}: {result.stderr.strip()}")
@@ -538,15 +462,11 @@ def main() -> int:
         )
         archive_path = out_dir / archive_name
         pack_tarball(staging, archive_path, facts["payload"])
-        # The packed archive is the artifact the channel serves: assert it
-        # carries no decoder sidecar before anything records its hash.
         fail_if_decoder_in_archive(archive_path)
         archive_sha256 = sha256_file(archive_path)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
-    # The validated asset counts (models / transport tuples / services) ride
-    # the build log; the manifest entry below stays the installer schema.
     print(f"bundled catalog assets: {json.dumps(facts['catalog_assets'])}")
 
     entry = {
@@ -558,8 +478,6 @@ def main() -> int:
         "executableSha256": facts["executable_sha256"],
     }
 
-    # Merge-or-write semantics so a per-target run in each CI build job can be
-    # combined: the promotion job collects every per-target entry instead.
     manifest_path = out_dir / "manifest.json"
     manifest = {"version": f"v{args.version}", "binaries": []}
     if args.sha is not None:

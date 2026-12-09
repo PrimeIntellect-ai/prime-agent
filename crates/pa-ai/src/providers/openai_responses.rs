@@ -1,7 +1,3 @@
-//! `OpenAI` Responses API streaming provider: session-affinity headers, prompt-cache retention,
-//! reasoning params with encrypted-content include, service-tier pricing, and the shared Responses
-//! stream processor.
-
 use serde_json::{json, Map, Value};
 
 use crate::env_api_keys::get_env_api_key;
@@ -42,7 +38,6 @@ fn resolve_cache_retention(cache_retention: Option<CacheRetention>) -> CacheRete
     CacheRetention::Short
 }
 
-/// Resolved compat (`Required<OpenAIResponsesCompat>`).
 pub struct ResolvedResponsesCompat {
     pub send_session_id_header: bool,
     pub supports_long_cache_retention: bool,
@@ -79,7 +74,6 @@ fn get_prompt_cache_retention(
     }
 }
 
-/// Provider-native options.
 #[derive(Clone, Default)]
 pub struct OpenAIResponsesOptions {
     pub base: StreamOptions,
@@ -363,8 +357,6 @@ async fn run_stream(
             crate::providers::openai_responses_shared::ResponsesStreamProcessor::new(
                 model, output, writer, hooks,
             );
-        // The TS try/catch encloses the streaming section and the abort and stop-reason checks; the
-        // catch settles partial tool calls before the error event carries the message.
         stream_result = async {
             let mut decoder = SseDecoder::new();
             loop {
@@ -470,7 +462,6 @@ pub fn stream_simple_openai_responses(
     stream_openai_responses(model, context, Some(&stream_options))
 }
 
-/// Registry provider for the `openai-responses` API.
 pub struct OpenAIResponsesProvider;
 
 impl Provider for OpenAIResponsesProvider {
@@ -502,9 +493,6 @@ impl Provider for OpenAIResponsesProvider {
 mod tests {
     use super::*;
 
-    /// A responses-served model with a wire `compat` object (the whole model need not be
-    /// responses-shaped for the compat resolution).
-    // Test-only helper; adapting its signature and call sites would churn test fixtures.
     #[allow(clippy::needless_pass_by_value)]
     fn compat_model(raw: serde_json::Value) -> Model {
         serde_json::from_value(serde_json::json!({
@@ -517,9 +505,6 @@ mod tests {
         .unwrap()
     }
 
-    /// An explicit Authorization from the model or the caller (a custom provider's `authHeader:
-    /// true` puts one in the caller headers) replaces the default bearer header instead of
-    /// shipping beside it, whatever the header name's case.
     #[test]
     fn explicit_authorization_replaces_the_default() {
         let authorizations = |model: &Model, caller: Option<&str>| {

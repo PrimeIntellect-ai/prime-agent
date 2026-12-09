@@ -46,7 +46,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     let Ok(stream) = UnixStream::connect(socket) else {
         return;
@@ -83,8 +82,6 @@ fn spawn_supervisor(dir: &Path, kernel_venv: &Path) -> Supervisor {
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(&socket)
         .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
-        // The session kernel boots through the real runtime bootstrap out
-        // of this checkout, into a private venv (never the shared one).
         .env("PRIME_AGENT_KERNEL_VENV", kernel_venv)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -355,8 +352,6 @@ fn row_text(row: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// The transcript's delivered rows (steering rows and custom rows), with
-/// tool results excluded.
 fn delivered_rows(messages: &Value) -> Vec<(String, Value)> {
     messages
         .get("messages")
@@ -524,8 +519,6 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
             .then_some(messages)
     });
 
-    // THE REAL-PATH ROW PINS: the delivered notice rows carry the inbox
-    // system's attribution — never the user role.
     let rows = client.messages(&active_id);
     let delivered = delivered_rows(&rows);
     let (arrival_text, arrival_row) = notice_row(&delivered, INBOX_NOTICE_CLASS_ARRIVAL);

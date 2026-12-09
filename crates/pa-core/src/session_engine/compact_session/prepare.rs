@@ -1,14 +1,9 @@
-//! Compact-session preparation: the skip guards, the prior-compaction
-//! boundary and previous-summary anchors, the cut resolution, and the
-//! session-cut test seam.
 use super::recent_state_anchor::extract_recent_state_anchor;
 use super::{
     context_tokens, find_cut_point, message_from_entry, AgentMessage, CutPointResult, FileEntry,
     SessionManager,
 };
 
-/// Why a compaction cannot prepare: `/compact` raises the message,
-/// the kernel `compact.run` host request returns the short reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactSkip {
     AlreadyCompacted,
@@ -16,7 +11,6 @@ pub enum CompactSkip {
 }
 
 impl CompactSkip {
-    /// The `/compact` skip message.
     #[must_use]
     pub fn user_message(self) -> &'static str {
         match self {
@@ -25,7 +19,6 @@ impl CompactSkip {
         }
     }
 
-    /// The `compact.run` host-request reason.
     #[must_use]
     pub fn request_reason(self) -> &'static str {
         match self {
@@ -35,25 +28,14 @@ impl CompactSkip {
     }
 }
 
-/// A prepared compaction: the resolved cut plus the iterative-update anchors
-/// from the prior compaction — the boundary and the previous summary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionPreparation {
     pub cut: CutPointResult,
-    /// The prior compaction's first kept entry (or the entry after it when
-    /// the boundary is gone): everything before is already summarized.
     pub boundary_start: usize,
-    /// The prior compaction's summary, so the history call updates it instead
-    /// of re-summarizing; a file-blocks-only summary strips to no `previous_summary`.
     pub previous_summary: Option<String>,
-    /// The newest kept-tail assistant text (tail-truncated), so the update
-    /// summary cannot lag behind the retained tail.
     pub recent_state_anchor: Option<String>,
 }
 
-/// Resolve the cut and the skip guards without a model call: a branch that
-/// already ends in a compaction, or with no summarizable history, skips.
-///
 /// # Errors
 ///
 /// Returns the skip case as `Err`: the branch already ends in a
@@ -65,10 +47,7 @@ pub fn prepare_compaction(
     if matches!(entries.last(), Some(FileEntry::Compaction { .. })) {
         return Err(CompactSkip::AlreadyCompacted);
     }
-    // The header is not a compact candidate.
     let start = usize::from(matches!(entries.first(), Some(FileEntry::Header { .. })));
-    // Iterative update mode: a prior compaction's summary becomes
-    // `previous_summary`, its first kept entry the boundary.
     let prev_compaction_index = entries
         .iter()
         .rposition(|entry| matches!(entry, FileEntry::Compaction { .. }));
@@ -101,13 +80,9 @@ pub fn prepare_compaction(
         .iter()
         .filter_map(message_from_entry)
         .collect();
-    // The summarizer sees only pre-cut messages, so the newest retained
-    // assistant text anchors the summary to the kept tail.
     let recent_state_anchor =
         extract_recent_state_anchor(entries, cut.first_kept_entry_index, entries.len());
 
-    // No history at all to summarize — but a prior summary alone is
-    // enough to run: the update merges it.
     if messages.is_empty() && turn_prefix_messages.is_empty() && previous_summary.is_none() {
         return Err(CompactSkip::TooShort);
     }
@@ -119,7 +94,6 @@ pub fn prepare_compaction(
     })
 }
 
-/// The cut computed for a session (test seam for decision verification).
 #[must_use]
 pub fn compute_cut(session: &SessionManager, keep_recent_tokens: u64) -> (CutPointResult, u64) {
     let entries = session.retained_entries();

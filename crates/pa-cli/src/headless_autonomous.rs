@@ -1,9 +1,3 @@
-//! The autonomous run state for headless print/json runs — the verifier and
-//! eval composition surface. After every settled turn the [`ShellAutonomousDriver`]
-//! runs the gate commands in the session cwd (the #98 seams, unmodified); the
-//! continuation rides the natural-turn-end hook ([`crate::print_autonomous`]),
-//! a stop surfaces only through the exit code and its stderr line.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,8 +14,6 @@ use pa_types::session::CustomMessage;
 
 use crate::args::AutonomousConfig;
 
-/// The autonomous runtime config from the typed CLI flags: any
-/// autonomous flag enables the run.
 pub fn autonomous_runtime_config(config: &AutonomousConfig) -> AgentAutonomousConfig {
     AgentAutonomousConfig {
         enabled: Some(true),
@@ -42,29 +34,20 @@ pub fn autonomous_runtime_config(config: &AutonomousConfig) -> AgentAutonomousCo
     }
 }
 
-/// One headless autonomous run: the runtime state plus the shell-gate driver.
 pub struct HeadlessAutonomous {
     state: Arc<tokio::sync::Mutex<AutonomousRuntimeState>>,
     driver: ShellAutonomousDriver,
-    /// The continuation the threshold arm minted ahead of its compaction,
-    /// held for the settled boundary's queued `followUp` admission.
     held: tokio::sync::Mutex<Option<String>>,
-    /// A continuation is held behind unsettled inline-subagent work (TS
-    /// `_holdAutonomousContinuationForRlmWork`): the flag only — the
-    /// decision and its count happen at the post-settle delivery.
     awaits_rlm_work: std::sync::atomic::AtomicBool,
 }
 
 impl HeadlessAutonomous {
-    /// Build the run from the CLI flags; the gates run in the session cwd.
     pub fn from_cli(config: &AutonomousConfig, cwd: impl Into<PathBuf>) -> Self {
         let runtime_config = autonomous_runtime_config(config);
         let state = create_autonomous_runtime_state(Some(&runtime_config), None);
         Self::from_state(state, cwd)
     }
 
-    /// The session's default run: a print run without CLI flags starts
-    /// disabled, and `/autonomous on` rewrites it live.
     pub fn disabled(cwd: impl Into<PathBuf>) -> Self {
         let state = create_autonomous_runtime_state(None, None);
         Self::from_state(state, cwd)
@@ -79,14 +62,10 @@ impl HeadlessAutonomous {
         }
     }
 
-    /// The runtime state handle (the session-command executor mutates the
-    /// same state the accounting subscription and the drive loop read).
     pub(crate) fn state_handle(&self) -> Arc<tokio::sync::Mutex<AutonomousRuntimeState>> {
         Arc::clone(&self.state)
     }
 
-    /// Per-message usage accounting: every settled assistant message forwards to
-    /// the driver as it arrives (the daemon worker runs the same policy).
     pub async fn wire_accounting(
         &self,
         agent: &Arc<pa_agent::agent::Agent>,
@@ -118,8 +97,6 @@ impl HeadlessAutonomous {
             .await
     }
 
-    /// The in-run continuation decision for one settled turn: the driver decides,
-    /// `Continue` returns the text, a stop (or inactive mode) ends the loop.
     pub(crate) async fn follow_up_text(
         &self,
         message: &pa_agent::types::AssistantMessage,
@@ -135,17 +112,10 @@ impl HeadlessAutonomous {
         }
     }
 
-    /// Hold the continuation the threshold arm minted ahead of its compaction; the
-    /// boundary compacts at the settled turn, then `drive_boundary` admits it.
     pub(crate) async fn hold_threshold_continuation(&self, text: String) {
         *self.held.lock().await = Some(text);
     }
 
-    /// Hold the continuation while inline-subagent work settles (TS
-    /// `_holdAutonomousContinuationForRlmWork`): nothing is spent on the
-    /// pre-settle turn — a disabled mode or a spent run holds nothing, so
-    /// the normal mint applies their stop. Returns whether the hold owns
-    /// the boundary (the hook mints no row).
     pub(crate) async fn hold_rlm_continuation(&self) -> bool {
         let state = self.state.lock().await;
         if !state.enabled || autonomous_limit_reason(&state, now_millis()).is_some() {
@@ -156,11 +126,6 @@ impl HeadlessAutonomous {
         true
     }
 
-    /// The RLM settle site (the daemon's `autonomous_children_settled`):
-    /// deliver the held continuation once the descendants settled —
-    /// decided fresh from the latest settled turn and counted at the
-    /// delivery, dropped behind a goal that owns the wake-up. Returns
-    /// whether a held flag was consumed.
     pub(crate) async fn deliver_rlm_continuation(
         &self,
         engine: &SessionEngine,
@@ -174,8 +139,6 @@ impl HeadlessAutonomous {
         {
             return Ok(false);
         }
-        // An active goal's own continuation loop owns the wake-up: the
-        // held turn is dropped behind it.
         if engine.goal_owns_continuation_wakeup().await {
             return Ok(true);
         }
@@ -194,9 +157,6 @@ impl HeadlessAutonomous {
         Ok(true)
     }
 
-    /// The settled boundary's autonomous drain: each held continuation runs as
-    /// this invocation's follow-up turn; a re-crossing threshold holds the
-    /// next. Returns whether any turn ran.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn drive_boundary(
         &self,
@@ -221,18 +181,12 @@ impl HeadlessAutonomous {
         Ok(ran)
     }
 
-    /// The print-mode exit contract over this run's state (see
-    /// [`autonomous_exit_stderr`]).
     pub async fn exit_stderr(&self) -> Option<String> {
         let state = self.state.lock().await;
         autonomous_exit_stderr(&autonomous_status(&state), now_millis())
     }
 }
 
-/// The print-mode exit contract: stderr text when the run must exit
-/// non-zero — a configured gate still failing (after its retry window or
-/// an autonomous limit), or an ungated run stopping before terminal
-/// evidence. The daemon-client print reads the status from the daemon.
 pub(crate) fn autonomous_exit_stderr(status: &AgentAutonomousStatus, now: u64) -> Option<String> {
     let limit = autonomous_limit_reason_of_status(status, now);
     if let Some(failure) = status
@@ -281,8 +235,6 @@ async fn latest_assistant(engine: &SessionEngine) -> Option<pa_types::ai::Assist
         })
 }
 
-/// The latest settled assistant message's error text, when the loop's terminal
-/// state is a failed model request.
 pub(crate) async fn latest_assistant_error(engine: &SessionEngine) -> Option<Option<String>> {
     latest_assistant(engine).await.and_then(|message| {
         (message.stop_reason == pa_types::ai::StopReason::Error)
@@ -290,8 +242,6 @@ pub(crate) async fn latest_assistant_error(engine: &SessionEngine) -> Option<Opt
     })
 }
 
-/// The wire shape of one durable custom row for the json event stream: the
-/// custom message in the shared message wire form.
 pub fn custom_row_wire_value(row: &CustomMessage) -> serde_json::Value {
     serde_json::to_value(pa_types::session::AgentMessage::Custom(row.clone()))
         .unwrap_or(serde_json::Value::Null)

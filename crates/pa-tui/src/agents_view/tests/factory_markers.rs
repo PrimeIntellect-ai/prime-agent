@@ -1,5 +1,3 @@
-//! Factory-child state markers in the agents view.
-
 use super::*;
 
 use super::super::session_activity::{ActivityRead, MachineMarker};

@@ -1,8 +1,3 @@
-//! Daemon socket client for the CLI's daemon-backed public commands (`list`,
-//! `stop`, `rename`, `send`, `schedule`): connect, read the `daemon_hello`,
-//! send one `command` envelope per request, match responses by id. The client
-//! never spawns a daemon; an unanswered socket surfaces the exact TS error.
-
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,8 +12,6 @@ use serde_json::json;
 use crate::config;
 
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
-/// Greeting timeout. The TS default is 3s; raised to 15s so daemons
-/// busy loading large sessions can still greet in time.
 const HELLO_TIMEOUT_MS: u64 = 15_000;
 const READ_POLL: Duration = Duration::from_millis(50);
 
@@ -26,8 +19,6 @@ const READ_POLL: Duration = Duration::from_millis(50);
 pub(crate) struct DaemonClient {
     socket_path: PathBuf,
     reader: BufReader<Box<dyn BlockingTransportStream>>,
-    /// Bytes of a line whose newline has not arrived yet, kept across poll
-    /// timeouts and reads.
     partial_line: Vec<u8>,
     writer: Box<dyn BlockingTransportStream>,
     hello: Option<serde_json::Value>,
@@ -47,8 +38,6 @@ impl DaemonClient {
         })
     }
 
-    /// [`Self::connect`] without the user-facing error decoration: discovery
-    /// probes classify unreachable sockets instead of surfacing the error.
     pub(crate) fn connect_probe(socket_path: &Path) -> Result<Self> {
         Self::connect_raw(socket_path).map_err(|error| anyhow!("connect: {error}"))
     }
@@ -68,14 +57,10 @@ impl DaemonClient {
         })
     }
 
-    /// Send one command envelope and wait for its response. Errors carry the exact
-    /// TS client message text (socket and daemon-log path), so users can self-diagnose.
     pub(crate) fn request(&mut self, command: DaemonCommand) -> Result<DaemonResponse> {
         self.request_with_timeout(command, REQUEST_TIMEOUT_MS)
     }
 
-    /// [`Self::request`] with an explicit response deadline (daemon
-    /// discovery probes use the TS probe timeouts, not the CLI default).
     pub(crate) fn request_with_timeout(
         &mut self,
         command: DaemonCommand,
@@ -92,8 +77,6 @@ impl DaemonClient {
         }
         self.request_id += 1;
         let id = format!("daemon_{}", self.request_id);
-        // The envelope and the command body both carry the request id, like the TS
-        // client's `{ ...command, id }` (the daemon matches by the envelope id).
         let mut command_value = serde_json::to_value(command)?;
         if !command_value.is_object() {
             return Err(anyhow!("invalid daemon command"));
@@ -137,8 +120,6 @@ impl DaemonClient {
         }
     }
 
-    /// Wait for the greeting, reusing an already-observed hello. Public to
-    /// the crate for discovery probes with their own deadline.
     pub(crate) fn wait_for_hello(&mut self, timeout_ms: u64) -> Result<serde_json::Value> {
         if let Some(hello) = &self.hello {
             return Ok(hello.clone());
@@ -157,8 +138,6 @@ impl DaemonClient {
         }
     }
 
-    /// One line with a hard deadline. `operation` names the wait in the
-    /// timeout error message.
     fn read_line(
         &mut self,
         deadline: Instant,
@@ -241,7 +220,6 @@ fn daemon_protocol(hello: &serde_json::Value) -> Result<DaemonProtocolInfo> {
         .ok_or_else(|| anyhow!("invalid daemon hello"))
 }
 
-/// `Socket: <path>. Daemon log: <log path>.`
 fn endpoint_details(socket_path: &Path) -> String {
     let log = pa_daemon::paths::daemon_log_path(socket_path, &config::get_agent_dir());
     format!(
@@ -251,8 +229,6 @@ fn endpoint_details(socket_path: &Path) -> String {
     )
 }
 
-/// Node's `connect` error message for the same failure, so the printed
-/// error matches the TS product (`connect ENOENT <path>` and friends).
 fn node_connect_error(error: &std::io::Error, socket_path: &Path) -> String {
     let path = socket_path.display().to_string();
     match error.kind() {
@@ -334,7 +310,6 @@ mod tests {
                 .write_all(b"{\"type\":\"daemon_closing\",\"reason\":\"shutdown\"}\n")
                 .unwrap();
             writer.flush().unwrap();
-            // Drain the client request so the close is a clean EOF, not a reset.
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
             drop(writer);
@@ -351,7 +326,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Replays scripted reads; `None` is a poll timeout.
     #[derive(Debug)]
     struct ScriptedReads(std::collections::VecDeque<Option<&'static [u8]>>);
 
@@ -388,8 +362,6 @@ mod tests {
         }
     }
 
-    /// A line split by poll timeouts, one of them inside a multi-byte
-    /// character, comes back whole.
     #[test]
     fn read_line_keeps_bytes_across_poll_timeouts() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -397,7 +369,7 @@ mod tests {
         let _listener = UnixListener::bind(&socket).unwrap();
         let mut client = DaemonClient::connect(&socket).unwrap();
         let line: &'static [u8] = "{\"type\":\"daemon_hello\",\"name\":\"é\"}\n".as_bytes();
-        let split = line.len() - 4; // between the two bytes of "é"
+        let split = line.len() - 4;
         client.reader = BufReader::new(Box::new(ScriptedReads(
             [
                 Some(&line[..10]),

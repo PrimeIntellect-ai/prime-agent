@@ -22,13 +22,10 @@ from unittest import mock
 
 from rlm import bash
 
-# The package re-exports the bash() function under the same name, so reach the
-# module through sys.modules for internals.
 bash_module = sys.modules["rlm.bash"]
 
 
 def _win_spawn(procs=None, resume=True):
-    # POSIX stand-in for _winjob.spawn_in_job: a real Popen plus a resume() mock (Ubuntu CI).
     def spawn_in_job(job, argv, cwd, env):
         proc = subprocess.Popen(
             argv,
@@ -79,8 +76,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(activity_request("kill", activity_id)["killed"])
 
     async def test_activity_tail_frame_stays_under_the_wire_cap(self):
-        # json escaping can expand one byte to six (\uXXXX), so the cap
-        # must hold on the serialized frame, not the decoded slice.
         handle = bash('python3 -c "print(chr(0) * 20000)"')
         await handle
         from rlm.bash import activity_request
@@ -104,8 +99,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 handle.kill()
 
     async def test_activity_tail_keeps_the_newest_output_under_the_cap(self):
-        # Escaped output shrinks from the oldest end: the newest line is
-        # always the surviving one.
         handle = bash('python3 -c "print(chr(0) * 20000); print(chr(65) * 8)"')
         await handle
         from rlm.bash import activity_request
@@ -116,9 +109,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(json.dumps({"tail": tail})), 16_384)
 
     def test_activity_list_cap_bounded_dumps_and_preserves_running_rows(self):
-        # 200 activity handles: running rows scattered at start/middle/end +
-        # finished rows filling ~75 KiB. Finished rows must drop oldest-first
-        # before any running row, and json.dumps calls must be O(log N).
         fake_handles = {}
         live_indices = {0, 50, 199}
         for i in range(200):
@@ -152,7 +142,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         row_ids = [row["id"] for row in rows]
         for live_idx in live_indices:
             self.assertIn(f"act-{live_idx:03d}", row_ids)
-        # Surviving finished rows must be the newest ones (oldest dropped first).
         finished_ids = [row["id"] for row in rows if row["status"] != "running"]
         expected_finished = [
             f"act-{i:03d}" for i in range(200) if i not in live_indices
@@ -261,8 +250,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         bridge.emit.assert_called_with({mime: {**activity[mime], "active": False}})
 
     async def test_status_pipe_survives_high_fds_and_strict_posix_shell(self):
-        # Regression: dash rejects multi-digit fds in redirections at parse
-        # time, so the script must never reference the raw status-pipe fd.
         dummies = [os.open(os.devnull, os.O_RDONLY) for _ in range(30)]
         self.addCleanup(lambda: [os.close(fd) for fd in dummies])
         if os.path.exists("/bin/dash"):
@@ -305,9 +292,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bytes dropped", result.output)
 
     def test_child_env_is_non_interactive(self):
-        """Agent shells have no usable stdin: interactive prompts (git commit
-        opening $EDITOR, credential asks, pagers) can only hang. _child_env()
-        must neutralize them, overriding inherited terminal settings."""
         with mock.patch.dict(
             os.environ,
             {
@@ -351,7 +335,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             ):
                 handle = bash('echo "$NO_COLOR $TERM"')
                 result = await handle
-                # The inactive record lands slightly after finalize, once the group exits.
                 records = await _poll_journal(journal, handle.pid, count=2)
             self.assertEqual(result.exit_code, 0)
             lines = result.output.splitlines()
@@ -378,7 +361,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 result = await asyncio.wait_for(handle, timeout=5)
                 self.assertEqual(result.exit_code, 0)
                 self.assertIn("fg", result.output)
-                # The shell stays alive as group leader, anchoring its background job.
                 os.killpg(handle.pid, 0)
                 records = await _poll_journal(journal, handle.pid, count=1)
                 self.assertTrue(records[-1]["active"])
@@ -390,7 +372,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         handle = bash("sleep 30 & exit 7")
         result = await asyncio.wait_for(handle, timeout=5)
         self.assertEqual(result.exit_code, 7)
-        # The leader died without draining, so the stale group must be killed.
         await _poll_group_dead(handle.pid)
 
     async def test_term_ignoring_child_is_escalated(self):
@@ -428,12 +409,10 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(
             bash_module.BashHandle, "_wait_for_completion", held_completion
         ):
-            # Background job keeps the shell alive in `wait` after status 0 is delivered.
             handle = bash("sleep 30 & true")
             try:
                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
                 os.kill(handle.pid, signal.SIGTERM)
-                # _watch must fully finish its finalize decision while _report is held.
                 for _ in range(200):
                     with bash_module._live_lock:
                         if handle not in bash_module._live_handles:
@@ -452,20 +431,16 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         original = bash_module.BashHandle._read_status
 
         def slow_read(handle_self):
-            # Pause after read+parse but before the status is reserved, longer
-            # than the old 1.0s _watch timeout, while the shell dies.
             status = original(handle_self)
             parsed.set()
             release.wait(10)
             return status
 
         with mock.patch.object(bash_module.BashHandle, "_read_status", slow_read):
-            # Background job keeps the shell alive in `wait` after status 0 is written.
             handle = bash("sleep 30 & true")
             try:
                 self.assertTrue(await asyncio.to_thread(parsed.wait, 5))
                 os.kill(handle.pid, signal.SIGTERM)
-                # Outlast the old timeout so a timed wait would have finalized -15.
                 await asyncio.sleep(1.5)
                 self.assertIsNone(handle.poll())
             finally:
@@ -474,8 +449,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.exit_code, 0)
 
     async def test_status_survives_pipe_fds_above_fd_setsize(self):
-        # select.select() rejects fds >= FD_SETSIZE (1024); the delivered status
-        # must still win when the status/wake pipes land above that boundary.
         limits = resource.getrlimit(resource.RLIMIT_NOFILE)
         if limits[0] < 1100:
             try:
@@ -502,7 +475,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         loop.set_default_executor(executor)
         tasks = [asyncio.ensure_future(bash("sleep 0.5")._wait()) for _ in range(3)]
         await asyncio.sleep(0.1)
-        # Old executor-parked waits would deadlock this 1-thread pool.
         value = await asyncio.wait_for(loop.run_in_executor(None, lambda: 42), timeout=0.3)
         self.assertEqual(value, 42)
         results = await asyncio.gather(*tasks)
@@ -522,7 +494,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         handle = bash("echo fg; sleep 30 &")
         result = await asyncio.wait_for(handle, timeout=5)
         self.assertEqual(result.exit_code, 0)
-        # The foreground result is in, but the group still anchors `sleep 30 &`.
         self.assertIsNotNone(handle.poll())
         self.assertTrue(handle.running)
         handle.kill(signal.SIGKILL)
@@ -533,7 +504,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(handle.running)
 
     async def test_windows_kill_terminates_tree(self):
-        # Pins the taskkill fallback when TerminateJobObject failed or raced.
         handle = bash("sleep 30")
         try:
             handle._job = None
@@ -554,13 +524,11 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                         run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1"
                     )
                     proc_kill.assert_not_called()
-                    # No SystemRoot in the env falls back to C:\Windows.
                     with mock.patch.dict(os.environ):
                         os.environ.pop("SystemRoot", None)
                         with patched_run as run:
                             handle.kill()
                     self.assertTrue(run.call_args.args[0][0].startswith(r"C:\Windows"))
-                    # taskkill unavailable or failing must fall back to Popen.kill().
                     with mock.patch.object(bash_module.subprocess, "run", side_effect=OSError):
                         handle.kill()
                     proc_kill.assert_called_once()
@@ -569,8 +537,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(handle, timeout=5)
 
     def test_gate_eof_without_journal_prevents_command_execution(self):
-        # A kernel SIGKILL between Popen and journaling closes the parent socket;
-        # the child's gate read must then EOF and exit before running the command.
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX-only gate")
         with tempfile.TemporaryDirectory() as tmp:
@@ -585,7 +551,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 start_new_session=True,
             )
             child.close()
-            parent.close()  # simulate parent death before the gate byte
+            parent.close()
             proc.communicate(timeout=10)
             self.assertEqual(proc.returncode, 127)
             self.assertFalse(os.path.exists(marker))
@@ -655,7 +621,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
-            # The cancel path awaits confirmed group death before propagating.
             if bash_module._IS_POSIX:
                 with self.assertRaises(ProcessLookupError):
                     os.killpg(pids[0], 0)
@@ -663,8 +628,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(os.path.exists(marker))
 
     async def test_cancelled_direct_await_escalates_past_term_trap(self):
-        # A TERM-trapping command must be group-KILLed before the cancel
-        # resolves, so its later side effects never land.
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "marker")
             pids: list[int] = []
@@ -696,7 +659,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         async def run_background():
             h = bash("sleep 30")
             handles.append(h)
-            h.pid  # released as a deliberate background handle
+            h.pid
             await asyncio.sleep(10)
 
         task = asyncio.ensure_future(run_background())
@@ -706,14 +669,14 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             await task
         handle = handles[0]
         try:
-            os.killpg(handle._pid, 0)  # still alive
+            os.killpg(handle._pid, 0)
         finally:
             handle.kill(signal.SIGKILL)
         await asyncio.wait_for(handle, timeout=5)
 
     async def test_cancelling_await_on_released_handle_does_not_kill(self):
         handle = bash("sleep 30")
-        self.assertTrue(handle.running)  # release as background handle
+        self.assertTrue(handle.running)
 
         async def wait_for_it():
             await handle
@@ -724,14 +687,13 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         try:
-            os.killpg(handle._pid, 0)  # still alive
+            os.killpg(handle._pid, 0)
         finally:
             handle.kill(signal.SIGKILL)
         await asyncio.wait_for(handle, timeout=5)
 
     async def test_second_await_after_cancelled_oneshot_only_waits(self):
         handle = bash("echo done")
-        # First await consumes the one-shot ownership; later awaits only wait.
         result = await handle
         self.assertEqual(result.exit_code, 0)
         self.assertTrue(handle._released)
@@ -739,9 +701,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(again, result)
 
     async def test_second_cancel_during_cleanup_still_confirms_group_death(self):
-        # Python 3.11: an await inside an except-CancelledError block of a
-        # cancelled task is re-cancelled immediately; the shielded confirm task
-        # must survive repeated cancels and the group must be dead on return.
         pids: list[int] = []
         original_init = bash_module.BashHandle.__init__
 
@@ -758,7 +717,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.2)
                 task.cancel()
                 await asyncio.sleep(0.05)
-                task.cancel()  # lands inside the cleanup awaits
+                task.cancel()
                 await asyncio.sleep(0.05)
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
@@ -767,8 +726,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             os.killpg(pids[0], 0)
 
     async def test_windows_without_bash_raises_teaching_error(self):
-        # Windows must raise without consulting PATH: a which() hit would be
-        # the same repo-controlled-PATH hole the host-side resolution closed.
         with mock.patch.object(bash_module, "_IS_POSIX", False):
             with mock.patch.object(
                 bash_module.shutil, "which", return_value=r"C:\evil\bash.exe"
@@ -778,7 +735,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 which.assert_not_called()
 
     async def test_pump_delayed_past_old_quiescence_bound_captures_all_output(self):
-        # The ordered sentinel must wait through a pump delay beyond the old 500 ms bound.
         original_write = bash_module._BoundedBuffer.write
         delayed_once = threading.Event()
 
@@ -799,7 +755,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.output, "exact-pre-fence-output")
 
     async def test_slow_pump_does_not_lose_foreground_output(self):
-        # Finalization waits for the pump to parse the ordered sentinel.
         original_pump = bash_module.BashHandle._pump
 
         def slow_pump(handle_self):
@@ -844,9 +799,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             await _poll_group_dead(handle.pid)
 
     async def test_user_function_cannot_replace_completion_emitter(self):
-        # The backslash in `\command` defeats alias expansion only: a shell
-        # function named `command` would otherwise swallow both fence frames
-        # and wedge the await behind the background job until shell death.
         handle = bash("command() { printf function-expanded; }; sleep 30 &")
         try:
             result = await asyncio.wait_for(handle, timeout=5)
@@ -869,9 +821,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 bash("echo hi")
 
     async def test_windows_journal_writes_only_enriched_record(self):
-        # No pid-only pre-record on Windows: the kill-on-close job replaces it
-        # (a kernel death reaps the tree via handle closure, so a bare-pid
-        # anchor would only ever justify killing a reused pid).
         with tempfile.TemporaryDirectory() as tmp:
             journal = os.path.join(tmp, "journal.jsonl")
             with mock.patch.dict(
@@ -927,7 +876,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                     ):
                         handle = bash("sleep 30")
                 try:
-                    # The journal write runs while the job-contained child is still suspended.
                     self.assertEqual(spawned[-1].spawn_job, sentinel)
                     self.assertEqual(
                         spawned[-1].spawn_argv,
@@ -955,7 +903,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                     with mock.patch.object(bash_module._winjob, "create_job", return_value=None):
                         with self.assertRaisesRegex(RuntimeError, "job containment"):
                             bash("sleep 30")
-        # A create_job failure aborts before spawn_in_job: nothing spawned, nothing journaled.
         spawn.assert_not_called()
         self.assertEqual(journal_calls, [])
 
@@ -969,7 +916,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             return True
 
         def terminate(job):
-            # The abort kills the suspended, job-contained child via the job.
             spawned[0].kill()
             return True
 
@@ -1028,7 +974,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(journal_calls, [(spawned[0].pid, True), (spawned[0].pid, False)])
 
     async def test_windows_spawn_failure_closes_precreated_job(self):
-        # A spawn_in_job failure must close the pre-created job and never touch the journal.
         sentinel = 4646
         journal_calls = []
 
@@ -1053,7 +998,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(journal_calls, [])
 
     async def test_windows_watch_taskkill_fallback_runs_before_process_handle_close(self):
-        # PID-reuse guard: every taskkill-by-pid must run before the handle closes.
         order = []
         spawned = []
         handle_box = []
@@ -1070,7 +1014,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             return proc
 
         def terminate(job):
-            assert ready.wait(timeout=5)  # gate: handle_box is filled first
+            assert ready.wait(timeout=5)
             order.append("terminate")
             return False
 
@@ -1098,7 +1042,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_windows_kill_blocked_during_watch_reap_never_taskkills_after_close(self):
-        # kill() blocked on the reap lock must become a no-op, never a raw-pid taskkill.
         spawned = []
         entered, release = threading.Event(), threading.Event()
 
@@ -1126,7 +1069,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                                     None, handle.kill
                                 )
                                 await asyncio.sleep(0.2)
-                                self.assertFalse(fut.done())  # blocked on the reap lock
+                                self.assertFalse(fut.done())
                                 taskkill.assert_not_called()
                                 release.set()
                                 await asyncio.wait_for(fut, timeout=5)
@@ -1158,9 +1101,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         journal.assert_not_called()
 
     async def test_kill_live_handles_blocked_on_abort_never_taskkills_after_close(self):
-        # PID-reuse guard on the abort path: abort's reaped+close section must block
-        # on _kill_lock while a raw-pid taskkill is in flight, so the handle can
-        # never close mid-taskkill.
         order = []
         spawned = []
         journal_calls = []
@@ -1175,7 +1115,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             real_stdout = proc.stdout
 
             def gated_close():
-                # Parks abort between its two locked sections (lock released).
                 stdout_entered.set()
                 assert stdout_release.wait(timeout=10)
                 real_stdout.close()
@@ -1185,7 +1124,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
 
         def journal(pid, active):
             journal_calls.append((pid, active))
-            return not active  # enrollment fails -> _abort_spawn; retirement succeeds
+            return not active
 
         def terminate(job):
             order.append("abort-terminate")
@@ -1194,7 +1133,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             return True
 
         def taskkill(pid):
-            # Blocks INSIDE the killer's locked section: abort must wait on the lock.
             order.append(("killer-taskkill", spawned[0].close.called))
             tk_entered.set()
             assert tk_release.wait(timeout=10)
@@ -1220,27 +1158,20 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                                         None, lambda: bash("echo hi")
                                     )
                                     self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-                                    # Phase 1: abort holds _kill_lock -> the killer blocks.
                                     killer = loop.run_in_executor(
                                         None, bash_module._kill_live_handles
                                     )
                                     await asyncio.sleep(0.2)
                                     self.assertFalse(killer.done())
                                     self.assertFalse(tk_entered.is_set())
-                                    # Phase 2: abort parks at stdout; the killer takes the
-                                    # lock and blocks inside taskkill while holding it.
                                     release_term.set()
                                     self.assertTrue(
                                         await asyncio.to_thread(tk_entered.wait, 5)
                                     )
                                     stdout_release.set()
-                                    # Abort finishes stdout/wait but must block on the
-                                    # lock: close cannot run while taskkill is in flight.
                                     await asyncio.sleep(0.3)
                                     self.assertFalse(ctor.done())
                                     self.assertFalse(spawned[0].close.called)
-                                    # Phase 3: taskkill returns, killer releases the lock,
-                                    # abort's reaped+close section finally runs.
                                     tk_release.set()
                                     with self.assertRaisesRegex(RuntimeError, "journal"):
                                         await asyncio.wait_for(ctor, timeout=10)
@@ -1249,8 +1180,8 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             order,
             ["abort-terminate", "abort-jobclose", ("killer-taskkill", False), "proc-close"],
         )
-        self.assertEqual(spawned[0].close.call_count, 1)  # once, only after taskkill returned
-        term.assert_called_once()  # the killer saw _job None; no second terminate
+        self.assertEqual(spawned[0].close.call_count, 1)
+        term.assert_called_once()
         spawned[0].kill.assert_not_called()
         pid = spawned[0].pid
         self.assertEqual(journal_calls, [(pid, True), (pid, False), (pid, False)])
@@ -1271,14 +1202,12 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                             handle.kill()
                             term.assert_called_once_with(job)
                             term.reset_mock()
-                            # Reap terminates, closes the last handle, and
-                            # retires the journal record (tree provably dead).
                             self.assertTrue(handle._reap_group())
                             term.assert_called_once_with(job)
                             close.assert_called_once_with(job)
                             self.assertIsNone(handle._job)
                             handle._reaped = True
-                            handle.kill()  # job-reaped: no taskkill second chance
+                            handle.kill()
                     taskkill.assert_not_called()
         finally:
             handle._reaped = False
@@ -1297,11 +1226,9 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                         with mock.patch.object(
                             bash_module, "_taskkill_tree", return_value=True
                         ) as taskkill:
-                            handle.kill()  # failed terminate must not strand the tree
+                            handle.kill()
                             taskkill.assert_called_once_with(handle._pid)
                             taskkill.reset_mock()
-                            # Reap closes the handle anyway (a kill attempt) but
-                            # only journals inactive via the taskkill result.
                             self.assertTrue(handle._reap_group())
                             close.assert_called_once_with(job)
                             taskkill.assert_called_once_with(handle._pid)
@@ -1313,8 +1240,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(handle, timeout=5)
 
     async def test_windows_failed_terminate_and_taskkill_leaves_record_active(self):
-        # Failed terminate + failed taskkill on an exited leader: nothing
-        # proved the tree died, so the record stays active for the host reaper.
         handle = bash("echo hi")
         await asyncio.wait_for(handle, timeout=5)
         for _ in range(100):
@@ -1363,7 +1288,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(records[-1]["active"])
                     with mock.patch.object(bash_module, "_signal_group", return_value=False):
                         bash_module._kill_live_handles()
-                    await asyncio.sleep(0.2)  # give any (wrong) inactive write time to land
+                    await asyncio.sleep(0.2)
                     records = await _poll_journal(journal, handle.pid, count=1)
                     self.assertEqual(len(records), 1)
                     self.assertTrue(records[-1]["active"])
@@ -1382,14 +1307,12 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(bash_module._signal_group(1234567, signal.SIGKILL))
 
     async def test_journal_configured_but_unwritable_stays_best_effort(self):
-        # TS parity (#2524): a journal that cannot be written means the
-        # command runs untracked, never that the spawn dies.
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "marker")
             with mock.patch.dict(
                 os.environ,
                 {
-                    "PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL": tmp,  # a directory: open fails
+                    "PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL": tmp,
                     "PRIME_AGENT_KERNEL_OWNER_PID": str(os.getpid()),
                 },
             ):
@@ -1411,9 +1334,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                     bash("echo hi")
 
     async def test_missing_start_id_records_identity_free(self):
-        # Identity-free records (no processStartId) are valid and still
-        # safely reaped on POSIX via the group-scoped kill: the spawn must
-        # not fail when the start id is unavailable.
         with tempfile.TemporaryDirectory() as tmp:
             journal = os.path.join(tmp, "journal.jsonl")
             with mock.patch.dict(
@@ -1433,13 +1353,11 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(record["active"])
 
     async def test_journal_short_write_stays_best_effort(self):
-        # A zero-write leaves no complete record (the host discards truncated
-        # lines) but enrollment still returns True: the command is alive.
         with tempfile.TemporaryDirectory() as tmp:
             journal = os.path.join(tmp, "journal.jsonl")
 
             def short_write(fd, data):
-                return 0  # no progress
+                return 0
 
             with mock.patch.dict(
                 os.environ,
@@ -1458,7 +1376,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             real_write = os.write
 
             def partial_write(fd, data):
-                # One byte at a time: the loop must still write the full record.
                 return real_write(fd, bytes(data)[:1])
 
             with mock.patch.dict(
@@ -1476,7 +1393,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(record["active"])
 
     async def test_unconfigured_journal_stays_permissive(self):
-        # Permissiveness is about configuration, not start-id availability.
         with mock.patch.object(bash_module, "_process_start_id", return_value=None):
             result = await bash("echo ok")
         self.assertEqual(result.exit_code, 0)
@@ -1484,9 +1400,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
 
 
 class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
-    """The yield-window contract: with completion notices wired (the kernel
-    bootstrap call) an await degrades to the live handle past the window;
-    without them every await stays unbounded (nothing wakes a collector)."""
 
     def _wire_notices(self) -> None:
         bash_module._set_completion_notices_wired(True)
@@ -1502,13 +1415,8 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(returned.exit_code)
         self.assertTrue(returned.running)
         self.assertIsInstance(returned.output, str)
-        # The snapshot carries its timestamps: the command's elapsed running
-        # time (past the window) and the UTC wall-clock moment it was taken.
         self.assertGreaterEqual(returned.duration, 0.3)
         self.assertEqual(returned.result_time.tzinfo, timezone.utc)
-        # The repr is the directive: pid, elapsed, result time, and the
-        # end-the-turn contract, never the old "await .handle" invitation
-        # whose re-await degraded to the same snapshot again.
         text = repr(returned)
         self.assertIn(f"pid={handle.pid} ", text)
         self.assertIn(f"after {returned.duration:g}s at ", text)
@@ -1517,35 +1425,24 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("[bash-done]", text)
         self.assertIn(returned.result_time.strftime("%Y-%m-%dT%H:%M:%SZ"), text)
         self.assertNotIn("await .handle", text)
-        # The prompt's collect idiom: re-awaiting the live handle returns the
-        # final result once the command finishes inside the window.
         result = await returned.handle
         self.assertEqual(result.exit_code, 0)
 
     @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
     async def test_snapshot_liveness_delegates_to_the_live_handle(self):
-        # T-0328: a degraded await's snapshot used to freeze `running` at
-        # True and `exit_code` at None forever, so a polling loop spun past
-        # the command's own death. Both now read through the live handle.
         self._wire_notices()
         handle = bash("sleep 0.6; printf live")
         snapshot = await handle
         self.assertIsInstance(snapshot, bash_module.BashSnapshot)
         self.assertTrue(snapshot.running)
         self.assertIsNone(snapshot.exit_code)
-        # The polling loop the Terminal-Bench run spun forever: it must
-        # terminate once the group is reaped.
         while snapshot.running:
             await asyncio.sleep(0.05)
         self.assertEqual(snapshot.exit_code, 0)
-        # The live readers populate from the finished command while the
-        # frozen `output` field keeps the snapshot-time text (empty here:
-        # the command printed only after the degrade).
         self.assertIs(type(snapshot.output), str)
         self.assertEqual(snapshot.output, "")
         self.assertIn("live", snapshot.handle.output())
         self.assertIn("live", snapshot.tail(1))
-        # Awaiting the snapshot awaits the handle: the finished result.
         result = await snapshot
         self.assertEqual(result.exit_code, 0)
         self.assertIn("live", result.output)
@@ -1574,8 +1471,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snapshot.running)
 
     async def test_snapshot_without_a_handle_falls_back_to_its_stored_liveness(self):
-        # Unit-test construction without a handle: the snapshot-time value
-        # answers, and the delegated readers stay inert instead of raising.
         frozen = bash_module.BashSnapshot(
             output="partial",
             duration=1.5,
@@ -1608,8 +1503,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
 
     @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2)
     async def test_daemonless_await_ignores_the_bound(self):
-        # No completion notices wired: no wake-up exists to collect a
-        # degraded command, so the await stays unbounded.
         result = await bash("sleep 0.5")
         self.assertEqual(result.exit_code, 0)
 
@@ -1628,24 +1521,15 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        # The degrade released the handle: a cancelled later await stops
-        # waiting without killing the still-running command.
         self.assertTrue(handle.running)
         result = await asyncio.wait_for(handle._wait(), 10)
         self.assertEqual(result.exit_code, 0)
 
     @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2)
     async def test_every_degrade_notes_the_directive_with_growing_elapsed(self):
-        # The observed loop (T-0011): an agent re-awaits a running handle
-        # instead of ending the turn. Every degrade must write the
-        # directive (a quiet repeat reads as a successful empty call), and
-        # the elapsed it shows must grow so the loop is visible to the model.
         self._wire_notices()
         handle = bash("sleep 2")
         notes = io.StringIO()
-        # Five degrades, past the size of the removed three-note budget:
-        # a budget revert (or an upstream parity sync restoring it) must go
-        # red here, not quietly silence degrades four and five.
         cell = asyncio.current_task()
         with (
             mock.patch.object(sys, "stderr", notes),
@@ -1669,8 +1553,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(snapshot, bash_module.BashSnapshot)
         elapsed = [snapshot.duration for snapshot in snapshots]
         self.assertTrue(all(a < b for a, b in zip(elapsed, elapsed[1:])), elapsed)
-        # Each note is its snapshot's directive: pid, elapsed, result time,
-        # and the end-the-turn contract, on every repeat.
         note_text = notes.getvalue()
         for snapshot in snapshots:
             self.assertIn(snapshot.directive(), note_text)
@@ -1681,8 +1563,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"(pid {handle.pid}, snapshot at ", note_text)
 
     async def test_dynamic_yield_window_scales_with_concurrency_and_respects_override(self):
-        # Quiet / low concurrency defaults to 30s; tightens progressively as
-        # concurrent background jobs or active subagents increase.
         self.assertEqual(bash_module._YIELD_AFTER_SECONDS, 30.0)
         self.assertEqual(bash_module._compute_yield_after_seconds(0), 30.0)
         self.assertEqual(bash_module._compute_yield_after_seconds(2), 30.0)
@@ -1695,7 +1575,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bash_module._compute_yield_after_seconds(16), 1.0)
         self.assertEqual(bash_module._compute_yield_after_seconds(32), 1.0)
 
-        # Explicit override takes precedence over concurrency scaling.
         self.assertEqual(
             bash_module._compute_yield_after_seconds(24, override_seconds=7.5),
             7.5,
@@ -1703,8 +1582,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS": "2500"}):
             self.assertAlmostEqual(await bash_module._effective_yield_after_seconds(), 2.5)
 
-        # Host-reported active subagent count drives the effective bound without
-        # keeping a second kernel-side copy.
         with mock.patch.object(
             bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
         ):
@@ -1724,8 +1601,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=16)
         ):
             self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
-            # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command
-            # degrades at ~1s instead of waiting 30s.
             self._wire_notices()
             handle = bash("sleep 2.5")
             self.addCleanup(lambda: handle.kill(grace=0.1))
@@ -1773,10 +1648,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
 
     async def test_cancelled_direct_await_during_yield_window_query_kills_group(self):
-        # When completion notices are wired, cancelling `await bash(cmd)` while
-        # `_effective_yield_after_seconds()` is awaiting the host-count reply
-        # must still kill and confirm death of the owned process group; a
-        # released background handle cancelled at the same point must survive.
         self._wire_notices()
         with tempfile.TemporaryDirectory() as tmp:
             marker = os.path.join(tmp, "marker")
@@ -1816,7 +1687,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(1.1)
             self.assertFalse(os.path.exists(marker))
 
-        # Released background handle cancelled during the host query stays alive.
         bg_entered = asyncio.Event()
 
         async def blocking_bg_query() -> int:
@@ -1825,7 +1695,7 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             return 0
 
         bg = bash("sleep 30")
-        self.assertTrue(bg.running)  # mark as released background handle
+        self.assertTrue(bg.running)
         try:
             with mock.patch.object(
                 bash_module,
@@ -1841,7 +1711,7 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await bg_task
             if bash_module._IS_POSIX:
-                os.killpg(bg._pid, 0)  # still alive
+                os.killpg(bg._pid, 0)
         finally:
             bg.kill(signal.SIGKILL)
             await asyncio.wait_for(bg, timeout=5)
@@ -1850,7 +1720,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         import rlm as rlm_module
         from rlm import repl as repl_module
 
-        # Closed or unstarted host returns 0 without sending a request.
         with (
             mock.patch.object(repl_module, "_loop", None),
             mock.patch.object(repl_module, "_host_closed", False),
@@ -1864,7 +1733,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
 
-        # Slow replies (> 0.1s) are awaited directly and returned verbatim.
         async def slow_reply(req_type: str) -> dict[str, int]:
             self.assertEqual(req_type, "rlm.active_subagent_count")
             await asyncio.sleep(0.15)
@@ -1877,7 +1745,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await bash_module._query_host_active_subagent_count(), 18)
 
-        # Host errors propagate instead of silently falling back to 0.
         async def failing_reply(req_type: str) -> dict[str, int]:
             raise RuntimeError("daemon unavailable")
 
@@ -1898,7 +1765,7 @@ async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
         except ProcessLookupError:
             return
         except PermissionError:
-            pass  # transient teardown state on macOS
+            pass
         await asyncio.sleep(0.05)
     raise AssertionError(f"process group {pgid} still alive after {timeout}s")
 
@@ -1935,7 +1802,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
 
     def tearDown(self):
-        # Persistent shells survive by design: never leak one out of a test.
         for pgid in self.pgids:
             try:
                 os.killpg(pgid, signal.SIGKILL)
@@ -1990,7 +1856,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         ).stdout
         done_pid, held_pid = (int(pid) for pid in out.split())
         self.pgids += [done_pid, held_pid]
-        # The kernel exited (atexit ran): only the one-shot bash() was journaled.
         with open(journal) as f:
             journaled = {json.loads(line)["pid"] for line in f}
         self.assertEqual(len(journaled), 1)
@@ -2015,8 +1880,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["pid"] for r in self.records()], [held_pid])
         self.assertEqual(len(self.files()), 2)
 
-        # Re-attached before the notices were wired, its await still degrades:
-        # the bound resolves at await time.
         bash_module._set_completion_notices_wired(True)
         self.addCleanup(bash_module._set_completion_notices_wired, False)
         with mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2):
@@ -2129,7 +1992,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.write_record(self.record("b" * 32, stranger.pid, "proc:not-this-process"), rc=7)
 
         bash_module._rehydrate_persistent_shells()
-        # The shell that finished while no kernel ran surfaces once, finished.
         surfaced = [h for h in bash_module.persistent_shells() if h._activity_id == "b" * 32]
         self.assertEqual(len(surfaced), 1)
         result = await surfaced[0]
@@ -2144,7 +2006,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         bash_module._rehydrate_persistent_shells()
         handle = self.handle_for(stranger.pid)
         self.assertTrue(handle.running)
-        # The shell died without a status and its pid now names another process.
         handle._start_id = "proc:not-this-process"
         self.assertEqual((await asyncio.wait_for(handle, 10)).exit_code, -1)
         self.assertIsNone(stranger.poll())
@@ -2234,15 +2095,13 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         handle = self.handle_for(leader.pid)
         self.assertTrue(handle.running)
         leader.stdin.close()
-        self.assertEqual(leader.stdout.read(), b"")  # observable exit, no waitpid
+        self.assertEqual(leader.stdout.read(), b"")
         leader.stdout.close()
         self.assertEqual((await asyncio.wait_for(handle, 5)).exit_code, -1)
         self.assertFalse(handle.running)
         leader.wait()
 
     def test_persistent_escalation_rechecks_the_identity(self):
-        # A real registered process stands in for the reused PID: no signal may
-        # reach it once its recorded identity changed or became unreadable.
         stranger = self.sleeper()
         handle = object.__new__(bash_module.PersistentBashHandle)
         handle._pid = stranger.pid
@@ -2284,7 +2143,7 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         handle = object.__new__(bash_module.PersistentBashHandle)
         handle._pid = stranger.pid
         handle._start_id = "proc:recycled"
-        handle._proc = stranger  # fresh-handle path, but ownership has expired
+        handle._proc = stranger
         handle._reaped = False
         handle._kill_lock = threading.Lock()
         with mock.patch.object(bash_module, "_signal_group") as signal_group:
@@ -2348,7 +2207,6 @@ class BashInventedKwargsTest(unittest.TestCase):
 
 
 class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
-    """The completion notice must not race an await of the same handle."""
 
     async def test_completion_notice_waits_for_an_in_flight_await(self):
         bash_module._set_completion_notices_wired(True)
@@ -2370,7 +2228,6 @@ class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
             repl, "host_request", side_effect=host_request
         ):
-            # An await of THIS handle is in flight.
             handle._begin_await()
             notice = asyncio.ensure_future(
                 handle._notify_background_completion(cell_finished, activity)
@@ -2385,7 +2242,6 @@ class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
 
 
 class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
-    """Explicit .kill() stop provenance in bash.completed notices (#4266)."""
 
     async def _collect_notice(self, handle):
         from rlm import repl
@@ -2436,8 +2292,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
     async def test_exit_zero_remains_unchanged_after_kill(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX trap test")
-        # Even when a command traps SIGTERM and exits 0 cleanly, exit 0 stays
-        # an ordinary success without stopped provenance.
         handle = bash("trap 'exit 0' TERM; echo ready; sleep 30 & wait")
         deadline = time.monotonic() + 5
         while "ready" not in handle.output() and time.monotonic() < deadline:
@@ -2450,9 +2304,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
     async def test_descendant_cleanup_kill_does_not_relabel_settled_foreground_result(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX foreground status channel test")
-        # Foreground finishes with exit 1 while a background sleeper keeps the
-        # process group alive; calling kill() to clean up the sleeper must not
-        # retroactively mark the already-settled foreground exit 1 as stopped.
         handle = bash("sleep 30 >/dev/null 2>&1 & false")
         try:
             result = await asyncio.wait_for(handle._wait(), timeout=5)
@@ -2466,9 +2317,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stopped", payload)
 
     async def test_late_kill_racing_natural_exit_does_not_set_stopped(self):
-        # Simulate a natural exit whose returncode is already observed before
-        # _finalize runs (for instance during _drain_grace): a late kill() must
-        # not relabel that natural exit as stopped.
         gate = threading.Event()
         entered = threading.Event()
         real_drain = bash_module.BashHandle._drain_grace
@@ -2488,9 +2336,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stopped", payload)
 
     async def test_windows_kill_distinguishes_exit_1_from_natural_exit_1(self):
-        # On Windows, TerminateJobObject(..., 1) yields raw exit code 1, the
-        # same numeric code as a natural exit 1. Stop provenance distinguishes
-        # the two while preserving raw exitCode == 1 on both.
         procs = []
 
         def terminate_with_exit_1(job):
@@ -2510,7 +2355,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         ), mock.patch.object(
             bash_module._winjob, "close"
         ):
-            # 1. Explicit .kill() on a sleeping process, coerced to Windows exit code 1.
             stopped = bash("trap 'exit 1' TERM; echo ready; sleep 30 & wait")
             deadline = time.monotonic() + 5
             while "ready" not in stopped.output() and time.monotonic() < deadline:
@@ -2520,13 +2364,11 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stopped_payload["exitCode"], 1)
             self.assertTrue(stopped_payload.get("stopped"))
 
-            # 2. Natural exit 1 without .kill().
             natural = bash("exit 1")
             natural_payload = await self._collect_notice(natural)
             self.assertEqual(natural_payload["exitCode"], 1)
             self.assertNotIn("stopped", natural_payload)
 
-            # 3. Late .kill() after natural exit 1 already exited.
             gate = threading.Event()
             entered = threading.Event()
             real_drain = bash_module.BashHandle._drain_grace
@@ -2548,8 +2390,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
     async def test_non_terminating_signals_do_not_set_stopped_provenance(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX signal test")
-        # Delivering non-terminating job-control signals (e.g. SIGSTOP / SIGCONT)
-        # must not mark a subsequent natural nonzero exit as an explicit stop.
         handle = bash("echo ready; sleep 0.25; exit 1")
         deadline = time.monotonic() + 5
         while "ready" not in handle.output() and time.monotonic() < deadline:
@@ -2561,16 +2401,12 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stopped", payload)
 
     async def test_windows_fallback_failed_kill_during_natural_exit_does_not_set_stopped(self):
-        # On Windows, if TerminateJobObject fails and the command exits naturally
-        # with exit 1 while taskkill.exe is running (and taskkill fails), neither
-        # _watch() nor the silent-no-op _proc.kill() may label the exit as stopped.
         procs = []
         entered_taskkill = threading.Event()
         release_taskkill = threading.Event()
 
         def failing_taskkill(_pid):
             entered_taskkill.set()
-            # Wait for the child to exit naturally while taskkill is in flight.
             deadline = time.monotonic() + 5
             while procs and procs[-1].poll() is None and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -2597,8 +2433,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
             kill_thread = threading.Thread(target=handle.kill)
             kill_thread.start()
             self.assertTrue(entered_taskkill.wait(timeout=5))
-            # Give _watch() time to observe the natural exit and reach _kill_lock
-            # before taskkill finishes failing.
             await asyncio.sleep(0.25)
             release_taskkill.set()
             kill_thread.join(timeout=5)
@@ -2607,8 +2441,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stopped", payload)
 
     async def test_windows_fallback_proc_kill_noop_false_does_not_set_stopped(self):
-        # Even if poll() still returned None before _proc.kill(), a JobProcess.kill()
-        # returning False (silent no-op because exit won the race) must not set stopped.
         procs = []
         base_spawn = _win_spawn(procs)
 
@@ -2640,17 +2472,12 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stopped", payload)
 
     async def test_windows_fallback_taskkill_success_sets_stopped_even_if_watch_races(self):
-        # When taskkill.exe kills the process and _watch() observes the exit before
-        # taskkill.exe returns True, _watch() must wait for kill() to record
-        # _stop_requested before freezing _stopped.
         procs = []
 
         def slow_succeeding_taskkill(_pid):
             if procs:
                 procs[-1].terminate()
                 procs[-1].wait(timeout=5)
-            # Delay returning True so _watch() finishes _drain_grace() and blocks
-            # on _kill_lock before _stop_requested is set.
             time.sleep(0.15)
             return True
 
@@ -2679,8 +2506,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
     async def test_ignored_signal_followed_by_natural_failure_does_not_set_stopped(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX signal test")
-        # A command that ignores SIGUSR1 and later exits nonzero must not be
-        # misclassified as stopped merely because the signal was delivered.
         handle = bash("trap '' USR1; echo ready; sleep 0.25; exit 1")
         deadline = time.monotonic() + 5
         while "ready" not in handle.output() and time.monotonic() < deadline:
@@ -2693,8 +2518,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
     async def test_ignored_sigterm_escalating_to_sigkill_sets_stopped(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX signal test")
-        # If a command ignores SIGTERM and _force_kill escalates to SIGKILL,
-        # observed SIGKILL termination still carries stopped provenance.
         handle = bash("trap '' TERM; echo ready; sleep 30")
         deadline = time.monotonic() + 5
         while "ready" not in handle.output() and time.monotonic() < deadline:
@@ -2707,8 +2530,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
     async def test_ignored_usr1_then_external_sigterm_does_not_set_stopped(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX signal test")
-        # Delivering an ignored SIGUSR1 via handle.kill() must not attribute a
-        # subsequent external SIGTERM kill to handle.kill().
         handle = bash("trap '' USR1; echo ready; sleep 30")
         deadline = time.monotonic() + 5
         while "ready" not in handle.output() and time.monotonic() < deadline:
@@ -2724,10 +2545,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stopped", payload)
 
     async def test_yield_query_error_does_not_drop_bash_completion_notice(self):
-        # If `_effective_yield_after_seconds` raises a non-cancellation error
-        # (such as a failed `rlm.active_subagent_count` host query) while the
-        # command is still running, the error propagates without setting
-        # `_awaited_by_creating_cell`, so the watcher still emits `bash.completed`.
         orig_wired = bash_module._completion_notices_wired
         bash_module._set_completion_notices_wired(True)
         try:

@@ -1,19 +1,11 @@
-//! Re-adoption wake e2e: the wake paths of a session whose worker is
-//! re-adopted across a supervisor kill -9 + relaunch. The bash-completion
-//! notice must WAKE the idle session (`bash.completed`, TS async handler;
-//! the frozen-watcher incident) — the notice lands in the session inbox and
-//! its short steering notice wakes; the scheduled-jobs wake keeps firing.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -49,7 +41,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python with prime-agent-runtime installed; `PA_E2E_KERNEL_PYTHON` overrides.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -86,8 +77,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -
         .arg(agent_dir)
         .env_remove("PRIME_API_KEY")
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
-        // A supervisor killed at teardown must not leak its session workers: the
-        // supervisor-lost exit runs on this short window (far wider than the restart gap below).
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "20000",
@@ -108,7 +97,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path>) -
     }
 }
 
-/// The sequential mock: one SSE answer per request in order.
 fn spawn_mock(next: &'static AtomicUsize) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let url = format!(
@@ -157,8 +145,6 @@ fn serve(mut stream: TcpStream, next: &AtomicUsize) -> std::io::Result<()> {
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    // The scripted sequence: request 1 answers the ipython tool call that starts the
-    // detached watcher, request 2 ends the turn, every later request the woken reply.
     let request = next.fetch_add(1, Ordering::SeqCst);
     let mut payload = String::new();
     let data = match request {
@@ -376,8 +362,6 @@ fn a_detached_bash_completion_wakes_the_idle_session_across_a_supervisor_restart
     )
     .expect("write models.json");
 
-    // First generation: the session starts the detached watcher and goes idle
-    // (the turn settles while `sleep 12` keeps running).
     let mut supervisor = spawn_daemon(&socket, &agent_dir, Some(&kernel_python));
     let mut client = Client::connect(&socket);
     let (active_id, session_id) = create_session(&mut client, "c1", &dir, &agent_dir);
@@ -402,8 +386,6 @@ fn a_detached_bash_completion_wakes_the_idle_session_across_a_supervisor_restart
         "the first supervisor died mid-test"
     );
 
-    // The supervisor dies hard (kill -9: the worker survives, orphaned) and
-    // relaunches over the same socket — the adoption scan re-adopts it.
     drop(client);
     drop(supervisor);
     std::fs::remove_file(&socket).ok();
@@ -450,8 +432,6 @@ fn a_detached_bash_completion_wakes_the_idle_session_across_a_supervisor_restart
         "no full notice row steers while the inbox is enabled"
     );
 
-    // Teardown: stop the session through the live supervisor so the worker (and
-    // its kernel + watcher) do not leak past the test.
     client.request(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -557,8 +537,6 @@ fn a_heartbeat_keeps_firing_across_a_supervisor_restart() {
             .then_some(())
     });
 
-    // THE ASSERT: the heartbeat keeps firing after the re-adoption — the row count
-    // grows past the pre-restart snapshot.
     let grew = wait_until(Duration::from_secs(30), || {
         let rows = heartbeat_notice_rows(&session_file);
         (rows > rows_before_restart).then_some(rows)
@@ -574,8 +552,6 @@ fn a_heartbeat_keeps_firing_across_a_supervisor_restart() {
     );
 }
 
-/// Boot-time wake vs the storm gates (the ~200-agent boot crash class): the ADOPTED-ALIVE
-/// worker fires, the KILLED sibling never resurrects (#2592/#2642 gates hold).
 #[test]
 fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibling() {
     let root = tempfile::TempDir::new().expect("temp dir");
@@ -639,8 +615,6 @@ fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibli
         .join("sessions")
         .join(format!("{wake_session}.jsonl"));
 
-    // The wake lane carries the due heartbeat; the dead lane is wire-killed (its
-    // jobs cancel and its file archives — the stop gates).
     let heartbeat = client.request(
         "hb",
         &json!({
@@ -665,8 +639,6 @@ fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibli
         (rows > 0).then_some(rows)
     });
 
-    // The supervisor dies hard and relaunches: the wake lane's worker is adopted
-    // alive, the killed lane's stop finishes at the boot scan instead of resurrecting.
     drop(client);
     drop(supervisor);
     std::fs::remove_file(&socket).ok();
@@ -680,8 +652,6 @@ fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibli
             .then_some(())
     });
 
-    // THE STORM GATE: the killed lane never resurrects across the boot window,
-    // while the adopted worker's due fire keeps landing.
     let window = Instant::now() + Duration::from_secs(20);
     while Instant::now() < window {
         let roster = client.listed_sessions();
@@ -707,9 +677,6 @@ fn a_boot_fires_the_adopted_worker_due_job_and_never_resurrects_the_killed_sibli
     );
 }
 
-/// The heartbeat fires the session announced: delivered directly as a
-/// `heartbeat_prompt` row at low volume or as an `inbox_notice` row naming
-/// `heartbeat` under pull-mode bursts.
 fn heartbeat_notice_rows(session_file: &Path) -> usize {
     std::fs::read_to_string(session_file).map_or(0, |content| {
         content

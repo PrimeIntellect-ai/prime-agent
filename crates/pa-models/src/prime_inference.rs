@@ -1,8 +1,3 @@
-//! Prime Inference: the live, credentialed model catalog.
-//!
-//! `X-Prime-Team-ID` (when a team is configured) is what makes
-//! private/internal models appear for entitled users.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,15 +22,11 @@ pub const PRIME_INFERENCE_BASE_URL: &str = "https://api.pinference.ai/api/v1";
 
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Conservative specs for a served gateway row that carries null specs and
-/// has no compiled template: small enough that no request built against
-/// them can overrun a real route, large enough that the model is usable.
 const FALLBACK_CONTEXT_WINDOW: u64 = 131_072;
 const FALLBACK_MAX_TOKENS: u64 = 32_768;
 
 const CACHE_FILE: &str = "prime-inference-models-cache.json";
 
-/// One entry of the Prime Inference `/models` response.
 #[derive(Debug, Clone, Default)]
 pub struct PrimeInferenceEntry {
     pub id: String,
@@ -48,11 +39,7 @@ pub struct PrimeInferenceEntry {
     pub max_tokens: Option<u64>,
     pub vision: Option<bool>,
     pub reasoning: Option<bool>,
-    /// Request parameter names the live route declares; absent when the
-    /// route reports none.
     pub supported_parameters: Option<Vec<String>>,
-    /// Reasoning effort values the live route declares; absent when the
-    /// route has no effort selector.
     pub reasoning_efforts: Option<Vec<String>>,
     pub reasoning_mandatory: Option<bool>,
     /// How the route is served (the live `serving` field): `Some(Hosted)`
@@ -61,17 +48,10 @@ pub struct PrimeInferenceEntry {
     pub serving: Option<ModelServing>,
 }
 
-/// Reasoning request controls derived from a live Prime Inference catalog
-/// entry. The gateway validates reasoning values per route and rejects
-/// undeclared efforts, so only declared values are ever sent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrimeInferenceReasoningControls {
     pub supports_reasoning_effort: bool,
-    /// Thinking format required to address the route's declared reasoning
-    /// parameters.
     pub thinking_format: Option<ThinkingFormat>,
-    /// Local-to-route effort map; absent when the route exposes no reasoning
-    /// parameter.
     pub thinking_level_map: Option<ThinkingLevelMap>,
 }
 
@@ -84,9 +64,6 @@ const REASONING_EFFORT_LEVELS: [ModelThinkingLevel; 6] = [
     ModelThinkingLevel::Max,
 ];
 
-/// Derive reasoning request controls from the parameters a live route declares. Returns `None`
-/// when the route does not report parameter support; callers then keep their bundled template
-/// compat.
 #[must_use]
 pub fn prime_inference_reasoning_controls(
     entry: &PrimeInferenceEntry,
@@ -119,8 +96,6 @@ pub fn prime_inference_reasoning_controls(
         }
         thinking_level_map = Some(map);
     } else if includes("reasoning") {
-        // The route can only toggle reasoning on or off; expose a single
-        // generic level.
         let mut map = ThinkingLevelMap::new();
         if mandatory {
             map.insert(ModelThinkingLevel::Off, None);
@@ -190,12 +165,8 @@ struct WireItem {
     pricing: WirePricing,
     #[serde(default)]
     specs: Option<WireSpecs>,
-    /// The raw `supported_parameters` list: non-strings drop during
-    /// sanitization, so a mixed array must not fail the whole item. Feeds
-    /// the tool-capability filter and the reasoning controls.
     #[serde(default)]
     supported_parameters: Option<serde_json::Value>,
-    /// The raw `reasoning` object (`supported_efforts`, `mandatory`).
     #[serde(default)]
     reasoning: Option<serde_json::Value>,
     /// The raw `serving` field (`hosted` or `gateway`): any other value
@@ -244,8 +215,6 @@ fn positive_integer(value: Option<u64>) -> Option<u64> {
     value.filter(|value| *value > 0)
 }
 
-/// A non-empty, de-duplicated list of non-empty strings: absent or
-/// empty input is `None`, non-strings drop silently.
 fn parse_string_array(value: Option<&serde_json::Value>) -> Option<Vec<String>> {
     let items = value?.as_array()?;
     let mut entries: Vec<String> = Vec::with_capacity(items.len());
@@ -270,7 +239,6 @@ fn parse_string_array(value: Option<&serde_json::Value>) -> Option<Vec<String>> 
 ///
 /// Fails when the payload carries no `data` array, on a duplicate model
 /// id, or when every entry was dropped and `allow_empty` is false.
-// TS-parity parser: entry sanitization stays one pass over each item.
 #[allow(clippy::too_many_lines)]
 pub fn parse_prime_inference_model_catalog(
     value: &serde_json::Value,
@@ -334,9 +302,6 @@ pub fn parse_prime_inference_model_catalog(
             })
             .filter(|name| !name.is_empty());
         // A `null` specs object parses as absent: the entry keeps no live
-        // shape and `build_prime_inference_models` falls back to the
-        // compiled template (the gateway rows the live catalog ships
-        // without specs).
         let specs = wire.specs.as_ref().filter(|specs| {
             specs.context_window.is_some()
                 && specs.max_output_tokens.is_some()
@@ -400,11 +365,6 @@ pub fn parse_prime_inference_model_catalog(
     Ok(entries)
 }
 
-/// The specs a live row can adopt from the provider catalog: display
-/// name, context window, output limit, input modalities, and reasoning
-/// flag of one non-prime-inference model in the chain's provider catalog
-/// cache. `thinking_level_map` is excluded because undeclared routes use
-/// `default_compat()` (`supports_reasoning_effort: Some(false)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CrossSpecs {
     name: String,
@@ -420,13 +380,6 @@ struct ResolvedCrossSpecs<'a> {
     adopt_name: bool,
 }
 
-/// The provider-catalog cross index: a live row with missing metadata and no
-/// compiled template adopts `context_window`, `max_tokens`, input modalities,
-/// and `reasoning` (and `name` for native provider matches) from the provider
-/// catalog's model for the same id before falling back to conservative
-/// defaults. Every non-prime-inference model is indexed under two lowercase
-/// keys: `provider/id` (a Prime Inference row id is `provider/model`) and its
-/// full id.
 #[derive(Debug, Default)]
 pub struct CrossSpecIndex {
     by_provider_id: HashMap<String, CrossSpecs>,
@@ -434,10 +387,6 @@ pub struct CrossSpecIndex {
 }
 
 impl CrossSpecIndex {
-    /// Index every non-prime-inference model (Prime Inference itself is
-    /// fetched live with credentials). The first entry wins a shared key:
-    /// the schema rejects duplicate `(provider, id)` pairs, but different
-    /// providers can list the same id.
     #[must_use]
     pub fn from_provider_models(models: impl IntoIterator<Item = Model>) -> Self {
         let mut index = CrossSpecIndex::default();
@@ -464,11 +413,6 @@ impl CrossSpecIndex {
         index
     }
 
-    /// Resolve a live row id, in order: an exact native `(provider, id)`
-    /// match as `provider/id`, a native `(provider, id)` match with dots in
-    /// the model portion normalized to dashes, then an aggregator catalog
-    /// model whose full id matches. Only native matches adopt display names
-    /// because aggregators prefix names with the vendor.
     fn resolve(&self, id: &str) -> Option<ResolvedCrossSpecs<'_>> {
         let id = id.to_ascii_lowercase();
         if let Some(specs) = self.by_provider_id.get(&id) {
@@ -494,19 +438,12 @@ impl CrossSpecIndex {
     }
 }
 
-/// The disk form of the provider catalog cache: `{url, scope, fetchedAt,
-/// etag?, payload}`, where the payload is the provider catalog response
-/// the chain validated when it stored the snapshot.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderSnapshotFile {
     payload: serde_json::Value,
 }
 
-/// Load the cross index from the chain's provider catalog cache file. A
-/// missing file, an unreadable snapshot, or a payload this build cannot
-/// parse means an empty index: live rows then keep the conservative
-/// defaults.
 fn load_cross_spec_index(path: Option<&Path>) -> CrossSpecIndex {
     let models = path
         .and_then(|path| std::fs::read(path).ok())
@@ -528,11 +465,6 @@ struct CrossSpecCache {
     index: Arc<CrossSpecIndex>,
 }
 
-/// The cross index for one catalog instance, loaded from the provider
-/// cache file and reloaded when that snapshot appears, changes, or is
-/// removed (keyed by mtime and byte length). Unchanged snapshots keep
-/// the cached parse; every reload increments `generation` so cached
-/// Prime Inference snapshots reparse against the updated catalog.
 #[derive(Debug, Default)]
 struct LazyCrossSpecIndex {
     path: Option<PathBuf>,
@@ -580,10 +512,6 @@ impl LazyCrossSpecIndex {
     }
 }
 
-/// The compiled-template default compat for live entries: routes that do
-/// not describe their reasoning controls get no unconfirmed
-/// `reasoning_effort` parameter (live `supported_parameters` drive the
-/// override in [`build_prime_inference_models`]).
 fn default_compat() -> ModelCompat {
     ModelCompat::from_kind(CompatKind::OpenAiCompletions(Box::new(
         OpenAiCompletionsCompat {
@@ -605,7 +533,6 @@ fn default_compat() -> ModelCompat {
 /// # Panics
 ///
 /// Panics if a `ThinkingFormat` fails to serialize into JSON (unreachable: a plain string enum).
-// Entry merge/coverage is one pass over the bundled templates.
 #[allow(clippy::too_many_lines)]
 pub fn build_prime_inference_models(
     bundled: &[Model],
@@ -625,12 +552,6 @@ pub fn build_prime_inference_models(
         }
         let template = templates.get(&entry.id.to_ascii_lowercase()).copied();
         // A served row is never dropped for missing metadata. When the
-        // endpoint omits display_name or specs and no compiled template
-        // exists yet (a model newer than this build), the row first fills
-        // missing fields from the provider catalog's specs for the same
-        // model id; a row with no match anywhere builds with conservative
-        // defaults: a 128K window keeps the route usable without risking
-        // oversized requests.
         let needs_cross =
             template.is_none() && (entry.name.is_none() || entry.context_window.is_none());
         let cross = needs_cross
@@ -677,10 +598,6 @@ pub fn build_prime_inference_models(
                 }
             }
         }
-        // Live declarations rebuild the thinking levels; routes without
-        // declarations keep only a compiled template's map (never
-        // `cross_specs`, because undeclared gateway rows use
-        // `default_compat()` with `supports_reasoning_effort: Some(false)`).
         let thinking_level_map = match &controls {
             Some(controls) => controls.thinking_level_map.clone(),
             None => template.and_then(|t| t.thinking_level_map.clone()),
@@ -754,8 +671,6 @@ pub fn build_prime_inference_models(
             },
             context_window,
             max_tokens,
-            // Catalog chain models (the live Prime Inference snapshot)
-            // stay capped: only explicit configuration flips the flag.
             max_tokens_explicit: false,
             featured: template.and_then(|t| t.featured),
             serving: entry.serving,
@@ -781,7 +696,6 @@ pub fn build_prime_inference_models(
         .then_some(models)
 }
 
-/// Replace the base list's prime-inference section with the live models.
 #[must_use]
 pub fn merge_prime_inference_models(bundled: &[Model], live: Option<&[Model]>) -> Vec<Model> {
     match live {
@@ -816,15 +730,11 @@ pub struct PrimeInferenceCatalog {
 }
 
 impl PrimeInferenceCatalog {
-    /// A catalog persisted beside `models_dir`, using the compiled entries
-    /// as templates.
     #[must_use]
     pub fn new(models_dir: Option<PathBuf>) -> Self {
         Self::with_base_url(models_dir, PRIME_INFERENCE_BASE_URL)
     }
 
-    /// [`PrimeInferenceCatalog::new`] with an explicit API base URL (test
-    /// seam for running the credentialed flow against a local server).
     #[must_use]
     pub fn with_base_url(models_dir: Option<PathBuf>, base_url: &str) -> Self {
         let templates = Arc::new(transports::prime_inference_offline_entries());
@@ -867,16 +777,10 @@ impl PrimeInferenceCatalog {
         )
     }
 
-    /// The scope recorded in the stored disk snapshot, when one exists (the
-    /// auth-scope observation's first-request seed; a login or logout that
-    /// predates the process is still detected).
     pub fn stored_scope(&self) -> Option<String> {
         self.cache.stored_scope()
     }
 
-    /// Reparse the cached snapshot when the provider-catalog cross index has
-    /// advanced past the generation that built `snapshot`, retrying a bounded
-    /// number of times if a concurrent snapshot write supersedes the CAS.
     fn ensure_current_cross_specs(
         &self,
         scope: &str,
@@ -902,21 +806,16 @@ impl PrimeInferenceCatalog {
             .map(|updated| updated.models.as_ref().clone())
     }
 
-    /// The last-good snapshot for a scope, or None (callers fall back to the
-    /// compiled offline entries).
     pub fn get(&self, credentials: &PrimeInferenceCredentials) -> Option<Vec<Model>> {
         let scope = self.scope_for(credentials);
         let snapshot = self.cache.get(&scope)?;
         self.ensure_current_cross_specs(&scope, &snapshot)
     }
 
-    /// Clear one scope's cache (revocation, logout).
     pub fn clear(&self, credentials: &PrimeInferenceCredentials) {
         self.cache.clear(&self.scope_for(credentials));
     }
 
-    /// Live credentialed refresh: coalesced, hourly gated, scope-isolated;
-    /// 401/403 clears only this scope. Never blocks on errors.
     pub async fn refresh(
         &self,
         credentials: &PrimeInferenceCredentials,
@@ -925,9 +824,6 @@ impl PrimeInferenceCatalog {
         self.refresh_with_status(credentials, force).await.value
     }
 
-    /// [`PrimeInferenceCatalog::refresh`] returning both the served snapshot
-    /// and any non-fatal network/parse error (last-good retained on error,
-    /// except 401/403 revocation).
     pub async fn refresh_with_status(
         &self,
         credentials: &PrimeInferenceCredentials,
@@ -1002,7 +898,6 @@ mod tests {
         let c = scope_key("key-a", "team-2");
         assert_ne!(a, b);
         assert_ne!(a, c);
-        // HMAC-SHA256(key-a, prefix || team-1), computed independently with Python's hmac module.
         assert_eq!(
             a,
             "7e096109859d5e296cb2b307b0b272639499dca9d98f8ca8417e0a506b072ad6"
@@ -1025,9 +920,6 @@ mod tests {
         ]});
         let entries = parse_prime_inference_model_catalog(&value, false).expect("kept rest");
         assert_eq!(entries.len(), 1);
-        // Routes without tool support drop; a null specs object parses as
-        // absent (the build falls back to the compiled template); an
-        // undeclared parameter list stays.
         let mut with_tools = wire_entry("z-ai/glm-5.3", 1.0, 2.0);
         with_tools["supported_parameters"] =
             json!(["max_tokens", "temperature", "tools", "tool_choice"]);
@@ -1093,9 +985,6 @@ mod tests {
         assert_eq!(built.len(), 60);
         assert!(built.iter().all(|m| m.provider == "prime-inference"));
 
-        // A smaller valid account catalog builds without needing to match half
-        // the compiled table; explicit `minimum_models` still gates callers
-        // that require a specific floor.
         let thin: Vec<&str> = compiled.iter().map(|m| m.id.as_str()).take(5).collect();
         let entries = parse_prime_inference_model_catalog(&payload(&thin), false).expect("entries");
         let built = build_prime_inference_models(
@@ -1187,8 +1076,6 @@ mod tests {
         .expect("5-row valid account view must build");
         assert_eq!(built.len(), 5);
 
-        // 50-row valid account view (20 bundled + 30 new/null-spec models,
-        // including google/gemini-4-neon and anthropic/claude-opus-5.5).
         let mut fifty_data: Vec<Value> = compiled
             .iter()
             .take(20)
@@ -1235,7 +1122,6 @@ mod tests {
     fn zero_overlap_served_roster_builds_and_private_only_rejects_under_none() {
         let compiled = transports::prime_inference_offline_entries();
 
-        // 60 zero-overlap valid served rows (never-drop-served accepts them).
         let zero_overlap_data: Vec<Value> = (0..60)
             .map(|i| {
                 json!({
@@ -1294,8 +1180,6 @@ mod tests {
     #[test]
     fn null_specs_rows_fall_back_to_templates_and_pass_the_gate() {
         let compiled = transports::prime_inference_offline_entries();
-        // A live-shaped catalog: hosted rows (half with null specs) plus
-        // gateway rows the compiled table never shipped (null specs).
         let mut data = Vec::new();
         for (index, model) in compiled.iter().take(60).enumerate() {
             let mut entry = json!({
@@ -1322,8 +1206,6 @@ mod tests {
         }));
         let value = json!({"data": data});
         let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
-        // The null-specs rows parse (the old parser dropped them wholesale,
-        // which starved the coverage gate and rejected the whole catalog).
         assert_eq!(entries.len(), 61);
         let built = build_prime_inference_models(
             &compiled,
@@ -1334,14 +1216,12 @@ mod tests {
         )
         .expect("the gate passes (60 covered of 60 comparable)");
         assert_eq!(built.len(), 61);
-        // The gateway-only row builds with conservative defaults.
         let gateway = built
             .iter()
             .find(|m| m.id == "gateway/null-specs-only")
             .expect("the gateway row builds with conservative defaults");
         assert_eq!(gateway.context_window, FALLBACK_CONTEXT_WINDOW);
         assert!(!gateway.input.contains(&ModelInput::Image));
-        // A null-specs hosted row builds from its compiled template's shape.
         let fallback = built
             .iter()
             .find(|m| m.id == compiled[1].id)
@@ -1356,9 +1236,6 @@ mod tests {
 
     #[test]
     fn null_specs_rows_without_a_template_adopt_provider_catalog_specs() {
-        // A gateway row with null specs, no compiled template, and a
-        // provider catalog entry for the same model id adopts the
-        // provider's real specs, not the conservative defaults.
         let value = json!({"data": [
             {"id": "openai/test-cross-model", "display_name": "Test Cross Model",
              "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
@@ -1368,9 +1245,6 @@ mod tests {
              "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 2.0}, "specs": null},
         ]});
         let entries = parse_prime_inference_model_catalog(&value, false).expect("entries");
-        // The provider catalog models the rows resolve against: one under
-        // (provider, id) split matching, one whose own id already carries
-        // the provider prefix (full-id matching).
         let mut split_match = template_model("test-cross-model");
         split_match.provider = "openai".into();
         split_match.context_window = 500_000;
@@ -1390,7 +1264,6 @@ mod tests {
         assert_eq!(split.context_window, 500_000);
         assert_eq!(split.max_tokens, 64_000);
         assert!(split.reasoning, "the provider's reasoning flag is adopted");
-        // The PI row keeps its own provider, api, base URL, and pricing.
         assert_eq!(split.provider, "prime-inference");
         assert_eq!(split.api, "openai-completions");
         assert_eq!(split.base_url, PRIME_INFERENCE_BASE_URL);
@@ -1403,8 +1276,6 @@ mod tests {
         assert_eq!(full_id.context_window, 400_000);
         assert_eq!(full_id.max_tokens, 50_000);
 
-        // A row with no match anywhere still gets the conservative
-        // defaults.
         let unmatched = built
             .iter()
             .find(|m| m.id == "vendor/no-match-anywhere")
@@ -1513,8 +1384,6 @@ mod tests {
             reasoning: full_id_only.reasoning,
         };
 
-        // Add the aggregator before the native entry so iteration order alone
-        // cannot pick the native specs.
         let index = CrossSpecIndex::from_provider_models(vec![aggregator, native, full_id_only]);
 
         assert_eq!(
@@ -1618,9 +1487,6 @@ mod tests {
 
     #[test]
     fn the_cross_index_reloads_when_the_provider_cache_file_changes() {
-        // Pin that a replaced provider-cache snapshot is visible to the
-        // next `get()` call so later Prime Inference parses see refreshed
-        // catalog entries.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDER_CATALOG_CACHE_FILE);
         let snapshot = |id: &str| {
@@ -1648,7 +1514,6 @@ mod tests {
             first.resolve("openai/second-model").is_none(),
             "the second model is not in the first snapshot"
         );
-        // The provider refresh replaces the file (a different mtime, or
         // the same mtime with a different length on coarse-mtime
         // filesystems).
         std::fs::write(
@@ -1668,8 +1533,6 @@ mod tests {
     #[test]
     fn the_cross_index_loads_from_the_provider_cache_file() {
         let dir = tempfile::tempdir().unwrap();
-        // The snapshot the chain's provider cache writes beside
-        // models.json: url, scope, fetchedAt, and the validated payload.
         std::fs::write(
             dir.path().join(PROVIDER_CATALOG_CACHE_FILE),
             json!({
@@ -1699,7 +1562,6 @@ mod tests {
         assert_eq!(specs.context_window, 300_000);
         assert_eq!(specs.max_tokens, 40_000);
         assert!(specs.input.contains(&ModelInput::Image));
-        // The load happens once: a second read sees the same index.
         assert!(std::ptr::eq(
             specs,
             lazy.get()
@@ -1707,7 +1569,6 @@ mod tests {
                 .expect("same index")
                 .specs
         ));
-        // A missing file means an empty index.
         let empty = LazyCrossSpecIndex::new(Some(dir.path().join("nowhere")));
         assert!(empty.get().resolve("openai/test-file-model").is_none());
     }
@@ -1824,9 +1685,6 @@ mod tests {
                 .take(60)
                 .collect::<Vec<_>>(),
         );
-        // A live-only anthropic entry (no compiled template): cache economics
-        // default to the Anthropic 10%/125% catalog pricing, and the compat
-        // gains the anthropic cache-control wire format.
         value
             .get_mut("data")
             .and_then(Value::as_array_mut)
@@ -1992,7 +1850,6 @@ mod tests {
         assert!(prime_inference_reasoning_controls(&declared_entry(None, None, None)).is_none());
     }
 
-    /// A full-spec live route without reasoning declarations.
     fn route_entry(id: &str) -> PrimeInferenceEntry {
         PrimeInferenceEntry {
             id: id.into(),
@@ -2068,8 +1925,6 @@ mod tests {
         }
     }
 
-    /// The stale template: a bundled entry still carrying the zai thinking
-    /// format from before the catalog declared its controls.
     fn stale_template(id: &str) -> Model {
         let mut stale = template_model(id);
         let mut raw = stale.compat.take().expect("template compat").raw;
@@ -2183,8 +2038,6 @@ mod tests {
         assert_eq!(compat_raw(live, "thinkingFormat"), None);
         assert_eq!(live.thinking_level_map, None);
 
-        // New live models without a template get the conservative default
-        // plus their declared controls.
         let built = build_prime_inference_models(
             &[],
             &[effort_entry("vendor/new"), route_entry("vendor/plain")],

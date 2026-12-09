@@ -1,8 +1,3 @@
-//! The worker arms for `new_session`, `switch_session`, and `import_jsonl`:
-//! all three replace the live session with another file, prepared and
-//! validated BEFORE the teardown (a failed prepare leaves the old session
-//! untouched); tree moves are NOT replacements — the kernel stays warm.
-
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -12,17 +7,12 @@ use crate::protocol::{response_failure, response_success, DaemonErrorInfo, Daemo
 use crate::session_store::{session_file_name, SessionFile};
 use crate::worker::{SessionCore, Worker};
 
-/// A prepared replacement session: the opened file, plus the session cwd the
-/// replacement rebinds onto (override, else stored header); `None` keeps the live cwd.
 pub(crate) struct PreparedReplacement {
     pub(crate) file: SessionFile,
     pub(crate) cwd: Option<String>,
-    // A successful fresh write owes scheduling only after publication.
     trace_persisted: bool,
 }
 
-/// The navigation surface: the prepare and swap phases of the replacement
-/// flow the three commands share.
 #[derive(Clone)]
 pub(crate) struct SessionNavigation {
     engine: Arc<dyn SessionEngine>,
@@ -34,9 +24,6 @@ impl SessionNavigation {
         SessionNavigation { engine, core }
     }
 
-    /// Swap the live session onto `file` (store, engine session file, rebuilt
-    /// context). The caller retires the previous runtime and rebinds the cwd
-    /// first, so the context park lands on the fresh session.
     async fn replace_session(&self, target: PreparedReplacement) -> Result<(), String> {
         let PreparedReplacement {
             mut file,
@@ -45,8 +32,6 @@ impl SessionNavigation {
         } = target;
         let branch_entries = file.branch_file_entries();
         let new_path = file.path.clone();
-        // Prime the new store's usage fold before it enters the core: the
-        // resume summaries read from this cache and fold only the appended tail.
         let primed = new_path.clone();
         let _ =
             tokio::task::spawn_blocking(move || crate::session_store::read_session_info(&primed))
@@ -61,24 +46,14 @@ impl SessionNavigation {
                     .and_then(|traces| traces.rebind(std::path::Path::new(&core.cwd), &file.path));
             }
             let traces = file.trace_upload.clone();
-            // No await or fallible preparation between slot transfer and publication.
             (core.store.replace(file), traces)
         };
         if let Some(traces) = traces.filter(|_| trace_persisted) {
-            // The successful prepare wrote this file before its controller existed.
-            // Record bounded intent outside the core lock, after publication.
             traces.persisted(&new_path);
         }
-        // The old store's lease release flushes the window and info
-        // sidecars (megabytes for a large session): off the core lock
-        // and the runtime.
         let _ = tokio::task::spawn_blocking(move || drop(previous)).await;
         self.engine.set_session_file(new_path.clone());
-        // The replacement session resolves to the model its own file pins,
-        // not the previous session's (an explicit flag still wins).
         self.engine.restore_session_model(&new_path, None).await;
-        // The replacement retired the runtime, so the rebuild parks on the
-        // fresh session and seeds the goal state from the moved branch's rows.
         rebuild_engine_context(
             &self.engine,
             branch_entries,
@@ -107,8 +82,6 @@ impl SessionNavigation {
         }
     }
 
-    /// `new_session`'s prepare phase: a fresh session in the same directory,
-    /// optionally parented on `parentSession`; a failure never touches the live session.
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_new_session(
         &self,
@@ -151,7 +124,6 @@ impl SessionNavigation {
                 ));
             }
         }
-        // TS `newSession` keeps the runtime's cwd: the fresh session runs where the live one did.
         let trace_persisted = !fresh.path.as_os_str().is_empty();
         Ok(PreparedReplacement {
             file: fresh,
@@ -160,8 +132,6 @@ impl SessionNavigation {
         })
     }
 
-    /// `switch_session`'s prepare phase: a missing file or a gone cwd fails
-    /// here, before the teardown, so the live session keeps its kernel.
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_switch_session(
         &self,
@@ -178,8 +148,6 @@ impl SessionNavigation {
         self.open_replacement(session_path, cwd_override, "switch_session", None)
     }
 
-    /// `import_jsonl`'s prepare phase: copy the input file into the session
-    /// dir and open the copy; a missing input answers the TS import error.
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare_import_jsonl(
         &self,
@@ -204,7 +172,6 @@ impl SessionNavigation {
                 }),
             ));
         }
-        // The destination is the session dir's copy; an in-place import skips the copy.
         let destination = {
             let core = self.core.lock().unwrap();
             core.store
@@ -249,8 +216,6 @@ impl SessionNavigation {
         )
     }
 
-    /// Open one replacement session file and check its stored cwd exists:
-    /// the `MissingSessionCwdError` text is TS-verbatim.
     #[allow(clippy::result_large_err)]
     fn open_replacement(
         &self,
@@ -279,8 +244,6 @@ impl SessionNavigation {
                     let core = self.core.lock().unwrap();
                     core.cwd.clone()
                 };
-                // The typed error info lets clients render the TS missing-cwd prompt (the issue
-                // carries the fallback cwd).
                 return Err(response_failure(
                     None,
                     command,
@@ -305,8 +268,6 @@ impl SessionNavigation {
     }
 }
 
-/// Rebuild the engine's live context onto the moved session (the same
-/// helper `branch_navigation` runs for forks).
 async fn rebuild_engine_context(
     engine: &Arc<dyn SessionEngine>,
     branch_entries: Vec<pa_types::session::FileEntry>,
@@ -320,9 +281,6 @@ async fn rebuild_engine_context(
 }
 
 impl Worker {
-    /// The shared replacement flow: prepare, retire the runtime, rebind the
-    /// cwd (so the fresh kernel spawns in the moved-to cwd), swap the store,
-    /// rebuild the context, refresh the derived state.
     async fn run_session_replacement(
         &self,
         command: &'static str,
@@ -330,13 +288,9 @@ impl Worker {
     ) -> DaemonResponse {
         let target = match prepared {
             Ok(target) => target,
-            // A prepare failure never tore anything down: the live session is untouched.
             Err(response) => return response,
         };
-        // One replacement at a time: the teardown, swap, restore, and rebuild
-        // are one critical section against a concurrent replacement.
         let _replacement_gate = self.replacement_gate.lock().await;
-        // A failed retire fails the command with the old runtime already torn down.
         if let Err(error) = self.teardown_for_replacement().await {
             return response_failure(None, command, &format!("{error:#}"), None);
         }
@@ -351,13 +305,7 @@ impl Worker {
                     return response_failure(None, command, &error.to_string(), None);
                 }
                 self.prewarm_replacement_session();
-                // The replacement never pushed a roster delta, so the subscribed
-                // surfaces kept the PREVIOUS session's numbers.
                 self.push_roster_delta();
-                // The pane reporter re-reports for the successor session
-                // (the TS replacement arm: the old instance went silent at
-                // the teardown, the successor force-publishes with its own
-                // session reference immediately — same pane, new session).
                 let (active, session_ref) = {
                     let core = self.core.lock().unwrap();
                     (core.busy, Worker::herdr_session_ref(&core))
@@ -369,17 +317,12 @@ impl Worker {
                 response_success(None, command, Some(json!({ "cancelled": false })))
             }
             Err(error) => {
-                // A failed replacement tore the old session down without
-                // installing the successor: the reporter goes silent (the
-                // TS `session_shutdown` non-quit arm — never release, the
-                // pane is not the worker's to free here).
                 *self.herdr.lock().unwrap() = crate::herdr::HerdrReporter::default();
                 response_failure(None, command, &error, None)
             }
         }
     }
 
-    /// `new_session`.
     pub(crate) async fn handle_new_session(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("new_session") {
             return response;
@@ -388,15 +331,12 @@ impl Worker {
         self.run_session_replacement("new_session", prepared).await
     }
 
-    /// `switch_session`.
     pub(crate) async fn handle_switch_session(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("switch_session") {
             return response;
         }
         let navigation = self.navigation.clone();
         let payload = payload.clone();
-        // The closure boxes its error (clippy::result_large_err): the
-        // DaemonResponse unwraps in the match arms, not inside any closure.
         let prepared = match tokio::task::spawn_blocking(move || {
             navigation
                 .prepare_switch_session(&payload)
@@ -417,7 +357,6 @@ impl Worker {
             .await
     }
 
-    /// `import_jsonl`.
     pub(crate) async fn handle_import_jsonl(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("import_jsonl") {
             return response;
@@ -562,7 +501,6 @@ mod tests {
             "the turn built the session"
         );
 
-        // A failed switch prepare leaves the live session untouched: no teardown ran.
         let failed = worker
             .dispatch(
                 "switch_session",
@@ -581,7 +519,6 @@ mod tests {
             "a failed prepare must not retire the session"
         );
 
-        // A tree move is not a replacement: the built session stays warm.
         let tree = worker
             .dispatch(
                 "get_session_tree",
@@ -594,7 +531,6 @@ mod tests {
             "a tree move must keep the session warm"
         );
 
-        // A successful replacement retires the built session and rebuilds it in the background.
         let replaced = worker
             .dispatch("new_session", &json!({ "activeSessionId": session_id }))
             .await;
@@ -618,8 +554,6 @@ mod tests {
             "the replacement session rebuilt"
         );
 
-        // The worker (and its engine's private runtime) must drop off the
-        // async context.
         let worker_for_drop = worker;
         drop(engine);
         tokio::task::spawn_blocking(move || drop(worker_for_drop))
@@ -627,11 +561,6 @@ mod tests {
             .expect("worker drop join");
     }
 
-    /// A replaced session is live: the teardown closes the OLD session, and
-    /// the moved-to session still runs its goal loop (a stale close would
-    /// stop every continuation mint after the first turn).
-    // The faux provider registration is global; the lock must span the
-    // awaited turns that consume its queue.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_replaced_session_continues_its_goal() {
@@ -641,7 +570,6 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let sessions_dir = dir.path().join("sessions");
         std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-        // No provider retry: the exhausted faux script ends the loop at once.
         std::fs::create_dir_all(dir.path().join("agent")).expect("agent dir");
         std::fs::write(
             dir.path().join("agent").join("settings.json"),
@@ -704,8 +632,6 @@ mod tests {
             "the replaced session never continued its goal: {state}"
         );
 
-        // The worker (and its engine's private runtime) must drop off the
-        // async context.
         tokio::task::spawn_blocking(move || drop(worker))
             .await
             .expect("worker drop join");
@@ -720,7 +646,6 @@ mod tests {
         assert!(state.success, "{state:?}");
         assert_eq!(state.data.as_ref().unwrap()["cwd"], "/tmp");
 
-        // A target session file recording another existing cwd.
         let target_cwd = tempfile::TempDir::new().expect("target cwd");
         let target = target_cwd.path().join("switch-target.jsonl");
         std::fs::write(
@@ -752,8 +677,6 @@ mod tests {
         let target_cwd = target_cwd.path().to_string_lossy().to_string();
         assert_eq!(state.data.as_ref().unwrap()["cwd"], target_cwd);
 
-        // A target whose stored cwd no longer exists fails at the prepare
-        // (TS `MissingSessionCwdError`); the live session keeps its rebound cwd.
         let gone_dir = tempfile::TempDir::new().expect("gone dir");
         let gone = gone_dir.path().join("gone-target.jsonl");
         std::fs::write(
@@ -829,7 +752,6 @@ mod tests {
             )
             .await;
         assert!(created.success, "create failed: {created:?}");
-        // One user message so the fork has a branch point.
         let entry_id = {
             let mut core = worker.core.lock().unwrap();
             let store = core.store.as_mut().expect("created store");
@@ -903,7 +825,6 @@ mod tests {
             response.error.as_deref(),
             Some("File not found: /tmp/no-such-import.jsonl")
         );
-        // The typed error info lets the client render the TS import error surface.
         assert_eq!(
             response.error_info,
             Some(DaemonErrorInfo::SessionImportFileNotFound {
@@ -912,13 +833,10 @@ mod tests {
         );
     }
 
-    /// The typed issue carries the fallback cwd the client's confirm answers with.
     #[tokio::test]
     async fn import_jsonl_answers_the_ts_missing_cwd_error_info() {
         let dir = std::env::temp_dir().join(format!("pa-import-cwd-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // The import copies its input into the live session's directory, so the worker starts on a
-        // real file.
         let live = dir.join("live-session.jsonl");
         let mut live_file = SessionFile::create("/tmp", None, 0);
         live_file.set_path(live.clone());
@@ -944,7 +862,6 @@ mod tests {
         assert!(created.success, "create failed: {created:?}");
         let gone = dir.join("gone-session.jsonl");
         let gone_cwd = dir.join("gone-cwd");
-        // A well-formed session file whose stored cwd no longer exists.
         let mut file = SessionFile::create(&gone_cwd.to_string_lossy(), None, 0);
         file.set_path(gone.clone());
         file.rewrite().unwrap();
@@ -1016,7 +933,6 @@ mod trace_replacement_tests {
             &controller
         ));
         drop(live);
-        // A cancelled predecessor cannot transfer its registry slot again.
         assert!(controller
             .rebind(dir.path(), &dir.path().join("probe.jsonl"))
             .is_some());

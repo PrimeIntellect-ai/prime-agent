@@ -1,6 +1,3 @@
-//! The release manifest fetch: the channel manifest at the download base URL,
-//! validated with the same rules so a malformed manifest can never stage a wrong binary.
-
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -29,11 +26,8 @@ struct ManifestFile {
     version: String,
     #[serde(default)]
     binaries: Option<Vec<RawArtifact>>,
-    /// The v2 schema (TS prefers it, v1 as fallback).
     #[serde(default)]
     binaries_v2: Option<Vec<RawArtifact>>,
-    /// Unknown fields are ignored; TS reads `package`/`tarball` only for the
-    /// npm path, which the Rust port does not serve.
     #[serde(flatten)]
     _rest: serde_json::Value,
 }
@@ -45,8 +39,6 @@ struct RawArtifact {
     sha256: String,
 }
 
-/// The `User-Agent` of update requests (TS `getPiUserAgent` shape, with the
-/// Rust runtime in the runtime slot).
 #[must_use]
 pub fn update_user_agent(version: &str) -> String {
     format!(
@@ -57,19 +49,11 @@ pub fn update_user_agent(version: &str) -> String {
     )
 }
 
-/// Fetch and validate the channel's latest release.
-/// `PI_SKIP_VERSION_CHECK`/`PI_OFFLINE` short-circuit to `None`; a missing or
-/// malformed manifest is `None`, never an error - `Planning` decides skip.
-///
 /// # Errors
-///
 /// Returns an error when the manifest URL is not secure
 /// ([`super::is_secure_update_url`]), or when the manifest body cannot be
 /// read after a successful fetch.
 ///
-/// # Panics
-///
-/// Panics if the HTTP client cannot be built.
 pub async fn latest_release(
     current_version: &str,
     channel: Option<UpdateChannel>,
@@ -82,8 +66,6 @@ pub async fn latest_release(
     let manifest_path =
         super::version::resolve_update_channel(current_version, channel).manifest_path();
     let url = format!("{}/{manifest_path}", base_url.trim_end_matches('/'));
-    // The manifest carries the archive digests: fetching it over plaintext
-    // would let the same party serve the archive and vouch for it.
     anyhow::ensure!(
         super::is_secure_update_url(&url),
         super::INSECURE_UPDATE_URL_MESSAGE
@@ -97,8 +79,6 @@ pub async fn latest_release(
         .await;
     let response = match response {
         Ok(response) if response.status().is_success() => response,
-        // Network, timeout, and malformed-manifest failures all mean the
-        // same thing here: nothing to install.
         _ => return Ok(None),
     };
     let body = response
@@ -108,10 +88,6 @@ pub async fn latest_release(
     Ok(parse_channel_manifest(&body))
 }
 
-/// Parse and validate one channel-manifest body — the manifest half of [`latest_release`] without
-/// the fetch (the producer's byte contract): the v2 `binaries_v2` list wins over the v1 fallback,
-/// an unverifiable artifact row empties the artifacts (never the release), and a non-manifest body
-/// without a version is `None`.
 #[must_use]
 pub fn parse_channel_manifest(body: &[u8]) -> Option<LatestRelease> {
     let manifest: ManifestFile = match serde_json::from_slice(body) {
@@ -152,8 +128,6 @@ pub fn parse_channel_manifest(body: &[u8]) -> Option<LatestRelease> {
     Some(LatestRelease { version, artifacts })
 }
 
-/// The artifact row for this platform, if the release carries one.
-///
 /// # Errors
 ///
 /// Returns an error when the release carries no verified archive for the running platform.
@@ -203,8 +177,6 @@ mod tests {
 
     #[test]
     fn parse_channel_manifest_accepts_the_producer_shape() {
-        // The shape release.yml's promote job emits: a v1 `binaries` list plus the
-        // full `binaries_v2` list whose rows are exactly the read-side contract.
         let sha = "a".repeat(64);
         let row = |platform: &str| {
             serde_json::json!({
@@ -229,7 +201,6 @@ mod tests {
 
     #[test]
     fn parse_channel_manifest_keeps_the_reader_guards() {
-        // A row the reader cannot verify empties the artifacts (TS parity).
         let lying_row = serde_json::json!({
             "version": "v1.2.3",
             "binaries": [{
@@ -255,8 +226,6 @@ mod tests {
         assert!(agent.contains("; rust/"));
     }
 
-    /// Serve one HTTP request from a fake local release endpoint and return the
-    /// endpoint's base URL plus a channel carrying what the client sent (the request head).
     async fn fake_release_endpoint(
         status: &'static str,
         body: String,
@@ -293,8 +262,6 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), head_rx)
     }
 
-    /// Serializes `PI_OFFLINE` / `PI_SKIP_VERSION_CHECK` env access with the
-    /// crate's other env-mutating tests and restores the prior values on drop.
     struct ReleaseEnvGuard {
         saved: Vec<(&'static str, Option<String>)>,
         _env_lock: std::sync::MutexGuard<'static, ()>,
@@ -416,7 +383,6 @@ mod tests {
         run_async(async {
             let manifest = serde_json::json!({ "version": "999.0.0" }).to_string();
 
-            // Falsy and empty values must NOT disable the release manifest fetch.
             for raw in ["0", "false", "FALSE", "no", "off", "", "   "] {
                 std::env::set_var("PI_OFFLINE", raw);
                 let (base_url, head_rx) = fake_release_endpoint("200 OK", manifest.clone()).await;
@@ -443,7 +409,6 @@ mod tests {
                 );
             }
 
-            // Truthy values (trimmed, ASCII case-insensitive) must short-circuit without HTTP.
             for raw in ["1", "true", "TRUE", "yes", "YES", "on", " ON ", " yes "] {
                 std::env::set_var("PI_OFFLINE", raw);
                 let (base_url, mut head_rx) =
@@ -466,7 +431,6 @@ mod tests {
                 );
             }
 
-            // PI_SKIP_VERSION_CHECK keeps its presence-based short-circuit semantics.
             std::env::remove_var("PI_OFFLINE");
             std::env::set_var("PI_SKIP_VERSION_CHECK", "0");
             let (base_url, mut head_rx) = fake_release_endpoint("200 OK", manifest).await;

@@ -1,9 +1,3 @@
-//! The update-flow state-machine vocabulary: pure serde types and path layout shared by the
-//! coordinator, the supervisors, and the clients. `intent.json`/`marker.json`/`roster.json` are
-//! Rust-owned scratch (`snake_case`, per spec); `status.json` keeps the TS camelCase schema plus
-//! `updateId`/`state`/`epoch`, so differential tests compare directly. All artifacts are
-//! per-update scratch, swept at supervisor boot - never durable session state.
-
 mod artifact;
 mod budget;
 mod marker;

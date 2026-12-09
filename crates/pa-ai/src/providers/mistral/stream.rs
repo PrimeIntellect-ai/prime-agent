@@ -1,6 +1,3 @@
-//! Mistral Conversations streaming core: the provider stream function, SSE
-//! iteration, chunk handling, and stream-state accumulation.
-
 use std::fmt::Write as _;
 
 use std::collections::HashMap;
@@ -79,8 +76,6 @@ pub fn stream_mistral(
                 } else {
                     StopReason::Error
                 };
-                // TS surfaces `formatMistralError(error)`: the SDK's statusCode/body composition,
-                // not the classified rewrite.
                 output.error_message = Some(error.to_string());
                 record_stream_failure(
                     (&model.provider, &model.id, &model.api),
@@ -99,8 +94,6 @@ pub fn stream_mistral(
     reader
 }
 
-/// Coerce a parsed streaming JSON value into an object map (non-object partial parses decode to
-/// `{}`, matching `parseStreamingJson<Record<...>>`).
 fn json_object(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
@@ -117,8 +110,6 @@ fn map_chat_stop_reason(reason: Option<&str>) -> StopReason {
     }
 }
 
-/// JS `String.prototype.length` semantics (UTF-16 code units) so the truncation limit and the
-/// reported remainder match the TS binary byte-for-byte.
 fn truncate_error_text(text: &str, max_chars: usize) -> String {
     let total: usize = text.chars().map(char::len_utf16).sum();
     if total <= max_chars {
@@ -144,13 +135,8 @@ fn truncate_error_text(text: &str, max_chars: usize) -> String {
     )
 }
 
-/// The `@mistralai/mistralai` SDK error class name for HTTP failures (`SDKError`, the fallback
-/// class the stream error matcher throws).
 const MISTRAL_SDK_ERROR_NAME: &str = "SDKError";
 
-/// The `SDKError` message the mistral SDK composes (`"{prefix}: Status {N}[ Content-Type ...].
-/// |\nBody: {body}"`), used both where TS surfaces it verbatim (empty-body error path) and in
-/// diagnostics.
 fn mistral_sdk_error_message(status: u16, content_type: Option<&str>, body: &str) -> String {
     let mut message = format!("API error occurred: Status {status}");
     // The SDK reads the raw content-type header; a missing one renders as the literal string `""`.
@@ -165,7 +151,6 @@ fn mistral_sdk_error_message(status: u16, content_type: Option<&str>, body: &str
     }
     let body_utf16_len: usize = body.chars().map(char::len_utf16).sum();
     let body_display = if body_utf16_len > 10_000 {
-        // JS `substring(0, 10000)` cuts on UTF-16 code units; walk to the enclosing char boundary.
         let mut consumed = 0usize;
         let mut end = body.len();
         for (index, char) in body.char_indices() {
@@ -181,7 +166,6 @@ fn mistral_sdk_error_message(status: u16, content_type: Option<&str>, body: &str
             body_utf16_len - 10_000
         )
     } else if body.is_empty() {
-        // `httpMeta.body || `""``
         r#""""#.to_string()
     } else {
         body.to_string()
@@ -191,8 +175,6 @@ fn mistral_sdk_error_message(status: u16, content_type: Option<&str>, body: &str
     message.trim().to_string()
 }
 
-/// The error the mistral SDK throws for a 4XX/5XX response (`SDKError` carrying `statusCode` and
-/// the raw body), with the user-facing message pre-composed through `formatMistralError`.
 fn mistral_http_error(status: u16, body: &str, headers: &HashMap<String, String>) -> ProviderError {
     let body_text = body.trim();
     let content_type = headers
@@ -200,7 +182,6 @@ fn mistral_http_error(status: u16, body: &str, headers: &HashMap<String, String>
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.clone());
     let message = if body_text.is_empty() {
-        // TS falls back to the SDK error's own message when the body is empty.
         format!(
             "Mistral API error ({status}): {}",
             mistral_sdk_error_message(status, content_type.as_deref(), body)
@@ -314,8 +295,6 @@ async fn run_stream(
     });
 
     let mut state = MistralStreamState::new();
-    // The TS try/catch encloses this whole streaming section, including the abort and stop-reason
-    // checks; the catch settles partial tool calls before the error event carries the message.
     let stream_result: Result<(), ProviderError> = async {
         let mut decoder = SseDecoder::new();
         loop {
@@ -366,14 +345,11 @@ async fn run_stream(
         repair_unnamed_tool_calls(output);
         return Err(error);
     }
-    // After the `*_end` events and the error settle, which address blocks by their streamed
-    // content indices; the final message is what the session stores.
     repair_unnamed_tool_calls(output);
 
     Ok(())
 }
 
-/// Scratch state for the streaming loop (`consumeChatStream` in the TS).
 struct MistralStreamState {
     current_block: Option<CurrentBlock>,
     tool_blocks_by_index: HashMap<i64, usize>,
@@ -394,8 +370,6 @@ impl MistralStreamState {
         }
     }
 
-    /// The TS catch settle: finalize tool-call blocks whose parsed preview may lag the accumulated
-    /// text under the growth throttle.
     fn settle_partial_tool_calls(&mut self, output: &mut AssistantMessage) {
         for (block_index, accumulator) in &mut self.tool_partial_args {
             let Some(AssistantContent::ToolCall(block)) = output.content.get_mut(*block_index)
@@ -489,7 +463,6 @@ impl MistralStreamState {
         index
     }
 
-    /// Port of the `consumeChatStream` chunk loop body.
     // Long by design: mirrors the provider's stream shape.
     #[allow(clippy::too_many_lines)]
     fn handle_chunk(
@@ -499,7 +472,6 @@ impl MistralStreamState {
         output: &mut AssistantMessage,
         writer: &AssistantMessageEventWriter,
     ) {
-        // Keep the first non-empty streamed id as the response identifier.
         if output.response_id.is_none() {
             if let Some(id) = chunk.get("id").and_then(Value::as_str) {
                 if !id.is_empty() {
@@ -514,7 +486,7 @@ impl MistralStreamState {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             // Mistral includes cache hits in prompt_tokens and reports them separately in
-            // prompt_tokens_details.cached_tokens (#4451).
+            // prompt_tokens_details.cached_tokens.
             let cached_tokens = usage
                 .get("prompt_tokens_details")
                 .and_then(|details| details.get("cached_tokens"))
@@ -708,7 +680,6 @@ impl MistralStreamState {
         }
     }
 
-    /// Port of the trailing block finalization.
     fn finish(&mut self, output: &mut AssistantMessage, writer: &AssistantMessageEventWriter) {
         self.finish_current_block(output, writer);
         let mut indexes: Vec<usize> = self.tool_blocks_by_index.values().copied().collect();
@@ -766,8 +737,6 @@ mod tests {
         );
     }
 
-    /// TS assigns `usage.totalTokens = chunk.usage.totalTokens || input + output`, so an explicitly
-    /// reported zero total is falsy and falls back to the prompt/completion sum.
     #[test]
     fn usage_total_tokens_explicit_zero_falls_back_to_sum() {
         use serde_json::json;
@@ -840,8 +809,6 @@ mod tests {
         assert_eq!(output.usage.total_tokens, 15);
     }
 
-    /// Discussion #4451: Mistral reports cache hits in `prompt_tokens_details.cached_tokens`,
-    /// included in `prompt_tokens`; the hits move to the cacheRead bucket at its own rate.
     #[test]
     fn usage_cache_reads_split_from_prompt_tokens() {
         use pa_types::JsNumber;
@@ -902,7 +869,6 @@ mod tests {
             ),
             (5, 87, 1024, 0, 1116)
         );
-        // $0.30/M on 5 ordinary + $0.03/M on 1,024 cached = $0.00003222 input-side.
         assert!((output.usage.cost.input.as_f64() - 0.000_001_5).abs() < 1e-12);
         assert!((output.usage.cost.cache_read.as_f64() - 0.000_030_72).abs() < 1e-12);
         assert!((output.usage.cost.total.as_f64() - 0.000_032_22).abs() < 1e-12);

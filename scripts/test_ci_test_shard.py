@@ -160,8 +160,6 @@ class AuditTestCase(unittest.TestCase):
     def test_a_full_wave_audits_green(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            # Legacy fixture names imply attempt 1 even when this battery runs
-            # inside a GitHub Actions rerun (GITHUB_RUN_ATTEMPT=2 or later).
             with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
                 self.green_wave(directory, None)
                 result = run_summary(directory)

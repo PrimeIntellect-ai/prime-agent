@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,9 +7,6 @@
     clippy::cast_precision_loss
 )]
 #![cfg(unix)]
-//! The release pipeline's channel-manifest producer, gated against the update reader it feeds: run
-//! the promote job's real step code against a fixture tree, and prove the emitted manifest parses
-//! with the exact reader while the named archives exist with the digests it claims.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,8 +16,6 @@ use pa_core::update::release::{
     parse_channel_manifest, sha256_hex, LatestRelease, ReleaseArtifact,
 };
 
-/// The workspace root (crates/pa-core -> crates -> root): the workflow and
-/// the release scripts live there.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -96,8 +90,6 @@ fn step_position(job: &Job, name: &str) -> usize {
         .unwrap_or_else(|| panic!("the workflow has no step named {name}"))
 }
 
-/// Run one workflow `run:` block with bash in `cwd` (the TS
-/// release-workflow test pattern: the real step code, fixture inputs).
 fn run_step(script: &str, cwd: &Path, release_version: &str) -> std::process::Output {
     let path = cwd.join("step.sh");
     std::fs::write(&path, script).expect("write the step script");
@@ -129,8 +121,6 @@ fn python(script: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
         .expect("run the release script")
 }
 
-/// The platforms a fixture release carries: the four v1 installer platforms, win32-x64 (known to
-/// the reader, v2-only), and a future musl platform the reader skips.
 const FIXTURE_PLATFORMS: &[&str] = &[
     "darwin-arm64",
     "darwin-x64",
@@ -140,8 +130,6 @@ const FIXTURE_PLATFORMS: &[&str] = &[
     "linux-x64-musl",
 ];
 
-/// Stage `release-out/` the way the promote job receives it: the merged
-/// manifest plus one real fixture archive per row.
 fn stage_merged_manifest(dir: &Path, version: &str, lying_file: bool) -> PathBuf {
     let out = dir.join("release-out");
     std::fs::create_dir_all(&out).expect("release-out");
@@ -180,7 +168,6 @@ fn read_channel_manifest(out: &Path, name: &str) -> (Vec<u8>, serde_json::Value)
     (bytes, json)
 }
 
-/// The channel-manifest emission step in release.yml's promote job.
 fn channel_step_run(workflow: &Workflow) -> &str {
     let promote = workflow
         .jobs
@@ -198,8 +185,6 @@ fn channel_step_run(workflow: &Workflow) -> &str {
 #[test]
 fn the_workflow_wires_the_channel_manifest_producer() {
     let (text, workflow) = load_workflow();
-    // The tag trigger accepts the stable pattern and the -beta* (nightly)
-    // pattern the read side resolves (resolve_update_channel parity).
     assert!(
         text.contains("- \"v[0-9]+.[0-9]+.[0-9]+\""),
         "the stable tag trigger is missing"
@@ -208,7 +193,6 @@ fn the_workflow_wires_the_channel_manifest_producer() {
         text.contains("- \"v[0-9]+.[0-9]+.[0-9]+-beta*\""),
         "the nightly (-beta*) tag trigger is missing"
     );
-    // The tag-check job refuses prereleases the reader would never install.
     let tag_check = workflow
         .jobs
         .get("tag-check")
@@ -222,8 +206,6 @@ fn the_workflow_wires_the_channel_manifest_producer() {
         run.contains("-beta*"),
         "the tag check does not gate the channel a prerelease publishes"
     );
-    // The promote job emits the channel manifest between the manifest merge and the release attach
-    // (the manifest must exist before attach, after the merged rows exist).
     let promote = workflow
         .jobs
         .get("promote")
@@ -244,8 +226,6 @@ fn the_workflow_wires_the_channel_manifest_producer() {
         emit_run.contains("RELEASE_VERSION"),
         "the emission decides the channel from the tag"
     );
-    // The attach list must carry the channel manifest with a glob that matches whichever name the
-    // tag published (exactly one of latest.json/beta.json exists per release).
     let attach_step = step(promote, "Attach to GitHub release");
     let files = attach_step
         .with
@@ -258,8 +238,6 @@ fn the_workflow_wires_the_channel_manifest_producer() {
         files.contains("release-out/*.json"),
         "the attach list must carry the channel manifest via a json glob"
     );
-    // Only stable tags attach individual GitHub releases. Beta assets use the
-    // rolling nightly release and versioned R2 archive instead.
     assert_eq!(
         attach_step.r#if.as_deref(),
         Some("${{ !contains(github.ref_name, '-') }}"),
@@ -274,9 +252,6 @@ fn the_workflow_wires_the_channel_manifest_producer() {
         prerelease, "false",
         "the stable attachment remains a non-prerelease"
     );
-    // Every tag promotes under its own group: a queued promotion is never
-    // canceled by another tag's push, so every published tag gets its
-    // release (Bugbot: a shared group drops queued promotions).
     let group = workflow
         .concurrency
         .as_ref()
@@ -309,9 +284,6 @@ fn the_rolling_nightly_refresh_is_a_serialized_job() {
          needs, so the bare form skipped the refresh on every green beta \
          promote while the payload uploaded inside the same promote"
     );
-    // The refresh is the workflow's only shared mutable state, so it alone serializes (a queued
-    // refresh superseded by a newer tag is harmless: the newest beta's refresh wins; no per-tag
-    // promotion is ever canceled).
     assert_eq!(
         refresh
             .concurrency
@@ -321,12 +293,6 @@ fn the_rolling_nightly_refresh_is_a_serialized_job() {
         "the refresh serializes in its own group"
     );
     assert!(refresh.needs.is_some(), "the refresh needs the promote job");
-    // The refresh step's gh calls are repo-relative (gh release view /
-    // download / upload / create) and this job never checks out: gh resolves
-    // the repo from the git remote or GH_REPO - never from GITHUB_REPOSITORY
-    // - so the GH_REPO row is load-bearing. Probe-pinned: with the gate
-    // fixed but GH_REPO absent, the job's first gh call fails with
-    // "failed to run git: not a git repository".
     let refresh_step = step(refresh, "Refresh the rolling nightly release");
     let refresh_env = refresh_step
         .env
@@ -350,12 +316,6 @@ fn the_rolling_nightly_refresh_is_a_serialized_job() {
     assert!(run.contains("--clobber"), "{run}");
     assert!(run.contains("--prerelease"), "{run}");
     assert!(run.contains("release-out/prime-agent-*.tar.gz"), "{run}");
-    // The newest-wins guard: re-runs of an older tag must never clobber a newer rolling beta.json;
-    // gh release download's destination flag is --dir (Bugbot: --output-dir was discarded and never
-    // wrote the guard file). The guard FAILS CLOSED: a release carrying an unreadable beta.json is
-    // never clobbered (Bugbot: a discarded download failure fell through to --clobber), and a
-    // witnessless release clobbers only when its own tarball asset names carry no newer version -
-    // an empty release (no versioned assets at all) heals unconditionally.
     assert!(run.contains("sort -V"), "{run}");
     assert!(run.contains("skipping the refresh"), "{run}");
     assert!(run.contains(r#"--dir "$guard""#), "{run}");
@@ -363,7 +323,6 @@ fn the_rolling_nightly_refresh_is_a_serialized_job() {
     assert!(run.contains("--json assets"), "{run}");
     assert!(run.contains("refusing to clobber"), "{run}");
     assert!(run.contains("attempt $attempt failed; retrying"), "{run}");
-    // The promote job hands the refresh its payload as an artifact.
     let promote = workflow
         .jobs
         .get("promote")
@@ -409,19 +368,14 @@ fn the_producer_emits_a_stable_manifest_the_reader_accepts() {
         .iter()
         .map(|row| row["platform"].as_str().expect("platform"))
         .collect();
-    // The v1 list stays limited to the original installer platforms (TS
-    // manifestV1Platforms parity): win32-x64 and the musl platform are v2-only.
     assert_eq!(
         v1,
         ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
     );
     assert_eq!(json["binaries_v2"].as_array().expect("v2 list").len(), 6);
 
-    // The byte compatibility assertion: the real reader parses the
-    // producer's bytes and keeps every row it can verify.
     let release = parse_channel_manifest(&bytes).expect("the reader accepts the manifest");
     assert_eq!(release.version, "1.2.3");
-    // The reader skips the unknown musl platform; the other five survive.
     assert_eq!(release.artifacts.len(), 5);
     assert_reader_artifacts_are_truthful(&release, &out);
 }
@@ -458,8 +412,6 @@ fn the_producer_refuses_rows_the_reader_rejects() {
     let (_, workflow) = load_workflow();
     let emit_run = channel_step_run(&workflow);
     let fixture = tempfile::tempdir().expect("fixture dir");
-    // One row names the target triple instead of the platform alias: the
-    // exact shape the reader would drop (and the producer must refuse).
     let out = stage_merged_manifest(fixture.path(), "1.2.3", true);
 
     let result = run_step(emit_run, fixture.path(), "v1.2.3");
@@ -487,10 +439,6 @@ fn the_producer_refuses_a_manifest_missing_a_platform_row() {
     let (_, workflow) = load_workflow();
     let emit_run = channel_step_run(&workflow);
     let fixture = tempfile::tempdir().expect("fixture dir");
-    // A merged manifest missing the Windows row (the shape a skipped
-    // build leg would produce): the completeness gate must refuse — the
-    // channel's platform list must match the built set, and a shrunken
-    // manifest would strand that platform's installs.
     let out = stage_merged_manifest(fixture.path(), "1.2.3", false);
     let merged: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(out.join("manifest.json")).expect("read the merged manifest"),
@@ -525,8 +473,6 @@ fn the_producer_refuses_a_manifest_missing_a_platform_row() {
     );
 }
 
-/// Every artifact row the reader kept must name a real archive whose bytes
-/// hash to the claimed digest (a manifest that lies is worse than none).
 fn assert_reader_artifacts_are_truthful(release: &LatestRelease, out: &Path) {
     for artifact in &release.artifacts {
         let path = out.join(&artifact.file);
@@ -558,8 +504,6 @@ fn assembled_archives_carry_the_platform_alias_the_reader_demands() {
     let emit_run = channel_step_run(&workflow);
     let fixture = tempfile::tempdir().expect("fixture dir");
 
-    // A minimal repo tree the assembler accepts (the same shape
-    // scripts/release/test_catalog_assets.py stages).
     let repo = fixture.path().join("synrepo");
     std::fs::create_dir_all(repo.join("prime-agent-runtime")).expect("runtime dir");
     std::fs::write(
@@ -571,9 +515,6 @@ fn assembled_archives_carry_the_platform_alias_the_reader_demands() {
     std::fs::write(repo.join("LICENSE"), "fixture license\n").expect("LICENSE");
     std::fs::write(repo.join("deny.toml"), "[licenses]\nallow = [\"MIT\"]\n").expect("deny.toml");
     std::fs::write(repo.join("README.md"), "fixture readme\n").expect("README.md");
-    // The fail-closed Linux assembler accepts only a paired shipped ELF +
-    // decoder from split_debug.py, so the fixture compiles a tiny real ELF
-    // and splits it — the artifact shape the channel actually ships.
     let split = tempfile::tempdir().expect("split fixture dir");
     let source = split.path().join("prime-agent.c");
     std::fs::write(&source, "int main(void) { return 0; }\n").expect("fixture source");
@@ -664,8 +605,6 @@ fn assembled_archives_carry_the_platform_alias_the_reader_demands() {
         String::from_utf8_lossy(&assembled.stderr)
     );
 
-    // The archive name is the platform alias the channel contract demands;
-    // the target triple would be unreadable to the update flow.
     let archive = dist.join("prime-agent-1.2.3-linux-x64.tar.gz");
     assert!(archive.is_file(), "the alias-named archive exists");
     assert!(
@@ -685,10 +624,6 @@ fn assembled_archives_carry_the_platform_alias_the_reader_demands() {
     let archive_bytes = std::fs::read(&archive).expect("read the archive");
     assert_eq!(row["sha256"], sha256_hex(&archive_bytes));
 
-    // The full chain: the promote emission over the assembled row (staged
-    // into a complete five-platform merged manifest — the completeness
-    // gate refuses a manifest missing a known platform's row), then the
-    // reader over the emitted manifest.
     let out = stage_merged_manifest(fixture.path(), "1.2.3", false);
     std::fs::copy(&archive, out.join("prime-agent-1.2.3-linux-x64.tar.gz"))
         .expect("stage the real archive over its fixture");
@@ -720,8 +655,6 @@ fn assembled_archives_carry_the_platform_alias_the_reader_demands() {
     assert_eq!(json["version"], "v1.2.3");
     let release = parse_channel_manifest(&bytes).expect("the reader accepts the manifest");
     assert_eq!(release.version, "1.2.3");
-    // The reader keeps every known platform's row; the assembled linux-x64
-    // row is one of the five.
     assert_eq!(release.artifacts.len(), 5);
     let artifact: &ReleaseArtifact = release
         .artifacts

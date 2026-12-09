@@ -21,9 +21,6 @@ impl AgentSessionEngine {
         auth_reload
     }
 
-    /// Swap the live session's `rlm.find_models` registry in place after a
-    /// catalog refresh so newly published models are immediately searchable
-    /// without restarting the session or kernel.
     pub(crate) fn replace_rlm_model_registry(
         &self,
         registry: std::sync::Arc<pa_core::models::ModelRegistry>,

@@ -21,16 +21,11 @@ pub fn parse_thinking_level(value: &str) -> Option<ModelThinkingLevel> {
     }
 }
 
-/// Value flags whose free-form text may legitimately start with a dash.
 const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
-/// Prompt value flags whose text may look like a long option (YAML frontmatter).
 const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
 
-/// Marker argv token that re-enables internal runtime-only flags
-/// (`--export`, `--list-models`) after the public command rewrite.
 pub const INTERNAL_RUNTIME_COMMAND_MARKER: &str = "\0prime-agent-runtime-command";
 
-/// Output mode selected by `--mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Text,
@@ -66,19 +61,15 @@ impl Mode {
     }
 }
 
-/// The `--mode a2a` flags. The bearer token is never a flag, so it stays
-/// out of process listings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct A2aArgs {
     pub host: Option<String>,
     pub port: Option<u16>,
     pub max_contexts: Option<usize>,
     pub public_url: Option<String>,
-    /// A JSON file mapping each client name to its token.
     pub clients_file: Option<String>,
 }
 
-/// A parse-time diagnostic: warnings are printed, errors also exit 1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub is_error: bool,
@@ -101,7 +92,6 @@ pub struct AutonomousGates {
     pub timeout_ms: Option<u64>,
 }
 
-/// The autonomous configuration inferred from the CLI flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutonomousConfig {
     pub max_continuations: Option<u32>,
@@ -112,8 +102,6 @@ pub struct AutonomousConfig {
 }
 
 impl AutonomousConfig {
-    /// Build the autonomous runtime config from parsed args; `None` when no
-    /// autonomous flag was given at all.
     pub fn from_args(args: &Args) -> Option<AutonomousConfig> {
         let has_autonomous_options = args.autonomous
             || args.autonomous_gates.is_some()
@@ -144,7 +132,7 @@ impl AutonomousConfig {
 }
 
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)] // the TS `Args` surface mirrored verbatim
+#[allow(clippy::struct_excessive_bools)]
 pub struct Args {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -154,7 +142,6 @@ pub struct Args {
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
     pub continue_: bool,
-    /// `true` when `--resume` was given without a selector.
     pub resume_bare: bool,
     pub resume: Option<String>,
     pub help: bool,
@@ -184,29 +171,23 @@ pub struct Args {
     pub autonomous_timeout_ms: Option<u64>,
     pub goal: Option<String>,
     pub goal_token_budget: Option<u32>,
-    /// The `--list-models` flag's tri-state (None = absent,
-    /// Some(None) = the bare flag, Some(Some(x)) = with a value).
-    #[allow(clippy::option_option)] // the CLI flag's tri-state is genuinely a double Option
+    #[allow(clippy::option_option)]
     pub list_models: Option<Option<String>>,
     pub offline: bool,
     pub verbose: bool,
     pub messages: Vec<String>,
     #[allow(clippy::struct_field_names)]
-    // the trailing _args matches the TS `fileArgs` wire surface
     pub file_args: Vec<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Args {
-    /// True when `--resume` appeared (with or without a selector).
     pub fn has_resume(&self) -> bool {
         self.resume_bare || self.resume.is_some()
     }
 }
 
 fn parse_positive_u32(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u32> {
-    // Number() accepts arbitrary precision, so parse as i128; a value past
-    // u32::MAX is a user error, never a silent truncation.
     match value.trim().parse::<i128>() {
         Ok(parsed) if parsed > 0 && parsed <= i128::from(u32::MAX) => u32::try_from(parsed).ok(),
         _ => {
@@ -219,8 +200,6 @@ fn parse_positive_u32(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>
 }
 
 fn parse_positive_u64(value: &str, flag: &str, diagnostics: &mut Vec<Diagnostic>) -> Option<u64> {
-    // Number() accepts arbitrary precision, so parse as i128 to cover the
-    // full accepted range before the integer/positivity check.
     match value.trim().parse::<i128>() {
         Ok(parsed) if parsed > 0 && parsed <= i128::from(u64::MAX) => u64::try_from(parsed).ok(),
         _ => {
@@ -501,8 +480,6 @@ pub fn parse_args(args: &[String]) -> Args {
     result
 }
 
-/// The value flag either consumes the next token or records a
-/// "requires a value" error.
 fn take_required_value(
     args: &[String],
     index: usize,
@@ -570,7 +547,6 @@ mod tests {
         assert!(parse(&["--resume", "--verbose"]).resume_bare);
         assert_eq!(parse(&["--resume=abc"]).resume.as_deref(), Some("abc"));
         assert!(parse(&["--resume="]).resume_bare);
-        // A selector starting with - or @ stays bare.
         assert!(parse(&["-r", "-x"]).resume_bare);
     }
 
@@ -618,14 +594,11 @@ mod tests {
 
     #[test]
     fn positive_int_rejects_past_the_field_range() {
-        // 2**32: the u32 flags reject it out loud instead of silently
-        // truncating into the flag's u32 field.
         let parsed = parse(&["--autonomous-max-turns", "4294967296"]);
         assert_eq!(
             last_error(&parsed),
             "--autonomous-max-turns must be a positive integer between 1 and u32::MAX (4294967295)"
         );
-        // The u64 flags accept the same value.
         let parsed = parse(&["--autonomous-timeout-ms", "4294967296"]);
         assert_eq!(parsed.autonomous_timeout_ms, Some(4_294_967_296));
     }

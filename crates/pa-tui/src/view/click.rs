@@ -48,84 +48,53 @@ pub(super) struct WindowSection {
     pub(super) edit_diff_rows: (usize, usize),
 }
 
-/// The editor content rows' dock geometry, recorded at compose time:
-/// the content starts `dock_row + 1 + queue_header_rows` rows in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EditorClickSurface {
-    /// Dock row of the editor surface's first row (its top border).
     pub(crate) dock_row: usize,
     pub(crate) rows: usize,
-    /// Rows the header block inserts above the content (the queue-browse header, an
-    /// action composer's header).
     pub(crate) content_offset: usize,
-    /// The rendered prompt's visible width (`> `, `! `, `!! `).
     pub(crate) prompt_width: usize,
-    /// The width the editor's layout wrapped at.
     pub(crate) content_width: usize,
 }
 
-/// One dock-row region the mouse can activate, dock-row indexed like
-/// the editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DockClickRegion {
-    /// The region's row in the un-cropped dock.
     pub(crate) dock_row: usize,
-    /// The row columns the region's spans occupy (start inclusive, end
-    /// exclusive).
     pub(crate) cols: std::ops::Range<usize>,
     pub(crate) action: ClickAction,
 }
 
-/// One picker pane's item rows in the dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PickerClickSurface {
-    /// Dock row of the picker's first rendered row.
     pub(crate) dock_row: usize,
-    /// The pane's chrome rows above the item rows.
     pub(crate) chrome_rows: usize,
-    /// The item rows' filtered positions.
     pub(crate) items: (usize, usize),
     pub(crate) kind: PickerKind,
 }
 
-/// The picker panes that expose clickable item rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PickerKind {
     Model,
     Choice,
 }
 
-/// The `/model` picker's chrome rows: the bordered search field
-/// renders exactly three rows.
 pub(crate) const MODEL_PICKER_CHROME_ROWS: usize = 3;
 
-/// The `/effort` picker's chrome rows: the config
-/// selector's header block plus the bordered search field.
 pub(crate) const CHOICE_PICKER_CHROME_ROWS: usize = 6;
 
-/// The last composed frame's clickable geometry; the inline compose
-/// clears it.
 #[derive(Debug, Default)]
 pub(crate) struct ClickSurface {
-    /// The visible window's chat entries, in window-row order.
     pub(super) window_sections: Vec<WindowSection>,
-    /// Screen-row spans covered with transient overlays.
     pub(super) masked_rows: Vec<(usize, usize)>,
-    /// Screen row the transcript window starts at (the pinned top bar).
     pub(super) window_screen_start: usize,
-    /// Screen row of the dock's first visible row.
     pub(super) dock_screen_origin: usize,
-    /// Dock rows the compose dropped from the dock's front; a click's
-    /// dock row indexes the un-cropped dock.
     pub(super) dock_cropped: usize,
     pub(super) editor: Option<EditorClickSurface>,
     pub(super) picker: Option<PickerClickSurface>,
-    /// The tray's hint and the dock's group segments.
     pub(super) dock_regions: Vec<DockClickRegion>,
 }
 
 impl ClickSurface {
-    /// Reset for a fresh frame composition.
     pub(super) fn clear(&mut self) {
         *self = ClickSurface::default();
     }
@@ -134,8 +103,6 @@ impl ClickSurface {
         self.dock_regions.push(region);
     }
 
-    /// Mask screen rows `[from, to)` (a click there must not fire the
-    /// hidden row's target).
     pub(super) fn mask_rows(&mut self, from: usize, to: usize) {
         if from < to {
             self.masked_rows.push((from, to));
@@ -208,7 +175,6 @@ impl AgentView {
         }
         let dock_row = screen_row - click.dock_screen_origin + click.dock_cropped;
         if let Some(picker) = click.picker {
-            // Chrome rows and past-window items are not clickable.
             let visible = picker.items.1.saturating_sub(picker.items.0);
             let item = dock_row
                 .checked_sub(picker.dock_row + picker.chrome_rows)
@@ -218,8 +184,6 @@ impl AgentView {
                 PickerKind::Choice => ClickAction::SelectChoiceRow(picker.items.0 + item),
             });
         }
-        // The dock's chrome rows resolve before the editor: their rows
-        // are never editor content rows.
         if let Some(action) = click
             .dock_regions
             .iter()
@@ -233,20 +197,16 @@ impl AgentView {
             return Some(action);
         }
         let editor = click.editor?;
-        // The content rows follow the surface's top border and the
-        // queue-selection header.
         let content_row = dock_row
             .checked_sub(editor.dock_row + 1 + editor.content_offset)
             .filter(|row| *row < editor.rows)?;
         Some(ClickAction::PlaceCaret {
             row: content_row,
-            // The row's text starts after the leading pad and the prompt.
             col: screen_col.saturating_sub(editor.prompt_width + 2),
             content_width: editor.content_width,
         })
     }
 
-    /// The dock-row region covering one screen cell, if any.
     pub(crate) fn dock_region_at(
         &self,
         screen_row: usize,
@@ -264,9 +224,6 @@ impl AgentView {
         })
     }
 
-    /// Record the mouse's hover position (operator directives 2026-09-26 + 2026-09-29: the hovered
-    /// clickable row re-styles). Only a hover target holds the hover; the state changes on a
-    /// crossing and on a DIFFERENT same-row target.
     pub(crate) fn note_hover(&mut self, row: usize, col: usize) -> bool {
         let target = self.click_target_at(row, col);
         let hover = matches!(
@@ -344,7 +301,6 @@ mod tests {
         }))
     }
 
-    /// A settled frame with a tool card between two status rows.
     fn frame_with_a_card() -> AgentView {
         let mut view = view();
         view.push_entry(ChatEntry::Status {
@@ -360,8 +316,6 @@ mod tests {
         view
     }
 
-    /// The screen row of one entry's first visible row (from the
-    /// recorded window section).
     fn section_screen_row(view: &AgentView, entry: usize) -> usize {
         let section = view
             .click
@@ -380,7 +334,6 @@ mod tests {
             view.click_target_at(card_row, 2),
             Some(ClickAction::ToggleCardExpansion(1))
         );
-        // Every row the card occupies is clickable, not just its first.
         let section = view
             .click
             .window_sections
@@ -395,9 +348,6 @@ mod tests {
         }
     }
 
-    /// The TS click-to-expand custom rows (compaction, refinement, skill,
-    /// and injected prompt wrap their header in `Clickable`): a click
-    /// targets the row, and the toggle opens its own body.
     #[test]
     fn a_click_expands_the_custom_message_rows() {
         use super::super::expansion::tests::transcript_text;
@@ -459,13 +409,11 @@ mod tests {
         let view = frame_with_a_card();
         let status_row = section_screen_row(&view, 0);
         assert_eq!(view.click_target_at(status_row, 2), None);
-        // The pinned top bar is never clickable.
         assert_eq!(view.click_target_at(0, 2), None);
     }
 
     #[test]
     fn a_click_hit_tests_without_resolving_entry_geometry() {
-        // The perf contract: a hit-test resolves no entry geometry.
         let view = frame_with_a_card();
         let card_row = section_screen_row(&view, 1);
         super::super::layout::ENTRY_VISITS.with(|count| count.set(0));
@@ -496,7 +444,6 @@ mod tests {
         assert_eq!(row, 0);
         assert_eq!(col, 4);
         assert_eq!(content_width, surface.content_width);
-        // The surface's border rows are not content rows.
         assert_eq!(view.click_target_at(content_row.saturating_sub(1), 4), None);
     }
 
@@ -508,8 +455,6 @@ mod tests {
             view.click_target_at(card_row, 2).is_some(),
             "the card row is clickable without the toast"
         );
-        // An action ack overlays the window's top rows; with a short
-        // transcript the card's rows sit right under it.
         view.toasts.push("Copied selection to clipboard");
         view.render_frame(40, 20);
         let masked = view
@@ -540,8 +485,6 @@ mod tests {
         assert_eq!(view.click_target_at(card_row, 2), None);
     }
 
-    /// The dock's own surfaces, with an empty group still clickable: collapsed, or expanded with
-    /// the `focused` group selected.
     fn dock_frame(focused: Option<crate::chrome::ActivityGroup>) -> AgentView {
         let mut view = view();
         view.chrome.show_manage = true;
@@ -557,7 +500,6 @@ mod tests {
         view
     }
 
-    /// The screen row and columns one recorded dock region covers.
     fn region_span(view: &AgentView, wanted: &ClickAction) -> (usize, std::ops::Range<usize>) {
         let region = view
             .click
@@ -565,8 +507,6 @@ mod tests {
             .iter()
             .find(|region| &region.action == wanted)
             .unwrap_or_else(|| panic!("the region renders: {:?}", view.click.dock_regions));
-        // The same mapping `click_target_at` inverts: a cropped dock's
-        // regions index the un-cropped rows.
         let row = view.click.dock_screen_origin + region.dock_row - view.click.dock_cropped;
         (row, region.cols.clone())
     }
@@ -613,8 +553,6 @@ mod tests {
                 "the manage hint's column {col} hands the pane to the agents view"
             );
         }
-        // The separator between two groups is inert, and so is every
-        // cell between the hint text and the depth label.
         let between = subagents.end..heartbeats.start;
         for col in between {
             assert_eq!(view.click_target_at(groups_row, col), None);
@@ -628,22 +566,18 @@ mod tests {
             &view,
             &ClickAction::OpenDockGroup(crate::chrome::ActivityGroup::Heartbeats),
         );
-        // Crossing onto the group row arms the hover.
         assert!(view.note_hover(group_row, heartbeats.start));
         assert_eq!(view.hover_pos, Some((group_row, heartbeats.start)));
         assert!(!view.note_hover(group_row, heartbeats.end - 1));
-        // A motion onto the separator column clears it.
         let (hint_row, hint) = region_span(&view, &ClickAction::OpenAgentsView);
         assert!(view.note_hover(group_row, 0));
         assert_eq!(view.hover_pos, None);
         assert!(view.note_hover(hint_row, hint.start));
         assert_eq!(view.hover_pos, Some((hint_row, hint.start)));
-        // A motion onto a plain row clears it.
         assert!(view.note_hover(hint_row - 2, 1));
         assert_eq!(view.hover_pos, None);
     }
 
-    /// The expanded dock: every group's whole row is its click surface, one row per group.
     #[test]
     fn the_expanded_dock_rows_resolve_click_targets() {
         let view = dock_frame(Some(crate::chrome::ActivityGroup::Heartbeats));
@@ -667,8 +601,6 @@ mod tests {
         }
     }
 
-    /// The dock's hover affordance (operator directive 2026-09-29): the hovered row carries the
-    /// ONE light band; the selected row's band stays.
     #[test]
     fn the_dock_hover_paints_the_one_band_and_never_demotes_the_selection() {
         let mut view = dock_frame(Some(crate::chrome::ActivityGroup::Heartbeats));
@@ -699,7 +631,6 @@ mod tests {
             }
             cells
         };
-        // Hover the EMPTY subagents row while the heartbeats row holds the selection.
         assert!(view.note_hover(subagents_row, subagents.start));
         let hovered = view.render_frame(80, 24);
         let row_text = hovered[subagents_row]
@@ -729,7 +660,6 @@ mod tests {
             hint_cells.iter().any(|span| span.style.bg == light),
             "the hovered hint carries the light band: {hint_cells:?}"
         );
-        // A hover onto the SELECTED row keeps its band.
         assert!(view.note_hover(heartbeats_row, heartbeats.start));
         let hovered = view.render_frame(80, 24);
         assert!(
@@ -740,8 +670,6 @@ mod tests {
         );
     }
 
-    /// The collapsed dock's groups share one row: a hover moving onto another
-    /// segment ON THE SAME ROW is a change (the band follows).
     #[test]
     fn the_hover_follows_the_mouse_across_the_dock_row() {
         let mut view = dock_frame(None);
@@ -797,7 +725,6 @@ mod tests {
             items: (4, 7),
             kind: PickerKind::Model,
         });
-        // The picker owns the dock: no editor surface is recorded.
         view.window_rows = view.click.dock_screen_origin - view.click.window_screen_start;
         assert_eq!(
             view.click_target_at(12 + 2 + 3, 1),

@@ -1,20 +1,11 @@
-//! Semver comparison and update-channel policy: the coordinator's
-//! `Planning` phase decides update-vs-skip-vs-rollback with exactly these
-//! rules, so a candidate decision can never disagree with the installer's.
-
-/// A parsed semver: `major.minor.patch` plus an optional prerelease tag,
-/// borrowing the parsed string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedVersion<'a> {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
-    /// The `-prerelease` part, without the dash.
     pub prerelease: Option<&'a str>,
 }
 
-/// Parse `v?-?`-prefixed semver (`1.2.3`, `v1.2.3`, `1.2.3-beta.4+meta`); `None` for
-/// anything else (an unparseable version is never a downgrade or upgrade).
 #[must_use]
 pub fn parse_package_version(version: &str) -> Option<ParsedVersion<'_>> {
     let trimmed = version.trim().trim_start_matches('v');
@@ -37,8 +28,6 @@ pub fn parse_package_version(version: &str) -> Option<ParsedVersion<'_>> {
     })
 }
 
-/// Compare two prerelease tags: numeric identifiers compare numerically, numeric < alphanumeric,
-/// dot-separated left-to-right, shorter prefix loses when equal so far.
 fn compare_prerelease_identifiers(left: &str, right: &str) -> std::cmp::Ordering {
     let left_parts: Vec<&str> = left.split('.').collect();
     let right_parts: Vec<&str> = right.split('.').collect();
@@ -74,7 +63,6 @@ fn compare_prerelease_identifiers(left: &str, right: &str) -> std::cmp::Ordering
     std::cmp::Ordering::Equal
 }
 
-/// Three-way semver compare; `None` when either side does not parse.
 #[must_use]
 pub fn compare_package_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
     let left = parse_package_version(left)?;
@@ -96,8 +84,6 @@ pub fn compare_package_versions(left: &str, right: &str) -> Option<std::cmp::Ord
     })
 }
 
-/// Whether `candidate_version` is strictly newer than `current_version`;
-/// unparsable sides fall back to string inequality.
 #[must_use]
 pub fn is_newer_package_version(candidate_version: &str, current_version: &str) -> bool {
     match compare_package_versions(candidate_version, current_version) {
@@ -106,8 +92,6 @@ pub fn is_newer_package_version(candidate_version: &str, current_version: &str) 
     }
 }
 
-/// Whether installing `candidate_version` would lower the
-/// `major.minor.patch` base (prerelease tags aside) — the `Planning` refusal.
 #[must_use]
 pub fn is_base_version_downgrade(candidate_version: &str, current_version: &str) -> bool {
     let Some(candidate) = parse_package_version(candidate_version) else {
@@ -125,14 +109,11 @@ pub fn is_base_version_downgrade(candidate_version: &str, current_version: &str)
     candidate.patch < current.patch
 }
 
-/// Strip a leading `v` and surrounding whitespace.
 #[must_use]
 pub fn normalize_release_version(version: &str) -> &str {
     version.trim().trim_start_matches('v')
 }
 
-/// The update channel of a version: a preferred channel wins; otherwise a
-/// `-beta*` prerelease stays on nightly and anything else follows stable.
 #[must_use]
 pub fn resolve_update_channel(
     current_version: &str,
@@ -147,7 +128,6 @@ pub fn resolve_update_channel(
     }
 }
 
-/// The release channel (`beta.json` = nightly, `latest.json` = stable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateChannel {
     Stable,
@@ -155,7 +135,6 @@ pub enum UpdateChannel {
 }
 
 impl UpdateChannel {
-    /// The manifest file the channel publishes at the download base URL.
     #[must_use]
     pub fn manifest_path(self) -> &'static str {
         match self {
@@ -164,7 +143,6 @@ impl UpdateChannel {
         }
     }
 
-    /// The channel's wire name.
     #[must_use]
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -173,8 +151,6 @@ impl UpdateChannel {
         }
     }
 
-    /// Parse the wire name; an unknown value reads as unset (a preferred
-    /// channel then infers from the running version).
     #[must_use]
     pub fn from_wire(wire: &str) -> Option<Self> {
         match wire {
@@ -185,8 +161,6 @@ impl UpdateChannel {
     }
 }
 
-/// Whether a version carries a prerelease tag: the stable channel publishes untagged
-/// releases; a tagged version there is an unpromoted train that can replace newer code.
 #[must_use]
 pub fn has_prerelease_tag(version: &str) -> bool {
     parse_package_version(version)
@@ -194,9 +168,6 @@ pub fn has_prerelease_tag(version: &str) -> bool {
         .is_some()
 }
 
-/// Whether `candidate_version` beats `current_version` only through an opaque alphanumeric
-/// build-tag comparison at the same base version: git-sha tags are not build recency, so the
-/// deciding identifier pair must both be numeric for the ordering to be update evidence.
 fn same_base_opaque_build_tag(candidate_version: &str, current_version: &str) -> bool {
     let Some(candidate) = parse_package_version(candidate_version) else {
         return false;
@@ -219,8 +190,6 @@ fn same_base_opaque_build_tag(candidate_version: &str, current_version: &str) ->
     for index in 0..candidate_parts.len().max(current_parts.len()) {
         match (candidate_parts.get(index), current_parts.get(index)) {
             (Some(left), Some(right)) if left == right => {}
-            // A missing side loses (semver), but both tags are still opaque: a prefix
-            // extension (`beta.1986.1` over `beta.1986`) is not a recency claim either.
             (Some(_), None) | (None, Some(_)) => return true,
             (Some(left), Some(right)) => {
                 let left_numeric = left.chars().all(|c| c.is_ascii_digit());
@@ -233,17 +202,12 @@ fn same_base_opaque_build_tag(candidate_version: &str, current_version: &str) ->
     false
 }
 
-/// Whether `candidate_version` should replace `current_version` on the
-/// effective channel: same-channel updates must be strictly newer; an
-/// explicit switch accepts any different version whose base is not older.
 #[must_use]
 pub fn is_release_update_candidate(
     candidate_version: &str,
     current_version: &str,
     channel: Option<UpdateChannel>,
 ) -> bool {
-    // The opaque-tag refusal applies to the current channel — an explicit switch
-    // to another channel is operator intent and the switch branch below decides it.
     if (channel.is_none() || channel == Some(resolve_update_channel(current_version, None)))
         && same_base_opaque_build_tag(candidate_version, current_version)
     {

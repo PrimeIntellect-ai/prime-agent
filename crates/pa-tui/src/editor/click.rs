@@ -1,13 +1,6 @@
-//! Click-to-place-caret: a plain click on one of the editor's visible
-//! content rows places the caret at the clicked cell — the row indexes
-//! the rendered layout, the column maps through the row's layout chunk
-//! into the source line, and grapheme segments snap by their
-//! visible-width midpoint.
-
 use super::{Editor, Segment};
 use crate::width::str_width;
 
-/// One source-line char span, `[from, to)`.
 fn char_span(line: &str, from: usize, to: usize) -> String {
     line.chars()
         .skip(from)
@@ -16,10 +9,6 @@ fn char_span(line: &str, from: usize, to: usize) -> String {
 }
 
 impl Editor {
-    /// Place the caret at the clicked cell: `click_row` indexes the
-    /// editor's visible content rows, `click_col` is the column relative
-    /// to the row's text start, and `content_width` is the width the
-    /// rendered layout wrapped at.
     pub fn place_cursor_from_click(
         &mut self,
         content_width: usize,
@@ -34,7 +23,6 @@ impl Editor {
             return;
         };
         let segments = self.segment(source_line);
-        // The chunk this row renders: `[from, to)` in source chars.
         let from = line.source_start;
         let to = from + line.text.chars().count();
         let mut chunk_col = 0usize;
@@ -50,8 +38,6 @@ impl Editor {
             let slice_start = segment.index.max(from);
             let in_chunk = str_width(&char_span(source_line, slice_start, seg_end.min(to)));
             if chunk_col + in_chunk > click_col {
-                // The click lands inside this segment: past its visible
-                // midpoint the caret snaps after it, before it otherwise.
                 let within = str_width(&char_span(source_line, segment.index, slice_start))
                     + (click_col - chunk_col);
                 placed = if 2 * within >= str_width(&segment.segment) {
@@ -63,13 +49,7 @@ impl Editor {
             }
             chunk_col += in_chunk;
         }
-        // A click past the chunk's text leaves the chunk-end offset,
-        // which can sit inside an atomic marker split across rows: snap
-        // onto the marker's nearest boundary.
         placed = snap_cursor_offset(&segments, placed);
-        // A caret placement is a selection cancel: a stale
-        // selection_anchor would make the next typed character replace
-        // the old anchor-to-cursor range instead of inserting here.
         self.selection_anchor = None;
         self.last_action = None;
         self.cursor_line = line.source_line;
@@ -77,8 +57,6 @@ impl Editor {
     }
 }
 
-/// Snap an offset sitting inside an atomic segment (a paste marker) to
-/// its nearest boundary (TS `snapCursorOffset`, char-length midpoint).
 fn snap_cursor_offset(segments: &[Segment], offset: usize) -> usize {
     for segment in segments {
         let seg_end = segment.index + segment.segment.chars().count();

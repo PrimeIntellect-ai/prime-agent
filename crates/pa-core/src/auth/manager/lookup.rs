@@ -1,7 +1,3 @@
-//! The API-key lookup + OAuth refresh arm: the resolution walk over the candidate sources (runtime
-//! override, prime inference env-before-stored, stored, environment, fallback) with the staleness
-//! gate.
-
 use super::{
     now_epoch_ms, parse_storage_data, refresh_flight, resolve_config_value,
     resolve_config_value_uncached, AuthApiKeyResult, AuthCredential, AuthSourceCandidate,
@@ -30,7 +26,6 @@ impl AuthStorage {
         provider_id: &str,
         include_fallback: bool,
     ) -> AuthApiKeyResult {
-        // 1. Runtime override.
         if let Some(candidate) = self.runtime_candidate(provider_id) {
             if !self.is_stale(provider_id, &candidate) {
                 if let Some(api_key) = self.runtime_overrides.get(provider_id).cloned() {
@@ -47,7 +42,6 @@ impl AuthStorage {
         let env_key = self.env_credentials.api_key(provider_id);
         let env_candidate = self.environment_candidate(provider_id);
 
-        // 2. Prime-inference: environment before stored.
         if provider_id == PRIME_INFERENCE_PROVIDER_ID {
             if let (Some(api_key), Some(candidate)) = (env_key.clone(), env_candidate.clone()) {
                 if !self.is_stale(provider_id, &candidate) {
@@ -61,7 +55,6 @@ impl AuthStorage {
             }
         }
 
-        // 3. Stored credential.
         if let Some(credential) = self.data.credential(provider_id) {
             if let Some(candidate) =
                 self.stored_candidate(provider_id, /*resolved_command_value*/ None)
@@ -134,8 +127,6 @@ impl AuthStorage {
                                         refresh_failure: None,
                                     };
                                 }
-                                // Refresh failed: keep credentials for a
-                                // later retry; discovery skips the provider.
                                 return AuthApiKeyResult::default();
                             }
                             return AuthApiKeyResult {
@@ -145,8 +136,6 @@ impl AuthStorage {
                                 refresh_failure: None,
                             };
                         }
-                        // A pasted MCP static token IS the api key for its
-                        // `mcp:<server>` provider: the bearer value, used verbatim.
                         AuthCredential::McpStaticToken { bearer, .. } => {
                             return AuthApiKeyResult {
                                 api_key: Some(bearer.clone()),
@@ -160,7 +149,6 @@ impl AuthStorage {
             }
         }
 
-        // 4. Environment for non-prime-inference providers.
         if provider_id != PRIME_INFERENCE_PROVIDER_ID {
             if let (Some(api_key), Some(candidate)) = (env_key, env_candidate) {
                 if !self.is_stale(provider_id, &candidate) {
@@ -174,7 +162,6 @@ impl AuthStorage {
             }
         }
 
-        // 5. Fallback resolver.
         if include_fallback {
             if let Some(candidate) = self.fallback_candidate(provider_id) {
                 if !self.is_stale(provider_id, &candidate) {

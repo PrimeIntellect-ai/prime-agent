@@ -1,8 +1,3 @@
-//! The live-kernel registry: one registry serves every kernel client so process-wide
-//! cleanup can dispose them exactly once. The TS process hooks live in the process
-//! layer here: the binary crate calls [`shutdown_all_live_kernels`] with the same
-//! flush-then-teardown ordering.
-
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::kernel::manager::Inner;
@@ -14,8 +9,6 @@ fn registry() -> &'static Registry {
     &REGISTRY
 }
 
-/// Track a kernel from the moment startup begins so cleanup can dispose a kernel. Entries are weak:
-/// dropping the manager deregisters implicitly.
 pub(crate) fn add(inner: &std::sync::Arc<Inner>) {
     let mut entries = registry()
         .lock()
@@ -26,7 +19,6 @@ pub(crate) fn add(inner: &std::sync::Arc<Inner>) {
     }
 }
 
-/// Stop tracking a kernel: teardown or defunct transition.
 pub(crate) fn remove(inner: &Inner) {
     let mut entries = registry()
         .lock()
@@ -40,7 +32,6 @@ pub(crate) fn remove(inner: &Inner) {
     });
 }
 
-/// Alias matching the manager's internal call sites.
 pub(crate) fn remove_inner(inner: &Inner) {
     remove(inner);
 }
@@ -51,9 +42,6 @@ fn contains(entries: &[Weak<Inner>], inner: &std::sync::Arc<Inner>) -> bool {
         .any(|weak| std::ptr::eq(Weak::as_ptr(weak), std::sync::Arc::as_ptr(inner)))
 }
 
-/// Flush and tear down every live kernel, discarding individual failures: the shutdown of one
-/// wedged kernel must not block the others. Mirrors the TS async shutdown handler (`snapshot:
-/// true`).
 pub async fn shutdown_all_live_kernels() {
     let snapshots: Vec<std::sync::Arc<Inner>> = {
         let mut entries = registry()
@@ -78,7 +66,6 @@ pub async fn shutdown_all_live_kernels() {
     }
 }
 
-/// The sessions the registry currently serves.
 pub fn live_kernel_count() -> usize {
     let mut entries = registry()
         .lock()
@@ -98,7 +85,6 @@ mod tests {
         let manager = crate::kernel::ReplKernelManager::new(KernelManagerOptions::default());
         add(&manager.inner);
         assert_eq!(live_kernel_count(), 1);
-        // Removing the same pointer deregisters it.
         remove(&manager.inner);
         assert_eq!(live_kernel_count(), 0);
         add(&manager.inner);

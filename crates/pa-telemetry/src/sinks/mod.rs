@@ -1,5 +1,3 @@
-//! Sinks shipped with the crate.
-
 pub mod analytics;
 pub mod file;
 pub mod mock;

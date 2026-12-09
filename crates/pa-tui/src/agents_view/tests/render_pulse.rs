@@ -1,6 +1,3 @@
-//! The running-row pulse cadence: idle rows never draw, running rows
-//! pulse on the redraw ticks.
-
 use super::*;
 
 #[test]

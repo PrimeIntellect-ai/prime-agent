@@ -1,7 +1,3 @@
-//! Autonomous continuation driver e2e: a daemon worker session over the faux
-//! engine runs the quality gates after every settled turn, injects the
-//! gate-failure continuation as a durable user row, and stops the run when the
-//! gates pass or a limit is reached.
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -41,9 +37,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak its session workers: the worker's
-        // supervisor-lost exit (TS `exitIfSupervisorOrphanedForTooLong`) runs on this short
-        // window, not the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -57,8 +50,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     }
 }
 
-/// One client connection: request/response plus the session events that stream while a response is
-/// outstanding.
 struct Client {
     reader: BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -133,8 +124,6 @@ impl Client {
         }
     }
 
-    /// Drain pending session events until the socket stays quiet for `quiet_ms`
-    /// (the supervisor buffers a routed command's events).
     fn drain_events(&mut self, quiet_ms: Duration) {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut last_line = Instant::now();
@@ -163,8 +152,6 @@ impl Client {
     }
 }
 
-/// The harness: a supervisor, a faux-scripted session over the real agent engine, and the counter
-/// file.
 struct Harness {
     dir: tempfile::TempDir,
     _supervisor: Supervisor,
@@ -184,9 +171,6 @@ fn setup(name: &str, responses: &Value) -> Harness {
         json!({ "engine": "faux", "responses": responses }).to_string(),
     )
     .expect("write faux script");
-    // The gate consults a counter file in the temp dir (absolute paths: the engine's
-    // cwd is the worker process cwd). It fails the first consult and passes from the
-    // second on.
     let counter = dir.path().join("gate-count");
     let gate = format!(
         "n=$(cat {0} 2>/dev/null || echo 0); echo $((n+1)) > {0}; [ $n -ge 1 ]",
@@ -279,7 +263,6 @@ impl Harness {
     }
 }
 
-/// The message's text: user/assistant rows carry content blocks, custom rows a plain string.
 fn text_of(message: &Value) -> String {
     match &message["content"] {
         Value::String(text) => text.clone(),
@@ -328,8 +311,6 @@ fn autonomous_gate_failure_then_pass_stops_the_run_in_run() {
             harness.gate.clone()
         ),
     );
-    // The enable prompt is a session command: its durable rows are already emitted
-    // and no model turn ran yet.
     assert_eq!(harness.message_ends("assistant"), Vec::<Value>::new());
     assert_eq!(
         durable_autonomous_rows(&harness, "[autonomous-status: on]").len(),
@@ -339,8 +320,6 @@ fn autonomous_gate_failure_then_pass_stops_the_run_in_run() {
 
     harness.prompt("go", "build the feature");
 
-    // Turn 1 fails the gate (counter at 0), so the driver injects the gate-failure
-    // continuation; turn 2 passes the gate and the run stops.
     let assistants: Vec<String> = harness
         .message_ends("assistant")
         .iter()
@@ -366,9 +345,6 @@ fn autonomous_gate_failure_then_pass_stops_the_run_in_run() {
         user_texts[1]
     );
 
-    // The continuation is a durable user row that reached the wire as its message pair,
-    // and the gate-passed stop writes no row (the TS shape: the stop surfaces through the
-    // status request and the headless exit contract, never the stream).
     let durable_users = durable_messages(&harness, "user");
     assert!(
         durable_users
@@ -376,9 +352,6 @@ fn autonomous_gate_failure_then_pass_stops_the_run_in_run() {
             .any(|text| text.starts_with("[autonomous-continuation: gate-failed]")),
         "durable user rows: {durable_users:?}"
     );
-    // The in-run ordering (the TS frame order): the continuation's user row pair is
-    // preceded by its `turn_start`, which follows the settled turn's `turn_end` with no
-    // run boundary between.
     let continuation_index = harness
         .client
         .events
@@ -449,8 +422,6 @@ fn autonomous_limit_reached_stops_the_run_without_a_row() {
         "plain continuation: {}",
         user_texts[1]
     );
-    // The limit stop writes no row and no stream frame (the TS shape, probed
-    // against the binary): the durable autonomous_status rows are the command's alone.
     assert!(
         durable_autonomous_rows(&harness, "[autonomous-stop:").is_empty(),
         "no durable stop row"

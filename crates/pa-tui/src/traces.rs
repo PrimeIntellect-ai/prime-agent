@@ -1,16 +1,9 @@
-//! The `/traces` command surface: the status block, the enable/disable
-//! writes, the preview/upload/login arms, and the outcome rows. The
-//! upload engine lives in pa-core; this module owns the shapes and the
-//! seam.
-
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// The boxed-future shape of [`TracesCommands`] methods.
 pub type TracesFuture<T> = Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
-/// Trim, strip trailing slashes, then strip a trailing `/api/v1`.
 fn normalize_base_url(value: &str) -> String {
     let trimmed = value.trim();
     let stripped = trimmed.trim_end_matches('/');
@@ -21,8 +14,6 @@ fn normalize_base_url(value: &str) -> String {
     stripped
 }
 
-/// The `PRIME_AGENT_TRACES_BASE_URL` override normalized, else the
-/// platform default.
 #[must_use]
 pub fn traces_base_url() -> String {
     match std::env::var("PRIME_AGENT_TRACES_BASE_URL") {
@@ -31,7 +22,6 @@ pub fn traces_base_url() -> String {
     }
 }
 
-/// TS `toLocaleString` (the default en-US grouping): `1,234,567`.
 #[must_use]
 pub fn thousands(value: u64) -> String {
     let raw = value.to_string();
@@ -45,7 +35,6 @@ pub fn thousands(value: u64) -> String {
     grouped
 }
 
-/// One plain span of a status block line.
 fn plain(text: impl Into<String>) -> crate::info_commands::ClientSpan {
     crate::info_commands::ClientSpan {
         text: text.into(),
@@ -53,7 +42,6 @@ fn plain(text: impl Into<String>) -> crate::info_commands::ClientSpan {
     }
 }
 
-/// One dim span of a status block line.
 fn dim(text: impl Into<String>) -> crate::info_commands::ClientSpan {
     crate::info_commands::ClientSpan {
         text: text.into(),
@@ -61,8 +49,6 @@ fn dim(text: impl Into<String>) -> crate::info_commands::ClientSpan {
     }
 }
 
-/// The status block: the flag, the credential, the endpoint, and the
-/// session file — one line per source line.
 #[must_use]
 pub fn status_block(
     enabled: bool,
@@ -93,7 +79,6 @@ pub fn status_block(
     ]
 }
 
-/// The structured block the ready preview renders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TracePreviewInfo {
     pub session_file: String,
@@ -110,7 +95,6 @@ pub struct TracePreviewInfo {
     pub truncated: bool,
 }
 
-/// The preview result, mapped for the block build.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TracePreviewOutcome {
     Ready(Box<TracePreviewInfo>),
@@ -120,7 +104,6 @@ pub enum TracePreviewOutcome {
     Failed { message: String },
 }
 
-/// The preview block's structured rows.
 #[must_use]
 pub fn preview_block(info: &TracePreviewInfo) -> Vec<crate::info_commands::ClientLine> {
     let mut rows: Vec<crate::info_commands::ClientLine> = vec![
@@ -173,7 +156,6 @@ pub fn preview_block(info: &TracePreviewInfo) -> Vec<crate::info_commands::Clien
     rows
 }
 
-/// One upload's outcome: the fields the formatter reads.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceUploadOutcome {
     Uploaded {
@@ -198,7 +180,6 @@ pub enum TraceUploadOutcome {
 }
 
 impl TraceUploadOutcome {
-    /// The status tag the arms branch on (TS the `status` field).
     #[must_use]
     pub fn status_tag(&self) -> TraceUploadStatus {
         match self {
@@ -215,7 +196,6 @@ impl TraceUploadOutcome {
     }
 }
 
-/// The upload status tags the arms decide on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TraceUploadStatus {
     Uploaded,
@@ -229,8 +209,6 @@ pub enum TraceUploadStatus {
     Failed,
 }
 
-/// One upload's client report: the formatted TS row (with the log path
-/// baked in) plus the status tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceUploadReport {
     pub status: TraceUploadStatus,
@@ -246,8 +224,6 @@ impl TraceUploadReport {
         }
     }
 
-    /// The enable arm's upload message: the no-session states answer with
-    /// the TS future-upload line (the setting outlives the empty turn).
     #[must_use]
     pub fn enable_message(&self) -> String {
         match self.status {
@@ -259,7 +235,6 @@ impl TraceUploadReport {
     }
 }
 
-/// Every upload outcome's user-visible row.
 #[must_use]
 pub fn format_upload_outcome(outcome: &TraceUploadOutcome, log_path: &str) -> String {
     match outcome {
@@ -300,8 +275,6 @@ pub fn format_upload_outcome(outcome: &TraceUploadOutcome, log_path: &str) -> St
     }
 }
 
-/// The upload-all summary data (TS `AgentTraceUploadAllResult`'s tally,
-/// plus the trace log path its failure row references).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceUploadAllReport {
     pub total: usize,
@@ -312,8 +285,6 @@ pub struct TraceUploadAllReport {
     pub log_path: String,
 }
 
-/// One upload-all note the run loop folds in: the live progress and
-/// the settled run.
 #[derive(Debug, Clone)]
 pub enum TraceUploadAllNote {
     Progress {
@@ -326,10 +297,8 @@ pub enum TraceUploadAllNote {
     },
 }
 
-/// The note channel the spawned upload-all run reports through.
 pub type TraceUploadAllNoteSender = tokio::sync::mpsc::UnboundedSender<TraceUploadAllNote>;
 
-/// The cancel handle for a running upload-all (TS `AbortController`).
 #[derive(Clone, Default)]
 pub struct TraceUploadCancel {
     flag: Arc<AtomicBool>,
@@ -352,8 +321,6 @@ impl TraceUploadCancel {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// Resolves once cancelled (the composition root bridges into the
-    /// engine's abort).
     pub async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
@@ -365,45 +332,28 @@ impl TraceUploadCancel {
     }
 }
 
-/// The login flow's outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceLoginOutcome {
-    /// TS `completeProviderAuthentication`'s status row.
     Status(String),
-    /// TS `showError`'s row.
     Error(String),
-    /// The cancelled dialog (silent).
     Cancelled,
 }
 
-/// The trace-sharing state the composition root owns (the settings
-/// flag, the auth store, the upload engine, and the login flow stay
-/// above this crate).
 pub trait TracesCommands: Send + Sync {
-    /// The `agentTraces.enabled` setting.
     fn enabled(&self) -> TracesFuture<bool>;
-    /// Set the flag and flush.
     fn set_enabled(&self, enabled: bool) -> TracesFuture<anyhow::Result<()>>;
-    /// The resolved trace credential's label: env keys, the stored
-    /// `prime-agent-traces` key, the stored prime-inference credential.
     fn credential(&self) -> TracesFuture<Option<String>>;
     fn preview(&self, session_file: Option<&str>) -> TracesFuture<TracePreviewOutcome>;
-    /// One-shot upload; `requireEnabled: false`.
     fn upload_current(&self, session_file: Option<&str>) -> TracesFuture<TraceUploadReport>;
-    /// The spawned sweep: progress through the channel, cancellation via
-    /// the handle.
     fn upload_all(
         &self,
         session_dir: Option<&str>,
         progress: TraceUploadAllNoteSender,
         cancel: TraceUploadCancel,
     ) -> TracesFuture<TraceUploadAllReport>;
-    /// The login flow (prime-cli reuse, the browser challenge, the paste
-    /// fallback, the credential write) against the inline auth panel.
     fn login(&self, panel: crate::auth_panel::AuthPanelHandle) -> TracesFuture<TraceLoginOutcome>;
 }
 
-/// The handle the interactive options carry.
 #[derive(Clone)]
 pub struct TracesCommandsHandle(pub std::sync::Arc<dyn TracesCommands>);
 

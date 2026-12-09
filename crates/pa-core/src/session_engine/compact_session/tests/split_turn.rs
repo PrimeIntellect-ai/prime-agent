@@ -1,6 +1,3 @@
-//! Compact-session tests, the split-turn family: the mid-turn cut's
-//! two summarizer calls and merged turn context, the injected-custom-
-//! turn whole-turn cut, and the no-history prefix-only arm.
 use super::*;
 
 use std::sync::Arc;
@@ -10,11 +7,6 @@ use crate::session_engine::semantic_edges::{
     SemanticEdgeRecorder, SEMANTIC_EDGES_LEDGER_FILENAME,
 };
 
-/// A turn-spanning cut is a split turn: the compaction runs TWO
-/// summarizer calls — the history checkpoint call and the turn-prefix
-/// call under its own instruction — and the merged summary carries the
-/// turn context behind the TS split marker, with both calls' usage
-/// summed onto the durable row (TS `compact`'s split arm).
 #[tokio::test]
 async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_context() {
     let registration = faux_registration();
@@ -61,8 +53,6 @@ async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_con
         .unwrap();
     session.append_message(user("turn three")).unwrap();
     session.append_message(reply("reply three")).unwrap();
-    // The tiny keep-recent budget lands the cut on the big turn's
-    // assistant reply — a mid-turn cut.
     let (cut, _) = compute_cut(&session, 10);
     assert!(cut.is_split_turn);
     assert_eq!(cut.turn_start_index, Some(3));
@@ -72,8 +62,6 @@ async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_con
         .expect("entry id")
         .to_string();
 
-    // Each factory call records its request, so both wire calls are
-    // captured regardless of issue order.
     let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> = std::sync::Arc::default();
     let expected_session_id = session.get_session_id().to_string();
     let make_step = |response: &'static str| {
@@ -161,8 +149,6 @@ async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_con
         "the history summary\n\n---\n\n**Turn Context (split turn):**\n\nthe turn prefix summary"
     );
     assert_eq!(run.result.first_kept_entry_id, kept_id);
-    // The usage is the sum of the two wire calls (faux estimates each
-    // call as ceil(chars/4), with a shared conversation prompt cache).
     let est = |text: &str| (text.chars().count() as f64 / 4.0).ceil() as u64;
     let expected_for_order = |first: (&str, &str), second: (&str, &str)| {
         let mut previous_prompt = String::new();
@@ -197,7 +183,6 @@ async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_con
         );
         expected
     };
-    // Both summary calls run concurrently, so either can populate the cache first.
     let expected = [
         expected_for_order(
             (history_request, history_response),
@@ -226,9 +211,6 @@ async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_con
     registration.unregister();
 }
 
-/// A session whose last turn is an injected custom row — ONE representation, no
-/// duplicate user message — compacts with a whole-turn cut; the double-represented
-/// shape lands mid-turn.
 #[tokio::test]
 async fn injected_custom_turn_cuts_whole_turns_the_double_row_splits() {
     let registration = faux_registration();
@@ -298,8 +280,6 @@ async fn injected_custom_turn_cuts_whole_turns_the_double_row_splits() {
         ..Default::default()
     };
 
-    // ONE representation: the goal turn is the custom row plus its
-    // reply.
     session.append_message(user("seed turn")).unwrap();
     session.append_message(reply("seed reply")).unwrap();
     let kept_goal_row_id = goal_row(&mut session).unwrap();
@@ -339,8 +319,6 @@ async fn injected_custom_turn_cuts_whole_turns_the_double_row_splits() {
         summary = run.result.summary
     );
 
-    // The double-represented shape: the custom row PLUS a user message with
-    // the same text — the extra row lands the cut mid-turn.
     let calls_before = registration.call_count();
     seen.lock().unwrap().clear();
     registration.set_responses(vec![
@@ -393,8 +371,6 @@ async fn injected_custom_turn_cuts_whole_turns_the_double_row_splits() {
     registration.unregister();
 }
 
-/// A split turn with no history makes only the turn-prefix wire call and
-/// stands in the literal "No prior history." for the history half.
 #[tokio::test]
 async fn split_turn_without_history_makes_only_the_prefix_call() {
     let registration = faux_registration();
@@ -451,8 +427,6 @@ async fn split_turn_without_history_makes_only_the_prefix_call() {
             rest: serde_json::Map::default(),
         })
     };
-    // One big turn only: the cut splits it, and nothing precedes the
-    // turn start, so there is no history to summarize.
     session
         .append_message(user(&format!("big turn {}", "x".repeat(4_000))))
         .unwrap();
@@ -522,7 +496,6 @@ async fn split_turn_without_history_makes_only_the_prefix_call() {
     registration.unregister();
 }
 
-/// One recorder over a ledger in `dir` (the semantic-edge tests' fixture).
 fn semantic_fixture(dir: &std::path::Path) -> (SemanticEdgeIdentity, Arc<SemanticEdgeRecorder>) {
     let identity = SemanticEdgeIdentity {
         session_id: "compact-session".to_string(),
@@ -553,12 +526,6 @@ fn begun_compaction_id(events: &[LedgerEvent]) -> String {
         .expect("the compaction began")
 }
 
-/// The split-turn compaction's two summary slices each carry their own
-/// request id under one compaction — on the ledger AND on the wire (the
-/// summary requests' `X-ACP-Model-Request-ID`/`Idempotency-Key` pair) —
-/// and both commit before the compaction's `completed` event (TS
-/// `summaryCall` + `compactionRecorded`: the ledger lands before the
-/// compaction entry).
 #[tokio::test]
 async fn a_split_turn_compaction_commits_both_summary_slices_before_its_entry() {
     let registration = faux_registration();
@@ -606,8 +573,6 @@ async fn a_split_turn_compaction_commits_both_summary_slices_before_its_entry() 
     let (cut, _) = compute_cut(&session, 10);
     assert!(cut.is_split_turn, "the cut spans the big turn");
     let (identity, recorder) = semantic_fixture(tmp.path());
-    // Two scripted summaries; each factory call records its request's
-    // headers, so the wire pair is captured regardless of issue order.
     let seen_headers: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>> =
         Arc::default();
     let make_step = |response: &'static str| {
@@ -653,9 +618,6 @@ async fn a_split_turn_compaction_commits_both_summary_slices_before_its_entry() 
     .await
     .unwrap();
     assert!(matches!(outcome, CompactOutcome::Ran(_)));
-    // The two slices run concurrently, so their started/finished pairs
-    // interleave; the order that is deterministic is the frame: the
-    // registration, one compaction, and its `completed` event last.
     let events = ledger_events(&identity);
     assert_eq!(
         events.first(),
@@ -679,8 +641,6 @@ async fn a_split_turn_compaction_commits_both_summary_slices_before_its_entry() 
         }
     }
     assert_eq!(slice_ids.len(), 2, "both split-turn slices started");
-    // The wire pair: each summary request carried its slice's id on both
-    // headers, even though the faux target resolves no headers of its own.
     let header_sets = seen_headers.lock().unwrap().clone();
     assert_eq!(header_sets.len(), 2);
     for headers in &header_sets {
@@ -709,15 +669,10 @@ async fn a_split_turn_compaction_commits_both_summary_slices_before_its_entry() 
     registration.unregister();
 }
 
-/// An aborted compaction fails its succeeded-but-uncommitted slice and
-/// records `cancelled` (TS's catch: the abort settles the compaction, and
-/// no summary request stays committed for the next turn to attach to).
 #[tokio::test]
 async fn an_aborted_compaction_fails_its_slices_and_records_cancelled() {
     let registration = faux_registration();
     let model = registration.get_model();
-    // The delayed response resolves after the abort lands, so the slice
-    // succeeded but never committed when the abort cancels the run.
     registration.set_responses(vec![pa_ai::faux::FauxResponseStep::Delayed {
         message: pa_ai::faux::faux_assistant_text_message(
             "## Goal\nsummarized goal",
@@ -767,9 +722,6 @@ async fn an_aborted_compaction_fails_its_slices_and_records_cancelled() {
             _ => None,
         })
         .expect("the slice started");
-    // The succeeded slice was failed by the abort settle, and the
-    // compaction recorded `cancelled` — deterministic: the single slice
-    // runs alone, so the whole sequence is pinned.
     assert_eq!(
         events,
         vec![

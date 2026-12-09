@@ -1,7 +1,3 @@
-//! The HTTP transport concern: the response and error records, the injectable
-//! `TraceHttp` trait + the reqwest transport, the URI-component encoding, the
-//! Retry-After parse, and the retry backoff.
-
 use super::*;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,7 +29,6 @@ impl TraceHttpError {
     }
 }
 
-/// The upload's injectable HTTP transport.
 pub trait TraceHttp: Send + Sync {
     fn put<'a>(
         &'a self,
@@ -45,7 +40,6 @@ pub trait TraceHttp: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<TraceHttpResponse, TraceHttpError>> + Send + 'a>>;
 }
 
-/// The production transport (reqwest, the catalog fetch's shape).
 pub struct ReqwestTraceHttp;
 
 impl TraceHttp for ReqwestTraceHttp {
@@ -103,8 +97,6 @@ impl TraceHttp for ReqwestTraceHttp {
     }
 }
 
-/// TS `encodeURIComponent`: every byte outside the JS unreserved set
-/// escapes.
 #[must_use]
 pub fn encode_uri_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -130,8 +122,6 @@ pub fn encode_uri_component(value: &str) -> String {
     out
 }
 
-/// The error body's `error.message`, `detail`, or `message`, the raw
-/// text, or the status phrase.
 pub fn read_response_message(status: u16, body: &str) -> String {
     if body.trim().is_empty() {
         return reqwest::StatusCode::from_u16(status)
@@ -182,8 +172,7 @@ pub fn retry_after_delay(retry_after: Option<&str>, cap_ms: u64) -> Option<u64> 
     Some(delta.min(cap_ms))
 }
 
-/// RFC 1123 (HTTP-date) parsing for `Retry-After`:
-/// `Sun, 06 Nov 1994 08:49:37 GMT`.
+// RFC 1123 (HTTP-date) for `Retry-After`: `Sun, 06 Nov 1994 08:49:37 GMT`.
 fn parse_http_date(value: &str) -> Option<u64> {
     let rest = value
         .split_once(',')
@@ -209,8 +198,6 @@ fn parse_http_date(value: &str) -> Option<u64> {
         time[1].parse().ok()?,
         time[2].parse().ok()?,
     );
-    // Civil-date conversion: days from 1970-01-01 (Howard Hinnant's
-    // days_from_civil).
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -232,7 +219,6 @@ pub(super) fn trace_upload_retry_delay(retry_index: u32) -> u64 {
     (exponential * jitter_multiplier).round().max(0.0) as u64
 }
 
-/// TS `Math.random()` (the only randomness the engine uses).
 fn rand_fraction() -> f64 {
     let mut bytes = [0u8; 8];
     let _ = getrandom::fill(&mut bytes);
@@ -246,6 +232,4 @@ pub(super) fn is_retriable_transport_error(error: &TraceHttpError) -> bool {
     )
 }
 
-/// The retriable HTTP statuses; 429 is deliberately absent — the caller
-/// reschedules instead.
 pub(super) const RETRIABLE_HTTP_STATUSES: [u16; 6] = [408, 425, 500, 502, 503, 504];

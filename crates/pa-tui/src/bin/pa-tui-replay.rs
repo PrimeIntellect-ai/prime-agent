@@ -1,21 +1,12 @@
-//! `pa-tui-replay`: render a captured agent session in the pa-tui agent view. Modes: live
-//! (default) — full-screen TUI in a real terminal; `--frame WxH` — one frame as plain
-//! text to stdout (the tmux verifier); `--panic-exit` — panic mid-loop after the first
-//! paint (the exit-restore verifier: a real unwind must leave the terminal whole).
-// Casts: terminal-layout arithmetic narrows structurally bounded values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Flat route tables: splitting the arms would add indirection.
 #![allow(clippy::too_many_lines)]
-// Independent flag bits: a nested struct would add indirection.
 #![allow(clippy::struct_excessive_bools, clippy::fn_params_excessive_bools)]
-// Futures are bounded by the surface's lifetime; boxing would add a per-loop allocation.
 #![allow(clippy::large_futures)]
-// Wrappers keep a uniform Result-returning API; removals would ripple through callers.
 #![allow(clippy::unnecessary_wraps)]
 
 use anyhow::{Context, Result};
@@ -31,22 +22,15 @@ use pa_tui::view::AgentView;
     about = "Replay a prime-agent session in the TUI"
 )]
 struct Args {
-    /// Path to the session JSONL file (defaults to the newest session).
     session: Option<String>,
-    /// Theme: prime | dark | light.
     #[arg(long, default_value = "prime")]
     theme: String,
-    /// Headless single-frame dump at this size, e.g. 80x24.
     #[arg(long)]
     frame: Option<String>,
-    /// Print the frame with ANSI colors (only with --frame).
     #[arg(long, default_value_t = false)]
     color: bool,
-    /// Show thinking blocks in the transcript dump.
     #[arg(long, default_value_t = false)]
     show_thinking: bool,
-    /// Panic mid-loop after the first paint (the exit-restore verifier's
-    /// panic-path driver: a real unwind on the live surface).
     #[arg(long, default_value_t = false)]
     panic_exit: bool,
 }
@@ -72,7 +56,6 @@ fn newest_session() -> Result<std::path::PathBuf> {
 }
 
 fn main() -> Result<()> {
-    // Restore Windows VT on success and early error returns.
     if let Err(error) = replay() {
         pa_types::platform::console_restore();
         return Err(error);
@@ -121,8 +104,6 @@ fn replay() -> Result<()> {
         Box::new(stream),
         &options,
         Box::new(|text| {
-            // Submissions print to the transcript; nothing is sent to a
-            // model.
             let _ = text;
         }),
     )

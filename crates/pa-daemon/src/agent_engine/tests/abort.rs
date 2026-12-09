@@ -1,10 +1,6 @@
-//! The abort tests (the in-flight cancel, settled-turn payloads, retries, the live-kernel cancel).
 use super::*;
 use crate::test_support::{live_kernel_python, KernelEnvOverride};
 
-/// The eager turn abort: an abort landing mid-provider-wait cancels the
-/// in-flight fetch immediately; the aborted row carries `EMPTY_USAGE`,
-/// never the goal accounting.
 #[test]
 fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -85,8 +81,6 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
             },
         );
     });
-    // Wait until the provider request is in flight, so the abort lands
-    // mid-provider-wait.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while registration.call_count() < 1 {
         assert!(
@@ -97,7 +91,6 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
     }
     let started = std::time::Instant::now();
     engine.abort_in_flight_turn();
-    // The fetch cancels now: the turn settles far inside the 60s hold.
     let (settled_tx, settled_rx) = std::sync::mpsc::channel::<()>();
     let waiter = std::thread::spawn(move || {
         turn.join().unwrap();
@@ -108,7 +101,6 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
         .expect("the aborted turn settles immediately, not after the 60s hold");
     waiter.join().unwrap();
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    // The aborted row carries EMPTY usage, so the goal accounting skips it.
     let events = events.lock().unwrap();
     let assistant = events
         .iter()
@@ -139,15 +131,11 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
     };
     assert_eq!(message, &assistant, "the aborted row is the payload");
     assert!(tool_results.is_empty(), "the aborted turn ran no tools");
-    // The settle is the structural `DoneAborted` (#2617 typed-settles
-    // rework): an abort is not a failure, so the retry backoff never
-    // applies — not the generic `Done` variant this pin predates.
     let done_index = events
         .iter()
         .position(|event| matches!(event, EngineEvent::DoneAborted))
         .expect("the run's trailing DoneAborted settle");
     assert!(turn_end_index < done_index, "turn_end precedes the settle");
-    // The aborted run still ends with its `agent_end`, the aborted row as the terminal message.
     let agent_end_index = events
         .iter()
         .position(|event| matches!(event, EngineEvent::AgentEnd { .. }))
@@ -168,10 +156,6 @@ fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
     );
 }
 
-/// The abort-and-send idle race's engine seam: an abort landing in the
-/// [pickup, registration] window was entirely lost. The turn settles
-/// aborted BEFORE the provider call, and the scripted response survives
-/// untouched (the next delivery serves it).
 #[test]
 fn abort_racing_the_admission_prefix_settles_the_turn_before_the_provider_call() {
     let (engine, _engine_dir) = faux_engine_with_settings(
@@ -223,7 +207,6 @@ fn abort_racing_the_admission_prefix_settles_the_turn_before_the_provider_call()
         )),
         "no run boundary frames (no run registered): {events:?}"
     );
-    // The served-path proof: the scripted response was never consumed.
     let mut next_events: Vec<EngineEvent> = Vec::new();
     admit(&engine, "the next turn".to_string(), &mut next_events);
     let users = engine.runtime.block_on(async {
@@ -373,9 +356,6 @@ fn settled_turn_emits_the_run_agent_end_payload() {
     );
 }
 
-/// One `agent_end` per agent run: a retried run restarts with its own
-/// frames; the retry's `agent_end` carries only the retry's messages (the
-/// failed row left the loop context first), and its opening frames forward.
 #[test]
 fn retried_run_restarts_with_its_own_agent_frames() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -470,7 +450,6 @@ fn retried_run_restarts_with_its_own_agent_frames() {
         json!([{ "type": "text", "text": "recovered reply" }]),
         "the retried run's settled row"
     );
-    // The retry's opening frames both follow the first run's `agent_end`.
     let agent_start_index = events
         .iter()
         .position(|event| matches!(event, EngineEvent::AgentStart))
@@ -487,7 +466,6 @@ fn retried_run_restarts_with_its_own_agent_frames() {
         agent_start_index < retry_turn_start_index && retry_turn_start_index < agent_end_indexes[1],
         "the retry run's turn_start sits between its agent_start and agent_end: {events:?}"
     );
-    // The retry itself surfaced on the events between the two runs.
     let auto_retry_index = events
         .iter()
         .position(|event| matches!(event, EngineEvent::AutoRetryStart { .. }))
@@ -581,7 +559,6 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
             );
         })
     };
-    // The cell started (bounded by the kernel boot).
     let deadline = std::time::Instant::now() + std::time::Duration::from_mins(3);
     while !marker.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -591,14 +568,12 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
         let wire: Vec<String> = events.iter().map(|event| format!("{event:?}")).collect();
         panic!("the wedge cell never started; events: {wire:?}");
     }
-    // Abort strictly mid-cell; the run must settle within the budget.
     engine.abort_in_flight_turn();
     let settled = runner.join();
     match settled {
         Ok(()) => {}
         Err(payload) => std::panic::resume_unwind(payload),
     }
-    // The cell died: the finish marker never appears.
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(
         !finished.exists(),

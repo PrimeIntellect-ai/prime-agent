@@ -1,8 +1,3 @@
-//! The agents-view subagent forest: how unified records nest into the session list's rows. One
-//! pass computes the record hierarchy (parent linkage, rollups), then row building emits
-//! top-level agents with their subagent summary line (the operator's 2026-09-28 one-line merge)
-//! and, when expanded, its nested children. Pure functions on the wire forms.
-
 use serde_json::Value;
 
 use crate::agents_view_state::Section;
@@ -19,8 +14,6 @@ pub use selection::{ancestor_session_ids, resolve_selection};
 pub(crate) use summary::session_model;
 pub use summary::{selection_key, session_title, summary_identity};
 
-/// The scope of a scoped agents view (TS `AgentsViewScopeKey` plus the display name): the
-/// subtree root the view lists descendants of.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentsViewScope {
     pub session_id: Option<String>,
@@ -98,8 +91,6 @@ pub(crate) fn pinned_row_kind(identity: &str) -> Option<RowKind> {
 }
 
 impl AgentsViewRow {
-    /// Rows the selection may land on (TS `selectable`): the program's
-    /// code rows are read-only context, every session row selects.
     #[must_use]
     pub fn selectable(&self) -> bool {
         match self.kind {

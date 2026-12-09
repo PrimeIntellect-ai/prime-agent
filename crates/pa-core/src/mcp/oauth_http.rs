@@ -1,24 +1,17 @@
-//! The HTTP transport seam for the MCP OAuth flow: the flow is transport-agnostic, so
-//! tests inject a scripted transport and the product uses a `reqwest` client that never
-//! follows redirects (the TS flow passes `redirect: "error"` — a redirected request must
-//! fail, not silently follow).
+//! The OAuth client never follows redirects: a redirected request must fail, not silently follow.
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-/// Deadline for one OAuth request, connect through body; the built-in
-/// providers bound their token refresh the same way (`REFRESH_TIMEOUT_MS`).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// One OAuth HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthHttpRequest {
     pub method: OAuthHttpMethod,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    /// Sent verbatim; form-encoded bodies are built by the caller.
     pub body: Option<String>,
 }
 
@@ -28,7 +21,6 @@ pub enum OAuthHttpMethod {
     Post,
 }
 
-/// One OAuth HTTP response. Header names are lowercased.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthHttpResponse {
     pub status: u16,
@@ -45,8 +37,6 @@ impl OAuthHttpResponse {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The `content-type` media type (parameters stripped, lowercased),
-    /// matching `response.headers.get("content-type")?.split(";", 1)[0].trim()`.
     #[must_use]
     pub fn content_type(&self) -> Option<String> {
         self.header("content-type").map(|value| {
@@ -60,8 +50,6 @@ impl OAuthHttpResponse {
     }
 }
 
-/// The transport the OAuth flow issues its requests through. Dyn-dispatch
-/// on purpose: the product plugs in `reqwest`, tests plug in a scripted map.
 pub trait OAuthHttp: Send + Sync {
     fn request(
         &self,
@@ -69,9 +57,6 @@ pub trait OAuthHttp: Send + Sync {
     ) -> futures::future::BoxFuture<'_, Result<OAuthHttpResponse>>;
 }
 
-/// Production transport: one redirect-refusing `reqwest` client, built on
-/// the first request so a process that never refreshes an MCP credential
-/// never loads the native trust store.
 pub struct ReqwestOAuthHttp {
     client: OnceLock<reqwest::Client>,
 }
@@ -163,7 +148,6 @@ mod tests {
     async fn a_stalled_endpoint_times_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
-        // Accept the connection and never answer it.
         tokio::spawn(async move {
             let _stalled = listener.accept().await;
             std::future::pending::<()>().await;

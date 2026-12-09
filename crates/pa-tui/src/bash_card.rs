@@ -1,48 +1,27 @@
-//! The `!`/`!!` execution card: the bordered run box — the `$ command`
-//! header, the `Running...` loader, the 20-line tail preview, and the
-//! settled status rows — shared by the live mount, the replayed
-//! `bashExecution` row, and the pending-while-streaming hold.
-
 use crate::chat::LOADER_FRAMES;
 use crate::error_summary::strip_ansi;
 use crate::theme::{Theme, ThemeColor};
 use crate::width::wrap_text;
 use crate::{Line, Span};
 
-/// The preview's visual-line budget.
 const PREVIEW_LINES: usize = 20;
 
-/// One user-bash run card: chunks merge into the open line, kept to the
-/// tail the renderer needs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BashExecutionCard {
-    /// The live card's transcript identity (durable rows render
-    /// id-lessly).
     pub id: String,
     pub command: String,
-    /// The `!!` variant: the border and header render dim instead of the
-    /// bash-mode color.
     pub excluded: bool,
-    /// The accumulated output (ANSI-stripped, newlines normalized), kept to its last
-    /// `TAIL_MAX_BYTES + 1` bytes — all `truncate_tail` needs for the same window and
-    /// truncation flag.
     pub output: String,
-    /// Whether the run is still going (the loader owns the status row).
     pub running: bool,
     pub exit_code: Option<i64>,
     pub cancelled: bool,
     pub error_message: Option<String>,
-    /// The run's output was context-truncated (the notice names the spill
-    /// file when the daemon reported one).
     pub truncated: bool,
     pub full_output_path: Option<String>,
-    /// The mounted row skips its leading spacer against an agent-message
-    /// row (TS `suppressLeadingSpace`).
     pub suppress_leading_space: bool,
 }
 
 impl BashExecutionCard {
-    /// A running card for one dispatched command.
     #[must_use]
     pub fn new_running(id: &str, command: &str, excluded: bool) -> Self {
         Self {
@@ -60,7 +39,6 @@ impl BashExecutionCard {
         }
     }
 
-    /// A settled card for a replayed durable `bashExecution` row.
     #[must_use]
     pub fn settled(command: &str, excluded: bool) -> Self {
         let mut card = Self::new_running("", command, excluded);
@@ -68,9 +46,6 @@ impl BashExecutionCard {
         card
     }
 
-    /// One streamed chunk: strip ANSI, normalize carriage returns, merge into the
-    /// accumulated output (the first new line continues the last open line), then keep
-    /// only the tail needed.
     pub fn append_output(&mut self, chunk: &str) {
         let clean = strip_ansi(chunk).replace("\r\n", "\n").replace('\r', "\n");
         self.output.push_str(&clean);
@@ -82,8 +57,6 @@ impl BashExecutionCard {
         self.output.drain(..keep_from);
     }
 
-    /// The run settled: cancelled outranks the exit code; a non-zero
-    /// exit marks the run failed.
     pub fn set_complete(
         &mut self,
         exit_code: Option<i64>,
@@ -98,22 +71,17 @@ impl BashExecutionCard {
         self.full_output_path = full_output_path;
     }
 
-    /// The run failed before producing a result (e.g. a spawn failure).
     pub fn set_failed(&mut self, message: &str) {
         self.running = false;
         self.error_message = Some(message.to_string());
     }
 
-    /// Whether the status row shows a failure marker (a non-zero exit
-    /// is the error status).
     #[must_use]
     pub fn failed(&self) -> bool {
         self.error_message.is_some() || self.exit_code.is_some_and(|code| code != 0)
     }
 }
 
-/// The card's rows: the full-width borders, the `$ command` header, the output preview,
-/// and the loader or status rows; the spacer and click affordance live with the caller.
 #[must_use]
 pub fn render_bash_execution(
     card: &BashExecutionCard,
@@ -128,8 +96,6 @@ pub fn render_bash_execution(
     } else {
         theme.fg_style(ThemeColor::BashMode)
     };
-    // The first update — any output chunk, the settle, a failure —
-    // re-renders the command row bash-mode (dim only until then).
     let command_style = if card.running && card.output.is_empty() {
         key_style
     } else {
@@ -138,11 +104,9 @@ pub fn render_bash_execution(
     let muted = theme.fg_style(ThemeColor::Muted);
     let border =
         |width: usize| -> Line { vec![Span::styled("\u{2500}".repeat(width.max(1)), key_style)] };
-    // TS `Text(..., 1, 0)`: content wraps two columns inside the box.
     let content_width = width.saturating_sub(2).max(1);
     let mut rows: Vec<Line> = Vec::new();
     rows.push(border(width));
-    // The leading space is Text padding and stays uncolored.
     for wrapped in wrap_text(&format!("$ {}", card.command), content_width) {
         let mut row: Line = vec![Span::raw(" ".to_string())];
         row.extend(
@@ -152,11 +116,7 @@ pub fn render_bash_execution(
         );
         rows.push(row);
     }
-    // The output block: the context-truncated tail, then either the full muted text or
-    // the LAST twenty logical lines cut to twenty visual lines.
     let (context, context_truncated) = crate::bash_bang::truncate_tail(&card.output);
-    // No output block while the accumulated content is empty: a run with
-    // no output yet shows only the command row and the loader.
     let logical: Vec<&str> = if context.is_empty() {
         Vec::new()
     } else {
@@ -186,7 +146,6 @@ pub fn render_bash_execution(
         }
     }
     if !visual.is_empty() {
-        // The block opens with a blank row.
         visual.insert(0, Vec::new());
         if !expanded && visual.len() > PREVIEW_LINES {
             visual = visual.split_off(visual.len() - PREVIEW_LINES);
@@ -194,8 +153,6 @@ pub fn render_bash_execution(
         rows.extend(visual);
     }
     if card.running {
-        // The loader: a blank row, then the spinner and message, muted
-        // around an unstyled gap.
         rows.push(Vec::new());
         let spinner = LOADER_FRAMES[frame % LOADER_FRAMES.len()];
         rows.push(vec![
@@ -205,8 +162,6 @@ pub fn render_bash_execution(
             Span::styled(format!("Running... ({cancel_hint} to cancel)"), muted),
         ]);
     } else {
-        // The status rows, each on its own padded row after a leading
-        // blank.
         let mut parts: Vec<(String, ratatui::style::Style)> = Vec::new();
         if !expanded {
             let hidden = logical.len().saturating_sub(PREVIEW_LINES);
@@ -268,7 +223,6 @@ mod tests {
         assert_eq!(card.output, "hello\nworld\n!");
     }
 
-    /// The `... N more lines` row counts hidden LOGICAL lines; the preview cut hides visual ones.
     #[test]
     fn collapsed_preview_keeps_the_last_twenty_visual_lines() {
         let mut card = BashExecutionCard::new_running("u-1", "seq", false);
@@ -298,7 +252,6 @@ mod tests {
         );
     }
 
-    /// The truncation notice shows only when a spill file exists.
     #[test]
     fn settled_status_markers_match_the_ts_shape() {
         let mut card = BashExecutionCard::new_running("u-1", "false", false);
@@ -342,7 +295,6 @@ mod tests {
         assert!(rows[0][0].style == dim, "the border is dim for !!");
     }
 
-    /// The expanded card shows the full context-truncated output (no `... N more lines` row).
     #[test]
     fn expanded_card_shows_everything() {
         let mut card = BashExecutionCard::new_running("u-1", "seq", false);
@@ -359,16 +311,11 @@ mod tests {
         );
     }
 
-    /// A long stream retains only the budget suffix (bounded memory), and the rendered rows
-    /// stay byte-identical to the untrimmed stream's: the retained suffix already exceeds
-    /// `TAIL_MAX_BYTES`, so the tail window and truncation flag are the same.
     #[test]
     fn long_streams_retain_a_budget_suffix_and_render_unchanged() {
         let mut card = BashExecutionCard::settled("big", false);
         card.set_complete(Some(0), false, false, Some("/tmp/spill.txt".to_string()));
         let mut full = String::new();
-        // Three shapes: budget-overflowing short lines with multibyte heads, one oversize
-        // open line with no newline, then the newline that closes it.
         let phases: [Vec<String>; 3] = [
             (0..6000).map(|n| format!("é line {n}\n")).collect(),
             std::iter::repeat_n("日本".repeat(1000), 20).collect(),
@@ -378,7 +325,6 @@ mod tests {
             for chunk in phase {
                 full.push_str(&chunk);
                 card.append_output(&chunk);
-                // +3: the trim backs up to a char boundary.
                 assert!(
                     card.output.len() <= crate::bash_bang::TAIL_MAX_BYTES + 4,
                     "the card keeps only the budget suffix: {}",

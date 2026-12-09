@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier integration tests for the kernel snapshot lifecycle: a persisted session leaves a
-//! `kernel-state.dill` snapshot, and a resumed session prewarms from the snapshot alone so its
-//! first `ipython` call sees the old variables. The kernel Python is ambient; skipped if absent.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -28,12 +23,8 @@ use pa_core::session_engine::{PromptOptions, PromptOutcome};
 use pa_core::settings::SettingsManager;
 use pa_types::session::FileEntry;
 
-/// The faux provider registry is process-global and the tests drive it:
-/// the std lock serializes them (the only contenders).
 static FAUX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The kernel Python with prime-agent-runtime installed (see
-/// `kernel_lifecycle.rs`); skipped with a note when absent.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -58,8 +49,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// One faux provider session: the model and its stream function, with the
-/// scripted responses queued.
 struct FauxSession {
     model: pa_types::ai::Model,
     stream_fn: pa_agent::stream::StreamFn,
@@ -84,8 +73,6 @@ fn faux_session(responses: Vec<FauxResponseStep>) -> FauxSession {
     FauxSession { model, stream_fn }
 }
 
-/// One assistant turn that calls the `ipython` tool with `code` (the
-/// loop's tool-call shape: `StopReason::ToolUse` + a `ToolCall` block).
 fn ipython_tool_call_step(call_id: &str, code: &str) -> FauxResponseStep {
     let message = faux_assistant_message(
         vec![pa_types::ai::AssistantContentBlock::ToolCall(
@@ -119,8 +106,6 @@ fn agent_model(model: &pa_types::ai::Model) -> pa_agent::types::Model {
     json_round_trip(model).expect("model conversion")
 }
 
-/// Wait for the session's kernel to boot: running, and (for a revived
-/// boot, `cold: false`) with the snapshot restore applied.
 async fn wait_for_boot(engine: &pa_core::session_engine::engine::SessionEngine, cold: bool) {
     let deadline = Instant::now() + Duration::from_mins(1);
     loop {
@@ -137,8 +122,6 @@ async fn wait_for_boot(engine: &pa_core::session_engine::engine::SessionEngine, 
     }
 }
 
-/// The text of every `ToolResult` message the loop carries (the model-side
-/// view of an ipython cell's output).
 async fn tool_result_texts(engine: &pa_core::session_engine::engine::SessionEngine) -> Vec<String> {
     let state = engine.session.agent().state().await;
     state
@@ -164,7 +147,6 @@ async fn tool_result_texts(engine: &pa_core::session_engine::engine::SessionEngi
         .collect()
 }
 
-/// Drive one prompt to idle and return the loop's settled messages.
 async fn run_turn(engine: &pa_core::session_engine::engine::SessionEngine, text: &str) {
     let outcome = engine
         .prompt(text, PromptOptions::default())
@@ -174,7 +156,6 @@ async fn run_turn(engine: &pa_core::session_engine::engine::SessionEngine, text:
     engine.session.agent().wait_for_idle().await;
 }
 
-/// The session test fixtures: isolated agent dir, sessions dir, cwd, and the telemetry client.
 struct Fixture {
     dir: tempfile::TempDir,
     agent_dir: PathBuf,
@@ -230,8 +211,6 @@ impl Fixture {
     }
 }
 
-/// The full lifecycle: a session defines kernel state and ends, a resumed session prewarms with the
-/// config flag OFF, and its FIRST ipython call sees the old namespace.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
@@ -267,8 +246,6 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
     );
     engine.dispose_kernel().await;
 
-    // The snapshot landed in the session's artifact dir (TS
-    // `snapshotPathIn(getSessionArtifactDir())`).
     let artifact_dir = fixture
         .dir
         .path()
@@ -281,7 +258,6 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
     );
     drop(engine);
 
-    // Session two: RESUME with the prewarm config flag off; only `hasSnapshot` may fire the boot.
     let faux_two = faux_session(vec![
         ipython_tool_call_step(
             "call-read",
@@ -299,23 +275,13 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
     let resumed = create_session(fixture.engine_config(resumed_manager, &faux_two))
         .await
         .expect("resume the session");
-    // The benchmark dimension: session-open to first-cell readiness with
-    // the namespace restored — the boot (spawn + restore + bootstrap)
-    // completes here, BEFORE any prompt, so the first ipython call is a
-    // warm hit. `cold: false` is the revived-boot report (a snapshot
-    // existed to restore).
     wait_for_boot(&resumed, false).await;
     let ready_elapsed = session_open.elapsed();
-    // The warm-hit bound: the boot finished before this assertion ran; a
-    // generous ceiling only (the sandbox may be loaded), the structural
-    // claim is "ready before the first prompt", proven by the boot.
     assert!(
         ready_elapsed < Duration::from_mins(1),
         "resume boot took too long: {ready_elapsed:?}"
     );
 
-    // The first ipython call in the resumed session sees the old
-    // variables WITHOUT re-running the setup cell.
     run_turn(&resumed, "read the marker back").await;
     let results = tool_result_texts(&resumed).await;
     assert!(
@@ -323,8 +289,6 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
         "the resumed namespace must revive: {results:?}"
     );
 
-    // The reset the notice discloses: the resumed kernel runs at the
-    // session cwd (not the moved dir) and the probe env var is gone.
     let read_back = results
         .iter()
         .find(|text| text.contains("lane-snapshot"))
@@ -344,8 +308,6 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
         "the probe env var must be reset: {read_back}"
     );
 
-    // The restore notice rode the turn and landed durably, naming what came back (TS
-    // `_onIpythonStateRestored`, display row with the `restored` details flag).
     let entries = resumed.session.entries().await;
     let notice = entries
         .iter()
@@ -406,8 +368,6 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
     resumed.dispose_kernel().await;
 }
 
-/// The prewarm arm does not over-fire: a FRESH session (no snapshot) with
-/// the config flag off stays lazy — no boot.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn fresh_session_without_snapshot_stays_lazy_without_the_flag() {
@@ -424,7 +384,6 @@ async fn fresh_session_without_snapshot_stays_lazy_without_the_flag() {
         .await
         .expect("create the lazy session");
 
-    // Long enough for a wrongly-fired prewarm to boot and report; the lazy session reports nothing.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         assert!(

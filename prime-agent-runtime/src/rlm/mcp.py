@@ -1,19 +1,3 @@
-"""Kernel-owned generic MCP client registry.
-
-Two surfaces, one module:
-
-- Dispatch: ``list_tools(connection)`` / ``call_tool(connection, tool, arguments)``
-  open a configured MCP server (host-resolved via ``mcp.config``), discover its
-  tools, and call them. Adding a service is data, not a new Python module.
-- Discovery: ``list_plugins`` / ``search_plugins`` (host-owned catalog),
-  ``list_connections`` (the user's actual connections), ``search_tools`` /
-  ``describe_tool`` (live tool metadata). Inventory calls are bounded and never
-  return credentials; live tool schemas and results are passed through
-  unmodified.
-- Host view: ``status(servers, timeout_ms)`` feeds the daemon's MCP
-  connections view (one bounded per-server listing, errors reported per
-  server).
-"""
 
 from __future__ import annotations
 
@@ -65,7 +49,6 @@ _STDERR_LINE_LIMIT = 40
 _SAFE_ENV = ("HOME", "PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)?)")
 _CONTROL_CHAR = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-# Host-backed inventory requests are interactive-sized, not tool-call-sized.
 _INVENTORY_TIMEOUT = 15.0
 _DEFAULT_PLUGIN_LIMIT = 50
 _MAX_PLUGIN_LIMIT = 200
@@ -111,7 +94,6 @@ class McpCredentialsUnavailable(RuntimeError):
 
 
 class _StderrTail(io.TextIOBase):
-    """A pipe-backed, bounded stderr tail that is safe for subprocess writers."""
 
     def __init__(self) -> None:
         self._read_fd, self._write_fd = os.pipe()
@@ -346,12 +328,6 @@ class _Generation:
         return await self.stack.enter_async_context(stdio_client(params, errlog=self._stderr))
 
     async def discover(self) -> None:
-        """Fetch the complete tool inventory, following tools/list cursors.
-
-        Raises McpDiscoveryError when pagination cannot complete honestly — a
-        repeated or malformed continuation cursor, or more pages than allowed —
-        so a partial inventory is never published as if complete.
-        """
         tools: dict[str, dict[str, Any]] = {}
         cursors: set[str] = set()
         cursor: str | None = None
@@ -687,7 +663,6 @@ async def close() -> None:
     await _dispatch(_registry.shutdown, timeout=_SHUTDOWN_TIMEOUT + 1)
 
 
-# -- discovery / inventory surface ---------------------------------------------
 
 
 async def list_connections() -> list[dict[str, Any]]:
@@ -843,12 +818,6 @@ def _plugin_page(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _sanitize_inventory_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    """Copy one inventory entry, dropping secret-looking keys defensively.
-
-    The host must already whitelist safe metadata; this is a second line of
-    defense for catalog and connection records only. Never applied to live tool
-    schemas or tool results.
-    """
     cleaned: dict[str, Any] = {}
     for key, value in entry.items():
         if isinstance(key, str) and _SECRET_KEY_PATTERN.search(key):
@@ -892,11 +861,6 @@ _SEARCH_FAILURE_HINTS: tuple[tuple[type[BaseException], str], ...] = (
 
 
 def _bounded_error(exc: BaseException) -> str:
-    """A fixed, redaction-safe summary of one connection's search failure.
-
-    Raw exception text can embed credential-bearing URLs and HTTP bodies, so
-    only the exception type name and a fixed hint are ever surfaced.
-    """
     hint = "the connection could not be opened or searched"
     for failure_type, message in _SEARCH_FAILURE_HINTS:
         if isinstance(exc, failure_type):
@@ -939,10 +903,6 @@ async def _config(server: str) -> dict[str, Any]:
 
 
 def _bound_auth(provider: str, config: dict[str, Any]) -> dict[str, Any] | None:
-    """The stored credential, only when bound to this exact endpoint: a token
-    that is unbound or bound elsewhere (login finished after a retarget) must
-    never be attached — re-login is required. Exact match: both strings come
-    from the same settings entry, so any difference means the entry changed."""
     cred = _read_auth(provider)
     if cred is None:
         return None
@@ -961,8 +921,6 @@ def _credentials_unavailable(server: str) -> McpCredentialsUnavailable:
 
 async def _auth_identity(server: str, config: dict[str, Any]) -> str:
     if config.get("credentialSource") == "static-token":
-        # A pasted static token has no refresh concept: it either resolves from
-        # the bound stored credential or the connection fails closed.
         token = _static_token(server, config)
         if not token:
             raise _credentials_unavailable(server)
@@ -1002,12 +960,6 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
 
 
 def _static_token(server: str, config: dict[str, Any]) -> str:
-    """The pasted static token for a ``static-token`` connection.
-
-    Only the endpoint-BOUND stored credential counts (``_bound_auth``): a token
-    pasted for another endpoint never attaches here. The bearer is a literal
-    pasted value — never resolved as an env-var name or a ``!command``.
-    """
     cred = _bound_auth(f"mcp:{server}", config)
     bearer = (cred or {}).get("bearer")
     if not isinstance(bearer, str):
@@ -1090,7 +1042,6 @@ def _is_exception_group(exc: BaseException) -> bool:
 
 
 def _configured_stdio_values(config: dict[str, Any], env: dict[str, str]) -> tuple[str, ...]:
-    """Return configured (not ordinarily inherited) env values for this generation."""
     raw = config.get("env", {})
     if not isinstance(raw, dict):
         return ()
@@ -1098,7 +1049,6 @@ def _configured_stdio_values(config: dict[str, Any], env: dict[str, str]) -> tup
 
 
 def _private_config_values(config: dict[str, Any]) -> tuple[str, ...]:
-    """Strings an SDK exception must not echo from connection configuration."""
     values: set[str] = set()
 
     def collect(value: Any) -> None:

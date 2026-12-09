@@ -1,6 +1,3 @@
-//! The runtime boundary: typed execution modes and options. Crates that provide the
-//! real runtime plug in behind [`Runtime::run`] at merge time.
-
 use std::path::PathBuf;
 
 use crate::args::{Args, AutonomousConfig, Mode};
@@ -17,8 +14,6 @@ pub enum AppMode {
 }
 
 impl AppMode {
-    /// Resolve the execution mode from parsed args and stdin TTY
-    /// state.
     #[must_use]
     pub fn resolve(parsed: &Args, stdin_is_tty: bool) -> AppMode {
         match parsed.mode {
@@ -65,10 +60,8 @@ pub struct InitialGoal {
     pub token_budget: Option<u32>,
 }
 
-/// The typed per-session runtime configuration: the API boundary the
-/// pa-core/pa-ai crates consume at merge time.
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)] // the mirrored `AgentSessionRuntimeConfig` API shape is deliberate
+#[allow(clippy::struct_excessive_bools)]
 pub struct RuntimeConfig {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
@@ -93,20 +86,15 @@ pub struct RuntimeConfig {
     pub initial_goal: Option<InitialGoal>,
 }
 
-/// Session selection options that stay client-side.
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)] // the selection's flag set is the deliberate client-side surface
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionOptions {
-    /// `--continue`/`-c`: the launch surfaces the newest saved session for the cwd
-    /// through the agents view (preselected, never a blind reopen).
     pub continue_recent: bool,
     pub resume_bare: bool,
     pub resume: Option<String>,
     pub fork: Option<String>,
     pub no_session: bool,
     pub session_dir: Option<PathBuf>,
-    /// True when `--cwd` selected the working directory; resumed
-    /// sessions then use that directory instead of the header cwd.
     pub cwd_from_flag: bool,
 }
 
@@ -120,10 +108,7 @@ pub struct RunOptions {
     pub daemon_socket: Option<String>,
     pub a2a: crate::args::A2aArgs,
     pub list_models: Option<Option<String>>,
-    /// The combined first prompt (stdin + @file text + first message).
     pub initial_message: Option<String>,
-    /// The `@file` image attachments for the initial prompt; only the
-    /// non-interactive prompt path sends them (the interactive arm is unwired).
     pub initial_images: Vec<pa_agent::types::ImageContent>,
     pub verbose: bool,
     pub offline: bool,
@@ -131,8 +116,6 @@ pub struct RunOptions {
     pub attach_agent: Option<String>,
 }
 
-/// A missing runtime subsystem, reported as a typed error instead of faked
-/// output. The enum makes the merge-time work explicit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingSubsystem {
     SessionEngine,
@@ -167,19 +150,13 @@ impl std::fmt::Display for MissingSubsystem {
 
 impl std::error::Error for MissingSubsystem {}
 
-/// The runtime boundary. `run` executes the requested mode; the current build has
-/// only [`UnavailableRuntime`] (typed [`MissingSubsystem`] errors).
 pub trait Runtime {
-    /// Execute the requested mode.
-    ///
     /// # Errors
     /// Returns a [`MissingSubsystem`] error naming the subsystem the
     /// requested mode needs when it is not linked into the binary.
     fn run(&self, options: &RunOptions) -> Result<i32, MissingSubsystem>;
 }
 
-/// The merge-time placeholder runtime: it never fakes output, it fails loudly
-/// with the precise missing subsystem for the requested mode.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableRuntime;
 
@@ -193,16 +170,10 @@ impl Runtime for UnavailableRuntime {
     }
 }
 
-/// Env overrides first (`PI_OFFLINE` / `DO_NOT_TRACK` / `PRIME_AGENT_TELEMETRY`),
-/// then the settings AND; `true` when disabled for this invocation.
 pub fn telemetry_disabled(settings: &pa_core::settings::SettingsManager) -> bool {
     !pa_core::session_engine::telemetry::telemetry_switch(settings).enabled()
 }
 
-/// The daemon session create's `telemetry_disabled` (TS `telemetryDisabled`):
-/// only an environment opt-out rides the wire. A settings opt-out stays the
-/// live switch the session's client re-reads, so `/telemetry on` resumes the
-/// running session instead of waiting for a new one.
 pub(crate) fn create_telemetry_disabled(config: &RuntimeConfig) -> Option<bool> {
     matches!(
         pa_core::session_engine::telemetry::telemetry_switch(
@@ -213,7 +184,6 @@ pub(crate) fn create_telemetry_disabled(config: &RuntimeConfig) -> Option<bool> 
     .then_some(true)
 }
 
-/// Build the runtime config from parsed args, mirroring `runtimeConfigFromArgs`.
 pub fn runtime_config_from_args(
     parsed: &Args,
     cwd: PathBuf,
@@ -222,8 +192,6 @@ pub fn runtime_config_from_args(
     app_mode: AppMode,
     telemetry_disabled: bool,
 ) -> RuntimeConfig {
-    // Only npm:/git:/github:/http(s):/ssh: sources are not local;
-    // everything else resolves against the session cwd.
     let is_local_path = |value: &str| {
         let trimmed = value.trim();
         !(trimmed.starts_with("npm:")
@@ -272,7 +240,6 @@ pub fn runtime_config_from_args(
         autonomous: AutonomousConfig::from_args(parsed),
         execution_mode: (app_mode != AppMode::Daemon).then_some(app_mode),
         telemetry_disabled,
-        // Serialized refine is only used by print/json/rpc clients.
         serialized_refine: !matches!(app_mode, AppMode::Interactive | AppMode::Daemon),
         initial_goal: parsed.goal.as_ref().map(|objective| InitialGoal {
             objective: objective.clone(),
@@ -285,11 +252,7 @@ pub fn runtime_config_from_args(
 pub(crate) mod tests {
     use super::*;
 
-    /// Run the body with the three telemetry env overrides held at a known
-    /// state and restored after (an assertion panic must never leave the
-    /// process env mutated, and a host-exported opt-out must not bleed in).
     pub(crate) fn with_clean_telemetry_env(body: impl FnOnce() + std::panic::UnwindSafe) {
-        // The env is process-wide: tests that rewrite it take turns.
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK
             .lock()
@@ -302,8 +265,6 @@ pub(crate) mod tests {
         for key in vars {
             std::env::remove_var(key);
         }
-        // Restore the env FIRST, then resume the panic: a failed assertion must
-        // fail the test (never swallow).
         let outcome = std::panic::catch_unwind(body);
         for (key, value) in saved {
             match value {
@@ -316,8 +277,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The opt-out chain (the operator's explicit ask): `DO_NOT_TRACK`/`PI_OFFLINE` disable
-    /// even against `PRIME_AGENT_TELEMETRY=1`.
     #[test]
     fn telemetry_opt_out_resolves_disabled() {
         with_clean_telemetry_env(|| {
@@ -338,19 +297,15 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let agent_dir = dir.path().join("agent");
             let settings = pa_core::settings::SettingsManager::create(dir.path(), agent_dir);
-            // `PRIME_AGENT_TELEMETRY=1` re-enables over the settings default.
             std::env::set_var("PRIME_AGENT_TELEMETRY", "1");
             assert!(!telemetry_disabled(&settings));
-            // But DO_NOT_TRACK outranks it: still disabled.
             std::env::set_var("DO_NOT_TRACK", "1");
             assert!(telemetry_disabled(&settings));
-            // And PI_OFFLINE outranks the re-enable too.
             std::env::set_var("PI_OFFLINE", "1");
             assert!(telemetry_disabled(&settings));
         });
     }
 
-    /// A fresh install resolves enabled (the TS posture) with the env overrides cleared.
     #[test]
     fn telemetry_defaults_on() {
         with_clean_telemetry_env(|| {

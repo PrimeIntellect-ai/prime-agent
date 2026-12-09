@@ -1,7 +1,3 @@
-//! Interactive mode wiring: resolve the daemon socket, ensure a supervisor is
-//! listening, pick the session from the CLI session flags, and hand off to the
-//! pa-tui interactive loop; the session keeps running in the worker after exit.
-
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -36,7 +32,6 @@ use telemetry::CliInteractionTelemetry;
 #[cfg(test)]
 mod tests;
 
-/// Run the interactive TUI attached to the daemon. Returns the exit code.
 pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
     let socket_path = resolve_socket_path(options.daemon_socket.as_deref());
     let configuration_load_started = std::time::Instant::now();
@@ -48,19 +43,12 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
         )),
     )?;
     let configuration_load_ms = configuration_load_started.elapsed().as_millis() as u64;
-    // The telemetry disclosure renders inside the TUI (TS
-    // agent-session-services' session diagnostic): the interactive
-    // attach pushes the info row once per installation, deferred behind
-    // onboarding — a pre-TUI stderr print would be hidden by the alt
-    // screen.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("build the interactive runtime")?;
     let startup_started = std::time::Instant::now();
     runtime.block_on(async {
-        // The `agent startup stage` telemetry: the configuration-load and
-        // session-attach stages measured on the same one-shot client as `startup`.
         let startup_kind: &'static str =
             if options.session.resume.is_some() || options.session.continue_recent {
                 "resumed"
@@ -73,8 +61,6 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
                 pa_core::settings::SettingsManager::create(&options.config.cwd, &agent_dir);
             pa_core::session_engine::telemetry::build_client(&settings, &agent_dir)
         });
-        // The onboarding `entry`/`ready` stages defer to here: an inert client
-        // before the runtime exists would drop the events.
         if !pending_onboarding_stages.is_empty() {
             let agent_dir = options.config.agent_dir.clone();
             let settings =
@@ -109,11 +95,6 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
             }
             .track(client);
         }
-        // `startup` (schema v1): process entry to a ready interactive
-        // session environment (daemon listening). Emitted through a
-        // one-shot client; the session's own telemetry rides the daemon
-        // worker. The flush handle rides to the end of the run — the
-        // quick-exit join below bounds delivery on a fast quit.
         let startup_flush = startup_telemetry.take().map(|client| {
             let daemon_ready_ms = startup_started.elapsed().as_millis() as u64;
             let mut properties = pa_telemetry::base_properties("interactive");
@@ -132,24 +113,12 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
             .track(&client);
             flush_startup_telemetry(client)
         });
-        // `prime-agent agents` and bare `--resume` open the agents view
-        // (TS `agentsViewRequested`); the view then opens sessions, and a
-        // session exits back into the view until the user exits it. TS gates
-        // the explicit `agents` request on completed onboarding (a fresh
-        // install shows the first-run notice first); bare `--resume` opens
-        // the view regardless. `--continue` joins them when a candidate
-        // session exists: the view opens preselected on the newest saved
-        // session for the cwd (the notice names it) so the user confirms
-        // what continues instead of a blind newest-resume.
         let continue_view = continue_recent_view(options, tui_options.onboarding.is_some());
         let agents_view = should_open_agents_view(
             options,
             tui_options.onboarding.is_some(),
             continue_view.is_some(),
         );
-        // The interactive dispatch, one future so EVERY exit — the view
-        // loop's, the session run's, a failed open's error return —
-        // passes the quick-exit join below.
         let run = async {
             if agents_view {
                 let (anchor, notice) = continue_view.map_or((None, None), |view| {
@@ -160,12 +129,6 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
                 let outcome =
                     pa_tui::interactive::run_interactive(tui_options.clone(), UiMode::Terminal)
                         .await?;
-                // TS `main.ts`: a direct session run closes into the agents view
-                // when the exit came through agents-back or `/resume`
-                // (`launchAgentsView` anchored on the session just left); every
-                // other exit (ctrl+c/ctrl+d, `/quit`) ends the process. The flow
-                // makes that call, exactly as for the sessions the view opens. The
-                // run consumed the CLI message: no later run of the flow replays it.
                 let base = InteractiveOptions {
                     initial_message: None,
                     ..tui_options
@@ -175,13 +138,6 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
             }
         };
         let result = run.await;
-        // The quick-exit join: the runtime that owns the handed-off drain
-        // dies with this block, so a run that ends inside the delivery
-        // window (a fast quit — the sink allows up to 1.5s) would lose
-        // the startup events to the teardown. The same shared exit bound
-        // `tui exit` and the agents-view exit report already join under
-        // applies here: the drain delivers (typical ~150ms) or drops,
-        // bounded — never cut mid-POST.
         if let Some(flush) = startup_flush {
             let _ = tokio::time::timeout(
                 Duration::from_millis(pa_tui::interactive::TELEMETRY_EXIT_TIMEOUT_MS),
@@ -197,18 +153,6 @@ pub fn run_interactive_mode(options: &RunOptions) -> Result<i32> {
     Ok(0)
 }
 
-/// The one-shot startup client's final flush, handed to the runtime:
-/// fire-and-forget from the paint path's perspective — the tracked
-/// `startup` events' delivery belongs to the background worker (the
-/// sink's bounded request timeout; a re-sent batch keeps its event ids,
-/// so the backend dedupes), never to the first frame. The returned
-/// handle is the quick-exit seam: the composition root joins it under
-/// the shared exit bound when the run ends inside the delivery window,
-/// so a fast quit delivers (or drops, bounded) instead of the runtime
-/// teardown cutting the worker mid-POST.
-/// `the_startup_flush_never_blocks_the_first_frame` guards the boundary
-/// with a hanging sink: the flush hand-off must complete while delivery
-/// is still blocked.
 pub(super) fn flush_startup_telemetry(
     client: pa_telemetry::TelemetryClient,
 ) -> tokio::task::JoinHandle<()> {
@@ -217,15 +161,6 @@ pub(super) fn flush_startup_telemetry(
     })
 }
 
-/// TS `shutdown` prints the dim resume hint (`formatResumeHint`) to stdout
-/// after the TUI is restored; agents-view returns suppress it. Dim is the
-/// TS `chalk.dim` styling (`ESC[2m` ... `ESC[22m`). The print is the last
-/// exit-path write before the fixed pre-exit delay below, and on a slow
-/// terminal it blocks behind the flush still draining the pty: its
-/// completion is exit-path progress (the exit guard's watchdog holds its
-/// force-quit while progress lands — a draining terminal is not a stalled
-/// shutdown), and the stamp it leaves carries the fixed delay inside the
-/// guard's grace window.
 fn print_resume_hint(hint: Option<&str>) {
     if let Some(hint) = hint {
         println!("\x1b[2m{hint}\x1b[22m");
@@ -233,12 +168,6 @@ fn print_resume_hint(hint: Option<&str>) {
     pa_tui::exit_guard::note_exit_progress();
 }
 
-/// The agents-view loop: open the view, run the session it opens, and return
-/// to the view on agents-back or bare `/resume`; every other exit ends the app.
-/// `entry` is a session run that already ended (the direct launch): the flow
-/// continues its handoff before the first view run. A session a run requests
-/// (`/resume <selector>`, the factory page's state open) runs next, and leaving
-/// it reopens the requesting session's origin page when the request carried one.
 async fn run_agents_view_flow(
     mut base: InteractiveOptions,
     anchor: Option<String>,
@@ -246,15 +175,12 @@ async fn run_agents_view_flow(
     entry: Option<(InteractiveOptions, InteractiveOutcome)>,
 ) -> Result<()> {
     let mut anchor = anchor;
-    // Every view run reuses the roster connection (a chat run hands it
-    // back), so a switch back from a chat skips the handshake.
     let mut roster_link: Option<pa_tui::agents_view::AgentsViewLink> = None;
     let mut frames: Vec<(
         pa_tui::agents_view::AgentsViewScope,
         Option<SessionSelection>,
     )> = Vec::new();
     let mut query: Option<String> = None;
-    // A dismissal survives the next view run.
     let mut incident_notice_state: Option<pa_tui::incident_notices::IncidentNoticeState> = None;
     let mut expanded_ancestors: Vec<String> = Vec::new();
     let mut selected_row_identity: Option<String> = None;
@@ -262,10 +188,6 @@ async fn run_agents_view_flow(
     let mut status_message: Option<String> = notice;
     let mut handoff = entry;
     loop {
-        // The session runs chained by handoffs, each with the options it ran
-        // with; the origin is the requesting session (its options re-targeted
-        // at its live runtime) and the page leaving the requested session
-        // reopens.
         let mut origin: Option<(InteractiveOptions, SelectionOrigin)> = None;
         while let Some((ran_with, outcome)) = handoff.take() {
             if !outcome.session_id.is_empty() {
@@ -282,8 +204,6 @@ async fn run_agents_view_flow(
                 return Ok(());
             }
             if let Some(scope) = outcome.agents_view_scope {
-                // Push a frame with the session as the return chat and clear the
-                // query — a filter typed to find the session would hide the subtree.
                 frames.retain(|(frame, _)| frame.session_id != scope.session_id);
                 frames.push((
                     scope,
@@ -317,10 +237,6 @@ async fn run_agents_view_flow(
             .as_ref()
             .and_then(|settings| settings.theme())
             .unwrap_or_else(|| base.theme.clone());
-        // The first frame never awaits the theme's package resolve
-        // (AGENTS.md): built-in names load without any context, and a
-        // custom name paints `prime` while the resolve runs in the
-        // background — the loaded theme lands through the view's channel.
         let mut theme_resolution = None;
         if let Some(settings) = base.client_settings.clone() {
             if pa_tui::theme::theme_name_needs_context(&theme_name) {
@@ -351,7 +267,6 @@ async fn run_agents_view_flow(
                 .as_ref()
                 .is_some_and(|settings| settings.show_hardware_cursor()),
             incident_notice_state: incident_notice_state.take(),
-            // The base a saved reply's resume derives from.
             create_config: base.create_config(),
         };
         let view_run = pa_tui::agents_view::run_agents_view(
@@ -373,8 +288,6 @@ async fn run_agents_view_flow(
             }
         };
         roster_link = view_run.link;
-        // A dropped scope root or the view's parent key pops the frame;
-        // both clear the query.
         let scope_frame_popped = view.scope_dropped || view.scope_popped;
         if scope_frame_popped {
             frames.pop();
@@ -398,11 +311,7 @@ async fn run_agents_view_flow(
         session_options.session = selection;
         session_options.session_rlm_depth = view.opened_rlm_depth;
         session_options.session_has_children = view.opened_has_children;
-        // A scoped panel's own exit reopens the chat with the dock focused
-        // on the Subagents item, not the prompt bar.
         session_options.restore_dock_focus = view.scope_back;
-        // The session run anchors its cwd (and the file-completion base)
-        // on the attached session's directory, not the launch directory.
         if let Some(cwd) = view.opened_cwd {
             session_options.cwd = cwd;
         }
@@ -412,16 +321,12 @@ async fn run_agents_view_flow(
             view.panel,
         )
         .await?;
-        // The run consumed the CLI message: neither a later open nor a return
-        // to this session replays it.
         base.initial_message = None;
         session_options.initial_message = None;
         handoff = Some((session_options, outcome));
     }
 }
 
-/// `--daemon-socket` value, the `PRIME_AGENT_DAEMON_SOCKET` environment,
-/// or the per-user default socket path (precedence in that order).
 #[must_use]
 pub fn resolve_socket_path(daemon_socket: Option<&str>) -> PathBuf {
     config::resolve_daemon_socket_path(daemon_socket)
@@ -439,22 +344,14 @@ fn build_tui_options(
         .clone()
         .or_else(|| Some(config.agent_dir.join("sessions")));
     if let Err(error) = pa_tui::keybindings::migrate_keybindings_file(&config.agent_dir) {
-        // A failed migration never blocks startup: the manager below
-        // falls back to the previous file contents (or the defaults).
         eprintln!("Warning: could not migrate keybindings: {error:#}");
     }
     let keybindings = pa_tui::keybindings::KeybindingsManager::create(&config.agent_dir);
-    // Test seam: a scripted faux daemon session; never set by the product.
     let script_path = std::env::var_os("PRIME_AGENT_FAUX_SCRIPT").map(PathBuf::from);
-    // Flag order (fork -> resume -> create): the daemon opens the fork —
-    // never the source — through the create `sessionPath`.
     let mut session = match &options.session.fork {
         Some(selector) => fork_startup_selection(selector, &config.cwd, session_dir.as_deref())?,
         None => session_selection(&options.session, session_dir.as_deref()),
     };
-    // A plain resume follows the saved project. Resolve its file before
-    // changing cwd, and use the same project for client settings and the
-    // daemon create config. Explicit --cwd and --fork retain their directory.
     let mut resolved_options = options.clone();
     if !options.session.cwd_from_flag && options.session.fork.is_none() {
         if let SessionSelection::Resume(path) = &mut session {
@@ -480,8 +377,6 @@ fn build_tui_options(
     let fullscreen_mouse = settings.get_fullscreen_mouse();
     let tree_filter_mode = settings.get_tree_filter_mode();
     let branch_summary_skip_prompt = settings.get_branch_summary_skip_prompt();
-    // A startup snapshot of the available models drives the `/model` picker
-    // (entitlement refreshes run daemon-side); models.json custom models too.
     let auth = pa_core::auth::AuthStorage::create(&config.agent_dir);
     let registry =
         pa_core::models::ModelRegistry::create(auth, config.agent_dir.join("models.json"));
@@ -525,8 +420,6 @@ fn build_tui_options(
         show_images,
         fullscreen_mouse,
         theme: settings.get_theme().map(str::to_string).unwrap_or_default(),
-        // The client-settings seam the interactive commands persist
-        // through (`/settings`).
         client_settings: Some(crate::client_settings::CliClientSettings::new_with_themes(
             config.cwd.clone(),
             config.agent_dir.clone(),
@@ -548,8 +441,6 @@ fn build_tui_options(
         traces: Some(pa_tui::traces::TracesCommandsHandle(std::sync::Arc::new(
             crate::client_traces::ClientTraces::new(config.cwd.clone(), config.agent_dir.clone()),
         ))),
-        // `/update`: the same body `prime-agent update` runs, output
-        // captured — the TUI stays mounted.
         update_commands: Some(pa_tui::update_command::UpdateCommandsHandle(
             std::sync::Arc::new(crate::client_update::ClientUpdate),
         )),
@@ -559,11 +450,7 @@ fn build_tui_options(
             config.agent_dir.clone(),
         ))),
         keybindings,
-        // One process-wide prompt stash store, so the agents-view loop
-        // keeps stashed drafts alive across its chat runs.
         prompt_stash,
-        // A direct CLI session is a root run (RLM depth metadata comes
-        // from the agents view).
         session_rlm_depth: None,
         session_has_children: false,
         restore_dock_focus: false,
@@ -571,8 +458,6 @@ fn build_tui_options(
     Ok((tui_options_value, pending_onboarding_stages))
 }
 
-/// Map the CLI session flags onto the TUI session selection: explicit `--resume`
-/// selector, then a fresh session (`--continue` goes through the agents view).
 fn session_selection(
     session: &crate::mode::SessionOptions,
     session_dir: Option<&Path>,
@@ -585,10 +470,6 @@ fn session_selection(
     SessionSelection::New
 }
 
-/// The interactive launch's fork arm: copy the source into a fresh session file
-/// client-side ([`pa_core::session::manager::SessionManager::fork_from`]) and
-/// hand the daemon the fork — never the source.
-///
 /// # Errors
 ///
 /// A selector that matches nothing, or the `forkFrom` failures (an empty or
@@ -623,8 +504,6 @@ fn fork_startup_selection(
     Ok(SessionSelection::Resume(fork_file))
 }
 
-/// A selector, continuation, or fork opens its target session directly; only the
-/// explicit `agents` request needs the onboarding guard.
 fn should_open_agents_view(
     options: &RunOptions,
     onboarding_pending: bool,
@@ -635,16 +514,12 @@ fn should_open_agents_view(
         || continue_view
 }
 
-/// The `--continue` launch's agents-view target: the newest saved session
-/// for the cwd, plus the status-line notice that names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ContinueRecentView {
     session_id: String,
     notice: String,
 }
 
-/// Resolve the `--continue` launch into an agents-view opening: never a blind
-/// newest-resume (a sanctioned divergence — TS reopens the candidate silently).
 fn continue_recent_view(
     options: &RunOptions,
     onboarding_pending: bool,
@@ -673,8 +548,6 @@ fn continue_recent_view(
     })
 }
 
-/// `--resume <selector>`: an existing session file path, a `<id>.jsonl` under
-/// the sessions dir, or a live daemon session id (attach).
 fn resolve_resume_selector(selector: &str, session_dir: &Path) -> SessionSelection {
     let path = config::expand_tilde_path(selector);
     if path.is_file() {

@@ -1,9 +1,3 @@
-//! The structural check of a factory JSON spec (machine form, or dag sugar
-//! that compiles to it). This is the one validator: harness writes, run
-//! starts, the machine library, and `factory import` all ask it. Error
-//! sentences render values the way the runtime always printed them (Python
-//! `repr`), so they read the same in every surface.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
@@ -17,11 +11,8 @@ const LIFECYCLES: [&str; 2] = ["task", "resident"];
 const TRANSITION_ON_KINDS: [&str; 1] = ["settled"];
 const GUARD_OPS: [&str; 8] = ["eq", "ne", "gt", "gte", "lt", "lte", "exists", "contains"];
 const SUBAGENT_NAME_MAX_LENGTH: usize = 64;
-/// Nesting bound on one guard comparison value (`when.value`).
 const MAX_GUARD_VALUE_DEPTH: usize = 256;
 
-/// Every structural problem of a factory spec, then its numeric limits;
-/// empty when the spec is valid.
 #[must_use]
 pub fn check_spec(spec: &Value) -> Vec<String> {
     let mut errors = check_structure(spec);
@@ -29,7 +20,6 @@ pub fn check_spec(spec: &Value) -> Vec<String> {
     errors
 }
 
-/// The structural rules alone (the form, states, ports, guards, joins).
 fn check_structure(spec: &Value) -> Vec<String> {
     let Some(object) = spec.as_object() else {
         return vec!["factory dag must be a JSON object".to_string()];
@@ -47,7 +37,6 @@ fn check_structure(spec: &Value) -> Vec<String> {
     }
 }
 
-/// Python's `repr` of a JSON value, the form every error sentence uses.
 #[must_use]
 pub fn py_repr(value: &Value) -> String {
     match value {
@@ -185,7 +174,6 @@ fn port_list<'a>(node: &'a Map<String, Value>, key: &str) -> &'a [Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// Port name to type for the well-formed entries of a port list.
 fn declared_port_types(node: &Map<String, Value>, key: &str) -> BTreeMap<String, String> {
     let mut ports = BTreeMap::new();
     for entry in port_list(node, key) {
@@ -225,7 +213,6 @@ fn value_is_finite(value: &Value, depth: usize) -> bool {
     }
 }
 
-/// Run-block checks shared by both forms; returns the run budget.
 fn check_run_fields(run: Option<&Map<String, Value>>, errors: &mut Vec<String>) -> Option<u64> {
     let run = run?;
     if run.contains_key("budget_ms") && positive_int(run.get("budget_ms")).is_none() {
@@ -247,7 +234,6 @@ fn check_run_fields(run: Option<&Map<String, Value>>, errors: &mut Vec<String>) 
     budget
 }
 
-/// Field rules shared by dag nodes (`noun` "node") and machine states.
 #[expect(
     clippy::too_many_lines,
     reason = "one block per state field, in the runtime's order"
@@ -310,7 +296,6 @@ fn check_state_fields(
             errors.push(format!("python {noun} {id} cannot use foreach"));
         }
     } else if nonempty_str(subagent).is_some() {
-        // A harness subagent entry id or title, resolved at run time.
     } else if let Some(inline) = subagent.and_then(Value::as_object) {
         if inline
             .get("prompt")
@@ -439,7 +424,6 @@ fn check_state_fields(
     {
         errors.push(format!("{noun} {id} inputs must be a list"));
     }
-    // One output-type map per source state, however many inputs read it.
     let mut output_types_by_source: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     let mut seen_inputs = HashSet::new();
     let mut reported_inputs = HashSet::new();
@@ -623,8 +607,6 @@ fn check_guard(when: &Value, index: usize, src: &Map<String, Value>, errors: &mu
     }
 }
 
-/// True when `candidate` is a spawn label `base` can produce: `base-i<n>`
-/// (n >= 1) and `base-a<n>` (n >= 2) parts.
 fn suffixed_spawn_form(base: &str, candidate: &str) -> bool {
     let Some(remainder) = candidate
         .strip_prefix(base)
@@ -648,8 +630,6 @@ fn suffixed_spawn_form(base: &str, candidate: &str) -> bool {
     })
 }
 
-/// Collect the well-formed states by id (first one wins), reporting
-/// malformed and duplicate ids under `list_name[index]`.
 fn states_by_id<'a>(
     items: &'a [Value],
     list_name: &str,
@@ -923,8 +903,6 @@ fn check_machine(machine: &Value) -> Vec<String> {
     errors
 }
 
-/// Dependency edges of one dag node: `depends_on`, then input sources,
-/// each once.
 fn dag_edges(node: &Map<String, Value>) -> Vec<String> {
     let mut edges: Vec<String> = Vec::new();
     for dep in port_list(node, "depends_on") {
@@ -942,7 +920,6 @@ fn dag_edges(node: &Map<String, Value>) -> Vec<String> {
     edges
 }
 
-/// Check a dag-form spec and compile it to machine form.
 fn compile_dag(dag: &Map<String, Value>) -> Result<Value, Vec<String>> {
     let mut errors = Vec::new();
     let mut run = None;

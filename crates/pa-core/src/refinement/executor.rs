@@ -20,7 +20,6 @@ pub struct RefineOptions {
     pub rollback_id: Option<String>,
 }
 
-/// A planned refinement awaiting application.
 pub struct RefinementPlan {
     pub proposal: RefinementProposal,
     pub id: String,
@@ -28,15 +27,12 @@ pub struct RefinementPlan {
     pub rollback_scope: Option<HarnessScope>,
 }
 
-/// Mint a refinement id in the canonical `refine_<timestamp>` format.
 pub fn generate_refinement_id() -> String {
     let iso = crate::session::manager::format_iso_now();
     let digits: String = iso.chars().filter(char::is_ascii_digit).collect();
     format!("refine_{}", &digits[..digits.len().min(17)])
 }
 
-/// Harness overview section for the refine prompt (per-kind, 40-entry cap,
-/// 240-char content/ref/args snippets).
 #[must_use]
 pub fn overview_for_prompt(state: &HarnessState) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -173,7 +169,6 @@ fn kind_value(name: &str) -> RefinementKind {
     }
 }
 
-/// Serialize the conversation for the refine prompt, tail-capped.
 fn conversation_text(messages: &[AgentMessage], cap: usize) -> String {
     let serialized = crate::session_engine::compaction_utils::serialize_conversation(messages);
     let chars: Vec<char> = serialized.chars().collect();

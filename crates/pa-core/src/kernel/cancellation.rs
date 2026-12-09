@@ -1,10 +1,5 @@
-//! Cooperative abort signal for kernel operations: aborting a cell
-//! interrupts the kernel out-of-band, aborting a start cancels the wait,
-//! and an already aborted signal short-circuits the operation.
-
 use tokio_util::sync::CancellationToken;
 
-/// Clonable, awaitable abort signal.
 #[derive(Debug, Clone, Default)]
 pub struct AbortSignal {
     token: CancellationToken,
@@ -16,13 +11,11 @@ impl AbortSignal {
         Self::default()
     }
 
-    /// Wrap a raw cancellation token.
     #[must_use]
     pub fn from_token(token: tokio_util::sync::CancellationToken) -> Self {
         Self { token }
     }
 
-    /// Signal wrapping an already aborted state.
     #[must_use]
     pub fn aborted() -> Self {
         let signal = Self::new();
@@ -30,29 +23,24 @@ impl AbortSignal {
         signal
     }
 
-    /// Trigger the signal.
     pub fn abort(&self) {
         self.token.cancel();
     }
 
-    /// True once aborted.
     #[must_use]
     pub fn is_aborted(&self) -> bool {
         self.token.is_cancelled()
     }
 
-    /// Resolve when the signal fires (immediately when already aborted).
     pub async fn cancelled(&self) {
         self.token.cancelled().await;
     }
 
-    /// Underlying token for composition helpers.
     #[must_use]
     pub fn token(&self) -> &CancellationToken {
         &self.token
     }
 
-    /// True when no signal was provided, or the provided one has not fired.
     #[must_use]
     pub fn is_active(signal: Option<&AbortSignal>) -> bool {
         match signal {
@@ -61,7 +49,6 @@ impl AbortSignal {
         }
     }
 
-    /// Combine several signals: the merged signal fires when any source fires.
     #[must_use]
     pub fn any(sources: Vec<Option<AbortSignal>>) -> Option<AbortSignal> {
         let live: Vec<CancellationToken> = sources.into_iter().flatten().map(|s| s.token).collect();
@@ -80,7 +67,6 @@ impl AbortSignal {
     }
 }
 
-/// Merge an optional caller signal with an optional internal timeout signal.
 pub(crate) fn merge_signals(
     caller: Option<&AbortSignal>,
     timeout: Option<AbortSignal>,
@@ -118,7 +104,6 @@ mod tests {
         let merged = AbortSignal::any(vec![Some(a.clone()), Some(AbortSignal::new())]).unwrap();
         assert!(!merged.is_aborted());
         a.abort();
-        // merged fires via the spawned listener
         tokio::time::timeout(std::time::Duration::from_secs(1), merged.cancelled())
             .await
             .expect("merged signal should fire");

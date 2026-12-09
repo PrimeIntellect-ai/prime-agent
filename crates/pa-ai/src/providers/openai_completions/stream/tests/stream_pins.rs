@@ -1,13 +1,5 @@
-//! The thinking-channel pins: a GLM-5.3-style response arrives either with its reasoning in
-//! `delta.reasoning_content` (the healthy envelope — the thinking block's signature is the field
-//! name) or with its reasoning merged into `delta.content` (the content-only envelope — no thinking
-//! block at all). Both assemblies are faithful: a stored row's reasoning riding the text block is
-//! the provider's envelope, not a local reclassification.
-
 use super::*;
 
-/// The diagnosed session's model entry (the internal GLM-5.3 fast route: reasoning mandatory,
-/// catalog `reasoning: true`).
 fn glm_fast_model() -> Value {
     json!({
         "id": "internal/glm-5.3-fast",
@@ -22,7 +14,6 @@ fn glm_fast_model() -> Value {
     })
 }
 
-/// Stream one SSE body end-to-end, collecting every event plus the final assistant message.
 async fn stream_events(
     model: Value,
     body: String,
@@ -71,9 +62,6 @@ fn sse_body(chunks: &[Value]) -> String {
     body
 }
 
-/// THE CONTENT-ONLY ENVELOPE: the reasoning arrives ONLY inside `content` deltas — no
-/// `reasoning_content` delta — so the assembled message carries no thinking block and the text
-/// block holds the reasoning merged with the response.
 #[tokio::test]
 async fn reasoning_in_content_deltas_assembles_no_thinking_block() {
     let reasoning_prose = "The domain-flip PR (#3142) is green. The plan:\n1. Create the worktree.\n2. Start the rebase.\nActually — the smarter route: let me execute.";
@@ -97,7 +85,6 @@ async fn reasoning_in_content_deltas_assembles_no_thinking_block() {
         }),
     ]);
     let (events, message) = stream_events(glm_fast_model(), body).await;
-    // No thinking block: the reasoning channel never arrived.
     let [AssistantContent::Text(text)] = &message.content[..] else {
         panic!(
             "the content-only envelope assembles one text block: {:?}",
@@ -117,7 +104,6 @@ async fn reasoning_in_content_deltas_assembles_no_thinking_block() {
         "no thinking block exists: {:?}",
         message.content
     );
-    // No thinking events: the reasoning channel never announced itself.
     assert!(
         events.iter().all(|event| !matches!(
             event,
@@ -127,7 +113,6 @@ async fn reasoning_in_content_deltas_assembles_no_thinking_block() {
         )),
         "no thinking events fire for a content-only envelope: {events:?}"
     );
-    // The text channel streamed the merged prose as plain text.
     let text_deltas: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
@@ -140,10 +125,6 @@ async fn reasoning_in_content_deltas_assembles_no_thinking_block() {
     assert_eq!(message.usage.input, 244_064);
 }
 
-/// THE HEALTHY ENVELOPE: the reasoning arrives in `delta.reasoning_content`, the answer in
-/// `delta.content`, and the assembled message carries the thinking block whose signature is the
-/// field name (the wire shape the session rows' `thinkingSignature: "reasoning_content"` records),
-/// followed by the text block. Thinking events fire.
 #[tokio::test]
 async fn reasoning_content_deltas_assemble_the_thinking_block_with_the_field_signature() {
     let thinking_a = "The operator asks: why do we need the nightly cron again?";
@@ -173,7 +154,6 @@ async fn reasoning_content_deltas_assemble_the_thinking_block_with_the_field_sig
         }),
     ]);
     let (events, message) = stream_events(glm_fast_model(), body).await;
-    // The thinking block carries the field name as its signature.
     let [AssistantContent::Thinking(thinking), AssistantContent::Text(text)] = &message.content[..]
     else {
         panic!(
@@ -187,7 +167,6 @@ async fn reasoning_content_deltas_assemble_the_thinking_block_with_the_field_sig
         Some("reasoning_content")
     );
     assert_eq!(text.text, answer);
-    // The thinking events announce the channel.
     let thinking_deltas: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
@@ -205,7 +184,6 @@ async fn reasoning_content_deltas_assemble_the_thinking_block_with_the_field_sig
     assert_eq!(message.stop_reason, StopReason::Stop);
 }
 
-/// Reasoning and reply starting in the same chunk assemble thinking first, then text.
 #[tokio::test]
 async fn reasoning_and_content_starting_in_one_chunk_assemble_thinking_then_text() {
     let body = sse_body(&[

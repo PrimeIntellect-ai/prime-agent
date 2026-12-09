@@ -1,13 +1,8 @@
-//! The transcript layout cache and per-frame composition. The
-//! render-loop cost model lives here (`layout_pass`,
-//! `transcript_window`).
-
 use super::AgentView;
 use crate::chat::{render_loader, ChatEntry};
 use crate::chrome::render_splash;
 use crate::Line;
 
-/// Inputs shared by local entry caches and cross-view handoffs.
 pub(super) type LayoutOptions = (crate::theme::Theme, String, bool, bool, Option<url::Url>);
 
 #[cfg(test)]
@@ -20,50 +15,33 @@ thread_local! {
 #[path = "layout_tests.rs"]
 mod tests;
 
-/// One chat entry's cached layout: its rendered rows plus the spacing
-/// decision they were laid out under.
 #[derive(Debug, Clone)]
 pub(super) struct EntryLayout {
-    /// The spacing decision the rows render under.
     pub(super) spacing: bool,
     pub(super) rows: std::sync::Arc<RowPack>,
 }
 
-/// One packed row's start: its content blob offset and first span
-/// record.
 #[derive(Debug, Clone, Copy)]
 struct RowStart {
     offset: u32,
     first: u32,
 }
 
-/// One span's packed record: content length plus style id. The blob offset is not stored — spans
-/// read as running lengths from the row's [`RowStart::offset`].
 #[derive(Debug, Clone, Copy)]
 struct PackedSpan {
     len: u32,
     style: u32,
 }
 
-/// Packed row storage for one cached layout: the entry's rendered rows as a single content blob
-/// plus dense per-span records, expanded byte-exactly on demand — the cache keeps every visited
-/// entry's rows for the process lifetime, so rows store packed.
 #[derive(Debug, Clone)]
 pub(super) struct RowPack {
-    /// Row i's spans are `spans[starts[i].first..starts[i + 1].first]`,
-    /// reading content from `starts[i].offset`; the final element is the
-    /// sentinel end.
     starts: Vec<RowStart>,
     spans: Vec<PackedSpan>,
     blob: String,
-    /// The pack's distinct styles (`style` ids index this table).
     styles: Vec<ratatui::style::Style>,
 }
 
 impl RowPack {
-    /// Pack freshly rendered rows (byte-exact), or `None` when the rows
-    /// cannot be represented as `u32` offsets — oversized entries stay
-    /// uncached.
     pub(super) fn pack(rows: &[Line]) -> Option<Self> {
         let span_count: usize = rows.iter().map(Line::len).sum();
         let content_bytes: usize = rows
@@ -84,8 +62,6 @@ impl RowPack {
                 first: spans.len() as u32,
             });
             for span in line {
-                // The style dedup scan is bounded by the renderer
-                // palette, not the span count.
                 let style = if let Some(id) = styles.iter().position(|style| *style == span.style) {
                     id
                 } else {
@@ -115,8 +91,6 @@ impl RowPack {
         self.starts.len().saturating_sub(1)
     }
 
-    /// Rebuild rows `[from, to)` byte-exact to the rows that were
-    /// packed.
     pub(super) fn range(&self, from: usize, to: usize) -> Vec<Line> {
         let rows = self.len();
         let from = from.min(rows);
@@ -142,8 +116,6 @@ impl RowPack {
     }
 }
 
-/// One entry's readable rows: a cacheable entry's packed storage or a
-/// transient entry's freshly rendered rows (never stored).
 #[derive(Debug, Clone)]
 pub(super) enum EntryRows {
     Packed(std::sync::Arc<RowPack>),
@@ -158,13 +130,10 @@ impl EntryRows {
         }
     }
 
-    /// Whether the section holds no rows (the shows-tail peek skips
-    /// empty trailing sections).
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Rows `[from, to)` in the expanded `Vec<Line>` form.
     pub(super) fn range(&self, from: usize, to: usize) -> Vec<Line> {
         match self {
             EntryRows::Packed(pack) => pack.range(from, to),
@@ -177,18 +146,14 @@ impl EntryRows {
     }
 }
 
-/// Exact transcript geometry plus the small splash/status surfaces. Entry
-/// rows are constructed only when `transcript_window` visits them.
 pub(crate) struct TranscriptLayout {
     pub(super) splash: Vec<Line>,
-    /// Absolute row starts, including the end sentinel.
     offsets: Vec<usize>,
     pub(super) tail: Vec<Line>,
     pub(super) total: usize,
 }
 
 impl TranscriptLayout {
-    /// The absolute first row of chat entry `index` (the end sentinel past the last entry).
     pub(super) fn entry_start(&self, index: usize) -> usize {
         self.offsets[index.min(self.offsets.len() - 1)]
     }
@@ -206,9 +171,6 @@ impl TranscriptLayout {
 }
 
 impl AgentView {
-    /// Whether one chat entry's rows are stable: content that later frames cannot change (an
-    /// assistant settles with its stream; a tool card with a final result, except a still-running
-    /// background shell). Everything else rides the cache key.
     pub(super) fn entry_cacheable(entry: &ChatEntry) -> bool {
         match entry {
             ChatEntry::Status { .. }
@@ -216,8 +178,6 @@ impl AgentView {
             | ChatEntry::SlashCommand { .. }
             | ChatEntry::CompactionSummary { .. }
             | ChatEntry::SkillInvocation(_)
-            // Spacing-driven rows lean on the scan over PRECEDING entries; a preceding mutation
-            // propagates through `mark_entry_stale`.
             | ChatEntry::AgentMessage(_)
             | ChatEntry::ShellCompletion(_)
             | ChatEntry::InjectedPrompt(_)
@@ -230,13 +190,10 @@ impl AgentView {
                     crate::tool_card::PanelStatus::Queued | crate::tool_card::PanelStatus::Running
                 ) && !crate::tool_card::ipython::background_shell_running(card)
             }
-            // A running bash card animates; a settled one caches.
             ChatEntry::BashExecution(card) => !card.running,
         }
     }
 
-    /// The spacing decision [`Self::render_entry`] lays this entry's rows out under: leading-blank
-    /// flags for spacer-driven rows, or the preceded-by-tool flag for assistant bodies.
     pub(super) fn entry_spacing(
         &self,
         index: usize,
@@ -245,8 +202,6 @@ impl AgentView {
         preceded_by_tool_activity: bool,
     ) -> bool {
         match entry {
-            // TS `addMessageToChat`: a user submission leads with `Spacer(1)` unless the chat is
-            // empty.
             ChatEntry::User { .. } => {
                 let follows_skill_card = index > 0
                     && matches!(
@@ -261,8 +216,6 @@ impl AgentView {
             ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_) => {
                 self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
             }
-            // The bash card's own mount rule (TS `Spacer(1)` unless the
-            // chat's last child is an agent message).
             ChatEntry::BashExecution(card) => !card.suppress_leading_space,
             ChatEntry::Assistant(_) => preceded_by_tool_activity,
             ChatEntry::Status { .. }
@@ -272,8 +225,6 @@ impl AgentView {
         }
     }
 
-    /// The rows above the first entry: the splash, or, once a transcript suppressed it, the
-    /// marker of an older history page on its way (styled like the gap row's status row).
     pub(super) fn top_section_rows(&self, width: usize) -> Vec<Line> {
         if !self.splash_suppressed {
             return render_splash(&self.chrome, &self.theme, width);
@@ -288,7 +239,6 @@ impl AgentView {
         Vec::new()
     }
 
-    /// Measure entries through shared count-only render geometry.
     pub(crate) fn layout_pass(&mut self, width: usize) -> TranscriptLayout {
         self.sparse_enabled = false;
         self.prepare_layout(width);
@@ -362,11 +312,7 @@ impl AgentView {
 
     pub(super) fn render_transcript_tail(&self, width: usize) -> Vec<Line> {
         let mut tail: Vec<Line> = Vec::new();
-        // In-flight bash output renders ABOVE the execution indicator and
-        // flushes into the transcript when the turn settles.
         if !self.pending_bash.is_empty() {
-            // TS `keyText("tui.select.cancel")`: every key of the
-            // binding joins the hint ("Esc/Ctrl+C").
             let cancel_hint = self.editor.keybindings().key_text("tui.select.cancel");
             for card in &self.pending_bash {
                 tail.push(Vec::new());
@@ -380,8 +326,6 @@ impl AgentView {
                 ));
             }
         }
-        // The retry loader owns the status area, a compaction run next;
-        // the working loader renders only when neither is active.
         if let Some(retry) = &self.retry {
             tail.extend(crate::chat::render_retry(
                 retry,
@@ -405,8 +349,6 @@ impl AgentView {
                 &self.theme,
                 width,
             ));
-            // The live streamed-summary block (the operator's "stream the compacted summary"
-            // feature): the expanded view renders it under the loader row.
             tail.extend(crate::compaction_row::render_compaction_stream(
                 compaction,
                 self.detail.tool_output_expanded(),
@@ -416,8 +358,6 @@ impl AgentView {
         } else if let Some(working) = &self.working {
             tail.extend(render_loader(working, self.pulse_frame, &self.theme, width));
         }
-        // The side-question pane hugs the transcript tail, not the dock, so the frame's slack
-        // lands between the pane and the editor (TS mounts it behind a `Spacer(1)`).
         if let Some(pane) = &self.side_pane {
             tail.push(Vec::new());
             tail.extend(pane.render(
@@ -431,8 +371,6 @@ impl AgentView {
         tail
     }
 
-    /// Materialize only rows intersecting `[start, start + height)`;
-    /// `usize::MAX` requests the whole transcript (inline).
     pub(crate) fn transcript_window(
         &mut self,
         layout: &TranscriptLayout,
@@ -454,8 +392,6 @@ impl AgentView {
             let source = self.sparse_entry_rows(index, self.layout_width);
             let from = rows.len();
             Self::slice_entry_rows(&source, &mut rows, offset, start, end);
-            // The entry's visible span feeds the click surface's window
-            // map — bounded by the rows on screen.
             if from < rows.len() {
                 let edit_diff_rows = self.entry_edit_diff_rows(index);
                 self.click.record_window_section(
@@ -481,8 +417,6 @@ impl AgentView {
         rows
     }
 
-    /// Append the source rows inside `[start, end)` (absolute positions
-    /// from `offset`); return the offset after the section.
     fn slice_rows(
         source: &[Line],
         out: &mut Vec<Line>,
@@ -498,8 +432,6 @@ impl AgentView {
         offset + source.len()
     }
 
-    /// [`Self::slice_rows`] for one entry's rows: only the intersecting
-    /// range is expanded.
     fn slice_entry_rows(
         source: &EntryRows,
         out: &mut Vec<Line>,
@@ -514,21 +446,15 @@ impl AgentView {
         }
         offset + source.len()
     }
-    /// The cross-view layout handoff's seed (see `view::handoff`): a matching handoff places its
-    /// packs into the layout cache; a mismatch drops the packs.
     fn seed_pending_handoff(&mut self) {
         let Some(handoff) = self.pending_handoff.take() else {
             return;
         };
         let (width, options) = match self.layout_options.as_ref() {
-            // The branch above left the layout state equal to this
-            // draw's shape, so the packs validate against it.
             Some(options) => (self.layout_width, options),
             None => return,
         };
         if handoff.shape.0 != width || &handoff.shape.1 != options {
-            // A shape-mismatched handoff drops its packs: the
-            // served-path observable must NOT count it.
             return;
         }
         let mut seeded = 0usize;

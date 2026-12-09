@@ -1,19 +1,11 @@
-//! End-to-end RLM child machinery against the real `pa-daemon` supervisor: child sessions
-//! spawn through the supervisor link, run in their own worker processes, appear in the
-//! supervisor roster, settle with an answer, and die on delete (`rlm.spawn`/
-//! `list_subagents`/`collect`/`delete_subagent`/`create_session`).
-// Stack-resident futures by design; boxing for a lint tick is a perf regression.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; narrowing casts sit at bounded OS/protocol boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -52,7 +44,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -64,16 +55,10 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers into later
-        // test binaries: the supervisor-lost exit runs here.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
         )
-        // The harness session dir must not leak: the supervisor keys its
-        // spawn ledger and default sessions by `PRIME_AGENT_SESSION_DIR`,
-        // so an inherited override parts the ledger from the files these
-        // tests read.
         .env_remove(pa_daemon::paths::SESSION_DIR_ENV)
         .spawn()
         .expect("spawn pa-daemon supervisor");
@@ -84,7 +69,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     }
 }
 
-/// Minimal JSONL supervisor client (list / kill / `get_last_assistant_text`).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -128,8 +112,6 @@ impl Client {
         self.read_line_with_budget(Duration::from_secs(15))
     }
 
-    /// `read_line` with a caller-chosen budget: a raw `create` that launches a worker answers
-    /// after the worker's connect budget (up to 30s, past the shared 15s line budget).
     fn read_line_with_budget(&mut self, budget: Duration) -> Value {
         let mut line = String::new();
         let deadline = Instant::now() + budget;
@@ -163,8 +145,6 @@ impl Client {
         }
     }
 
-    /// `read_response` with a worker-boot budget (the raw-create path's reader): every
-    /// line waits on the remaining wall budget, covering the host's `CREATE_TIMEOUT_MS`.
     fn read_response_slow(&mut self, id: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
@@ -178,7 +158,6 @@ impl Client {
     }
 }
 
-/// One scripted-response script file (the child worker's scripted engine).
 fn write_script(dir: &Path, answer: &str) -> PathBuf {
     let script = dir.join("script.json");
     std::fs::write(
@@ -211,7 +190,6 @@ fn spawn_kickoff_count(session_file: &Path, child_id: &str) -> usize {
         .count()
 }
 
-/// Children registry bound to the running supervisor, with a parent identity rooted at `agent_dir`.
 fn children(socket: &Path, agent_dir: &Path, script: &Path, depth: u32) -> SupervisorChildSessions {
     let sessions = SupervisorChildSessions::new(
         Arc::new(SupervisorLink::new(socket.to_path_buf())),
@@ -219,14 +197,13 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path, depth: u32) -> Super
         "parent-active-id".to_string(),
         std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
             agent_dir.to_path_buf(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
     sessions.set_identity(ParentIdentity {
         rlm_depth: depth,
         rlm_max_depth: 2,
-        // Off-catalog on purpose: scripted children do not resolve models.
         model: Some("scripted/faux-1".to_string()),
         cwd: Some(agent_dir.to_string_lossy().to_string()),
         session_id: Some("parent-session-uuid".to_string()),
@@ -239,7 +216,6 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path, depth: u32) -> Super
     sessions
 }
 
-/// Poll a sync probe (JSONL supervisor client) until it yields a value.
 fn wait_until<T>(deadline: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + deadline;
     loop {
@@ -264,8 +240,6 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
     }
 }
 
-/// A child spawned with a relative `cwd` runs in that directory and loads only
-/// its project context; a missing directory refuses the spawn.
 #[tokio::test]
 async fn rlm_spawn_cwd_starts_the_child_in_that_directory() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -282,8 +256,6 @@ async fn rlm_spawn_cwd_starts_the_child_in_that_directory() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, _) = Client::connect(&socket);
-    // The faux engine (and its faux model) runs the real agent engine, so the
-    // child builds its system prompt.
     let script = dir.path().join("faux.json");
     std::fs::write(
         &script,
@@ -348,8 +320,6 @@ async fn rlm_spawn_cwd_starts_the_child_in_that_directory() {
     let _ = children.delete_subagent(handle.rlm_child_id).await;
 }
 
-/// Spawn a child through the supervisor, observe it in both rosters, collect its answer,
-/// then delete it (both rosters drop it).
 #[tokio::test]
 async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -362,25 +332,19 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     let script = write_script(dir.path(), "child answer");
     let children = children(&socket, &agent_dir, &script, 0);
 
-    // Spawn: one child worker session created through the supervisor.
     let handle = children
         .spawn(spawn_request("worker-a", "ship the lane"))
         .await
         .expect("spawn");
-    // The registry sits outside a live worker turn here: release the
-    // detached task prompt at the boundary the worker would signal.
     children.notify_turn_done();
     assert_eq!(handle.name, "worker-a");
     assert!(handle.rlm_child_id.starts_with("sub-"), "{handle:?}");
     assert_eq!(handle.model, "scripted/faux-1");
-    // TS child-session layout: the child persists inside its per-child
-    // directory under the parent's session-artifacts tree.
     let expected_dir = agent_dir
         .join("session-artifacts")
         .join("parent-session-uuid")
         .join(&handle.rlm_child_id);
     assert_eq!(handle.session_dir, expected_dir.to_string_lossy());
-    // Same layout, alongside the per-child display file the passive roster reads.
     let child_files: Vec<std::fs::DirEntry> = std::fs::read_dir(&expected_dir)
         .expect("child session dir")
         .filter_map(std::result::Result::ok)
@@ -406,8 +370,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         display["model"],
         json!({ "provider": "scripted", "modelId": "faux-1" })
     );
-    // The child session header records the recursion identity (TS parity:
-    // parentSession + rlmDepth).
     let header: Value = {
         let content =
             std::fs::read_to_string(child_files[0].path()).expect("read child session file");
@@ -420,7 +382,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     );
     assert_eq!(header["rlmDepth"], 1);
 
-    // The supervisor roster shows the child as a depth-1 subagent session.
     let roster_summary = wait_until(Duration::from_secs(10), || {
         client.send_command("l1", &json!({ "type": "list" }));
         let list = client.read_response("l1");
@@ -434,7 +395,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     assert_eq!(roster_summary["rlmDepth"], 1);
     assert_eq!(roster_summary["sessionName"], "worker-a");
 
-    // The parent roster settles with the child's answer preview.
     let entries = {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -460,11 +420,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     assert_eq!(entry.label.as_deref(), Some("ship the lane"));
     assert!(entry.session_dir.ends_with(&handle.rlm_child_id));
 
-    // The kickoff row (TS `spawnMessage`): the task prompt lands as the
-    // parent-attributed `agent_message` custom row — never a user row —
-    // carrying the promised `[task from parent]` label, the raw prompt as
-    // `details.message`, `details.id "spawn:<child id>"`, and the
-    // delivery's parent/child endpoints.
     let rows: Vec<Value> = std::fs::read_to_string(child_files[0].path())
         .expect("read child session file")
         .lines()
@@ -491,7 +446,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
             "fromRelationship": "parent",
         }),
     );
-    // The kickoff is the child's only prompt: no user row exists.
     assert!(
         rows.iter()
             .filter(|row| row.get("type").and_then(Value::as_str) == Some("message"))
@@ -499,7 +453,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         "the kickoff left a user row: {rows:?}"
     );
 
-    // Collect: settled snapshot of the child, and the selector errors.
     let results = children
         .collect(vec![handle.rlm_child_id.clone()], 5_000, false)
         .await
@@ -522,7 +475,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         "No direct RLM child matches \"ghost\" in the current parent session"
     );
 
-    // A live duplicate name is rejected with the TS conflict error.
     let duplicate = children
         .spawn(spawn_request("worker-a", "same name again"))
         .await
@@ -532,7 +484,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         "Agent name \"worker-a\" is unavailable: an agent of that name already exists at depth 1 under this parent"
     );
 
-    // Delete: the child dies and leaves both rosters.
     let deleted = children
         .delete_subagent(handle.rlm_child_id.clone())
         .await
@@ -550,17 +501,12 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
             .map(|_| ())
     });
 
-    // Retirement is idempotent (the M5 class): a re-delete of the deleted
-    // child's name answers from the tombstone with the row's status at its
-    // delete instead of the selector miss, so a repeated retire never
-    // reports the name slot as still held.
     let redeleted = children
         .delete_subagent("worker-a".to_string())
         .await
         .expect("the re-delete of a retired child is idempotent");
     assert_eq!(redeleted.outcome, Some("deleted"));
     assert_eq!(redeleted.subagent.rlm_child_id, handle.rlm_child_id);
-    // An unknown delete target keeps the TS selector miss.
     let gone = children
         .delete_subagent("ghost-worker".to_string())
         .await
@@ -570,8 +516,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         "No direct RLM subagent matches \"ghost-worker\" in the current parent session"
     );
 
-    // TS #2388 F4: a just-deleted target resolves immediately to the settled cancelled
-    // envelope its delete receipt promised (by child id or name), without the timeout budget.
     let cancelled = children
         .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
@@ -597,7 +541,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         cancelled_by_name[0].error.as_deref(),
         Some("Deleted by parent orchestrator")
     );
-    // An unknown selector keeps the TS miss.
     let missing = children
         .collect(vec!["ghost".to_string()], 0, false)
         .await
@@ -607,7 +550,6 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         "No direct RLM child matches \"ghost\" in the current parent session"
     );
 
-    // A reused name owns the selector again: the live respawn answers, never the tombstone.
     let replacement = children
         .spawn(spawn_request("worker-a", "second shard"))
         .await
@@ -646,16 +588,12 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
         model: Some("scripted/faux-1".to_string()),
         cwd: Some(agent_dir.to_string_lossy().to_string()),
         session_id: Some("parent-session-uuid".to_string()),
-        // The hosted ACP shape: the client owns the parent's lifetime, so
-        // the parent is in-memory and its session file is empty.
         session_file: Some(String::new()),
         thinking: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
 
-    // The spawn admits and the child runs: the roster shows the depth-1
-    // subagent session.
     let handle = children
         .spawn(spawn_request("worker-nofile", "ship the lane"))
         .await
@@ -674,7 +612,6 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
     assert_eq!(roster_summary["runtimeKind"], "subagent");
     assert_eq!(roster_summary["rlmDepth"], 1);
 
-    // The child settles with its answer and collects as done.
     let settled = {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -702,8 +639,6 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
     assert_eq!(collected[0].status, "done");
     assert!(collected[0].settled);
 
-    // The child's display entry still lands (the roster's hydration
-    // metadata survives without a ledger edge).
     let display: Value = serde_json::from_str(
         &std::fs::read_to_string(
             agent_dir
@@ -718,8 +653,6 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
     assert_eq!(display["childId"], handle.rlm_child_id);
     assert_eq!(display["sessionName"], "worker-nofile");
 
-    // The ledger records no spawn edge: a parent with no session file has
-    // no durable topology to append one to.
     let mut ledger_rows = String::new();
     if let Ok(entries) = std::fs::read_dir(agent_dir.join("rlm-ledger")) {
         for entry in entries.filter_map(std::result::Result::ok) {
@@ -732,9 +665,6 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
     );
 }
 
-/// A loopback `systemone` endpoint: every POST answers with the fixed
-/// left-choice envelope, so a decision request's one model call is a real
-/// HTTP round trip. Returns the endpoint's base URL.
 fn spawn_systemone_mock() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind systemone mock");
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -749,8 +679,6 @@ fn spawn_systemone_mock() -> String {
             let Ok(mut stream) = stream else { continue };
             let reply = reply.clone();
             std::thread::spawn(move || {
-                // Drain the request before answering so its body never
-                // outranks the reply in the socket buffer.
                 let mut reader = BufReader::new(match stream.try_clone() {
                     Ok(stream) => stream,
                     Err(_) => return,
@@ -779,24 +707,12 @@ fn spawn_systemone_mock() -> String {
     url
 }
 
-/// A decision child (`rlm.spawn kind="decision"`) spawns through the real
-/// supervisor on the settings decision model and runs the decision engine
-/// end to end: the spawn prompt settles as the engine's ready answer, one
-/// decision request answers through the loopback `systemone` endpoint, and
-/// the tagged `decision_api.decision` reply with its `seq` lands in the
-/// live parent's queue. The durable create command must ride the
-/// `decisionChild` flag to the worker's launch env — a dropped flag
-/// respawns the child as a regular agent session whose turn fails on the
-/// decision model.
 #[tokio::test]
 async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    // The settings gate, the registry recipe, and the stored login on the
-    // loopback `systemone` endpoint: one decision request makes one real
-    // model call.
     let systemone = spawn_systemone_mock();
     std::fs::write(
         agent_dir.join("settings.json"),
@@ -822,9 +738,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
-    // A live parent session: the decision child's tagged replies ride the
-    // follow-up lane into its queue, the row a busy parent reads at its
-    // next wake.
     let parent = children(
         &socket,
         &agent_dir,
@@ -840,10 +753,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
     })
     .await
     .expect("create the parent session");
-    // The children registry without a child script: the decision child is
-    // an engine choice, never a scripted child. Its parent edge names the
-    // live session above, so the spawn's ledger edge and the child's
-    // summary address a real worker.
     let children = {
         let sessions = SupervisorChildSessions::new(
             Arc::new(SupervisorLink::new(socket.clone())),
@@ -851,7 +760,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
             parent.active_session_id.clone(),
             std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
                 agent_dir.clone(),
-                /*telemetry_disabled*/ true,
+                true,
             )),
             String::new(),
         );
@@ -883,11 +792,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         .await
         .expect("spawn the decision child");
     children.notify_turn_done();
-    // The spawn seam resolves the settings decision model, not the parent's.
     assert_eq!(handle.model, "decision-fixture/clef", "{handle:?}");
-    // The child settles with the decision engine's protocol answer — the
-    // spawn prompt makes no model call — with its live active id for the
-    // request below.
     let (entries, child_active_id) = {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -908,7 +813,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
     };
     assert_eq!(entries.len(), 1, "one child in the roster");
     assert_eq!(entries[0].session_name, "system-1");
-    // The supervisor roster carries the same settled decision child.
     let roster_summary = wait_until(Duration::from_secs(10), || {
         client.send_command("l1", &json!({ "type": "list" }));
         let list = client.read_response("l1");
@@ -920,16 +824,10 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         })
     });
     assert_eq!(roster_summary["rlmDepth"], 1);
-    // The decision child keeps its subagent parent edge: the create arm
-    // extracts the runtime identity, so the child's summary (and every
-    // reply route off it) reaches the live parent above.
     assert_eq!(
         roster_summary["parentActiveSessionId"],
         parent.active_session_id.as_str()
     );
-    // The spawn admission recorded the durable ledger edge: recovery
-    // after parent replacement and the nonresident wake resolve the
-    // decision child through it.
     let ledger =
         pa_daemon::rlm_ledger::RlmSpawnLedger::new(&agent_dir, &agent_dir.join("sessions"), |_| {});
     let edge = ledger
@@ -938,8 +836,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         .into_iter()
         .find(|edge| edge.child_id == handle.rlm_child_id)
         .expect("the decision child's ledger edge");
-    // The ledger records the parent file's canonical path: recovery
-    // resolves the edge through it after the parent worker is replaced.
     let parent_file = Path::new(&parent.session_file)
         .canonicalize()
         .expect("the parent session file exists");
@@ -971,10 +867,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         create["createCommand"]["runtimeMetadata"]["kind"], "subagent",
         "the decision flag never rides the runtime metadata"
     );
-    // The main path: one decision request (state plus one typed choice
-    // question) rides a plain prompt to the child; the answer returns to
-    // the parent as the tagged `decision_api.decision` reply carrying the
-    // request's seq.
     let decision_request = json!({
         "seq": 42,
         "state": { "observation": "the target moved left" },
@@ -996,11 +888,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         admitted["success"], true,
         "the decision request prompt failed: {admitted}"
     );
-    // The replies land in the parent's session file as the agent-message
-    // rows the parent reads at its next wake — the follow-up delivery the
-    // decision child's answers ride. The kickoff's ready answer is the
-    // first tagged reply: its null seq distinguishes it from the
-    // request's answer.
     let replies = wait_until(Duration::from_secs(20), || {
         let rows: Vec<Value> = std::fs::read_to_string(&parent.session_file)
             .expect("read the parent session file")
@@ -1027,11 +914,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
     assert_eq!(reply["seq"], json!(42), "the reply carries its seq");
     assert_eq!(reply["model"], "decision-fixture/clef", "{reply}");
     assert_eq!(reply["decision"]["choice"], "left", "{reply}");
-    // The spawn task settled ready long before this request answered, so
-    // its settle tail has run: the ledger display row still says
-    // `running`, because a decision child is a service — a completed
-    // display would stop the update roster from reviving a child meant
-    // to serve.
     let child_session_dir = entries[0].session_dir.clone();
     let display: Value = wait_until(Duration::from_secs(10), || {
         let file = Path::new(&child_session_dir).join("rlm-subagent.json");
@@ -1041,8 +923,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         display["status"], "running",
         "a decision child meant to serve never completes its ledger display: {display}"
     );
-    // The ready answer was the child's reply, so the spawn's settle
-    // watcher owes the parent no exit notice.
     let session_file = std::fs::read_to_string(&parent.session_file).unwrap_or_default();
     assert!(
         !session_file.contains("no-reply"),
@@ -1427,7 +1307,6 @@ async fn rlm_create_session_spawns_a_prompted_depth_zero_session() {
     assert!(Path::new(&handle.session_file).exists());
     assert_eq!(handle.model, "scripted/faux-1");
 
-    // A depth-0 resident session, not a subagent roster row.
     client.send_command("l1", &json!({ "type": "list" }));
     let list = client.read_response("l1");
     let sessions = list["data"]["sessions"].as_array().expect("sessions");
@@ -1440,7 +1319,6 @@ async fn rlm_create_session_spawns_a_prompted_depth_zero_session() {
         "create_session children are not subagents"
     );
 
-    // The session was prompted: its worker answered.
     let active_id = handle.active_session_id.clone();
     let answer = wait_until(Duration::from_secs(10), || {
         client.send_command(
@@ -1455,7 +1333,6 @@ async fn rlm_create_session_spawns_a_prompted_depth_zero_session() {
     });
     assert_eq!(answer, "root session answer");
 
-    // Killing the session removes it from the supervisor roster.
     client.send_command(
         "k1",
         &json!({ "type": "kill", "activeSessionId": active_id }),
@@ -1480,7 +1357,6 @@ async fn rlm_recursion_bound_is_enforced() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let script = write_script(dir.path(), "unreachable");
-    // A depth-2 parent (the default bound): spawns are refused.
     let children = children(&socket, &agent_dir, &script, 2);
     let error = children
         .spawn(spawn_request("too-deep", "nope"))
@@ -1506,9 +1382,6 @@ async fn rlm_recursion_bound_is_enforced() {
     );
 }
 
-/// TS #2396's daemon-wide half: the supervisor holds a subagent spawn's name under a
-/// reservation for the whole fresh-launch admission; once the winner is gone, the name
-/// admits again.
 #[tokio::test]
 async fn parallel_same_name_subagent_creates_admit_exactly_one() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1521,7 +1394,6 @@ async fn parallel_same_name_subagent_creates_admit_exactly_one() {
     let parent_file = agent_dir.join("parent.jsonl");
     let parent_file = parent_file.to_string_lossy().to_string();
 
-    // The raw create a worker's `rlm.spawn` routes: a scripted subagent with the reserved name.
     let subagent_create = |child_id: &str| {
         let session_dir = agent_dir
             .join("session-artifacts")
@@ -1555,8 +1427,6 @@ async fn parallel_same_name_subagent_creates_admit_exactly_one() {
         })
     };
 
-    // Four parallel same-name creates of the same parent scope: responses arrive out of order
-    // (the losers fail in milliseconds) - drain until every id is answered.
     let ids = ["c1", "c2", "c3", "c4"];
     for id in ids {
         client.send_command(id, &subagent_create(&format!("sub-{id}")));

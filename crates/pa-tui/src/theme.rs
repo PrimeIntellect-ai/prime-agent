@@ -1,7 +1,3 @@
-//! The `prime`, `dark`, and `light` built-in palettes with the TS JSON
-//! themes' variable/color layout; colors resolve to truecolor or 256-color
-//! ANSI depending on `COLORTERM`/`TERM`.
-
 use anyhow::{Context, Result};
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
@@ -153,8 +149,6 @@ pub struct ThemeJson {
     colors: BTreeMap<String, serde_json::Value>,
 }
 
-/// Resolve one var reference: an unknown name stays as-is, so the slot
-/// drops at hex parsing.
 fn resolve_var_ref<'a>(value: &'a str, vars: &'a BTreeMap<String, String>) -> &'a str {
     if value.is_empty() || value.starts_with('#') {
         return value;
@@ -162,7 +156,6 @@ fn resolve_var_ref<'a>(value: &'a str, vars: &'a BTreeMap<String, String>) -> &'
     vars.get(value).map_or(value, String::as_str)
 }
 
-/// Resolve a color value: hex string, var reference, or "" (default).
 fn resolve_color(value: &serde_json::Value, vars: &BTreeMap<String, String>) -> Option<Color> {
     let Some(s) = value.as_str() else {
         return value
@@ -176,8 +169,6 @@ fn resolve_color(value: &serde_json::Value, vars: &BTreeMap<String, String>) -> 
     hex_to_color(s)
 }
 
-/// The theme record's `background` (the onboarding wash canvas): only
-/// the 6-hex shape parses after var resolution.
 fn parse_theme_background(
     value: &serde_json::Value,
     vars: &BTreeMap<String, String>,
@@ -212,8 +203,6 @@ fn hex_to_color(s: &str) -> Option<Color> {
     Some(Color::Rgb(r, g, b))
 }
 
-/// Quantize RGB to the xterm 256-color palette; gray wins only for
-/// near-neutral colors.
 #[must_use]
 pub fn rgb_to_256(rgb: (u8, u8, u8)) -> u8 {
     const CUBE_VALUES: [u8; 6] = [0, 95, 135, 175, 215, 255];
@@ -279,9 +268,6 @@ pub enum ColorMode {
     Color256,
 }
 
-/// Truecolor unless the terminal is truly limited. tmux reports
-/// `screen*` but forwards 24-bit color, so it stays truecolor; only
-/// genuine GNU screen (no `$TMUX`) falls back to the 256-color cube.
 #[must_use]
 pub fn detect_color_mode() -> ColorMode {
     let colorterm = std::env::var("COLORTERM").unwrap_or_default();
@@ -314,12 +300,8 @@ fn to_terminal_color(color: Color, mode: ColorMode) -> Color {
     }
 }
 
-/// How far a selection wash must stand off its surface (TS
-/// `SELECTION_MIN_LUMINANCE_DELTA`): the operator's 2026-09-26 directive
-/// — a wash within a few luminance points reads as no selection at all.
 pub(crate) const SELECTION_MIN_LUMINANCE_DELTA: f64 = 28.0;
 
-/// The contrast lift's blend cap.
 const SELECTION_MAX_BLEND_ALPHA: f32 = 0.5;
 
 const SELECTION_BLEND_STEP: f32 = 0.05;
@@ -328,8 +310,6 @@ fn luminance(rgb: (u16, u16, u16)) -> f64 {
     0.299 * f64::from(rgb.0) + 0.587 * f64::from(rgb.1) + 0.114 * f64::from(rgb.2)
 }
 
-/// The xterm-256 palette slot's RGB: the 6x6x6 cube and the gray ramp;
-/// base ANSI slots (0-15) are terminal-defined.
 fn indexed_to_rgb(index: u8) -> Option<(u16, u16, u16)> {
     const CUBE_VALUES: [u16; 6] = [0, 95, 135, 175, 215, 255];
     match index {
@@ -351,8 +331,6 @@ fn indexed_to_rgb(index: u8) -> Option<(u16, u16, u16)> {
     }
 }
 
-/// The luminance of what actually renders: a 256-color terminal paints the
-/// palette slot, not the configured RGB; base ANSI slots stay unknown.
 pub(crate) fn quantized_luminance(color: Color) -> Option<f64> {
     match color {
         Color::Rgb(r, g, b) => Some(luminance((u16::from(r), u16::from(g), u16::from(b)))),
@@ -361,15 +339,12 @@ pub(crate) fn quantized_luminance(color: Color) -> Option<f64> {
     }
 }
 
-/// The active theme: resolved styles per color slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
     pub name: String,
     fg: BTreeMap<&'static str, Style>,
     bg: BTreeMap<&'static str, Style>,
     bg_colors: BTreeMap<&'static str, Color>,
-    /// The theme record's parseable `background` key, raw RGB: blends
-    /// that use it mix against the true colour, not this.
     background: Option<(u8, u8, u8)>,
     pub mode: ColorMode,
 }
@@ -384,7 +359,6 @@ impl Theme {
                 continue;
             };
             let color = to_terminal_color(resolved, mode);
-            // Background slots end with "Bg" (camel case); the rest are foreground.
             if name.ends_with("Bg") {
                 let key = bg_name_lookup(name);
                 if let Some(key) = key {
@@ -400,8 +374,6 @@ impl Theme {
             fg,
             bg,
             bg_colors,
-            // `background` is not a fg/bg slot; the wash reads it as its
-            // canvas.
             background: json
                 .colors
                 .get("background")
@@ -431,8 +403,6 @@ impl Theme {
         self.bg_colors.get(color.name()).copied()
     }
 
-    /// The theme record's parseable `background` (strict 6-hex after var
-    /// resolution), raw RGB; `None` when the theme carries no such value.
     pub(crate) fn background_rgb(&self) -> Option<(u8, u8, u8)> {
         self.background
     }
@@ -465,7 +435,6 @@ impl Theme {
         span_with(span, Modifier::CROSSED_OUT)
     }
 
-    /// Background-paint helper: apply a bg style to whole line content.
     #[must_use]
     pub fn bg_paint(&self, color: ThemeBg, line: crate::Line) -> crate::Line {
         let style = self.bg_style(color);
@@ -477,28 +446,17 @@ impl Theme {
             .collect()
     }
 
-    /// Editor surface background (userMessageBg).
     #[must_use]
     pub fn editor_background(&self) -> Option<Style> {
         Some(self.bg_style(ThemeBg::UserMessageBg))
     }
 
-    /// Filled effort squares (TS `getEffortSquareColor`): a pastel softer
-    /// than the accent; TS lightens it on light terminals, which the
-    /// Rust theme does not detect.
     #[must_use]
     pub fn effort_square_style(&self) -> Style {
         const EFFORT_SQUARE_DARK_COLOR: Color = Color::Rgb(0xa7, 0x8b, 0xfa);
         Style::default().fg(to_terminal_color(EFFORT_SQUARE_DARK_COLOR, self.mode))
     }
 
-    /// Row-selection highlight (TS `getSoftSelectionBackgroundColor`):
-    /// the selection blended halfway toward the editor surface; non-RGB
-    /// palettes keep the plain selection. When the blend cannot clear
-    /// [`SELECTION_MIN_LUMINANCE_DELTA`], the wash steps toward the
-    /// contrast endpoint until it does (the operator's 2026-09-26
-    /// directive: the selection must be unmistakable; anchored to the
-    /// editor surface — the TUI cannot query the terminal background).
     #[must_use]
     pub fn soft_selection_style(&self) -> Style {
         let blend = |top: (u16, u16, u16), bottom: (u16, u16, u16), alpha: f32| {
@@ -529,7 +487,6 @@ impl Theme {
             editor_surface.2 as u8,
         );
         let surface_ansi = to_terminal_color(surface_color, self.mode);
-        // The ladder aims from what actually renders.
         let selection_render_luminance = quantized_luminance(to_terminal_color(
             Color::Rgb(selection.0 as u8, selection.1 as u8, selection.2 as u8),
             self.mode,
@@ -537,26 +494,18 @@ impl Theme {
         .unwrap_or(luminance(selection));
         let surface_render_luminance =
             quantized_luminance(surface_ansi).unwrap_or(luminance(editor_surface));
-        // A candidate the palette maps to an unknown slot never blocks:
-        // showing the wash beats refusing to compute.
         let reads = |candidate: Color| {
             quantized_luminance(candidate).is_none_or(|candidate_luminance| {
                 (candidate_luminance - surface_render_luminance).abs()
                     >= SELECTION_MIN_LUMINANCE_DELTA
             })
         };
-        // Half contrast by default; strengthen the blend only when the
-        // quantized wash still separates from the editor surface AND reads.
         for alpha in [0.5, 0.75, 1.0] {
             let adjusted = to_terminal_color(blend(selection, editor_surface, alpha), self.mode);
             if adjusted != surface_ansi && reads(adjusted) {
                 return Style::default().bg(adjusted);
             }
         }
-        // The blend reads too close to the surface: step the wash toward
-        // the contrast endpoint — the selection's side first, the opposite
-        // one second — until a candidate clears the bar. A below-bar step
-        // replaces the selection only if it improved on its own delta.
         let delta = (selection_render_luminance - surface_render_luminance).abs();
         let endpoints = if selection_render_luminance >= surface_render_luminance {
             [(255u16, 255, 255), (0, 0, 0)]
@@ -573,7 +522,6 @@ impl Theme {
             let target = surface_render_luminance + spread.signum() * SELECTION_MIN_LUMINANCE_DELTA;
             let base_alpha = ((target - selection_render_luminance) / spread)
                 .clamp(0.0, f64::from(SELECTION_MAX_BLEND_ALPHA));
-            // A stronger blend may quantize to a palette slot that passes.
             let mut alphas = Vec::new();
             let mut alpha = base_alpha as f32;
             while alpha < SELECTION_MAX_BLEND_ALPHA {
@@ -603,17 +551,10 @@ impl Theme {
         }
         match best {
             Some(candidate) => Style::default().bg(candidate),
-            // Palette too coarse to reach the bar: the plain selection is
-            // the least surprising fallback.
             None => self.bg_style(ThemeBg::SelectedBg),
         }
     }
 
-    /// The ONE selected-row style every activity surface paints (the
-    /// operator's 2026-09-29 one-color ruling): the SAME band
-    /// [`Theme::hover_row_style`] paints for hover — the states
-    /// distinguish by cues, never by color. A theme whose band resolves
-    /// to nothing falls through to the onboarding wash.
     #[must_use]
     pub fn selection_row_style(&self) -> Style {
         let band = self
@@ -624,7 +565,6 @@ impl Theme {
         Style::default().bg(band)
     }
 
-    /// The `bg_paint` counterpart for [`Theme::selection_row_style`].
     #[must_use]
     pub fn selection_paint(&self, line: crate::Line) -> crate::Line {
         let style = self.selection_row_style();
@@ -636,19 +576,11 @@ impl Theme {
             .collect()
     }
 
-    /// The hover affordance band for clickable surfaces: the same soft
-    /// wash the menu panels' selected rows carry; the keyboard selection
-    /// paints this SAME band (the operator's 2026-09-29 one-color ruling).
     #[must_use]
     pub fn hover_row_style(&self) -> Style {
         self.soft_selection_style()
     }
 
-    /// Paint one hover band over the given column span of a composed
-    /// row: a straddling span splits, and cells that already carry a
-    /// background keep it (the hover never demotes the selection). The
-    /// split walks GRAPHEME CLUSTERS, so a combining mark keeps its
-    /// base and a wide glyph stays whole.
     pub fn paint_hover_band(&self, line: &mut crate::Line, cols: std::ops::Range<usize>) {
         use unicode_segmentation::UnicodeSegmentation;
         let band = self.hover_row_style();
@@ -767,15 +699,10 @@ fn bg_name_lookup(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The bundled theme files, shared with the session HTML exporter
-/// via [`pa_types::themes`].
 pub const PRIME_JSON: &str = pa_types::themes::PRIME_THEME_JSON;
 pub const DARK_JSON: &str = pa_types::themes::DARK_THEME_JSON;
 pub const LIGHT_JSON: &str = pa_types::themes::LIGHT_THEME_JSON;
 
-/// Resolve a bundled theme JSON by name, falling back to the prime
-/// theme when the name is unknown.
-///
 /// # Panics
 ///
 /// Panics only if the bundled `prime` theme JSON fails to parse.
@@ -786,8 +713,6 @@ pub fn builtin_theme_json(name: &str) -> ThemeJson {
         .unwrap_or_else(|_| serde_json::from_str(PRIME_JSON).expect("prime.json is valid"))
 }
 
-/// Load a theme from a JSON file path.
-///
 /// # Errors
 ///
 /// Returns `Err` when the file cannot be read or its JSON cannot be parsed.
@@ -799,8 +724,6 @@ pub fn load_theme_from_path(path: &std::path::Path, mode: ColorMode) -> Result<T
     Ok(Theme::from_json(&json, mode))
 }
 
-/// Resolved custom TUI theme paths (files or directories) ordered
-/// highest-to-lowest precedence (first match wins on duplicate theme names).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThemeLoadContext {
     pub paths: Vec<std::path::PathBuf>,
@@ -813,8 +736,6 @@ impl ThemeLoadContext {
     }
 }
 
-/// Resolved theme plus an optional user-facing warning when a configured theme
-/// was missing or invalid and fell back to `prime`.
 #[derive(Debug, Clone)]
 pub struct LoadedTheme {
     pub theme: Theme,
@@ -822,8 +743,6 @@ pub struct LoadedTheme {
 }
 
 impl LoadedTheme {
-    /// The synchronous `prime` placeholder painted while a custom theme's
-    /// background resolution runs.
     #[must_use]
     pub fn prime_fallback(mode: ColorMode) -> Self {
         Self {
@@ -833,19 +752,12 @@ impl LoadedTheme {
     }
 }
 
-/// True when loading `name` needs the theme context's custom paths: built-ins
-/// and the empty fallback load without any I/O, so they never reach a package
-/// resolve.
 #[must_use]
 pub fn theme_name_needs_context(name: &str) -> bool {
     let trimmed = name.trim();
     !trimmed.is_empty() && !pa_types::themes::BUILTIN_THEME_NAMES.contains(&trimmed)
 }
 
-/// The selectable name of a discovered theme file: its stem, matching the TS
-/// loader (`loadThemeJson` resolves `<customThemesDir>/<name>.json`), so
-/// copying `dark.json` to `themes/mytheme.json` and setting
-/// `"theme": "mytheme"` works. The JSON `name` field is display-only.
 fn theme_name_from_file(path: &std::path::Path) -> Option<String> {
     path.file_stem()
         .and_then(std::ffi::OsStr::to_str)
@@ -887,8 +799,6 @@ fn collect_theme_files(
     }
 }
 
-/// Discover custom theme JSON files from `ctx.paths` (highest-precedence first;
-/// first match wins on duplicate names, matching `PackageManager::resolve()`).
 #[must_use]
 fn discover_custom_themes(
     ctx: &ThemeLoadContext,
@@ -900,7 +810,6 @@ fn discover_custom_themes(
     found
 }
 
-/// All selectable theme names: built-ins followed by discovered custom themes.
 #[must_use]
 pub fn available_theme_names(ctx: &ThemeLoadContext) -> Vec<String> {
     let mut names: Vec<String> = pa_types::themes::BUILTIN_THEME_NAMES
@@ -915,8 +824,6 @@ pub fn available_theme_names(ctx: &ThemeLoadContext) -> Vec<String> {
     names
 }
 
-/// Resolve `name` against built-in themes and discovered custom themes.
-/// Unknown or unreadable theme names fall back to `"prime"` with a warning.
 #[must_use]
 pub fn load_theme_with_context(name: &str, mode: ColorMode, ctx: &ThemeLoadContext) -> LoadedTheme {
     let trimmed = name.trim();
@@ -1271,10 +1178,8 @@ mod tests {
         let proj_theme = proj_dir.join("proj.json");
         std::fs::write(&user_theme, make_theme("light2", "#112233")).unwrap();
         std::fs::write(&proj_theme, make_theme("proj", "#445566")).unwrap();
-        // The same stem as the user theme: the earlier path must win the key.
         std::fs::write(&cli_file, make_theme("light2", "#778899")).unwrap();
 
-        // 1. Default (empty) context resolves only built-ins.
         let empty = ThemeLoadContext::default();
         assert!(
             load_theme_with_context("light2", ColorMode::TrueColor, &empty)
@@ -1282,7 +1187,6 @@ mod tests {
                 .is_some()
         );
 
-        // 2. Discovered files & directories appear in available_theme_names and load cleanly.
         let ctx_resolved = ThemeLoadContext::from_paths(vec![proj_theme, user_dir]);
         let loaded = load_theme_with_context("light2", ColorMode::TrueColor, &ctx_resolved);
         assert!(loaded.warning.is_none());
@@ -1294,7 +1198,6 @@ mod tests {
         assert!(available.contains(&"light2".to_string()));
         assert!(available.contains(&"proj".to_string()));
 
-        // 3. Earlier (higher-precedence) path wins on duplicate names.
         let ctx_override = ThemeLoadContext::from_paths(vec![cli_file, user_theme]);
         let loaded_override =
             load_theme_with_context("light2", ColorMode::TrueColor, &ctx_override);
@@ -1312,10 +1215,6 @@ mod tests {
 
     #[test]
     fn discovered_themes_are_keyed_by_file_stem_like_ts() {
-        // The copy-a-built-in flow: `cp dark.json themes/mytheme.json` then
-        // `"theme": "mytheme"` works in TS (`loadThemeJson` resolves
-        // `<customThemesDir>/<name>.json`), so the key is the file stem, not
-        // the JSON `name` (here still "dark").
         let dir = tempfile::tempdir().unwrap();
         let themes_dir = dir.path().join("themes");
         std::fs::create_dir_all(&themes_dir).unwrap();
@@ -1337,8 +1236,6 @@ mod tests {
             "the stem-keyed file loads"
         );
 
-        // The file surfaces under its stem in `/settings` (the JSON `name`
-        // "dark" never hides the copy behind the built-in).
         let available = available_theme_names(&ctx);
         assert!(
             available.contains(&"mytheme".to_string()),

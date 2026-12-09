@@ -30,9 +30,6 @@ fn follow_up(text: &str) -> pa_ai::faux::FauxResponseStep {
     pa_ai::faux::FauxResponseStep::Message(faux_reply(text))
 }
 
-/// A held summarizer: the first `holds` responses block until released
-/// (each call signals its start, then waits for one release); the
-/// follow-ups answer immediately.
 struct HeldSummarizer {
     registration: pa_ai::faux::FauxProviderRegistration,
     started: tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -44,7 +41,6 @@ fn held_summarizer(holds: usize, follow_ups: Vec<pa_ai::faux::FauxResponseStep>)
     let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
-    // The registration must be unique so concurrent tests never share a queue.
     let api = format!("faux-held-{:?}", std::time::SystemTime::now());
     let registration =
         pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
@@ -79,8 +75,6 @@ fn held_summarizer(holds: usize, follow_ups: Vec<pa_ai::faux::FauxResponseStep>)
     }
 }
 
-/// A session with `turns` exchanges whose compaction cuts at
-/// `keep_recent_tokens` 12.
 async fn held_engine(persisted: bool, turns: usize) -> (Arc<AgentSession>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let mut manager = if persisted {
@@ -118,7 +112,6 @@ fn release(summarizer: &HeldSummarizer) {
         .expect("the summarizer released");
 }
 
-/// The session file's rows, parsed straight off disk.
 fn file_entries(path: &std::path::Path) -> Vec<FileEntry> {
     crate::session::parse_session_entries(&std::fs::read_to_string(path).expect("the file reads"))
 }
@@ -132,9 +125,6 @@ fn spawn_compact(
     tokio::spawn(async move { engine.compact(None, &model, None, None).await })
 }
 
-/// A mid-window write is durable in the session file right away, visible
-/// to `retained_entries()` reads (what `register_spawn` walks), and the
-/// committed context survives a file reopen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mid_summarize_writes_are_durable_now_and_ride_the_retained_tail() {
     let (engine, tmp) = held_engine(true, 3).await;
@@ -197,8 +187,6 @@ async fn mid_summarize_writes_are_durable_now_and_ride_the_retained_tail() {
     summarizer.registration.unregister();
 }
 
-/// A branch move mid-window is a structural conflict: the compaction
-/// retries from PREPARE and commits against the moved-to tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_move_mid_summarize_conflicts_and_commits_against_the_new_tree() {
     let (engine, _tmp) = held_engine(false, 6).await;
@@ -234,8 +222,6 @@ async fn a_branch_move_mid_summarize_conflicts_and_commits_against_the_new_tree(
         .rev()
         .find(|entry| matches!(entry, FileEntry::Compaction { .. }))
         .expect("the compaction row");
-    // The conflicted attempt's discarded call lands before the retry, which
-    // commits on top of it.
     let discarded = entries
         .iter()
         .find(|entry| entry.id() == compaction.parent_id())
@@ -254,12 +240,9 @@ async fn a_branch_move_mid_summarize_conflicts_and_commits_against_the_new_tree(
     summarizer.registration.unregister();
 }
 
-/// Overlapping compactions serialize: the second waits for the
-/// in-flight run instead of summarizing the same prefix again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_compaction_waits_for_the_in_flight_one() {
     let (engine, _tmp) = held_engine(false, 3).await;
-    // The follow-up response would let a racing second summarizer finish.
     let mut summarizer = held_summarizer(1, vec![follow_up("## Goal\nracing summary")]);
     let first = spawn_compact(&engine, &summarizer.model);
     wait_for_held_summarizer(&mut summarizer).await;
@@ -289,15 +272,11 @@ async fn a_second_compaction_waits_for_the_in_flight_one() {
     summarizer.registration.unregister();
 }
 
-/// A branch rebuild during every attempt: the compaction fails with the
-/// retry-cap error after three summarizer calls, never committing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repeated_branch_conflicts_fail_the_compaction_after_three_attempts() {
     let (engine, _tmp) = held_engine(false, 6).await;
     let mut summarizer = held_summarizer(3, Vec::new());
     let compact = spawn_compact(&engine, &summarizer.model);
-    // Two disjoint branch halves to alternate between: every rebuild is
-    // a structural conflict and every re-prepare stays compactable.
     let full = engine.entries().await;
     let trees = [
         full[..full.len() / 2].to_vec(),

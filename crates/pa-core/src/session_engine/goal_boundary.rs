@@ -23,10 +23,6 @@ pub fn custom_message_to_loop_row(
 }
 
 impl SessionEngine {
-    /// Seed the CLI `--goal` objective: a depth-0 caller on a seedable branch
-    /// starts the goal and queues its continuation as the next turn's row;
-    /// returns whether the seed landed.
-    ///
     /// # Errors
     ///
     /// Returns an error when validation fails or the continuation row cannot be created.
@@ -36,8 +32,6 @@ impl SessionEngine {
         token_budget: Option<u64>,
     ) -> anyhow::Result<bool> {
         let persistence = self.session.shared_persistence();
-        // The driver-first lock order the other arms use: one order
-        // across the boundary stays deadlock-free.
         let mut driver = self.goal_driver.lock().await;
         let mut session = persistence.lock().await;
         if !super::goal_driver::GoalDriver::is_branch_seedable(&session) {
@@ -51,9 +45,6 @@ impl SessionEngine {
         Ok(true)
     }
 
-    /// Account one settled assistant turn: non-error, non-aborted turns
-    /// spend the budget; a crossing moves the goal to `budget_limited`.
-    ///
     /// # Errors
     ///
     /// Returns the driver's error for the accounting (invalid usage or a
@@ -69,8 +60,6 @@ impl SessionEngine {
         driver.record_assistant_usage(&mut session, message_id, usage)
     }
 
-    /// The budget-limit wrap-up context: a `budget_limited` goal steers
-    /// the run with this message next; `None` outside that state.
     pub async fn goal_budget_limit_steer(&self) -> Option<CustomMessage> {
         let driver = self.goal_driver.lock().await;
         match driver.state().status {
@@ -85,8 +74,6 @@ impl SessionEngine {
         .ok()
     }
 
-    /// The latest settled assistant turn in its loop form: the natural mint
-    /// gates on it and the RLM settle site's delivery decides from it.
     pub async fn latest_settled_assistant(&self) -> Option<pa_agent::types::AssistantMessage> {
         self.session
             .last_assistant_message()
@@ -130,9 +117,6 @@ impl SessionEngine {
         decision
     }
 
-    /// A failed terminal assistant message fails an active goal: the error
-    /// text becomes the terminal reason; an abort keeps the goal.
-    ///
     /// # Errors
     ///
     /// Returns the driver's error when failing the goal cannot be

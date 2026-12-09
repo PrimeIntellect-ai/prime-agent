@@ -1,22 +1,9 @@
-//! Editor selection: the shift+arrow families, select-all, and the
-//! selection-consuming edits.
-//!
-//! SANCTIONED DIVERGENCE from TS (operator ask 2026-09-24): the TS editor
-//! has no selection model at all — its `tui.input.copy` arm returns
-//! without acting. The selection spans the anchor (`selection_anchor`)
-//! to the cursor; rendering highlights it (view.rs), edits delete it
-//! before inserting, and undo/redo carry it.
-
 use super::text_utils::{char_at, char_prefix, char_suffix};
 #[cfg(test)]
 use super::PasteDisposition;
 use super::{Editor, EditorEvent, LastAction};
 
 impl Editor {
-    /// A selection is active: the anchor plus cursor produce a non-empty
-    /// range after the hidden-prefix clamp. An anchor the clamp floors away
-    /// is a phantom the editor treats as no selection — every consumer gates
-    /// on this.
     #[must_use]
     pub fn has_selection(&self) -> bool {
         self.selection_anchor.is_some_and(|anchor| {
@@ -24,15 +11,10 @@ impl Editor {
         })
     }
 
-    /// Drop the selection, keeping the cursor (the plain motions and a
-    /// first Escape press land here).
     pub fn clear_selection(&mut self) {
         self.selection_anchor = None;
     }
 
-    /// The selection as a normalized (start, end) pair of (line, col)
-    /// positions, `None` when nothing is selected. Positions compare as
-    /// tuples, so `start` is always the earlier one.
     #[must_use]
     pub fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
         let anchor = self.selection_anchor?;
@@ -45,9 +27,6 @@ impl Editor {
         } else {
             (cursor, anchor)
         };
-        // The hidden bang prefix is never selectable: a cursor parked
-        // inside it (a backward jump lands on the raw `!` at column 0)
-        // floors the range's start at the protected column.
         let start = (start.0, start.1.max(self.line_start_col(start.0)));
         if start == end {
             return None;
@@ -55,7 +34,6 @@ impl Editor {
         Some((start, end))
     }
 
-    /// The selected text, lines joined with `\n`.
     #[must_use]
     pub fn selection_text(&self) -> Option<String> {
         let ((start_line, start_col), (end_line, end_col)) = self.selection_range()?;
@@ -75,19 +53,13 @@ impl Editor {
         Some(out)
     }
 
-    /// Extend the selection by running `motion`: the first extension
-    /// anchors at the cursor, later ones keep the anchor.
     fn extend_selection(&mut self, motion: fn(&mut Editor)) {
         if self.selection_anchor.is_none() {
-            // The anchor floors at the hidden bang prefix (the anchor is what remove_selection
-            // splices from).
             let col = self.cursor_col.max(self.line_start_col(self.cursor_line));
             self.selection_anchor = Some((self.cursor_line, col));
         }
         motion(self);
         if !self.has_selection() {
-            // The motion collapsed back onto the anchor: the selection is
-            // empty, so drop it (shift+left at the anchor round-trip).
             self.selection_anchor = None;
         }
     }
@@ -140,8 +112,6 @@ impl Editor {
         self.extend_selection(Editor::move_paragraph_forward);
     }
 
-    /// Select the whole text (macOS `Cmd+A` / editors' select-all): the
-    /// anchor past any hidden bang prefix, the cursor at the end.
     pub(crate) fn select_all(&mut self) {
         self.last_action = None;
         let anchor = (0, self.line_start_col(0));
@@ -150,16 +120,11 @@ impl Editor {
         self.selection_anchor = Some(anchor);
         self.cursor_line = last;
         self.set_cursor_col(col);
-        // A prompt with nothing selectable must not leave a zero-span anchor
-        // behind: the next select motion would keep extending from it instead of
-        // anchoring at the cursor.
         if !self.has_selection() {
             self.selection_anchor = None;
         }
     }
 
-    /// Remove the selection from the buffer (the caller owns the undo
-    /// push; the cursor lands at the selection's start).
     pub(super) fn remove_selection(&mut self) {
         let Some(((start_line, start_col), (end_line, end_col))) = self.selection_range() else {
             return;
@@ -181,8 +146,6 @@ impl Editor {
         self.selection_anchor = None;
     }
 
-    /// Delete the active selection, undoable as one edit. `Ok(())` when a
-    /// selection existed, `Err(())` when nothing was selected.
     pub(crate) fn delete_selection(&mut self) -> Result<(), ()> {
         if !self.has_selection() {
             return Err(());
@@ -196,9 +159,6 @@ impl Editor {
         Ok(())
     }
 
-    /// Cut the active selection: the text onto the kill ring (a following
-    /// `tui.editor.yank` pastes it back), the buffer without it, and the
-    /// `ClipboardWrite` event for the host's copy chain.
     pub(crate) fn cut_selection(&mut self) -> Option<String> {
         let text = self.selection_text()?;
         self.delete_selection().ok()?;
@@ -207,8 +167,6 @@ impl Editor {
         Some(text)
     }
 
-    /// Copy the active selection to the kill ring and the host clipboard
-    /// (the buffer and cursor stay untouched).
     pub(crate) fn copy_selection(&mut self) -> Option<String> {
         let text = self.selection_text()?;
         self.kill_ring.push(&text, false, false);
@@ -216,9 +174,6 @@ impl Editor {
         Some(text)
     }
 
-    /// Swap the characters around the cursor (readline's `transpose-chars`,
-    /// `Ctrl+T`): at the line end the last two swap, at the line start the
-    /// first two do.
     pub(crate) fn transpose_chars(&mut self) {
         self.history_index = -1;
         self.last_action = None;
@@ -233,10 +188,6 @@ impl Editor {
         } else {
             self.cursor_col.max(line_start + 1)
         };
-        // The snapshot is taken BEFORE the swap (undo round-trips the pre-swap
-        // state, selection included), and the selection collapses only when the
-        // swap applies: a stale anchor would cover different text than the
-        // highlight shows.
         self.push_undo_snapshot();
         self.selection_anchor = None;
         let head = char_prefix(&line, col - 1);
@@ -308,7 +259,6 @@ mod tests {
         assert_eq!(e.selection_text().as_deref(), Some("one two"));
         e.handle_input("shift+end");
         assert!(!e.has_selection(), "end of the line: empty selection");
-        // Extending beyond the anchor re-selects from the same anchor.
         e.handle_input("shift+home");
         assert_eq!(e.selection_text().as_deref(), Some("one two"));
     }
@@ -326,8 +276,6 @@ mod tests {
         assert_eq!(e.selection_text().as_deref(), Some(", the bug"));
     }
 
-    /// Selection across lines: shift+up selects through the newline (the
-    /// sticky column clamps to the shorter line above).
     #[test]
     fn multiline_selection_delete_joins_lines() {
         let mut e = ed();
@@ -418,8 +366,6 @@ mod tests {
         assert_eq!(e.get_text(), "alpha b");
     }
 
-    /// Yank over a selection collapses it first: a stale anchor would splice a wrong range on the
-    /// next keystroke.
     #[test]
     fn yank_collapses_a_stale_selection() {
         let mut e = ed();
@@ -432,8 +378,6 @@ mod tests {
         e.handle_input("ctrl+y");
         assert!(!e.has_selection(), "yank collapses the stale selection");
         assert_eq!(e.get_text(), "dropkeep ");
-        // Typing after a yank never replaces a stale range (the cursor
-        // sits after the yanked word).
         e.handle_input("!");
         assert_eq!(e.get_text(), "drop!keep ");
     }
@@ -453,8 +397,6 @@ mod tests {
         assert!(e.take_events().is_empty(), "no change event fired");
     }
 
-    /// Transpose collapses a selection before swapping: the swap moves the cursor, which would
-    /// strand the old anchor on different text.
     #[test]
     fn transpose_collapses_the_selection() {
         let mut e = ed();
@@ -485,8 +427,6 @@ mod tests {
         assert_eq!(e.bash_prompt_prefix(), Some("! "));
     }
 
-    /// Undo/redo round-trips the WHOLE pre-swap state, the selection included (the snapshot is
-    /// taken before the swap collapses it).
     #[test]
     fn undo_round_trips_a_transposed_selection_state() {
         let mut e = ed();
@@ -506,16 +446,10 @@ mod tests {
         assert!(!e.has_selection(), "redo collapses it again");
     }
 
-    /// A phantom anchor (a range the clamp floors away) is treated as NO
-    /// selection, instead of a wedged selection no-op that swallows
-    /// keypresses.
     #[test]
     fn a_phantom_selection_inside_the_prefix_is_treated_as_none() {
         let mut e = ed();
         e.set_text("!cmd");
-        // The exact phantom shape: the anchor inside the hidden prefix (col 0),
-        // the cursor on the protected start (col 1) — the clamp floors the range
-        // to empty, so this is NOT a live selection.
         e.selection_anchor = Some((0, 0));
         e.set_cursor_for_tests(0, 1);
         assert!(
@@ -532,15 +466,10 @@ mod tests {
     fn a_cursor_parked_on_the_bang_prefix_cannot_select_it() {
         let mut e = ed();
         e.set_text("!cmd");
-        // A backward jump finds the raw `!` at column 0 and parks the cursor inside the hidden
-        // prefix.
         e.set_cursor_for_tests(0, 4);
         e.handle_input("ctrl+alt+]");
         e.handle_input("!");
         assert_eq!(e.get_cursor(), (0, 0));
-        // Extending right from inside the prefix: the anchor floors at the
-        // protected column, so the first press yields no selection and the second
-        // selects PAST the prefix.
         e.handle_input("shift+right");
         assert!(!e.has_selection(), "no zero-span anchor is parked");
         e.handle_input("shift+right");
@@ -564,8 +493,6 @@ mod tests {
         assert_eq!(e.get_text(), "ab", "the second keystroke inserts");
     }
 
-    /// A file-path paste over a forward selection inspects the INSERTION point (the selection
-    /// start), not the live cursor the selection leaves behind.
     #[test]
     fn a_path_paste_over_a_forward_selection_gets_its_space_from_the_start() {
         let mut e = ed();

@@ -1,8 +1,3 @@
-//! Session leases: one process may host one runtime per canonical session
-//! file — a lease is `<agent-dir>/session-leases/<sha256(path)>.lock`
-//! containing `owner.json`, acquired by an atomic rename; stale owners are
-//! reclaimed, and a guard lock serializes lease updates.
-
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,23 +22,16 @@ struct LeaseOwner {
     created_at: String,
 }
 
-/// Error matching the TS wire shape (`session_already_active`): `Display`
-/// keeps the TS message byte-identical; the rendering lives in
-/// [`crate::hold_refusal`].
 #[derive(Debug, thiserror::Error)]
 #[error("Session is already active in {owner}: {session_path}")]
 pub struct SessionAlreadyActiveError {
     pub session_path: String,
     pub active_session_id: Option<String>,
     pub owner: String,
-    /// The live holder's pid: what the refusal's holder classification
-    /// resolves into a product flavor.
     pub holder_pid: Option<u32>,
 }
 
 impl SessionAlreadyActiveError {
-    /// The typed wire info for the refusal (`session_already_active`,
-    /// the TS `serializeDaemonError` shape).
     #[must_use]
     pub fn error_info(&self) -> pa_types::daemon::DaemonErrorInfo {
         pa_types::daemon::DaemonErrorInfo::SessionAlreadyActive {
@@ -58,7 +46,6 @@ impl SessionAlreadyActiveError {
             active_session_id: owner
                 .and_then(|o| o.active_session_id.clone())
                 .filter(|id| !id.is_empty()),
-            // An owner without a session id is still identifiable by its pid.
             owner: owner
                 .and_then(|o| o.active_session_id.clone())
                 .filter(|id| !id.is_empty())
@@ -94,18 +81,12 @@ pub fn canonical_session_path(path: &Path) -> PathBuf {
     }
 }
 
-/// `proc:<starttime>` start identity (TS `getProcessStartId`); shared with
-/// pa-core through `pa_types::platform`.
 #[must_use]
 pub fn get_process_start_id(pid: u32) -> Option<String> {
     pa_types::platform::process::process_start_id(pid)
 }
 
-/// True only for a process that is actually running: zombies do not count.
-///
 /// # Errors
-///
-/// Returns an error when the platform cannot answer the liveness check.
 pub fn is_process_alive(pid: u32) -> anyhow::Result<bool> {
     pa_types::platform::process::is_process_alive(pid)
 }
@@ -148,8 +129,6 @@ fn read_owner(directory: &Path) -> Result<Option<LeaseOwner>> {
 fn owner_alive(owner: &LeaseOwner) -> bool {
     match is_process_alive(owner.pid) {
         Ok(true) => {}
-        // A provably-dead owner is stale; an unverifiable one counts as
-        // alive, like the TS lease (reclaiming a live owner is worse).
         Ok(false) => return false,
         Err(_) => return true,
     }
@@ -157,7 +136,6 @@ fn owner_alive(owner: &LeaseOwner) -> bool {
         None => true,
         Some(expected) => match get_process_start_id(owner.pid) {
             Some(current) => current == expected,
-            // Unobservable identity counts as alive, like the TS lease.
             None => true,
         },
     }
@@ -167,11 +145,8 @@ fn lease_reclaimable(owner: Option<&LeaseOwner>) -> bool {
     owner.is_none_or(|owner| !owner_alive(owner))
 }
 
-/// Whether a failed candidate-onto-lease-directory rename means the lease
-/// directory already exists (TS `isRenameTargetContention`): POSIX raises
-/// EEXIST/ENOTEMPTY; Windows surfaces the same race as EPERM/EACCES, so
-/// those count only when the target actually exists - a real permission
-/// problem must still propagate.
+/// POSIX raises EEXIST/ENOTEMPTY for this race; Windows surfaces the same race as
+/// EPERM/EACCES, which count only when the target actually exists.
 fn is_rename_target_contention(
     directory: &Path,
     error: &std::io::Error,
@@ -186,13 +161,8 @@ fn is_rename_target_contention(
     }
 }
 
-/// Total attempts before a transient stale-reclaim rename failure surfaces
-/// (TS `reclaimStaleLease` caps at 8 with a `10ms * attempt` backoff).
 const WIN32_RECLAIM_ATTEMPTS: u32 = 8;
 
-/// Whether a failed stale-reclaim rename deserves another attempt, and
-/// how long to wait first (`10ms * attempt`); `None` means the failure
-/// surfaces. Only the win32 destination-busy family retries.
 fn reclaim_retry_delay_ms(
     platform_windows: bool,
     error: &std::io::Error,
@@ -220,7 +190,6 @@ fn reclaim_stale(directory: &Path) -> bool {
                 let _ = fs::remove_dir_all(&stale);
                 return true;
             }
-            // The lease path is already free: nothing to reclaim.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
             Err(error) => match reclaim_retry_delay_ms(platform_windows, &error, attempt) {
                 Some(delay) => {
@@ -233,37 +202,20 @@ fn reclaim_stale(directory: &Path) -> bool {
     }
 }
 
-/// A guard older than this is stale and gets reclaimed (TS `stale: 5000`).
 const STALE_GUARD_AFTER: Duration = Duration::from_secs(5);
 
-/// Attempts before a fast guard acquisition surfaces its failure: the TS
-/// `withLeaseGuard` budget of 100 retries at ~12ms.
 const FAST_GUARD_ATTEMPTS: u32 = 100;
 
-/// Wait past the stale window, covering the retry cadence between a
-/// stale reclaim and the next acquisition attempt.
 const THROUGH_STALE_SLACK: Duration = Duration::from_millis(500);
 
-/// How long `release` drains an append already inside its write before the
-/// lease directory is removed anyway: appends are file writes at most, so
-/// this bounds a wedged device, not a normal turn.
 const APPEND_DRAIN_AFTER: Duration = Duration::from_secs(10);
 
-/// How long a guard acquisition waits for a foreign holder.
 #[derive(Clone, Copy)]
 enum GuardWait {
-    /// The fast budget: the release path holds the guard only for
-    /// sub-millisecond bookkeeping; a longer-busy guard fails fast.
     Fast,
-    /// Outlast the stale window: a holder killed mid-mutation can never
-    /// release its guard, so the acquisition survives until the reclaim.
     ThroughStale,
 }
 
-/// Serialize lease-directory mutations with a guard directory lock: a
-/// bare `<lease>.guard` directory (it must stay empty — TS reclaims a
-/// foreign guard by rmdir); only the `STALE_GUARD_AFTER` mtime window
-/// reclaims one left by a dead holder.
 fn with_lease_guard<T>(
     directory: &Path,
     wait: GuardWait,
@@ -285,9 +237,6 @@ fn with_lease_guard<T>(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Every contention consumes the budget, stale or not: a
-                // reclaim that keeps failing must burn out instead of
-                // spinning past the deadline.
                 attempt += 1;
                 let exhausted = match deadline {
                     Some(deadline) => std::time::Instant::now() >= deadline,
@@ -296,10 +245,6 @@ fn with_lease_guard<T>(
                 if exhausted {
                     break;
                 }
-                // Stale guard: a holder that died without cleanup. The
-                // bare guard carries no holder identity, so the lease's
-                // owner is the stand-in: steal only when the owner is
-                // provably dead (a live owner may hold the guard mid-release).
                 if crate::paths::mtime_age(&guard).is_some_and(|age| age > STALE_GUARD_AFTER)
                     && match read_owner(directory) {
                         Ok(Some(owner)) => !owner_alive(&owner),
@@ -326,33 +271,17 @@ fn with_lease_guard<T>(
     result
 }
 
-/// A held session lease; release removes the directory when still owned.
 #[derive(Debug)]
 pub struct SessionLease {
     pub session_path: PathBuf,
-    /// The path form the holder opened the file by: the process's window
-    /// and scan caches key the file by it, so the release flushes both
-    /// under it (`session_path` is the canonical identity; a symlinked
-    /// sessions dir or macOS `/var` makes the two differ).
     opened_path: PathBuf,
     directory: PathBuf,
     token: String,
     released: std::sync::atomic::AtomicBool,
-    /// Appends between `append`'s released-check and its write: `release`
-    /// drains this before removing the lease directory, so no row lands
-    /// behind a successor's acquire.
     append_in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl SessionLease {
-    /// Write both sidecars while the lease is still held: the window
-    /// snapshot (current by construction) and the info sidecar, whose scan
-    /// state this folds current — rows appended since the last read (the
-    /// close's own final rows) fold here instead of at the next open.
-    /// Best-effort like the window flush: only the lease holder writes,
-    /// and a failed write costs the next open its warm resume, nothing
-    /// more. `release` runs this before the reclaim; the orphan exit,
-    /// which keeps its lease through process death, runs it alone.
     pub(crate) fn write_sidecars(&self) {
         let _ = pa_core::session::window::flush_cache(&self.opened_path);
         let _ = crate::session_store::read_session_info(&self.opened_path);
@@ -366,12 +295,6 @@ impl SessionLease {
         {
             return;
         }
-        // Fence against a concurrent append: one already past its
-        // released-check must land before the lease directory is removed,
-        // or its row reaches the file after a successor acquires and the
-        // window cache certifies a generation the new owner never saw.
-        // New appends are refused from the swap above; this only drains
-        // writes already in flight.
         let drain_deadline = Instant::now() + APPEND_DRAIN_AFTER;
         while self
             .append_in_flight
@@ -399,8 +322,6 @@ impl Drop for SessionLease {
     }
 }
 
-/// Counts an admitted mutation through errors and unwinding. This participates
-/// in the existing bounded release drain; it does not extend its deadline.
 struct OwnedMutationFlight<'a>(&'a std::sync::atomic::AtomicUsize);
 
 impl Drop for OwnedMutationFlight<'_> {
@@ -419,9 +340,6 @@ impl SessionLease {
         acquire_runtime_session_lease(path, agent_dir).map(std::sync::Arc::new)
     }
 
-    /// Hold the existing append admission fence across proof, mutation and sync.
-    /// Release retains its existing ten-second drain policy: a wedged IO call
-    /// or suspended process beyond that bound is not absolute handoff safety.
     pub(crate) fn with_owned_mutation<T>(
         &self,
         path: &Path,
@@ -450,20 +368,12 @@ impl SessionLease {
     }
 }
 
-/// The live owner of a session file's runtime lease, when one exists: the
-/// process identity another supervisor — or a surviving worker of any
-/// daemon sharing this agent dir — would collide with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveLeaseOwner {
     pub pid: u32,
-    /// The owner's recorded active session id: the holder identity the
-    /// session-hold refusal names.
     pub active_session_id: Option<String>,
 }
 
-/// Whether a live process holds the session file's runtime lease: read
-/// the shared `session-leases` record (never acquiring, never reclaiming);
-/// a dead, missing, or unreadable owner answers `None`.
 #[must_use]
 pub fn live_lease_owner(agent_dir: &Path, session_path: &Path) -> Option<LiveLeaseOwner> {
     let directory = lease_directory(agent_dir, session_path);
@@ -477,13 +387,7 @@ pub fn live_lease_owner(agent_dir: &Path, session_path: &Path) -> Option<LiveLea
     })
 }
 
-/// Acquire the lease for one session file. Returns `None` when leases are
-/// disabled (default) or `session_path` is empty.
-///
 /// # Errors
-///
-/// Returns an error when the runtime acquire fails (another live owner,
-/// a busy guard past its budget, or unwritable lease files).
 pub fn acquire_session_lease(
     session_path: Option<&Path>,
     agent_dir: &Path,
@@ -497,15 +401,7 @@ pub fn acquire_session_lease(
     acquire_runtime_session_lease(session_path, agent_dir).map(Some)
 }
 
-/// Acquire mandatory runtime ownership before opening or writing a
-/// session: the runtime acquire the daemon's workers use (ungated by
-/// the test env flag). The CLI print-mode guard shares it, so a resume
-/// either atomically owns the file or answers the refusal.
-///
 /// # Errors
-///
-/// Returns an error when another live owner holds the lease, the guard
-/// stays busy past its budget, or the lease files cannot be created.
 pub fn acquire_runtime_session_lease(
     session_path: &Path,
     agent_dir: &Path,
@@ -515,7 +411,6 @@ pub fn acquire_runtime_session_lease(
     fs::create_dir_all(&root)?;
     let directory = lease_directory(agent_dir, &canonical);
 
-    // The open path outlasts the stale window (see `GuardWait::ThroughStale`).
     with_lease_guard(&directory, GuardWait::ThroughStale, || {
         for _ in 0..3 {
             let token = uuid::Uuid::new_v4().to_string();
@@ -621,8 +516,6 @@ mod tests {
 
     #[test]
     fn process_start_id_reflects_the_platform_ladder() {
-        // Linux answers from /proc (`proc:`); macOS/BSD answer
-        // `ps:<lstart>` - the same ladder TS `getProcessStartId` walks.
         let start = get_process_start_id(std::process::id());
         assert!(start.is_some());
         let id = start.unwrap();
@@ -723,15 +616,11 @@ mod tests {
         live.release();
     }
 
-    /// A kill -9 mid-mutation leaves a dead owner plus a brand-new guard
-    /// it can never remove; the open path waits out the stale window.
     #[test]
     fn create_path_outlasts_a_fresh_guard_of_a_dead_holder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, "{}\n").unwrap();
-        // `pid: 0` is provably dead through the same liveness ladder the
-        // reclaimer applies to real crashed holders.
         let owner = LeaseOwner {
             version: 1,
             token: "dead-holder".to_owned(),
@@ -751,14 +640,11 @@ mod tests {
         std::fs::create_dir(format!("{}.guard", directory.display())).unwrap();
         let started = std::time::Instant::now();
         let lease = acquire_runtime_session_lease(&path, dir.path()).unwrap();
-        // The guard was brand new (never stolen early), so success proves
-        // the open waited out the stale window.
         let elapsed = started.elapsed();
         assert!(
             elapsed >= STALE_GUARD_AFTER.saturating_sub(Duration::from_millis(250)),
             "the fresh guard was not waited out: {elapsed:?}"
         );
-        // Generous ceiling: only a scheduler stall can stretch the gap.
         assert!(
             elapsed < STALE_GUARD_AFTER + THROUGH_STALE_SLACK + Duration::from_secs(10),
             "the stale reclaim overran its window: {elapsed:?}"
@@ -766,8 +652,6 @@ mod tests {
         lease.release();
     }
 
-    /// A stale guard of a live owner is never stolen: the open path fails
-    /// at its deadline instead of breaking the live owner's append.
     #[cfg(unix)]
     #[test]
     fn stale_guard_of_a_live_owner_is_never_stolen() {
@@ -816,8 +700,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, "{}\n").unwrap();
-        // A dead owner (pid 0) whose guard reads stale but can never be
-        // reclaimed: `remove_dir_all` on a plain file fails on every retry.
         let owner = LeaseOwner {
             version: 1,
             token: "dead-holder".to_owned(),
@@ -860,7 +742,6 @@ mod tests {
 
     #[test]
     fn rename_target_contention_covers_exist_and_not_empty() {
-        // TS: EEXIST and ENOTEMPTY are contention on every platform.
         for kind in [
             std::io::ErrorKind::AlreadyExists,
             std::io::ErrorKind::DirectoryNotEmpty,
@@ -877,8 +758,6 @@ mod tests {
 
     #[test]
     fn rename_target_contention_denied_only_when_win32_target_exists() {
-        // TS: EPERM/EACCES count as contention on win32 when - and only
-        // when - the lease directory actually exists.
         let dir = std::env::temp_dir().join(format!("pa-lease-c-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
@@ -891,11 +770,8 @@ mod tests {
 
     #[test]
     fn rename_target_contention_ignores_unrelated_failures() {
-        // TS: EBUSY and other codes are never contention (a shared-open
-        // destination must surface, not read as a conflict).
         for error in [
             std::io::Error::from(std::io::ErrorKind::Other),
-            // ERROR_SHARING_VIOLATION stays raw in std (libuv EBUSY).
             std::io::Error::from_raw_os_error(32),
         ] {
             assert!(!is_rename_target_contention(
@@ -1037,7 +913,6 @@ mod tests {
         let path = dir.path().join("session.jsonl");
         std::fs::write(&path, "{}").unwrap();
         let lease = std::sync::Arc::new(acquire_runtime_session_lease(&path, dir.path()).unwrap());
-        // An append past its released-check, still inside its write.
         lease
             .append_in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -62,7 +62,6 @@ pub const INBOX_CLASS_CUSTOM_TYPES: [(&str, &str); 7] = [
     ),
 ];
 
-/// The inbox class a custom type's rows route to.
 #[must_use]
 pub fn inbox_class_for_custom_type(custom_type: &str) -> Option<&'static str> {
     INBOX_CLASS_CUSTOM_TYPES
@@ -71,7 +70,6 @@ pub fn inbox_class_for_custom_type(custom_type: &str) -> Option<&'static str> {
         .map(|(class, _)| *class)
 }
 
-/// The custom type of the row an inbox class's messages are routed from.
 #[must_use]
 pub fn custom_type_for_inbox_class(class: &str) -> Option<&'static str> {
     INBOX_CLASS_CUSTOM_TYPES

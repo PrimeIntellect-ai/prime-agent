@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Lightweight check tests; these never start a product binary."""
 import copy
 import http.client
 import json

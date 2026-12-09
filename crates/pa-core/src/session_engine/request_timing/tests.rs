@@ -1,8 +1,3 @@
-//! The request-timing unit battery: the flag, the log's rotation + emit
-//! shape, the wiring correlation, the transform and convert
-//! instrumentation, the stream seam's first-token capture, and the
-//! summary's usage fields (the TS test port).
-
 use super::*;
 use pa_agent::stream::{event_stream, LlmContext};
 use pa_agent::types::{
@@ -10,8 +5,6 @@ use pa_agent::types::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-/// Tests that touch the `PI_REQUEST_TIMING` env serialize on this lock:
-/// the process env is global across parallel test threads.
 static REQUEST_TIMING_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn test_model() -> pa_agent::types::Model {
@@ -29,13 +22,10 @@ fn test_model() -> pa_agent::types::Model {
     }
 }
 
-/// TS `PAYLOAD` (UTF-8 non-ASCII content included, so a code-unit count
-/// would underreport).
 fn payload() -> Value {
     json!({"messages": [{"role": "user", "content": "hello \u{1F680}"}]})
 }
 
-/// TS `finalMessage()`: the usage the summary must account.
 fn final_message(model: &pa_agent::types::Model) -> pa_agent::types::AssistantMessage {
     let mut message = empty_partial(model);
     message.content = vec![AssistantContent::Thinking(
@@ -73,7 +63,6 @@ fn empty_partial(model: &pa_agent::types::Model) -> pa_agent::types::AssistantMe
     }
 }
 
-/// TS `createGate`.
 fn gate() -> (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
@@ -81,7 +70,6 @@ fn gate() -> (
     tokio::sync::oneshot::channel()
 }
 
-/// The timing entries from the JSONL log (filtered by component).
 fn timing_entries(path: &Path) -> Vec<Value> {
     let content = std::fs::read_to_string(path).unwrap_or_default();
     content
@@ -107,9 +95,6 @@ async fn drain(mut stream: Box<dyn ModelStream>) {
     while stream.next_event().await.is_some() {}
 }
 
-/// The payload hook fires at request time, the response hook (when the
-/// provider reports one) after the response gate, then start /
-/// first-token / done behind their gates.
 fn scripted_provider(
     model: pa_agent::types::Model,
     response_gate: tokio::sync::oneshot::Receiver<()>,
@@ -117,8 +102,6 @@ fn scripted_provider(
     done_gate: tokio::sync::oneshot::Receiver<()>,
     with_response_hook: bool,
 ) -> StreamFn {
-    // An `Fn` stream seam cannot move its captures per call, so the
-    // one-shot receivers ride an interior-mutable slot.
     let response_gate = Arc::new(Mutex::new(Some(response_gate)));
     let first_token_gate = Arc::new(Mutex::new(Some(first_token_gate)));
     let done_gate = Arc::new(Mutex::new(Some(done_gate)));
@@ -182,15 +165,11 @@ fn scripted_provider(
     })
 }
 
-/// Transform -> convert (prompt-built entry) -> the instrumented
-/// stream seam, with timing always on.
 async fn run_timed_request(
     wiring: Arc<RequestTimingWiring>,
     stream_fn: StreamFn,
 ) -> anyhow::Result<Box<dyn ModelStream>> {
     let transform = instrument_transform_context(Arc::clone(&wiring), pass_through_transform());
-    // TS converts identity; the loop's two message types differ, so the
-    // fixture emits the single user message the context carries.
     let convert = instrument_convert_to_llm(
         Arc::clone(&wiring),
         Arc::new(|_messages: Vec<AgentMessage>| {
@@ -234,10 +213,6 @@ async fn emits_the_full_timeline_first_byte_from_the_start_event() {
     emits_the_full_timeline(false).await;
 }
 
-/// The five phases in order, one request sequence, and the summary's
-/// accounting. The TS fake timers pin exact deltas; this port pins the
-/// timeline shape (the entries, their order, their fields — every
-/// measured delta is present and non-negative).
 async fn emits_the_full_timeline(with_response_hook: bool) {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("agent.jsonl");
@@ -316,8 +291,6 @@ async fn measures_the_payload_once_and_never_when_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let log_path = dir.path().join("agent.jsonl");
 
-    // The inner (loop-config stand-in) hook: counts its calls and hands
-    // the provider the probe payload (TS `probe.toJSON`).
     let inner_calls = Arc::new(AtomicUsize::new(0));
     let inner_calls_for_hook = Arc::clone(&inner_calls);
     let marked_hook: OnPayloadHook = Arc::new(move |_payload, _model| {
@@ -350,8 +323,6 @@ async fn measures_the_payload_once_and_never_when_disabled() {
         })
     };
 
-    // Disabled: the options pass through untouched, and no entry is
-    // written.
     let wiring_off = Arc::new(RequestTimingWiring::new(
         Arc::new(|| false),
         RequestTimingLog::at(&log_path),
@@ -382,9 +353,6 @@ async fn measures_the_payload_once_and_never_when_disabled() {
         );
     }
 
-    // Enabled: the composed hook measures the inner hook's payload
-    // exactly once; the size lands on the later entries, not
-    // request-sent.
     let wiring = timing_on(&log_path);
     let on_options = StreamRequestOptions {
         on_payload: Some(Arc::clone(&marked_hook)),
@@ -433,8 +401,6 @@ async fn measures_the_payload_once_and_never_when_disabled() {
     );
 }
 
-/// The identity-matched slot leaves the parent's entry in place; the
-/// side question correlates on a fresh sequence.
 #[tokio::test]
 async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
     let dir = tempfile::tempdir().unwrap();
@@ -448,8 +414,6 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
         })
     });
 
-    // The parent turn: convert stores the prompt-build entry keyed by
-    // the identity of the messages it built.
     let convert = instrument_convert_to_llm(
         Arc::clone(&wiring),
         Arc::new(|_messages: Vec<AgentMessage>| {
@@ -463,8 +427,6 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
     );
     let parent_messages = convert(vec![AgentMessage::user("hello")]).await.unwrap();
 
-    // The side question: its own (never-marked) context through the
-    // same wrapped stream seam.
     let side_context = LlmContext {
         system_prompt: None,
         messages: vec![Message::User(UserMessage {
@@ -497,8 +459,6 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
         "nothing correlates to the side question's context: {summary}"
     );
 
-    // The parent's own stream call still finds its entry (the same
-    // array, moved by value into the request).
     drain(
         instrument_stream_fn(Arc::clone(&wiring), Arc::clone(&provider))(
             test_model(),
@@ -530,9 +490,6 @@ async fn a_cloned_stream_seam_never_steals_the_parent_correlation() {
     );
 }
 
-/// The fn-level failure maps to the Rust `StreamFn` error — the stream
-/// protocol encodes failures as terminal events and cannot throw
-/// mid-iteration.
 #[tokio::test]
 async fn reports_stream_fn_failures_as_failed() {
     let dir = tempfile::tempdir().unwrap();
@@ -541,8 +498,6 @@ async fn reports_stream_fn_failures_as_failed() {
     let failing: StreamFn = Arc::new(|_model, _context, _options| {
         Box::pin(async move { Err(anyhow::anyhow!("socket hang up")) })
     });
-    // `Box<dyn ModelStream>` is not `Debug`, so the error side is
-    // let-else'd out instead of `unwrap_err`.
     let Err(error) = instrument_stream_fn(wiring, failing)(
         test_model(),
         LlmContext::default(),
@@ -744,7 +699,6 @@ fn truthy_env_flag_follows_the_offline_convention() {
     }
 }
 
-/// Serialized on the env lock: the process env is global.
 #[tokio::test]
 async fn the_env_override_enables_request_timing() {
     let _guard = REQUEST_TIMING_ENV_LOCK.lock().await;
@@ -776,17 +730,11 @@ fn the_settings_flag_round_trips_and_defaults_off() {
     );
 }
 
-/// The faux provider never invokes the payload hook, so request-sent is
-/// absent (the TS omission shape); the engine wires the instrumented
-/// seams from the `requestTiming` settings key.
 #[tokio::test]
 async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
     use crate::session_engine::engine::{create_session, SessionEngineConfig};
     use crate::session_engine::provider_adapter::{json_round_trip, real_stream_fn};
 
-    // The engine reads the env half of the flag at session build, so the
-    // ambient/parallel-test env is pinned for the duration (TS deletes
-    // `PI_REQUEST_TIMING` in `beforeEach` for the same isolation).
     let _env = REQUEST_TIMING_ENV_LOCK.lock().await;
     let previous_env = std::env::var(REQUEST_TIMING_ENV).ok();
     std::env::remove_var(REQUEST_TIMING_ENV);
@@ -794,7 +742,6 @@ async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
     let dir = tempfile::tempdir().unwrap();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
-    // Settings-sourced flag: the global settings.json the engine reads.
     std::fs::write(
         agent_dir.join("settings.json"),
         r#"{"requestTiming": true}"#,
@@ -876,8 +823,6 @@ async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
         "the dispatch seam ran: {phases}"
     );
 
-    // Flag off: no entries at all (the registration stays live for the
-    // second session's request; it unregisters below).
     registration.set_responses(vec![pa_ai::faux::FauxResponseStep::Message(
         pa_ai::faux::faux_assistant_text_message(
             "ok",
@@ -914,10 +859,6 @@ async fn engine_sessions_emit_the_timeline_only_when_the_flag_is_on() {
     }
 }
 
-/// A provider seam that invokes the payload hook once with the TS
-/// `PAYLOAD` fixture, then settles with a zero-usage message (the pin is
-/// the capture, not the turn). Unix-only like its callers: the capture
-/// the payload tests prove is Unix-only by the confidentiality design.
 #[cfg(unix)]
 fn payload_calling_provider() -> StreamFn {
     Arc::new(move |model, _context, options| {
@@ -941,8 +882,6 @@ fn payload_calling_provider() -> StreamFn {
     })
 }
 
-/// The identity fields the timeline entries correlate by ride the
-/// captured body.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_payload_capture_writes_the_exact_outbound_body() {
@@ -985,7 +924,6 @@ async fn the_payload_capture_writes_the_exact_outbound_body() {
         Some(&json!(serde_json::to_vec(&payload()).unwrap().len() as u64)),
         "UTF-8 bytes, not a code-unit count: {envelope}"
     );
-    // The timeline still emits: the capture rides the same flag.
     assert!(
         timing_entries(&log_path)
             .iter()
@@ -1021,13 +959,11 @@ async fn the_payload_capture_writes_nothing_when_the_flag_is_off() {
     );
 }
 
-/// The daemon workers' session build is this same `create_session`.
 #[cfg(unix)]
 #[tokio::test]
 async fn engine_sessions_capture_the_outbound_payload_when_the_flag_is_on() {
     use crate::session_engine::engine::{create_session, SessionEngineConfig};
 
-    // Both shared-process locks: the env pin and the writer queue.
     let _writer_lock = super::payload::WRITER_TEST_LOCK.lock().await;
     let _env = REQUEST_TIMING_ENV_LOCK.lock().await;
     let previous_env = std::env::var(REQUEST_TIMING_ENV).ok();
@@ -1075,7 +1011,6 @@ async fn engine_sessions_capture_the_outbound_payload_when_the_flag_is_on() {
         Some("bench/bench-model")
     );
 
-    // Flag off: no capture directory at all.
     let off_dir = tempfile::tempdir().unwrap();
     let engine = create_session(SessionEngineConfig {
         cell_wake: None,

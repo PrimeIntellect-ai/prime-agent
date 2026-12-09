@@ -52,7 +52,6 @@ pub struct RlmCreateSessionHandle {
     pub model: String,
 }
 
-/// One roster row of `rlm.list_subagents`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RlmSubagentEntry {
     pub rlm_child_id: String,
@@ -60,8 +59,6 @@ pub struct RlmSubagentEntry {
     pub session_id: Option<String>,
     pub session_name: String,
     pub session_dir: String,
-    /// `running` | `completed` | `error` | `cancelled` (a cancelled run
-    /// keeps its status verbatim in the registry row).
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<RlmSubagentActivity>,
@@ -83,28 +80,20 @@ pub struct RlmSubagentEntry {
     pub activity_stale_ms: Option<u64>,
 }
 
-/// Live child activity projected onto the roster row.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RlmSubagentActivity {
-    /// `waiting` | `writing` | `executing`.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
 }
 
-/// `rlm.delete_subagent` reply: the deleted row plus the outcome.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RlmDeleteSubagentResult {
     pub subagent: RlmSubagentEntry,
-    /// `deleted` | `skipped_running`; absent when the host reports neither.
-    /// A re-delete of an already-deleted selector is idempotent and reports
-    /// `deleted` with the tombstone row (retirement never errors on the
-    /// second call).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<&'static str>,
 }
 
-/// One `rlm.collect` result envelope.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RlmChildResult {
     pub rlm_child_id: String,
@@ -112,17 +101,12 @@ pub struct RlmChildResult {
     pub session_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_dir: Option<String>,
-    /// `queued` | `running` | `done` | `error` | `cancelled`.
     pub status: &'static str,
     pub settled: bool,
-    /// Optional factory task-background observation: true means busy, false
-    /// confirms idle, and absent means unobserved (or an ordinary child).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub factory_task_busy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_preview: Option<String>,
-    /// The full final-answer text (the settle-binding lane; the roster
-    /// preview stays compact), bounded by the host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,13 +200,8 @@ pub struct RlmCreateSessionRequest {
     pub cwd: Option<String>,
 }
 
-/// One pending host call. Boxed (not RPITIT): the host crosses the pa-core/pa-daemon boundary
-/// as a dyn object — the daemon supplies the implementation, pa-core owns the contract.
 pub type RlmHostFuture<T> = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 
-/// The child-session machinery the daemon supplies. Sessions without a
-/// host answer with the no-children behavior: empty rosters, explicit
-/// spawn failures, no selector matches.
 pub trait RlmSubagentHost: Send + Sync {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle>;
     fn create_session(
@@ -230,7 +209,6 @@ pub trait RlmSubagentHost: Send + Sync {
         request: RlmCreateSessionRequest,
     ) -> RlmHostFuture<RlmCreateSessionHandle>;
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>>;
-    /// Current count of active (unsettled/running) direct subagents.
     fn active_subagent_count(&self) -> RlmHostFuture<usize> {
         let list = self.list_subagents();
         Box::pin(async move {
@@ -242,23 +220,13 @@ pub trait RlmSubagentHost: Send + Sync {
         })
     }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult>;
-    /// A timeout returns snapshots, never errors. `wait_any` returns on the
-    /// FIRST selected settlement instead of waiting for every target (the
-    /// default wait-for-all behavior); it only matters with a positive
-    /// timeout.
     fn collect(
         &self,
         targets: Vec<String>,
         timeout_ms: u64,
         wait_any: bool,
     ) -> RlmHostFuture<Vec<RlmChildResult>>;
-    /// Rename the current session (`session_id` absent) or one direct
-    /// child (TS `rlm.rename`); answers the applied name.
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String>;
-    /// One slice of the current session's display transcript
-    /// (`rlm.session.messages`): `rows[start:][:limit]` over the rows whose role
-    /// matches a `roles` glob, as `{messages: [{index, id, message}], total}`.
-    /// Only the daemon keeps that transcript.
     fn session_messages(
         &self,
         _start: i64,
@@ -269,17 +237,11 @@ pub trait RlmSubagentHost: Send + Sync {
     }
 }
 
-/// Host behavior for sessions with no child runtime: truthful empties and the
-/// TS selector errors, so the kernel surface never silently invents children.
-/// A self-rename still lands locally (TS `setSessionName`): the session's own
-/// `session_info` name row.
 pub struct NoRlmChildren {
-    /// The session whose name a self-rename appends.
     session: Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>,
 }
 
 impl NoRlmChildren {
-    /// The no-children host over one session's persistence.
     #[must_use]
     pub fn new(session: Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>) -> Self {
         Self { session }
@@ -322,8 +284,6 @@ impl RlmSubagentHost for NoRlmChildren {
         Box::pin(async move { no_children_collect(&targets) })
     }
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String> {
-        // The alias boxes a `'static` future, so the session handle moves
-        // in by value — nothing here borrows `self`.
         let session = Arc::clone(&self.session);
         Box::pin(async move {
             if session_id.is_some() {
@@ -351,13 +311,8 @@ pub fn no_children_collect(targets: &[String]) -> anyhow::Result<Vec<RlmChildRes
     Ok(Vec::new())
 }
 
-// Shared spawn-site extractions (the daemon's supervisor host and the
-// daemonless inline host answer with the same text and the same layout).
-
-/// The workspace's default recursion bound (TS `DEFAULT_RLM_MAX_DEPTH`).
 pub const DEFAULT_RLM_MAX_DEPTH: u32 = 2;
 
-/// The spawn refusal at the recursion bound.
 #[must_use]
 pub fn rlm_depth_limit_error(depth: u32, max_depth: u32) -> anyhow::Error {
     anyhow::anyhow!(
@@ -365,8 +320,6 @@ pub fn rlm_depth_limit_error(depth: u32, max_depth: u32) -> anyhow::Error {
     )
 }
 
-/// The spawn-name refusal: one source keeps the reservation check and the
-/// availability check byte-identical across hosts.
 #[must_use]
 pub fn spawn_name_unavailable_error(name: &str, depth: u32) -> anyhow::Error {
     anyhow::anyhow!(
@@ -374,17 +327,11 @@ pub fn spawn_name_unavailable_error(name: &str, depth: u32) -> anyhow::Error {
     )
 }
 
-/// The `rlm.create_session` refusal for daemonless sessions (the
-/// [`NoRlmChildren`] text, shared by every host that cannot create
-/// resident sessions).
 #[must_use]
 pub fn rlm_create_session_daemonless_error() -> anyhow::Error {
     anyhow::anyhow!("rlm.create_session requires a daemon-backed depth-0 session")
 }
 
-/// The per-child session directory under the parent's artifacts tree (an
-/// ephemeral temp dir when the parent has no durable session id).
-///
 /// # Errors
 ///
 /// Error when the directory cannot be created.
@@ -406,10 +353,6 @@ pub fn rlm_child_session_dir(
     Ok(base)
 }
 
-/// The last persisted `rlm_max_depth_state` custom entry in a session
-/// file (TS `_loadPersistedRlmMaxDepthState`): the chat override a
-/// resumed session re-seeds its depth bound from. `None` when absent or
-/// unreadable.
 pub fn persisted_rlm_max_depth(path: Option<&str>) -> Option<u64> {
     let path = std::path::Path::new(path?);
     let mut bytes = Vec::new();
@@ -422,16 +365,10 @@ pub fn persisted_rlm_max_depth(path: Option<&str>) -> Option<u64> {
     content
         .lines()
         .rev()
-        // The exact union gate: a matching row's raw text carries either the
-        // `customType` literal or a `\u`-escape (serde never letter-escapes),
-        // so the union admits every line the reference could match;
-        // `rlm_max_depth_row` judges the candidates by the decoded fields.
         .filter(|line| line.contains("rlm_max_depth_state") || line.contains("\\u"))
         .find_map(rlm_max_depth_row)
 }
 
-/// One candidate line's depth bound: `Some(depth)` for a matching custom
-/// row with a parseable `data.maxDepth`, `None` otherwise.
 fn rlm_max_depth_row(line: &str) -> Option<u64> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     if value.get("type").and_then(serde_json::Value::as_str) != Some("custom") {
@@ -446,9 +383,6 @@ fn rlm_max_depth_row(line: &str) -> Option<u64> {
         .and_then(serde_json::Value::as_u64)
 }
 
-/// The depth-bound resolution and its precedence: chat override >
-/// inherited > global setting > env > default. Returns the bound with its
-/// source label (the daemon surfaces the label as `rlm_max_depth_source`).
 #[must_use]
 pub fn resolve_rlm_max_depth(
     session_file: Option<&str>,
@@ -475,18 +409,12 @@ pub fn resolve_rlm_max_depth(
         .unwrap_or((u64::from(DEFAULT_RLM_MAX_DEPTH), "default"))
 }
 
-// Progress notes
-
-/// Outcome of one `rlm.progress.note`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RlmProgressNoteResult {
     pub accepted: bool,
-    /// Present only when throttled; ms until the next note is accepted.
     pub retry_after_ms: Option<u64>,
 }
 
-/// Latest-note store with the 10-second throttle; the sync roster-summary
-/// composer reads it, so the lock is a std mutex.
 #[derive(Debug, Default)]
 pub struct RlmProgressNotes {
     state: std::sync::Mutex<RlmProgressNoteState>,
@@ -522,7 +450,6 @@ impl RlmProgressNotes {
         }
     }
 
-    /// The newest accepted note with its wall-clock timestamp.
     pub fn latest_note(&self) -> Option<(String, u64)> {
         self.state
             .lock()
@@ -531,7 +458,6 @@ impl RlmProgressNotes {
             .clone()
     }
 
-    /// Drops the stored note at a run boundary; the throttle clock stays.
     pub fn clear(&self) {
         self.state
             .lock()
@@ -773,9 +699,6 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         assert_direct_agent_message_target(name)?;
     }
     let model = optional_string_kwarg(&kwargs, "model", OPERATION)?;
-    // A decision child's model comes from the `decisionModel` setting —
-    // the same refusal the decision request path serves — so the pair is
-    // refused here instead of silently dropping the model.
     if model.is_some() && kind == RlmSpawnKind::Decision {
         anyhow::bail!(
             "The decision child's model comes from the decisionModel setting; the spawn carries no \
@@ -1071,10 +994,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    /// A host recording every call, answering with fixed handles.
-    /// One recorded collect call: its targets, timeout, and `wait_any` flag.
     type CollectCall = (Vec<String>, u64, bool);
-    /// One recorded rename: the normalized name and the optional child id.
     type RecordedRename = (String, Option<String>);
 
     struct RecordingHost {
@@ -1222,11 +1142,7 @@ mod tests {
         session
     }
 
-    /// Write a models.json with one auth-configured custom provider.
     fn registry_with_custom_model(dir: &std::path::Path) -> Arc<ModelRegistry> {
-        // Hermetic environment credential source: this sandbox exports
-        // PRIME_API_KEY globally, which would unlock the built-in providers
-        // and evict the custom catalog from the default empty-query limit.
         struct NoEnvCredentials;
         impl crate::auth::manager::EnvCredentialSource for NoEnvCredentials {
             fn key_names(&self, _provider: &str) -> Option<Vec<String>> {
@@ -1310,7 +1226,6 @@ mod tests {
     async fn find_models_round_trip_through_the_registry() {
         let dir = tempfile::TempDir::new().unwrap();
         let wiring = wired(dir.path(), None);
-        // The bundled catalog also answers, so query by the custom selector.
         let response = call(
             &wiring,
             "rlm.find_models",
@@ -1342,7 +1257,6 @@ mod tests {
             models[0]["selector"], "test-provider/glm-5.3",
             "exact selector match ranks first: {models:?}"
         );
-        // Default limit 8, empty query lists every searchable model.
         let response = call(
             &wiring,
             "rlm.find_models",
@@ -1358,7 +1272,6 @@ mod tests {
             .collect();
         assert!(selectors.contains(&"test-provider/glm-5.3"));
         assert!(selectors.contains(&"test-provider/glm-5.3-turbo"));
-        // Validation: query type, limit range.
         let error = call(&wiring, "rlm.find_models", json!({ "limit": 3 }))
             .await
             .unwrap_err();
@@ -1479,7 +1392,6 @@ mod tests {
         assert_eq!(throttled["accepted"], false);
         let retry = throttled["retry_after_ms"].as_u64().unwrap();
         assert!(retry > 0 && retry <= RLM_PROGRESS_NOTE_MIN_INTERVAL_MS);
-        // Validation: empty and oversized messages.
         let error = call(&wiring, "rlm.progress.note", json!({ "message": "  " }))
             .await
             .unwrap_err();
@@ -1627,8 +1539,6 @@ mod tests {
             "rlm.spawn kind must be \"decision\" when given, not \"oracle\". Only the Decision API \
              child has a kind."
         );
-        // A decision child's model comes from the `decisionModel` setting:
-        // the pair is refused instead of silently dropping the model.
         let error = call(
             &wiring,
             "rlm.run",
@@ -1642,7 +1552,6 @@ mod tests {
              model (got Some(\"p/m\"))."
         );
 
-        // Validation: prompt type, unsupported kwargs, name rules.
         let error = call(&wiring, "rlm.run", json!({ "kwargs": {} }))
             .await
             .unwrap_err();
@@ -1729,7 +1638,6 @@ mod tests {
         assert_eq!(requests[0].cwd.as_deref(), Some("/tmp"));
         drop(requests);
 
-        // Validation: empty prompt, unsupported kwargs, empty cwd.
         let error = call(
             &wiring,
             "rlm.create_session",
@@ -1832,8 +1740,6 @@ mod tests {
         assert_eq!(collected["results"][0]["status"], "done");
         assert_eq!(collected["results"][0]["settled"], true);
         assert_eq!(collected["results"][0]["answer_preview"], "all done");
-        // The per-child telemetry rides the envelope, and `None` fields
-        // stay absent on the wire.
         assert_eq!(collected["results"][0]["tool_uses"], 3);
         assert_eq!(collected["results"][0]["input_tokens"], 1_200);
         assert_eq!(collected["results"][0]["output_tokens"], 340);
@@ -1844,8 +1750,6 @@ mod tests {
             *collects.lock().await,
             vec![(vec!["sub-1".to_string()], 250u64, false)]
         );
-        // Defaults: absent targets mean every child, absent timeout is 0,
-        // absent wait_any is false.
         call(&wiring, "rlm.collect", json!({})).await.unwrap();
         assert_eq!(
             collects
@@ -1855,7 +1759,6 @@ mod tests {
                 .map(|(targets, timeout, wait_any)| (targets.clone(), *timeout, *wait_any)),
             Some((vec![], 0, false))
         );
-        // wait_any parses and reaches the host; a non-bool is refused.
         call(
             &wiring,
             "rlm.collect",
@@ -1913,9 +1816,6 @@ mod tests {
         let renames = Arc::clone(&host.renames);
         let wiring = wired(dir.path(), Some(host));
 
-        // A child rename forwards the normalized name and the trimmed
-        // session id (the Python side already resolved handles to child
-        // ids).
         let reply = call(
             &wiring,
             "rlm.rename",
@@ -1929,7 +1829,6 @@ mod tests {
             vec![("bench-runner".to_string(), Some("sub-1".to_string()))]
         );
 
-        // A self rename carries no session id.
         call(&wiring, "rlm.rename", json!({ "name": "solo" }))
             .await
             .unwrap();
@@ -1938,8 +1837,6 @@ mod tests {
             Some(&("solo".to_string(), None))
         );
 
-        // Validation: the shared spawn normalizer (the length rule) plus
-        // the rename-local broadcast guard, then the session id shape.
         let error = call(&wiring, "rlm.rename", json!({})).await.unwrap_err();
         assert_eq!(error.to_string(), "rlm.rename name must be a string");
         let error = call(&wiring, "rlm.rename", json!({ "name": "x".repeat(65) }))
@@ -1984,8 +1881,6 @@ mod tests {
     async fn no_host_rename_appends_locally_and_rejects_child_targets() {
         let dir = tempfile::TempDir::new().unwrap();
         let wiring = wired(dir.path(), None);
-        // A self rename appends the session's `session_info` name row
-        // (TS `setSessionName`).
         let renamed = call(&wiring, "rlm.rename", json!({ "name": "solo-lane" }))
             .await
             .unwrap();
@@ -1994,7 +1889,6 @@ mod tests {
             wiring.session.lock().await.get_session_name(),
             Some("solo-lane".to_string())
         );
-        // A child target requires the daemon-backed host.
         let error = call(
             &wiring,
             "rlm.rename",

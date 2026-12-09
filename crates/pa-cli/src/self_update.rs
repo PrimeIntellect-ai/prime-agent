@@ -1,25 +1,14 @@
-//! The self-update command core: the nightly-switch confirmation, the
-//! staged-activation update, and the completed-run channel persist.
-//! `prime-agent update` and `prime-agent package update`'s self target
-//! both run this one body, so the two entry points cannot diverge.
-
 use pa_core::update::version::UpdateChannel;
 
-/// One parsed self-update invocation: `prime-agent update`'s options or the
-/// `package update` self target's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelfUpdateOptions {
     pub force: bool,
     pub rollback: bool,
     pub channel: Option<UpdateChannel>,
-    /// The manual/direct install payload (`prime-agent update --archive`).
     pub archive: Option<std::path::PathBuf>,
-    /// The `http(s)://` origin recorded as the release's install source.
     pub source: Option<String>,
 }
 
-/// The settings `UpdateChannel` in the update vocabulary's wire name ("stable"/"nightly") — both
-/// entries read and persist one format.
 pub fn settings_channel_wire_name(channel: pa_core::settings::UpdateChannel) -> &'static str {
     UpdateChannel::wire_name(match channel {
         pa_core::settings::UpdateChannel::Stable => UpdateChannel::Stable,
@@ -27,9 +16,6 @@ pub fn settings_channel_wire_name(channel: pa_core::settings::UpdateChannel) -> 
     })
 }
 
-/// The nightly-switch confirmation: warn, then confirm unless `--force`. A decline
-/// changes nothing. Returns the abort exit code (75 for the interactive child,
-/// else 1) or `None`.
 pub fn confirm_nightly_switch(
     force: bool,
     channel: Option<UpdateChannel>,
@@ -67,13 +53,7 @@ pub fn confirm_nightly_switch(
     None
 }
 
-/// Run the native self-update (the staged-activation flow) with the
-/// persisted-channel default and the completed-run persist. Returns the exit
-/// code; failures print the `Error: …` line and exit 1 (including the
-/// installer-ownership message verbatim).
 pub fn run(options: &SelfUpdateOptions, persisted_wire: Option<&str>) -> i32 {
-    // The effective channel: an explicit flag wins, else the persisted one, else the running
-    // version infers it.
     let channel = options
         .channel
         .or_else(|| persisted_wire.and_then(UpdateChannel::from_wire));
@@ -98,8 +78,6 @@ pub fn run(options: &SelfUpdateOptions, persisted_wire: Option<&str>) -> i32 {
         &command_options,
     )) {
         Ok(code) => {
-            // A completed run persists an explicit switch (Complete and Skipped
-            // alike; TS `commitChannel`).
             let flag_wire = options.channel.map(UpdateChannel::wire_name);
             if (code == 0 || code == 75) && flag_wire.is_some() && flag_wire != persisted_wire {
                 let wire = flag_wire.unwrap_or_default();
@@ -130,7 +108,6 @@ pub fn run(options: &SelfUpdateOptions, persisted_wire: Option<&str>) -> i32 {
 mod tests {
     use super::*;
 
-    /// A non-tty stdin: the shell caller's confirm path.
     const NON_TTY: bool = false;
 
     #[test]
@@ -138,7 +115,6 @@ mod tests {
         let abort =
             confirm_nightly_switch(false, Some(UpdateChannel::Nightly), Some("stable"), NON_TTY);
         assert_eq!(abort, Some(1), "an unconfirmed switch aborts with failure");
-        // Already on the nightly channel: no switch, no confirmation.
         assert_eq!(
             confirm_nightly_switch(
                 false,
@@ -148,7 +124,6 @@ mod tests {
             ),
             None
         );
-        // The stable channel and no explicit channel never confirm.
         assert_eq!(
             confirm_nightly_switch(false, Some(UpdateChannel::Stable), Some("stable"), NON_TTY),
             None

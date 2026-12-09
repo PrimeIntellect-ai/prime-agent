@@ -1,8 +1,3 @@
-//! Codex WebSocket transport: connections and the per-request event loop.
-//!
-//! Each connection owns a worker task that holds the socket; requests talk to it over a command
-//! channel and receive events over a fresh channel per request.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::stream::SplitStream;
@@ -28,7 +23,7 @@ use crate::providers::openai_codex_responses::session::{session_state, CachedCon
 pub const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02-06";
 pub(crate) const SESSION_WEBSOCKET_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
 
-#[allow(unused_imports)] // re-exported for consumers of the transport module
+#[allow(unused_imports)]
 pub use crate::providers::openai_codex_responses::session::{
     clear_continuation, close_websocket_sessions, is_websocket_sse_fallback_active,
     record_request_stats, record_websocket_failure, record_websocket_sse_fallback,
@@ -37,24 +32,17 @@ pub use crate::providers::openai_codex_responses::session::{
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Command sent to a connection's worker task.
 pub(crate) enum WorkerCommand {
-    /// Send one `response.create` request; events flow over `events`.
     Send {
         body: String,
         events: mpsc::Sender<WorkerEvent>,
-        /// This request's own abort signal. A reused connection outlives the request that opened
-        /// it, so the worker races each read against the current request's token, never the
-        /// opener's (which fires when that first request's stream is dropped).
         signal: Option<CancellationToken>,
     },
     Close,
 }
 
-/// Events a worker forwards to the active request.
 pub enum WorkerEvent {
     Event(Value),
-    /// Terminal marker after the completion event (Ok) or an error (Err).
     Terminal(Result<(), CodexStreamError>),
 }
 
@@ -62,11 +50,9 @@ pub struct ContinuationState {
     pub last_request_body: Value,
     pub last_response_id: String,
     pub last_response_items: Vec<Value>,
-    /// Id of the connection whose server-side response state this chain is anchored to.
     pub connection_id: u64,
 }
 
-/// Debug counters.
 #[derive(Debug, Clone, Default)]
 pub struct WebSocketDebugStats {
     pub requests: u64,
@@ -90,9 +76,6 @@ fn next_connection_id() -> u64 {
     NEXT.fetch_add(1, Ordering::SeqCst)
 }
 
-/// Port of the TS runtime's (bun) WebSocket connect-failure surface, probe-verified against the TS
-/// binary: every connect-phase failure is a plain `Error` whose message is `WebSocket connection to
-/// '<url>' failed: <cause>` with the runtime's own cause texts.
 fn bun_connect_failure(url: &str, error: &WsError) -> WebSocketTransportError {
     let cause = match error {
         WsError::Io(io) => {
@@ -113,7 +96,6 @@ fn bun_connect_failure(url: &str, error: &WsError) -> WebSocketTransportError {
         WsError::Tls(_) => "TLS handshake failed".to_string(),
         WsError::Http(_) => "Expected 101 status code".to_string(),
         // The runtime checks the status code before the HTTP shape, so a response the transport
-        // rejects for its version or method carries the same non-101 text.
         WsError::Protocol(ProtocolError::WrongHttpVersion | ProtocolError::WrongHttpMethod) => {
             "Expected 101 status code".to_string()
         }
@@ -125,14 +107,9 @@ fn bun_connect_failure(url: &str, error: &WsError) -> WebSocketTransportError {
     WebSocketTransportError::runtime(format!("WebSocket connection to '{url}' failed: {cause}"))
 }
 
-/// Port of the TS runtime's (bun) WebSocket read-failure surface, probe-verified against the TS
-/// binary: every socket or frame failure surfaces as a close event composing `WebSocket closed
-/// {code} {reason}`. Unprobed violations compose the runtime's protocol-error envelope with the
-/// transport's own detail text.
 fn bun_read_failure(error: &WsError) -> WebSocketTransportError {
     match error {
         // The transport's EOF-without-close-frame error is the same socket death the runtime
-        // reports as the 1006 close event.
         WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
             WebSocketTransportError::close(
                 WEBSOCKET_CLOSE_CODE_ABNORMAL,
@@ -226,7 +203,6 @@ async fn spawn_connection_worker(
     Ok((command_tx, connection_id))
 }
 
-/// The worker parks between requests so a session can reuse one connection.
 async fn connection_worker(stream: WsStream, mut commands: mpsc::Receiver<WorkerCommand>) {
     let (mut sink, mut stream) = stream.split();
     loop {
@@ -269,7 +245,6 @@ async fn connection_worker(stream: WsStream, mut commands: mpsc::Receiver<Worker
     }
 }
 
-/// Read one request's events until completion, close, or error.
 async fn read_request_events(
     stream: &mut SplitStream<WsStream>,
     events: &mpsc::Sender<WorkerEvent>,
@@ -311,8 +286,6 @@ async fn read_request_events(
                             saw_completion = true;
                         }
                         if events.send(WorkerEvent::Event(event)).await.is_err() {
-                            // The request consumer is gone (its receiver was dropped); nobody
-                            // observes this text.
                             return Err(CodexStreamError::Transport(
                                 WebSocketTransportError::runtime("WebSocket request cancelled"),
                             ));
@@ -321,8 +294,7 @@ async fn read_request_events(
                             return Ok(());
                         }
                     }
-                    // Port of `parseWebSocket`'s JSON failure: a non-transport protocol error,
-                    // thrown without SSE fallback.
+                    // A non-transport protocol error, thrown without SSE fallback.
                     Err(error) => {
                         return Err(CodexStreamError::Protocol(CodexProtocolError {
                             message: format!("Invalid Codex WebSocket JSON: {error}"),
@@ -372,18 +344,15 @@ async fn read_request_events(
     }
 }
 
-/// A session-acquired connection handle.
 pub struct AcquiredConnection {
     worker: mpsc::Sender<WorkerCommand>,
     pub session_id: Option<String>,
     pub reused: bool,
-    /// A cache entry backs this connection (continuation is possible).
     pub cached: bool,
     pub connection_id: u64,
 }
 
 impl AcquiredConnection {
-    /// Send the `response.create` request and return the event channel.
     pub async fn send_request(
         &self,
         body: &Value,
@@ -416,14 +385,11 @@ impl AcquiredConnection {
         Ok(event_rx)
     }
 
-    /// Ask the worker to close the socket.
     pub async fn close(&self) {
         let _ = self.worker.send(WorkerCommand::Close).await;
     }
 }
 
-/// Reuse the session's idle connection when possible, otherwise open a fresh connection (cached per
-/// session).
 pub async fn acquire_websocket(
     url: &str,
     headers: &[(String, String)],
@@ -431,7 +397,6 @@ pub async fn acquire_websocket(
     signal: Option<CancellationToken>,
 ) -> Result<AcquiredConnection, CodexStreamError> {
     let Some(session_id) = session_id else {
-        // No session: uncached one-shot connection, closed after the request.
         let (worker, connection_id) = spawn_connection_worker(url, headers, signal).await?;
         return Ok(AcquiredConnection {
             worker,
@@ -466,7 +431,6 @@ pub async fn acquire_websocket(
         });
     }
 
-    // Fresh connection: cache it for the session unless an entry is busy.
     let entry_busy = session_state().lock().is_ok_and(|state| {
         state
             .connections
@@ -516,7 +480,6 @@ pub async fn release_connection(
 ) {
     let session_id = connection.session_id.clone();
     let Some(session_id) = session_id else {
-        // Uncached connections always close after the request.
         connection.close().await;
         return;
     };
@@ -542,8 +505,6 @@ pub async fn release_connection(
     }
 }
 
-/// Compute the continuation delta (input items beyond the cached baseline) for an
-/// otherwise-identical request body.
 pub fn get_cached_websocket_input_delta(
     body: &Value,
     continuation: &ContinuationState,
@@ -587,7 +548,6 @@ pub fn build_cached_websocket_request_body(
         return body.clone();
     };
     // Continuations are anchored to the connection that produced the response; a different socket
-    // cannot resolve their previous_response_id.
     if continuation.connection_id != connection_id {
         return body.clone();
     }
@@ -630,7 +590,6 @@ mod tests {
         assert_eq!(request["previous_response_id"], "resp_1");
         assert_eq!(request["input"], json!([{ "type": "new" }]));
 
-        // A changed non-input field or a diverged input prefix sends the full body.
         let other_model =
             json!({ "model": "other", "input": [ { "type": "a" }, { "type": "b" } ] });
         let cont = continuation(base.clone(), vec![]);
@@ -652,8 +611,6 @@ mod tests {
     }
 }
 
-/// Raw-socket WebSocket mocks for the transport tests: one connection, one scripted wire sequence
-/// per scenario, pinning the TS-binary-verified texts and the diagnostic error surface in-crate.
 #[cfg(test)]
 mod ws_wire_tests {
     use super::*;
@@ -670,25 +627,15 @@ mod ws_wire_tests {
     const OP_TEXT: u8 = 0x1;
     const OP_CLOSE: u8 = 0x8;
 
-    /// The scripted wire sequence the mock serves after the handshake request is read.
     enum MockAction {
-        /// Answer the upgrade request with a plain HTTP error.
         RejectHttp(u16),
-        /// Complete the 101 handshake with a wrong Sec-WebSocket-Accept.
         BadAcceptKey,
-        /// Send a close frame with code + reason, then FIN.
         CloseCode { code: u16, reason: &'static str },
-        /// Send a close frame with no status code, then FIN.
         CloseNoCode,
-        /// Close the TCP connection without a close frame.
         Fin,
-        /// Send a reserved data-opcode frame (0x3).
         ReservedDataOpcode,
-        /// Send a reserved control-opcode frame (0xB).
         ReservedControlOpcode,
-        /// Send a text frame with RSV1 set.
         RsvBits,
-        /// Send a non-JSON text frame.
         InvalidJson,
     }
 
@@ -761,7 +708,6 @@ mod ws_wire_tests {
                 )
                 .await
                 .expect("mock write");
-            // The client sends its response.create; give it time to arrive.
             tokio::time::sleep(Duration::from_millis(50)).await;
             match action {
                 MockAction::CloseCode { code, reason } => {
@@ -801,14 +747,11 @@ mod ws_wire_tests {
                 }
                 MockAction::RejectHttp(_) | MockAction::BadAcceptKey => {}
             }
-            // Hold the socket so the failure reaches the client cleanly.
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         format!("ws://127.0.0.1:{port}/codex/responses")
     }
 
-    /// Drive one acquire+send+read cycle and return the terminal transport error (the read loop
-    /// surfaces it after the scripted wire sequence).
     async fn request_terminal_error(action: MockAction) -> CodexStreamError {
         let url = spawn_ws_mock(action).await;
         let connection = acquire_websocket(&url, &[], None, None)
@@ -826,8 +769,6 @@ mod ws_wire_tests {
         }
     }
 
-    /// Drive one acquire against a mock that fails before the handshake completes and return the
-    /// connect-phase error.
     async fn acquire_connect_error(action: MockAction) -> WebSocketTransportError {
         let url = spawn_ws_mock(action).await;
         match acquire_websocket(&url, &[], None, None).await {
@@ -837,8 +778,6 @@ mod ws_wire_tests {
         }
     }
 
-    /// A closing or malformed server frame (reserved opcode, RSV bit) ends the request as a
-    /// transport error carrying the close code the diagnostics record.
     #[tokio::test]
     async fn a_closing_or_malformed_frame_ends_the_request_with_its_close_code() {
         for (action, code) in [
@@ -870,7 +809,6 @@ mod ws_wire_tests {
         }
     }
 
-    /// A non-101 upgrade answer or a wrong `Sec-WebSocket-Accept` never opens the connection.
     #[tokio::test]
     async fn a_failed_handshake_never_connects() {
         for action in [
@@ -883,7 +821,6 @@ mod ws_wire_tests {
         }
     }
 
-    /// An invalid JSON frame is a non-transport protocol error: thrown without the SSE fallback.
     #[tokio::test]
     async fn invalid_json_is_non_transport_error() {
         let error = request_terminal_error(MockAction::InvalidJson).await;

@@ -1,4 +1,3 @@
-//! The per-session shells and factory counts behind the agents-view activity lines.
 use super::{AgentsViewMode, DaemonClient, DaemonCommand, SessionActivity};
 use crate::bash_view::ShellCounts;
 use crate::factory_view::FactoryCounts;
@@ -65,9 +64,6 @@ fn machine_children(data: &Value) -> Vec<(String, String)> {
     rows
 }
 
-/// One fetch cycle over the live sessions, off the key loop: each session's kernel answers its
-/// own shells list and factory graph (its stored specs and live runs); the cycle lands once every
-/// session answered.
 pub(super) fn spawn_session_activity_fetch(
     client: &DaemonClient,
     sessions: Vec<String>,
@@ -111,8 +107,6 @@ pub(super) fn spawn_session_activity_fetch(
                             rest: Map::default(),
                         })
                         .await;
-                    // One reply feeds both reads: the counts fold and the
-                    // machine-children markers (the M1 chip's source).
                     match reply {
                         Ok(data) if crate::factory_view::factory_reply_lists_runs(&data) => {
                             let children = machine_children(&data);
@@ -139,7 +133,6 @@ pub(super) fn spawn_session_activity_fetch(
     rx
 }
 
-/// The daemon's no-kernel refusal reads as zero, not a failed read.
 fn count<T: Default>(reply: Result<Value>, count: impl Fn(&Value) -> Option<T>) -> Option<T> {
     match reply {
         Ok(data) => count(&data),
@@ -149,7 +142,6 @@ fn count<T: Default>(reply: Result<Value>, count: impl Fn(&Value) -> Option<T>) 
 }
 
 impl AgentsViewMode {
-    /// The roster's live sessions a fetch cycle asks: saved rows have no kernel.
     pub(super) fn live_session_ids(&self) -> Vec<String> {
         self.roster
             .iter()

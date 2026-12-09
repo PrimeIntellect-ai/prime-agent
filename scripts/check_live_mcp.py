@@ -33,8 +33,6 @@ AFTER = {'type': 'stdio', 'command': 'python3', 'args': ['-c', 'print("after")']
 
 
 def latest_probe(requests):
-    # Later turns carry earlier tool results in history. The final request
-    # must contain this phase's newly executed cell, not the old marker.
     assert requests, 'missing provider requests'
     for message in reversed(requests[-1].get('messages', [])):
         if message.get('role') != 'tool':
@@ -100,7 +98,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Client:
-    """Bounded JSONL client using each real daemon's advertised protocol."""
     def __init__(self, path, process):
         self.frames = []
         self.buffer = b''
@@ -153,7 +150,6 @@ class Client:
 
 
 def stop(process):
-    # Signal only the owned process group; the fixture never touches live services.
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -214,8 +210,6 @@ def run_case(binary, root, observation):
                 if phase == 'after':
                     settings['mcpServers'] = {'fixture-after': AFTER}
                     settings_path.write_text(json.dumps(settings))
-                    # The public reload does not rebuild the core: the same
-                    # registered handler must read live.
                     client.request({'type': 'reload', 'activeSessionId': active})
                 client.request({'type': 'prompt', 'activeSessionId': active,
                                 'message': 'Probe live MCP configuration: ' + phase})

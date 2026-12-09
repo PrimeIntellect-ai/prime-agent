@@ -1,8 +1,3 @@
-//! The `/model` picker's catalog surface: serve the current validated
-//! snapshot instantly and refresh in the background (a deliberate
-//! divergence from TS, which awaits the refresh inside the request); a
-//! changed snapshot broadcasts `model_catalog_changed`.
-
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -11,8 +6,6 @@ use serde_json::{json, Value};
 use crate::protocol::{response_success, DaemonResponse};
 use crate::worker::{OutboundFrame, Worker};
 
-/// The catalog background-refresh coalescing gate: at most one refresh
-/// with one queued trailing re-arm, so concurrent opens cost one cycle.
 #[derive(Default)]
 pub(crate) struct RefreshGate {
     in_flight: std::sync::atomic::AtomicBool,
@@ -20,8 +13,6 @@ pub(crate) struct RefreshGate {
 }
 
 impl Worker {
-    /// `get_model_catalog`: the full catalog and configured providers from
-    /// the current validated snapshot — never a network request here.
     pub(crate) fn handle_get_model_catalog(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_model_catalog") {
             return response;
@@ -38,8 +29,6 @@ impl Worker {
             .cloned()
             .collect::<Vec<_>>();
         let served = catalog_payload(&registry, &available);
-        // An observed credential-scope change forces the refresh; the
-        // observation consumes the scope, so one change forces exactly once.
         let credentials = pa_core::models::prime_credentials_for_dir(&agent_dir);
         let catalog = pa_core::models::catalog_for(Some(&models_json));
         let trigger = if catalog.credentials_changed(credentials.as_ref()) {
@@ -51,14 +40,9 @@ impl Worker {
         response_success(None, "get_model_catalog", Some(served))
     }
 
-    /// The background catalog refresh: the same awaited chain the TS
-    /// request runs, settled off the response path; failures keep the
-    /// last-good snapshot and stay silent.
     fn spawn_catalog_refresh(&self, trigger: pa_core::models::RefreshTrigger, served: Value) {
         let gate = std::sync::Arc::clone(&self.model_catalog_refresh_gate);
         if gate.in_flight.swap(true, Ordering::SeqCst) {
-            // A refresh already runs: remember the request and return — the
-            // running task re-arms exactly once when it lands.
             gate.queued.store(true, Ordering::SeqCst);
             return;
         }
@@ -88,20 +72,14 @@ impl Worker {
                     return;
                 }
                 if gate.in_flight.swap(true, Ordering::SeqCst) {
-                    // A later request re-armed first; its task covers the
-                    // trailing refresh.
                     return;
                 }
-                // The trailing re-arm stays gated: the next request's own
-                // scope observation re-detects and forces any flip.
                 trigger = pa_core::models::RefreshTrigger::PickerOpen;
             }
         });
     }
 }
 
-/// The wire payload of one catalog snapshot: the full catalog minus
-/// unauthorized private Prime Inference models, plus sorted providers.
 pub(crate) fn catalog_payload(
     registry: &pa_core::models::ModelRegistry,
     available: &[pa_types::ai::Model],
@@ -148,20 +126,11 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // NOTE on ambient credentials: these tests pin the Prime Inference
-    // scope through the temp agent dir's auth.json — an ambient
-    // `PRIME_API_KEY` would win over the stored credential and change
-    // the resolved scope.
-
-    /// One scripted answer: raw bytes, or a gate the test releases.
     enum Answer {
         Raw(Vec<u8>),
         Gate(tokio::sync::oneshot::Receiver<Vec<u8>>),
     }
 
-    /// A scripted loopback HTTP server for the two catalog fetch layers:
-    /// every request head is recorded; answers come from a shared queue
-    /// (the last raw answer repeats; a gate parks its request).
     struct CatalogServer {
         port: u16,
         requests: Arc<Mutex<Vec<String>>>,
@@ -256,14 +225,11 @@ mod tests {
         format!("HTTP/1.1 {code} {reason}\r\ncontent-length: 0\r\n\r\n").into_bytes()
     }
 
-    /// A gate the test releases later (the held-open catalog fetch).
     fn gate() -> (tokio::sync::oneshot::Sender<Vec<u8>>, Answer) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         (sender, Answer::Gate(receiver))
     }
 
-    /// One provider-catalog aggregate entry riding a compiled transport
-    /// tuple (probe ids must stay outside the compiled catalog).
     fn catalog_aggregate(ids: &[&str]) -> String {
         let anthropic = pa_models::transports::compiled_models()
             .iter()
@@ -290,9 +256,6 @@ mod tests {
         serde_json::to_string(&json!({"schemaVersion": 1, "models": models})).unwrap()
     }
 
-    /// The Prime Inference `/models` payload: every compiled entry (the
-    /// coverage gate needs them) plus one public marker the compiled
-    /// catalog provably lacks, so a landed refresh visibly changes it.
     fn pi_snapshot_payload(marker: &str) -> String {
         pi_snapshot_payload_with(marker, Vec::new())
     }
@@ -407,10 +370,6 @@ mod tests {
         .expect("write models.json");
     }
 
-    /// The hermetic fixture: a temp agent dir, both fetch layers aimed at
-    /// the scripted server, a process-shared catalog, and a created
-    /// worker. Returns once the create-path refresh has fully settled,
-    /// so later fetch counts are deterministic.
     struct Fixture {
         dir: PathBuf,
         agent_dir: PathBuf,
@@ -518,8 +477,6 @@ mod tests {
             .any(|model| model["id"] == id)
     }
 
-    /// The payload's models are in canonical (provider, id) order: the
-    /// served and refreshed snapshots are compared verbatim.
     fn assert_canonical_models_order(payload: &Value) {
         let models = payload["models"].as_array().expect("models array");
         let keys: Vec<(String, String)> = models
@@ -536,8 +493,6 @@ mod tests {
         assert_eq!(keys, sorted, "the payload's models are canonically ordered");
     }
 
-    /// Whether a `model_catalog_changed` frame arrives within `bound`
-    /// (other frames pass through): the negative-assert seam.
     async fn catalog_changed_within(
         events: &mut tokio::sync::broadcast::Receiver<Arc<OutboundFrame>>,
         bound: Duration,
@@ -555,8 +510,6 @@ mod tests {
         .unwrap_or(false)
     }
 
-    /// Await the next `model_catalog_changed` frame (other frames pass
-    /// through; a bounded deadline replaces any fixed wait).
     async fn await_catalog_changed(
         events: &mut tokio::sync::broadcast::Receiver<Arc<OutboundFrame>>,
     ) {
@@ -577,8 +530,6 @@ mod tests {
     #[tokio::test]
     async fn picker_open_returns_instantly_and_the_auth_change_refresh_lands() {
         let mut fixture = fixture(create_phase_answers()).await;
-        // A login switched the account between the create path's warm-up
-        // and this picker open: the scope observation detects the change.
         write_auth_json(&fixture.agent_dir, "sk-account-b", "team-b");
         let (release, held) = gate();
         fixture.server.push(held);
@@ -591,7 +542,6 @@ mod tests {
 
         let started = Instant::now();
         let served = get_model_catalog(&fixture.worker, "catalog-session").await;
-        // The response returned while the catalog fetch was still held.
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the picker-open response waited on the fetch"
@@ -614,9 +564,6 @@ mod tests {
         assert!(has_model(&fresh, "live/team-b-marker"));
         assert!(!has_model(&fresh, "live/team-a-marker"));
         assert!(!has_model(&fresh, "internal/team-a-private"));
-        // The refreshed requests carried the new credentials only. The
-        // team header carries the account's EFFECTIVE team — an ambient
-        // `PRIME_TEAM_ID` pins it (the production pin), else team-b rides.
         let pinned_team = std::env::var("PRIME_TEAM_ID")
             .ok()
             .map(|value| value.trim().to_string())
@@ -642,8 +589,6 @@ mod tests {
                 .all(|header| header.contains("Bearer sk-account-b")),
             "no old credentials leak into the refreshed fetches: {auth_headers:?}"
         );
-        // Header names are case-insensitive and the client writes them
-        // lowercase: match the name case-insensitively, the value exactly.
         assert!(
             refreshed_heads.iter().any(|head| {
                 head.to_ascii_lowercase()
@@ -690,8 +635,6 @@ mod tests {
         assert_eq!(second, third);
         assert_eq!(third, fourth);
         assert_eq!(fourth, fifth);
-        // Exactly one refresh left the worker while the provider fetch was
-        // held; the deadline is on the request log, never a fixed sleep.
         let deadline = Instant::now() + Duration::from_secs(10);
         while fixture.server.request_count() < requests_before + 1 {
             assert!(
@@ -725,8 +668,6 @@ mod tests {
         assert_canonical_models_order(&fresh);
     }
 
-    /// Repeat picker opens inside the hourly window stay gated: no new
-    /// fetches, no event, so event -> re-fetch -> refresh terminates.
     #[tokio::test]
     async fn repeat_opens_inside_the_gate_add_no_fetches_and_stay_silent() {
         let mut fixture = fixture(create_phase_answers()).await;
@@ -826,7 +767,6 @@ mod tests {
     #[tokio::test]
     async fn reload_force_refreshes_ttl_fresh_model_catalogs() {
         let mut fixture = fixture(create_phase_answers()).await;
-        // Both caches are fresh (within the 1-hour TTL) after create.
         let before = get_model_catalog(&fixture.worker, "catalog-session").await;
         assert!(has_model(&before, "probe-v1"));
         assert!(has_model(&before, "live/team-a-marker"));
@@ -834,7 +774,6 @@ mod tests {
         assert!(!has_model(&before, "z-ai/glm-5.4"));
         let requests_before = fixture.server.request_count();
 
-        // Upstream publishes new provider + Prime Inference models while the 1h TTL is still fresh.
         fixture
             .server
             .push(Answer::Raw(ok_json(&catalog_aggregate(&["probe-v2"]))));
@@ -856,7 +795,6 @@ mod tests {
             reload.data
         );
 
-        // Reload must have awaited a forced fetch of both layers despite the fresh 1-hour TTL.
         assert!(
             fixture.server.request_count() >= requests_before + 2,
             "reload must bypass the 1h TTL and refetch both catalogs; requests: {:?}",
@@ -866,7 +804,6 @@ mod tests {
             catalog_changed_within(&mut fixture.events, Duration::from_secs(2)).await,
             "reload must broadcast model_catalog_changed when new models appear"
         );
-        // Immediately after reload resolves (no polling/sleep), /model sees the newly published models.
         let after = get_model_catalog(&fixture.worker, "catalog-session").await;
         assert!(
             has_model(&after, "probe-v2"),
@@ -975,7 +912,7 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn reload_updates_live_rlm_find_models_registry() {
         let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
@@ -1015,7 +952,6 @@ mod tests {
             )
             .await;
         assert!(created.success, "create failed: {created:?}");
-        // Wait for create-phase refresh to settle.
         let snapshot = agent_dir.join("models/prime-inference-models-cache.json");
         let deadline = Instant::now() + Duration::from_secs(30);
         while !snapshot.exists() {
@@ -1056,7 +992,6 @@ mod tests {
             "z-ai/glm-5.4 must be absent from rlm.find_models before /reload"
         );
 
-        // Publish z-ai/glm-5.4 upstream and run /reload.
         server.push(Answer::Raw(ok_json(&catalog_aggregate(&["probe-v2"]))));
         server.push(Answer::Raw(ok_json(&pi_snapshot_payload_with(
             "z-ai/glm-5.4",

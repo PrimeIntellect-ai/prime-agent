@@ -1,8 +1,3 @@
-//! Model-facts switch e2e: a daemon `set_model` must rebind the kernel's
-//! turn-boundary model facts to the switched-to model — `model.info` and
-//! `compact.status`'s context window keep answering with the
-//! session-creation model otherwise (the operator's `attach_image` vision
-//! refusal on a switched-to vision model).
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -16,8 +11,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -70,9 +63,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Su
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -86,7 +76,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Su
     }
 }
 
-/// JSONL supervisor client (command envelopes, id-matched responses).
 struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -154,10 +143,6 @@ impl Client {
     }
 }
 
-/// The models.json pair the switch walks: `text-a` is text-only with a
-/// 100k window, `vision-b` takes images with a 200k window. Both carry the
-/// faux api so the scripted turn streams through the registered faux
-/// provider whatever model the session runs.
 fn write_models_json(agent_dir: &Path) {
     std::fs::write(
         agent_dir.join("models.json"),
@@ -195,8 +180,6 @@ fn write_models_json(agent_dir: &Path) {
     .expect("write models.json");
 }
 
-/// One probe cell: the kernel-side `model.info` and `compact.status` host
-/// requests answered inside the turn, written to a receipt for the verifier.
 fn probe_cell(receipt: &Path) -> String {
     format!(
         "import json\nfrom rlm import host_request\npayload = {{}}\npayload[\"model_info\"] = await host_request(\"model.info\", {{}})\npayload[\"compact_status\"] = await host_request(\"compact.status\", {{}})\nopen({receipt:?}, \"w\").write(json.dumps(payload))\nprint(\"FACTS_PROBED\")",
@@ -204,7 +187,6 @@ fn probe_cell(receipt: &Path) -> String {
     )
 }
 
-/// A faux script whose two turns each run one probe cell and settle.
 fn write_faux_script(dir: &Path, on_a: &Path, on_b: &Path) -> PathBuf {
     let script = dir.join("faux.json");
     std::fs::write(
@@ -232,7 +214,6 @@ fn write_faux_script(dir: &Path, on_a: &Path, on_b: &Path) -> PathBuf {
     script
 }
 
-/// Run one turn (prompt + idle wait) on the session.
 fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     client.send_command(
         id,
@@ -249,9 +230,6 @@ fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     assert_eq!(idle["success"], true, "wait_for_idle failed: {idle}");
 }
 
-/// Read a probe cell's receipt: the cell runs inside a settled turn, so
-/// the file is on disk once the idle wait returns. A missing receipt
-/// means the tool call failed — the turn's tool result names why.
 fn read_receipt(client: &mut Client, session_id: &str, receipt: &Path, read_id: &str) -> Value {
     let raw = std::fs::read_to_string(receipt).unwrap_or_else(|error| {
         client.send_command(
@@ -272,9 +250,6 @@ fn read_receipt(client: &mut Client, session_id: &str, receipt: &Path, read_id: 
     serde_json::from_str(&raw).unwrap_or_else(|error| panic!("receipt {raw:?}: {error}"))
 }
 
-/// A `set_model` switch must rebind the kernel's model facts: the second
-/// turn's cell answers the switched-to model's `model.info` and context
-/// window, not the session-creation model's.
 #[test]
 fn set_model_rebinds_the_kernel_model_facts() {
     let Some(kernel_python) = kernel_python() else {
@@ -313,8 +288,6 @@ fn set_model_rebinds_the_kernel_model_facts() {
         .expect("active session id")
         .to_string();
 
-    // Turn 1 builds the session on the creation model; its cell records
-    // the facts the session started with.
     run_turn(&mut client, &session_id, "probe the creation model", "t1");
     let facts_on_a = read_receipt(&mut client, &session_id, &on_a, "gm-a");
     assert_eq!(
@@ -339,7 +312,6 @@ fn set_model_rebinds_the_kernel_model_facts() {
     let switched = client.read_response("sm");
     assert_eq!(switched["success"], true, "set_model failed: {switched}");
 
-    // Turn 2's cell must answer the switched-to model.
     run_turn(&mut client, &session_id, "probe the switched model", "t2");
     let facts_on_b = read_receipt(&mut client, &session_id, &on_b, "gm-b");
     assert_eq!(

@@ -1,18 +1,11 @@
-//! Durable `thread_goal_state` persistence (the #238 durability gap): the
-//! session file carries the `thread_goal_state` rows a started goal writes,
-//! and a worker killed mid-goal rebuilds with the goal rehydrated — objective,
-//! usage counters, and continuation count from the durable rows, not a fresh engine.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -61,8 +54,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
         .stderr(Stdio::null())
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // A supervisor killed at teardown must not leak session workers (the supervisor-lost
-        // exit runs here).
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -76,8 +67,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Supervisor {
     }
 }
 
-/// One client connection: request/response plus the session events that stream while a response is
-/// outstanding.
 struct Client {
     reader: BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -180,8 +169,6 @@ impl Client {
     }
 }
 
-/// The harness: a supervisor, a faux-scripted session over the real engine (compaction with a tiny
-/// keep window), and the session file the durable rows land in.
 struct Harness {
     dir: tempfile::TempDir,
     _supervisor: Supervisor,
@@ -194,8 +181,6 @@ fn setup(name: &str) -> Harness {
     let agent_dir = dir.path().join("agent");
     let session_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
-    // A tiny keep window: the manual compact always has a cut, so the post-compaction
-    // goal-continue branch runs (the mint that bumps `continuationsUsed` durably).
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({
@@ -211,13 +196,10 @@ fn setup(name: &str) -> Harness {
     std::fs::write(
         &script,
         json!({
-                    "engine": "faux",
-        // The goal-continuation loop mints one continuation per natural turn end while the
-        // goal is ACTIVE — unbounded churn, so a finite script can run dry mid-flow (registered
-        // red red-goal-recovery-faux-exhaustion-20260926-1). The repeat-last knob opts out.
-                    "repeatLastResponse": true,
-                    "responses": responses,
-                })
+            "engine": "faux",
+            "repeatLastResponse": true,
+            "responses": responses,
+        })
         .to_string(),
     )
     .expect("write faux script");
@@ -243,7 +225,6 @@ fn setup(name: &str) -> Harness {
         .or_else(|| created["data"]["id"].as_str())
         .expect("active session id")
         .to_string();
-    // Session events only reach attached wire clients; attach for the `goal_update` announcements.
     client.send_command(
         "a1",
         &json!({ "type": "attach", "activeSessionId": session_id }),
@@ -269,7 +250,6 @@ impl Harness {
             .expect("one session file")
     }
 
-    /// The session file's `thread_goal_state` custom rows, in file order.
     fn goal_state_rows(&self) -> Vec<Value> {
         std::fs::read_to_string(self.session_file())
             .expect("session file readable")
@@ -306,8 +286,6 @@ impl Harness {
         self.client.drain_events(Duration::from_secs(1));
     }
 
-    /// The f18-battery prompt form: send and wait without the quiet drain — the goal-continuation
-    /// loop keeps the socket from ever going quiet.
     fn prompt_racing_the_loop(&mut self, id: &str, message: &str) {
         self.client.send_command(
             id,
@@ -321,8 +299,6 @@ impl Harness {
         assert_eq!(done["success"], true, "prompt {id} failed: {done}");
     }
 
-    /// The bounded event wait: read streaming events until one matches `predicate` (the deadline
-    /// catches a stall) — the quiet `drain_events` cannot observe a mid-churn moment.
     fn wait_for_event(&mut self, what: &str, predicate: impl Fn(&Value) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut line = String::new();
@@ -372,10 +348,7 @@ impl Harness {
 fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
     let mut harness = setup("goal-recovery");
 
-    // A started goal persists as a `thread_goal_state` row; the start turn's mint makes the durable
-    // count at least 1.
     harness.prompt_racing_the_loop("g1", &format!("/goal {OBJECTIVE}"));
-    // Pause immediately (the f18 battery pattern): the purge withdraws the queued continuation.
     harness.prompt_racing_the_loop("g2", "/goal pause");
     harness.client.drain_events(Duration::from_secs(1));
     let goal = harness.latest_goal_row();
@@ -387,7 +360,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         "the start turn never minted a continuation: {goal}"
     );
 
-    // Seed work turns so the manual compact has a cut (the goal is paused: nothing mints).
     harness.prompt("s1", "first work turn for the cut");
     harness.prompt("s2", "second work turn for the cut");
     let goal = harness.latest_goal_row();
@@ -397,8 +369,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         "a paused goal consumed continuation slots: {goal}"
     );
 
-    // Resume, then pause again before the loop churns: the resumed driver runs
-    // its continuation turn and the pause keeps the queue quiet.
     harness.prompt_racing_the_loop("r0", "/goal resume");
     harness.prompt_racing_the_loop("r0p", "/goal pause");
     harness.client.drain_events(Duration::from_secs(1));
@@ -410,8 +380,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         "the resume never minted: {goal}"
     );
 
-    // The compact mints the owed continuation on the reactivated goal: resume, compact, pause — the
-    // minted count is durable.
     harness.prompt_racing_the_loop("r1", "/goal resume");
     harness.client.send_command(
         "c2",
@@ -459,8 +427,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         .status();
     std::thread::sleep(Duration::from_secs(3));
 
-    // The recovered prompt retries until the new worker serves it (attempts race the
-    // respawn backoff).
     let deadline = Instant::now() + Duration::from_mins(3);
     let recovered = loop {
         assert!(Instant::now() < deadline, "the session never recovered");
@@ -484,7 +450,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
     );
     harness.client.drain_events(Duration::from_secs(1));
 
-    // The rebuilt worker answers with the rehydrated goal, never a fresh engine's empty state.
     harness.client.send_command(
         "st2",
         &json!({
@@ -508,9 +473,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         pre_kill_count,
         "connection state goal: {connection}"
     );
-    // Creation-based timer (operator ruling 2026-09-28): `timeUsedSeconds` is the
-    // goal's age since `createdAt`, computed fresh on every read — never an accumulating
-    // counter (the pre-ruling compounding read hours).
     assert!(
         goal["createdAt"].is_u64(),
         "the served goal carries its creation time: {connection}"
@@ -537,7 +499,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         "a post-recovery announcement reset the count: {recovery_announcements:?}"
     );
 
-    // A resumed turn's accounting continues from the rehydrated base.
     harness.prompt_racing_the_loop("rr", "/goal resume");
     harness.prompt_racing_the_loop("rrp", "/goal pause");
     harness.client.drain_events(Duration::from_secs(1));
@@ -557,8 +518,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
         "usage accounting never continued: {goal}"
     );
 
-    // The post-recovery compact runs over the durable history (TS one-store recovery, #243):
-    // the walk sees the pre-crash conversation, never the fresh engine's empty branch.
     let pre_final_count = harness.latest_goal_row()["continuationsUsed"]
         .as_u64()
         .unwrap();
@@ -608,10 +567,6 @@ fn killed_mid_goal_worker_rehydrates_the_goal_with_counts() {
     );
 }
 
-/// Deterministic-red regression for the registered flake
-/// `red-goal-recovery-faux-exhaustion-20260926-1`: the goal-continuation loop's unbounded
-/// churn can empty a finite script queue mid-flow; the last scripted reply's `message_end`
-/// is the witness.
 #[test]
 fn repeat_last_script_stays_answerable_once_the_goal_churn_empties_it() {
     let mut harness = setup("goal-recovery-exhaustion");
@@ -625,7 +580,6 @@ fn repeat_last_script_stays_answerable_once_the_goal_churn_empties_it() {
     });
 
     harness.prompt_racing_the_loop("x1", "keep working past the scripted depth");
-    // A quiet teardown: the pause withdraws the minted continuation before the harness drops.
     harness.prompt_racing_the_loop("x2", "/goal pause");
     harness.client.drain_events(Duration::from_secs(1));
 }

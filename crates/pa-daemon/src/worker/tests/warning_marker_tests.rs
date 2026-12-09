@@ -1,15 +1,7 @@
-//! The Anthropic subscription warning's once-per-session-lifecycle gate at
-//! the worker surface (operator directive 2026-09-29): the
-//! `mark_anthropic_warning_shown` command persists the marker row through
-//! the session file, `get_state` serves the hydrated flag, a repeated mark
-//! is idempotent, and a fresh worker's open of the same file reads the same
-//! gate — the reattach/resume contract.
 use super::*;
 use crate::engine::{EngineEvent, PromptRequest};
 use crate::worker::WorkerConfig;
 
-/// The scripted harness engine (the create-path seams keep their trait
-/// defaults; the run seams stay inert — this suite drives no turn).
 struct QuietEngine;
 impl SessionEngine for QuietEngine {
     fn run_prompt(
@@ -85,8 +77,6 @@ async fn the_mark_command_persists_and_serves_the_gate() {
         .await;
     assert!(created.success, "create failed: {created:?}");
 
-    // Before the mark the gate is closed: `get_state` carries the flag a
-    // reattach reads.
     let state = worker.dispatch("get_state", &json!({})).await;
     assert!(state.success, "{state:?}");
     assert_eq!(
@@ -95,7 +85,6 @@ async fn the_mark_command_persists_and_serves_the_gate() {
         "an unmarked session reports the gate closed"
     );
 
-    // The mark: persisted through the session file.
     let marked = worker
         .dispatch("mark_anthropic_warning_shown", &json!({}))
         .await;
@@ -110,7 +99,6 @@ async fn the_mark_command_persists_and_serves_the_gate() {
         "the marker row reached the session file: {text}"
     );
 
-    // `get_state` serves the gate open.
     let state = worker.dispatch("get_state", &json!({})).await;
     assert_eq!(
         state.data.as_ref().unwrap().get("anthropicWarningShown"),
@@ -118,7 +106,6 @@ async fn the_mark_command_persists_and_serves_the_gate() {
         "the marked session reports the gate open"
     );
 
-    // A repeated mark is idempotent: one marker row, not one per client.
     let again = worker
         .dispatch("mark_anthropic_warning_shown", &json!({}))
         .await;
@@ -130,8 +117,6 @@ async fn the_mark_command_persists_and_serves_the_gate() {
         "the idempotent mark appended no second row"
     );
 
-    // The reattach/resume contract: a fresh worker's session file opens
-    // with the gate hydrated (the replacement/replay read).
     let reopened = crate::session_store::SessionFile::open(&file).unwrap();
     assert!(
         reopened.anthropic_warning_shown(),

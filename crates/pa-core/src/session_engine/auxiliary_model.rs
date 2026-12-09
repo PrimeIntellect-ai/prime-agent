@@ -1,22 +1,13 @@
-//! Auxiliary-model routing for background summarizer passes: compaction
-//! and branch summaries resolve their model through the `auxiliaryModel`
-//! setting, so their one-off prompts stay off the prompt-cache prefix; an
-//! unset, equal, or unusable selector falls back to the session model.
-
 use std::path::PathBuf;
 
 use pa_types::ai::Model;
 
-/// The directories the settings (`auxiliaryModel`, `allowedModels`) and the
-/// model registry resolve against; `None` keeps the session model.
 #[derive(Debug, Clone)]
 pub struct AuxiliaryModelContext {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
 }
 
-/// The session fallback for a summarizer call, WITH its merged request
-/// headers — the registry's single team header, shipped like the session's own requests.
 pub(crate) fn session_fallback_with_headers(
     context: &AuxiliaryModelContext,
     session_model: &Model,
@@ -33,8 +24,6 @@ pub(crate) fn session_fallback_with_headers(
     }
 }
 
-/// One routed summarizer target: the model, the key, and the merged
-/// request headers its provider needs.
 #[derive(Debug, Clone)]
 pub struct ResolvedAuxiliaryModel {
     pub model: Model,
@@ -42,18 +31,12 @@ pub struct ResolvedAuxiliaryModel {
     pub headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
-/// The fallback warning: the selector is logged, never the auth-stack
-/// error details (those can embed credential material).
 fn warn_fallback(selector: &str, purpose: &str) {
     eprintln!(
         "Warning: auxiliaryModel \"{selector}\" unusable for {purpose}; using the session model."
     );
 }
 
-/// Resolve a background summarizer pass's model through the `auxiliaryModel`
-/// setting; `session_model` + `session_api_key` are the fallback.
-/// `required_context_tokens` is the pass's request size (None when unknown):
-/// a smaller known auxiliary window falls back instead of failing on the wire.
 #[must_use]
 pub fn resolve_auxiliary_model(
     context: &AuxiliaryModelContext,
@@ -66,7 +49,6 @@ pub fn resolve_auxiliary_model(
         session_fallback_with_headers(context, session_model, session_api_key.map(str::to_string))
     };
     let settings = crate::settings::SettingsManager::create(&context.cwd, &context.agent_dir);
-    // A malformed or whitespace value behaves as unset.
     let selector = settings
         .get_auxiliary_model()
         .map(|selector| selector.trim().to_lowercase())
@@ -77,17 +59,12 @@ pub fn resolve_auxiliary_model(
     if format!("{}/{}", session_model.provider, session_model.id).to_lowercase() == selector {
         return fallback();
     }
-    // The daemon's `allowedModels` pin (rust-only guardrail, no TS
-    // equivalent) covers every pass model: a selector outside the pin
-    // falls back to the session model.
     if let Some(allowlist) = settings.get_allowed_models() {
         if !crate::models::model_allowed(&selector, &allowlist) {
             warn_fallback(&selector, purpose);
             return fallback();
         }
     }
-    // The TS find runs over the authenticated, non-stale catalog
-    // (`_authenticatedRlmModels`); the registry's set is the same filter.
     let auth = crate::auth::AuthStorage::create(&context.agent_dir);
     let mut registry =
         crate::models::ModelRegistry::create(auth, context.agent_dir.join("models.json"));
@@ -132,8 +109,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The custom provider the auxiliary model lives under (an `apiKey` on
-    /// the provider config is configured auth for the registry).
     const MODELS_JSON: &str = r#"{
       "providers": {
         "testaux": {
@@ -145,8 +120,6 @@ mod tests {
       }
     }"#;
 
-    /// The tempdir must outlive the resolve call (the registry reads
-    /// models.json on demand); each test keeps the handle in scope.
     fn context_with_settings(
         settings: &serde_json::Value,
     ) -> (tempfile::TempDir, AuxiliaryModelContext) {
@@ -164,8 +137,6 @@ mod tests {
         (dir, context)
     }
 
-    /// The session fallback resolves its MERGED headers through the same
-    /// registry the session's own requests use.
     #[test]
     fn the_session_fallback_keeps_the_merged_headers() {
         let (dir, context) = context_with_settings(&serde_json::json!({}));

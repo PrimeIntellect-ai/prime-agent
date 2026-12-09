@@ -1,6 +1,3 @@
-//! Headless e2e for the `/plugins` command (TS `handlePluginsCommand` ->
-//! `showServiceCatalogPicker`): opens the external-services catalog view
-//! (the merged `/mcp` view) and an argument prefills the search field.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -15,7 +12,6 @@ use support::{
 };
 
 impl MockSupervisor {
-    /// Serve one connection: the roster carries two catalog services.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(stream, &[], |writer, Request { id, kind, .. }| {
@@ -42,8 +38,6 @@ impl MockSupervisor {
     }
 }
 
-/// The daemon roster: two catalog services (the resolved `services` cards
-/// the catalog picker renders).
 fn roster_data(id: &str) -> Value {
     json!({
         "type": "response",

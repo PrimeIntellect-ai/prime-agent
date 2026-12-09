@@ -6,14 +6,11 @@ use super::{AgentsViewScope, Rollup, SelectionKey};
 use crate::agents_view_state::{summary_for_record, UnifiedRecord};
 use crate::subagents::{depth_consistent_binding, is_subagent_summary, summary_parent_keys};
 
-/// The record hierarchy: every record by its aliases, and each record's children by parent
-/// linkage.
 struct RecordIndex {
     by_key: HashMap<String, usize>,
     children_by_parent: HashMap<usize, Vec<usize>>,
 }
 
-/// Build the record hierarchy.
 fn build_record_index(records: &[UnifiedRecord]) -> RecordIndex {
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
@@ -37,8 +34,6 @@ fn build_record_index(records: &[UnifiedRecord]) -> RecordIndex {
     }
 }
 
-/// The record one parent-reference key list resolves to (daemon summary keys first, then the
-/// saved catalog's parent path).
 fn find_parent_index(
     records: &[UnifiedRecord],
     by_key: &HashMap<String, usize>,
@@ -50,8 +45,6 @@ fn find_parent_index(
         .filter(|parent| *parent != index)
 }
 
-/// Every parent-reference key of one record: daemon summary keys first, then the saved catalog's
-/// parent path.
 fn parent_keys(record: &UnifiedRecord) -> Vec<String> {
     let mut keys = parent_reference_keys(record);
     if let Some(saved) = &record.saved {
@@ -64,7 +57,6 @@ fn parent_keys(record: &UnifiedRecord) -> Vec<String> {
     keys
 }
 
-/// The parent-reference keys of one record's daemon summary.
 fn parent_reference_keys(record: &UnifiedRecord) -> Vec<String> {
     record
         .daemon
@@ -73,10 +65,6 @@ fn parent_reference_keys(record: &UnifiedRecord) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The `parent` record's session file, live summary first, saved catalog
-/// row second (both serve absolute paths; an empty string is absent — a
-/// `--no-session` worker's in-memory store publishes one, and every other
-/// TUI accessor of the fact reads it the same way).
 fn parent_record_file(parent: &UnifiedRecord) -> Option<&str> {
     parent
         .daemon
@@ -94,8 +82,6 @@ fn parent_record_file(parent: &UnifiedRecord) -> Option<&str> {
         })
 }
 
-/// Whether `parent` sits exactly one level above `child`'s live summary: a fork's source binding
-/// sits at the SAME depth and is a sibling, never a parent.
 pub(super) fn depth_consistent_parent(daemon: &Value, parent: &UnifiedRecord) -> bool {
     let parent_depth = parent
         .daemon
@@ -112,9 +98,6 @@ pub(super) fn depth_consistent_parent(daemon: &Value, parent: &UnifiedRecord) ->
     depth_consistent_binding(daemon, parent_record_file(parent), parent_depth)
 }
 
-/// Whether `child` rolls up under `parent`: agent lineage only — a branched/forked session links
-/// to its source but is a sibling chat, so it never nests or double-books totals. Resident
-/// children carry the subagent runtime kind; saved children go by depth.
 pub(super) fn is_subagent_descendant(child: &UnifiedRecord, parent: &UnifiedRecord) -> bool {
     if let Some(daemon) = &child.daemon {
         return is_subagent_summary(daemon) || depth_consistent_parent(daemon, parent);
@@ -197,7 +180,6 @@ pub fn compute_rollups(records: &[UnifiedRecord]) -> HashMap<String, Rollup> {
         .collect()
 }
 
-/// The record a scope key resolves to (active id first, then session id).
 fn scope_root_index(records: &[UnifiedRecord], scope: &AgentsViewScope) -> Option<usize> {
     if let Some(active) = &scope.active_session_id {
         if let Some(position) = records.iter().position(|record| {
@@ -219,9 +201,6 @@ fn scope_root_index(records: &[UnifiedRecord], scope: &AgentsViewScope) -> Optio
     })
 }
 
-/// Restrict records to the scoped root and every descendant (the root itself is included —
-/// row building excludes it from the visible roots). `None` when the scope root is not in the
-/// record set.
 #[must_use]
 pub fn scope_to_subtree(
     records: &[UnifiedRecord],
@@ -250,7 +229,6 @@ pub fn scope_to_subtree(
     )
 }
 
-/// Session ids of the scope root's own ancestors, root-most first.
 pub fn scope_ancestors(records: &[UnifiedRecord], scope: &AgentsViewScope) -> Vec<String> {
     let index = build_record_index(records);
     let Some(mut current) = scope_root_index(records, scope) else {
@@ -275,8 +253,6 @@ pub fn scope_ancestors(records: &[UnifiedRecord], scope: &AgentsViewScope) -> Ve
     ancestors
 }
 
-/// Whether `anchor` sits in the subtree of the session `root`. `None` while the record set cannot
-/// tell: the anchor is unknown, or its parent chain ends on a parent that has not loaded yet.
 pub(crate) fn subtree_contains(
     records: &[UnifiedRecord],
     root: &str,
@@ -301,7 +277,6 @@ pub(crate) fn subtree_contains(
     None
 }
 
-/// Whether the session has direct children on the record set.
 #[must_use]
 pub fn has_session_children(records: &[UnifiedRecord], key: &SelectionKey) -> bool {
     let index = build_record_index(records);
@@ -331,11 +306,6 @@ pub fn has_session_children(records: &[UnifiedRecord], key: &SelectionKey) -> bo
     })
 }
 
-/// The scope root's facts the scoped view renders and creates with:
-/// `child_depth` is the root's `rlmDepth + 1` (TS `getAgentsViewDepth`) —
-/// the view's depth label and the depth a session created in this scope
-/// runs at; `session_file` is the root's file exactly as the forest links
-/// children to it ([`parent_record_file`]); `cwd` is the root's directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScopeRoot {
     pub(crate) child_depth: u32,
@@ -343,12 +313,9 @@ pub(crate) struct ScopeRoot {
     pub(crate) cwd: Option<String>,
 }
 
-/// The scope root's facts, `None` when the root is not in the record set.
 pub(crate) fn scope_root(records: &[UnifiedRecord], scope: &AgentsViewScope) -> Option<ScopeRoot> {
     scope_root_index(records, scope).map(|root| {
         let summary = summary_for_record(&records[root]);
-        // `rlmDepth` rides the wire as a u32 (the create check enforces
-        // it); an out-of-range value falls back to the root's 0.
         let root_depth = summary
             .get("rlmDepth")
             .and_then(Value::as_u64)

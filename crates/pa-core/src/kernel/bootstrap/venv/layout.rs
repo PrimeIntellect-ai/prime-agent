@@ -18,7 +18,6 @@ pub(super) fn home_dir() -> PathBuf {
     pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Directory of the kernel venv, honoring `PRIME_AGENT_KERNEL_VENV`.
 #[must_use]
 pub fn kernel_venv_dir() -> PathBuf {
     if let Ok(override_dir) = std::env::var("PRIME_AGENT_KERNEL_VENV") {
@@ -56,8 +55,6 @@ pub(crate) fn retire_venv(venv: &Path) -> anyhow::Result<PathBuf> {
     Ok(retired)
 }
 
-/// The retired `<venv>.stale-<unix-ms>` copies beside `venv`, newest first.
-/// An entry whose stamp does not parse is not a retired copy.
 pub(crate) fn retired_venvs(venv: &Path) -> Vec<(u128, PathBuf)> {
     let parent = venv.parent().unwrap_or(Path::new("/"));
     let name = venv.file_name().unwrap_or_default().to_string_lossy();
@@ -120,7 +117,6 @@ pub(crate) fn resolve_writable_kernel_venv_dir() -> anyhow::Result<PathBuf> {
     Ok(fallback)
 }
 
-/// Path of the venv's python interpreter.
 #[must_use]
 pub fn kernel_venv_python(venv: &Path) -> PathBuf {
     if cfg!(windows) {

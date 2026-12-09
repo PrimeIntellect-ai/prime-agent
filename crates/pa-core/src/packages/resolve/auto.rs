@@ -1,7 +1,3 @@
-//! Auto-discovery of session resources: the settings-base convention
-//! directories, the `.agents/skills` ancestor scan, and bundled skills
-//! with their builtin-override exclusion patterns.
-
 use std::path::{Path, PathBuf};
 
 use super::super::PackageManager;
@@ -22,8 +18,6 @@ fn home_dir() -> PathBuf {
 }
 
 impl PackageManager {
-    /// Add settings-base convention directories (project first), the
-    /// `.agents/skills` ancestor scan, and the bundled built-in skills.
     pub(super) fn add_auto_discovered_resources(
         &self,
         accumulator: &mut ResourceAccumulator,
@@ -127,8 +121,6 @@ impl PackageManager {
                     base_dir: Some(bundled_dir.clone()),
                 };
                 let builtin_entries = collect_skill_entries(bundled_dir, SkillDiscoveryMode::Pi);
-                // Bundled skills must ship with the package; warn instead of
-                // silently exposing none.
                 if builtin_entries.is_empty() {
                     accumulator.diagnostics.push(ResourceDiagnostic::Warning {
                         message: if bundled_dir.exists() {
@@ -141,18 +133,11 @@ impl PackageManager {
                         path: Some(bundled_dir.display().to_string()),
                     });
                 }
-                // No key for the selected web search provider on the machine
-                // (and no explicit settings override): web search stays off
-                // so the prompt never advertises a tool that errors on use.
                 let websearch_gate = if self.bundled_websearch_enabled() {
                     Vec::new()
                 } else {
                     vec!["-websearch/SKILL.md".to_string()]
                 };
-                // The user's settings, then the gates: each list applies on
-                // its own so the listing can name the one that disabled a
-                // skill (the gates hold only `-` force-excludes, which win
-                // over any settings entry either way).
                 for path in builtin_entries {
                     let disabled_by =
                         if !is_enabled_by_overrides(&path, &user_overrides[0], bundled_dir) {

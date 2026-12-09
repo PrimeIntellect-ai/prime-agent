@@ -1,8 +1,3 @@
-//! The coordinator status file (spec §7 `status.json`): every state writes
-//! `{update_id, state, epoch, updated_at}` before acting, atomically
-//! (tmp + rename, 0600), with a 5 s heartbeat so a tailed coordinator can
-//! distinguish "working" from "hung" (the `epoch` blocks late writes).
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,11 +9,8 @@ use pa_types::daemon::update_flow::{
 use serde_json::json;
 use tokio::sync::Mutex;
 
-/// The status heartbeat interval.
 pub const STATUS_HEARTBEAT_MS: u64 = 5_000;
 
-/// The telemetry outcome names for terminal states (a rollback that ends
-/// serving is `complete` on the old version, the rollback in the message).
 pub const UPDATE_TELEMETRY_STATE_NAMES: &[(UpdateState, &str)] = &[
     (UpdateState::Complete, "complete"),
     (UpdateState::Skipped, "skipped"),
@@ -26,16 +18,12 @@ pub const UPDATE_TELEMETRY_STATE_NAMES: &[(UpdateState, &str)] = &[
     (UpdateState::Failed, "failed"),
 ];
 
-/// Reads and writes one status file.
 pub struct StatusWriter {
     path: PathBuf,
     status: UpdateStatus,
 }
 
 impl StatusWriter {
-    /// A fresh coordinator status at `Acquire` (epoch starts at 1), the initial
-    /// record on disk before the caller proceeds (a joining tail never races it).
-    ///
     /// # Errors
     /// Returns an error when the initial status record cannot be persisted.
     pub fn new(path: &Path, update_id: &UpdateId, socket_path: &str) -> Result<Self> {
@@ -46,8 +34,6 @@ impl StatusWriter {
         Ok(writer)
     }
 
-    /// The in-memory `Acquire` record without a disk write (the adoption path rewrites the epoch
-    /// before its single persisting write).
     fn fresh(path: &Path, update_id: &UpdateId, socket_path: &str) -> Self {
         let now = crate::util_time::now_iso8601();
         let identity = coordinator_identity();
@@ -73,10 +59,6 @@ impl StatusWriter {
         }
     }
 
-    /// Adopt the status file of an earlier writer (the CLI staged through
-    /// `Staged`): the epoch continues above the recorded one, so the
-    /// predecessor's writes can never regress this process's.
-    ///
     /// # Errors
     /// Returns an error when the adopted status record cannot be persisted.
     pub fn adopt(path: &Path, update_id: &UpdateId, socket_path: &str) -> Result<Self> {
@@ -97,9 +79,6 @@ impl StatusWriter {
         Ok(writer)
     }
 
-    /// Move to `state` (illegal moves are a driver bug — pa-types owns
-    /// the table) and persist before acting.
-    ///
     /// # Errors
     /// Returns an error when the status record cannot be written to disk.
     pub fn set_state(&mut self, state: UpdateState) -> Result<()> {
@@ -172,7 +151,6 @@ impl StatusWriter {
         &self.status
     }
 
-    /// Refresh `updated_at`/`heartbeat_at` (every mutation and the heartbeat).
     fn touch(&mut self) {
         let now = crate::util_time::now_iso8601();
         self.status.updated_at.clone_from(&now);
@@ -180,10 +158,6 @@ impl StatusWriter {
         self.status.epoch += 1;
     }
 
-    /// The atomic status write: temp file in the same directory, `rename` over
-    /// the old file. The parent directory is (re)created on every write: the
-    /// successor's boot sweep (spec §6 step 1) deletes the scratch dir — a
-    /// live coordinator's status file included — before `Restoring`/`Complete`.
     fn persist(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
@@ -216,7 +190,6 @@ impl StatusWriter {
     }
 }
 
-/// This coordinator process's identity (the TS `getProcessStartId` contract).
 #[must_use]
 pub fn coordinator_identity() -> UpdateProcessIdentity {
     let pid = std::process::id();
@@ -229,22 +202,17 @@ pub fn coordinator_identity() -> UpdateProcessIdentity {
     }
 }
 
-/// Parse a status file; `None` when absent or unparseable (a missing status surfaces as "keep
-/// waiting" while the holder lives).
 #[must_use]
 pub fn read_status(path: &Path) -> Option<UpdateStatus> {
     let content = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&content).ok()
 }
 
-/// The status heartbeat task handle: `stop()` waits for one final beat.
 pub struct StatusHeartbeat {
     task: tokio::task::JoinHandle<()>,
 }
 
 impl StatusHeartbeat {
-    /// Heartbeat `writer` every [`STATUS_HEARTBEAT_MS`] until stopped. A failed
-    /// write never kills the FSM: the tail treats a stale beat as liveness.
     pub fn start(writer: Arc<Mutex<StatusWriter>>) -> Self {
         let task = tokio::spawn(async move {
             let mut ticker =
@@ -298,8 +266,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
         let predecessor = {
-            // The predecessor drives the spec's legal path to `Staged`: the coordinator's
-            // `set_state` asserts the transition table.
             let mut writer = StatusWriter::new(&path, &update_id(), "/tmp/s.sock").unwrap();
             writer.set_state(UpdateState::Planning).unwrap();
             writer.set_state(UpdateState::Downloading).unwrap();
@@ -320,7 +286,6 @@ mod tests {
                 ..predecessor
             }
         );
-        // The next real coordinator transition must remain legal after handoff.
         successor.set_state(UpdateState::Preparing).unwrap();
         assert_eq!(read_status(&path).unwrap(), *successor.current());
     }

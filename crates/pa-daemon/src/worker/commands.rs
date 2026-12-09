@@ -1,5 +1,3 @@
-//! The dispatch surface: command routing, the command handlers,
-//! and the abort family.
 use super::{
     clear_withdrawn_progress_note, json, persist_custom_row, response_failure, response_success,
     KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, TurnSettle, VecDeque,
@@ -13,8 +11,6 @@ use crate::session_store::SessionMessagesQuery;
 
 impl Worker {
     pub(crate) async fn dispatch(&self, command_type: &str, payload: &Value) -> DaemonResponse {
-        // Only operations that inspect or change historical branches need hydration.
-        // Cancellation is deliberately excluded: it must reach the live turn immediately.
         let history_page = command_type == "get_messages"
             && transcript_page(payload).is_some_and(|page| page.reads_history());
         if history_page
@@ -139,8 +135,6 @@ impl Worker {
             "reload" => self.handle_reload().await,
             "cancel_rlm_child" => self.handle_cancel_rlm_child(payload).await,
             "delete_rlm_subagent" => self.handle_delete_rlm_subagent(payload).await,
-            // The engine call blocks on the engine runtime, so it
-            // runs on a blocking thread like every other engine call.
             "set_rlm_max_depth" => self.handle_set_rlm_max_depth(payload).await,
             "acquire_session_input_pause" => self.handle_acquire_session_input_pause(payload),
             "release_session_input_pause" => self.handle_release_session_input_pause(payload),
@@ -169,8 +163,6 @@ impl Worker {
         }
     }
 
-    // DaemonResponse is the wire response struct and is deliberately wide; the
-    // error channel here carries the whole response, so allow the large-err lint.
     #[allow(clippy::result_large_err)]
     pub(crate) fn require_created(&self, command_type: &str) -> Result<(), DaemonResponse> {
         let core = self.core.lock().unwrap();
@@ -182,9 +174,6 @@ impl Worker {
                 None,
             ));
         }
-        // The shutdown admission gate: a command dispatched while the graceful stop
-        // is closing must not start new work the exit would orphan (an execute_bash
-        // racing the shutdown would spawn a child the exit leaves running).
         if core.shutdown_requested {
             return Err(response_failure(
                 None,
@@ -196,10 +185,6 @@ impl Worker {
         Ok(())
     }
 
-    /// `navigate_tree` with the reload's announcement: announced before the
-    /// response reaches the client, so surfaces never show the pre-navigation goal.
-    /// The whole navigation runs under the queued-work pause (TS
-    /// `_navigateTree`'s `acquireQueuedWorkPause` + `waitForIdle`).
     async fn handle_navigate_tree(&self, payload: &Value) -> DaemonResponse {
         let _queued_work = self.hold_queued_work_pause("navigate");
         let response = self.tree_navigation.navigate_tree(payload).await;
@@ -214,9 +199,6 @@ impl Worker {
         response
     }
 
-    /// The session's owner-fenced ACP MCP store: the ACP transport resolves and
-    /// validates the servers before sending them; the worker fences ownership,
-    /// guards the busy turn, and rolls back a failed replacement.
     fn handle_replace_acp_mcp_servers(&self, payload: &Value) -> DaemonResponse {
         let owner_id = payload
             .get("ownerId")
@@ -235,8 +217,6 @@ impl Worker {
             .cloned()
             .map(|servers| serde_json::from_value(servers).unwrap_or_default())
             .unwrap_or_default();
-        // The agent cannot adopt a different MCP tool list mid-turn (TS
-        // `session.isStreaming` guard).
         if !servers.is_empty() && self.core.lock().unwrap().busy {
             return response_failure(
                 None,
@@ -245,20 +225,14 @@ impl Worker {
                 None,
             );
         }
-        // The real agent engine owns the session's MCP store (one store for admission
-        // and prompt gating); scripted harness engines fall back to the worker-level store.
         let manager = self
             .engine
             .acp_mcp_manager()
             .unwrap_or_else(|| std::sync::Arc::clone(&self.acp_mcp));
         let manager = manager.lock().unwrap();
         match manager.replace_acp_servers(&servers, owner_id) {
-            // An unchanged list (same owner, identical servers) is a
-            // no-op success.
             Ok(_) => response_success(None, "replace_acp_mcp_servers", None),
             Err(error) => {
-                // Roll back any partially applied configuration with
-                // the owner-scoped clear before surfacing the failure.
                 if manager.can_release_acp_servers(owner_id) {
                     let _ = manager.replace_acp_servers(&[], owner_id);
                 }
@@ -267,9 +241,6 @@ impl Worker {
         }
     }
 
-    /// Arm the one-shot forced steering batch: the visible plain-user steering
-    /// items deliver as ONE batched turn at the next boundary, even under queue
-    /// mode "one-at-a-time". Returns whether anything armed.
     pub(crate) fn arm_forced_all_steering(&self) -> bool {
         let mut core = self.core.lock().unwrap();
         let armable = |item: &QueuedItem| {
@@ -287,29 +258,14 @@ impl Worker {
         true
     }
 
-    /// `abort_and_send_queued` (schema 29): abort the active run, keep the queue
-    /// flowing — the armed steering rows co-deliver, then the follow-up drains.
-    ///
-    /// SANCTIONED DIVERGENCE (operator ruling 2026-09-25): TS parks the queue
-    /// whenever nothing is armable; here the abort resumes. The same divergence
-    /// covers a held admission pause: the abort clears the suspension and the
-    /// pump's own pause gate holds the delivery until the release re-notifies
-    /// it. Returns whether the queue was resumed.
     pub(crate) fn abort_and_send_queued(&self) -> bool {
-        // TS `canResume` also parks under an admission pause; the pump's own
-        // pause gate is the one hold that matters, so only a shutting-down
-        // worker (whose queue survives via the restart journal) stays parked.
         let can_resume = !self.core.lock().unwrap().shutdown_requested;
         if !can_resume {
             self.request_abort();
             return false;
         }
         self.arm_forced_all_steering();
-        // The cancel sweep keeps only the queue-visible rows, so the emptiness
-        // read below measures exactly the work the abort leaves behind.
         self.request_abort();
-        // The resumed pump — not this funnel — owns the delivery at
-        // the settled turn's boundary.
         let queued_work = {
             let core = self.core.lock().unwrap();
             !core.steering.is_empty() || !core.follow_up.is_empty()
@@ -321,22 +277,13 @@ impl Worker {
         true
     }
 
-    /// The abort funnel behind both abort commands: suspend queued-input
-    /// admission, cancel the queue-invisible turn actions, abort the in-flight
-    /// compaction, and cancel the running turn.
     fn request_abort(&self) {
         {
             let mut core = self.core.lock().unwrap();
             core.abort_requested = true;
             core.turn_cancelled = true;
-            // The queue parks and a plain prompt is rejected until a
-            // resume site fires.
             core.queued_input_suspended = true;
         }
-        // Queue-INVISIBLE turn actions cancel: a direct prompt admitted on an idle
-        // session never became a queue row, so the abort must resolve its waiting
-        // response, not park it behind the suspension forever. Queue-visible lanes
-        // survive parked — the suspension defers the pump, it never drops the queue.
         {
             let mut core = self.core.lock().unwrap();
             let cancel = |lane: &mut VecDeque<QueuedItem>| {
@@ -346,7 +293,6 @@ impl Worker {
                         kept.push_back(item);
                     } else {
                         if let Some(id) = &item.admission_id {
-                            // A withdrawn prompt clears its admission (TS clearAdmission).
                             self.prompt_admissions.clear(id);
                         }
                         if let Some(done) = item.done {
@@ -363,22 +309,12 @@ impl Worker {
             clear_withdrawn_progress_note(&core, self.engine.as_ref());
         }
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
-        // A withdrawn continuation's pending guard already released at ITS admission,
-        // so the withdraw clears nothing (a mirror clear could drop an unrelated guard).
         self.compaction.abort();
-        // The in-flight turn's fetch cancels now, not at its next
-        // streamed event.
         self.engine.abort_in_flight_turn();
-        // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
     }
 
     fn handle_abort(&self, payload: &Value) -> DaemonResponse {
-        // The scoped arm runs before any queue mutation: `background_cell`
-        // targets ONLY the session's detached (backgrounded) kernel cell and
-        // never touches the queues, the running turn, or the suspension —
-        // the idle cancel contract. An unknown scope is rejected without any
-        // abort, and the scoped arm never falls back to the full funnel.
         match payload.get("scope").and_then(Value::as_str) {
             None => {
                 self.request_abort();
@@ -386,9 +322,6 @@ impl Worker {
             }
             Some("background_cell") => {
                 let stopped = self.engine.abort_background_cell();
-                // The report: the idle cancel says whether it stopped a
-                // parked cell, so the frontend can note the outcome
-                // instead of answering success either way.
                 response_success(
                     None,
                     "abort",
@@ -440,8 +373,6 @@ impl Worker {
         response_success(None, "get_state", Some(data))
     }
 
-    /// `get_session_header`: the persisted session header line (TS wraps it
-    /// in `{ header: ... }`).
     fn handle_get_session_header(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_session_header") {
             return response;
@@ -462,8 +393,6 @@ impl Worker {
         )
     }
 
-    /// `get_session_stats`: counts, token totals, and the context-usage
-    /// estimate over the persisted branch (TS `getSessionStats`).
     fn handle_get_session_stats(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("get_session_stats") {
             return response;
@@ -512,8 +441,6 @@ impl Worker {
         let Some(store) = core.store.as_ref() else {
             return response_failure(None, "get_messages", "History branch changed", None);
         };
-        // Validate ancestry atomically with the page read. Appends keep the
-        // attached leaf on this branch; navigation to another branch does not.
         let history_leaf = match payload.get("historyLeafId").map(Value::as_str) {
             Some(Some(leaf)) if store.branch_contains(leaf) => leaf.to_string(),
             Some(_) => {
@@ -540,8 +467,6 @@ impl Worker {
         )
     }
 
-    /// `get_session_messages`: one slice of the session's display transcript, filtered by
-    /// role globs; a slice into a windowed store's unloaded prefix hydrates the store first.
     async fn handle_get_session_messages(&self, payload: &Value) -> DaemonResponse {
         const NAME: &str = "get_session_messages";
         if let Err(response) = self.require_created(NAME) {
@@ -585,7 +510,6 @@ impl Worker {
         response_success(None, NAME, Some(slice.into_reply()))
     }
 
-    /// Load a windowed store's full history in place; a full store stays as it is.
     async fn hydrate_history(&self) -> Result<()> {
         let Some(path) = self
             .core
@@ -610,8 +534,6 @@ impl Worker {
         {
             store.install_full_history(full);
         }
-        // The hydrated full file was a transient whole-file copy on
-        // top of the installed history: release its freed heap.
         pa_types::memory_release::trim_freed_heap();
         Ok(())
     }
@@ -621,8 +543,6 @@ impl Worker {
             return response;
         }
         let core = self.core.lock().unwrap();
-        // The labeled preview when the delivery carries one, else the
-        // message text.
         response_success(
             None,
             "get_queue",
@@ -638,12 +558,7 @@ impl Worker {
             return response;
         }
         let mut core = self.core.lock().unwrap();
-        // The dropped agent-message rows bounce to their senders: a queued
-        // row's sender otherwise never learns its message will not deliver.
         let mut dropped_agent_rows = Vec::new();
-        // The inbox arrival row stays: it covers mail that is still
-        // waiting unannounced, and nothing else would wake the agent for
-        // it.
         let is_arrival_row = |item: &QueuedItem| {
             item.queue_key.as_deref() == Some(crate::worker::INBOX_ARRIVAL_QUEUE_KEY)
         };
@@ -670,8 +585,6 @@ impl Worker {
         clear_withdrawn_progress_note(&core, self.engine.as_ref());
         let snapshot = Self::snapshot_locked(&core);
         drop(core);
-        // The verdict refresh rides the same checkpoint as the snapshot: a stale
-        // busy=true from the cleared items' admission must not revive an empty session.
         self.checkpoint_queue(QueueCheckpoint::Settle {
             operation: "queue_cleared",
         });
@@ -686,10 +599,6 @@ impl Worker {
         )
     }
 
-    /// One dropped agent-message row's sender notice: the row's own
-    /// `details` name the sender and the body, and the bounce rides the
-    /// supervisor `send_message` route from this session. Spawned off the
-    /// clear's response path — a failed bounce is logged, never retried.
     fn bounce_cleared_agent_message(&self, row: &Value) {
         let Some(details) = row.get("details") else {
             return;
@@ -700,15 +609,12 @@ impl Worker {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty());
         let Some(sender) = sender else {
-            // CLI-origin senders carry no session to bounce to.
             return;
         };
         let message = details
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // The cleared queue is this worker's own; its identity — not the
-        // row's delivery-time copy — names the receiver.
         let receiver = {
             let core = self.core.lock().unwrap();
             core.store
@@ -742,17 +648,13 @@ impl Worker {
         let mut core = self.core.lock().unwrap();
         core.abort_requested = true;
         core.turn_cancelled = true;
-        // The same TS `requestAbort()` suspension as the bare `abort`.
         core.queued_input_suspended = true;
         drop(core);
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
-        // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
         response_success(None, "abort_and_clear_queue", cleared.data)
     }
 
-    /// The A2A cancel sends it so a stopped task's loop does not resume on
-    /// the context's next task.
     async fn handle_retire_continuations(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("retire_continuations") {
             return response;
@@ -778,9 +680,6 @@ impl Worker {
             return response;
         }
         let core = self.core.lock().unwrap();
-        // The newest non-empty assistant text: an ended turn's final
-        // assistant row may hold only the tool call, so the answer sits in
-        // the last assistant row with text (the file fallback's rule).
         let text = core.store.as_ref().and_then(|store| {
             store
                 .messages()
@@ -799,20 +698,12 @@ impl Worker {
 
     async fn handle_kill(&self, payload: &Value) -> DaemonResponse {
         let reason = KillCloseReason::from_payload(payload);
-        // The session is closing: the continuation mint sites and
-        // their settle-hook retries bail from here on.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.mark_session_closed();
         }
-        // TS `closeSession` aborts the side questions per attached client
-        // before `closeSessionOnce`'s arms run.
         self.side_questions
             .abort_all_and_settle(SIDE_QUESTION_SETTLE_TIMEOUT)
             .await;
-        // `killed` cancels the session's scheduled jobs; `replaced` keeps the plain
-        // cron jobs but cancels the subagent's RLM heartbeats; `shutdown` keeps them
-        // all. The store cancel is durable, so the stopped session's own heartbeats
-        // can never revive it.
         let cancel_result = match reason {
             KillCloseReason::Killed => self.cancel_session_scheduled_jobs().await,
             KillCloseReason::Replaced => self.cancel_session_rlm_heartbeats().await,
@@ -821,8 +712,6 @@ impl Worker {
         if let Err(error) = cancel_result {
             return response_failure(None, "kill", &error.to_string(), None);
         }
-        // The close cascades to the resident children with the SAME reason before
-        // the session's own archive and dispose; a close failure is swallowed.
         let child_reason = match reason {
             KillCloseReason::Killed => crate::rlm_children::ChildCloseReason::Killed,
             KillCloseReason::Shutdown => crate::rlm_children::ChildCloseReason::Shutdown,
@@ -831,14 +720,8 @@ impl Worker {
         if let Err(error) = self.close_rlm_children(child_reason).await {
             eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
         }
-        // The `archived` entry lands before the turn's aborted row (the abort flag
-        // below gates the aborted row), so the file order stays the TS one.
-        // The guard rides a block, not an explicit drop: a `drop(core)` does not
-        // end the guard's slot in an async generator (the awaits need Send).
         {
             let mut core = self.core.lock().unwrap();
-            // `shutdown` keeps the resume entry, so its file stays
-            // live on disk; the killed and replaced closes archive.
             if reason != KillCloseReason::Shutdown {
                 if let Some(store) = core.store.as_mut() {
                     if let Err(error) = store.persist_entry(
@@ -851,10 +734,6 @@ impl Worker {
             }
             core.created = false;
         }
-        // The abort funnel fires BEFORE every close step that can wait on the
-        // session mutex the running turn holds across its provider wait: the later
-        // awaits settle on an already-cancelled turn. The cancel sweep must land
-        // before the close clears the lanes.
         {
             let mut core = self.core.lock().unwrap();
             core.abort_requested = true;
@@ -866,15 +745,8 @@ impl Worker {
         self.compaction.abort();
         self.tree_navigation.abort();
         self.engine.abort_in_flight_turn();
-        // The awaited settle lets the aborted turn's row broadcast and persist (the
-        // #247 gate's aborted-row exception); only then does the runtime dispose run
-        // (the kernel teardown must not race a live run).
         self.await_session_work_settled().await;
-        // The session-ended finalization runs AFTER the awaited settle: the
-        // ended-run accounting includes the aborted turn, never a pending response.
         self.engine.archive_session_telemetry().await;
-        // The session's kernel dies with the session: the worker keeps the engine
-        // object, so the #235 engine-drop teardown cannot run yet — dispose explicitly.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
         }
@@ -882,24 +754,11 @@ impl Worker {
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());
         let _ = self.record_recovery(false, reason.recovery_operation());
         self.release_session_lease();
-        // The session runtime ended (TS `prime-agent stop <agent>`): the
-        // pane reporter releases its pane as the last write on the wire —
-        // no report may reclaim it afterwards. The slot is taken out
-        // first (swapped to the disabled no-op) so a later attach can
-        // adopt the pane again; the taken handle's release is the
-        // release of the session this kill stopped.
         let reporter = std::mem::take(&mut *self.herdr.lock().unwrap());
         reporter.release().await;
         response_success(None, "kill", None)
     }
 
-    /// `mark_anthropic_warning_shown` (Rust-native, operator directive
-    /// 2026-09-29): the interactive client reports that it just drew the
-    /// Anthropic subscription ban-risk warning; the worker persists the
-    /// once-per-session-lifecycle marker row (the gate a reattach, a resume,
-    /// or a worker replacement reads). Idempotent — a session already marked
-    /// (or an in-memory session with no file) answers success without a
-    /// second row.
     fn handle_mark_anthropic_warning_shown(&self) -> DaemonResponse {
         const NAME: &str = "mark_anthropic_warning_shown";
         if let Err(response) = self.require_created(NAME) {
@@ -937,16 +796,6 @@ impl Worker {
             }
         }
         let summary = self.summary_locked(&core, inputs);
-        // TS #2529 `applyStateSessionName`: a rename that changed an
-        // existing name leaves the renamed session a displayed transcript
-        // notice (" by parent" when the rename arrived from the parent
-        // session); a first name leaves none. The notice's durable row
-        // lands under the SAME core lock as the name write — worker
-        // commands run concurrently, so a second lock scope here could
-        // interleave another command's writes between the name and its
-        // notice, ordering the notice against a contradicted name history.
-        // The frames share that lock so a compaction cannot include the
-        // notice before its broadcast; `session_info_changed` still comes first.
         let renamed_notice = previous
             .as_deref()
             .filter(|previous| *previous != name)
@@ -969,7 +818,6 @@ impl Worker {
         if let Some(notice) = renamed_notice.as_ref() {
             persist_custom_row(&mut core, notice);
         }
-        // `session_info_changed` makes every attached client re-read the name.
         super::emit_worker_event_locked(
             &mut core,
             &self.events,
@@ -979,7 +827,6 @@ impl Worker {
             super::broadcast_custom_row_locked(&mut core, &self.events, notice);
         }
         drop(core);
-        // The sender identity follows the live name.
         if let Ok(summary_value) = serde_json::to_value(&summary) {
             self.engine.set_session_summary(summary_value);
         }
@@ -991,15 +838,10 @@ impl Worker {
     }
 }
 
-/// The bounce body: the receiver label, the fact, and the dropped body —
-/// truncated so the whole notice stays inside the delivery size limit the
-/// receiving `worker_deliver_message` enforces.
 fn cleared_agent_message_bounce_text(receiver: &str, message: &str) -> String {
     let limit = pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
     let opening = "Your agent message was cleared from ";
     let ending = "'s queue before delivery: ";
-    // Session names are unbounded. Reserve the notice itself before fitting
-    // the receiver label, then spend the remaining characters on the body.
     let receiver_budget = limit.saturating_sub(opening.chars().count() + ending.chars().count());
     let receiver: String = receiver.chars().take(receiver_budget).collect();
     let prefix = format!("{opening}{receiver}{ending}");
@@ -1008,7 +850,6 @@ fn cleared_agent_message_bounce_text(receiver: &str, message: &str) -> String {
     format!("{prefix}{body}")
 }
 
-/// The display-transcript page a `get_messages` payload asks for, if any.
 fn transcript_page(payload: &Value) -> Option<pa_types::daemon::TranscriptPage> {
     serde_json::from_value(payload.get("page")?.clone()).ok()
 }

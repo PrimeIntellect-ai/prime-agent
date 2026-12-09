@@ -1,4 +1,3 @@
-"""Guard actual-startup receipt acceptance without choosing model priority."""
 import tempfile
 from pathlib import Path
 import unittest

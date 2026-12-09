@@ -1,6 +1,3 @@
-//! The subagent summary line: the scoped view, the header counts, and
-//! the ONE merged line under live transitions.
-
 use super::*;
 
 #[test]
@@ -23,8 +20,6 @@ fn scoped_view_keeps_the_first_row_default() {
     );
 }
 
-/// A scoped view whose scope root has no children (the all-zero dock's
-/// Subagents destination): the roster carries the root alone.
 fn childless_scope() -> AgentsViewMode {
     scoped_mode(
         Some("p"),
@@ -32,8 +27,6 @@ fn childless_scope() -> AgentsViewMode {
     )
 }
 
-/// A childless scope is an empty view that keeps its keys: the scoped empty-state row renders,
-/// search drives the no-match row, and every route out stays intact.
 #[test]
 fn a_childless_scope_is_an_empty_view_that_keeps_its_keys() {
     let mut mode = childless_scope();
@@ -67,16 +60,11 @@ fn a_childless_scope_is_an_empty_view_that_keeps_its_keys() {
     let mut mode = childless_scope();
     mode.handle_key("ctrl+d");
     assert!(!mode.running && mode.opened.is_none());
-    // ctrl+n dispatches the new-session action from the empty view too
-    // (the binding's whole-object shape is pinned in the key_bindings
-    // family's scoped test).
     let mut mode = childless_scope();
     mode.handle_key("ctrl+n");
     assert!(!mode.running && mode.opened.is_some());
 }
 
-/// TS `countRowsBySection` (the splash header counts) counts agent-kind
-/// rows only: a nested running subagent never inflates the header.
 #[test]
 fn header_counts_exclude_nested_rows() {
     let mut mode = mode_with_parent_and_child();
@@ -111,8 +99,6 @@ fn alt_right_toggles_the_subagent_list() {
     assert!(!mode.rows[1].expanded);
 }
 
-/// A mode over one parent with two running and two idle children (the
-/// operator's mixed roster).
 fn mode_with_mixed_children() -> AgentsViewMode {
     let mut mode = AgentsViewMode::new(AgentsViewOptions {
         socket_path: PathBuf::from("/tmp/agents-view-test.sock"),
@@ -145,8 +131,6 @@ fn mode_with_mixed_children() -> AgentsViewMode {
     mode
 }
 
-/// The operator's 2026-09-28 one-dropdown directive: Enter on the ONE line expands to the
-/// FULL roster in one group, the runners first.
 #[test]
 fn enter_expands_the_one_line_to_the_full_roster_running_first() {
     let mut mode = mode_with_mixed_children();
@@ -180,8 +164,6 @@ fn enter_expands_the_one_line_to_the_full_roster_running_first() {
     assert!(mode.rows[1].expanded, "alt+right opens the ONE line");
 }
 
-/// Live transitions (roster pushes): a child flipping running to idle STAYS in the merged
-/// group, the ONE line's counts update, the selection never resets.
 #[test]
 fn live_transitions_update_the_one_line_and_keep_the_selection() {
     let mut mode = mode_with_mixed_children();
@@ -224,8 +206,6 @@ fn live_transitions_update_the_one_line_and_keep_the_selection() {
     assert_eq!(mode.rows[mode.selected].identity, selected_identity);
 }
 
-/// The rendered frame carries the ONE summary line: the full-roster count with the running
-/// parenthetical — no per-status pair, no second line.
 #[test]
 fn frame_renders_the_one_line() {
     let mut grandchild = child_summary("gc", "c", "grandkid");

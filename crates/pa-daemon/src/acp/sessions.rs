@@ -1,7 +1,3 @@
-//! ACP `session/list` and `session/load` over the daemon's saved-session
-//! catalog. The ACP session id is the prime-agent session id, so the ids
-//! `session/new`, `session/list` and `session/load` report round-trip.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,11 +15,8 @@ use super::producer::FrameSink;
 use super::types::{self, AcpSessionUpdate, TextBlock};
 use super::wire_events::{wire_updates, WireMappingState};
 
-/// The most session files one `session/list` page folds.
 const LIST_PAGE_FILES: u64 = 100;
 
-/// `session/list`: one page of the saved catalog as ACP `SessionInfo`
-/// rows. The cursor is the catalog's own `nextCursor`.
 pub(super) async fn handle_session_list(
     id: Value,
     params: Value,
@@ -61,8 +54,6 @@ pub(super) async fn handle_session_list(
     let _ = tx.send(jsonrpc::response(&id, &result));
 }
 
-/// One catalog row as an ACP `SessionInfo`; subagent sessions and sessions
-/// without messages are not listed.
 fn session_info(row: &Value) -> Option<Value> {
     if row["rlmDepth"].as_u64().unwrap_or(0) != 0 || row["messageCount"].as_u64().unwrap_or(0) == 0
     {
@@ -81,8 +72,6 @@ fn session_info(row: &Value) -> Option<Value> {
     Some(info)
 }
 
-/// The `list_saved_sessions` response data, addressed by the bound
-/// session (its session dir).
 async fn saved_sessions(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
@@ -109,9 +98,6 @@ async fn saved_sessions(
     Ok(response.data.unwrap_or(Value::Null))
 }
 
-/// `session/load`: open the saved session the id names, bind the
-/// connection to it, and host it like `session/new`, replaying its
-/// conversation before the response.
 pub(super) async fn handle_session_load(
     id: Value,
     params: Value,
@@ -142,11 +128,6 @@ pub(super) async fn handle_session_load(
     }
 }
 
-/// Check the requested MCP servers against the saved session's cwd, open
-/// the session through the daemon's create (which reuses the live worker
-/// already serving the file), attach it, and read its stored conversation.
-/// Returns the session's binding; `admit_session` rebinds the connection
-/// once the admission succeeded. `Err` is the request's error response.
 pub(super) async fn open_saved_session(
     id: &Value,
     session_id: &str,
@@ -195,7 +176,6 @@ pub(super) async fn open_saved_session(
         .await
         .map_err(internal)?;
     let active_session_id = summary_str(&summary, "activeSessionId");
-    // Loading the session this connection already hosts keeps the binding.
     if active_session_id == bound.active_session_id {
         let history = fetch_history(link, &active_session_id)
             .await
@@ -234,11 +214,6 @@ pub(super) async fn open_saved_session(
     }
 }
 
-/// Wait for any in-flight (including chained B -> C) re-host attaches for a
-/// failed `session/load` while keeping `pending_load_active_session_id` tracked
-/// so concurrent `session_binding` frames keep updating it, then clear the slot
-/// and detach the settled worker unless it is the connection's live bound
-/// worker (or, when `skip_if_unchanged`, the initial unattached worker).
 pub(super) async fn cleanup_failed_pending_load(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
@@ -257,9 +232,6 @@ pub(super) async fn cleanup_failed_pending_load(
                 guard.pending_load_active_session_id = None;
                 return None;
             }
-            // Keep `pending_load_active_session_id` tracked across `detach`
-            // so any concurrent supersede (`B -> C`) while detaching is
-            // observed on re-check rather than dropped.
             Some((current, ()))
         })
         .await
@@ -279,7 +251,6 @@ pub(super) async fn cleanup_failed_pending_load(
     }
 }
 
-/// The session's stored conversation (`get_messages`).
 async fn fetch_history(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
@@ -304,9 +275,6 @@ async fn fetch_history(
         .unwrap_or_default())
 }
 
-/// The stored conversation as `session/update`s, in order. User text is
-/// a `user_message_chunk`; assistant and tool-result messages go through
-/// the live event mapping as the events their live turn streamed.
 pub(super) fn history_updates(
     messages: &[Value],
     mapping: &mut WireMappingState,
@@ -342,8 +310,6 @@ pub(super) fn history_updates(
     updates
 }
 
-/// The live events of one stored assistant message: its text and thinking
-/// as deltas, then a tool start per tool call.
 fn assistant_events(message: &Value) -> Vec<Value> {
     let role = json!({ "role": "assistant" });
     let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);

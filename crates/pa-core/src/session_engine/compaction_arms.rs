@@ -27,13 +27,8 @@ impl AgentSession {
             .max()
     }
 
-    /// Whether an automatic threshold compaction is due at a turn boundary:
-    /// the live loop context over the model's context window against the
-    /// effective threshold; usage before the latest compaction never re-triggers.
     pub async fn auto_compaction_due(&self, model: &pa_types::ai::Model) -> bool {
         let state = self.agent.state().await;
-        // The live loop context is the agent's message list (the same
-        // JSON round-trip `compact` uses).
         let messages: Vec<SessionAgentMessage> = state
             .messages
             .iter()
@@ -43,8 +38,6 @@ impl AgentSession {
         compaction::threshold_compaction_due(
             &messages,
             model.context_window,
-            // The live thinking level decides whether the request folds a
-            // thinking budget on top of the base output budget.
             compaction::request_output_budget(
                 model,
                 provider_adapter::model_thinking_level(state.thinking_level),
@@ -93,18 +86,9 @@ impl AgentSession {
         }
     }
 
-    /// Drop the failed continuation pair from the live loop context: the
-    /// trailing no-progress assistant row and the `goal_context` continuation
-    /// row that drove it. A USER turn's corpse stays; only the live loop drops
-    /// (like [`Self::drop_trailing_assistant`]).
     pub async fn drop_failed_goal_continuation(&self) {
-        // The whole drop runs under ONE state lock (the atomic mutate): a
-        // concurrent append cannot drop rows between the snapshot and replace.
         self.agent
             .mutate_messages(|messages| {
-                // The failed assistant row: the LAST assistant, not the last row —
-                // a trailing `provider_retry_outcome` disclosure must not hide
-                // the pair from the cleanup.
                 let Some(corpse_index) = messages
                     .iter()
                     .rposition(|message| standard_message(message).is_some())
@@ -121,8 +105,6 @@ impl AgentSession {
                 if !no_progress {
                     return;
                 }
-                // The driving continuation row sits under the corpse: scan backward
-                // over Custom rows only — the first goal_context continuation row wins.
                 let goal_context_row_at = messages[..corpse_index]
                     .iter()
                     .enumerate()
@@ -150,16 +132,12 @@ impl AgentSession {
                 let Some(context_index) = goal_context_row_at else {
                     return;
                 };
-                // Remove the later index first so the earlier one keeps its
-                // position.
                 messages.remove(corpse_index);
                 messages.remove(context_index);
             })
             .await;
     }
 
-    /// The last assistant message in the live loop context, in the session
-    /// wire shape: trailing non-assistant rows are skipped.
     pub async fn last_assistant_message(&self) -> Option<SessionAgentMessage> {
         let state = self.agent.state().await;
         state.messages.iter().rev().find_map(|message| {
@@ -169,14 +147,10 @@ impl AgentSession {
         })
     }
 
-    /// Execute `/compact`: summarize the pre-cut prefix, persist the entry,
-    /// and rebuild the loop context summary-first; a skip leaves the session
-    /// untouched, an aborted run never commits, and a committed run finishes
-    /// its rebuild and kernel notice whatever `abort` does afterwards.
-    ///
     /// # Errors
     ///
     /// Returns the abort error, or the summarizer/persist failure; a skip is a normal `Ok` outcome.
+    ///
     ///
     /// # Panics
     ///
@@ -238,9 +212,6 @@ impl AgentSession {
             "compact.rebuilt_context",
             &serde_json::json!({ "messages": rebuilt_message_count }),
         );
-        // A kernel that survived the compaction gets its persistence notice —
-        // a durable `ipython_state` row that also keeps a back-to-back second
-        // `/compact` preparing (update mode) instead of skipping.
         let kernel_state = match self.kernel_state.as_ref() {
             Some(probe) => {
                 ipython_state::sync_after_compaction(probe.as_ref(), &self.session, &self.agent)
@@ -261,17 +232,11 @@ impl AgentSession {
         Ok(outcome)
     }
 
-    /// The PREPARE -> SUMMARIZE -> COMMIT loop: prepare under the session
-    /// lock, summarize with no lock held (mid-window appends chain onto
-    /// the leaf and ride the retained tail), then commit under the lock —
-    /// a structural conflict retries from PREPARE, an aborted run stops.
     async fn compaction_attempts(
         &self,
         options: &crate::session_engine::compact_session::CompactOptions<'_>,
         started_at: std::time::Instant,
     ) -> anyhow::Result<CompactOutcome> {
-        /// The conflict-retry bound: a branch that keeps changing under
-        /// the compaction fails instead of re-summarizing forever.
         const MAX_COMPACTION_ATTEMPTS: usize = 3;
         for _ in 0..MAX_COMPACTION_ATTEMPTS {
             let mut attempt = {
@@ -281,11 +246,6 @@ impl AgentSession {
                     Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
                 }
             };
-            // The digest ranks the branch THIS attempt summarizes: a
-            // conflict retry prepares a new tree, and inputs captured
-            // once before the loop would rank the abandoned branch's
-            // terms. The capture takes the session lock itself, so it
-            // runs off the prepare hold.
             if !self.harness_refinements_enabled() {
                 attempt.history = super::refinement_gate::without_refinements(attempt.history);
                 attempt.turn_prefix_messages =
@@ -322,12 +282,10 @@ impl AgentSession {
             let mut prepared = match summarized {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    // A failed or aborted attempt's resolved calls land before the error returns.
                     self.record_model_usage(summaries.bill.take()).await;
                     return Err(error);
                 }
             };
-            // A toggle during the summarizer request must not re-inject the captured digest.
             if !self.harness_refinements_enabled() {
                 prepared.entry.harness_digest = None;
                 prepared.entry.harness_state_fingerprint = None;
@@ -349,7 +307,6 @@ impl AgentSession {
                 }
             };
             if committed {
-                // The committed row carries the attempt's calls.
                 summaries.bill.take();
                 return Ok(CompactOutcome::Ran(Box::new(
                     crate::session_engine::compact_session::CompactRun {
@@ -360,8 +317,6 @@ impl AgentSession {
                     },
                 )));
             }
-            // A structural conflict retries from PREPARE: the discarded calls
-            // land first, so the retry builds on their row.
             self.record_model_usage(summaries.bill.take()).await;
             pa_agent::abort::throw_if_aborted_signal(options.abort)?;
         }
@@ -370,10 +325,6 @@ impl AgentSession {
         ))
     }
 
-    /// Record an unsuccessful compaction outcome: append the durable
-    /// `compaction_outcome` row and push it onto the live loop context. The
-    /// row is a user-facing disclosure, never model context (`convert_to_llm` drops it).
-    ///
     /// # Errors
     ///
     /// Returns an error when the row cannot be appended or surfaced;
@@ -384,10 +335,6 @@ impl AgentSession {
         outcome: crate::session_engine::messages::CompactionOutcomeKind,
         content: &str,
     ) -> anyhow::Result<pa_types::session::CustomMessage> {
-        // The same flight as the other live-context replacers: the push
-        // below read-modify-writes the live context, and a replace
-        // interleaving it would roll the pushed row — or the replace —
-        // back.
         let _flight = self.compaction_flight.lock().await;
         let row = crate::session_engine::messages::create_compaction_outcome_message(
             content, reason, outcome,
@@ -415,9 +362,6 @@ impl AgentSession {
         Ok(row)
     }
 
-    /// Rebuild the live loop context from a durable branch: the session adopts
-    /// the branch entries, and the agent's message list rebuilds from the state.
-    ///
     /// # Errors
     ///
     /// Returns an error when the post-navigation history cannot be read.
@@ -508,7 +452,6 @@ impl AgentSession {
     }
 }
 
-/// Race pre-commit compaction work against the run's abort signal, if it has one.
 async fn unless_aborted<T>(
     operation: impl std::future::Future<Output = T>,
     abort: Option<&pa_agent::abort::AbortSignal>,
@@ -519,12 +462,6 @@ async fn unless_aborted<T>(
     }
 }
 
-/// One compaction attempt's summarizer spend until it commits. A commit takes
-/// the bill (the compaction row carries those calls); a conflict, failure, or
-/// abort records it as a `compaction_discarded` `model_usage` row before
-/// `compaction_attempts` moves on. What is left when this drops belongs to a
-/// compaction future the caller dropped mid-flight, recorded from here, in
-/// the session the attempt started in.
 struct UncommittedSummaries {
     store: std::sync::Arc<dyn super::usage_store::UsageStore>,
     session_id: String,
@@ -536,8 +473,6 @@ impl Drop for UncommittedSummaries {
         let Some(usage) = self.bill.take() else {
             return;
         };
-        // A drop cannot await the append, and a dropped compaction future
-        // leaves no caller to await it.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };

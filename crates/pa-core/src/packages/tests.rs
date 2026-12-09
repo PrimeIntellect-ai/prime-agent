@@ -1,6 +1,3 @@
-//! npm/git package flows against local fixtures: a bash "npm" shim (no
-//! network) and a bare git repo cloned over the filesystem.
-
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -13,8 +10,6 @@ use crate::packages::PackageManager;
 use crate::packages::{readme_path, resolve_readme_path};
 use crate::settings::SettingsManager;
 
-/// Minimal npm replacement: bash script with the fixture paths embedded, so
-/// parallel tests never share state. Logs every call to `<root>/npm.log`.
 fn write_npm_shim(dir: &Path) -> PathBuf {
     let global_root = dir.join("global-root").display().to_string();
     let fixtures = dir.join("fixtures").display().to_string();
@@ -72,8 +67,6 @@ esac
     shim
 }
 
-/// A bare repo with one commit on `main`, plus a work clone for follow-up
-/// commits.
 fn make_bare_repo(dir: &Path) -> (PathBuf, PathBuf) {
     let bare = dir.join("bare").join("fixtures").join("repo.git");
     let work = dir.join("work");
@@ -188,7 +181,6 @@ fn npm_update_skips_matching_versions() {
         .unwrap();
     let log_before = sandbox.log();
     manager.update(None).unwrap();
-    // Version matches (1.0.0 == 1.0.0): view ran, reinstall did not.
     let log = sandbox.log();
     assert!(log.len() > log_before.len());
     assert!(log.contains("npm view fake-pkg version --json\n"), "{log}");
@@ -263,7 +255,6 @@ fn git_clone_update_remove_flow() {
     assert!(installed.join("package.json").exists());
     assert!(sandbox.agent_dir.join("git").join(".gitignore").exists());
 
-    // Move main in the work clone; the update's fetch + reset lands it.
     std::fs::write(work.join("skills.md"), "v2 content").unwrap();
     run_git(&work, &["add", "."]);
     run_git(&work, &["commit", "-qm", "v2"]);
@@ -331,9 +322,6 @@ fn git_ref_checkout_installs_the_pinned_revision() {
     assert!(!installed.join("skills.md").exists(), "pinned ref checkout");
 }
 
-/// A launcher symlink resolves to the real binary's directory (the
-/// Homebrew formula's `bin` link): the shipped payload sits beside the
-/// real file, and a plain path stays untouched.
 #[cfg(unix)]
 #[test]
 fn exe_dir_of_resolves_a_launcher_symlink() {
@@ -361,17 +349,14 @@ fn resolve_readme_path_prefers_packaged_readme_and_falls_back_to_source_checkout
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("README.md"), "# repo readme\n").unwrap();
 
-    // Without a packaged README, an unset-override source checkout falls back to the repo README.
     assert_eq!(
         resolve_readme_path(&packaged, Some(&source)),
         source.join("README.md")
     );
-    // An explicit PI_PACKAGE_DIR passes no fallback and stays scoped to the package dir.
     assert_eq!(
         resolve_readme_path(&packaged, None),
         packaged.join("README.md")
     );
-    // Once the release payload ships README.md beside the binary, it wins over the fallback.
     std::fs::write(packaged.join("README.md"), "# packaged readme\n").unwrap();
     assert_eq!(
         resolve_readme_path(&packaged, Some(&source)),

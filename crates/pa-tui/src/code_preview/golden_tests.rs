@@ -1,6 +1,3 @@
-//! Golden preview cases recorded from the TypeScript tools; the shipped
-//! previews must match them.
-
 use super::{preview_bash_command, preview_ipython_code, CodePreviewLanguage};
 
 #[test]

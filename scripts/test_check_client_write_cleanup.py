@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Lightweight guards on the check's validation and raw capture."""
 import io
 import unittest
 from pathlib import Path

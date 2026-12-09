@@ -1,8 +1,3 @@
-//! Kernel client for the REPL runtime: the kernel is a JSON-lines subprocess
-//! (`python -m rlm.repl`) — requests on stdin, events on stdout, stderr kept
-//! as a diagnostics tail. The protocol is documented in
-//! prime-agent-runtime/src/rlm/repl.md (protocol version 3).
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,16 +38,8 @@ use crate::kernel::state_snapshot::{
 
 const READY_TIMEOUT_MS: u64 = 30_000;
 const REPAIR_STEP_TIMEOUT_MS: u64 = 30_000;
-/// The MCP status lane's settle margin over the per-server timeout (the
-/// kernel lists every server concurrently): the reply always settles
-/// inside the bound, and a wedged reply errors instead of hanging the
-/// caller.
 const MCP_STATUS_SETTLE_MARGIN_MS: u64 = 5_000;
-/// Largest legit frame is an attachment display event, base64 capped at
-/// `MAX_ATTACHMENT_DATA_CHARS`; a longer line is corruption the protocol repair owns.
 const MAX_PROTOCOL_LINE_BYTES: usize = 32 * 1024 * 1024;
-/// Runtime-minted host-request ids never repeat; the bound only guards a
-/// misbehaving runtime from growing the dedup set forever.
 const MAX_HANDLED_HOST_REQUEST_IDS: usize = 1024;
 
 pub type KernelBootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
@@ -63,8 +50,6 @@ pub struct KernelStartOptions {
     pub on_bootstrap_progress: Option<KernelBootstrapProgressHandler>,
 }
 
-/// Lock a mutex, surviving poisoning: the guarded state is plain data, and a
-/// panicked reader must not cascade into an unusable kernel.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -75,18 +60,13 @@ struct ExitInfo {
     signal: Option<i32>,
 }
 
-/// Which running requests a new request must wait out before it starts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Admission {
-    /// Internal ops and state requests: every running request.
     Exclusive,
-    /// A user cell: attached requests only, so it runs beside backgrounded
-    /// cells (the kernel refuses it while one runs synchronous code).
     BesideDetached,
 }
 
-/// Fields of a settled execution shared with the stdout reader task.
-#[allow(clippy::struct_excessive_bools)] // independent settlement flags, not a state machine
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Default)]
 struct ExecBuffers {
     stdout: HeadTailBuffer,
@@ -104,7 +84,6 @@ struct ExecBuffers {
     background_output_truncated: bool,
     error: Option<KernelError>,
     status: ExecuteStatus,
-    /// The cell called `rlm.end_turn()`; the host-request dispatch marks it.
     ended_turn: bool,
     done_fields: Option<Value>,
     settled: bool,
@@ -143,8 +122,6 @@ pub(crate) struct ActiveExecution {
 }
 
 impl ActiveExecution {
-    /// Mark the execution terminal and wake its watchers: they exit
-    /// instead of awaiting a stop signal that will never fire.
     pub(crate) fn notify_terminated(&self) {
         let _ = self.settled_tx.send_if_modified(|settled| {
             if *settled {
@@ -170,7 +147,6 @@ unsnapshotted state may be lost."
     }
 }
 
-/// `ExecuteResult` plus the raw fields of the request's `done` event (state ops).
 pub(crate) struct InternalExecuteResult {
     result: ExecuteResult,
     done_fields: Option<Value>,
@@ -200,8 +176,6 @@ impl InternalExecuteResult {
         }
     }
 
-    /// The early return of a detached call: the cell keeps running; the
-    /// result carries the partial output so far and the detach marker.
     fn detached(
         started: Instant,
         reason: crate::kernel::shared::DetachReason,
@@ -259,9 +233,6 @@ impl InternalExecuteResult {
                 status: ExecuteStatus::Aborted,
                 error: Some(user_cancel_retirement_error()),
                 duration_ms: execution.started.elapsed().as_millis() as u64,
-                // No detach marker: an attached caller sees the forced stop as
-                // its own tool result, and a detached call's continuation
-                // stamps the marker (the original reason and cell id) itself.
                 detached: None,
             },
             done_fields: None,
@@ -269,8 +240,6 @@ impl InternalExecuteResult {
     }
 }
 
-/// A memoized one-shot operation (start / shutdown / repair / rebootstrap /
-/// flush) that concurrent callers join, with an optional abort-aware wait.
 struct MemoSlot {
     done: AtomicBool,
     failed: Mutex<Option<String>>,
@@ -302,7 +271,6 @@ impl MemoSlot {
         }
     }
 
-    /// Wait for completion, returning an abort error as soon as `signal` fires.
     async fn wait_or_abort(
         &self,
         signal: Option<&AbortSignal>,
@@ -422,22 +390,12 @@ struct Guarded {
     kernel_stderr: String,
     background_bash_handles: HashMap<String, i32>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
-    /// Late agent-message handlers keyed by request id, insertion-ordered with eviction.
     late_handlers: VecDeque<(String, LateSentAgentMessageCallback)>,
-    /// Resolvers for done events outside the active execution (the shutdown reply).
     pending_done_waiters: HashMap<String, oneshot::Sender<()>>,
     bash_activity_waiters: HashMap<String, oneshot::Sender<Value>>,
-    /// Resolvers for out-of-band `factory_activity` done events (the
-    /// factory bridge's lane; ids never collide with cell requests).
     factory_activity_waiters: HashMap<String, oneshot::Sender<Value>>,
-    /// Resolvers for out-of-band `mcp_status` done events (the MCP
-    /// status lane; ids never collide with cell requests — the eager
-    /// settle and the connections view ride it, and a slow server must
-    /// never hold the execution queue a python cell needs).
     mcp_status_waiters: HashMap<String, oneshot::Sender<Value>>,
     host_inflight: Vec<tokio::task::JoinHandle<()>>,
-    /// Every physically running request, oldest first. More than one only
-    /// when user cells run beside backgrounded (detached) ones.
     active_executions: Vec<Arc<ActiveExecution>>,
 }
 
@@ -447,8 +405,6 @@ struct ChildHandle {
     exit_rx: tokio::sync::watch::Receiver<Option<ExitInfo>>,
 }
 
-/// The RLM kernel manager: owns one `python -m rlm.repl` subprocess and the
-/// JSON-lines protocol v3 conversation with it.
 #[derive(Clone)]
 pub struct ReplKernelManager {
     pub(crate) inner: Arc<Inner>,
@@ -504,14 +460,12 @@ struct StderrLog {
 }
 
 impl Guarded {
-    /// Whether `execution` is one of the physically running requests.
     fn holds(&self, execution: &Arc<ActiveExecution>) -> bool {
         self.active_executions
             .iter()
             .any(|active| Arc::ptr_eq(active, execution))
     }
 
-    /// The running request that owns protocol id `id`.
     fn active_execution(&self, id: &str) -> Option<Arc<ActiveExecution>> {
         self.active_executions
             .iter()
@@ -539,8 +493,6 @@ impl Inner {
         executions
     }
 
-    /// Whether a detached (backgrounded) execution is physically active:
-    /// internal ops queued behind it cannot run until the cell settles.
     pub(crate) fn has_detached_active_execution(&self) -> bool {
         lock(&self.guarded)
             .active_executions
@@ -548,8 +500,6 @@ impl Inner {
             .any(|execution| execution.detached.load(Ordering::SeqCst))
     }
 
-    /// Fire the embedding's background-work settlement notice: the settlement is already recorded,
-    /// so a host-callback panic neither breaks the kernel event path nor aborts the teardown.
     pub(crate) fn notify_background_work_settled(&self) {
         let Some(callback) = self.options.on_background_work_settled.clone() else {
             return;
@@ -569,7 +519,6 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Synchronous best-effort cleanup.
         self.supersede_protocol_repair();
         lock(&self.guarded).lifecycle.transition(Lifecycle::Defunct);
         live_kernels::remove_inner(self);
@@ -577,8 +526,6 @@ impl Drop for Inner {
     }
 }
 
-// The manager's sections live in child modules; all sections operate on the
-// same [`Inner`] state defined here, so private fields stay in this module.
 mod delegations;
 mod events;
 mod execution;
@@ -690,9 +637,6 @@ impl ReplKernelManager {
             .is_empty()
     }
 
-    /// Stop only detached (backgrounded) executions — the scoped idle
-    /// cancel's target; attached work is never touched. `false` when no
-    /// detached execution is running.
     #[must_use]
     pub fn abort_detached_execution(&self) -> bool {
         !self
@@ -701,15 +645,11 @@ impl ReplKernelManager {
             .is_empty()
     }
 
-    /// Stop the detached (backgrounded) execution `request_id` and wait
-    /// until it settled or its kernel was retired for ignoring the
-    /// interrupt. `false` when no detached execution with that id is running.
     pub async fn stop_detached_execution(&self, request_id: &str) -> bool {
         let stopped = self.inner.stop_active_executions(|execution| {
             execution.request_id == request_id && execution.detached.load(Ordering::SeqCst)
         });
         for execution in &stopped {
-            // The execution holds the sender, so the wait cannot fail.
             let _ = execution
                 .settled_tx
                 .subscribe()
@@ -719,15 +659,11 @@ impl ReplKernelManager {
         !stopped.is_empty()
     }
 
-    /// The number of live background `bash()` handles (the count behind
-    /// [`Self::has_background_work`], read by the quiescence observation).
     #[must_use]
     pub fn background_bash_handle_count(&self) -> usize {
         lock(&self.inner.guarded).background_bash_handles.len()
     }
 
-    /// Process id of the spawned kernel child, when present. Used by tests and
-    /// orphan bookkeeping.
     #[must_use]
     pub fn process_id(&self) -> Option<i32> {
         lock(&self.inner.child).as_ref().map(|c| c.pid)
@@ -761,15 +697,11 @@ impl ReplKernelManager {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Diagnostics tail (kernel stderr, at most the last 8 KiB).
     #[must_use]
     pub fn kernel_stderr(&self) -> String {
         lock(&self.inner.guarded).kernel_stderr.clone()
     }
 
-    /// Start the kernel, memoizing concurrent callers onto one startup.
-    /// An aborted signal abandons the wait without stopping the underlying startup.
-    ///
     /// # Errors
     ///
     /// Returns an error when the abort signal fires or the kernel fails to spawn or bootstrap.
@@ -779,8 +711,6 @@ impl ReplKernelManager {
                 return Err(anyhow!("Kernel startup aborted"));
             }
         }
-        // The guard is strictly scoped: a conditionally dropped non-Send
-        // MutexGuard would make the whole future non-Send.
         let (slot, owner) = {
             let mut g = lock(&self.inner.guarded);
             match g.lifecycle.current() {
@@ -804,8 +734,6 @@ impl ReplKernelManager {
                 .wait_or_abort(options.signal.as_ref(), "Kernel startup aborted")
                 .await;
         }
-        // Owner: run the startup to completion in a task so the caller\'s abort
-        // signal can abandon the wait without killing the kernel for others.
         let inner = self.inner.clone();
         let run_slot = slot.clone();
         let wait_signal = options.signal.clone();
@@ -822,12 +750,10 @@ impl ReplKernelManager {
                 let wait = slot.wait();
                 tokio::select! {
                     r = wait => {
-                        // Join the task to keep it observable; its result is already in the slot.
                         let _ = task.await;
                         r
                     }
                     () = signal.cancelled() => {
-                        // The startup keeps running for other callers.
                         Err(anyhow!("Kernel startup aborted"))
                     }
                 }
@@ -835,25 +761,13 @@ impl ReplKernelManager {
         }
     }
 
-    /// Execute one cell. Refreshes the on-disk snapshot after real work so a later resume (or a
-    /// crash before graceful shutdown) revives namespace.
-    ///
     /// # Errors
     ///
     /// Returns an error when the in-flight protocol repair fails or the enqueued execution fails.
     pub async fn execute(&self, code: &str, opts: ExecuteOptions) -> anyhow::Result<ExecuteResult> {
-        self.execute_bounded(code, opts, /*execution_timeout_ms*/ None)
-            .await
+        self.execute_bounded(code, opts, None).await
     }
 
-    /// The bounded entry onto the shared execute path: the provisioner's
-    /// runtime bootstrap passes its bound, so a lost bootstrap frame fails
-    /// the boot loudly instead of parking it forever.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the in-flight protocol repair fails, or when the
-    /// enqueued execution fails (kernel error, timeout, or aborted request).
     pub(crate) async fn execute_bounded(
         &self,
         code: &str,
@@ -864,17 +778,12 @@ impl ReplKernelManager {
         let result = self
             .enqueue_execute(code, opts, execution_timeout_ms)
             .await?;
-        // An ok cell that settled committed its namespace changes: refresh
-        // the snapshot, or a crash would revive a namespace missing the cell.
-        // A detached call's cell is still running: its continuation schedules
-        // the snapshot at its own settlement.
         if result.result.status == ExecuteStatus::Ok && result.result.detached.is_none() {
             self.schedule_snapshot();
         }
         Ok(result.result)
     }
 
-    /// Queue and run a cell, serializing against all other executions.
     async fn enqueue_execute(
         &self,
         code: &str,
@@ -892,9 +801,6 @@ impl ReplKernelManager {
         .await
     }
 
-    /// Inspect or stop a kernel-owned bash handle without waiting behind a cell.
-    /// Does not boot an idle kernel. The caller scopes this manager to its session.
-    ///
     /// # Errors
     ///
     /// Returns an error when the kernel is not running, or the request to the kernel fails.
@@ -907,8 +813,6 @@ impl ReplKernelManager {
         if !self.is_running() {
             return Err(anyhow!("Kernel is not running"));
         }
-        // The runtime's pre-validation answers with a protocol error that carries no request id;
-        // mirror the contract locally and fail fast.
         if !matches!(action, "list" | "tail" | "kill") {
             return Err(anyhow!("unknown bash activity action"));
         }
@@ -1008,10 +912,6 @@ impl ReplKernelManager {
                 .remove(&request_id);
             return Err(error);
         }
-        // The bound: a watch waits at most its declared timeout, so the
-        // margin covers the executor's own settle work; every other action
-        // settles inside a fixed window (run/stop/resume issue child
-        // requests through the supervisor, which stay well under it).
         let bound_ms = FACTIVITY_SETTLE_TIMEOUT_MS
             + if action == "watch" {
                 timeout_ms + FACTIVITY_SETTLE_TIMEOUT_MS
@@ -1112,23 +1012,6 @@ impl ReplKernelManager {
         }
     }
 
-    /// Per-server MCP tool listing (the runtime `mcp_status` request): one entry per requested
-    /// server or the error string when that server failed or timed out. `None` when the kernel
-    /// isn't running.
-    ///
-    /// The listing opens each not-yet-connected server (bounded by
-    /// `per_server_timeout_ms`), so the call can take seconds; callers
-    /// bound it with their own deadline.
-    ///
-    /// The request rides the dedicated MCP status lane (the eager
-    /// background settle and the connections view are its callers): the
-    /// done event settles by request id, so the listing NEVER occupies
-    /// the manager's execution queue — a slow or unreachable server
-    /// would otherwise park the user's first python cell behind its
-    /// handshake for up to the per-server timeout (the pre-bar review's
-    /// finding). The kernel runtime's own dedicated lane keeps its
-    /// serve loop free the same way, and the registry's per-server locks
-    /// still join an early user call onto the same in-flight open.
     pub async fn mcp_tool_listing(
         &self,
         servers: &[String],
@@ -1159,9 +1042,6 @@ impl ReplKernelManager {
                 .append_diagnostic(&format!("mcp tool listing error: {error:#}"));
             return None;
         }
-        // The kernel lists every server concurrently, each bounded by the
-        // per-server timeout, so the settle bound is one timeout plus the
-        // serve work's margin — a wedged reply never hangs the caller.
         let bound_ms = per_server_timeout_ms.saturating_add(MCP_STATUS_SETTLE_MARGIN_MS);
         let Ok(Ok(fields)) = tokio::time::timeout(Duration::from_millis(bound_ms), rx).await else {
             lock(&self.inner.guarded)
@@ -1186,9 +1066,6 @@ impl ReplKernelManager {
         }
     }
 
-    /// Resolves `true` when this call performed the cleanup (false: a
-    /// concurrent teardown won; a joiner\'s options are ignored).
-    ///
     /// # Errors
     ///
     /// Never returns `Err`: a failed teardown task is swallowed and reported as `Ok(false)`.
@@ -1229,7 +1106,6 @@ impl ReplKernelManager {
         self.inner.cleanup_resources(Signal::Kill);
     }
 
-    /// Synchronous best-effort cleanup. Safe to call from drop paths.
     pub fn dispose_sync(&self) {
         self.supersede_protocol_repair();
         lock(&self.inner.guarded)

@@ -1,6 +1,3 @@
-//! The controller test battery: family roster, direct peer delivery,
-//! fallback, and observe families.
-
 use super::observe::summaries_from_roster;
 use super::*;
 use crate::protocol::{response_failure, response_success};
@@ -12,9 +9,6 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// A scripted JSONL supervisor: answers `list` with a roster,
-/// `get_worker_peer_transport` per script, and `send_message` with a
-/// TS receipt.
 async fn spawn_fake_supervisor(
     socket: std::path::PathBuf,
     roster: Value,
@@ -52,15 +46,11 @@ async fn spawn_fake_supervisor(
                             "list_agent_peers",
                             Some(json!({ "peers": roster["sessions"] })),
                         ),
-                        // The observe controller's roster walk.
                         "list" => response_success(
                             Some(&id),
                             "list",
                             Some(json!({ "sessions": roster["sessions"] })),
                         ),
-                        // Target-specific transcripts let resolver regressions prove
-                        // which worker was read; older fixtures retain their five-row tail.
-                        // Serves the tail reads (`start = -limit`) recent messages sends.
                         "get_session_messages" => {
                             let active = command["activeSessionId"].as_str().unwrap_or_default();
                             let messages = roster["messagesByActiveSessionId"]
@@ -145,8 +135,6 @@ fn controller(
     }
 }
 
-/// A controller whose children registry holds one resident child: the same
-/// registry shape `rlm.list_subagents` reads.
 fn controller_with_children(
     socket: std::path::PathBuf,
     own_summary: Option<Value>,
@@ -157,7 +145,7 @@ fn controller_with_children(
         "aaa111".to_string(),
         std::sync::Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
             std::path::PathBuf::from("/agent"),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -166,8 +154,6 @@ fn controller_with_children(
     controller
 }
 
-/// The observe controller over the same scripted supervisor: roster
-/// reads and transcript reads share one link.
 fn observe_controller(socket: std::path::PathBuf) -> LinkAgentObserveController {
     LinkAgentObserveController::new(
         Arc::new(SupervisorLink::new(socket)),
@@ -177,8 +163,6 @@ fn observe_controller(socket: std::path::PathBuf) -> LinkAgentObserveController 
     )
 }
 
-/// Seed the children registry with one admitted child (the same state
-/// `rlm.spawn` leaves behind, without the supervisor round trip).
 async fn admit_child(controller: &LinkAgentMessageController, child: RlmChildIdentity) {
     controller
         .children
@@ -197,8 +181,6 @@ fn own_summary() -> Option<Value> {
     }))
 }
 
-/// The observe roster reduced to what the family classifiers decide:
-/// each listed row's live id and relationship, in roster order.
 fn labeled(
     sessions: Vec<Value>,
     identity: &FamilyIdentity,
@@ -280,7 +262,6 @@ async fn family_labels_children_and_parent_from_the_registry() {
     )
     .await;
     let family = controller.family().await.unwrap();
-    // TS `selectAgentFamily` order: parent, siblings, children.
     assert_eq!(family.len(), 3, "{family:?}");
     assert_eq!(family[0].relationship, AgentFamilyRelationship::Parent);
     assert_eq!(family[0].id, "ppp000");
@@ -328,9 +309,6 @@ async fn family_resolves_the_parent_by_session_id() {
     assert_eq!(family[0].id, "rrr777");
 }
 
-/// Registry children the roster does not list stay addressable as Child
-/// members keyed by their durable session id (the wake-resolvable
-/// selector), the spawn-time live id kept as an alias.
 #[tokio::test]
 async fn family_keeps_off_roster_children_addressable() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -401,10 +379,6 @@ async fn self_target_is_refused() {
     );
 }
 
-/// A minted ticket delivers straight to the target worker's socket,
-/// addressed to the ticket's resolved session: `peer_auth` with the
-/// worker purpose, then `worker_deliver_message` carrying the TS
-/// sender identity block, and the receipt maps onto the kernel shape.
 #[tokio::test]
 async fn direct_ticket_delivers_to_the_target_worker_socket() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -504,7 +478,6 @@ async fn direct_ticket_delivers_to_the_target_worker_socket() {
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({ "sessions": [] }), Some(ticket)).await;
     let controller = controller(socket, own_summary());
-    // The supervisor resolved the durable selector "sess-b" into the ticket.
     let receipt = controller
         .send_agent_message(AgentMessageSendInput {
             target: "sess-b".to_string(),
@@ -518,7 +491,6 @@ async fn direct_ticket_delivers_to_the_target_worker_socket() {
     assert_eq!(receipt.target, "bbb222");
     assert_eq!(receipt.target_session_name.as_deref(), Some("beta"));
 
-    // The wire saw the exact two commands with the TS shapes.
     let received = received.lock().unwrap().clone();
     assert_eq!(received.len(), 2, "{received:?}");
     assert_eq!(received[0].0, "peer_auth");
@@ -528,10 +500,7 @@ async fn direct_ticket_delivers_to_the_target_worker_socket() {
     let delivery = &received[1].1;
     assert_eq!(delivery["targetActiveSessionId"], "bbb222");
     assert_eq!(delivery["message"], "hello there");
-    // The requested delivery mode rides the command: a follow-up send
-    // never mutates into a steer mid-transport.
     assert_eq!(delivery["deliveryMode"], "follow_up");
-    // TS sender identity block: endpoint fields plus the agent client id.
     assert_eq!(delivery["sender"]["activeSessionId"], "aaa111");
     assert_eq!(delivery["sender"]["sessionId"], "sess-a");
     assert_eq!(delivery["sender"]["sessionName"], "alpha");
@@ -553,8 +522,6 @@ fn same_session_file_resolves_the_storage_root_alias() {
         "/agent/sessions/01a0d0a5-e954-71b7-8479-8dc7980768a1.jsonl",
         "/agent/sessions/21b1e1b6-f065-4288-9fa0-9ec8980768a2.jsonl",
     ));
-    // The durable id is uuid-shaped: a shared NON-uuid stem (arbitrary
-    // create-provided sessionPath values) never aliases across families.
     assert!(!same_session_file(
         "/project-a/session.jsonl",
         "/project-b/session.jsonl",
@@ -667,8 +634,6 @@ fn summaries_bind_a_child_one_level_down_and_leave_a_same_depth_fork_out() {
         ]
     );
 
-    // From the user child's own view: a same-depth subagent of the same
-    // parent is a Sibling; the fork one level up is outside the family.
     let user_child = FamilyIdentity {
         active_session_id: "usr111".to_string(),
         session_id: Some("sess-usr".to_string()),
@@ -747,8 +712,6 @@ fn summaries_treat_a_root_fork_as_a_root() {
         ]
     );
 
-    // From the root fork's own view: its source and every other root are
-    // Siblings, never a Parent.
     let fork = FamilyIdentity::from_summary(
         Some(&json!({
             "sessionId": "sess-frk",
@@ -790,8 +753,6 @@ fn summaries_treat_a_root_fork_as_a_root() {
     );
 }
 
-/// TS #2493: observe rows carry the typed family status (the busy verdict) plus the
-/// separate live activity axis — a quiet row is `idle`, never the pre-fix `inactive`.
 #[test]
 fn summaries_carry_the_typed_status_and_activity() {
     let identity = FamilyIdentity {
@@ -804,34 +765,28 @@ fn summaries_carry_the_typed_status_and_activity() {
         rlm_depth: 1,
     };
     let sessions = vec![
-        // The current session streams a tool call: running, tool work.
         json!({
             "activeSessionId": "me000", "sessionId": "sess-me", "runtimeKind": "top-level",
             "activity": "working", "isStreaming": true, "isCompacting": false,
             "isSessionActive": true, "isRunningTools": true, "attachedClients": 1,
         }),
-        // The parent sits quiet with a client attached: idle, a user.
         json!({
             "activeSessionId": "ppp00", "sessionId": "sess-p", "runtimeKind": "top-level",
             "activity": "idle", "isStreaming": false, "isCompacting": false,
             "isSessionActive": false, "isRunningTools": false, "attachedClients": 1,
         }),
-        // A child mid-compaction: running, compacting.
         json!({
             "activeSessionId": "ch111", "sessionId": "sess-ch", "runtimeKind": "subagent",
             "activity": "working", "isStreaming": false, "isCompacting": true,
             "isSessionActive": true, "isRunningTools": false, "attachedClients": 0,
             "parentActiveSessionId": "me000", "parentSessionId": "sess-me",
         }),
-        // A quiet child with no client: idle, idle.
         json!({
             "activeSessionId": "ch222", "sessionId": "sess-ch2", "runtimeKind": "subagent",
             "activity": "idle", "isStreaming": false, "isCompacting": false,
             "isSessionActive": false, "isRunningTools": false, "attachedClients": 0,
             "parentActiveSessionId": "me000", "parentSessionId": "sess-me",
         }),
-        // A passivated ledger child: an INACTIVE family member, never a
-        // live quiet session, and no activity axis.
         json!({
             "id": "ch333", "sessionId": "sess-ch3", "runtimeKind": "subagent",
             "activity": "idle", "isStreaming": false, "isCompacting": false,
@@ -993,8 +948,6 @@ async fn family_resolves_a_moved_parent_by_the_session_file_alias() {
     assert_eq!(family[0].id, "rrr777");
 }
 
-/// TS `AgentObserveListResult`: the daemon roster walk splits the
-/// caller's own row into `current` and keeps the family in `agents`.
 #[tokio::test]
 async fn list_agents_returns_current_and_family_without_self() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1038,9 +991,6 @@ async fn list_agents_returns_current_and_family_without_self() {
     assert_eq!(child.relationship, Some(AgentFamilyRelationship::Child));
 }
 
-/// TS `AgentObserveRecentMessagesResult`: the transcript read resolves
-/// the family target first (the family gate), then reports the bounded
-/// window with its clamped bounds.
 #[tokio::test]
 async fn recent_messages_resolves_by_name_and_reports_the_envelope() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1072,13 +1022,10 @@ async fn recent_messages_resolves_by_name_and_reports_the_envelope() {
         recent.messages[1].text, "m4",
         "the compaction summary previews"
     );
-    // A target outside the nuclear family never reaches the transcript read.
     let error = observer.recent_messages("ghost", 2, 90).await.unwrap_err();
     assert_eq!(error.to_string(), "agent ghost is not reachable");
 }
 
-/// The display reader keeps a custom row's stored ISO timestamp. Its
-/// public observe preview must preserve that timestamp as epoch milliseconds.
 #[tokio::test]
 async fn recent_messages_preserves_custom_transcript_timestamps() {
     let mut store = crate::session_store::SessionFile::create("/fixture", None, 0);
@@ -1184,8 +1131,6 @@ async fn recent_messages_reads_a_degraded_live_sibling_but_not_a_foreign_stub() 
     );
 }
 
-/// The supervisor roster row's own facts ride the observation summary,
-/// with `firstMessage` capped at the TS preview width.
 #[test]
 fn summaries_carry_the_supervisor_row_facts() {
     let identity = FamilyIdentity {
@@ -1231,8 +1176,6 @@ fn summaries_carry_the_supervisor_row_facts() {
     assert_eq!(current.message_count, Some(12));
 }
 
-/// Normalized active-id and durable-id suffixes still resolve through the
-/// nuclear family to the correct worker transcript (the pre-PR registry contract).
 #[tokio::test]
 async fn observe_recent_suffixes_read_the_selected_family_transcript() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1256,8 +1199,6 @@ async fn observe_recent_suffixes_read_the_selected_family_transcript() {
     }
 }
 
-/// Names may repeat across parent/child scopes. An ambiguous family name
-/// never authorizes whichever transcript happened to arrive first in the roster.
 #[tokio::test]
 async fn observe_recent_rejects_duplicate_family_names() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1277,8 +1218,6 @@ async fn observe_recent_rejects_duplicate_family_names() {
     );
 }
 
-/// The exact active id outranks a different family member named after it,
-/// matching the registry's direct lookup before its suffix/name search.
 #[tokio::test]
 async fn observe_recent_exact_active_id_outranks_a_name_collision() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1303,8 +1242,6 @@ async fn observe_recent_exact_active_id_outranks_a_name_collision() {
     assert_eq!(recent.messages[0].text, "exact active transcript");
 }
 
-/// Suffix resolution must stay inside the nuclear family; a known foreign
-/// worker with a matching suffix never becomes readable.
 #[tokio::test]
 async fn observe_recent_suffix_does_not_read_a_foreign_transcript() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -1326,9 +1263,6 @@ async fn observe_recent_suffix_does_not_read_a_foreign_transcript() {
     assert_eq!(error.to_string(), "agent ddd444 is not reachable");
 }
 
-/// The error/context observability fields (operator directive
-/// 2026-12-06) ride the roster row into the observe summaries, and omit
-/// when the worker's summary carries none.
 #[test]
 fn observe_rows_carry_the_error_and_context_fields() {
     let identity = FamilyIdentity::from_summary(own_summary().as_ref(), "aaa111");

@@ -1,5 +1,3 @@
-//! Command specs and help formatting.
-
 use crate::config::APP_NAME;
 
 #[derive(Debug, Clone)]
@@ -44,7 +42,6 @@ impl CommandSpec {
     }
 }
 
-/// All public command specs, in registry order.
 pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec::new(&["help"], "help [command]", "Show command help"),
     CommandSpec::new(&["agents"], "agents", "Search and open sessions"),
@@ -319,8 +316,6 @@ without its project Python code.",
     ]),
 ];
 
-/// Command names that print guidance to the replacement command instead of
-/// starting a session.
 pub const REMOVED_COMMAND_NAMES: &[&str] = &[
     "app",
     "daemon",
@@ -512,7 +507,6 @@ pub fn get_child_command_specs(path: &[&str]) -> Vec<&'static CommandSpec> {
         .collect()
 }
 
-/// True when a `help <path>` request resolves to help rather than a message.
 pub fn is_help_command_request(path: &[&str]) -> bool {
     if path.is_empty() || get_command_spec(path).is_some() {
         return true;
@@ -531,8 +525,6 @@ pub fn is_help_command_request(path: &[&str]) -> bool {
     find_command_suggestion(path[path.len() - 1], &candidates).is_some()
 }
 
-/// Suggest the closest candidate command name (the shared edit-distance
-/// heuristic in `pa_types::slash_commands`).
 pub fn find_command_suggestion<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
     pa_types::slash_commands::find_slash_command_suggestion(input, candidates)
 }
@@ -546,7 +538,6 @@ fn pad_end(value: &str, width: usize) -> String {
     }
 }
 
-/// The full `--help` output.
 pub fn format_top_level_help() -> String {
     let commands: Vec<&CommandSpec> = COMMAND_SPECS
         .iter()
@@ -603,7 +594,6 @@ pub fn format_top_level_help() -> String {
     )
 }
 
-/// Per-command help output.
 pub fn format_command_help(path: &[&str]) -> Option<String> {
     let spec = get_command_spec(path)?;
     let children = get_child_command_specs(path);
@@ -659,8 +649,6 @@ mod tests {
             find_command_suggestion("schedul", &["schedule", "list"]),
             Some("schedule")
         );
-        // Two-character tolerance would let "tmp" masquerade as "mcp", so
-        // short tokens allow a single-character typo only.
         assert_eq!(find_command_suggestion("tmp", &["mcp"]), None);
         assert_eq!(find_command_suggestion("bogus", &["list"]), None);
     }

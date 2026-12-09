@@ -1,7 +1,3 @@
-//! The RLM ledger's read-back machinery: the wire record grammar and its
-//! line parser, the replay state and the stat-identity cache records, the
-//! edge join keys, the path canonicalizers, and the `live_edges`
-//! liveness resolver with its session-artifacts index.
 use anyhow::Context as _;
 
 use super::{
@@ -9,7 +5,6 @@ use super::{
     RlmLedgerDeleteReason, RlmLedgerEdge, Value,
 };
 
-/// One replayed ledger record (`meta` records carry no edge and are skipped).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum LedgerRecord {
     Spawn {
@@ -39,9 +34,6 @@ fn str_field(record: &Value, key: &str) -> Option<String> {
     record.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-/// Parse one delete record's usage snapshot (TS `SessionUsageSummary`
-/// wire shape). A present-but-malformed snapshot is a corrupt record: the
-/// record is rejected rather than billing a partial number.
 fn parse_deleted_usage(
     usage: &Value,
     line_no: usize,
@@ -73,10 +65,6 @@ fn parse_deleted_usage(
     })
 }
 
-/// Parse one ledger line: `v:1` records with a known op, `None` for a known
-/// version with an unknown op (forward compatibility), an error for anything
-/// else - which replay logs and skips: one bad line costs one record, never
-/// the ledger.
 pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<LedgerRecord>> {
     let line_no = index + 1;
     let record: Value = serde_json::from_str(line.trim())
@@ -106,8 +94,6 @@ pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<Ledge
             if depth < 1 || depth > u64::from(u32::MAX) {
                 bail!("malformed RLM ledger line {line_no}: invalid spawn record");
             }
-            // The optional run tag: a malformed one reads as untagged, so
-            // the edge itself survives.
             let factory = record
                 .get("factory")
                 .and_then(|factory| serde_json::from_value(factory.clone()).ok());
@@ -184,9 +170,6 @@ pub(super) fn edge_key(child_id: &str, child: &str) -> String {
     )
 }
 
-/// One `live_edges` liveness pass: a recorded path that stats resolves
-/// as itself; a moved file resolves through its durable session id (the
-/// file-name stem) against the sessions dir and the artifacts tree.
 pub(super) struct LivePathResolver<'a> {
     agent_dir: PathBuf,
     sessions_dir: PathBuf,
@@ -210,8 +193,6 @@ impl<'a> LivePathResolver<'a> {
         }
     }
 
-    /// The live session file for one recorded edge path, `None` when the
-    /// session is gone everywhere (the edge endpoint is dead).
     pub(super) fn resolve(&mut self, recorded: &str) -> Result<Option<PathBuf>> {
         if let Some(hit) = self.resolved.get(recorded) {
             return Ok(hit.clone());
@@ -242,9 +223,6 @@ impl<'a> LivePathResolver<'a> {
             .get_or_init(|| Mutex::new(artifact_session_index(&self.agent_dir)))
             .lock()
             .map_err(|_| anyhow::anyhow!("artifact index cache lock poisoned"))?;
-        // Directory identities cover additions, deletion and relocation, including
-        // new partitions. Check once per read; unchanged misses retain the shared
-        // negative result instead of enumerating every artifact file again.
         if !self.artifact_checked {
             if index
                 .directories
@@ -274,8 +252,6 @@ thread_local! {
     pub(super) static ARTIFACT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The session files under the artifacts tree, keyed by their durable session id (the file-name
-/// stem); non-session `.jsonl` sidecars key by their own stems and never collide.
 fn artifact_session_index(agent_dir: &Path) -> ArtifactIndex {
     #[cfg(test)]
     ARTIFACT_SCANS.with(|count| count.set(count.get() + 1));
@@ -326,7 +302,6 @@ pub(super) struct FileIdentity {
     ino: Option<u64>,
 }
 
-/// Resolve a path lexically (`.`/`..` folded) against the current dir.
 fn resolve_path(dir: &Path) -> PathBuf {
     use std::path::Component;
     let joined = if dir.is_absolute() {
@@ -349,15 +324,11 @@ fn resolve_path(dir: &Path) -> PathBuf {
     out
 }
 
-/// Canonicalize a directory: realpath when it exists, plain resolve otherwise.
 pub(super) fn canonicalize_dir(dir: &Path) -> PathBuf {
     let resolved = resolve_path(dir);
     resolved.canonicalize().unwrap_or(resolved)
 }
 
-/// Resolve a rename/delete record whose canonical key does not join an edge
-/// (a symlink retargeted after the record was written): a childId carried by
-/// exactly one edge is the last durable identity they share.
 pub(super) fn sole_edge_by_child_id(state: &ReplayState, child_id: &str) -> Option<usize> {
     let mut sole: Option<usize> = None;
     for (at, edge) in state.edges.iter().enumerate() {

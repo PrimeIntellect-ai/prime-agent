@@ -1,7 +1,3 @@
-//! Login execution for MCP integrations: resolve a server's OAuth setup, run
-//! the interactive flow, persist the endpoint-bound credential, and wire the
-//! `mcp.begin_login` host request in product paths.
-
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{anyhow, Context as _, Result};
@@ -13,8 +9,6 @@ use super::oauth::{mcp_login, McpLoginUi, McpOAuthConfig};
 use super::oauth_http::OAuthHttp;
 use super::{McpManager, McpServerConfig, UserServersFn};
 
-/// One server's login execution: the resolved OAuth config plus the auth store. Detached from the
-/// manager on purpose — the flow awaits UI input, so no manager lock may be held across it.
 pub struct McpLoginContext {
     server: String,
     catalog_service_id: Option<String>,
@@ -24,8 +18,6 @@ pub struct McpLoginContext {
 }
 
 impl McpLoginContext {
-    /// Run the flow and persist the credential under `mcp:<server>`.
-    ///
     /// # Errors
     ///
     /// Returns an error when the OAuth login flow fails or saving the
@@ -40,10 +32,6 @@ impl McpLoginContext {
         let label = self.config.label;
         let url = self.config.url;
         let saved_credential = credential.clone();
-        // Hold the auth lock across both the credential write and the connection-record
-        // commit (matching `remove_mcp_connection`'s `auth_storage -> connection_store`
-        // lock order) and re-check `auth.json` under the connection-store lock so a
-        // concurrent disconnect or newer login never leaves an orphaned Connected record.
         tokio::task::spawn_blocking(move || -> Result<()> {
             if auth.load_error().is_some() {
                 return Err(anyhow!("auth storage failed to load; login was not saved"));
@@ -76,8 +64,6 @@ impl McpLoginContext {
 }
 
 impl McpManager {
-    /// The server's OAuth config when the integration exists and uses
-    /// OAuth (builtin catalog entries and `--oauth` user servers).
     pub fn oauth_config(&self, server: &str) -> Option<McpOAuthConfig> {
         let integration = self.integrations().get(server)?;
         if !integration.uses_oauth {
@@ -94,7 +80,6 @@ impl McpManager {
         else {
             unreachable!("uses_oauth implies an http config");
         };
-        // Slack defaults follow the endpoint; explicit user settings take precedence.
         let slack = url == "https://mcp.slack.com/mcp";
         Some(McpOAuthConfig {
             server: integration.server.clone(),
@@ -109,9 +94,6 @@ impl McpManager {
         })
     }
 
-    /// The execution context for one login: resolve the config, detach the auth
-    /// store handle. Unknown and non-OAuth servers error with the TS wording.
-    ///
     /// # Errors
     ///
     /// Returns an error when the server is not a known MCP integration or does
@@ -134,10 +116,6 @@ impl McpManager {
     }
 }
 
-/// Wire a login UI into the manager so its `mcp.begin_login` host request runs the full flow. The
-/// wire is weak on the manager: a dropped manager fails the request instead of keeping the store
-/// alive.
-///
 /// # Panics
 ///
 /// The wired login panics if the MCP manager mutex is poisoned.
@@ -162,8 +140,6 @@ pub fn wire_begin_login(
             context?.run(ui.as_ref(), http.as_ref()).await?;
             Ok(())
         };
-        // The seam hands out a boxed future; the host handler pins it
-        // once it takes ownership.
         let boxed: super::BeginLoginFuture = Box::new(login);
         boxed
     };
@@ -171,11 +147,8 @@ pub fn wire_begin_login(
     manager.set_begin_login(Some(Arc::new(begin_login)));
 }
 
-/// The OAuth refresh implementation for `mcp:<server>` credentials: the `AuthStorage` expiry path
-/// asks the stored endpoint for a fresh token.
 pub struct McpOAuth {
     http: Arc<dyn OAuthHttp>,
-    /// Reads `mcpServers`: a configured `clientSecret` stays in settings, never in the credential.
     user_servers: UserServersFn,
 }
 
@@ -185,15 +158,12 @@ impl McpOAuth {
         Self::with_http(Arc::new(super::ReqwestOAuthHttp::new()), user_servers)
     }
 
-    /// A fixed transport (tests and embedded hosts).
     pub fn with_http(http: Arc<dyn OAuthHttp>, user_servers: UserServersFn) -> Self {
         McpOAuth { http, user_servers }
     }
 }
 
 impl McpOAuth {
-    /// Refresh one provider's credential off the async runtime (the
-    /// `AuthStorage` seam is synchronous by contract).
     fn refresh_blocking(
         &self,
         provider_id: &str,
@@ -207,7 +177,6 @@ impl McpOAuth {
         else {
             return None;
         };
-        // Only the server entry the credential was issued for may lend its secret.
         let client_secret = (self.user_servers)()
             .and_then(|mut servers| servers.remove(&server))
             .and_then(|config| match config {
@@ -227,8 +196,6 @@ impl McpOAuth {
         };
         let http = Arc::clone(&self.http);
         let credential = credentials.clone();
-        // The caller may sit on any thread (a runtime worker, a blocking pool, or no runtime at
-        // all), so the refresh runs on its own short-lived thread with a private runtime.
         let result = std::thread::Builder::new()
             .name("mcp-oauth-refresh".to_string())
             .spawn(move || {
@@ -282,7 +249,6 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
 
-    /// A scripted transport (url -> response) that records request bodies; unknown urls fail.
     struct ScriptedHttp {
         responses: HashMap<String, OAuthHttpResponse>,
         bodies: Mutex<Vec<(String, Option<String>)>>,
@@ -330,7 +296,6 @@ mod tests {
         }
     }
 
-    /// A UI that pastes the redirect URL derived from the authorization URL.
     struct PasteUi {
         auth_url: Arc<std::sync::Mutex<String>>,
     }
@@ -406,8 +371,6 @@ mod tests {
         }
     }
 
-    /// The fixture server's discovery/registration/token responses (a
-    /// plain origin-level authorization server).
     fn fixture_http() -> ScriptedHttp {
         ScriptedHttp::new(vec![
             ("https://fixture.example/mcp", 404, ""),
@@ -456,7 +419,6 @@ mod tests {
         }
     }
 
-    /// Slack has no DCR; drive its public desktop client through the real manager and auth store.
     #[tokio::test]
     async fn slack_login_persists_refreshes_and_can_login_again() {
         struct SlackHttp {
@@ -569,8 +531,6 @@ mod tests {
         assert!(enabled.contains(&"slack".to_string()));
     }
 
-    /// Google Workspace MCP (live metadata captured 2026-10-19: a trailing-slash PRM issuer, no
-    /// registration endpoint) with a user-registered confidential client from `mcpServers`.
     #[tokio::test]
     async fn google_workspace_login_and_refresh_use_the_configured_client() {
         const SHEETS: &str = "https://sheetsmcp.googleapis.com/mcp/v1";
@@ -591,7 +551,6 @@ mod tests {
                 200,
                 r#"{"issuer":"https://accounts.google.com","authorization_endpoint":"https://accounts.google.com/o/oauth2/v2/auth","token_endpoint":"https://oauth2.googleapis.com/token","token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic"],"code_challenge_methods_supported":["plain","S256"]}"#,
             ),
-            // expires_in is 0 so the stored token is immediately due for refresh on the next call.
             (
                 TOKEN,
                 200,
@@ -705,8 +664,6 @@ mod tests {
         );
     }
 
-    /// `begin_login` -> persisted endpoint-bound credentials -> `is_authed`
-    /// -> the server unlocks in the prompt gating.
     #[tokio::test]
     async fn begin_login_persists_creds_and_unlocks_gating() {
         let agent = tempfile::tempdir().unwrap();
@@ -728,7 +685,6 @@ mod tests {
         .unwrap();
         assert!(!before.contains(&"fixture".to_string()));
 
-        // The UI paste surface and the wire: the host wires the login.
         let ui = Arc::new(PasteUi {
             auth_url: Arc::new(std::sync::Mutex::new(String::new())),
         });
@@ -744,8 +700,6 @@ mod tests {
         .await
         .unwrap();
 
-        // The credential persisted to auth.json (the kernel reads the same
-        // file), endpoint-bound like the TS shape.
         let auth: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(agent.path().join("auth.json")).unwrap())
                 .unwrap();
@@ -759,7 +713,6 @@ mod tests {
         assert!(credential.get("resource").is_none());
         assert!(credential["expires"].as_i64().unwrap() > 0);
 
-        // Gating flips: the server enables through the generic API.
         let gating_manager = Arc::clone(&manager);
         let after = tokio::task::spawn_blocking(move || {
             let manager = gating_manager.lock().unwrap();
@@ -779,8 +732,6 @@ mod tests {
         assert!(after.1.uses_oauth);
     }
 
-    /// The builtin linear integration: `begin_login` removes its skill
-    /// override; notion stays disabled.
     #[tokio::test]
     async fn begin_login_unlocks_builtin_skill_gating() {
         let agent = tempfile::tempdir().unwrap();
@@ -849,8 +800,6 @@ mod tests {
         assert_eq!(after, vec!["-notion/SKILL.md".to_string()]);
     }
 
-    /// Unknown servers and non-OAuth servers error with the TS wording;
-    /// the handler surfaces it to the kernel.
     #[tokio::test]
     async fn begin_login_rejects_unknown_servers() {
         let agent = tempfile::tempdir().unwrap();
@@ -877,8 +826,6 @@ mod tests {
         assert_eq!(error, "mcp.begin_login requires a server");
     }
 
-    /// Expired credentials refresh through the `AuthStorage` seam: the stored endpoint answers a
-    /// `refresh_token` grant.
     #[tokio::test]
     async fn mcp_oauth_refreshes_expired_credentials() {
         let agent = tempfile::tempdir().unwrap();
@@ -907,17 +854,13 @@ mod tests {
         assert_eq!(api_key.as_deref(), Some("fixture-access"));
         let api_key = api_key.unwrap();
         assert_eq!(api_key, "fixture-access");
-        // The refreshed credential persists and keeps the prior refresh
-        // token (the fixture token response omits one).
         let stored = auth.get_all().get("mcp:fixture").cloned().unwrap();
         assert_eq!(stored["access"], "fixture-access");
         assert_eq!(stored["refresh"], "fixture-refresh");
         assert_eq!(stored["endpoint"], "https://fixture.example/mcp");
-        // A later resolution serves the fresh token without network.
         assert_eq!(auth.get_api_key("mcp:fixture").unwrap(), "fixture-access");
     }
 
-    /// A credential written by another process is visible to the worker's `mcp.refresh`:.
     #[tokio::test]
     async fn refresh_sees_credentials_written_by_another_process() {
         let agent = tempfile::tempdir().unwrap();
@@ -934,8 +877,6 @@ mod tests {
         .to_string();
         assert_eq!(error, "Could not refresh credentials for fixture");
 
-        // The external write (a second store instance over the same
-        // file): a fresh, endpoint-bound credential.
         let mut external = AuthStorage::create(agent.path());
         external.set(
             "mcp:fixture",
@@ -961,7 +902,6 @@ mod tests {
         .unwrap();
     }
 
-    /// mcp.refresh refuses ACP-admitted servers with the TS wording.
     #[tokio::test]
     async fn mcp_refresh_rejects_acp_servers() {
         let agent = tempfile::tempdir().unwrap();
@@ -991,9 +931,6 @@ mod tests {
         assert_eq!(error, "ACP MCP server session-tool does not use host OAuth");
     }
 
-    /// The Python kernel treats OAuth tokens as due 30s before `expires`
-    /// (`_EXPIRY_SKEW_SECONDS`). `mcp.refresh` must actually refresh within that skew window
-    /// rather than returning Ok({}) with the still-due token.
     #[tokio::test]
     async fn mcp_refresh_refreshes_oauth_token_within_kernel_expiry_skew() {
         let agent = tempfile::tempdir().unwrap();
@@ -1045,8 +982,6 @@ mod tests {
         }
     }
 
-    /// Completing an OAuth login persists a Connected record in `mcp-connections.json` and
-    /// surfaces `status: "connected"` in both an existing manager and a freshly restarted one.
     #[tokio::test]
     async fn oauth_login_persists_connected_record_and_list_connections_is_connected_after_restart()
     {
@@ -1091,7 +1026,6 @@ mod tests {
             })))
         };
 
-        // Pre-existing worker manager created BEFORE login.
         let existing_worker = make_manager(Arc::clone(&http) as Arc<dyn OAuthHttp>);
         let mut existing_handlers = HostRequestHandlers::default();
         McpManager::register_host_handlers(&existing_worker, &mut existing_handlers);
@@ -1100,7 +1034,6 @@ mod tests {
             .expect("wired")
             .clone();
 
-        // Login runs through another manager (e.g. CLI `/mcp login notion`).
         let cli_manager = make_manager(Arc::clone(&http) as Arc<dyn OAuthHttp>);
         let ui = PasteUi {
             auth_url: Arc::new(Mutex::new(String::new())),
@@ -1112,7 +1045,6 @@ mod tests {
             .expect("notion login context");
         context.run(&ui, http.as_ref()).await.expect("oauth login");
 
-        // Durable connection record landed in mcp-connections.json as connected.
         let records_text = std::fs::read_to_string(agent.path().join("mcp-connections.json"))
             .expect("OAuth login must persist mcp-connections.json");
         let records: serde_json::Value = serde_json::from_str(&records_text).unwrap();
@@ -1122,7 +1054,6 @@ mod tests {
             "https://mcp.notion.com/mcp"
         );
 
-        // Existing worker sees the cross-process login as connected via mcp.list_connections.
         let result = existing_list(HostRequestPayload { data: json!({}) })
             .await
             .unwrap();
@@ -1134,7 +1065,6 @@ mod tests {
             .expect("existing worker must see notion after cross-process login");
         assert_eq!(notion["status"], "connected");
 
-        // Fresh manager after a simulated daemon restart also reports connected.
         let restarted = make_manager(Arc::clone(&http) as Arc<dyn OAuthHttp>);
         let mut restarted_handlers = HostRequestHandlers::default();
         McpManager::register_host_handlers(&restarted, &mut restarted_handlers);
@@ -1154,11 +1084,6 @@ mod tests {
         assert_eq!(notion["status"], "connected");
     }
 
-    /// When proactive skew-window refresh fails (e.g. transient HTTP 500 or missing refresh
-    /// token), `mcp.refresh` must report an error instead of returning `Ok({})` while the
-    /// token remains inside the skew window (which would cause `McpIntegration._resolve_token`
-    /// to drop the refresh error and misclassify expiry as `NotEnabled`), and must leave the
-    /// still-unexpired credential intact on disk so the kernel can fall back to it.
     #[tokio::test]
     async fn mcp_refresh_errors_without_wiping_unexpired_token_in_skew() {
         let agent = tempfile::tempdir().unwrap();
@@ -1176,7 +1101,6 @@ mod tests {
         McpManager::register_host_handlers(&manager, &mut handlers);
         let refresh = handlers.get("mcp.refresh").expect("wired").clone();
 
-        // Case 1: inside 30s skew window with a refresh token, but token endpoint returns 500.
         {
             let mut external = AuthStorage::create(agent.path());
             external.set(
@@ -1216,7 +1140,6 @@ mod tests {
             "failed proactive refresh must preserve the still-unexpired stored credential"
         );
 
-        // Case 2: inside 30s skew window with NO refresh token (`refresh: None`).
         {
             let mut external = AuthStorage::create(agent.path());
             external.set(
@@ -1256,7 +1179,6 @@ mod tests {
             "missing refresh token must preserve the still-unexpired stored credential"
         );
 
-        // Case 3: truly expired token (`expires <= now`) with failing refresh MUST fail.
         {
             let mut external = AuthStorage::create(agent.path());
             external.set(
@@ -1288,8 +1210,6 @@ mod tests {
         );
     }
 
-    /// A disconnect that removes credentials before a login commits its connection record
-    /// must not leave behind an orphaned `Connected` record in `mcp-connections.json`.
     #[tokio::test]
     async fn login_record_commit_does_not_resurrect_disconnected_connection() {
         let agent = tempfile::tempdir().unwrap();
@@ -1305,8 +1225,6 @@ mod tests {
         record.status = super::super::connection_store::McpConnectionStatus::Connected;
         record.verified_at = Some(record.updated_at);
 
-        // When the credential was removed before the record commit acquires the lock,
-        // `upsert_if` discards the write instead of recreating an orphaned Connected record.
         let committed = store
             .upsert_if(&record, || false)
             .expect("upsert_if succeeds");
@@ -1320,10 +1238,6 @@ mod tests {
             "mcp-connections.json must not be created for a superseded login"
         );
 
-        // Also verify same-process serialization between `McpLoginContext::run` and
-        // `remove_mcp_connection`: holding `connection_store` while login waits on it
-        // keeps `auth_storage` locked so a concurrent disconnect cannot slip between
-        // credential save and record commit and get undone.
         let http = Arc::new(ScriptedHttp::new(vec![
             ("https://mcp.notion.com/mcp", 404, ""),
             (

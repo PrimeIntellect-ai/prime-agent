@@ -1,6 +1,3 @@
-//! The venv module's unit battery: Windows executable candidates, the
-//! skill-manifest parsing, the version-file round trip, the two-layer
-//! probe memo oracles, and the skill-sync batching.
 #[test]
 fn windows_executable_candidates_default_order() {
     assert_eq!(
@@ -55,7 +52,6 @@ fn kernel_ready(
 
 #[test]
 fn venv_dir_honors_override() {
-    // The default path lives under $HOME.
     let base = kernel_venv_dir();
     assert!(base.ends_with("kernel-venv"));
 }
@@ -90,12 +86,8 @@ fn skill(import_name: &str, path: &str, hash: &str) -> BootstrapPythonSkill {
         pyproject_hash: hash.to_string(),
     }
 }
-/// The probe-memo state is process-global: every test that touches it
-/// serializes so one test's invalidation cannot clear another's verdicts.
 static MEMO_STATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Collect every `.runtime-probe-memo.json` under `root` (the override
-/// boundary pin: the override path must create none).
 #[cfg(unix)]
 fn collect_memo_files(root: &Path, found: &mut Vec<std::path::PathBuf>) {
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -145,7 +137,6 @@ fn previous_schema_is_rejected_before_running_a_persisted_venv() {
     let version_path = dir.path().join(".bootstrap-version");
     let mut version: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&version_path).unwrap()).unwrap();
-    // Schema 9 shipped with editable project Python skills in the shared venv.
     version["schema"] = serde_json::json!(9);
     std::fs::write(version_path, version.to_string()).unwrap();
 
@@ -197,8 +188,6 @@ fn probe_memo_key_distinguishes_every_input_and_drops_on_invalidate() {
         .is_none_or(|memo| !memo.contains_key(&key)));
 }
 
-/// The out-of-band-detection trio: the memo must hit on an unchanged venv, miss when the installed
-/// `rlm` tree or the interpreter changes, and miss after invalidation.
 #[cfg(unix)]
 #[test]
 fn probe_memo_misses_on_out_of_band_venv_mutation() {
@@ -211,8 +200,6 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
 
-    // The fake interpreter: records each invocation, then runs the probe
-    // verdict the control file asks for (empty = success).
     let control = dir.path().join("verdict");
     let counter = dir.path().join("count");
     let python = dir.path().join("python");
@@ -270,8 +257,6 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
         "interpreter replacement probes runtime and dill"
     );
 
-    // Fingerprint-invisible damage (the fake's verdict file): the memo still hits — the masked
-    // class, detected at kernel-START failure time.
     std::fs::write(&control, "broken\n").unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(probe_count(), 6, "invisible damage alone does not re-probe");
@@ -285,8 +270,6 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(probe_count(), 9, "invalidation probes runtime and dill");
 
-    // An uninstalled runtime re-probes rather than masks: the installed-rlm
-    // witness disappears (the real probe fails; this fake one passes).
     std::fs::remove_dir_all(&rlm).unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
@@ -304,8 +287,6 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     );
 }
 
-/// The cross-process layer, pinned: a fresh process (empty in-process map)
-/// hits the on-disk memo under the same identity key and runs ZERO probes.
 #[cfg(unix)]
 #[test]
 fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
@@ -363,8 +344,6 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     );
 }
 
-/// Damage across processes: process A memoizes, the venv is damaged
-/// out of band, and a FRESH process must miss both layers and re-probe.
 #[cfg(unix)]
 #[test]
 fn disk_memo_damage_across_processes_misses_and_reprobes() {
@@ -408,8 +387,6 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
         "process B re-probes after the out-of-band rlm mutation"
     );
 
-    // The out-of-band uninstall class: the real probe fails and the
-    // provisioner rebuilds (this fake one still passes).
     clear_in_process_probe_memo_for_tests();
     std::fs::remove_dir_all(&rlm).unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
@@ -419,8 +396,6 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
         "process B re-probes after the rlm uninstall"
     );
 
-    // A repair to the EXACT already-verified content: a fresh process HITS
-    // the disk memo with zero probes — the memo working as designed.
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
     clear_in_process_probe_memo_for_tests();
@@ -431,8 +406,6 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
         "a repair to the already-published content hits the disk memo without re-probing"
     );
 
-    // A rewritten version file (a newer concurrent daemon rebuilt the
-    // venv) fails the cheap version check before any probe or memo lookup.
     clear_in_process_probe_memo_for_tests();
     write_bootstrap_version(&venv, "sha256:other-runtime", &[]).unwrap();
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
@@ -451,8 +424,6 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     );
 }
 
-/// The masked class, pinned against the DISK layer: fingerprint-invisible damage is masked by a
-/// cross-process hit until the first failed kernel start drops BOTH layers and.
 #[cfg(unix)]
 #[test]
 fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
@@ -492,8 +463,6 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(probe_count(), 2);
 
-    // Fingerprint-invisible damage: the verdict file stands in for
-    // interpreter-internal breakage the witnesses cannot see.
     std::fs::write(&control, "broken\n").unwrap();
     clear_in_process_probe_memo_for_tests();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
@@ -515,16 +484,12 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
         "the retry re-probes (runtime fails, dill short-circuits) and detects"
     );
 
-    // Healing republishes through a real probe, never a stale memo.
     std::fs::remove_file(&control).unwrap();
     clear_in_process_probe_memo_for_tests();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(probe_count(), 5);
 }
 
-/// The write-vs-invalidate race: a late atomic write landing after an invalidation resurrects a
-/// key-valid entry. That is BENIGN — the entry's key matches the current environment — and the next
-/// failed start re-invalidates.
 #[cfg(unix)]
 #[test]
 fn disk_memo_late_write_after_invalidate_is_benign() {
@@ -559,11 +524,8 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(probe_count(), 2);
 
-    // The failed start invalidates both layers...
     invalidate_runtime_probe_cache();
     assert!(!super::super::disk_memo::disk_memo_path(&venv).exists());
-    // ...while a concurrent process whose probe just passed publishes
-    // its verdict between the clear and the retry.
     let (_, raw) = read_bootstrap_version_raw(&venv);
     let key = runtime_probe_key(
         &python_str,
@@ -583,13 +545,9 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(!super::super::disk_memo::disk_memo_path(&venv).exists());
 }
 
-/// Env-mutating tests serialize on this lock: the process env is global.
-/// Unix only: its takers are the unix env-override tests.
 #[cfg(unix)]
 static PRIME_AGENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A caller-owned `PRIME_AGENT_KERNEL_PYTHON` override resolves through
-/// the DIRECT probe and never reads or writes any memo file.
 #[cfg(unix)]
 #[tokio::test]
 async fn custom_override_never_touches_the_disk_memo() {
@@ -638,8 +596,6 @@ async fn custom_override_never_touches_the_disk_memo() {
     );
 }
 
-/// The Windows venv layout (`<venv>/Lib/site-packages/rlm`, no python-version layer) is a
-/// fingerprint input: mutations under it change the memo key.
 #[test]
 fn windows_layout_venv_rlm_is_witnessed() {
     let dir = tempfile::tempdir().unwrap();
@@ -665,8 +621,6 @@ fn windows_layout_venv_rlm_is_witnessed() {
     );
 }
 
-/// Live (ignored by default; run with `--ignored` on a machine with a kernel venv under `HOME`):
-/// the memo behavior against a REAL interpreter and a REAL `rlm` import.
 #[cfg(unix)]
 #[test]
 #[ignore = "live: needs a real kernel venv under HOME (bench VMs)"]
@@ -788,8 +742,6 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         "the removed dill re-probed runtime and dill"
     );
 
-    // EXTENDED SEQUENCE: restore dill, re-probe through a real verdict, then simulate a fresh
-    // process and pin that the disk hit runs ZERO real interpreter probes.
     let mut files = Vec::new();
     collect_python_files(&real_dill, &mut files).unwrap();
     for file in &files {
@@ -823,9 +775,6 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     );
 }
 
-/// Live-gated closure freeze (run with `--ignored` on a machine with a real kernel venv): the
-/// runtime-ready probe's import closure must stay stdlib-or- rlm-relative at MODULE level. Pins the
-/// shipped artifact.
 #[test]
 #[ignore = "live: needs a real kernel venv under HOME (bench VMs)"]
 fn live_probe_closure_is_stdlib_or_rlm_relative() {
@@ -919,8 +868,6 @@ print(json.dumps({"closure": sorted(closure), "violations": violations}))
     assert!(output.status.success(), "closure parse failed: {stderr}");
     let report: ClosureReport = serde_json::from_str(&stdout)
         .unwrap_or_else(|error| panic!("unparseable closure report {stdout:?}: {error}"));
-    // The seed set mirrors the RUNTIME_READY_CHECK's imports; if either
-    // changes, this test is the tripwire.
     assert!(
         report.closure.contains(&"rlm.mcp".to_string())
             && report.closure.contains(&"rlm.harness".to_string())
@@ -938,8 +885,6 @@ print(json.dumps({"closure": sorted(closure), "violations": violations}))
 
 #[test]
 fn extra_recorded_skills_do_not_force_reinstall() {
-    // A session's set ([edit]) must be served by a venv that also carries
-    // records from other sessions ([websearch]): the file is a cache.
     let recorded = Some(vec![
         skill("edit", "/skills/edit", "h1"),
         skill("websearch", "/skills/websearch", "h2"),
@@ -982,8 +927,6 @@ fn uv_invocations(dir: &Path) -> Vec<String> {
 #[cfg(unix)]
 #[tokio::test]
 async fn skill_sync_batches_missing_installs_into_one_uv_call() {
-    // A fake uv records its args: every missing skill must land in ONE
-    // invocation, and already-installed skills must stay out of it.
     let dir = tempfile::tempdir().unwrap();
     let uv = fake_uv(
         dir.path(),
@@ -1056,7 +999,6 @@ async fn skill_sync_batches_missing_installs_into_one_uv_call() {
 #[cfg(unix)]
 #[tokio::test]
 async fn skill_sync_falls_back_to_per_skill_installs_on_batch_failure() {
-    // A batch covering several skills fails; the fallback retries each missing skill alone.
     let dir = tempfile::tempdir().unwrap();
     let uv = fake_uv(
         dir.path(),
@@ -1120,8 +1062,6 @@ async fn skill_sync_falls_back_to_per_skill_installs_on_batch_failure() {
     assert_eq!(recorded, vec!["edit"], "only the healthy skill is recorded");
 }
 
-/// A pyproject on disk, so record project names come from the file instead
-/// of the import-name fallback.
 #[cfg(unix)]
 fn write_skill_pyproject(dir: &Path, project_name: &str) {
     std::fs::create_dir_all(dir).unwrap();
@@ -1132,13 +1072,6 @@ fn write_skill_pyproject(dir: &Path, project_name: &str) {
     .unwrap();
 }
 
-/// Switching the session's `goal` between the bundled skill (project
-/// `goal`) and a user override (project `user-goal`, selected after the
-/// user's `-goal` setting) must leave the selected code importable each
-/// time. uv keeps differently named distributions side by side, so the
-/// other source's editable install would shadow the selected one on
-/// sys.path, and its path-keyed record would let a later sync skip a needed
-/// reinstall.
 #[cfg(unix)]
 #[tokio::test]
 async fn switching_a_skill_between_sources_replaces_the_other_install() {
@@ -1213,12 +1146,6 @@ async fn switching_a_skill_between_sources_replaces_the_other_install() {
     );
 }
 
-/// A failed uninstall of the distribution shadowing the selected skill
-/// must not stop the kernel from starting, and must not record the selected
-/// skill. Recording it would short-circuit `kernel_ready` on a record whose
-/// import keeps resolving to the surviving shadowing distribution, and
-/// dropping the displaced record would hide the uninstall requirement from
-/// every later sync.
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_shadowing_uninstall_keeps_the_retry_records() {
@@ -1238,8 +1165,6 @@ async fn failed_shadowing_uninstall_keeps_the_retry_records() {
     write_skill_pyproject(&user_path, "user-goal");
     let packaged_skill = skill("goal", packaged_path.to_str().unwrap(), "packaged-hash");
     let user_skill = skill("goal", user_path.to_str().unwrap(), "user-hash");
-    // A previous session recorded the packaged goal; this session selects
-    // the user override, whose shadowing distribution must go first.
     write_bootstrap_version(&venv, "sha256:rt", std::slice::from_ref(&packaged_skill)).unwrap();
     let result = sync_python_skills(
         &UvCommand {
@@ -1275,12 +1200,6 @@ async fn failed_shadowing_uninstall_keeps_the_retry_records() {
     );
 }
 
-/// uv replaces distributions by project name, so an install can displace a
-/// record with a DIFFERENT import name: a user skill importing `user_goal`
-/// from a distribution named `goal` (the bundled goal's project name) has
-/// its code replaced when a sync installs another `goal` distribution. The
-/// stale record must go, or the next session selecting the user skill
-/// short-circuits `kernel_ready` on it and imports a missing module.
 #[cfg(unix)]
 #[tokio::test]
 async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
@@ -1294,8 +1213,6 @@ async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
     );
     let venv = dir.path().join("venv");
     std::fs::create_dir_all(&venv).unwrap();
-    // The user's skill imports `user_goal`, but its distribution is named
-    // `goal` — the same project name as the bundled goal.
     let user_path = dir.path().join("home/skills/mygoal");
     let packaged_path = dir.path().join("payload/skills/goal");
     write_skill_pyproject(&user_path, "goal");
@@ -1306,11 +1223,8 @@ async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
         executable: uv.to_str().unwrap(),
         project: None,
     };
-    // A previous session installed and recorded the user's skill.
     write_bootstrap_version(&venv, "sha256:rt", std::slice::from_ref(&user_skill)).unwrap();
 
-    // The session's set now carries the packaged goal: uv replaces the
-    // `goal` distribution, so the user's record must not survive.
     sync_python_skills(
         &uv_command,
         &venv,
@@ -1336,8 +1250,6 @@ async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
         "the replaced record must not satisfy the next session's kernel_ready"
     );
 
-    // The next session resyncs its own discovery: the user's skill returns
-    // and the packaged record goes, symmetrically.
     sync_python_skills(
         &uv_command,
         &venv,
@@ -1358,8 +1270,6 @@ async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
         vec![user_skill.clone()],
         "the sync installs the user's skill back over the packaged record"
     );
-    // Same-project displacement needs no uninstall: uv's install replaces
-    // the distribution itself.
     assert!(
         !uv_invocations(dir.path())
             .iter()
@@ -1369,10 +1279,6 @@ async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
     );
 }
 
-/// Permission semantics need a non-root runner: `chmod` cannot deny root, so these
-/// tests skip as root and the gate harness runs the binary via `runuser` as a
-/// non-root user (a shared install dir readable but not writable, like the verifiers
-/// harness's `agent_user` seats).
 #[cfg(unix)]
 fn skip_when_root() -> bool {
     if unsafe { libc::geteuid() } == 0 {
@@ -1388,10 +1294,6 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// A base-ready venv whose directory cannot host the bootstrap lock (EACCES/EROFS on
-/// the candidate) must degrade like a `PRIME_AGENT_KERNEL_PYTHON` override: the
-/// uncovered skill is disabled with a warning and the venv python is returned, with
-/// nothing installed into the read-only venv. Red on the raw EACCES before the fix.
 #[cfg(unix)]
 #[tokio::test]
 async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
@@ -1403,7 +1305,6 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
     let rlm = venv.join("lib/python3.11/site-packages/rlm");
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
-    // The fake interpreter passes the runtime and dill probes; only the skill import fails.
     let python = venv.join("bin/python");
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1443,7 +1344,7 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
         &normalize_python_skills(&options.python_skills),
         venv.clone(),
         None,
-        /*account_home*/ None,
+        None,
     )
     .await;
     set_mode(dir.path(), 0o755);
@@ -1470,9 +1371,6 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
     );
 }
 
-/// A venv that cannot host the lock AND cannot run the kernel is a setup error that
-/// names the venv and both env overrides — not the raw candidate-file EACCES.
-/// Red on the raw EACCES before the fix.
 #[cfg(unix)]
 #[tokio::test]
 async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
@@ -1485,7 +1383,6 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
     std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
     set_mode(&python, 0o755);
-    // A stale runtime identity: the base is not ready, so the venv needs a rebuild.
     write_bootstrap_version(&venv, "sha256:stale", &[]).unwrap();
 
     set_mode(&venv, 0o555);
@@ -1495,7 +1392,7 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
         &[],
         venv.clone(),
         None,
-        /*account_home*/ None,
+        None,
     )
     .await
     .expect_err("an unusable venv in a read-only dir is a setup error");
@@ -1518,8 +1415,6 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
     );
 }
 
-/// The persisted sha256 witnesses keep their lowercase-hex format. The expected digests were
-/// computed independently with Python's hashlib.
 #[test]
 fn sha256_witnesses_are_lowercase_hex() {
     let temp = tempfile::tempdir().unwrap();

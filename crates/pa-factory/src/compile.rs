@@ -1,12 +1,3 @@
-//! Compile a loaded machine to the canonical spec the executor runs.
-//!
-//! The canonical spec is the JSON machine form `rlm.factory` validates and
-//! runs today (`{"run", "params", "states", "transitions"}`). Compiling
-//! binds the params, assembles each agent prompt (shared context, the
-//! state's prompt, its rubric, and a generated Outputs section), writes
-//! each state's emit [`Contract`], and turns `next`, `route`, and `join`
-//! into transitions.
-
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -17,11 +8,6 @@ use crate::load::{routed_slot, MACHINE_FILE};
 use crate::machine::{Agent, Diagnostic, Machine, State, Work};
 use crate::types::{self, check_value, record_names, Type};
 
-/// Compile `machine` with the params given at start.
-///
-/// Each given param is type-checked; an absent one takes its default, and
-/// one with no default is an error.
-///
 /// # Errors
 /// Returns every param problem, or a python file whose absolute path
 /// cannot be resolved.
@@ -31,11 +17,6 @@ pub fn compile(machine: &Machine, given: &Map<String, Value>) -> Result<Value, V
     assemble(machine, Some(params), problems)
 }
 
-/// Compile `machine` as a template, with no params bound: the spec a
-/// reader inspects (the factory page's diagram), whose prompts keep their
-/// param placeholders. It is never run: the executor needs every required
-/// param.
-///
 /// # Errors
 /// Returns a python file whose absolute path cannot be resolved.
 pub fn compile_template(machine: &Machine) -> Result<Value, Vec<Diagnostic>> {
@@ -149,8 +130,6 @@ fn compile_run(machine: &Machine) -> Value {
     Value::Object(out)
 }
 
-/// The executor's port kind: `text` binds the whole answer, everything
-/// else is a JSON value.
 fn port_kind(ty: &Type) -> &'static str {
     match ty {
         Type::Text => "text",
@@ -264,8 +243,6 @@ fn compile_state(machine: &Machine, state: &State) -> Result<Value, Diagnostic> 
     Ok(Value::Object(out))
 }
 
-/// Context, prompt, rubric, then the generated Outputs section, with each
-/// `{{name}}` turned into the executor's `{name}` placeholder.
 fn assemble_prompt(machine: &Machine, state: &State, agent: &Agent) -> String {
     let mut prompt = String::new();
     if let Some(context) = &machine.context {
@@ -299,8 +276,6 @@ fn assemble_prompt(machine: &Machine, state: &State, agent: &Agent) -> String {
     to_executor_placeholders(&prompt)
 }
 
-/// How a child hands back its outputs: one `rlm.factory.emit` call, with
-/// each port's type spelled out and checked when the call is made.
 fn outputs_section(machine: &Machine, state: &State) -> String {
     let mut section = String::from(
         "## Outputs\n\nBefore you finish, hand back your outputs from your Python REPL:\n\n",

@@ -1,6 +1,3 @@
-//! The header + rlm-depth concern: the first-line header read, the depth
-//! validation, and the root depth from the environment.
-
 use super::{Path, SessionHeader};
 
 #[must_use]
@@ -51,8 +48,6 @@ pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
     };
     let mut file = std::fs::File::open(file_path).ok()?;
     let mut pos = file.metadata().ok()?.len();
-    // `pending` holds the bytes already read of the line that straddles
-    // the current chunk's start boundary; lines are parsed newest first.
     let mut pending: Vec<u8> = Vec::new();
     while pos > 0 {
         let read = pos.min(8192) as usize;
@@ -63,7 +58,6 @@ pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
         chunk.extend_from_slice(&pending);
         pending.clear();
         let mut segments = chunk.split(|byte| *byte == b'\n');
-        // The first segment may continue into an earlier chunk.
         if let Some(first) = segments.next() {
             pending = first.to_vec();
         }
@@ -73,8 +67,6 @@ pub fn read_latest_session_name(file_path: &Path) -> Option<String> {
             }
         }
     }
-    // The read reached the file's start: the pending bytes are the first
-    // line, complete.
     name_in(&pending)
 }
 
@@ -111,7 +103,6 @@ mod tests {
         file
     }
 
-    /// The latest `session_info` row wins, found from the file's end.
     #[test]
     fn read_latest_session_name_answers_the_newest_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -128,14 +119,10 @@ mod tests {
         assert_eq!(read_latest_session_name(&file).as_deref(), Some("renamed"));
     }
 
-    /// A name row straddling an 8 KiB chunk boundary reassembles: the row
-    /// is split mid-line across two backward chunks and still parses whole.
     #[test]
     fn read_latest_session_name_reassembles_lines_across_chunk_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let tail_row = r#"{"type":"session_info","name":"after-the-big-line"}"#;
-        // Size the first line so the 8 KiB chunk boundary falls inside the
-        // name row (it starts right after the first line's newline).
         let prefix = r#"{"type":"message","text":""#;
         let suffix = r#""}"#;
         let first_line_len = 8_192 - 22;
@@ -155,7 +142,6 @@ mod tests {
         );
     }
 
-    /// No name row at all, or only an empty one, answers `None`.
     #[test]
     fn read_latest_session_name_without_a_name_row_is_none() {
         let dir = tempfile::tempdir().unwrap();

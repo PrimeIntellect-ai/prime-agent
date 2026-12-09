@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Keep actual behavior gates and graceful fixture cleanup inseparable."""
 import json
 from pathlib import Path
 import tempfile

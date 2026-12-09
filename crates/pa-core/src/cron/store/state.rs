@@ -1,7 +1,3 @@
-//! State save/load for the cron job store: cross-process file locking
-//! (lockfile with stale takeover), state read/write/merge helpers, and the
-//! in-state due-claim / interrupted-dispatch recovery transitions.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -302,7 +298,6 @@ pub(crate) fn recover_interrupted_in_state(
         .collect();
 }
 
-/// Cross-process state locks: lockfile with stale takeover, sorted by path.
 pub(crate) fn with_state_locks<T>(paths: &[PathBuf], action: impl FnOnce() -> T) -> Option<T> {
     let mut unique: Vec<PathBuf> = paths.to_vec();
     unique.sort();
@@ -312,8 +307,6 @@ pub(crate) fn with_state_locks<T>(paths: &[PathBuf], action: impl FnOnce() -> T)
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // TS `withCronJobsStateLocks`: proper-lockfile, 100 attempts x
-        // 10ms, 30s staleness takeover.
         let stale = std::time::Duration::from_millis(LOCK_STALE_MS);
         match crate::platform::lock_dir::LockDir::acquire_retrying(
             path,
@@ -405,8 +398,6 @@ pub(crate) fn write_jobs_state(path: &Path, state: &CronJobsState) -> anyhow::Re
         std::fs::create_dir_all(parent)?;
     }
     let serialized = serde_json::to_string_pretty(state)?;
-    // Cron state opts into the shared durable write (TS `writeJobsState`
-    // passes `{ mode: 0o600, fsync: true }`).
     crate::settings::storage::atomic_write_with(
         path,
         &format!("{serialized}\n"),
@@ -426,8 +417,6 @@ mod tests {
         assert!(write_jobs_state(&path, &CronJobsState::default()).is_err());
     }
 
-    /// The cron state write opts in (the TS test pins `{ fsync: true, mode: 0o600 }`)
-    /// `to_string_pretty(state) + "\n"` bytes.
     #[test]
     fn jobs_state_write_keeps_exactly_one_fsync() {
         let dir = tempfile::tempdir().unwrap();

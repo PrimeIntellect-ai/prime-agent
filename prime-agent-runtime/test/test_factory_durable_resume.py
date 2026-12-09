@@ -1,7 +1,3 @@
-"""Red-first tests for T-0125 (durable mid-run factory resume + admission-time
-role/model resolution) and T-0175 (dead-child recovery without UNVERIFIED
-re-pause loops).
-"""
 
 from __future__ import annotations
 
@@ -37,7 +33,6 @@ def tearDownModule() -> None:
 
 
 class MissingChildHost(FakeHost):
-    """FakeHost where named children have completely vanished from the supervisor."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -105,7 +100,6 @@ class RunLifecycleEnumTest(unittest.TestCase):
         expected = {"running", "stopping", "paused", "done", "failed", "stopped"}
         self.assertEqual({state.value for state in RunState}, expected)
         self.assertEqual(set(transitions.keys()), set(RunState))
-        # Wire compatibility: StrEnum equals plain string literals.
         self.assertEqual(RunState.RUNNING, "running")
         self.assertEqual(RunState.STOPPED, "stopped")
         self.assertIn(RunState.RUNNING, transitions[RunState.STOPPED])
@@ -113,7 +107,6 @@ class RunLifecycleEnumTest(unittest.TestCase):
         self.assertNotIn(RunState.RUNNING, transitions[RunState.DONE])
         self.assertNotIn(RunState.RUNNING, transitions[RunState.FAILED])
 
-        # Exhaustive transition guard rejects invalid transitions.
         run = factory_module.FactoryRun(run_id="r1", spec_id="s1", name=None, state=RunState.DONE)
         with self.assertRaises(ValueError):
             factory_module._transition_run_state(run, RunState.RUNNING)
@@ -173,7 +166,6 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         self.assertEqual(stopped["state"], "stopped")
         self.assertEqual(self.host.deleted_targets(), ["child-2"])
 
-        # Now let implement complete and resume the stopped run.
         self.host.outcomes["implement"] = {"status": "done", "answer": "impl ok"}
         self.host.emitted["implement"] = {"patch": "diff-v1"}
         resumed = await rlm_module.rlm.factory.resume(run_id)
@@ -181,19 +173,15 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
 
         final = await self.settle(started)
         self.assertEqual(final["state"], "done")
-        # Completed state `plan` was NOT re-run; its accepted output stayed bound.
         self.assertEqual(len(self.host.spawn_calls("plan")), 1)
         self.assertEqual(self.node_status(final, "plan")["entries_used"], 1)
-        # Interrupted state `implement` resumed in the SAME entry slot (no extra max_entries).
         self.assertEqual(len(self.host.spawn_calls("implement")), 2)
         self.assertEqual(self.node_status(final, "implement")["entries_used"], 1)
         self.assertEqual(
             self.host.spawn_calls("implement")[1]["kwargs"]["factoryContract"]["inputs"]["plan"],
             "accepted-plan-v1",
         )
-        # Child-2 was already deleted by stop(); resume must not double-delete it.
         self.assertEqual(self.host.deleted_targets(), ["child-2"])
-        # Downstream state `review` ran once with implement's accepted output.
         self.assertEqual(len(self.host.spawn_calls("review")), 1)
         self.assertIn("diff-v1", self.host.spawn_calls("review")[0]["prompt"])
 
@@ -209,19 +197,14 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         stopped = await rlm_module.rlm.factory.stop(run_id)
         self.assertEqual(stopped["state"], "stopped")
 
-        # Advance clock well past the 60s budget while stopped — stopped time
-        # must not burn active budget_ms upon resume.
         self.clock.advance(7200.0)
 
-        # Simulate kernel restart with a fresh executor.
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         rebooted.rehydrate_registry()
-        # Post-restart status still answers the tombstone cleanly.
         tombstone = await rebooted.status(run_id)
         self.assertEqual(tombstone["state"], "stopped")
         self.assertTrue(tombstone["retired"])
 
-        # Resume directly on the rebooted executor loads the durable checkpoint.
         self.host.outcomes["implement"] = {"status": "done", "answer": "impl ok"}
         self.host.emitted["implement"] = {"patch": "diff-after-restart"}
         resumed = await rebooted.resume(run_id)
@@ -258,7 +241,6 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
             spec_id="fanout",
         )
         self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b", "c"]}\n```'}
-        # child-2 (item a) finishes; child-3 (item b) stays running; item c sits pending behind max_parallel=1.
         self.host.child_outcomes["child-2"] = {"status": "done", "answer": "done-a"}
         self.host.child_outcomes["child-3"] = {"status": "running"}
 
@@ -278,7 +260,6 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         await rlm_module.rlm.factory.resume(run_id)
         final = await self.settle(started)
         self.assertEqual(final["state"], "done")
-        # 2 spawns before stop + only 2 spawns after resume (items b and c); item a was NOT re-run!
         self.assertEqual(len(self.host.spawn_calls("fan")), 4)
         self.assertIn("done-a", run.states["fan"].entries[0].outputs["out"])
 
@@ -310,8 +291,6 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
 
     @async_test
     async def test_resume_refuses_done_and_failed_runs_after_stop(self) -> None:
-        # Done run with a resident child: stop() cleans up the resident and lands in
-        # "stopped", but the finished run must NOT write a checkpoint or become resumable.
         self.host.outcomes["watcher"] = {"status": "running"}
         self.store_factory(
             {
@@ -334,16 +313,13 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         self.assertFalse(checkpoint.exists())
         with self.assertRaisesRegex(ValueError, "already finished before stop"):
             await rlm_module.rlm.factory.resume(run_id)
-        # Resident was not re-admitted.
         self.assertEqual(len(self.host.spawn_calls("watcher")), 1)
 
-        # After a kernel restart, no checkpoint exists so resume still refuses.
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         rebooted.rehydrate_registry()
         with self.assertRaisesRegex(ValueError, "unknown factory run"):
             await rebooted.resume(run_id)
 
-        # Failed run stopped afterwards is also not resumable.
         self.store_machine(
             {
                 "run": {"failure_policy": "fail_fast"},
@@ -378,18 +354,14 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         checkpoints_path = runs_dir / factory_module.CHECKPOINTS_DIR_NAME
         self.assertTrue(live_snapshot.exists())
 
-        # Force checkpoint creation to fail by placing a regular file where the
-        # checkpoints directory must be created.
         checkpoints_path.write_text("blocker", encoding="utf-8")
         stopped = await rlm_module.rlm.factory.stop(run_id)
         self.assertEqual(stopped["state"], "stopped")
-        # Live snapshot must NOT have been retired because checkpoint write failed.
         self.assertTrue(live_snapshot.exists())
         run = self.executor._runs[run_id]
         self.assertNotEqual(self.executor._persist_marks.get(run_id), run.revision)
         self.assertTrue(any(ev["kind"] == "persist_failed" for ev in run.events))
 
-        # Remove the fault and retry persistence: checkpoint now succeeds and live snapshot retires.
         checkpoints_path.unlink()
         self.assertTrue(self.executor._persist_run(run))
         self.assertTrue((checkpoints_path / f"{run_id}.json").exists())
@@ -416,9 +388,6 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         self.assertFalse(live_snapshot.exists())
         self.assertTrue(checkpoint.exists())
 
-        # Pause resume() inside _spawn_ready (on the next rlm.run) and verify the replacement
-        # live snapshot is ALREADY persisted with state=="running" and re-admitted entries
-        # before the checkpoint is removed.
         rebooted = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=self.harness)
         rebooted.rehydrate_registry()
         spawn_count_before = len(self.host.calls_of("rlm.run"))
@@ -439,8 +408,6 @@ class StoppedRunMidRunResumeTest(_DurableResumeBase):
         final = await self.settle(started, executor=rebooted)
         self.assertEqual(final["state"], "done")
 
-        # Separate run: if persisting the replacement live snapshot fails during resume,
-        # the durable checkpoint must remain on disk.
         self.host.outcomes["implement"] = {"status": "running"}
         started2 = await self.start("pipeline")
         run_id2 = started2["run_id"]
@@ -487,7 +454,6 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
         self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/model-v1")
         self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["thinking"], "low")
 
-        # Swap model/thinking in the harness subagent mid-run without relaunching.
         self.harness.update_subagent(
             "worker",
             "Worker",
@@ -561,7 +527,6 @@ class AdmissionTimeRoleModelResolutionTest(_DurableResumeBase):
         self.assertEqual(self.host.spawn_calls("plan")[0]["kwargs"]["model"], "provider/coder-v1")
         self.assertEqual(self.host.spawn_calls("implement")[0]["kwargs"]["model"], "provider/coder-v1")
 
-        # Stop mid-run, swap the compiled role's model/thinking, restart kernel, and resume.
         stopped = await self.executor.stop(run_id)
         self.assertEqual(stopped["state"], "stopped")
         self.host.compiled[str(machine_dir)]["spec"] = compiled_v2
@@ -732,8 +697,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self,
     ) -> None:
         self._store_triage_machine()
-        # Exact T-0175 trigger: child-1 dies with infra error AND factory_task_busy=None
-        # before emitting outputs; child-2 succeeds and emits verdict.
         self.host.child_outcomes["child-1"] = {
             "status": "error",
             "error": "Child worker unreachable",
@@ -763,9 +726,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
     async def test_resume_recovers_preexisting_unverified_dead_child_instead_of_repausing_forever(
         self,
     ) -> None:
-        # Reproduce the exact zombie paused state already persisted on disk in T-0175:
-        # instance.status="running", child_id="child-1", factory_task_activity="unverified",
-        # run.state="paused", child-1 dead with factory_task_busy=None.
         self._store_triage_machine()
         self.host.outcomes["thread_triage"] = {"status": "running"}
         started = await self.start("triage")
@@ -773,7 +733,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         run = self.executor._runs[run_id]
         await self.wait_until(lambda: len(self.host.spawn_calls("thread_triage")) == 1)
 
-        # Force the exact pre-fix zombie paused state.
         state = run.states["thread_triage"]
         entry = state.entries[0]
         instance = entry.instances[0]
@@ -781,7 +740,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         if run.task is not None:
             await run.task
 
-        # Child-1 is dead with factory_task_busy=None; child-2 will succeed and emit.
         self.host.child_outcomes["child-1"] = {
             "status": "error",
             "error": "Child worker unreachable",
@@ -811,8 +769,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertIn("UNVERIFIED", paused["pause_reason"])
         self.assertEqual(self.host.spawn_calls("apply"), [])
 
-        # Resume while child-1 is still unverified retires child-1, keeps accepted outputs,
-        # and starts `apply` without re-running `thread_triage`.
         await rlm_module.rlm.factory.resume(started["run_id"])
         final = await self.settle(started)
         self.assertEqual(final["state"], "done", final)
@@ -857,7 +813,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(paused["state"], "paused")
         self.assertIn("UNVERIFIED", paused["pause_reason"])
 
-        # Now let replacement child emit valid outputs on resume.
         self.host.emitted["thread_triage"] = {"verdict": "repaired-by-replacement"}
         await rlm_module.rlm.factory.resume(started["run_id"])
         final = await self.settle(started)
@@ -892,7 +847,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         paused = await self.settle(started)
         self.assertEqual(paused["state"], "paused")
 
-        # Child reports idle before resume: hold lifts without deleting child-1.
         self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
         await rlm_module.rlm.factory.resume(started["run_id"])
         final = await self.settle(started)
@@ -914,7 +868,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(paused["state"], "paused")
         self.assertEqual(paused["pause_reason"], "tool execution crashed")
 
-        # Resume retires the dead child-1 (clearing unverified ownership) and replaces it.
         self.host.emitted["thread_triage"] = {"verdict": "recovered"}
         self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
         await rlm_module.rlm.factory.resume(started["run_id"])
@@ -936,9 +889,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertIn("UNVERIFIED", paused["pause_reason"])
         self.assertEqual(self.host.spawn_calls("apply"), [])
 
-        # Before resume, the already-done instance's child is unsettled (still running) with
-        # factory_task_busy=False. resume() must NOT clear ownership and spawn "apply" while
-        # child-1 is still running; it must retire child-1 first.
         self.host.child_outcomes["child-1"] = {
             "status": "running",
             "factory_task_busy": False,
@@ -950,8 +900,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(len(self.host.spawn_calls("thread_triage")), 1)
         self.assertEqual(len(self.host.spawn_calls("apply")), 1)
 
-        # And if retiring that unsettled done child fails, ownership stays held and "apply"
-        # is never spawned against the shared checkout.
         failing = DeleteFailsHost(clock=self.clock)
         failing.session_root = self.session_root / "children-fail"
         failing.session_root.mkdir(parents=True, exist_ok=True)
@@ -1005,7 +953,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             spec_id="foreach_emit_unverified",
         )
         self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
-        # child-2 (item a) completes with unverified task activity; child-3 (item b) stays running.
         self.host.child_outcomes["child-2"] = {"status": "done", "factory_task_busy": None}
         self.host.child_outcomes["child-3"] = {"status": "running"}
 
@@ -1038,8 +985,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             done_session_dir = fan_entry.instances[0].session_dir
             self.assertIsNotNone(done_session_dir)
 
-            # Resume retires unverified child-2 while preserving its session_dir so
-            # _settle_emitted() still reads item a's accepted output when child-3 finishes.
             self.host.child_outcomes["child-3"] = {"status": "done", "factory_task_busy": False}
             await rlm_module.rlm.factory.resume(started["run_id"])
             final = await self.settle(started)
@@ -1092,7 +1037,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             spec_id="busy_failed_readmit",
         )
         self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
-        # child-2 (item a) fails while still running background task work on the shared checkout.
         self.host.child_outcomes["child-2"] = {
             "status": "error",
             "error": "compile failed",
@@ -1111,8 +1055,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(fan_entry.instances[0].factory_task_activity, "busy")
         self.assertEqual(fan_entry.instances[1].status, "cancelled")
 
-        # While child-2 is still busy, resume() must preserve its busy ownership mark and
-        # hold admission on the shared checkout until the background work finishes.
         collect_polls = 0
         orig_call = self.host.__call__
 
@@ -1178,8 +1120,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             spec_id="continue_unverified_sibling",
         )
         self.host.outcomes["seed"] = {"status": "done", "answer": '```json\n{"items": ["a", "b"]}\n```'}
-        # child-2 fails permanently (entry settles error under continue policy), while
-        # child-3 ends its emit turn without emitting and with unverified task activity.
         self.host.child_outcomes["child-2"] = {
             "status": "error",
             "error": "item a failed",
@@ -1203,8 +1143,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(fan_entry.instances[1].status, "running")
         self.assertEqual(fan_entry.instances[1].factory_task_activity, "unverified")
 
-        # Resume retires dead/unverified child-3 without reopening the already-failed
-        # continue entry or stranding instance 1 as pending; the run finishes cleanly.
         self.host.child_outcomes["child-3"] = {
             "status": "error",
             "error": "worker crashed",
@@ -1271,8 +1209,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(fan_entry.instances[1].status, "running")
         self.assertEqual(fan_entry.instances[1].factory_task_activity, "unverified")
 
-        # Resume retires child-3, keeps entry in error so _readmit_held_entries re-admits
-        # BOTH item a (error) and item b (cancelled), and finishes cleanly.
         self.host.child_outcomes["child-3"] = {
             "status": "error",
             "error": "worker crashed",
@@ -1320,7 +1256,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             self.assertIsNotNone(run.pause_started_at)
             self.assertTrue(any(ev.get("kind") == "collect_failed" for ev in run.events))
 
-            # Once supervisor collect recovers, a subsequent resume succeeds cleanly.
             fail_collect = False
             self.host.outcomes["thread_triage"] = {"status": "done", "factory_task_busy": False}
             await rlm_module.rlm.factory.resume(started["run_id"])
@@ -1351,9 +1286,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
             },
             spec_id="reopened_capture_retry",
         )
-        # First attempt finishes with an answer that fails output capture; stop()
-        # lands mid-capture so the stopped checkpoint holds entry.status == "cancelled"
-        # while inst.status == "done".
         self.host.outcomes["produce"] = {
             "status": "done",
             "answer": "no json block here",
@@ -1380,9 +1312,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         self.assertEqual(entry.status, "cancelled")
         self.assertEqual(entry.instances[0].status, "done")
 
-        # On resume, _readmit_held_entries reopens the entry with its done instance
-        # and _settle_reopened_done_entries hits capture_failure; it must call
-        # _apply_instance_failure(..., retry=True), re-admit produce, and complete.
         self.host.child_outcomes["child-1"] = {
             "status": "done",
             "answer": "still no json block",
@@ -1461,8 +1390,6 @@ class DeadChildRecoveryT0175Test(_DurableResumeBase):
         run = self.executor._runs[started["run_id"]]
         entry = run.states["fan"].entries[0]
         self.assertEqual(len(entry.instances), 2)
-        # Re-open both done instances; mark the second sibling busy with an active child
-        # so fail_fast cancels and deletes it when the first instance fails capture.
         entry.status = "running"
         for inst in entry.instances:
             inst.status = "done"

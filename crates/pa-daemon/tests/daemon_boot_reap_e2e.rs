@@ -1,7 +1,3 @@
-//! Daemon-boot reap e2e: the operator's exact scenario — a supervisor dies leaving a worker
-//! alive whose descriptor was deleted, a new supervisor boots on the SAME socket, and opening
-//! that session must work (before the boot-reap lane this flow refused forever). The
-//! containment rule: a daemon on a DIFFERENT socket is never touched. Linux-only (/proc).
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Write};
@@ -25,8 +21,6 @@ impl Drop for Daemon {
     }
 }
 
-/// A supervisor with a LONG supervisor-lost window: the orphaned worker must survive every
-/// other exit path so only the boot reap can kill it (the 15s default lets it self-exit).
 fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
     let mut command = Command::new(binary);
@@ -60,8 +54,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// Liveness that ignores zombies (a re-parented child nobody reaps keeps its
-/// /proc entry until the status is collected).
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -153,7 +145,6 @@ impl Client {
         }
     }
 
-    /// The response for `id` (broadcast lines are skipped).
     fn read_response(&mut self, id: &str) -> Value {
         loop {
             let line = self.read_line();
@@ -164,7 +155,6 @@ impl Client {
     }
 }
 
-/// One scripted session: create + attach, returning the durable session id and worker pid.
 fn create_session(
     client: &mut Client,
     dir: &Path,
@@ -202,7 +192,6 @@ fn create_session(
     );
     let attached = client.read_response(&format!("a{index}"));
     assert_eq!(attached["success"], true, "attach {index} failed");
-    // The worker child behind the session.
     let deadline = Instant::now() + Duration::from_secs(10);
     let worker_pid = loop {
         let children = child_pids_of(supervisor_pid);
@@ -218,14 +207,11 @@ fn create_session(
     (session_id, worker_pid)
 }
 
-/// The worker descriptor path for one session on one socket.
 fn descriptor_path(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf {
     let key = pa_daemon::descriptor::descriptor_dir(agent_dir, socket);
     key.join(format!("{session_id}.json"))
 }
 
-/// One session's durable file path, from its worker descriptor (the create response's
-/// `id` is the ACTIVE session id; the file on disk is named by the durable UUID).
 fn session_file_of(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf {
     let descriptor = std::fs::read_to_string(descriptor_path(agent_dir, socket, session_id))
         .expect("descriptor");
@@ -238,7 +224,6 @@ fn session_file_of(agent_dir: &Path, socket: &Path, session_id: &str) -> PathBuf
     )
 }
 
-/// One worker's own socket file, from its environment (the same env the reap reads).
 fn worker_socket_of(pid: u32) -> Option<PathBuf> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     environ
@@ -254,8 +239,6 @@ fn worker_socket_of(pid: u32) -> Option<PathBuf> {
         })
 }
 
-/// Kill the supervisor, delete the worker's descriptor: the orphaned-worker precondition
-/// (a live worker nothing on any later daemon can adopt, holding its session lease).
 fn orphan_the_worker(daemon: &mut Daemon, agent_dir: &Path, socket: &Path, session_id: &str) {
     daemon.child.kill().expect("kill -9 supervisor");
     let _ = daemon.child.wait();
@@ -263,8 +246,6 @@ fn orphan_the_worker(daemon: &mut Daemon, agent_dir: &Path, socket: &Path, sessi
     std::fs::remove_file(&descriptor).expect("delete the worker descriptor");
 }
 
-/// The operator's exact report, end to end: kill -9 the daemon plus the descriptor loss,
-/// boot a new daemon on the SAME socket, open the session — the boot reaps the leftover.
 #[test]
 fn boot_reap_clears_the_leftover_and_the_session_reopens() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -281,17 +262,11 @@ fn boot_reap_clears_the_leftover_and_the_session_reopens() {
     let (session_id, worker_pid) =
         create_session(&mut client, dir.path(), &sessions_dir, supervisor_pid, 0);
 
-    // The worker holds its session lease, and the session's durable file sits on disk
-    // named by its UUID (the create response's `id` is the ACTIVE session id).
     let session_file = session_file_of(&agent_dir, &socket, &session_id);
     assert!(session_file.exists(), "the session file persists");
 
-    // The leftover's own socket file (the reap removes it with the process).
     let worker_socket = worker_socket_of(worker_pid).expect("the leftover's socket env");
 
-    // THE ENV-PROPAGATION GUARD: a process that merely INHERITED the worker
-    // environment must survive the new daemon's boot (the readoption regression: an
-    // env-only reap killed the session's whole process tree).
     let mut inherited_env_child = std::process::Command::new("sleep")
         .arg("300")
         .env(
@@ -311,7 +286,6 @@ fn boot_reap_clears_the_leftover_and_the_session_reopens() {
         "the leftover worker survives its supervisor (the orphaning precondition)"
     );
 
-    // The new daemon on the SAME socket: its boot reaps the leftover.
     std::fs::write(
         dir.path().join("script-reopen.json"),
         json!({ "responses": [{ "text": "turn-reopen", "delayMs": 10 }] }).to_string(),
@@ -328,8 +302,6 @@ fn boot_reap_clears_the_leftover_and_the_session_reopens() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // The operator's open: the same session file, through the new daemon. Without the
-    // reap this create refuses; with it, the fresh lease reclaims the dead holder's.
     let (mut client2, hello2) = Client::connect(&socket);
     assert_eq!(hello2["type"], "daemon_hello");
     client2.send_command(
@@ -350,8 +322,6 @@ fn boot_reap_clears_the_leftover_and_the_session_reopens() {
         "the session must reopen after the reap (the operator's flow): {reopened}"
     );
 
-    // The inherited-env child SURVIVED the reap (the argv gate) - and dies now, at the
-    // test's own hand.
     assert!(
         process_alive(inherited_env_child.id()),
         "an inherited-env non-worker process survives the boot reap"
@@ -359,7 +329,6 @@ fn boot_reap_clears_the_leftover_and_the_session_reopens() {
     let _ = inherited_env_child.kill();
     let _ = inherited_env_child.wait();
 
-    // The reap logged its verdict, and the leftover's own socket file left with it.
     let log_path = pa_daemon::paths::daemon_log_path(&socket, &agent_dir);
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(
@@ -372,7 +341,6 @@ fn boot_reap_clears_the_leftover_and_the_session_reopens() {
         worker_socket.display()
     );
 
-    // A clean terminal stop for the reopened session: the worker dies with its supervisor.
     client2.send_command("bye", &json!({ "type": "shutdown" }));
     let deadline = Instant::now() + Duration::from_secs(10);
     while process_alive(daemon2.child.id()) {
@@ -390,7 +358,6 @@ fn boot_reap_never_touches_a_different_socket_daemon() {
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    // A healthy daemon on a DIFFERENT socket with one live session.
     let daemon_b = spawn_supervisor(&socket_b, &agent_dir);
     wait_socket_ready(&socket_b);
     let (mut client_b, hello_b) = Client::connect(&socket_b);
@@ -403,7 +370,6 @@ fn boot_reap_never_touches_a_different_socket_daemon() {
         0,
     );
 
-    // The same-socket lineage gets the leftover: kill daemon A after its descriptor vanished.
     let mut daemon_a = spawn_supervisor(&socket_a, &agent_dir);
     wait_socket_ready(&socket_a);
     let (mut client_a, hello_a) = Client::connect(&socket_a);
@@ -421,7 +387,6 @@ fn boot_reap_never_touches_a_different_socket_daemon() {
         "the leftover survives its supervisor"
     );
 
-    // The new daemon on socket A: it reaps A's leftover only.
     let daemon_a2 = spawn_supervisor(&socket_a, &agent_dir);
     wait_socket_ready(&socket_a);
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -430,7 +395,6 @@ fn boot_reap_never_touches_a_different_socket_daemon() {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // The other-socket daemon and its worker are untouched: a prompt through B completes.
     assert!(
         process_alive(daemon_b.child.id()),
         "the other-socket supervisor was never a reap target"
@@ -454,7 +418,6 @@ fn boot_reap_never_touches_a_different_socket_daemon() {
         }
     }
 
-    // Teardown: both supervisors take the protocol stop and exit inside the window.
     client_b.send_command("bye-b", &json!({ "type": "shutdown" }));
     client_a_send_shutdown(&socket_a);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -467,7 +430,6 @@ fn boot_reap_never_touches_a_different_socket_daemon() {
     }
 }
 
-/// `daemon_a2`'s own shutdown (the reopened session's worker dies with it).
 fn client_a_send_shutdown(socket: &Path) -> Value {
     let (mut client, _) = Client::connect(socket);
     client.send_command("bye-a2", &json!({ "type": "shutdown" }));

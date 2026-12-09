@@ -1,7 +1,3 @@
-//! Bedrock authentication and endpoint resolution: the `SigV4` request signing used by
-//! `@aws-sdk/client-bedrock-runtime` for `POST /model/{modelId}/converse-stream`, plus the region /
-//! endpoint / credential resolution rules from the TS provider.
-
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -13,7 +9,6 @@ use crate::types::Model;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Resolved AWS credentials (env vars, profile config, or SigV4-skip dummy).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwsCredentials {
     pub access_key_id: String,
@@ -25,15 +20,12 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// AWS credential files use `[profile name]` (config) or `[name]`.
 pub(crate) fn profile_section_matches(name: &str, profile: &str) -> bool {
     name == profile
         || name == format!("profile {profile}")
         || name.split_whitespace().last() == Some(profile)
 }
 
-/// Parse an AWS credentials-style ini file: `[section-name]` headers with `key = value` pairs (only
-/// the two credential lines are needed).
 fn parse_ini_credentials(text: &str, section: &str) -> Option<AwsCredentials> {
     let mut in_section = false;
     let mut access_key_id = None;
@@ -67,15 +59,12 @@ fn parse_ini_credentials(text: &str, section: &str) -> Option<AwsCredentials> {
     })
 }
 
-/// Where the shared credentials and config files live.
 #[derive(Debug, PartialEq)]
 struct AwsFilePaths {
     credentials: Option<std::path::PathBuf>,
     config: Option<std::path::PathBuf>,
 }
 
-/// `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE` from `lookup` when set, else the defaults under
-/// `home`; an override needs no home directory.
 fn aws_file_paths(lookup: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> AwsFilePaths {
     let path = |var: &str, default: &str| {
         lookup(var)
@@ -88,11 +77,6 @@ fn aws_file_paths(lookup: impl Fn(&str) -> Option<String>, home: Option<&Path>) 
     }
 }
 
-/// The SDK credential chain used by the TS provider: SigV4-skip dummy keys, static env credentials,
-/// the shared credentials file (`AWS_SHARED_CREDENTIALS_FILE` or `~/.aws/credentials`; default or
-/// `AWS_PROFILE` / `options.profile`), then the profile's `credential_process` in the AWS config
-/// file (`AWS_CONFIG_FILE` or `~/.aws/config`). May run the credential process; dropping the future
-/// kills it.
 pub async fn resolve_credentials(profile: Option<&str>) -> Option<AwsCredentials> {
     if std::env::var("AWS_BEDROCK_SKIP_AUTH").as_deref() == Ok("1") {
         return Some(AwsCredentials {
@@ -138,8 +122,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// UTC timestamp in `SigV4` formats: `x-amz-date` (20250101T000000Z) and date stamp (20250101).
-/// Uses std time to avoid a chrono dependency.
 fn utc_parts(seconds: u64) -> (String, String) {
     let (year, month, day, hour, minute, second) = civil_from_unix(seconds);
     (
@@ -148,7 +130,6 @@ fn utc_parts(seconds: u64) -> (String, String) {
     )
 }
 
-/// Convert a Unix timestamp to civil UTC date-time (Howard Hinnant's algorithm).
 fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     // u64::MAX / 86_400 is ~2.1e14; the day count always fits i64.
     let days = i64::try_from(secs / 86_400).expect("days since the epoch fit i64");
@@ -174,21 +155,16 @@ fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-/// Produce the `SigV4` auth headers for a request. Returns `(x-amz-date, authorization,
-/// x-amz-security-token)`.
 pub struct SigV4Params<'a> {
     pub method: &'a str,
-    /// Request path, starting with `/`; signed requests carry no query string.
     pub path: &'a str,
     pub host: &'a str,
     pub region: &'a str,
     pub service: &'a str,
     pub body: &'a [u8],
-    /// Extra headers included in the signed header list (lowercase names).
     pub extra_signed_headers: &'a [(String, String)],
 }
 
-/// Percent-encode every byte outside the `SigV4` unreserved set (`/` kept as the separator).
 fn uri_encode_path(path: &str) -> String {
     let mut encoded = String::new();
     for byte in path.bytes() {
@@ -202,11 +178,6 @@ fn uri_encode_path(path: &str) -> String {
     encoded
 }
 
-/// The `SigV4` canonical request: method, canonical URI, an empty canonical query string (signed
-/// requests carry none), the canonical headers, a blank line, the signed header names and the body
-/// hash.
-/// Every service except S3 encodes the already-escaped request path a second time, so a model id
-/// sent as `...v1%3A0` is signed as `...v1%253A0`.
 fn canonical_request(
     method: &str,
     path: &str,
@@ -220,8 +191,6 @@ fn canonical_request(
     )
 }
 
-/// Produce the `SigV4` auth headers for a request. Returns `(x-amz-date, authorization,
-/// x-amz-security-token)`.
 pub fn sigv4_headers(
     params: &SigV4Params<'_>,
     credentials: &AwsCredentials,
@@ -232,7 +201,6 @@ pub fn sigv4_headers(
     sigv4_headers_at(params, credentials, now)
 }
 
-/// [`sigv4_headers`] for a fixed signing time (Unix seconds).
 fn sigv4_headers_at(
     params: &SigV4Params<'_>,
     credentials: &AwsCredentials,
@@ -345,8 +313,6 @@ pub fn should_use_explicit_bedrock_endpoint(
     }
 }
 
-/// Resolve the request endpoint and region: explicit model baseUrl (custom gateways, fips,
-/// `GovCloud`) or the standard regional endpoint.
 pub(crate) fn resolve_endpoint(model: &Model, options: &BedrockOptions) -> (String, String) {
     let configured_region = get_configured_bedrock_region(options.region.as_deref());
     let has_profile = has_configured_bedrock_profile();
@@ -379,8 +345,6 @@ pub(crate) fn resolve_endpoint(model: &Model, options: &BedrockOptions) -> (Stri
     )
 }
 
-/// `AWS_REGION` / `AWS_DEFAULT_REGION` from `lookup`, else the `AWS_PROFILE` region from the AWS
-/// config file (`AWS_CONFIG_FILE` or `~/.aws/config`), else None.
 fn env_region_or_profile(
     lookup: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
@@ -415,7 +379,6 @@ mod sigv4_tests {
     use super::*;
 
     const PATH: &str = "/model/anthropic.claude-3-5-haiku-20241022-v1%3A0/converse-stream";
-    /// 2015-08-30T12:36:00Z.
     const SIGNED_AT: u64 = 1_440_938_160;
 
     fn example_credentials(session_token: Option<&str>) -> AwsCredentials {
@@ -445,7 +408,6 @@ mod sigv4_tests {
         )
     }
 
-    /// Expected values come from botocore's `SigV4Auth` signing the same request at the same time.
     #[test]
     fn signature_matches_the_aws_sdk_for_a_converse_stream_request() {
         assert_eq!(
@@ -458,8 +420,6 @@ mod sigv4_tests {
         );
     }
 
-    /// Same request with a session token and the request-metadata header (whose value botocore
-    /// canonicalizes by collapsing inner whitespace runs).
     #[test]
     fn signature_matches_the_aws_sdk_with_a_session_token_and_metadata_header() {
         let metadata = vec![(
@@ -476,11 +436,6 @@ mod sigv4_tests {
         );
     }
 
-    /// The merged extra signed set — request-metadata mirror plus the session identity header,
-    /// exactly what the transport builds — signs as one canonical set: every name appears once
-    /// in `SignedHeaders`, and duplicates in the caller headers never reach the signer (they
-    /// collapse upstream in `bedrock_extra_signed_headers`; expected value computed against the
-    /// same botocore parameters as above).
     #[test]
     fn signature_covers_the_metadata_mirror_and_session_header_together() {
         let merged = vec![

@@ -1,8 +1,3 @@
-//! The pty harness: one product child (the real release binary) on a raw pty
-//! in its own session with NO controlling tty — vendored crossterm opens
-//! `/dev/tty` first in `window_size()` and falls back to the stdio pty
-//! slave, the same discipline the repo's pty e2es use.
-
 use std::io::Read;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
@@ -12,47 +7,26 @@ use nix::fcntl::{fcntl, FcntlArg::F_SETFL, OFlag};
 use nix::poll::{poll, PollFd, PollFlags};
 use nix::pty::{openpty, Winsize};
 
-/// The kitty-probe pair: the capability query the product's vendored
-/// crossterm emits, and the flags+DA1 answer a kitty terminal gives. The
-/// bench answers identically every run so the probe path is deterministic.
 pub(crate) const KITTY_QUERY: &[u8] = b"\x1b[?u";
 pub(crate) const KITTY_ANSWER: &[u8] = b"\x1b[?7u\x1b[?62;c";
 
-/// The idle poll slice between empty reads (poll(2) drives the wakeups).
 const IDLE_POLL: Duration = Duration::from_millis(25);
 
-/// The synchronized-output bracket (mode 2026): the terminal the bench
-/// presents as (ghostty) shows only completed frames, so screen predicates
-/// must too.
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
 
-/// One product child on a pty, plus the collected master stream and the
-/// decoded screen (a vt100 model): byte needles cover literal paints; the
-/// screen model covers content that only exists as cell diffs (the agents
-/// view's heading counts).
 pub(crate) struct PtyChild {
     pub(crate) child: Child,
     master: std::fs::File,
     pub(crate) output: Vec<u8>,
     screen: vt100::Parser,
-    /// The kitty probe is answered exactly once (the answer goes to the
-    /// child's stdin, so it never shows up in the read stream — a
-    /// stream-search for it would re-send forever).
     kitty_answered: bool,
-    /// Set only after the exited child's final PTY bytes have drained.
     exited: Option<std::process::ExitStatus>,
-    /// When each read chunk arrived (the stall gauge's no-output gaps).
     arrivals: Vec<Instant>,
-    /// Inside an unfinished synchronized-output frame.
     in_frame: bool,
 }
 
 impl PtyChild {
-    /// Spawn `binary` with the pty slave as stdio, its own session, and no
-    /// controlling terminal: `setsid` in the pre-exec hook (the child is
-    /// never a process-group leader, so it always succeeds).
-    ///
     /// # Errors
     ///
     /// Propagates pty and spawn failures.
@@ -99,8 +73,6 @@ impl PtyChild {
         })
     }
 
-    /// Write to the child's input (the pty master's write end).
-    ///
     /// # Errors
     ///
     /// Propagates write failures.
@@ -110,7 +82,6 @@ impl PtyChild {
         Ok(())
     }
 
-    /// The current stream mark (needles wait from here).
     pub(crate) fn mark(&self) -> usize {
         self.output.len()
     }
@@ -119,9 +90,6 @@ impl PtyChild {
         &self.output[mark..]
     }
 
-    /// Drain until `needle` appears in the stream collected since `mark`,
-    /// bounded by `deadline`. Returns the Instant the needle was seen.
-    ///
     /// # Errors
     ///
     /// Errors when the deadline passes (with the stream tail attached) or
@@ -133,10 +101,6 @@ impl PtyChild {
         what: &str,
         deadline: Instant,
     ) -> anyhow::Result<Instant> {
-        // Search only the bytes that arrived since the last check (plus the
-        // needle overlap, never reaching before the mark): a fresh
-        // full-stream scan per read is quadratic, and the harness must
-        // never out-CPU the product it measures.
         let mut scanned = mark;
         loop {
             let from = scanned
@@ -165,8 +129,6 @@ impl PtyChild {
         }
     }
 
-    /// One poll(2) slice on the master: reads whatever is ready, appends to
-    /// the stream, and answers the kitty probe once it appears.
     fn pump(&mut self, deadline: Option<Instant>) -> anyhow::Result<()> {
         let timeout = match deadline {
             Some(end) => {
@@ -178,8 +140,6 @@ impl PtyChild {
         let millis = timeout.as_millis().min(u16::MAX as u128) as u16;
         let mut poller = [PollFd::new(self.master.as_fd(), PollFlags::POLLIN)];
         let ready = poll(&mut poller, millis)?;
-        // After exit, keep reading any buffered final paints before reporting
-        // the status. A poll timeout alone must not hide an already dead UI.
         let status = self.child.try_wait()?;
         if ready == 0 && status.is_none() {
             return Ok(());
@@ -204,7 +164,6 @@ impl PtyChild {
         Ok(())
     }
 
-    /// Include the previous read's overlap when a terminal query is split.
     fn receive(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
         self.arrivals.push(Instant::now());
         let from = self.output.len().saturating_sub(KITTY_QUERY.len() - 1);
@@ -224,10 +183,6 @@ impl PtyChild {
         Ok(())
     }
 
-    /// Wait until the decoded screen contains `needle`, bounded by
-    /// `deadline`. Content needles the byte stream cannot see (cell-diffed
-    /// counters, repainted rows) live here.
-    ///
     /// # Errors
     ///
     /// Errors when the deadline passes (with the decoded screen attached).
@@ -240,9 +195,6 @@ impl PtyChild {
         self.wait_screen(what, deadline, |screen| screen.contains(needle))
     }
 
-    /// Wait until `settled` accepts the decoded screen text, bounded by
-    /// `deadline`.
-    ///
     /// # Errors
     ///
     /// Errors when the child exits first or the deadline passes (with the
@@ -273,14 +225,10 @@ impl PtyChild {
         }
     }
 
-    /// The decoded screen's text (rows joined; trailing blanks trimmed).
     pub(crate) fn screen_text(&self) -> String {
         self.screen.screen().contents().trim_end().to_string()
     }
 
-    /// Keep reading (and answering) the child's output until `deadline`: a
-    /// measured window must not stall the child on a full pty.
-    ///
     /// # Errors
     ///
     /// Errors when the child exits inside the window.
@@ -297,17 +245,14 @@ impl PtyChild {
         }
     }
 
-    /// The longest no-output stretch from `from` until now.
     pub(crate) fn longest_gap_since(&self, from: Instant) -> Duration {
         longest_gap(&self.arrivals, from, Instant::now())
     }
 
-    /// The child's pid (teardown signals this pid only).
     pub(crate) fn pid(&self) -> i32 {
         self.child.id() as i32
     }
 
-    /// Stop the child: SIGTERM, a short grace, then SIGKILL; reap it.
     pub(crate) fn finish(&mut self) {
         // Drop also cleans up failures before Launch has been constructed.
         // Avoid signalling an already-reaped child if finish ran earlier.
@@ -354,8 +299,6 @@ fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
-/// The longest stretch of `from..=to` in which no chunk arrived; the window
-/// edges bound the first and last stretch (`arrivals` is ascending).
 fn longest_gap(arrivals: &[Instant], from: Instant, to: Instant) -> Duration {
     let first = arrivals.partition_point(|at| *at < from);
     let mut previous = from;
@@ -392,8 +335,6 @@ mod tests {
             assert!(!child.kitty_answered);
             child.receive(&KITTY_QUERY[split..]).expect("second chunk");
             assert!(child.kitty_answered, "unanswered query split at {split}");
-            // A repeated probe must not write another answer, even if the
-            // master is now closed: answer write failures propagate.
             let closed = std::fs::File::open("/dev/null").expect("read-only master");
             child.master = closed;
             child.receive(KITTY_QUERY).expect("already answered");

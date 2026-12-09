@@ -1,9 +1,3 @@
-//! The heartbeat badge, headless against a mock supervisor: the open
-//! fetch lands an empty catalog, the daemon's `heartbeats_changed`
-//! broadcast re-reads the catalog, and the landed answer (promoted past
-//! the armed render barrier, the generation gate applied) repaints the
-//! row with its `◷ N` badge — the badge can only come from the
-//! event-driven refetch, so the plan proves the whole wiring.
 #![cfg(unix)]
 
 mod support;
@@ -18,10 +12,6 @@ use serde_json::{json, Value};
 use support::{read_line, view_options, MockSupervisor};
 
 impl MockSupervisor {
-    /// Serve one agents-view connection: hello, then the command loop.
-    /// The first `heartbeats_list` answer is empty and pushes the
-    /// daemon-global `heartbeats_changed` broadcast, so the badge can
-    /// only render through the event-driven refetch.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept view connection");
         stream
@@ -108,10 +98,6 @@ impl MockSupervisor {
                     }
                 }
                 "roster_unsubscribe" => {
-                    // The view's teardown fires the unsubscribe
-                    // fire-and-forget; the answer ends the mock's one
-                    // connection so the test's join never rides out the
-                    // quiet cap.
                     let _ = respond(&mut writer, id, "roster_unsubscribe", &Value::Null);
                     return;
                 }
@@ -125,8 +111,6 @@ impl MockSupervisor {
     }
 }
 
-/// One best-effort line write: `false` reports the view connection died,
-/// so the serve loop ends instead of panicking inside the test thread.
 fn write_line(writer: &mut UnixStream, value: &Value) -> bool {
     let Ok(mut line) = serde_json::to_string(value) else {
         return false;
@@ -135,8 +119,6 @@ fn write_line(writer: &mut UnixStream, value: &Value) -> bool {
     writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok()
 }
 
-/// The first `heartbeats_list` answer is an empty catalog; the next
-/// carries the roster session's own heartbeat.
 fn heartbeat_answer(heartbeats_served: usize) -> Value {
     if heartbeats_served == 1 {
         json!({ "heartbeats": [] })
@@ -180,14 +162,6 @@ fn respond_failure(writer: &mut UnixStream, id: &str, command: &str, error: &str
     )
 }
 
-/// The badge renders through the whole wiring: the open fetch lands an
-/// empty catalog, the daemon's `heartbeats_changed` broadcast re-reads
-/// the catalog (the only path the row's job arrives on), the landed
-/// answer jumps the armed render barrier (without the daemon-answer
-/// promotion it queues behind the hold it satisfies, the deadline pops
-/// it, and `Done` ends the run before the badge ever paints), and the
-/// row renders the dock's `◷ N` vocabulary between its status icon and
-/// its title.
 #[tokio::test]
 async fn the_row_renders_its_heartbeat_count_after_a_heartbeats_changed() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -221,9 +195,6 @@ async fn the_row_renders_its_heartbeat_count_after_a_heartbeats_changed() {
         outcome.frames.last()
     );
 
-    // Yield to the runtime so the teardown's fire-and-forget
-    // roster_unsubscribe runs: the mock answers it and ends, so the
-    // join never rides out its quiet cap.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let _ = server.join();
 }

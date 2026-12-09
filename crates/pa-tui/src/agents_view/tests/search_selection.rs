@@ -1,11 +1,5 @@
-//! The selection under search edits: every query change lands on the
-//! top-ranked hit, and clearing the query returns to the session the
-//! selection sat on before the search began.
-
 use super::*;
 
-/// Six idle top-level sessions, newest first; three of them match
-/// "gateway", and the exact-name match ranks first.
 fn search_roster() -> Vec<serde_json::Value> {
     let names = [
         "write docs",
@@ -55,9 +49,6 @@ fn first_selectable(mode: &AgentsViewMode) -> usize {
         .expect("a selectable row")
 }
 
-/// The reported bug: with the selection at the bottom of the list,
-/// typing a query clamped the selection onto the LAST hit. Every
-/// keystroke lands on the first row, the top-ranked hit.
 #[test]
 fn typing_a_query_selects_the_top_hit() {
     let mut mode = fresh_mode(search_roster());
@@ -83,9 +74,6 @@ fn typing_a_query_selects_the_top_hit() {
     );
 }
 
-/// A selected session that is itself a lower-ranked hit does not hold
-/// the selection: the query change still lands on the top hit, and so
-/// does deleting a character while the query stays non-empty.
 #[test]
 fn a_matching_selection_still_moves_to_the_top_hit() {
     let mut mode = fresh_mode(search_roster());
@@ -100,8 +88,6 @@ fn a_matching_selection_still_moves_to_the_top_hit() {
     assert_eq!(mode.selected, first_selectable(&mode));
 }
 
-/// The editor's word-delete binding (TS `Editor.handleInput`'s
-/// `deleteWordBackward`, ctrl+w) deletes the query's trailing word.
 #[test]
 fn ctrl_w_deletes_the_query_s_trailing_word() {
     let mut mode = fresh_mode(search_roster());
@@ -111,7 +97,6 @@ fn ctrl_w_deletes_the_query_s_trailing_word() {
     assert_eq!(mode.query, "gateway ");
     mode.handle_key("alt+backspace");
     assert_eq!(mode.query, "");
-    // An empty query's word-delete is a no-op that re-arms nothing.
     mode.handle_key("ctrl+w");
     assert_eq!(mode.query, "");
     assert_eq!(
@@ -121,10 +106,6 @@ fn ctrl_w_deletes_the_query_s_trailing_word() {
     );
 }
 
-/// The word walk is punctuation-aware like the shared editor's
-/// `delete_word_backward` (TS `moveWordBackwards`): a dotted query
-/// loses its trailing word run only — "error.rs" keeps "error." —
-/// never the whole dotted word a whitespace-only scan would take.
 #[test]
 fn ctrl_w_loses_only_the_trailing_word_run_in_a_dotted_query() {
     let mut mode = fresh_mode(search_roster());
@@ -138,8 +119,6 @@ fn ctrl_w_loses_only_the_trailing_word_run_in_a_dotted_query() {
     assert_eq!(mode.query, "");
 }
 
-/// Clearing the query (backspace to empty, ctrl+u, or escape) returns
-/// the selection to the session it sat on before the search began.
 #[test]
 fn clearing_the_query_restores_the_pre_search_selection() {
     for clear in ["backspace", "ctrl+u", "escape"] {
@@ -165,8 +144,6 @@ fn clearing_the_query_restores_the_pre_search_selection() {
     }
 }
 
-/// A row the user picks while searching is their selection: clearing
-/// the query keeps it instead of returning to the pre-search row.
 #[test]
 fn a_pick_made_while_searching_survives_the_clear() {
     let mut mode = fresh_mode(search_roster());
@@ -178,8 +155,6 @@ fn a_pick_made_while_searching_survives_the_clear() {
     assert_eq!(selected_title(&mode), picked);
 }
 
-/// The pre-search session left while the query was up: the clear lands
-/// on the top of the list.
 #[test]
 fn clearing_after_the_pre_search_session_left_selects_the_top() {
     let mut mode = fresh_mode(search_roster());

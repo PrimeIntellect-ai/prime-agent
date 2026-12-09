@@ -1,37 +1,8 @@
-// large_futures: stack futures on hot paths by design. too_many_lines:
-// style gate only.
 #![allow(clippy::large_futures, clippy::too_many_lines)]
-
-//! The windows-runtime-triage workflow's contract gates (the operator's
-//! 2026-10-08 ask: "we need to give you an easy way to test things" - a
-//! repeatable Windows test surface for the fleet). The workflow IS the
-//! test surface, so this file pins its contract the same way
-//! `release_workflow.rs` pins the release pipeline's:
-//!
-//!   - the PR trigger: every Windows-touched PR (crate source, the
-//!     Windows installers, the workflow itself, the build manifests) runs
-//!     the battery before review;
-//!   - the nightly trigger: main gets the battery every night even when
-//!     no PR touched it;
-//!   - the `windows-runtime-tui-battery` job: the freshly-built binary
-//!     driven through the three scripted TUI scenarios
-//!     (`windows_runtime_triage_e2e.rs`), with the captured pane dumps
-//!     uploaded as a run artifact (`if: always()` - the fleet reads the
-//!     dumps from a red run too);
-//!   - the runner pin: windows-2022, never the mutable `windows-latest`
-//!     (the reviewed-baseline rule the release build already carries);
-//!   - the deep `windows-battery` job stays the on-demand/nightly loop,
-//!     not a per-PR gate (the full pa-cli e2e set runs past three hours
-//!     on that runner - measured twice).
-//!
-//! The battery source file's three scenario tests are asserted by name, so
-//! the workflow and the battery it claims to run cannot drift apart.
 
 use std::fs;
 use std::path::PathBuf;
 
-/// The repo root (crates/pa-cli -> crates -> root): the workflow and the
-/// battery live there.
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -40,9 +11,6 @@ fn repo_root() -> PathBuf {
         .expect("worktree root")
 }
 
-/// The committed windows-runtime-triage workflow, parsed as YAML. YAML 1.1
-/// readers may hand back the `on` key as a boolean (`true`), so the trigger
-/// accessor handles both spellings.
 fn workflow_yaml() -> (serde_yaml::Value, serde_yaml::Value) {
     let text = fs::read_to_string(repo_root().join(".github/workflows/windows-runtime-triage.yml"))
         .expect("read .github/workflows/windows-runtime-triage.yml");
@@ -56,7 +24,6 @@ fn workflow_yaml() -> (serde_yaml::Value, serde_yaml::Value) {
     (workflow, triggers)
 }
 
-/// One job's definition by name.
 fn job(workflow: &serde_yaml::Value, name: &str) -> serde_yaml::Value {
     workflow
         .get("jobs")
@@ -65,7 +32,6 @@ fn job(workflow: &serde_yaml::Value, name: &str) -> serde_yaml::Value {
         .unwrap_or_else(|| panic!("the workflow carries the {name:?} job"))
 }
 
-/// The steps' `run:` scripts of one job, in order.
 fn step_runs(job: &serde_yaml::Value) -> Vec<String> {
     job.get("steps")
         .and_then(serde_yaml::Value::as_sequence)
@@ -83,8 +49,6 @@ fn step_runs(job: &serde_yaml::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The battery's scenario test names: the workflow must drive exactly
-/// these, and the battery file must keep defining them.
 const SCENARIO_TESTS: [&str; 3] = [
     "tui_reopen_renders_the_old_history",
     "subagent_session_stays_a_distinct_store_entry",
@@ -172,8 +136,6 @@ fn the_tui_battery_job_boots_the_binary_and_dumps_the_panes() {
     let (workflow, _) = workflow_yaml();
     let job = job(&workflow, "windows-runtime-tui-battery");
 
-    // The runner pin: windows-2022, never the mutable windows-latest (the
-    // reviewed-baseline rule the release build's job comment carries).
     let runs_on = job
         .get("runs-on")
         .and_then(serde_yaml::Value::as_str)
@@ -183,9 +145,6 @@ fn the_tui_battery_job_boots_the_binary_and_dumps_the_panes() {
         "the battery runs on the pinned image, not the mutable label"
     );
 
-    // The contributor-trust gate: PR authors must be vouched (the ci.yml
-    // trust job's own class - an unvouched author must not bill a
-    // windows runner).
     let needs = job
         .get("needs")
         .map(|needs| match needs {
@@ -214,8 +173,6 @@ fn the_tui_battery_job_boots_the_binary_and_dumps_the_panes() {
         "draft PRs do not bill the runner: {condition}"
     );
 
-    // The freshly-built binary: the daemon the battery boots IS the
-    // freshly-built binary, so the job builds it first.
     let runs = step_runs(&job);
     let build = runs
         .iter()
@@ -227,13 +184,10 @@ fn the_tui_battery_job_boots_the_binary_and_dumps_the_panes() {
         "the build step names the binary: {build}"
     );
 
-    // Console mode regression; CI stdout may be redirected.
     runs.iter()
         .find(|run| run.contains("cargo test --locked -p pa-types --lib console"))
         .expect("the job runs the pa-types console battery on the runner");
 
-    // The battery: the three scripted TUI scenarios, with the dump dir the
-    // panes land in for the artifact.
     let battery = runs
         .iter()
         .find(|run| run.contains("--test windows_runtime_triage_e2e"))
@@ -247,8 +201,6 @@ fn the_tui_battery_job_boots_the_binary_and_dumps_the_panes() {
         "the battery writes its pane dumps to the artifact dir: {battery}"
     );
 
-    // The panes ride the artifact: the icon dump the fleet downloads and
-    // inspects, uploaded on red runs too.
     let steps = job
         .get("steps")
         .and_then(serde_yaml::Value::as_sequence)

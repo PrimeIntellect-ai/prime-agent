@@ -1,9 +1,3 @@
-//! Session resource resolution (`resolve()`): precedence-ranked collection
-//! of skill/prompt/theme paths from configured packages, settings
-//! top-level arrays, and auto-discovery. Collisions resolve first-wins:
-//! entries are ordered by [`resource_precedence_rank`] and deduped by
-//! canonicalized path.
-
 pub(crate) mod auto;
 pub(crate) mod collect;
 pub(crate) mod discovery;
@@ -17,7 +11,6 @@ use std::path::PathBuf;
 
 use super::SourceScope;
 
-/// The session resource kinds a package can provide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResourceType {
     Skills,
@@ -31,15 +24,12 @@ pub(crate) const RESOURCE_TYPES: [ResourceType; 3] = [
     ResourceType::Themes,
 ];
 
-/// Where a resource came from: a package, or a top-level settings/auto slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResourceOrigin {
     Package,
     TopLevel,
 }
 
-/// Resource provenance: `local` settings entries, `auto` discovery,
-/// `builtin` bundled skills, or a configured package source string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataSource {
     Local,
@@ -49,8 +39,6 @@ pub enum MetadataSource {
 }
 
 impl MetadataSource {
-    /// The `source` label of a `SourceInfo` (the raw package source string
-    /// for package resources).
     pub(crate) fn source_label(&self) -> String {
         match self {
             MetadataSource::Local => "local".to_string(),
@@ -69,21 +57,14 @@ pub struct PathMetadata {
     pub base_dir: Option<PathBuf>,
 }
 
-/// Which override list turned a resolved resource off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DisabledBy {
-    /// A `skills`/`prompts`/`themes` pattern in settings.
     Settings,
-    /// Web search is off (the bundled `websearch`): no key for the selected
-    /// provider, or `bundledSkills.websearch: false`.
     WebSearchOff,
-    /// The built-in skill's MCP integration is not logged in.
     McpLogin,
 }
 
-/// One resolved resource: a path, why it is off (`None` when enabled), and
-/// its provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedResource {
     pub path: PathBuf,
@@ -98,7 +79,6 @@ impl ResolvedResource {
     }
 }
 
-/// The `resolve()` output: ranked resources per kind plus diagnostics.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedPaths {
     pub skills: Vec<ResolvedResource>,
@@ -114,8 +94,6 @@ pub enum MissingSourceAction {
     Error,
 }
 
-/// Lower rank = higher precedence: project settings (0), project auto (1),
-/// user settings (2), user auto (3), package (4), builtin (5).
 pub(crate) fn resource_precedence_rank(metadata: &PathMetadata) -> u8 {
     match metadata.source {
         MetadataSource::Builtin => 5,
@@ -127,8 +105,6 @@ pub(crate) fn resource_precedence_rank(metadata: &PathMetadata) -> u8 {
     }
 }
 
-/// Per-kind filter patterns of a package entry (the object form of a
-/// `packages` settings entry). An explicit empty list disables the kind.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PackageFilter {
     pub skills: Option<Vec<String>>,
@@ -146,15 +122,12 @@ impl PackageFilter {
     }
 }
 
-/// One configured package source plus its scope and filter patterns.
 pub(crate) struct ConfiguredSource {
     pub source: String,
     pub scope: SourceScope,
     pub filter: Option<PackageFilter>,
 }
 
-/// The `pi` manifest in a package's `package.json` (parse failures are no
-/// manifest, per the TS product).
 #[derive(Debug, Default)]
 pub(crate) struct PiManifest {
     pub skills: Option<Vec<String>>,
@@ -172,7 +145,6 @@ impl PiManifest {
     }
 }
 
-/// Insertion-ordered map of resolved paths (first insert wins per path).
 #[derive(Default)]
 pub(crate) struct ResourceMap {
     entries: Vec<(PathBuf, PathMetadata, Option<DisabledBy>)>,
@@ -203,8 +175,6 @@ impl ResourceMap {
     }
 }
 
-/// Per-kind accumulators plus diagnostics, assembled into
-/// [`ResolvedPaths`] at the end of resolution.
 #[derive(Default)]
 pub(crate) struct ResourceAccumulator {
     pub skills: ResourceMap,
@@ -223,7 +193,6 @@ impl ResourceAccumulator {
     }
 }
 
-/// Rank, then dedupe by canonicalized path (first wins per rank tier).
 pub(crate) fn to_resolved_paths(accumulator: ResourceAccumulator) -> ResolvedPaths {
     let map_to_resolved = |map: ResourceMap| -> Vec<ResolvedResource> {
         let mut resolved: Vec<ResolvedResource> = map
@@ -253,8 +222,6 @@ pub(crate) fn to_resolved_paths(accumulator: ResourceAccumulator) -> ResolvedPat
     }
 }
 
-/// The settings-array form of a resource kind (settings top-level arrays
-/// hold plain paths and/or pattern entries).
 pub(crate) fn settings_array(
     settings: &crate::settings::Settings,
     resource_type: ResourceType,
@@ -274,7 +241,6 @@ pub(crate) fn resource_type_dir_name(resource_type: ResourceType) -> &'static st
     }
 }
 
-/// Metadata for a settings/auto top-level resource.
 pub(crate) fn top_level_metadata(source: MetadataSource, scope: SourceScope) -> PathMetadata {
     PathMetadata {
         source,

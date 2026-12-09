@@ -1,8 +1,3 @@
-//! JSON parsing with repair and partial (streaming) tolerance. The partial parser reproduces the
-//! npm `partial-json` semantics used by the TS reference: the longest usable prefix of truncated
-//! JSON (truncated strings keep their content, truncated containers are closed, incomplete
-//! keys/values are dropped), failing only on genuinely invalid input.
-
 use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
@@ -24,9 +19,6 @@ fn escape_control_character(ch: char) -> String {
     }
 }
 
-/// Repairs malformed JSON string literals by:
-/// - escaping raw control characters inside strings
-/// - doubling backslashes before invalid escape characters
 #[must_use]
 pub fn repair_json(json: &str) -> String {
     let mut repaired = String::with_capacity(json.len());
@@ -116,10 +108,7 @@ pub fn parse_json_with_repair(json: &str) -> Result<Value, serde_json::Error> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParseError {
-    /// Genuinely invalid JSON (not just truncated).
     Invalid,
-    /// Input ended in the middle of a literal or container member: the member is unusable but the
-    /// enclosing prefix is recoverable.
     Truncated,
 }
 
@@ -190,8 +179,6 @@ impl PartialParser {
         for expected in literal_chars {
             match self.bump() {
                 Some(actual) if actual == expected => {}
-                // Truncated literal at EOF: the value is dropped, but the enclosing container
-                // prefix remains usable.
                 None => return Err(ParseError::Truncated),
                 Some(_) => return Err(ParseError::Invalid),
             }
@@ -224,8 +211,6 @@ impl PartialParser {
             return Err(ParseError::Invalid);
         }
         let number = serde_json::from_str::<f64>(candidate).map_err(|_| ParseError::Invalid)?;
-        // When the number was truncated mid-literal ("12.", "1e"), consume the whole fragment so
-        // the trailing remainder is treated as truncation rather than invalid trailing input.
         self.pos = if candidate.len() == text.len() {
             start + candidate.len()
         } else {
@@ -243,8 +228,6 @@ impl PartialParser {
         ))
     }
 
-    /// Parse a string. Returns the content plus whether the closing quote was seen (false when EOF
-    /// truncated the string).
     fn parse_string(&mut self) -> Result<(String, bool), ParseError> {
         self.bump();
         let mut out = String::new();
@@ -268,7 +251,6 @@ impl PartialParser {
                             for _ in 0..4 {
                                 match self.bump() {
                                     Some(c) if c.is_ascii_hexdigit() => code.push(c),
-                                    // Truncated escape: keep what we have.
                                     None => return Ok((out, false)),
                                     Some(_) => return Err(ParseError::Invalid),
                                 }
@@ -276,7 +258,6 @@ impl PartialParser {
                             let value =
                                 u16::from_str_radix(&code, 16).map_err(|_| ParseError::Invalid)?;
                             if (0xD800..0xDC00).contains(&value) {
-                                // High surrogate: expect a following low surrogate escape.
                                 let lookahead = self.pos + 1 < self.chars.len()
                                     && self.chars[self.pos] == '\\'
                                     && self.chars.get(self.pos + 1) == Some(&'u');
@@ -311,10 +292,8 @@ impl PartialParser {
                                         self.pos = save;
                                         return Ok((out, false));
                                     }
-                                    // Invalid surrogate pair content.
                                     return Err(ParseError::Invalid);
                                 }
-                                // Lone high surrogate kept as replacement char.
                                 out.push('\u{FFFD}');
                             } else if (0xDC00..0xE000).contains(&value) {
                                 out.push('\u{FFFD}');
@@ -331,7 +310,7 @@ impl PartialParser {
     }
 
     fn parse_array(&mut self) -> Result<Value, ParseError> {
-        self.bump(); // '['
+        self.bump();
         let mut items: Vec<Value> = Vec::new();
         loop {
             self.skip_whitespace();
@@ -343,7 +322,6 @@ impl PartialParser {
                 }
                 Some(',') if items.is_empty() => return Err(ParseError::Invalid),
                 Some(',') => {
-                    // Trailing comma before EOF or ']': tolerate at EOF.
                     self.bump();
                     self.skip_whitespace();
                     match self.peek() {
@@ -359,7 +337,6 @@ impl PartialParser {
             }
             match self.parse_value() {
                 Ok(value) => items.push(value),
-                // Truncated member at EOF: drop it and close the array.
                 Err(ParseError::Truncated) => {
                     self.pos = self.chars.len();
                     return Ok(Value::Array(items));
@@ -382,7 +359,7 @@ impl PartialParser {
     }
 
     fn parse_object(&mut self) -> Result<Value, ParseError> {
-        self.bump(); // '{'
+        self.bump();
         let mut object: Map<String, Value> = Map::new();
         loop {
             self.skip_whitespace();
@@ -408,27 +385,22 @@ impl PartialParser {
                 Some(_) => return Err(ParseError::Invalid),
             }
 
-            // Key: on EOF inside the key string the pair is dropped. parse_string never fails on
-            // truncation, only on invalid escape sequences inside the key.
             let Ok((key, key_closed)) = self.parse_string() else {
                 return Err(ParseError::Invalid);
             };
             self.skip_whitespace();
             if !key_closed || self.peek() != Some(':') {
-                // Truncated before a value: drop the pair, close the object.
                 self.pos = self.chars.len();
                 return Ok(Value::Object(object));
             }
-            self.bump(); // ':'
+            self.bump();
             self.skip_whitespace();
-            // Special case: EOF right after the colon drops the pair.
             if self.peek().is_none() {
                 self.pos = self.chars.len();
                 return Ok(Value::Object(object));
             }
             let value = match self.parse_value() {
                 Ok(value) => value,
-                // Truncated value at EOF: drop the pair and close the object.
                 Err(ParseError::Truncated) => {
                     self.pos = self.chars.len();
                     return Ok(Value::Object(object));
@@ -452,8 +424,6 @@ impl PartialParser {
     }
 }
 
-/// Attempts to parse potentially incomplete JSON during streaming. Always returns a valid object,
-/// even if the JSON is incomplete.
 #[must_use]
 pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
     let Some(partial_json) = partial_json else {
@@ -478,15 +448,8 @@ pub fn parse_streaming_json(partial_json: Option<&str>) -> Value {
 
 const EAGER_PARSE_LENGTH: usize = 8 * 1024;
 
-/// Streamed tool-call argument JSON with a best-effort parsed preview.
-///
-/// Re-parsing the whole buffer on every delta is quadratic, so past `EAGER_PARSE_LENGTH` the
-/// preview is refreshed only after the buffer grew by 1/16. Callers still parse `text` with
-/// [`parse_streaming_json`] when the block ends.
 pub struct StreamingJsonAccumulator {
     text: String,
-    /// Buffer length in UTF-16 code units, the metric of the TS reference (`String::length`);
-    /// maintained incrementally so `append` stays O(delta).
     len_utf16: usize,
     parsed_length: usize,
 }
@@ -507,21 +470,16 @@ impl StreamingJsonAccumulator {
         &self.text
     }
 
-    /// Appends a delta and returns a fresh partial parse, or `None` while the refresh is throttled
-    /// (the caller keeps the previous preview).
     pub fn append(&mut self, delta: &str) -> Option<Value> {
         self.text.push_str(delta);
         self.len_utf16 += delta.chars().map(char::len_utf16).sum::<usize>();
         let length = self.len_utf16;
-        // `length - parsed_length < parsed_length / 16` in exact integer form.
         if length > EAGER_PARSE_LENGTH && 16 * (length - self.parsed_length) < self.parsed_length {
             return None;
         }
         Some(self.parse())
     }
 
-    /// Parses text not covered by the last returned parse; `None` when the preview is already
-    /// current.
     pub fn flush(&mut self) -> Option<Value> {
         (self.parsed_length != self.len_utf16).then(|| self.parse())
     }
@@ -545,12 +503,10 @@ mod tests {
 
     #[test]
     fn repairs_invalid_escapes() {
-        // \q is invalid; repair doubles the backslash.
         assert_eq!(
             parse_json_with_repair(r#"{"a":"\q"}"#).unwrap(),
             json!({"a": "\\q"})
         );
-        // Raw control characters get escaped.
         assert_eq!(
             parse_json_with_repair("{\"a\":\"x\ny\"}").unwrap(),
             json!({"a": "x\ny"})
@@ -568,7 +524,6 @@ mod tests {
             parse_partial_json("{\"arr\": [1, 2").unwrap(),
             json!({"arr": [1, 2]})
         );
-        // Partial numbers keep their digits; incomplete keys and literals drop.
         assert_eq!(parse_partial_json("[12").unwrap(), json!([12]));
         assert_eq!(parse_partial_json("{\"n\": 12.").unwrap(), json!({"n": 12}));
         assert_eq!(parse_partial_json("{\"n\": 1e").unwrap(), json!({"n": 1}));
@@ -581,7 +536,6 @@ mod tests {
         assert!(parse_partial_json("{").is_ok());
         assert!(parse_partial_json("xyz").is_err());
         assert!(parse_partial_json("{\"a\": @}").is_err());
-        // The streaming parse returns complete JSON as is and an empty object otherwise.
         assert_eq!(parse_streaming_json(Some(r#"{"a":1}"#)), json!({"a": 1}));
         assert_eq!(parse_streaming_json(None), json!({}));
         assert_eq!(parse_streaming_json(Some("  ")), json!({}));
@@ -592,8 +546,6 @@ mod tests {
     fn accumulator_keeps_exact_live_parse_while_small() {
         let mut acc = StreamingJsonAccumulator::default();
         assert_eq!(acc.flush(), None);
-        // `\q` is an invalid escape and the raw newline is invalid JSON: the preview must still
-        // track the repaired partial parse exactly.
         let text = concat!(
             r#"{"command":"say \"hi\"","note":"bad \q escape","#,
             r#""multi":"line"#,
@@ -619,8 +571,6 @@ mod tests {
                 parses += 1;
                 last_parsed_length = acc.text().len();
             } else {
-                // The ASCII payload makes byte length equal the TS `text.length` (UTF-16 code
-                // units).
                 assert!(acc.text().len() - last_parsed_length < last_parsed_length / 16 + 1);
             }
         }

@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,11 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! End-to-end verifier for the TUI export/share commands: a scripted daemon
-//! session driven headlessly — `/export` (HTML and JSONL) writes the file and
-//! reports the TS success row, and `/share` uploads through a stub `gh` on
-//! PATH and surfaces the share viewer URL.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -82,7 +75,7 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
             continue;
         };
         let mut fields = rest.split_whitespace();
-        fields.next(); // process state
+        fields.next();
         let Ok(parent) = fields.next().unwrap_or_default().parse::<u32>() else {
             continue;
         };
@@ -129,7 +122,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -191,9 +184,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// A stub `gh` binary: `auth status` succeeds, `gist create` requires the
-/// upload file, holds until `release` exists, and prints a gist URL. No
-/// upload ever leaves the box.
 fn write_stub_gh(dir: &Path, release: &Path) {
     let release = release.display();
     let script = format!(
@@ -233,11 +223,8 @@ async fn tui_export_and_share_surface() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The stub gh on PATH (isolated bin dir, PATH restored after the run).
     let stub_dir = dir.path().join("bin");
     std::fs::create_dir_all(&stub_dir).expect("bin dir");
-    // The upload holds until the loader frame was captured: a stub that
-    // answers at once can settle before the loader ever paints.
     let release = dir.path().join("gist-release");
     write_stub_gh(&stub_dir, &release);
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -250,8 +237,6 @@ async fn tui_export_and_share_surface() {
     let previous_viewer_url = std::env::var("PI_SHARE_VIEWER_URL").ok();
     std::env::set_var("PATH", format!("{}:{}", stub_dir.display(), previous_path));
 
-    // The faux engine (`engine: "faux"`) drives the real agent engine, so
-    // the export embeds the real session's tools section.
     let script = serde_json::json!({ "engine": "faux", "responses": [
         { "text": "hello from scripted" },
     ] });
@@ -360,8 +345,6 @@ async fn tui_export_and_share_surface() {
 
     let rendered = outcome.frames.join("\n");
 
-    // The exported HTML: the TS success row, the standalone viewer file,
-    // and the session data carrying the fixture turn.
     assert!(
         rendered.contains(&format!("Session exported to: {}", html_out.display())),
         "export success row missing:\n{rendered}"
@@ -379,8 +362,6 @@ async fn tui_export_and_share_surface() {
     let data: serde_json::Value = serde_json::from_slice(&decoded).expect("session data");
     assert_eq!(data["header"]["type"], "session");
     let entries = data["entries"].as_array().expect("entries");
-    // The faux engine normalizes the user message into content blocks
-    // (the plain string form stays valid for scripted-harness sessions).
     let user_turn_present = |entry: &serde_json::Value| {
         entry["message"]["role"] == "user"
             && (entry["message"]["content"] == "say hi"
@@ -392,8 +373,6 @@ async fn tui_export_and_share_surface() {
         entries.iter().any(user_turn_present),
         "user message in export: {data}"
     );
-    // The tools section: the session's registered tool contracts (TS
-    // `state.tools` in the live-session export).
     let tools = data["tools"].as_array().expect("tools section");
     assert!(
         tools.iter().any(|tool| tool["name"] == "python_repl"
@@ -401,14 +380,11 @@ async fn tui_export_and_share_surface() {
             && tool["parameters"].is_object()),
         "python_repl contract in export tools: {data}"
     );
-    // No custom tool ran: the pre-render section is omitted, not null.
     assert!(
         data.get("renderedTools").is_none(),
         "renderedTools omitted without custom-tool renders: {data}"
     );
 
-    // The JSONL branch export: the success row plus a linear session file
-    // starting with the header line.
     assert!(
         rendered.contains(&format!("Session exported to: {}", jsonl_out.display())),
         "jsonl export row missing:\n{rendered}"
@@ -422,7 +398,6 @@ async fn tui_export_and_share_surface() {
         "branch export carries the turn:\n{jsonl}"
     );
 
-    // The share rows: the stub gist URL surfaced as the viewer link.
     assert!(
         rendered.contains("Share URL: https://pi.dev/session/#abc123"),
         "share viewer URL missing:\n{rendered}"
@@ -431,13 +406,11 @@ async fn tui_export_and_share_surface() {
         rendered.contains("Gist: https://gist.github.com/testuser/abc123"),
         "gist URL missing:\n{rendered}"
     );
-    // The loader surfaced while the upload ran (TS BorderedLoader).
     assert!(
         rendered.contains("Creating gist..."),
         "share loader row missing:\n{rendered}"
     );
 
-    // `/share` with an argument is the TS usage error row.
     assert!(
         rendered.contains("Error: Usage: /share"),
         "usage error row missing:\n{rendered}"

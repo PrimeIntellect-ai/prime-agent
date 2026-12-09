@@ -1,8 +1,3 @@
-//! The `prime-agent update` driver: the invoking CLI's phases (spec §4
-//! `Acquire`..`Staged`) plus the spawn of the detached coordinator and the
-//! status tail. The terminal status drives the printed report and the exit
-//! code.
-
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -14,30 +9,19 @@ use super::report::UpdateReport;
 use super::status::UPDATE_TELEMETRY_STATE_NAMES;
 use super::status::{read_status, StatusWriter};
 
-/// The tail loop budgets: 30 minutes of progress, 3 minutes of heartbeat liveness.
 const TAIL_PROGRESS_TIMEOUT_MS: u64 = 30 * 60_000;
 const TAIL_LIVENESS_TIMEOUT_MS: u64 = 180_000;
-/// Grace for a status file deleted by the successor's boot sweep (spec §6):
-/// the coordinator's next write recreates it inside a normal boot window.
 const TAIL_SWEEP_GRACE_MS: u64 = 60_000;
 const TAIL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The update command's fixed inputs (parsed by the public command layer).
 pub struct UpdateCommandOptions {
     pub force: bool,
     pub rollback: bool,
     pub channel: Option<pa_core::update::version::UpdateChannel>,
-    /// The manual/direct install: stage this local payload (a release
-    /// archive or a payload directory) instead of resolving the channel.
     pub archive: Option<std::path::PathBuf>,
-    /// The `http(s)://` origin recorded as the release's install source (required with `archive`;
-    /// future updates resolve from it).
     pub source: Option<String>,
 }
 
-/// `prime-agent update`: plan, stage, spawn the coordinator, and relay its
-/// terminal status. Returns the process exit code.
-///
 /// # Errors
 /// Returns an error when the binary is not installer-owned or a phase,
 /// the lock, a status write, or the coordinator spawn fails.
@@ -59,8 +43,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
         &status_path,
     )? {
         AcquireOutcome::Join { status_path } => {
-            // Relay the running update's terminal status; the running coordinator's invoker owns
-            // the telemetry emission.
             let status = tail_status(&status_path).await;
             print_terminal(&status);
             return Ok(i32::from(status.state != UpdateState::Complete));
@@ -68,8 +50,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
         AcquireOutcome::Acquired => {}
     }
     let mut writer = StatusWriter::new(&status_path, &update_id, &socket_path.to_string_lossy())?;
-    // §11 telemetry: one `update_<phase>` event per status transition; the
-    // tail below derives the coordinator-side events from the same file.
     let mut phases = PhaseTelemetry::open();
     writer.set_state(UpdateState::Planning)?;
     let budget = UpdateTimeoutBudget::from_env();
@@ -93,10 +73,7 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             archive_sha256,
             base_url,
         }) => {
-            // The plan's target version rides the installation-stage events.
             phases.target_version = Some(version.clone());
-            // `Downloading`: stream + digest the archive (one wall-clock budget across all
-            // attempts, spec §9).
             writer.set_state(UpdateState::Downloading)?;
             phases.phase(writer.current());
             let archive = agent_dir.join(format!("update-{update_id}.tar.gz"));
@@ -112,7 +89,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             )
             .await
             .with_context(|| "the release download failed; the installed version was kept")?;
-            // `Staged`: extract, validate, and probe the candidate.
             writer.set_state(UpdateState::Staged)?;
             phases.phase(writer.current());
             let release_dir = pa_core::update::download::stage_archive(
@@ -130,8 +106,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             version,
             candidate_dir,
         }) => {
-            // `Staged` directly: `plan_direct` already staged the payload;
-            // the probe below re-checks the binary's `--version`.
             writer.set_state(UpdateState::Staged)?;
             phases.phase(writer.current());
             super::swap::validate_candidate(&candidate_dir.join("prime-agent"), &version).await?;
@@ -142,8 +116,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             candidate_dir,
             ..
         }) => {
-            // A rollback stages nothing; the previous release is already validated on disk. The
-            // coordinator IS the previous binary.
             writer.set_state(UpdateState::Staged)?;
             (coordinator_exe, candidate_dir)
         }
@@ -153,16 +125,12 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             release(&agent_dir, &socket_path.to_string_lossy())?;
             track_update_completed(writer.current()).await;
             println!("{reason}");
-            // An interactive child reports no-change with the not-attempted
-            // code so the client keeps running (TS `setSelfUpdateNoChangeExitCode`).
             let interactive_child =
                 std::env::var(crate::public_command::SELF_UPDATE_INTERACTIVE_CHILD_ENV).as_deref()
                     == Ok("1");
             return Ok(if interactive_child { 75 } else { 0 });
         }
         Err(error) => {
-            // A planning failure aborts before any state that could wedge: the daemon never stopped
-            // (spec §4 `Aborted`).
             writer.set_state(UpdateState::Aborted)?;
             writer.set_message(Some(error.to_string()))?;
             release(&agent_dir, &socket_path.to_string_lossy())?;
@@ -171,8 +139,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
         }
     };
 
-    // Spawn the detached coordinator (the new - or previous - binary) and
-    // hand the lock over (spec §3: only the status file couples them).
     let mut command = std::process::Command::new(&coordinator_exe);
     command
         .args([
@@ -187,7 +153,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // The coordinator must survive the CLI and its terminal closing.
     #[cfg(unix)]
     pa_core::platform::process::set_new_session(&mut command);
     #[cfg(not(unix))]
@@ -212,8 +177,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
         }
     })
     .await;
-    // Reap even when a terminal status arrives before process teardown. A
-    // plain thread does not hold the async runtime open for a detached child.
     std::thread::spawn(move || {
         if let Err(error) = child.wait() {
             eprintln!("Warning: could not reap the update coordinator: {error}");
@@ -225,8 +188,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
     Ok(i32::from(status.state != UpdateState::Complete))
 }
 
-/// The manual/direct install (`--archive <payload>`): the version comes from the
-/// payload binary's `--version` probe, staged copy-to-scratch + fsync + atomic rename.
 async fn plan_direct(
     install_root: &std::path::Path,
     options: &UpdateCommandOptions,
@@ -241,8 +202,6 @@ async fn plan_direct(
     if !archive.exists() {
         anyhow::bail!("the release payload {} does not exist", archive.display());
     }
-    // The active launcher must name a valid release before anything is replaced: the coordinator
-    // records it as the rollback target.
     if pa_core::update::install::read_installation(
         install_root,
         pa_core::update::install::CURRENT_LAUNCHER,
@@ -261,14 +220,10 @@ async fn plan_direct(
     })
 }
 
-/// Tail the coordinator's status file to a terminal state: progress, liveness, and the holder's
-/// process lifetime all bound the wait.
 async fn tail_status(status_path: &std::path::Path) -> UpdateStatus {
-    tail_status_with(status_path, /*coordinator*/ None, &mut |_, _| {}).await
+    tail_status_with(status_path, None, &mut |_, _| {}).await
 }
 
-/// The tail with per-transition observers (§11: the CLI status line and the
-/// `update_<phase>` telemetry derive from the same status-file transitions).
 async fn tail_status_with(
     status_path: &std::path::Path,
     mut coordinator: Option<&mut std::process::Child>,
@@ -278,10 +233,6 @@ async fn tail_status_with(
     let mut last_liveness = std::time::Instant::now();
     let mut last_epoch: Option<u64> = None;
     let mut last_state: Option<UpdateState> = None;
-    // The successor's boot sweep (spec §6 step 1) deletes the scratch dir,
-    // this status file included, while the coordinator still drives the
-    // successor's `Restoring`/`Complete` writes: grace a seen-then-vanished
-    // file instead of failing the tail mid-update.
     let mut missing_since: Option<std::time::Instant> = None;
     loop {
         if let Some(status) = read_status(status_path) {
@@ -290,8 +241,6 @@ async fn tail_status_with(
                 last_liveness = std::time::Instant::now();
             }
             missing_since = None;
-            // One observation per NEW state (epoch churn inside a state - heartbeats - does not
-            // re-fire the observers).
             if last_state != Some(status.state) {
                 let fresh = last_state.is_some();
                 last_state = Some(status.state);
@@ -306,7 +255,6 @@ async fn tail_status_with(
         if let Some(child) = coordinator.as_deref_mut() {
             match child.try_wait() {
                 Ok(Some(exit)) => {
-                    // A final write can race the status read immediately above.
                     if let Some(status) =
                         read_status(status_path).filter(|status| status.state.is_terminal())
                     {
@@ -376,8 +324,6 @@ fn print_terminal(status: &UpdateStatus) {
     }
 }
 
-/// The §11 CLI status line for one live state (the terminal states print the TS-parity report
-/// instead).
 fn phase_status_line(state: UpdateState) -> Option<&'static str> {
     match state {
         UpdateState::Preparing => Some("Preparing the daemon for the update…"),
@@ -386,8 +332,6 @@ fn phase_status_line(state: UpdateState) -> Option<&'static str> {
         UpdateState::Activating | UpdateState::Booting => Some("Activating → booting"),
         UpdateState::Restoring => Some("Restoring sessions…"),
         UpdateState::Rollback => Some("Rolling back"),
-        // `Acquire`/`Join` precede the status file; `Stopped` is `Stopping`'s own
-        // tail; `Downloading`/`Staged` print in the invoking phase.
         UpdateState::Acquire
         | UpdateState::Join
         | UpdateState::Downloading
@@ -401,17 +345,11 @@ fn phase_status_line(state: UpdateState) -> Option<&'static str> {
     }
 }
 
-/// One `update_<phase>` telemetry event per status-file transition (spec §11: the
-/// invoker owns the emission). Primitives only.
 struct PhaseTelemetry {
     client: Option<pa_telemetry::TelemetryClient>,
     last_observed: Option<std::time::Instant>,
-    /// States already emitted: the CLI emits Downloading/Staged directly, so
-    /// the tail's first observation must not duplicate them.
     emitted: Vec<UpdateState>,
-    /// The installed version at update start.
     from_version: Option<String>,
-    /// The plan's target release (set once the release lookup resolved).
     target_version: Option<String>,
 }
 
@@ -441,8 +379,6 @@ impl PhaseTelemetry {
         if self.emitted.contains(&status.state) {
             return;
         }
-        // Only mapped states own a duration window; a `Stopped` observation
-        // between mapped stages would otherwise shorten the next stage's duration.
         let v2_stage = installation_stage(status.state);
         let v1_event = phase_event_name(status.state);
         if v2_stage.is_none() && v1_event.is_none() {
@@ -454,8 +390,6 @@ impl PhaseTelemetry {
             .last_observed
             .map_or(0, |last| now.duration_since(last).as_millis() as u64);
         self.last_observed = Some(now);
-        // The v2 installation stage fires for EVERY mapped transition,
-        // including the ones without their own v1 phase event.
         self.installation_stage(status, duration_ms, v2_stage);
         let Some(event) = v1_event else {
             return;
@@ -480,8 +414,6 @@ impl PhaseTelemetry {
         client.track(event, properties);
     }
 
-    /// `agent installation stage` (v2): one event per status-file transition in
-    /// installer-stage vocabulary, with the attempt id and version pair.
     fn installation_stage(
         &self,
         status: &UpdateStatus,
@@ -521,8 +453,6 @@ impl PhaseTelemetry {
     }
 }
 
-/// The installation-stage mapping for one coordinator state (`stage`, `outcome`, optional
-/// `reason`).
 fn installation_stage(
     state: UpdateState,
 ) -> Option<(&'static str, &'static str, Option<&'static str>)> {
@@ -547,8 +477,6 @@ fn installation_stage(
     }
 }
 
-/// The §11 telemetry event for one coordinator state (`None` for `Planning`,
-/// `Skipped`, and the phases the invoking CLI emits directly).
 fn phase_event_name(state: UpdateState) -> Option<&'static str> {
     match state {
         UpdateState::Downloading => Some("update_download_started"),
@@ -570,8 +498,6 @@ fn phase_event_name(state: UpdateState) -> Option<&'static str> {
     }
 }
 
-/// `update completed`: the adoption event, one per invocation at the terminal status (primitives
-/// only).
 async fn track_update_completed(status: &UpdateStatus) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let agent_dir = crate::config::get_agent_dir();
@@ -606,10 +532,6 @@ async fn track_update_completed(status: &UpdateStatus) {
     let _ = client.shutdown().await;
 }
 
-/// The coordinator mode entry (`--internal-update-restart-coordinator`): the
-/// detached process that adopts the staged status and drives the FSM to a
-/// terminal state. Returns the process exit code.
-///
 /// # Errors
 /// Returns an error when adoption or a status write fails; an invalid
 /// invocation is reported on stderr and returns `Ok(1)`.
@@ -619,8 +541,6 @@ pub async fn run_coordinator_mode(
     origin: Option<&str>,
 ) -> Result<i32> {
     let agent_dir = crate::config::get_agent_dir();
-    // TS parity: the status file belongs under the agent dir's `update-restarts/` - the coordinator
-    // never writes status elsewhere.
     let restarts_dir = pa_types::daemon::update_flow::update_restarts_dir(&agent_dir);
     if !status_path.starts_with(&restarts_dir) {
         eprintln!("Invalid daemon update restart coordinator invocation.");

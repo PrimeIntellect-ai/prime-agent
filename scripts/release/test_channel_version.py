@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the release workflow's actual channel-advance comparator."""
 
 from pathlib import Path
 import subprocess

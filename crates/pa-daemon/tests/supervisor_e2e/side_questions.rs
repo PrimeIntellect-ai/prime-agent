@@ -1,10 +1,5 @@
-//! Side questions end to end: `start_side_question`/`abort_side_question`
-//! over the scripted engine, events routed back to the owner client.
-
 use super::*;
 
-// TS daemon-mode handlers + `core/side-question.ts` parity, over the
-// scripted engine.
 #[test]
 fn side_questions_start_abort_and_events_scripted() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -14,9 +9,6 @@ fn side_questions_start_abort_and_events_scripted() {
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, _hello) = Client::connect(&socket);
 
-    // The side-question script fails once transiently (retried with fast
-    // delays), then answers after a delay long enough to observe the
-    // in-flight guards and the abort.
     let script_path = dir.path().join("script.json");
     std::fs::write(
         &script_path,
@@ -55,8 +47,6 @@ fn side_questions_start_abort_and_events_scripted() {
         .expect("session id")
         .to_string();
 
-    // The supervisor fans worker frames (including `side_question_event`)
-    // out to clients attached to the session.
     client.send_command(
         "a1",
         &serde_json::json!({ "type": "attach", "activeSessionId": session_id }),
@@ -90,8 +80,6 @@ fn side_questions_start_abort_and_events_scripted() {
     let (started, mut sq1_lines) = client.read_response_and_lines("sq1");
     assert_eq!(started["success"], true, "start failed: {started}");
 
-    // The retry played out before the partial answer: the second provider
-    // attempt answers.
     let mut running_answers: Vec<String> = Vec::new();
     let partial_answer = loop {
         let line = client.next_line_of_type(&mut sq1_lines, "side_question_event");
@@ -107,8 +95,6 @@ fn side_questions_start_abort_and_events_scripted() {
     };
     assert_eq!(running_answers[0], "", "first running event is empty");
 
-    // While the run is in flight (inside the scripted delay), the TS guards
-    // hold: duplicate ids are rejected, and one run per client per session.
     client.send_command(
         "sq-dup",
         &serde_json::json!({
@@ -152,7 +138,6 @@ fn side_questions_start_abort_and_events_scripted() {
     assert_eq!(aborted["success"], true, "abort failed: {aborted}");
     assert_eq!(aborted["data"], serde_json::json!({ "aborted": false }));
 
-    // Abort the live run: the cancelled event carries the partial answer.
     client.send_command(
         "ab1",
         &serde_json::json!({
@@ -174,8 +159,6 @@ fn side_questions_start_abort_and_events_scripted() {
     };
     assert_eq!(cancelled["answer"], partial_answer);
 
-    // The same id starts again and completes (the script replays from the
-    // top).
     client.send_command(
         "sq2",
         &serde_json::json!({

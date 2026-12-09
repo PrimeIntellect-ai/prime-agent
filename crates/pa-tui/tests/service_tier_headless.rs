@@ -1,7 +1,3 @@
-//! Headless e2e for the `/tier` service-tier command (TS #2144): the bare
-//! command reports current and available tiers; an unsupported tier errors
-//! with the list; a supported tier applies through `set_service_tier` and
-//! the tray badge shows the non-default tier.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -21,10 +17,6 @@ struct MockSupervisor {
     listener: UnixListener,
 }
 
-/// The `OpenRouter` catalog entry as the daemon's `get_model_catalog` answer carries it:
-/// completions API, so flex and priority are both eligible. The same json seeds
-/// `InteractiveOptions::model_catalog` (the composition-root snapshot the picker serves before the
-/// fetch lands).
 fn openrouter_model_value() -> Value {
     json!({
         "id": "openai/gpt-5.5",
@@ -47,8 +39,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one connection: attach an OpenRouter-model session; `set_service_tier` applies,
-    /// `get_state` reports the tier.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept");
         serve_connection(stream, &[], |writer, Request { id, kind, .. }| {
@@ -60,8 +50,6 @@ impl MockSupervisor {
                     write_json(writer, &attach_data(id));
                 }
                 "set_service_tier" => {
-                    // The daemon arm answers success with no data; the follow-up get_state read
-                    // reports the applied tier.
                     write_json(
                         writer,
                         &json!({
@@ -74,9 +62,6 @@ impl MockSupervisor {
                     );
                 }
                 "get_model_catalog" => {
-                    // The startup fetch (`spawn_model_catalog_refresh`) replaces the
-                    // composition-root catalog; serve the same OpenRouter entry the eligibility
-                    // reads run against.
                     write_json(
                         writer,
                         &json!({
@@ -120,8 +105,6 @@ impl MockSupervisor {
     }
 }
 
-/// The slim attach result: one session on an `OpenRouter` completions model (the catalog entry the
-/// eligibility predicate reads).
 fn attach_data(id: &str) -> Value {
     let mut response = attach_response(id, "tier session");
     response["data"]["snapshot"]["state"]["model"] =
@@ -129,7 +112,6 @@ fn attach_data(id: &str) -> Value {
     response
 }
 
-/// The composition-root catalog seed (the options snapshot).
 fn openrouter_catalog() -> Vec<pa_types::ai::Model> {
     serde_json::from_value(openrouter_model_value())
         .map(|model| vec![model])
@@ -157,8 +139,6 @@ fn run_plan(steps: Vec<HeadlessStep>) -> Vec<String> {
 
 #[test]
 fn tier_command_shows_applies_and_rejects() {
-    // The leading settle (the sibling harnesses' pattern): the attach must land its model +
-    // provider before the first submit reads them.
     let steps = vec![
         HeadlessStep::WaitMs(400),
         HeadlessStep::Submit("/tier".to_string()),
@@ -175,9 +155,6 @@ fn tier_command_shows_applies_and_rejects() {
         all.contains("Service tier: default (available: default, flex, priority)"),
         "the show note rendered:\n{all}"
     );
-    // `scale` is not a user-facing choice: the TS error names the tier and lists the available ones
-    // (the rendered row wraps the list at the frame width, so the assertion stays on the
-    // single-line head).
     assert!(
         all.contains("Service tier 'scale' is not available for the current model"),
         "the unsupported error rendered:\n{all}"

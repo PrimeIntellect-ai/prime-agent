@@ -26,7 +26,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test exits and reaps it.
 #[allow(clippy::zombie_processes)]
 fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
@@ -37,8 +36,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: the ambient environment exports a real
-        // agent dir; point every fallback at the test sandbox instead.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .stdout(Stdio::null())
@@ -52,7 +49,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
     Daemon { child }
 }
 
-/// The kernel Python; `PA_E2E_KERNEL_PYTHON` points at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -170,8 +166,6 @@ fn run_turn(client: &mut Client, session_id: &str, message: &str, id: &str) {
     assert_eq!(idle["success"], true, "wait_for_idle failed: {idle}");
 }
 
-/// Poll for a kernel cell's receipt content (the cell writes its verdict;
-/// an empty read is the create-before-write window, not a verdict yet).
 fn await_receipt(receipt: &Path) -> String {
     let deadline = Instant::now() + Duration::from_mins(1);
     loop {
@@ -199,7 +193,6 @@ fn spawn_cell(receipt: &Path, error_receipt: &Path) -> String {
     )
 }
 
-/// The parent's faux script whose turns run the spawn cell.
 fn write_parent_script(dir: &Path, first_cell: &str) -> PathBuf {
     let script = dir.join("parent.json");
     std::fs::write(
@@ -219,8 +212,6 @@ fn write_parent_script(dir: &Path, first_cell: &str) -> PathBuf {
     script
 }
 
-/// Create a scripted parent session through the supervisor. The create's `childScript`
-/// (the harness seam for the TS inherited `sessionConfig`) makes every child scripted.
 fn create_parent(
     client: &mut Client,
     dir: &Path,
@@ -248,7 +239,6 @@ fn create_parent(
     created["data"].clone()
 }
 
-/// The transcript rows of one session file, in file order.
 fn transcript_rows(path: &Path) -> Vec<Value> {
     std::fs::read_to_string(path)
         .unwrap_or_else(|_| panic!("read session file {}", path.display()))
@@ -288,8 +278,6 @@ fn child_spend_reaches_the_parents_total() {
     let spawn_receipt = receipts.join("spawn.json");
     let spawn_error = receipts.join("spawn.error");
 
-    // A real-engine child over the faux provider: its assistant row carries
-    // estimated usage the parent attributes.
     let child_script = dir.path().join("child.json");
     std::fs::write(
         &child_script,
@@ -316,8 +304,6 @@ fn child_spend_reaches_the_parents_total() {
         .expect("parent session file")
         .to_string();
 
-    // Turn 1: the kernel cell spawns the child mid-turn through the
-    // product `rlm.spawn` surface.
     run_turn(&mut client, &parent_id, "spawn the kid", "t1");
     let spawned: Value =
         serde_json::from_str(&await_receipt(&spawn_receipt)).expect("spawn receipt json");

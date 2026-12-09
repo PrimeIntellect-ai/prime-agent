@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise the packed bridge at the historical npm entrypoint.
-
-The installer fixture isolates launcher behavior; the legacy-update end-to-end
-suite separately exercises the real Rust installer and published TS clients.
-"""
 import hashlib
 import io
 import json
@@ -68,8 +63,6 @@ else console.log(JSON.stringify({fallback:true,args:process.argv.slice(2)}));
                 member.size = len(data)
                 member.mode = 0o755
                 archive.addfile(member, io.BytesIO(data))
-        # Unit tests use an offline synthetic payload; release code has no
-        # checksum override and only accepts the immutable published archive.
         fallback_pin = patch.object(npm_bridge, "FALLBACK_SHA256",
                                     hashlib.sha256(self.fallback_tarball.read_bytes()).hexdigest())
         fallback_pin.start()
@@ -129,8 +122,6 @@ touch "$PRIME_AGENT_RUST_PREFIX/share/.prime-agent-npm-bridge/legacy-daemon-sock
         self.assertTrue(self.entrypoint.exists(), "migration must preserve the active npm package")
 
     def test_later_ts_node_fallback_entrypoint_survives_npm_replacement(self):
-        # v0.9.5+ cli.js shims spawn cli-node.js. Their update coordinator
-        # retains that absolute filename after npm replaces the package.
         self.entrypoint = self.entrypoint.with_name("cli-node.js")
         args = ("update", "--internal-update-restart-coordinator", "a space", "--", "-x")
         result = self.launch(*args, NATIVE_EXIT="37", EXPECT_DEFER="1")
@@ -139,8 +130,6 @@ touch "$PRIME_AGENT_RUST_PREFIX/share/.prime-agent-npm-bridge/legacy-daemon-sock
         self.assertTrue(self.entrypoint.exists())
 
     def test_earliest_ts_entrypoint_resolves_package_root_after_replacement(self):
-        # Early published packages capture dist/cli.js. Its compatibility shim
-        # must resolve the bundled installer from the actual package root.
         self.entrypoint = self.entrypoint.parents[1] / "cli.js"
         args = ("update", "--internal-update-restart-coordinator", "a space", "--", "-x")
         result = self.launch(*args, NATIVE_EXIT="37", EXPECT_DEFER="1")
@@ -150,8 +139,6 @@ touch "$PRIME_AGENT_RUST_PREFIX/share/.prime-agent-npm-bridge/legacy-daemon-sock
 
     def test_native_self_update_does_not_trigger_pinned_downgrade(self):
         self.assertEqual(self.launch("first").returncode, 0)
-        # A subsequent native update replaces its payload, but the npm shim
-        # must keep forwarding to it without reinstalling the old pinned release.
         payload = self.prefix / "share/prime-agent"
         shutil.rmtree(payload)
         payload.mkdir()
@@ -299,7 +286,6 @@ child.on("exit",code=>{process.exitCode=code;});
         self.prefix = self.npm_prefix
         self.env["PRIME_AGENT_RUST_PREFIX"] = str(self.prefix)
         self.assertEqual(self.launch("first").returncode, 0)
-        # npm owns this link and may replace it during npm install at any time.
         command = self.prefix / "bin/prime-agent"
         self.assertEqual(command.resolve(), self.entrypoint.resolve())
         result = subprocess.run([str(command), "after-npm-reinstall"], env=self.env,
@@ -320,10 +306,6 @@ child.on("exit",code=>{process.exitCode=code;});
         self.assertEqual(custom.stdout.strip(), str(self.root / "custom.sock"))
 
     def install_real_launcher(self, **environment):
-        # Reuse the real published launcher section, not the fixture
-        # installer: an old TUI captures the public symlink path in Node's
-        # argv before npm replaces the package, and the launcher this
-        # section writes is the file users run after the takeover.
         installer = (Path(__file__).resolve().parents[2] / "install-rust.sh").read_text()
         section = installer.split("# --- the launcher (the takeover lives here)", 1)[1]
         section = section.split("# The cmd/PowerShell launcher twin", 1)[0]
@@ -373,13 +355,10 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
                 self.assertEqual(list(command.parent.glob(".prime-agent.*")), [])
 
     def test_real_launcher_pin_respects_the_sun_path_limit(self):
-        # The launcher pins the daemon socket env; a TMPDIR whose pin cannot
         # fit the non-Linux 103-byte sun_path limit must pin /tmp instead
-        # (the same fallback pa-daemon socket_dir() gives the binary default).
         command = self.npm_prefix / "bin/prime-agent"
         result = self.install_real_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The PATH shim makes both arms testable on every platform.
         shim_dir = self.root / "uname-shim"
         shim_dir.mkdir()
         long_tmp = self.root / ("t" * 80)
@@ -449,8 +428,6 @@ else console.log(JSON.stringify(process.argv.slice(2)));
         expected = str(self.root / "sockets" / f"prime-agent-rust-{os.getuid()}" / "daemon.sock")
         self.assertEqual(self.launch("socket").stdout.strip(), expected)
         # A TMPDIR deeper than the non-Linux 103-byte sun_path limit pins
-        # /tmp instead (node's platform cannot be shimmed, so the expected
-        # value follows the host OS).
         long_tmp = str(self.root / ("t" * 80))
         self.env["TMPDIR"] = long_tmp
         expected = (f"/tmp/prime-agent-rust-{os.getuid()}/daemon.sock" if sys.platform == "darwin"
@@ -478,7 +455,6 @@ else console.log(JSON.stringify(process.argv.slice(2)));
         installer = self.repo / "install-rust.sh"
         installer.write_text(installer.read_text() + '\ntest -s "$TEST_RESTART_STATUS"\n')
         assemble(self.repo, self.out, "1.0.0", "stable", self.fallback_tarball)
-        # Replace the installed fixture, preserving the real npm entrypoint.
         shutil.copy2(installer, self.entrypoint.parents[2] / "install-rust.sh")
         args = ["update", "--internal-update-restart-coordinator", "--internal-update-restart-status",
                 str(status), "--daemon-socket", str(self.root / "old.sock")]

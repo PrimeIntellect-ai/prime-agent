@@ -1,5 +1,3 @@
-//! Prompt templates: slash-command expandable markdown templates.
-
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -8,7 +6,6 @@ use super::frontmatter::parse_frontmatter;
 use super::{create_synthetic_source_info, skill_markdown_name, SourceInfo, SourceScope};
 pub use pa_types::slash_commands::parse_slash_command;
 
-/// A prompt template loaded from a markdown file.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptTemplate {
@@ -20,13 +17,11 @@ pub struct PromptTemplate {
     pub file_path: String,
 }
 
-/// Parse command arguments respecting quoted strings (bash-style).
 #[must_use]
 pub fn parse_command_args(args_string: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_quote: Option<char> = None;
-    // An explicitly quoted token is an argument even when empty.
     let mut quoted = false;
     for char in args_string.chars() {
         if let Some(quote) = in_quote {
@@ -54,8 +49,6 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
     args
 }
 
-/// Substitute `$1`, `$@`, `$ARGUMENTS`, and `${@:N:L}` placeholders.
-/// No recursive substitution of argument values.
 pub fn substitute_args(content: &str, args: &[String]) -> String {
     let all_args = args.join(" ");
     let mut out = String::with_capacity(content.len());
@@ -67,13 +60,11 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
             i += 1;
             continue;
         }
-        // $ at end of string.
         if i + 1 >= bytes.len() {
             out.push('$');
             break;
         }
         let next = bytes[i + 1];
-        // ${@:N[:L]}
         if next == '{' {
             if let Some(close) = bytes[i + 2..].iter().position(|c| *c == '}') {
                 let inner: String = bytes[i + 2..i + 2 + close].iter().collect();
@@ -100,7 +91,6 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
             i += 1;
             continue;
         }
-        // ARGUMENTS
         if content[i..].starts_with("$ARGUMENTS") {
             out.push_str(&all_args);
             i += "$ARGUMENTS".len();
@@ -160,8 +150,6 @@ fn load_template_from_file(file_path: &Path, source_info: SourceInfo) -> Option<
         .to_string();
     if description.is_empty() {
         if let Some(first_line) = body.lines().map(str::trim).find(|line| !line.is_empty()) {
-            // JS slice(0, 60) counts UTF-16 code units; keep chars for parity
-            // on the common ASCII case.
             let chars: Vec<char> = first_line.chars().collect();
             if chars.len() > 60 {
                 description = chars[..60].iter().collect::<String>() + "...";
@@ -240,8 +228,6 @@ fn resolve_prompt_path(path: &str, cwd: &Path) -> PathBuf {
     }
 }
 
-/// Load templates from agentDir/prompts/, `cwd/{CONFIG_DIR_NAME}/prompts/`, and
-/// explicit paths (later entries win nothing: templates append in order).
 #[must_use]
 pub fn load_prompt_templates(options: &LoadPromptTemplatesOptions) -> Vec<PromptTemplate> {
     let mut templates = Vec::new();
@@ -313,7 +299,6 @@ pub fn load_prompt_templates(options: &LoadPromptTemplatesOptions) -> Vec<Prompt
     templates
 }
 
-/// Expand `/name args...` into the matching template, else return the text.
 #[must_use]
 pub fn expand_prompt_template(text: &str, templates: &[PromptTemplate]) -> String {
     let Some(parsed) = parse_slash_command(text) else {
@@ -325,9 +310,6 @@ pub fn expand_prompt_template(text: &str, templates: &[PromptTemplate]) -> Strin
     }
     text.to_string()
 }
-
-// `parseSlashCommand` (name, args for `/name args...`) is shared vocabulary:
-// `pa_types::slash_commands::parse_slash_command`, re-exported above.
 
 #[cfg(test)]
 mod tests {
@@ -353,7 +335,6 @@ mod tests {
         assert_eq!(substitute_args("${@:9}", &args), "");
         assert_eq!(substitute_args("$5", &args), "");
         assert_eq!(substitute_args("plain text", &args), "plain text");
-        // TS regex greedily matches $10 as positional 10 (missing -> empty).
         assert_eq!(substitute_args("cost is $10", &args), "cost is ");
     }
 
@@ -384,7 +365,6 @@ mod tests {
             expand_prompt_template("/fix lint types", std::slice::from_ref(&template)),
             "Fix lint and also types now"
         );
-        // Unknown commands pass through.
         assert_eq!(
             expand_prompt_template("/unknown x", std::slice::from_ref(&template)),
             "/unknown x"
@@ -424,7 +404,6 @@ mod tests {
         let local = templates.iter().find(|t| t.name == "local").unwrap();
         assert_eq!(local.description, "A local one");
         assert_eq!(local.content, "Body here");
-        // Description falls back to the first body line, truncated at 60.
         let global = templates.iter().find(|t| t.name == "global").unwrap();
         assert_eq!(global.description, "Global prompt body");
     }

@@ -1,5 +1,3 @@
-//! Faux provider tests mirroring `packages/ai/test/faux-provider.test.ts`.
-
 use serde_json::Map;
 
 use super::*;
@@ -85,8 +83,6 @@ async fn parses_the_repeat_last_response_script_key_into_the_registration() {
     assert_eq!(registration.call_count(), 2);
     registration.unregister();
 
-    // The knob stays off unless the script opts in: the finite queue and its exhaustion error are
-    // the response-budget contract.
     let parsed = script::parse_faux_script(&serde_json::json!({ "responses": ["only"] }))
         .expect("script parses");
     assert!(!parsed.repeat_last_response);

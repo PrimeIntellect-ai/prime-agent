@@ -1,28 +1,3 @@
-//! The tree-scoped shared swarm board: one durable JSON file every session
-//! of a tree — the root and each descendant, daemon worker or inline child
-//! alike — resolves to the same path, so siblings and parent/child workers
-//! coordinate without racing.
-//!
-//! Three bounded stores ride the one file: a capped post log (a keyed post
-//! upserts in place with a fresh `seq`), expiring claims (one owner per
-//! key, atomic under the exclusive file lock), and one vote per session
-//! per proposal with tallies (capped voters per proposal, capped retained
-//! proposals).
-//! Every mutation runs under an exclusive OS advisory lock on a sidecar of
-//! the board file and persists through
-//! [`atomic_write_with`](crate::settings::storage::atomic_write_with), so
-//! concurrent processes never lose updates; read paths take the same lock
-//! but never write. The OS releases the lock on process death, so no
-//! stale-lock reclamation exists to race a live holder.
-//!
-//! The board file lives at the ROOT session's artifact dir
-//! (`<agent-dir>/session-artifacts/<root-session-id>/swarm-board.json`):
-//! [`swarm_board_path`] walks a session file's `parentSession` chain (one
-//! hop per depth-1-or-greater header; a depth-0 fork keeps its own board)
-//! up to the tree's root
-//! session and joins the board name onto its artifact dir — the same layout
-//! rule `harness_digest::session_artifact_dir_for_log` applies.
-
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -35,37 +10,22 @@ use serde_json::{json, Value};
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::settings::storage::{atomic_write_with, AtomicWriteOptions};
 
-/// The board file's name inside the root session's artifact dir.
 pub const SWARM_BOARD_FILE_NAME: &str = "swarm-board.json";
 
-/// Cap on retained posts: the log keeps the most recent posts, so a
-/// long-lived tree cannot grow the board without bound.
 pub const SWARM_BOARD_MAX_POSTS: usize = 2_000;
 
-/// Upper bound for one `rlm.board.read` page.
 pub const SWARM_BOARD_READ_LIMIT_MAX: usize = 500;
 
-/// Cap on retained proposals: past it the least-recently-voted proposal is
-/// evicted, so a long-lived tree cannot grow the vote store without bound.
 pub const SWARM_BOARD_MAX_PROPOSALS: usize = 1_000;
 
-/// Cap on distinct voters recorded for one proposal: a new voter past the
-/// cap is refused with an explicit error (never a silently dropped vote).
 pub const SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL: usize = 256;
 
-/// Epoch milliseconds now (a zero clock degrades to 0, never panics).
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as i64)
 }
 
-// The durable stores
-
-/// One board post. A `key` provided on two posts in the same topic makes
-/// the second an in-place update of the first: the row is rewritten with a
-/// fresh `seq` and moved to the tail, so `since_seq` pollers observe the
-/// revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BoardPost {
@@ -81,8 +41,6 @@ pub struct BoardPost {
     pub created_at_ms: i64,
 }
 
-/// One held claim: exclusive until `expires_at_ms`, renewable by the owning
-/// session, releasable by no one else.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BoardClaim {
@@ -94,8 +52,6 @@ pub struct BoardClaim {
     pub expires_at_ms: i64,
 }
 
-/// One session's vote on a proposal: a later vote by the same session
-/// replaces it (idempotent update).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BoardVote {
@@ -110,10 +66,6 @@ fn default_next_seq() -> u64 {
     1
 }
 
-/// The whole durable board state: one JSON document under the exclusive
-/// lock. `next_seq` is the next post's monotonic sequence number (1 for a
-/// fresh board); `latest_seq` answers report `next_seq - 1` so a reader can
-/// poll with `since_seq` even after old posts were capped away.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct BoardStore {
@@ -139,24 +91,14 @@ impl Default for BoardStore {
 }
 
 impl BoardStore {
-    /// Drop every claim whose lease expired at `now`. Called inside the
-    /// exclusive lock before any claim decision, so an expired lease is
-    /// free for a new owner to take.
     fn evict_expired_claims(&mut self, now: i64) {
         self.claims.retain(|_, claim| claim.expires_at_ms > now);
     }
 
-    /// The last assigned sequence number (0 for a board with no posts).
     fn latest_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)
     }
 
-    /// Make room for one new proposal under
-    /// [`SWARM_BOARD_MAX_PROPOSALS`] by evicting the
-    /// least-recently-voted proposals (a proposal's recency is its newest
-    /// vote's `voted_at_ms`). Called only when a vote introduces a
-    /// proposal the store does not carry yet, so an active proposal is
-    /// never the one evicted.
     fn evict_overflow_proposals(&mut self) {
         while self.votes.len() >= SWARM_BOARD_MAX_PROPOSALS {
             let least_recent = self
@@ -179,8 +121,6 @@ impl BoardStore {
     }
 }
 
-/// The acting session every board operation records: its durable session id
-/// and display name (the id stands in when no name is recorded).
 #[derive(Debug, Clone)]
 pub struct BoardAuthor {
     pub name: Option<String>,
@@ -192,8 +132,6 @@ impl BoardAuthor {
         self.name.as_deref().unwrap_or(&self.session_id)
     }
 
-    /// A resolver that always answers this fixed author (tests and
-    /// embeddings without a live session manager).
     #[must_use]
     pub fn fixed_resolver(self) -> BoardAuthorResolver {
         Arc::new(move || {
@@ -203,20 +141,9 @@ impl BoardAuthor {
     }
 }
 
-/// Resolves the acting session's [`BoardAuthor`] per request, so a rename
-/// that lands mid-session is recorded on every later board operation
-/// instead of the name captured at wiring time.
 pub type BoardAuthorResolver =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = BoardAuthor> + Send>> + Send + Sync>;
 
-/// A resolver over the live session state: each authoring request (post,
-/// claim, vote) reads the current session name, so `rlm.rename` is
-/// reflected on later mutations. The durable session file's latest
-/// `session_info` row is authoritative (a daemon worker's rename writes it
-/// through the worker's own store, which a pathless engine manager never
-/// sees; the row is found by a bounded backward tail scan, not a full-file
-/// read); the manager's in-memory rows answer when the file carries no
-/// name. The read-only requests never resolve the author at all.
 #[must_use]
 pub fn live_board_author(
     session: Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>,
@@ -246,12 +173,6 @@ pub fn live_board_author(
     })
 }
 
-// Path resolution
-
-/// Lexically normalize a joined path: resolve `.` and `..` components
-/// without touching the filesystem (the walk joins relative parent links
-/// against session directories; the joined form must equal the absolute
-/// target it resolves to).
 fn normalize_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -261,19 +182,10 @@ fn normalize_path(path: &Path) -> PathBuf {
                     normalized.components().next_back(),
                     Some(std::path::Component::ParentDir)
                 ) {
-                    // Consecutive `..` stack: the second does not cancel
-                    // the first.
                     normalized.push(component.as_os_str());
                 } else if !normalized.pop() {
-                    // Nothing to pop. A leading `..` on a genuinely
-                    // relative path (nothing accumulated yet) stays. A
-                    // non-empty path with no parent either ends at a
-                    // filesystem root — `/`, `C:\`, or a rooted-no-drive
-                    // path — where `..` is the root itself and drops, or
-                    // is a bare Windows drive prefix (`C:` with no root
-                    // separator), which is NOT a root: the `..` stays so a
-                    // drive-relative parent link keeps climbing instead of
-                    // silently pointing at the drive.
+                    // A bare Windows drive prefix (`C:`) is not a root: `..` stays so a
+                    // drive-relative path keeps climbing; a filesystem root drops it.
                     if normalized.as_os_str().is_empty()
                         || !matches!(
                             normalized.components().next_back(),
@@ -291,13 +203,6 @@ fn normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// The shared board file for one session tree: walk the session file's
-/// `parentSession` chain — one hop per `rlmDepth >= 1` header, so a
-/// forked depth-0 session keeps its own board — to the root session, then
-/// join the board name onto its artifact dir. The walk is unbounded (a
-/// valid tree of any depth resolves its true root) and a visited-set guard
-/// terminates a malformed cycle. `None` when the session has no durable
-/// file (an unpersisted session has no tree to share).
 #[must_use]
 pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
     let file = session_file?;
@@ -305,13 +210,6 @@ pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
     swarm_board_path_with_header(file, header)
 }
 
-/// [`swarm_board_path`] with a fallback header: the session file's own
-/// header is read first, and the supplied in-memory one answers only when
-/// the file's is not yet readable — a freshly created child wires its
-/// kernel before its first flush, and the walk must still resolve the
-/// tree's root, not a child-local board. (The file's header stays
-/// authoritative: a pathless manager's in-memory header never overrides
-/// the durable parent link a daemon worker's file carries.)
 #[must_use]
 pub fn swarm_board_path_with_header(
     session_file: &Path,
@@ -344,10 +242,6 @@ pub fn swarm_board_path_with_header(
         else {
             break;
         };
-        // A relative parent link resolves against the current session
-        // file's directory — never the process working directory — so the
-        // walk lands on the same root regardless of where the process
-        // runs.
         let parent = PathBuf::from(parent);
         file = if parent.is_absolute() {
             parent
@@ -364,34 +258,22 @@ pub fn swarm_board_path_with_header(
 
 // The locked file discipline
 
-/// The board's exclusive cross-process lock: an OS advisory lock
-/// ([`crate::platform::try_lock_exclusive`]) on a sidecar file, held by
-/// the guard's open file description. The OS releases it when the fd
-/// closes or the process dies, so there is no stale-lock reclamation
-/// path at all — a slow holder can never lose its lock to a reclaimer,
-/// and no reclaimer can ever delete a successor's lock.
 struct BoardLock {
-    /// The locked fd; the field's drop releases the OS lock with it.
     file: std::fs::File,
 }
 
 impl Drop for BoardLock {
     fn drop(&mut self) {
-        // Closing the fd releases the lock; the explicit unlock keeps the
-        // release visible in code.
         let _ = crate::platform::unlock_file(&self.file);
     }
 }
 
-/// The advisory-lock sidecar path for one board file.
 fn board_lock_path(board: &Path) -> PathBuf {
     let mut path = board.as_os_str().to_os_string();
     path.push(".flock");
     PathBuf::from(path)
 }
 
-/// Load the board under a held lock: a missing file is a fresh board; a
-/// malformed file is an explicit error, never a silent reset.
 fn load_board(board: &Path) -> anyhow::Result<BoardStore> {
     match std::fs::read_to_string(board) {
         Ok(content) if content.trim().is_empty() => Ok(BoardStore::default()),
@@ -402,17 +284,11 @@ fn load_board(board: &Path) -> anyhow::Result<BoardStore> {
     }
 }
 
-/// Acquire the board's exclusive cross-process OS advisory lock. The
-/// parent (the session's artifact dir) is created first, so the very
-/// first request on a fresh root session — a read as much as a write —
-/// never fails with `NotFound` on the missing directory.
 fn lock_board(board: &Path) -> anyhow::Result<BoardLock> {
     if let Some(parent) = board.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let lock_path = board_lock_path(board);
-    // The sidecar holds no content — the OS lock rides the open file
-    // description — so an existing file is never truncated.
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -422,21 +298,11 @@ fn lock_board(board: &Path) -> anyhow::Result<BoardLock> {
         .map_err(|error| {
             anyhow::anyhow!("open swarm board lock {}: {error}", lock_path.display())
         })?;
-    // The blocking form: the request already runs on the blocking
-    // executor, a holder only does one read plus an atomic rename, and
-    // the OS releases the lock on process death — so waiting exactly as
-    // long as the holder holds is both correct and simpler than a retry
-    // budget (the same shape `agent_traces.rs` uses).
     crate::platform::lock_exclusive(&file)
         .map_err(|error| anyhow::anyhow!("lock swarm board {}: {error}", board.display()))?;
     Ok(BoardLock { file })
 }
 
-/// Run one mutation under the exclusive OS advisory lock and persist the
-/// result. `flock` locks per open file description, so two opens in one
-/// process contend exactly like two processes; the lock rides the guard's
-/// open fd until it drops, and no reclamation path exists to strip a live
-/// lock mid-operation.
 fn update_board<T>(
     board: &Path,
     operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
@@ -450,7 +316,6 @@ fn update_board<T>(
     Ok(result)
 }
 
-/// Run one read under the exclusive lock without writing.
 fn read_board<T>(
     board: &Path,
     operation: impl FnOnce(&BoardStore) -> anyhow::Result<T>,
@@ -460,14 +325,6 @@ fn read_board<T>(
     operation(&store)
 }
 
-// The operations
-
-/// Append a post (or update the keyed post in place) and answer the stored
-/// post with whether it updated an existing row. A keyed update rewrites
-/// the row with a fresh `seq` and moves it to the tail (the log stays
-/// sorted by `seq`, and `since_seq` pollers observe the revision); an
-/// omitted `metadata` preserves the stored row's metadata.
-///
 /// # Errors
 ///
 /// Errors when the lock or the board file fails, or the topic or message is
@@ -489,9 +346,6 @@ pub fn board_post(
         "rlm.board message must not be empty"
     );
     update_board(board, move |store, now| {
-        // The keyed upsert: the newest post with the same topic+key is
-        // rewritten with a fresh seq and moved to the tail, so the log
-        // stays sorted and pollers see the revision.
         let mut updated = None;
         if let Some(key) = key {
             if let Some(index) = store
@@ -531,7 +385,6 @@ pub fn board_post(
             store.posts.push(post.clone());
             post
         };
-        // Cap the log: keep the newest posts.
         if store.posts.len() > SWARM_BOARD_MAX_POSTS {
             let overflow = store.posts.len() - SWARM_BOARD_MAX_POSTS;
             store.posts.drain(..overflow);
@@ -540,13 +393,6 @@ pub fn board_post(
     })
 }
 
-/// Read one page of posts in `seq` order: `topic` filters, `since_seq` is
-/// exclusive, `limit` bounds the page. Answers the posts and `latest_seq`.
-/// `latest_seq` is the board-wide high-water mark, not the last post of
-/// this page: when the page is full, continue from the last returned
-/// post's `seq` until the remaining pages are drained, then poll for new
-/// posts with `latest_seq` as the next `since_seq`.
-///
 /// # Errors
 ///
 /// Errors when the lock or the board file fails or the limit is out of
@@ -576,11 +422,6 @@ pub fn board_read(
     })
 }
 
-/// Each authoring session's contribution count (its posts plus its votes)
-/// in one board read: `rlm.collect` reads this once per call and
-/// attributes each child by its durable session id. `None` when the board
-/// file does not exist yet, and best-effort `None` on an unreadable board
-/// (telemetry never fails the collect).
 #[must_use]
 pub fn board_contribution_counts(board: &Path) -> Option<std::collections::HashMap<String, u64>> {
     if !board.exists() {
@@ -601,10 +442,6 @@ pub fn board_contribution_counts(board: &Path) -> Option<std::collections::HashM
     .ok()
 }
 
-/// Claim `key` atomically: acquire when free or expired, renew when the
-/// caller already owns it, otherwise answer `acquired: false` with the
-/// current owner's claim.
-///
 /// # Errors
 ///
 /// Errors when the lock or the board file fails, the key is empty, or the
@@ -642,9 +479,6 @@ pub fn board_claim(
     })
 }
 
-/// Release `key`, but only when the caller's session owns the live claim:
-/// another session's claim is never stolen or released.
-///
 /// # Errors
 ///
 /// Errors when the lock or the board file fails or the key is empty.
@@ -666,9 +500,6 @@ pub fn board_release(board: &Path, owner_session_id: &str, key: &str) -> anyhow:
     })
 }
 
-/// The live tally of one proposal: per-choice counts, the voter count, the
-/// quorum verdict, and the leader (a unique top choice; `tied` reports a
-/// split top).
 #[must_use]
 pub fn board_tally_snapshot(store: &BoardStore, proposal_id: &str, quorum: Option<usize>) -> Value {
     let votes = store.votes.get(proposal_id);
@@ -700,12 +531,6 @@ pub fn board_tally_snapshot(store: &BoardStore, proposal_id: &str, quorum: Optio
     })
 }
 
-/// Record or update this session's vote on a proposal and answer the vote
-/// with the live tally. The vote store stays bounded: at most
-/// [`SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL`] voters per proposal and at most
-/// [`SWARM_BOARD_MAX_PROPOSALS`] retained proposals (the least-recently-voted
-/// evicted first).
-///
 /// # Errors
 ///
 /// Errors when the lock or the board file fails, the proposal id or choice
@@ -727,8 +552,6 @@ pub fn board_vote(
     );
     update_board(board, |store, now| {
         if !store.votes.contains_key(proposal_id) {
-            // A new proposal: evict past the cap first, so the insert
-            // cannot push the store beyond it.
             store.evict_overflow_proposals();
         }
         let voters = store.votes.entry(proposal_id.to_string()).or_default();
@@ -751,8 +574,6 @@ pub fn board_vote(
     })
 }
 
-/// Answer one proposal's tally with an optional quorum.
-///
 /// # Errors
 ///
 /// Errors when the lock or the board file fails or the proposal id is
@@ -771,18 +592,6 @@ pub fn board_tally(
     })
 }
 
-// The host surface
-
-/// Register the `rlm.board.*` host requests over one session tree's board.
-/// `board` is the resolved shared path; when it is `None` (an unpersisted
-/// session) every request answers the instructive refusal instead of
-/// silently writing elsewhere. `resolve_author` supplies the acting
-/// session's identity per request, so a rename mid-session is recorded —
-/// but only the authoring requests (`post`, `claim`, `vote`) resolve it:
-/// `read`, `tally`, and `release` never use the display name (release
-/// binds the caller by `session_id` alone), so a polling reader never
-/// re-resolves the author at all. The synchronous file I/O runs on the
-/// blocking executor.
 pub fn register_board_host_handlers(
     board: Option<&Path>,
     session_id: &str,
@@ -833,16 +642,6 @@ pub fn register_board_host_handlers(
     }
 }
 
-/// One `rlm.board.*` request: payload validation (the Python side validates
-/// the same contract; the host re-checks what a foreign caller could send)
-/// and dispatch onto the board file. `author` is supplied only for the
-/// authoring requests (`post`, `claim`, `vote`); `release` binds the
-/// caller by `session_id` alone and the read-only requests use neither.
-///
-/// # Errors
-///
-/// Returns the instructive refusal when this session has no board (no
-/// durable session tree), and the payload/operation errors above.
 fn handle_board_host_request(
     request_type: &str,
     payload: &Value,
@@ -963,9 +762,6 @@ mod tests {
         path
     }
 
-    /// Posts append with monotonic seqs; a keyed post upserts in place with
-    /// a fresh seq at the tail, and a different topic's keyed post never
-    /// collides.
     #[test]
     fn post_appends_and_keyed_upserts_in_place() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1003,15 +799,12 @@ mod tests {
         assert_eq!(updated["post"]["message"], "the keyed status, revised");
         assert_eq!(updated["post"]["author_session_id"], "child-2");
 
-        // A since_seq poller observes the revision: seq 3 was consumed, the
-        // rewrite lands as 4.
         let polled = board_read(&board, Some("ops"), 3, 10).unwrap();
         assert_eq!(polled["posts"].as_array().unwrap().len(), 1);
         assert_eq!(polled["posts"][0]["seq"], 4);
         assert_eq!(polled["posts"][0]["message"], "the keyed status, revised");
         assert_eq!(polled["latest_seq"], 4);
 
-        // The revision moved to the tail: the log stays sorted by seq.
         let all = board_read(&board, None, 0, 10).unwrap();
         let seqs: Vec<u64> = all["posts"]
             .as_array()
@@ -1021,7 +814,6 @@ mod tests {
             .collect();
         assert_eq!(seqs, [1, 2, 4]);
 
-        // The same key in another topic is a different post.
         let other_topic = board_post(
             &board,
             &author("child-2"),
@@ -1035,8 +827,6 @@ mod tests {
         assert_eq!(other_topic["post"]["seq"], 5);
     }
 
-    /// An omitted `metadata` on a keyed upsert preserves the stored row's
-    /// metadata; a provided one overwrites it.
     #[test]
     fn keyed_upsert_preserves_metadata_when_omitted() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1050,7 +840,6 @@ mod tests {
             Some(json!({ "step": 1 })),
         )
         .unwrap();
-        // Omitted metadata: the stored metadata survives the update.
         let updated = board_post(
             &board,
             &author("root"),
@@ -1062,7 +851,6 @@ mod tests {
         .unwrap();
         assert_eq!(updated["updated"], true);
         assert_eq!(updated["post"]["metadata"], json!({ "step": 1 }));
-        // Provided metadata: the stored metadata is replaced.
         let replaced = board_post(
             &board,
             &author("root"),
@@ -1075,9 +863,6 @@ mod tests {
         assert_eq!(replaced["post"]["metadata"], json!({ "step": 2 }));
     }
 
-    /// The very first board request on a fresh root session — a read as
-    /// much as a write — succeeds even though the artifact directory does
-    /// not exist yet: the lock creates the parent before acquiring.
     #[test]
     fn first_request_on_a_fresh_root_creates_the_artifact_dir() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1107,9 +892,6 @@ mod tests {
         assert!(board.is_file(), "the board file was created");
     }
 
-    /// The board lock is an OS advisory lock on a sidecar file: a rival
-    /// open contends while the guard holds it, and the lock releases on
-    /// drop. There is no stale-lock reclamation to race a live holder.
     #[test]
     fn board_lock_is_an_os_advisory_lock_without_reclaim() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1121,8 +903,6 @@ mod tests {
                 lock_path.is_file(),
                 "the advisory-lock sidecar exists beside the board file"
             );
-            // A second open contends: the OS lock rides the guard's open
-            // file description, held until the guard drops.
             let rival = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1136,8 +916,6 @@ mod tests {
                 "a live holder is never reclaimable: the rival must contend"
             );
         }
-        // Released on drop: a fresh acquisition succeeds, and a rival
-        // open no longer contends once that acquisition drops too.
         drop(lock_board(&board).unwrap());
         let rival = std::fs::OpenOptions::new()
             .read(true)
@@ -1147,7 +925,6 @@ mod tests {
         crate::platform::try_lock_exclusive(&rival).unwrap();
     }
 
-    /// The post cap keeps the newest posts and `latest_seq` keeps counting.
     #[test]
     fn post_cap_keeps_the_newest_posts() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1163,7 +940,6 @@ mod tests {
             )
             .unwrap();
         }
-        // The read page is limit-bounded; the cap itself is the store's.
         let read = board_read(&board, None, 0, SWARM_BOARD_READ_LIMIT_MAX).unwrap();
         assert_eq!(
             read["posts"].as_array().unwrap().len(),
@@ -1184,8 +960,6 @@ mod tests {
         );
     }
 
-    /// Read filters by topic, honors the exclusive `since_seq` cursor, and
-    /// bounds the page.
     #[test]
     fn read_filters_topic_since_seq_and_limit() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1227,14 +1001,10 @@ mod tests {
         assert!(board_read(&board, None, 0, SWARM_BOARD_READ_LIMIT_MAX + 1).is_err());
     }
 
-    /// The contribution count folds each session's posts and votes in one
-    /// read, and a tree without a board file answers `None`.
     #[test]
     fn contribution_counts_fold_posts_and_votes_per_session() {
         let dir = tempfile::TempDir::new().unwrap();
         let board = board_file(dir.path());
-        // worker-1 posts once, worker-2 posts once and votes twice, and
-        // the board_file helper's seed post belongs to root.
         board_post(&board, &author("worker-1"), "ops", "mine", None, None).unwrap();
         board_post(&board, &author("worker-2"), "ops", "theirs", None, None).unwrap();
         board_vote(&board, &author("worker-2"), "p1", "yes", "").unwrap();
@@ -1247,12 +1017,10 @@ mod tests {
         assert_eq!(counts.get("root"), Some(&2));
         assert_eq!(counts.get("ghost"), None);
 
-        // A re-vote replaces in place, so it never double counts.
         board_vote(&board, &author("worker-2"), "p1", "no", "").unwrap();
         let counts = board_contribution_counts(&board).unwrap();
         assert_eq!(counts.get("worker-2"), Some(&3));
 
-        // No board file yet: the count is absent, not empty.
         let fresh = tempfile::TempDir::new().unwrap();
         assert_eq!(
             board_contribution_counts(&fresh.path().join(SWARM_BOARD_FILE_NAME)),
@@ -1260,8 +1028,6 @@ mod tests {
         );
     }
 
-    /// A claim is exclusive per key: the owner renews, a rival is refused
-    /// with the owner's claim, and only the owner releases.
     #[test]
     fn claim_is_exclusive_renewable_and_owner_released() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1279,7 +1045,6 @@ mod tests {
         assert_eq!(rival["acquired"], false);
         assert_eq!(rival["claim"]["owner_session_id"], "root");
 
-        // A rival cannot release the owner's claim.
         let stolen = board_release(&board, "child-1", "lane-1").unwrap();
         assert_eq!(stolen["released"], false);
         let still_held = board_claim(&board, &author("child-1"), "lane-1", 60_000, "").unwrap();
@@ -1290,20 +1055,16 @@ mod tests {
         let taken = board_claim(&board, &author("child-1"), "lane-1", 60_000, "now mine").unwrap();
         assert_eq!(taken["acquired"], true);
 
-        // Releasing an absent or unknown key is a clean false.
         assert_eq!(
             board_release(&board, "root", "missing").unwrap()["released"],
             false
         );
     }
 
-    /// An expired lease is free for a new owner without any release.
     #[test]
     fn expired_claim_lease_is_taken_over() {
         let dir = tempfile::TempDir::new().unwrap();
         let board = board_file(dir.path());
-        // A lease already in the past expires at the next mutation's clock
-        // read: write it through the store directly.
         update_board(&board, |store, _| {
             store.claims.insert(
                 "lane-1".to_string(),
@@ -1323,15 +1084,12 @@ mod tests {
             board_claim(&board, &author("child-1"), "lane-1", 60_000, "revived").unwrap();
         assert_eq!(takeover["acquired"], true);
         assert_eq!(takeover["claim"]["owner_session_id"], "child-1");
-        // The dead lease is gone: the old owner cannot release the new one.
         assert_eq!(
             board_release(&board, "root", "lane-1").unwrap()["released"],
             false
         );
     }
 
-    /// Votes are one per session per proposal (idempotent update), and the
-    /// tally reports counts, quorum, leader, and ties.
     #[test]
     fn vote_is_idempotent_and_tally_reports_quorum_leader_and_ties() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1339,7 +1097,6 @@ mod tests {
 
         board_vote(&board, &author("root"), "p-1", "red", "cheap").unwrap();
         board_vote(&board, &author("child-1"), "p-1", "blue", "safe").unwrap();
-        // child-1 changes its mind: the update replaces the vote.
         let changed =
             board_vote(&board, &author("child-1"), "p-1", "red", "actually cheap").unwrap();
         assert_eq!(changed["vote"]["choice"], "red");
@@ -1371,9 +1128,6 @@ mod tests {
         assert_eq!(empty["votes"].as_array().unwrap().len(), 0);
     }
 
-    /// The vote store stays bounded: a proposal at its voter cap refuses a
-    /// new voter with an explicit error, while an existing voter's re-vote
-    /// still updates in place.
     #[test]
     fn vote_voter_cap_refuses_new_voters_and_keeps_re_votes() {
         let dir = tempfile::tempdir().unwrap();
@@ -1395,13 +1149,11 @@ mod tests {
         store.votes.insert("p".to_string(), full);
         std::fs::write(&board, serde_json::to_string(&store).unwrap()).unwrap();
 
-        // A new voter past the cap is refused, never silently recorded.
         let error = board_vote(&board, &author("newcomer"), "p", "no", "")
             .unwrap_err()
             .to_string();
         assert!(error.contains("voter cap"), "{error}");
 
-        // An existing voter's re-vote still updates in place.
         let re_vote = board_vote(&board, &author("voter-0"), "p", "no", "").unwrap();
         assert_eq!(re_vote["vote"]["choice"], "no");
         let tally = board_tally(&board, "p", None).unwrap();
@@ -1411,9 +1163,6 @@ mod tests {
         );
     }
 
-    /// A new proposal past the proposal cap evicts the least-recently-voted
-    /// proposal, and an evicted proposal simply tallies zero (a later vote
-    /// recreates it).
     #[test]
     fn new_proposals_evict_the_least_recently_voted_past_the_cap() {
         let dir = tempfile::tempdir().unwrap();
@@ -1437,7 +1186,6 @@ mod tests {
         }
         std::fs::write(&board, serde_json::to_string(&store).unwrap()).unwrap();
 
-        // proposal-0 is the least recently voted: the new proposal evicts it.
         let voted = board_vote(&board, &author("voter"), "fresh", "yes", "").unwrap();
         assert_eq!(voted["tally"]["counts"], json!({ "yes": 1 }));
         let on_disk: BoardStore =
@@ -1453,7 +1201,6 @@ mod tests {
             "recent ones stayed"
         );
 
-        // The evicted proposal tallies zero; a later vote recreates it.
         let tally = board_tally(&board, "proposal-0", None).unwrap();
         assert_eq!(tally["total_voters"], 0);
         board_vote(&board, &author("voter"), "proposal-0", "no", "").unwrap();
@@ -1461,9 +1208,6 @@ mod tests {
         assert_eq!(tally["counts"], json!({ "no": 1 }));
     }
 
-    /// A bare Windows drive prefix is not a root: `..` after it stays
-    /// drive-relative instead of being dropped (a drive root like `C:\`
-    /// still drops it — `..` at a real root is the root itself).
     #[cfg(windows)]
     #[test]
     fn normalize_path_keeps_parent_dirs_after_a_bare_drive_prefix() {
@@ -1472,10 +1216,6 @@ mod tests {
         assert_eq!(normalize_path(Path::new("C:/a/../..")), Path::new("C:/"));
     }
 
-    /// N concurrent contenders on one key: exactly one winner, every loser
-    /// sees the winner's claim, and the board file stays parseable. The
-    /// handles are collected before any join, and a barrier starts every
-    /// contender together, so the workers truly contend for the lock.
     #[test]
     fn concurrent_claims_have_exactly_one_winner() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1518,17 +1258,12 @@ mod tests {
                 );
             }
         }
-        // The store on disk is consistent JSON with the one claim.
         let store: BoardStore =
             serde_json::from_str(&std::fs::read_to_string(&board).unwrap()).unwrap();
         assert_eq!(store.claims.len(), 1);
         assert_eq!(store.claims["race-key"].owner_session_id, winner_id);
     }
 
-    /// Concurrent posts from many processes never lose an update: every
-    /// post lands with its own seq. The handles are collected before any
-    /// join, and a barrier starts every writer together, so the workers
-    /// truly contend for the lock.
     #[test]
     fn concurrent_posts_never_lose_an_update() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1573,10 +1308,6 @@ mod tests {
         assert_eq!(seqs, sorted, "the page is in seq order");
     }
 
-    /// The tree-root resolution: a root, its child, and its grandchild all
-    /// resolve the same board file (the daemon layout: children live under
-    /// `session-artifacts/<parent id>/<child id>/`, grandchildren under the
-    /// child's own id).
     #[test]
     fn root_child_and_grandchild_resolve_the_same_board() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1584,15 +1315,12 @@ mod tests {
         let sessions = agent.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
 
-        // The root session's durable file.
         let mut root_manager =
             crate::session::manager::SessionManager::persisted(dir.path(), &sessions);
         root_manager.new_session(&crate::session::manager::NewSessionOptions::default());
         root_manager.flush_now().unwrap();
         let root_file = root_manager.get_session_file().unwrap();
 
-        // The child: its dir under the root's artifacts tree, its header
-        // carrying the parent edge and depth 1.
         let root_id = root_manager.get_session_id();
         let child_dir = agent.join("session-artifacts").join(root_id).join("sub-1");
         let mut child_manager =
@@ -1605,8 +1333,6 @@ mod tests {
         child_manager.flush_now().unwrap();
         let child_file = child_manager.get_session_file().unwrap();
 
-        // The grandchild: keyed by the CHILD's session id (the daemon's
-        // `rlm_child_session_dir` rule), parent edge to the child, depth 2.
         let child_id = child_manager.get_session_id();
         let grandchild_dir = agent.join("session-artifacts").join(child_id).join("sub-2");
         let mut grandchild_manager =
@@ -1630,12 +1356,9 @@ mod tests {
             Some(expected),
             "the grandchild walks the child's parent edge to the root"
         );
-        // An unpersisted session has no board.
         assert_eq!(swarm_board_path(None), None);
     }
 
-    /// A depth-0 fork keeps its own board: the fork's `parentSession` points
-    /// at its source, but a depth-0 header never walks up.
     #[test]
     fn forked_depth_zero_session_keeps_its_own_board() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1674,8 +1397,6 @@ mod tests {
         );
     }
 
-    /// The parent walk is unbounded: a valid tree deeper than any fixed hop
-    /// count resolves its true root, and a malformed cycle terminates.
     #[test]
     fn deep_chains_resolve_the_true_root_and_cycles_terminate() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1683,9 +1404,6 @@ mod tests {
         let sessions = agent.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
 
-        // A chain of 100 sessions, each parented at the previous one. The
-        // chain's root lives in the top-level sessions dir (the artifact
-        // dir the board resolves for it), each link in its own dir.
         let mut file = None;
         let mut root_file = None;
         let mut root_id = None;
@@ -1725,8 +1443,6 @@ mod tests {
             "the deep leaf resolves the chain's true root"
         );
 
-        // A malformed cycle (a session parented at itself) terminates
-        // instead of looping.
         let cycle_dir = agent.join("session-artifacts").join("cycle");
         let cycle_file = cycle_dir.join("cycle-self.jsonl");
         let mut cycle = crate::session::manager::SessionManager::persisted(dir.path(), &cycle_dir);
@@ -1736,14 +1452,9 @@ mod tests {
             rlm_depth: Some(1),
         });
         cycle.flush_now().unwrap();
-        // The walk terminates (no hang) and still answers a path.
         assert!(swarm_board_path(Some(&cycle_file)).is_some());
     }
 
-    /// The fallback (in-memory) header applies only to the starting
-    /// file: once any file's own header reads, it is dropped, so an
-    /// unreadable LATER ancestor breaks the walk where it stands instead
-    /// of rewinding it onto a stale parent link.
     #[test]
     fn fallback_header_never_rewinds_the_walk() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1751,8 +1462,6 @@ mod tests {
         let sessions = agent.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
 
-        // root -> child -> grandchild, all flushed; then the ROOT's file
-        // disappears (an unreadable ancestor two hops up).
         let mut root = crate::session::manager::SessionManager::persisted(dir.path(), &sessions);
         root.new_session(&crate::session::manager::NewSessionOptions::default());
         root.flush_now().unwrap();
@@ -1784,9 +1493,6 @@ mod tests {
 
         std::fs::remove_file(root_file).unwrap();
 
-        // The walk breaks at the (deleted) root, not the child: the stale
-        // in-memory header never re-points the walk at the grandchild's
-        // own parent link.
         assert_eq!(
             swarm_board_path_with_header(grandchild_file, grandchild_header),
             Some(
@@ -1799,8 +1505,6 @@ mod tests {
         );
     }
 
-    /// Consecutive `..` components stack (the second never cancels the
-    /// first), `.` drops, and a `..` at the filesystem root is the root.
     #[test]
     fn normalize_path_stacks_consecutive_parent_dirs() {
         assert_eq!(normalize_path(Path::new("../..")), Path::new("../.."));
@@ -1812,9 +1516,6 @@ mod tests {
         assert_eq!(normalize_path(Path::new("a/./b/../c")), Path::new("a/c"));
     }
 
-    /// A relative `parentSession` link resolves against the child's own
-    /// directory, not the process working directory, so the child still
-    /// resolves the root's board.
     #[test]
     fn relative_parent_links_resolve_against_the_session_directory() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1828,9 +1529,6 @@ mod tests {
 
         let child_dir = agent.join("session-artifacts").join(&root_id).join("sub");
         let mut child = crate::session::manager::SessionManager::persisted(dir.path(), &child_dir);
-        // A RELATIVE parent link: correct only from the child's directory
-        // (child dir -> root id -> session-artifacts -> agent, then into
-        // sessions/<root id>.jsonl).
         let relative = format!("../../../sessions/{root_id}.jsonl");
         child.new_session(&crate::session::manager::NewSessionOptions {
             parent_session: Some(relative),
@@ -1850,8 +1548,6 @@ mod tests {
         );
     }
 
-    /// The host surface: registration, payload validation, the authoring
-    /// identity, and the no-board refusal.
     #[tokio::test]
     async fn host_requests_validate_and_record_the_session_identity() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1922,8 +1618,6 @@ mod tests {
         .unwrap();
         assert_eq!(tallied["quorum_met"], true);
 
-        // Validation: the shapes the Python side already rejects fail on
-        // the host too (a foreign caller cannot bypass them).
         let error = call("rlm.board.post", json!({ "topic": " ", "message": "x" }))
             .await
             .unwrap_err();
@@ -1937,7 +1631,6 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("limit"));
 
-        // No board (an unpersisted session): the instructive refusal.
         let mut refusal = HostRequestHandlers::default();
         let ephemeral = BoardAuthor {
             name: None,
@@ -1955,9 +1648,6 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("no durable session file"));
 
-        // Only the authoring requests resolved the author: the reads,
-        // tallies, and releases above never did (a polling reader never
-        // re-resolves the session name).
         assert_eq!(
             resolutions.load(std::sync::atomic::Ordering::SeqCst),
             5,

@@ -1,7 +1,4 @@
-// The exact-float `assert_eq!`s assert parsed fixture values (byte-identity
-// of JSON-written prices); an epsilon compare would weaken the assertion.
 #![allow(clippy::float_cmp)]
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -10,10 +7,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifiers for the live catalog wiring: the credentialed refresh lands the account's private
-//! `internal/*` models, the catalog-repo (layer A) entries, and live pricing; without credentials
-//! the compiled fallback serves unchanged. Everything runs against a scripted loopback server.
 
 mod common;
 
@@ -28,15 +21,8 @@ use pa_core::models::{
 use pa_models::ModelCatalog;
 use serde_json::{json, Value};
 
-/// A catalog-repo entry the compiled fallback provably lacks (asserted as
-/// a premise). Rides the compiled openai transport tuple — the pinning
-/// invariant keeps fetched entries to compiled transports.
 const LAYER_A_PROBE_ID: &str = "gpt-5.7-probe";
 
-/// The hermetic auth storage: one Prime Inference key+team, with no ambient environment credential
-/// source (an env `PRIME_API_KEY` would otherwise win over the stored credential). Write the file
-/// auth.json the supervisor's credential read uses: one Prime Inference key+team (the warm-up and
-/// the polled registry resolve through the same file auth).
 fn write_prime_auth(agent_dir: &Path, api_key: &str, team_id: &str) {
     std::fs::write(
         agent_dir.join("auth.json"),
@@ -52,8 +38,6 @@ fn write_prime_auth(agent_dir: &Path, api_key: &str, team_id: &str) {
     .unwrap();
 }
 
-/// The registry the supervisor's startup path would serve: file auth +
-/// `models.json` (the same construction every daemon registry uses).
 fn file_registry(agent_dir: &Path) -> ModelRegistry {
     let auth = AuthStorage::create(agent_dir);
     ModelRegistry::create(auth, agent_dir.join("models.json"))
@@ -77,8 +61,6 @@ fn prime_auth(api_key: &str, team_id: &str) -> AuthStorage {
     )
 }
 
-/// Install a catalog whose both fetch layers point at the mock server and
-/// whose bundled-asset dir is empty (the compiled fallback is the base).
 fn install_mock_catalog(agent_dir: &Path, bundled_dir: &Path, server: &common::MockServer) {
     let catalog = ModelCatalog::with_urls(
         Some(agent_dir.join("models")),
@@ -89,8 +71,6 @@ fn install_mock_catalog(agent_dir: &Path, bundled_dir: &Path, server: &common::M
     install_catalog(&agent_dir.join("models.json"), Arc::new(catalog));
 }
 
-/// A layer-A (provider catalog) entry riding a compiled transport tuple
-/// (the pinning invariant keeps fetched entries to compiled transports).
 fn layer_a_entry(id: &str, input: f64) -> Value {
     let compiled = pa_models::transports::compiled_models();
     assert!(
@@ -111,9 +91,6 @@ fn layer_a_entry(id: &str, input: f64) -> Value {
     })
 }
 
-/// The Prime Inference `/models` payload: every compiled entry repriced
-/// (`repriced_id` carries the marker price), a live-only public entry,
-/// and the private `internal/glm-5.3-fast` the compiled fallback lacks.
 fn pi_payload(repriced_id: &str, repriced_input: f64) -> String {
     let compiled = pa_models::transports::prime_inference_offline_entries();
     let mut data: Vec<Value> = compiled
@@ -158,15 +135,12 @@ fn pi_payload(repriced_id: &str, repriced_input: f64) -> String {
     json!({ "data": data }).to_string()
 }
 
-/// The credentialed fetches carry the Bearer + team headers (the
-/// $0-pricing bug: production fetched without them).
 #[tokio::test]
 async fn refresh_lands_live_pricing_private_models_and_layer_a_entries() {
     let agent_dir = tempfile::tempdir().unwrap();
     let bundled_dir = tempfile::tempdir().unwrap();
     let pi = pi_payload("z-ai/glm-5.3", 7.0);
     let server = common::MockServer::start(vec![
-        // Layer A (unauthenticated provider catalog).
         common::ok_json(
             &json!({ "schemaVersion": 1, "models": [
                 layer_a_entry(LAYER_A_PROBE_ID, 1.25),
@@ -247,7 +221,6 @@ async fn startup_refresh_warms_the_process_shared_catalog() {
     .await;
     install_mock_catalog(agent_dir.path(), bundled_dir.path(), &server);
 
-    // Fire-and-forget: poll the served catalog until it settles.
     let _ = startup_refresh(agent_dir.path());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
@@ -336,10 +309,6 @@ async fn layer_a_fetch_adds_entries_the_compiled_fallback_lacks() {
         .any(|model| model.provider == "prime-inference" && model.id == "z-ai/glm-5.3"));
 }
 
-/// The picker regression — the fetched catalog-repo entry shows in the picker's available list once
-/// its provider's auth is configured in models.json; without the provider auth the entry stays in
-/// the full catalog but is gated out of the picker (the production openai-codex picker gap was
-/// missing auth, not missing wiring).
 #[tokio::test]
 async fn the_picker_available_list_shows_a_fetched_entry_once_its_provider_auth_is_configured() {
     async fn refreshed_registry_with_openai_auth(
@@ -389,7 +358,6 @@ async fn the_picker_available_list_shows_a_fetched_entry_once_its_provider_auth_
         .find(|model| model.provider == "openai" && model.id == LAYER_A_PROBE_ID)
         .expect("the fetched entry lists in the picker once auth is configured");
     assert!((probe.cost.input.as_f64() - 1.25).abs() < 1e-9);
-    // The rlm search surface (find_models) shares the availability gate.
     assert!(registry
         .get_rlm_searchable_models()
         .iter()
@@ -406,10 +374,6 @@ async fn the_picker_available_list_shows_a_fetched_entry_once_its_provider_auth_
         .any(|model| model.id == LAYER_A_PROBE_ID));
 }
 
-/// A saved private model missing from the cold registry (no disk caches yet) restores through the
-/// readiness window while the catalog fetch is still in flight (TS
-/// `findSessionModelWithReadinessWait`: the session boot gives the daemon restart's fetch a bounded
-/// window before the lookup is allowed to fail).
 #[tokio::test]
 async fn session_model_restore_waits_out_a_slow_catalog_fetch() {
     let agent_dir = tempfile::tempdir().unwrap();
@@ -493,8 +457,6 @@ async fn session_model_restore_fast_path_never_fetches() {
     registry.refresh_available_models().await;
     let requests_after_warmup = server.recorded_requests().len();
 
-    // A zero readiness window: any refresh would fail instantly (the queue
-    // drained) — only the sync fast path can answer.
     let restored = find_session_model_with_readiness_wait(
         &mut registry,
         "prime-inference",
@@ -590,7 +552,6 @@ async fn force_refresh_catalog_bypasses_ttl_and_updates_registry() {
         .iter()
         .any(|m| m.id == "z-ai/glm-5.4"));
 
-    // Force-refresh bypasses both the 1-hour catalog TTL and the 5-minute private auth TTL.
     let report = registry.force_refresh_catalog().await;
     assert!(report.is_ok(), "force refresh must succeed: {report:?}");
     assert!(registry
@@ -610,7 +571,6 @@ async fn force_refresh_catalog_bypasses_ttl_and_updates_registry() {
         .iter()
         .any(|m| m.id == "z-ai/glm-5.4"));
 
-    // Offline failure keeps last-good models and surfaces a non-fatal warning.
     let offline_report = registry.force_refresh_catalog().await;
     assert!(!offline_report.is_ok());
     assert!(offline_report.warning_note().is_some());

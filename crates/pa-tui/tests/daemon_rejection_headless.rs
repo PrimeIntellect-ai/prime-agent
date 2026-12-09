@@ -1,7 +1,3 @@
-//! Headless e2e for daemon request rejections: a mock supervisor answers
-//! `success: false` for chosen commands, and the TUI must render the TS
-//! `showError` row and keep running — a daemon refusal never exits the
-//! client; only transport failures stay fatal (TS `handleFollowUp`).
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -19,41 +15,25 @@ use serde_json::{json, Value};
 
 use support::{attach_response, write_json, write_session_event};
 
-/// The real worker admission refusal (`QUEUED_INPUT_SUSPENDED`), the stand-in for every daemon-side
-/// "alive but refusing THIS request".
 const SUSPENDED_ADMISSION: &str =
     "Cannot admit a session action while queued session input is suspended.";
 
-/// How long the first turn stays open so the rejected follow-up is provably mid-turn.
 const HOLD_TURN_OPEN_MS: u64 = 700;
 
 struct MockSupervisor {
     listener: UnixListener,
     prompt_requests: Arc<Mutex<Vec<Value>>>,
-    /// Every recorded `create` request (the update-restart retry count reads its length).
     create_requests: Arc<Mutex<Vec<Value>>>,
-    /// Reject the prompt at this 0-based dispatch index with [`SUSPENDED_ADMISSION`] instead of
-    /// streaming a turn.
     reject_prompt_index: Option<usize>,
     hold_turn_ms: u64,
-    /// Drop the connection when the next prompt arrives (the dead-daemon transport case).
     close_on_prompt: bool,
-    /// Rebind to s2 before closing, so the pending prompt outcome outlives its active id.
     rebind_before_close: bool,
-    /// Reject the `create` command with this message (the saved-session open refusal: "session
-    /// worker create failed: Session is already active in <id>: <file>").
     reject_create: Option<String>,
-    /// Per-create answers, one popped per create; an empty queue falls through to `reject_create`
-    /// (then accept).
     create_answers: Vec<CreateAnswer>,
 }
 
-/// One scripted create answer: `None` accepts, `Some((message, error_info))` refuses with the
-/// message and the typed info.
 type CreateAnswer = Option<(String, Option<Value>)>;
 
-/// The shared answers for the scripted create-answer queue and refusal knobs. The update-restart
-/// wait retries its open over a SECOND connection while the first still holds.
 struct SharedAnswers {
     prompt_requests: Arc<Mutex<Vec<Value>>>,
     create_requests: Arc<Mutex<Vec<Value>>>,
@@ -61,7 +41,6 @@ struct SharedAnswers {
     reject_prompt_index: Option<usize>,
     hold_turn_ms: u64,
     close_on_prompt: bool,
-    /// Rebind to s2 before closing, so the pending prompt outcome outlives its active id.
     rebind_before_close: bool,
     reject_create: Option<String>,
 }
@@ -81,8 +60,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve client connections until the accept window goes quiet (bounded); every accepted
-    /// connection serves on its own thread over the same shared answers.
     fn serve(mut self) {
         self.listener
             .set_nonblocking(true)
@@ -123,7 +100,6 @@ impl MockSupervisor {
     }
 }
 
-/// One client connection's read loop, over the shared answers.
 impl SharedAnswers {
     #[expect(
         clippy::too_many_lines,
@@ -166,8 +142,6 @@ impl SharedAnswers {
                         let mut requests = self.create_requests.lock().unwrap();
                         requests.push(command.clone());
                     }
-                    // The scripted answer queue first: the head entry serves this create, then pops
-                    // for the next; exhausted falls through.
                     let queued = {
                         let mut answers = self.create_answers.lock().unwrap();
                         if answers.is_empty() {
@@ -257,8 +231,6 @@ impl SharedAnswers {
                     if self.rebind_before_close
                         && !self.prompt_requests.lock().unwrap().is_empty() =>
                 {
-                    // attach_session has adopted s2 before detaching s1. Resolve the pending
-                    // prompt only now, after the mounted id has observably changed.
                     break;
                 }
                 "prompt" => {
@@ -279,8 +251,6 @@ impl SharedAnswers {
                         continue;
                     }
                     if self.close_on_prompt {
-                        // The dead-daemon case: dropping both halves fails the in-flight request
-                        // with the transport error.
                         break;
                     }
                     if Some(index) == self.reject_prompt_index {
@@ -305,7 +275,6 @@ impl SharedAnswers {
                             "success": true,
                         }),
                     );
-                    // The client streams the message until the delayed `turn_end` settles it.
                     let question = command
                         .get("message")
                         .and_then(Value::as_str)
@@ -402,7 +371,6 @@ impl SharedAnswers {
     }
 }
 
-/// One alt+enter key event (the follow-up key, TS `app.message.followUp`).
 fn alt_enter() -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)
 }
@@ -420,7 +388,6 @@ struct RunOutcome {
     agents_view_notice: Option<String>,
 }
 
-/// Run the headless plan against a configured mock supervisor.
 fn run_plan_with(
     steps: Vec<HeadlessStep>,
     configure: impl FnOnce(&mut MockSupervisor),
@@ -436,8 +403,6 @@ fn run_plan_with_selection(
     run_plan(steps, selection, false, configure)
 }
 
-/// The agents-view open route (TS `openAgentsViewSession`, TS #2391): the same harness through
-/// `run_interactive_agents_view_open`.
 fn run_agents_view_plan_with_selection(
     steps: Vec<HeadlessStep>,
     selection: SessionSelection,
@@ -505,7 +470,6 @@ fn run_plan(
     })
 }
 
-/// An empty follow-up submission is TS `handleFollowUp`'s silent no-op.
 #[test]
 fn empty_follow_up_is_a_silent_noop_and_the_client_stays_alive() {
     let steps = vec![
@@ -524,7 +488,6 @@ fn empty_follow_up_is_a_silent_noop_and_the_client_stays_alive() {
         !all.contains("\u{26a0} Error"),
         "the silent no-op renders no error row:\n{all}"
     );
-    // The no-op consumed nothing: the next submit is dispatch 0 (the client kept running).
     assert_eq!(run.prompt_requests.len(), 1, "one prompt dispatched");
     assert_eq!(
         run.prompt_requests[0]
@@ -555,7 +518,6 @@ fn rejected_mid_turn_submission_renders_the_error_row_and_keeps_running() {
     .expect("interactive run stays mounted through the refusal");
     let all = run.frames.join("\n");
     assert_eq!(run.prompt_requests.len(), 2, "both prompts dispatched");
-    // The `showError` row wraps at the render width, so compare the whitespace-flattened frames.
     let flat = all.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains(&format!(
@@ -573,9 +535,6 @@ fn rejected_mid_turn_submission_renders_the_error_row_and_keeps_running() {
     );
 }
 
-/// Handled, not fatal (operator directive: the user never loses their TUI to a daemon hiccup);
-/// the loss is surfaced twice, and the close-after-send draft stays consumed so the natural
-/// resubmit never runs the prompt twice.
 #[test]
 fn dead_connection_on_prompt_keeps_the_draft_consumed_and_arms_the_reconnect() {
     let steps = vec![
@@ -617,9 +576,6 @@ fn dead_connection_on_prompt_keeps_the_draft_consumed_and_arms_the_reconnect() {
     );
 }
 
-/// TS `onSubmit` passes its captured `streamingBehavior` to the fallthrough prompt, so alt+enter
-/// on unknown slash text parks on the follow-up lane, not the steering lane.
-/// A queued prompt remains consumed even if a session-binding event wins the outcome race.
 #[test]
 fn close_after_rebind_keeps_the_outlived_prompt_consumed() {
     let steps = vec![
@@ -684,8 +640,6 @@ fn slash_fallthrough_follow_up_keeps_the_follow_up_lane() {
     );
 }
 
-/// A refused saved-session create ("Session is already active in <id>", another instance
-/// holding the file; Kevin's second reproducer) must not exit the client.
 #[test]
 fn refused_saved_session_create_falls_back_to_the_agents_view() {
     let run = run_plan_with(vec![HeadlessStep::WaitMs(100)], |supervisor| {
@@ -712,7 +666,6 @@ fn refused_saved_session_create_falls_back_to_the_agents_view() {
     );
 }
 
-/// The TS-identical first line plus the holder guidance, never the bare lease text.
 #[test]
 fn refused_saved_session_create_names_the_holder_and_next_steps() {
     let run = run_plan_with_selection(
@@ -731,8 +684,6 @@ fn refused_saved_session_create_names_the_holder_and_next_steps() {
         "the refused create falls back to the agents view, not exit"
     );
     let notice = run.agents_view_notice.as_deref().unwrap_or_default();
-    // The refusal carries the decorated SINGLE-LINE text: the agents-view status strip would hide a
-    // multiline notice behind its first paragraph.
     assert!(
         notice
             .matches("the daemon rejected the create request:")
@@ -766,13 +717,10 @@ fn refused_saved_session_create_names_the_holder_and_next_steps() {
     );
 }
 
-/// TS #2391: a create rejected in the preparing-restart window is retried, never a bare failure.
 #[test]
 fn an_agents_view_open_waits_through_the_update_restart_window() {
     let run = run_agents_view_plan_with_selection(
         vec![
-            // The wait's retry cadence is 500ms: let the retry land before the agents-back key (the
-            // default `left` on an empty editor) exits.
             HeadlessStep::WaitMs(1500),
             HeadlessStep::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
         ],
@@ -796,8 +744,6 @@ fn an_agents_view_open_waits_through_the_update_restart_window() {
         ),
         "the session shows the wait row: {frames}"
     );
-    // The agents-back handoff carries the notice for the view's status line (TS
-    // `persistentState.statusMessage`).
     assert!(run.return_to_agents_view);
     assert_eq!(
         run.agents_view_notice.as_deref(),
@@ -807,7 +753,6 @@ fn an_agents_view_open_waits_through_the_update_restart_window() {
     );
 }
 
-/// TS #2391: the permanent refusal surfaces itself — no third attempt through the window.
 #[test]
 fn a_permanent_create_failure_after_the_window_surfaces_unmasked() {
     let run = run_agents_view_plan_with_selection(

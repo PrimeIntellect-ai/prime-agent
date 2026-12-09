@@ -1,31 +1,16 @@
-//! Client-owned prompt stash store: the per-session editor-draft stash one TUI process shares
-//! across its chat views. A draft left on a session switch belongs to the session it was typed in —
-//! the store keeps it keyed by the session's stable id, and a chat that reopens the session puts it
-//! back, queuing a new head in front of an unrestored draft so a chain of switches never drops an
-//! older draft.
-
 use std::collections::HashMap;
 
 use crate::editor::EditorPasteSnapshot;
 use crate::image_load::LoadedImage;
 
-/// One stashed editor draft: the marker text plus the collapsed-paste and image registries its
-/// markers reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptStash {
     pub text: String,
-    /// The collapsed pastes the text's markers reference: without it a restored
-    /// draft's paste markers would stay literal instead of expanding on submit.
     pub paste_snapshot: Option<EditorPasteSnapshot>,
-    /// The referenced images, in marker order, keyed by marker id.
     pub images: Vec<(u64, LoadedImage)>,
-    /// The auto-stash of a session switch: restored into the editor the next
-    /// time the session's chat opens.
     pub restore_on_open: bool,
 }
 
-/// One session's stash state: the head draft plus the drafts queued behind it. Only the head
-/// restores on open; a restore pops it and promotes the queue's next draft to the head.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PromptStashState {
     pub stash: Option<PromptStash>,
@@ -33,13 +18,10 @@ pub(crate) struct PromptStashState {
 }
 
 impl PromptStashState {
-    /// Whether the state holds no draft at all (the release condition).
     pub(crate) fn is_empty(&self) -> bool {
         self.stash.is_none() && self.queued_stashes.is_empty()
     }
 
-    /// Stash `draft` as the session's head: an existing unrestored head (and
-    /// its queue) lines up behind it, keeping its own restore semantics.
     pub fn stash_draft_head(&mut self, draft: PromptStash) {
         let mut ordered = Vec::with_capacity(self.queued_stashes.len() + 1);
         if let Some(existing) = self.stash.take() {
@@ -50,12 +32,6 @@ impl PromptStashState {
         self.queued_stashes = ordered;
     }
 
-    /// Take the head draft whatever its restore semantics, promoting the
-    /// next queued draft to the head (TS `restorePromptStashIfEditorEmpty`
-    /// with the default `stash` argument — the manual `app.prompt.stash`
-    /// arm and the post-submit restore: the key or an admitted submit
-    /// returns whatever draft the session holds, manual or auto). The
-    /// caller owns the editor-empty condition.
     pub fn take_head(&mut self) -> Option<PromptStash> {
         let head = self.stash.take();
         self.stash = if self.queued_stashes.is_empty() {
@@ -66,9 +42,6 @@ impl PromptStashState {
         head
     }
 
-    /// Take the head draft when it is a restore-on-open auto-stash (a manual stash never lands on
-    /// an open or a switch — only its own key restores it), promoting the next queued draft. The
-    /// caller owns the editor-empty condition.
     pub fn take_head_restore_on_open(&mut self) -> Option<PromptStash> {
         if !self
             .stash
@@ -81,22 +54,16 @@ impl PromptStashState {
     }
 }
 
-/// The per-process store: each chat binds the state of the session it renders; a binding that ends
-/// up empty releases with it. Entry identity is the map slot, so a release can only drop the state
-/// the binding created.
 #[derive(Debug, Default)]
 pub struct PromptStashStore {
     states: HashMap<String, PromptStashState>,
 }
 
 impl PromptStashStore {
-    /// The state of `session_id`, created empty on first touch.
     pub(crate) fn for_session(&mut self, session_id: &str) -> &mut PromptStashState {
         self.states.entry(session_id.to_string()).or_default()
     }
 
-    /// Release `session_id` when its state is empty; a session holding drafts
-    /// keeps them for the next view that binds it.
     pub(crate) fn release(&mut self, session_id: &str) {
         if self
             .states
@@ -107,13 +74,11 @@ impl PromptStashStore {
         }
     }
 
-    /// How many sessions hold stash state (verifier surface).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.states.len()
     }
 
-    /// Whether no session holds stash state (verifier surface).
     #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -192,8 +157,6 @@ mod tests {
 
     #[test]
     fn take_head_restores_a_manual_stash_and_promotes_the_queue() {
-        // The manual arm (`app.prompt.stash`): the head returns whatever its restore semantics — a
-        // manual stash restores here, while `take_head_restore_on_open` leaves it waiting.
         let mut store = PromptStashStore::default();
         let state = store.for_session("a");
         state.stash = Some(draft("manual draft", false));
@@ -214,8 +177,6 @@ mod tests {
 
     #[test]
     fn an_auto_head_queues_a_manual_stash_behind_it() {
-        // The agents-view exit's auto head queues in front of a held manual
-        // stash, which keeps its key-only semantics behind it.
         let mut store = PromptStashStore::default();
         let state = store.for_session("a");
         state.stash = Some(draft("manual draft", false));
@@ -244,7 +205,6 @@ mod tests {
         );
         assert_eq!(state.queued_stashes.len(), 1);
 
-        // A non-auto stash never restores on open.
         let manual = state.take_head_restore_on_open();
         assert!(manual.is_some(), "the promoted head is also an auto-stash");
         state.stash = Some(draft("manual draft", false));
@@ -271,8 +231,6 @@ mod tests {
 
     #[test]
     fn stashed_paste_snapshot_round_trips_with_the_text() {
-        // A collapsed draft keeps its id/content registry through the stash,
-        // so the restored marker still expands on submit.
         let mut store = PromptStashStore::default();
         let state = store.for_session("a");
         let content = (0..20)

@@ -85,8 +85,6 @@ pub(crate) async fn drop_trailing_assistant(agent: &std::sync::Arc<pa_agent::age
     }
 }
 
-/// The synthesized aborted assistant message (an abort racing the turn ends
-/// the loop without a provider failure).
 pub(crate) fn aborted_message(model: &Model) -> pa_agent::types::AssistantMessage {
     pa_agent::types::AssistantMessage {
         content: vec![pa_agent::types::AssistantContent::Text(
@@ -109,7 +107,6 @@ pub(crate) fn aborted_message(model: &Model) -> pa_agent::types::AssistantMessag
     }
 }
 
-/// Translate one retry-loop event to the engine event vocabulary.
 pub(crate) fn retry_event_to_engine_event(
     event: pa_core::session_engine::auto_retry::AutoRetryEvent,
 ) -> EngineEvent {

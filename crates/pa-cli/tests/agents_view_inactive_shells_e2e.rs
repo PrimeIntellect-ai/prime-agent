@@ -1,11 +1,5 @@
-// Casts: narrowing sits at the pid boundary, where the kernel bounds the values.
 #![allow(clippy::large_futures, clippy::cast_possible_wrap)]
 #![cfg(target_os = "linux")]
-
-//! E2E verifier for an inactive session's shells line: the open agents view follows the
-//! daemon's live persistent shells, so a shell that ends (or starts) while the view stays open
-//! moves its session's `$` line within a poll cycle instead of keeping the catalog's open-time
-//! snapshot until a reopen.
 
 use std::fmt::Write as _;
 use std::os::unix::net::UnixStream;
@@ -64,7 +58,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// One saved session: a header plus a named user/assistant exchange.
 fn write_session(sessions_dir: &Path, id: &str, name: &str) {
     let mut content = String::new();
     let _ = writeln!(
@@ -86,8 +79,6 @@ fn write_session(sessions_dir: &Path, id: &str, name: &str) {
     std::fs::write(sessions_dir.join(format!("{id}.jsonl")), content).expect("write session");
 }
 
-/// A persistent shell: a `sleep` leading its own process group, registered in the agent dir's
-/// persistent-shell home under its real start identity and assigned to `session_id`.
 struct Shell(Child);
 
 impl Shell {
@@ -112,7 +103,6 @@ impl Shell {
         Shell(child)
     }
 
-    /// End the shell's process group (what a user's kill does) and reap it.
     fn stop(mut self) {
         killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGTERM).expect("signal the group");
         self.0.wait().expect("reap the shell");
@@ -149,7 +139,6 @@ fn view_options(socket: &Path, session_dir: &Path) -> AgentsViewOptions {
     }
 }
 
-/// The sessions' indented `$` lines: the unindented `Persistent shells` rows also start with `$`.
 fn shell_lines(frame: &str) -> Vec<&str> {
     frame
         .lines()
@@ -159,9 +148,6 @@ fn shell_lines(frame: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Session A's shell ends while the view is open, then session B (already listed, no shells at
-/// the catalog load) starts two: B's line can only land from a registry read made after A's
-/// shell was reaped, so the frame that shows it must also show A without a line.
 #[tokio::test]
 async fn an_inactive_sessions_shells_line_follows_its_live_persistent_shells() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -183,7 +169,6 @@ async fn an_inactive_sessions_shells_line_follows_its_live_persistent_shells() {
                     timeout_ms: 20_000,
                 },
                 AgentsStep::Notify(line_rendered.clone()),
-                // Two poll cycles: the change lands with the first cycle after it.
                 AgentsStep::WaitRender {
                     needle: "$ 2 shells \u{b7} 2 persistent".to_string(),
                     timeout_ms: 2 * 2_000 + 500,

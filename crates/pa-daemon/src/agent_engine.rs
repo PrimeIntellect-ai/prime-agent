@@ -1,8 +1,3 @@
-//! The real agent-session engine for daemon workers: a pa-core session
-//! over the shared provider adapter, driven through the daemon's
-//! `SessionEngine` contract. Assistant updates forward to the emit
-//! callback as they arrive — never buffered until the turn settles.
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -35,11 +30,6 @@ use crate::goal_continuation::GoalBoundary;
 use crate::image_route::ImageRoute;
 use crate::rlm_children::{ParentIdentity, SupervisorChildSessions, DEFAULT_RLM_MAX_DEPTH};
 
-// The test mass (the faux harness and the in-file unit battery) moved to
-// the child module at the same tree position (agent_engine::tests); the
-// FAUX_TEST_LOCK re-export keeps the facade's FAUX_TEST_LOCK paths stable
-// for the sibling test modules (overflow_compaction, compact_autorefine,
-// session_navigation).
 #[cfg(test)]
 pub(crate) mod tests;
 

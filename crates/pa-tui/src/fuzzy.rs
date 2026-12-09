@@ -1,8 +1,3 @@
-//! Fuzzy matching for autocomplete: a query matches when all its
-//! characters appear in order; lower scores rank better. Space-separated
-//! query tokens must all match.
-
-/// One fuzzy match: `Some(score)` when the query matches (lower is better).
 #[must_use]
 pub fn fuzzy_match(query: &str, text: &str) -> Option<f64> {
     let query_lower: Vec<char> = query.to_lowercase().chars().collect();
@@ -11,14 +6,11 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<f64> {
     if primary.is_some() {
         return primary;
     }
-    // Letter/digit transpositions get a second chance (TS swaps the digit and
-    // letter groups and retries with a small penalty).
     let swapped_query = swapped_groups(&query_lower)?;
     let swapped = match_query(&swapped_query, &text_lower)?;
     Some(swapped + 5.0)
 }
 
-/// The swapped query for `letters+digits` or `digits+letters` inputs.
 fn swapped_groups(query_lower: &[char]) -> Option<Vec<char>> {
     let letters: String = query_lower
         .iter()
@@ -29,7 +21,6 @@ fn swapped_groups(query_lower: &[char]) -> Option<Vec<char>> {
     {
         return None;
     }
-    // Letters-first input swaps to digits-first and vice versa.
     if query_lower[0].is_ascii_lowercase() {
         Some(format!("{digits}{letters}").chars().collect())
     } else {
@@ -37,8 +28,6 @@ fn swapped_groups(query_lower: &[char]) -> Option<Vec<char>> {
     }
 }
 
-/// Score one ordered-subsequence match (TS `matchQuery`). Consecutive
-/// matches and word boundaries score better; gaps score worse.
 fn match_query(query_lower: &[char], text_lower: &[char]) -> Option<f64> {
     if query_lower.is_empty() {
         return Some(0.0);
@@ -80,8 +69,6 @@ fn match_query(query_lower: &[char], text_lower: &[char]) -> Option<f64> {
     Some(score)
 }
 
-/// Filter items by fuzzy match quality against their text, best-first.
-/// Space-separated query tokens must all match; ties keep input order.
 pub fn fuzzy_filter<T: Clone>(items: &[T], query: &str, get_text: impl Fn(&T) -> String) -> Vec<T> {
     let tokens: Vec<String> = query
         .split_whitespace()

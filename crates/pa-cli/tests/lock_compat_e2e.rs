@@ -1,5 +1,3 @@
-// large_futures: stack futures on hot paths by design. too_many_lines: style gate
-// only. Casts: 64-bit targets; narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -8,15 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Lock-convention compatibility, binary level: the TS `prime-agent` and the
-//! Rust `prime-agent` must agree on the lock artifact at `<file>.lock`. The
-//! TS product locks with `proper-lockfile`: an empty DIRECTORY whose mtime is
-//! refreshed while held; its release path `rmdir`s the lock path, so a
-//! regular FILE there is fatal (ENOTDIR), and a stale directory is reclaimed
-//! as a crashed holder's artifact. Pre-compat Rust builds created flock FILEs
-//! there, which wedged real TS installs. Deliberate asymmetry: a stale FILE
-//! artifact is healed by the Rust binary and fatal to the TS binary.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -25,7 +14,6 @@ use std::time::Duration;
 
 use pa_core::platform::LockDir;
 
-/// The TS binary (`PA_TS_BINARY` or `prime-agent` on PATH; skipped when absent).
 fn ts_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PA_TS_BINARY") {
         return Some(PathBuf::from(path));
@@ -54,7 +42,6 @@ fn sandbox(prefix: &str) -> PathBuf {
 fn run(binary: &Path, args: &[&str], sandbox: &Path) -> (Option<i32>, String, String) {
     let child = Command::new(binary)
         .args(args)
-        // Fixture agent dir only: never the ambient installation.
         .env("PRIME_AGENT_CODING_AGENT_DIR", sandbox.join("agent"))
         .env("HOME", sandbox.join("home"))
         .env("TMPDIR", sandbox.join("tmp"))
@@ -89,23 +76,18 @@ fn lock_path(sandbox: &Path) -> PathBuf {
     settings_path(sandbox).with_extension("json.lock")
 }
 
-/// Write a stale FILE artifact at the lock path (a pre-compat Rust flock
-/// lock) with an mtime past every staleness threshold in play.
 fn seed_stale_lock_file(sandbox: &Path) {
     let path = lock_path(sandbox);
     std::fs::write(&path, "pre-compat flock artifact").expect("seed stale lock file");
     age(&path);
 }
 
-/// Write a stale lock DIRECTORY artifact at the lock path: exactly what a
-/// crashed TS (or Rust) holder leaves behind.
 fn seed_stale_lock_dir(sandbox: &Path) {
     let path = lock_path(sandbox);
     std::fs::create_dir(&path).expect("seed stale lock directory");
     age(&path);
 }
 
-/// Set a path's mtime far past every staleness threshold in play.
 fn age(path: &Path) {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path to cstring");
@@ -139,9 +121,6 @@ fn assert_settings_has_server(sandbox: &Path, name: &str) {
 
 #[test]
 fn ts_binary_fails_on_stale_lock_file_artifact() {
-    // The regression that wedged a real TS install: a pre-compat Rust flock
-    // FILE at `<file>.lock`. The TS release path rmdir()s the lock path and
-    // dies with ENOTDIR; the write is refused.
     let Some(ts) = ts_binary() else {
         eprintln!("SKIPPED: TS prime-agent binary not found (set PA_TS_BINARY)");
         return;
@@ -176,8 +155,6 @@ fn ts_binary_fails_on_stale_lock_file_artifact() {
 
 #[test]
 fn ts_binary_reclaims_stale_lock_directory_artifact() {
-    // A crashed TS (or Rust) holder leaves an empty lock directory. The TS
-    // product judges it stale, reclaims it, and proceeds.
     let Some(ts) = ts_binary() else {
         eprintln!("SKIPPED: TS prime-agent binary not found (set PA_TS_BINARY)");
         return;
@@ -206,15 +183,11 @@ fn ts_binary_reclaims_stale_lock_directory_artifact() {
 
 #[test]
 fn ts_binary_sees_a_rust_held_lock_as_contention() {
-    // A Rust-held lock must be indistinguishable from a TS-held lock: an
-    // empty directory at the lock path, fresh mtime, and the TS side reports
-    // plain contention (ELOCKED) and cleans up after itself.
     let Some(ts) = ts_binary() else {
         eprintln!("SKIPPED: TS prime-agent binary not found (set PA_TS_BINARY)");
         return;
     };
     let sandbox = sandbox("interop");
-    // Hold the lock the way the Rust production code does.
     let guard = LockDir::acquire(&settings_path(&sandbox), std::time::Duration::from_secs(10))
         .expect("Rust acquires the lock");
     assert!(

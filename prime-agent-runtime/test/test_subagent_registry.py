@@ -344,22 +344,17 @@ class RlmProgressNoteTest(unittest.TestCase):
             asyncio.run(rlm_module.rlm.progress_note("   "))
         with self.assertRaisesRegex(ValueError, "at most 512"):
             asyncio.run(rlm_module.rlm.progress_note("x" * 513))
-        # At the bound the message is accepted.
         host_request = AsyncMock(return_value={"accepted": True})
         with patch.object(rlm_module, "host_request", host_request):
             result = asyncio.run(rlm_module.rlm.progress_note("x" * 512))
         self.assertTrue(result.accepted)
 
     def test_progress_note_measures_utf16_length_at_the_boundary(self) -> None:
-        # 512 astral characters are 1024 UTF-16 code units under the host's
-        # message.length measure, so they must fail validation before the call.
         with self.assertRaisesRegex(ValueError, "at most 512"):
             asyncio.run(rlm_module.rlm.progress_note("🎉" * 512))
-        # A BMP character plus one astral character crosses the same bound.
         with self.assertRaisesRegex(ValueError, "at most 512"):
             asyncio.run(rlm_module.rlm.progress_note("a" * 511 + "🎉"))
 
-        # 256 astral characters are exactly 512 UTF-16 code units: accepted.
         host_request = AsyncMock(return_value={"accepted": True})
         with patch.object(rlm_module, "host_request", host_request):
             result = asyncio.run(rlm_module.rlm.progress_note("🎉" * 256))
@@ -367,8 +362,6 @@ class RlmProgressNoteTest(unittest.TestCase):
         self.assertTrue(result.accepted)
         host_request.assert_awaited_once_with("rlm.progress.note", {"message": "🎉" * 256})
 
-        # Lone surrogates are valid Python strings that json.dumps escapes and
-        # the host accepts, so each must count as one UTF-16 code unit, not raise.
         host_request = AsyncMock(return_value={"accepted": True})
         with patch.object(rlm_module, "host_request", host_request):
             result = asyncio.run(rlm_module.rlm.progress_note("\ud800"))
@@ -577,7 +570,6 @@ class RlmCollectTest(unittest.TestCase):
         self.assertEqual(done.output_tokens, 678)
         self.assertEqual(done.cost_usd, 0.42)
         self.assertEqual(done.board_posts, 3)
-        # An integer cost stays a float-shaped value.
         host_request = AsyncMock(
             return_value={
                 "results": [
@@ -595,8 +587,6 @@ class RlmCollectTest(unittest.TestCase):
         self.assertEqual(results[0].cost_usd, 1.0)
 
     def test_collect_parses_legacy_payloads_missing_telemetry(self) -> None:
-        # A payload from an older host carries the legacy `tool_use_count`
-        # key and no telemetry fields at all.
         host_request = AsyncMock(
             return_value={
                 "results": [

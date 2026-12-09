@@ -1,18 +1,11 @@
-//! Agent-roster wire protocol e2e: a subscriber's `roster_subscribe` snapshot,
-//! the live `roster_update` pushes a turn produces (running on the busy flip,
-//! idle at settle), and the removal push when the worker stops — the real
-//! supervisor driving a scripted worker.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -54,8 +47,6 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers: the worker's
-        // supervisor-lost exit runs on this short window, not the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -143,8 +134,6 @@ impl Client {
         }
     }
 
-    /// The first `roster_update` line that satisfies `accept` (live or buffered, like a subscribed
-    /// view).
     fn next_roster_update<F>(&mut self, accept: F) -> serde_json::Value
     where
         F: Fn(&serde_json::Value) -> bool,
@@ -219,9 +208,6 @@ fn roster_subscribe_snapshot_and_live_update_pushes() {
     assert_eq!(entry["status"], "idle");
     let agent_id = entry["agentId"].as_str().expect("agent id").to_string();
 
-    // A turn flips the entry to running and back to idle, both as live pushes; their order
-    // against the response is not fixed (worker->supervisor->client vs the command channel),
-    // so collect all three in whatever order they arrive.
     client.send_command(
         "p1",
         &serde_json::json!({
@@ -260,17 +246,12 @@ fn roster_subscribe_snapshot_and_live_update_pushes() {
     let settled = prompt_response.expect("p1 response observed");
     assert_eq!(settled["success"], true, "prompt failed: {settled}");
 
-    // Unsubscribe: no further pushes reach this client (a second subscriber keeps
-    // receiving them, proving the flag gates delivery).
     let (mut client_b, _hello_b) = Client::connect(&socket);
     client_b.send_command("r2", &serde_json::json!({ "type": "roster_subscribe" }));
     assert_eq!(client_b.read_response("r2")["success"], true);
     client.send_command("u1", &serde_json::json!({ "type": "roster_unsubscribe" }));
     assert_eq!(client.read_response("u1")["success"], true);
 
-    // Stopping the session passivates its row (TS `flipWorkerRosterEntriesInactive`: every
-    // stopped non-ephemeral row stays visible — the operator's rows-disappear report), keyed
-    // by the roster agent id, with `lifecycle` still "live", the status "inactive".
     client.send_command(
         "k1",
         &serde_json::json!({ "type": "kill", "activeSessionId": session_id }),
@@ -292,8 +273,6 @@ fn roster_subscribe_snapshot_and_live_update_pushes() {
             || passivated_update["removed"] == serde_json::json!([]),
         "the stop settles in place, it never removes the row: {passivated_update}"
     );
-    // The snapshot keeps the passivated row: a fresh subscriber still sees the
-    // stopped session.
     client_b.send_command("r3", &serde_json::json!({ "type": "roster_subscribe" }));
     let resubscribed = client_b.read_response("r3");
     assert_eq!(
@@ -335,8 +314,6 @@ fn worker_roster_delta_requires_authentication() {
     assert_eq!(rejected["error"], "Worker authentication failed");
 }
 
-/// Family-depth roster rows: a supervisor-backed RLM child joins the roster keyed
-/// `parentSessionPath#childId` (TS `rosterAgentIdForSummary`).
 #[tokio::test]
 async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
     use pa_core::session_engine::rlm_host::{RlmSpawnKind, RlmSpawnRequest, RlmSubagentHost};
@@ -347,7 +324,6 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let log = std::fs::File::create(dir.path().join("daemon.log")).expect("log file");
-    // Underscore keeps the kill guard alive for the test's scope.
     let _daemon = {
         struct LoggedDaemon(Child);
         impl Drop for LoggedDaemon {
@@ -366,8 +342,6 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
             .env("RUST_LOG", "pa_daemon=debug")
             .stdout(log)
             .stderr(Stdio::inherit())
-            // A supervisor killed at teardown must not leak its session workers: the worker's
-            // supervisor-lost exit runs on this short window, not the 5-minute default.
             .env(
                 pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
                 "15000",
@@ -394,7 +368,7 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
         "parent-active-id".to_string(),
         std::sync::Arc::new(pa_daemon::model_allowlist::ModelRefusalTelemetry::new(
             agent_dir.clone(),
-            /*telemetry_disabled*/ true,
+            true,
         )),
         String::new(),
     );
@@ -450,8 +424,6 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
     assert_eq!(summary["rlmDepth"], 1);
     assert_eq!(summary["sessionName"], "child-a");
 
-    // A second subscriber sees the live delta of the child's next turn under the
-    // same key; wait for the spawn turn to settle first.
     let child_active_id = child_entry["summary"]["activeSessionId"]
         .as_str()
         .expect("child active session id")

@@ -1,7 +1,3 @@
-//! Provider failover e2e: a two-provider session re-routes to the next
-//! configured provider when the primary exhausts its quick retries (the
-//! `reason: "backup"` retry event), succeeds, and restores the primary;
-//! with every provider failing, the chain walks all candidates.
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -30,10 +26,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// A mock OpenAI-completions provider: the first `failures` requests get a
-/// 500 with an OpenAI-style error body; the rest get one fixed SSE answer.
-/// `Probe` answers the first served request with a `python_repl` tool call
-/// (the cell arguments string), the follow-ups with text.
 #[derive(Clone)]
 enum ReplyMode {
     Text(&'static str),
@@ -191,8 +183,6 @@ fn serve(
     )
 }
 
-/// The kernel Python with prime-agent-runtime installed; set
-/// `PA_E2E_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -235,7 +225,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path
         })
         .env_remove("PRIME_API_KEY")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
-        // The probe-cell test boots a live kernel on its worker.
         .envs(kernel_python.map(|python| {
             (
                 "PRIME_AGENT_KERNEL_PYTHON".to_string(),
@@ -251,8 +240,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: Option<&Path
     }
 }
 
-/// One client connection: request/response plus the session events that stream while a response is
-/// outstanding.
 struct Client {
     reader: BufReader<std::os::unix::net::UnixStream>,
     writer: std::os::unix::net::UnixStream,
@@ -355,9 +342,6 @@ impl Client {
     }
 }
 
-/// Shared harness: supervisor + a two-provider models.json (both serving
-/// `mock-1`, the order the failover chain walks) + fast retry/failover
-/// settings + a created, attached session.
 fn setup(
     name: &str,
     primary: &FailingMock,
@@ -404,8 +388,6 @@ fn setup(
         .to_string(),
     )
     .expect("write models.json");
-    // Fast quick-retry (one on the primary) and failover (one per provider) so the
-    // test asserts the chain, not the delays.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({
@@ -421,7 +403,7 @@ fn setup(
     )
     .expect("write settings.json");
     let socket = dir.path().join(format!("{name}.sock"));
-    let supervisor = spawn_supervisor(&socket, &agent_dir, /*kernel_python*/ None);
+    let supervisor = spawn_supervisor(&socket, &agent_dir, None);
     let mut client = Client::connect(&socket);
     client.send_command(
         "c1",
@@ -486,7 +468,6 @@ fn provider_failure_fails_over_to_the_next_provider_and_recovers() {
     assert_eq!(starts.len(), 2, "events: {:?}", client.events);
     assert_eq!(starts[0]["attempt"], 1);
     assert_eq!(starts[0]["maxAttempts"], 1);
-    // The quick retry's wait sits in the ±20% jitter band around the 50ms base delay.
     let delay = starts[0]["delayMs"].as_u64().expect("delayMs");
     assert!(
         (40..=70).contains(&delay),
@@ -525,8 +506,6 @@ fn provider_failure_fails_over_to_the_next_provider_and_recovers() {
         .expect("backup assistant message_end");
     assert_eq!(answer["message"]["provider"], "prime-backup");
 
-    // The turn ends clean with the TS `turn_end` payload: the terminal assistant
-    // message (the backup's answer) and the empty tool-result list, no error anywhere.
     let turn_end = client
         .events
         .iter()
@@ -608,8 +587,6 @@ fn every_provider_failing_surfaces_the_final_error() {
         .rev()
         .find(|event| event.get("type").and_then(Value::as_str) == Some("turn_end"))
         .expect("turn_end");
-    // The TS `turn_end` shape: the terminal frame carries the failed assistant
-    // message as its payload (no separate error field).
     assert_eq!(turn_end["message"]["stopReason"], "error");
     assert!(turn_end["message"]["errorMessage"]
         .as_str()
@@ -627,8 +604,6 @@ fn threshold_yield_keeps_the_backup_until_the_tool_run_finishes() {
     client.send_command("p1", &json!({"type":"prompt_and_wait","activeSessionId":session_id,"message":"u".repeat(120_000)}));
     let done = client.request("p1");
     assert_eq!(done["success"], true, "{done}");
-    // Read until the authoritative run settles, with a bound even if unrelated
-    // events keep arriving and every individual read succeeds.
     let settle_deadline = Instant::now() + Duration::from_secs(30);
     while !client
         .events
@@ -692,9 +667,6 @@ fn threshold_yield_keeps_the_backup_until_the_tool_run_finishes() {
     );
 }
 
-/// The probe cell as the tool-call `arguments` string: the kernel-side
-/// `model.info` and `compact.status` answered inside the turn, written to a
-/// receipt for the verifier.
 fn probe_cell(receipt: &Path) -> String {
     let code = format!(
         "import json\nfrom rlm import host_request\npayload = {{}}\npayload[\"model_info\"] = await host_request(\"model.info\", {{}})\npayload[\"compact_status\"] = await host_request(\"compact.status\", {{}})\nopen({receipt:?}, \"w\").write(json.dumps(payload))\nprint(\"FACTS_PROBED\")",
@@ -703,9 +675,6 @@ fn probe_cell(receipt: &Path) -> String {
     serde_json::to_string(&json!({ "code": code })).expect("serialize the cell arguments")
 }
 
-/// Read a probe cell's receipt: the cell runs inside a settled turn, so
-/// the file is on disk once `prompt_and_wait` returns. A missing receipt
-/// means the tool call failed — the turn's tool result names why.
 fn read_receipt(client: &mut Client, session_id: &str, receipt: &Path, read_id: &str) -> Value {
     let raw = std::fs::read_to_string(receipt).unwrap_or_else(|error| {
         client.send_command(
@@ -726,20 +695,12 @@ fn read_receipt(client: &mut Client, session_id: &str, receipt: &Path, read_id: 
     serde_json::from_str(&raw).unwrap_or_else(|error| panic!("receipt {raw:?}: {error}"))
 }
 
-/// The first successful backup response restores the session model before
-/// its tool executes, matching the actual TS binary: both probe cells report
-/// primary facts while the in-episode provider requests stay on the backup.
-// Long by design: one failover flow asserted end to end.
 #[allow(clippy::too_many_lines)]
 #[test]
 fn failover_switch_and_restore_rebind_the_kernel_model_facts() {
     let Some(kernel_python) = kernel_python() else {
         return;
     };
-    // Two request-failures on the primary drive the failover (initial +
-    // one quick retry); the backup serves the in-episode probe, the
-    // recovered primary the restore probe. Distinct backup input/window
-    // facts catch leaving backup session facts after its first successful response.
     let dir = tempfile::TempDir::new().expect("temp dir");
     let agent_dir = dir.path().join("agent");
     let session_dir = agent_dir.join("sessions");
@@ -787,8 +748,6 @@ fn failover_switch_and_restore_rebind_the_kernel_model_facts() {
         .to_string(),
     )
     .expect("write models.json");
-    // Fast quick-retry (one on the primary) and failover (one per provider)
-    // so the test asserts the rebind, not the delays.
     std::fs::write(
         agent_dir.join("settings.json"),
         json!({
@@ -831,8 +790,6 @@ fn failover_switch_and_restore_rebind_the_kernel_model_facts() {
     let attached = client.request("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
 
-    // The primary fails its two attempts. The backup response restores
-    // primary session state before this probe, while its run keeps backup traffic.
     client.send_command(
         "p1",
         &json!({ "type": "prompt_and_wait", "activeSessionId": session_id, "message": "probe the episode" }),
@@ -856,7 +813,6 @@ fn failover_switch_and_restore_rebind_the_kernel_model_facts() {
         "the failed primary requests and both successful backup requests remain separate"
     );
 
-    // Settlement restores the provider target; the next turn runs on the primary.
     client.send_command(
         "p2",
         &json!({ "type": "prompt_and_wait", "activeSessionId": session_id, "message": "probe the restore" }),

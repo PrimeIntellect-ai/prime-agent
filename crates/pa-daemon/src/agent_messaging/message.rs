@@ -1,23 +1,14 @@
-//! The `agent_message.send` controller: the family roster + message
-//! delivery through the supervisor, the direct peer transport with the
-//! supervisor-routed fallback, and the wire receipt mapping.
 use super::{
     json, row_is_child, row_is_parent, row_is_sibling, row_str, AgentFamilyMember,
     AgentFamilyRelationship, AgentMessageController, AgentMessageDeliveryStatus,
     AgentMessageReceipt, AgentMessageSendInput, Arc, FamilyIdentity, SupervisorLink, Value,
 };
 
-/// `agent_message.send` controller for daemon workers: the family roster and message
-/// delivery go through the supervisor; a send tries the direct peer transport first,
-/// falling back to the supervisor-routed `send_message`. Neither path is retried.
 pub struct LinkAgentMessageController {
     pub(super) link: Arc<SupervisorLink>,
     pub(super) active_session_id: String,
     pub(super) worker_token: String,
-    /// This worker's own session summary, pushed by the worker at create
-    /// (and rename); the sender identity block for direct deliveries.
     pub(super) own_summary: Arc<std::sync::Mutex<Option<Value>>>,
-    /// This session's resident RLM children; `None` for standalone workers.
     pub(super) children: Option<Arc<crate::rlm_children::SupervisorChildSessions>>,
 }
 
@@ -66,10 +57,7 @@ async fn roster_summaries(
 impl AgentMessageController for LinkAgentMessageController {
     async fn family(&self) -> anyhow::Result<Vec<AgentFamilyMember>> {
         let sessions = roster_summaries(&self.link, &self.worker_token).await?;
-        // The calling session's durable family identity (its own ids and recorded parent edge).
         let identity = self.family_identity();
-        // This session's resident children, keyed for the roster join (the
-        // same registry `rlm.list_subagents` reads, so both views agree).
         let mut children = match &self.children {
             Some(children) => children.child_identities().await,
             None => Vec::new(),
@@ -98,12 +86,8 @@ impl AgentMessageController for LinkAgentMessageController {
                 .and_then(Value::as_str)
                 .filter(|name| !name.is_empty())
                 .map(str::to_string);
-            // A roster row owned by this session's children registry is a
-            // Child member, keyed by every identifier form the roster exposes.
             let row_rlm_child_id = row_str(&session, "rlmChildId").map(str::to_string);
             if let Some(position) = children.iter().position(|child| {
-                // The join is durable-keyed so a child worker replacement (a new live id, the
-                // same durable ids) consumes its registry record instead of appending twice.
                 child.active_session_id == active_session_id
                     || row_rlm_child_id
                         .as_deref()
@@ -112,16 +96,12 @@ impl AgentMessageController for LinkAgentMessageController {
             }) {
                 let child = children.swap_remove(position);
                 let mut member = child_member(&child, name);
-                // A worker replacement keeps the durable ids but swaps the live one: the member
-                // keys on the row's CURRENT live id so role-addressed sends hit the live worker.
                 if active_session_id != child.active_session_id {
                     member.id.clone_from(&active_session_id);
                 }
                 child_members.push(member);
                 continue;
             }
-            // The session that spawned this worker (a subagent): a Parent member via the
-            // durable edge.
             if row_is_parent(&session, &identity) {
                 parent_member = Some(AgentFamilyMember {
                     relationship: AgentFamilyRelationship::Parent,
@@ -134,8 +114,6 @@ impl AgentMessageController for LinkAgentMessageController {
                 });
                 continue;
             }
-            // A row whose durable parent edge points back at this session is a Child (the
-            // registry may lose a record across a worker replacement; the edge never lies).
             if row_is_child(&session, &identity) {
                 let mut aliases = session
                     .get("rlmChildId")
@@ -155,9 +133,6 @@ impl AgentMessageController for LinkAgentMessageController {
                 });
                 continue;
             }
-            // Siblings share this session's durable parent edge (other
-            // subagents of the same parent); a top-level session's siblings
-            // are the other parentless top-level sessions.
             if !row_is_sibling(&session, &identity) {
                 continue;
             }
@@ -165,19 +140,12 @@ impl AgentMessageController for LinkAgentMessageController {
                 relationship: AgentFamilyRelationship::Sibling,
                 id: active_session_id,
                 name,
-                // The persisted session id also addresses a sibling.
                 aliases: (!session_id.is_empty())
                     .then(|| session_id.to_string())
                     .into_iter()
                     .collect(),
             });
         }
-        // Children the roster does not list (a passivated or
-        // mid-registration child worker) are addressed by their DURABLE
-        // id, like TS family entries (`id: agent.sessionId`): the
-        // supervisor's send_message wake resolves it through the spawn
-        // ledger and relaunches a passivated child. The spawn-time live id
-        // stays an alias selector.
         for child in children {
             let mut member = child_member(&child, None);
             let durable = crate::rlm_children::durable_child_selector(
@@ -294,8 +262,6 @@ impl LinkAgentMessageController {
                     Err(_) => return DirectDelivery::Unavailable,
                 }
             }
-            // A ticket refusal (worker without direct transport, target
-            // unavailable) is the fallback trigger, not an error.
             Err(_) => return DirectDelivery::Unavailable,
         };
         // The ticket request can wait out its whole timeout. A cancel that
@@ -361,9 +327,6 @@ impl LinkAgentMessageController {
             .ok_or_else(|| anyhow::anyhow!("Supervisor returned an invalid agent-message receipt"))
     }
 
-    /// This session's durable family identity from its own pushed summary.
-    /// `None` fields degrade; the active session id always comes from the
-    /// worker's own link config (the summary may lag a rename).
     fn family_identity(&self) -> FamilyIdentity {
         let summary = self
             .own_summary
@@ -373,8 +336,6 @@ impl LinkAgentMessageController {
         FamilyIdentity::from_summary(summary.as_ref(), &self.active_session_id)
     }
 
-    /// The TS `createAgentSessionMessageSender` shape for agent-origin sends: the sending
-    /// session's endpoint fields plus the `agent` client identity.
     fn sender_block(&self) -> Value {
         let summary = self
             .own_summary
@@ -404,8 +365,6 @@ impl LinkAgentMessageController {
             {
                 sender["runtimeKind"] = json!(kind);
             }
-            // The sender's durable parent edge rides the block so the receiving
-            // session can label the delivery by its TRUE relationship.
             for (field, summary_field) in [
                 ("parentActiveSessionId", "parentActiveSessionId"),
                 ("parentSessionId", "parentSessionId"),
@@ -424,8 +383,6 @@ impl LinkAgentMessageController {
     }
 }
 
-/// One registry child as a family member: a Child relationship keyed by its live active
-/// session id, RLM child id and persisted session id as alias selectors.
 fn child_member(
     child: &crate::rlm_children::RlmChildIdentity,
     name: Option<String>,
@@ -444,8 +401,6 @@ fn child_member(
     }
 }
 
-/// Map a delivery receipt payload (the `worker_deliver_message` response data) onto the
-/// kernel receipt shape; `None` marks a payload without the TS receipt fields.
 fn receipt_from_wire(data: &Value, input: AgentMessageSendInput) -> Option<AgentMessageReceipt> {
     let target = data.get("target")?;
     let id = data.get("id")?.as_str()?.to_string();

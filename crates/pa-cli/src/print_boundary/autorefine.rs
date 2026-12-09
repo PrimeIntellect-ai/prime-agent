@@ -140,11 +140,6 @@ impl TurnBoundary {
         self.wait_for_refinement_reports().await;
     }
 
-    /// The compact-trigger auto-refine consumption: gates first — the refine
-    /// surface, the settings, the review cooldown — then the review, and only
-    /// an approving review runs the refinement. The checkpoint preserves the
-    /// trigger through the cooldown; disposal clears it; each attempt stamps
-    /// the cooldown and resets the counter.
     pub(super) fn consume_compact_auto_refine(
         &mut self,
         engine: &SessionEngine,
@@ -160,8 +155,6 @@ impl TurnBoundary {
             // running. The next boundary can service the retained trigger.
             return;
         }
-        // Sessions without the refine surface drop the trigger
-        // outright.
         if !engine.session.auto_refine_allowed() {
             self.compact_auto_refine_pending = false;
             return;

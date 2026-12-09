@@ -48,16 +48,9 @@ from pathlib import Path
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 UNRELEASED_RE = re.compile(
-    # Line-anchored (^ or after a newline, so prose or a fenced example
-    # quoting the literal heading mid-line cannot match) and tolerant of a
-    # missing trailing newline (the stranded-EOF-heading case). Group 1
-    # carries the preceding newline so the replacement keeps the section
-    # on its own line.
     r"(^|\n)## \[Unreleased\][ \t]*\n?([\s\S]*?)(?=\n## \[|$)")
 SECTION_START_RE = re.compile(r"^## \[", re.M)
 
-# The seed header: written when CHANGELOG.md does not exist yet. Historical
-# TypeScript release notes stay linked to their immutable release tag.
 SEED_HEADER = """# Changelog
 
 Release notes for Prime Agent. Historical TypeScript release notes are
@@ -66,7 +59,6 @@ recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prim
 
 
 def fragment_sort_key(repo: Path, path: Path) -> tuple[int, str]:
-    """The TS sort: git add-date first, untracked files last, then path."""
     out = subprocess.run(
         ["git", "log", "--diff-filter=A", "--format=%ct", "-1", "--", path.name],
         cwd=path.parent, capture_output=True, text=True, check=False,

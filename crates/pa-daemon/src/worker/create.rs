@@ -1,5 +1,3 @@
-//! Session creation and reuse on the worker: the create command's
-//! construction of the live session.
 use super::{
     json, paths, response_failure, response_success, restore_queue_snapshot, session_file_name,
     Arc, EngineModelSelection, Result, RlmSessionIdentity, SessionEngine, SessionFile, VecDeque,
@@ -14,19 +12,12 @@ use crate::protocol::DaemonResponse;
 
 impl Worker {
     pub(super) async fn handle_create(&self, payload: &Value) -> DaemonResponse {
-        // One create in flight at a time: a concurrent create joins this open and
-        // answers with the created summary instead of racing a second init.
         let _create_gate = self.create_gate.lock().await;
         let existing_summary = {
             let (core, inputs) = self.summary_inputs();
             core.created.then(|| self.summary_locked(&core, inputs))
         };
         if let Some(summary) = existing_summary {
-            // Idempotent re-create after a supervisor restart or respawn.
-            // A respawned worker's re-create re-binds the pane reporter
-            // (the session may carry a fresh client env on the payload)
-            // and re-reports: a supervisor restart must not leave the
-            // pane holding a stale pre-restart state.
             self.rebind_herdr_reporter(payload);
             return response_success(
                 None,
@@ -47,18 +38,12 @@ impl Worker {
             .unwrap_or(false);
         let name = payload.get("name").and_then(Value::as_str);
         let flagged_model = payload.get("model").and_then(Value::as_str).is_some();
-        // A revived session restores the model its file pins before the startup
-        // chain; an explicit model flag wins. The flags are authoritative for
-        // this worker's runtime config and survive every session replacement.
         let requested_thinking = match payload.get("thinking") {
             None => None,
-            Some(Value::String(level)) => {
-                match pa_ai::models::thinking_level_from_str(level) {
-                    Some(level) => Some(level),
-                    // The wire contract takes validated levels only: reject
-                    // the create loudly instead of silently dropping it.
-                    None => {
-                        return response_failure(
+            Some(Value::String(level)) => match pa_ai::models::thinking_level_from_str(level) {
+                Some(level) => Some(level),
+                None => {
+                    return response_failure(
                             None,
                             "create",
                             &format!(
@@ -66,9 +51,8 @@ impl Worker {
                             ),
                             None,
                         );
-                    }
                 }
-            }
+            },
             Some(_) => {
                 return response_failure(
                     None,
@@ -93,8 +77,6 @@ impl Worker {
                 .map(str::to_string),
             thinking: requested_thinking,
         });
-        // Folded before the background build spawn at the create's tail,
-        // so the first build sees them.
         let resources = match CreateSessionResources::deserialize(payload) {
             Ok(resources) => resources,
             Err(error) => {
@@ -131,8 +113,6 @@ impl Worker {
                 Err(error) => return response_failure(None, "create", &error.to_string(), None),
             },
         };
-        // RLM recursion identity (children of an RLM parent run at depth+1):
-        // the durable create replays these so a respawned child keeps them.
         let (rlm_depth, rlm_max_depth) = match create_payload_rlm_depth(payload) {
             Ok(identity) => identity,
             Err(error) => return response_failure(None, "create", &error, None),
@@ -141,18 +121,8 @@ impl Worker {
             .get("parentSessionPath")
             .and_then(Value::as_str)
             .map(str::to_string);
-        // The subagent runtime identity (TS `runtimeMetadata` on the create
-        // command): the child id and the parent's live/persisted ids ride
-        // the session summaries so the roster can key children
-        // `parentPath#childId` like TS `rosterAgentIdForSummary`. The
-        // semantic spawn origin (TS `semanticParentSessionId` +
-        // `semanticSpawnedByRequestId`) exists only for this arm: a
-        // resumed saved subagent file is a top-level runtime and spawns
-        // no edge.
         let (rlm_child_id, parent_active_session_id, parent_session_id, semantic_spawn) =
             match payload.get("runtimeMetadata") {
-                // A refine child keeps its subagent identity: the same
-                // parent edge routes its proposal reply to the parent.
                 Some(metadata)
                     if matches!(
                         metadata.get("kind").and_then(Value::as_str),
@@ -247,24 +217,13 @@ impl Worker {
                         opened.trace_upload = traces(&opened.path);
                         opened_existing_session = true;
                         if opened.skipped_lines > 0 {
-                            // The rows stay on disk (the append-only
-                            // reopen): the skip count is the damage
-                            // report the torn-tail repair can act on — a
-                            // silent skip is how a torn session degraded
-                            // unnoticed (the operator's 2026-10-08
-                            // report).
                             eprintln!(
                                 "pa-daemon: session {} skipped {} unparsable row(s) on open; they stay on disk",
                                 path.display(),
                                 opened.skipped_lines
                             );
                         }
-                        // The session-model restore records its decision only for a path
-                        // this worker opened — a failed open never leaks the binding into a
-                        // later create.
                         self.engine.set_session_file(path.clone());
-                        // One fold serves all consumers: the model restore takes its saved
-                        // context off the store this create just opened.
                         let restored = opened.restored_settings();
                         restored_tier = opened.has_service_tier().then_some(restored.service_tier);
                         let has_thinking_level = opened.has_thinking_level();
@@ -277,9 +236,6 @@ impl Worker {
                                 .restore_session_model(path, Some(saved.clone()))
                                 .await;
                         }
-                        // The saved thinking level restores here when the create carries no
-                        // explicit flag; the saved MODEL restores through the engine's
-                        // session-model restore.
                         self.engine.configure_model(EngineModelSelection {
                             provider: None,
                             model: None,
@@ -295,23 +251,10 @@ impl Worker {
                             false,
                         );
                         let _ = opened.append_session_state("active");
-                        // A reopen is APPEND-ONLY (the operator's 2026-10-08
-                        // report: a reopened session showed none of the old
-                        // messages): the full reader skips malformed rows in
-                        // memory, and the legacy full-file rewrite this
-                        // arm carried DELETED them from disk — a gap early
-                        // in the parent chain took the whole transcript
-                        // with it. Only the rows this open appended
-                        // persist; the file keeps every original byte for
-                        // the torn-tail repair to see.
                         let persisted = opened.persist_appended(append_start);
                         if let Err(error) = persisted {
                             return response_failure(None, "create", &error.to_string(), None);
                         }
-                        // Prime the usage fold on the file's final identity,
-                        // off the runtime and before the core lock:
-                        // summaries under the lock fold only the appended
-                        // tail.
                         let primed = path.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             crate::session_store::read_session_info(&primed)
@@ -350,7 +293,6 @@ impl Worker {
                 fresh_prefix = FreshPrefixPlan::PathBacked { fold_name: false };
                 created
             }
-            // In-memory session: no file, like the TS `noSession` create.
             (None, true) => {
                 let created = SessionFile::create(
                     &cwd,
@@ -383,9 +325,6 @@ impl Worker {
                     Ok(lease) => created.lease = Some(Arc::new(lease)),
                     Err(error) => return crate::hold_refusal::create_failure_response(&error),
                 }
-                // One durable write instead of three: the prefix, the `active` state,
-                // and the session name land in a single rewrite; the create stays
-                // pathless until it succeeds, so no reader reads the file mid-create.
                 fresh_prefix = FreshPrefixPlan::PathBacked { fold_name: true };
                 created
             }
@@ -398,8 +337,6 @@ impl Worker {
                 );
             }
         };
-        // The worker owns the session file; the engine reads it for the
-        // system prompt's conversation-log path and the local harness dir.
         if !store.path.as_os_str().is_empty() {
             self.engine.set_session_file(store.path.clone());
         }
@@ -447,8 +384,6 @@ impl Worker {
                 }
             }
         }
-        // Restore the persisted queue snapshot (crash/respawn recovery) from
-        // the worker recovery journal.
         let (steering, follow_up, restored_suspended) = {
             let guard = self.recovery.lock().unwrap();
             match guard.as_ref() {
@@ -456,8 +391,6 @@ impl Worker {
                 None => (VecDeque::new(), VecDeque::new(), false),
             }
         };
-        // The session's settings-seeded switches: a restarted session re-seeds
-        // its auto-compaction flag from the persisted `compaction.enabled`.
         let (service_tier, steering_mode, follow_up_mode, auto_compaction_enabled) = {
             let queue_mode = |mode: pa_core::settings::QueueModeSetting| -> String {
                 match mode {
@@ -472,33 +405,19 @@ impl Worker {
                 settings.get_compaction_enabled(),
             )
         };
-        // The ACTIVE tier clamps to the model's support; the stored preference
-        // keeps the requested tier, so an ineligible model shows the degraded tier.
         let configured_tier = restored_tier.unwrap_or(Some(service_tier));
         let clamped_tier =
             crate::setting_switches::effective_service_tier(configured_tier, self.engine.as_ref());
         self.engine.configure_service_tier(clamped_tier);
-        // The abort supervision's terminal record: the rebuilt transcript discloses
-        // the abort with the same `compaction_outcome` row the auto-abort arms persist
-        // (a manual run persists nothing); the dedup matches the row's fields alone.
         let interrupted_compaction_requested = payload.get("interruptedCompaction").is_some();
         let interrupted_compaction = crate::compaction::interrupted_compaction_disclosure(payload);
-        // The disclosure row's landing state: the supervisor consumes the terminal
-        // record only once the disclosure is durable (a requested record with no
-        // disclosure row is vacuously durable; no requested record adds no key).
         let mut interrupted_compaction_persisted = interrupted_compaction_requested;
-        // The core lock stays inside this block: everything after it may await,
-        // and a std MutexGuard must never ride an await point.
         let (summary, rlm_depth) = {
             let (mut core, inputs) = self.summary_inputs();
             core.cwd = cwd;
             core.steering = steering;
             core.follow_up = follow_up;
-            // The restored lanes carry their suspension: a user-aborted queue
-            // revives still parked, never auto-running its prompts.
             core.queued_input_suspended = restored_suspended;
-            // A resumed session's tool counter re-seeds from its file: a
-            // revived worker keeps the count its roster rows carried.
             core.tool_use_count = store.tool_call_count();
             core.store = Some(store);
             if let Some(disclosure) = &interrupted_compaction {
@@ -534,14 +453,8 @@ impl Worker {
             core.active_service_tier = clamped_tier;
             core.steering_mode.clone_from(&steering_mode);
             core.follow_up_mode.clone_from(&follow_up_mode);
-            // The restored rows carry their forced-batch flag: the batch
-            // gate rides the lane, so a restored forced batch keeps its
-            // one-turn semantics.
             core.forced_all_steering = core.steering.iter().any(|item| item.forced_batch);
             core.retry_abort_requested = false;
-            // The session's depth falls back to the opened file's header: a resumed
-            // subagent file carries its persisted depth, so the roster never re-nests
-            // it under its original parent.
             let rlm_depth = rlm_depth
                 .or_else(|| core.store.as_ref().and_then(SessionFile::rlm_depth))
                 .unwrap_or(0);
@@ -557,12 +470,8 @@ impl Worker {
             core.child_script.clone_from(&child_script);
             (self.summary_locked(&core, inputs), rlm_depth)
         };
-        // The engine's agent-level queues drain per the same modes the
-        // worker lane delivers by.
         self.engine
             .set_queue_modes(Some(&steering_mode), Some(&follow_up_mode));
-        // Seed the engine's RLM identity: recursion depth and bound, the session's
-        // persistence ids, the children's default thinking level.
         if let Err(error) = self.engine.configure_rlm_identity(RlmSessionIdentity {
             rlm_depth,
             rlm_max_depth,
@@ -581,26 +490,10 @@ impl Worker {
         if opened_existing_session {
             self.reseed_rlm_children().await;
         }
-        // The built-in Herdr connector binds here, per session: the pane
-        // identity comes from the create payload's client env (the client
-        // that owns the pane sent it), never from this process's ambient
-        // environment — so sessions created in other panes report their
-        // own panes regardless of where the supervisor booted (the TS
-        // boot-context bug class, not reproduced). A live RLM child never
-        // reports: it shares the parent's pane, and a child's turn or quit
-        // must not flip or release it. The bind sits PAST the create's
-        // last fallible step, so a create that fails never publishes an
-        // idle claim for a session the supervisor then tears down (the
-        // failed create would otherwise leave the pane ghost-claimed —
-        // the force-kill path releases nothing).
         self.rebind_herdr_reporter(payload);
-        // The engine renders this summary into the sender identity block
-        // of worker-to-worker agent messages.
         if let Ok(summary_value) = serde_json::to_value(&summary) {
             self.engine.set_session_summary(summary_value);
         }
-        // Deliberate divergence from TS's eager create build: the response stays
-        // model-independent; a build failure surfaces on the first demand seam.
         if let Some(agent_engine) = &self.agent_engine {
             let engine = std::sync::Arc::clone(agent_engine);
             tokio::spawn(async move {
@@ -610,21 +503,14 @@ impl Worker {
                 let _ = engine.ensure_core_session_async(&model).await;
             });
         }
-        // Bind the schedule catalog onto the session (artifact partition,
-        // job rebind, scheduler start) — TS `rebindCronJobsToState`.
         if let Err(error) = self.bind_scheduled_jobs().await {
             return response_failure(None, "create", &error.to_string(), None);
         }
-        // Recovery journal writes must not happen while holding the core
-        // lock: record_recovery locks the core to read the store.
         let _ = self.record_recovery(true, "create");
         let session_id = summary.session_id.clone();
         if let Some(registration) = &self.registration {
             registration.notify_session_created(session_id);
         }
-        // Fire the same background `refreshAvailableModels` as TS session boot: the
-        // effect is the on-disk cache file; failures fall back to the cached or
-        // bundled catalog without touching the session.
         let agent_dir = self.config.agent_dir.clone();
         tokio::spawn(async move {
             let auth = pa_core::auth::AuthStorage::create(&agent_dir);
@@ -633,11 +519,7 @@ impl Worker {
             let _ = registry.refresh_available_models().await;
         });
         self.work_notify.notify_one();
-        // Warm the context-tree cache at session open, so an early `/context`
-        // answers from it instead of walking the artifact tree inline.
         self.poke_context_tree_refresh();
-        // The delete boundary invalidates the cache's rows for the deleted child
-        // immediately (the background refresh would otherwise keep its last row).
         if let Some(agent_engine) = &self.agent_engine {
             if let Some(children) = &agent_engine.children {
                 let cache = std::sync::Arc::clone(&self.context_tree);
@@ -664,25 +546,11 @@ impl Worker {
             data["interruptedCompactionPersisted"] =
                 serde_json::json!(interrupted_compaction_persisted);
         }
-        // A resumed create just rebuilt the store from the session
-        // file: return the load's freed heap to the OS.
         pa_types::memory_release::trim_freed_heap();
         response_success(None, "create", Some(data))
     }
 
-    /// (Re)bind the pane reporter from the create payload (the TS
-    /// `session_start` hook): resolve the client env the create carried,
-    /// start the reporter for this session's Herdr pane when the session
-    /// runs in one, and force-publish the current state with this
-    /// session's reference. The previous reporter (a replaced session's,
-    /// or a respawn's) is dropped here — its task goes silent without a
-    /// release, exactly like the TS replacement arm, so it cannot race
-    /// this session's reports on the pane.
-    ///
     /// # Panics
-    ///
-    /// Panics on a poisoned session-core mutex (a holder panicked while
-    /// holding it — the worker's standing convention).
     pub(super) fn rebind_herdr_reporter(&self, payload: &Value) {
         let client_env: std::collections::BTreeMap<String, String> = payload
             .get("env")
@@ -690,11 +558,6 @@ impl Worker {
             .and_then(|env| serde_json::from_value(env).ok())
             .map(|env| crate::herdr::filter_client_env(&env))
             .unwrap_or_default();
-        // TS keys the child skip on the SPAWN OVERRIDE ONLY
-        // (`sessionOptionsOverride?.rlmDepth`), never the persisted file
-        // depth: a resumed subagent file opened as a top-level session
-        // still reports for its own pane (the file's depth serves the
-        // roster and usage attribution, not the reporter decision).
         let spawned_as_child = payload
             .get("rlmDepth")
             .and_then(Value::as_u64)
@@ -705,10 +568,6 @@ impl Worker {
         };
         let reporter = match crate::herdr::HerdrConfig::from_env(&client_env) {
             Some(config) if !spawned_as_child => {
-                // The fresh epoch: bumping the shared counter makes the
-                // replaced reporter's task drop its queued boundary
-                // events instead of flushing them over this session's
-                // pane state.
                 let generation = self
                     .herdr_generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -721,16 +580,8 @@ impl Worker {
                 )
             }
             None if !spawned_as_child && self.herdr.lock().unwrap().enabled() => {
-                // An idempotent re-create that carries no pane identity
-                // (e.g. a replay from a client outside a Herdr pane)
-                // must not strip the binding an earlier create or an
-                // attach installed — the session keeps reporting for its
-                // pane (adopt-if-absent, never rebind to nothing).
                 return;
             }
-            // Not inside a Herdr pane (the no-op reporter), or a live
-            // RLM child: subagents share the parent's pane, so their runs
-            // must not flip it and their quits must not release it.
             _ => crate::herdr::HerdrReporter::default(),
         };
         reporter.session_started(active, session_ref);

@@ -78,7 +78,6 @@ impl SessionUi {
                     })
                     .await
             };
-            // A daemon that rejects the command gets the plain abort too.
             if matches!(&result, Err(error) if error.to_string().contains("abort_and_send_queued"))
             {
                 result = client
@@ -96,15 +95,11 @@ impl SessionUi {
         });
     }
 
-    /// Cancel the in-flight compaction off the UI loop; the request never
-    /// blocks key handling.
     fn abort_compaction(&self, compaction_generation: u64) {
         let client = self.client.clone();
         let active_session_id = self.active_session_id.clone();
         let abort_notes = self.compaction_abort_notes.clone();
         tokio::spawn(async move {
-            // Via the supervisor even when a direct link serves the session: the direct link IS the
-            // wedged worker in the case the supervisor's abort arm exists for.
             let result = client
                 .request_ok_via_supervisor(DaemonCommand::AbortCompaction {
                     id: None,
@@ -122,8 +117,6 @@ impl SessionUi {
         });
     }
 
-    /// Apply one backgrounded compaction-abort outcome: the failed note
-    /// surfaces as a transcript row and the compaction loader clears.
     pub(crate) fn apply_compaction_abort_outcome(
         &mut self,
         note: CompactionAbortNote,
@@ -144,8 +137,6 @@ impl SessionUi {
         self.note(text, view);
     }
 
-    /// Report the first scroll action of the run (`tui_scroll_count`),
-    /// fire-and-forget so the keypress never waits on the telemetry flush.
     pub(super) fn track_scroll(&mut self, action: &'static str, resumed_following: bool) {
         if self.scroll_adoption_emitted {
             return;
@@ -158,8 +149,6 @@ impl SessionUi {
         }
     }
 
-    /// Report the run's first selection copy (`tui selection used`),
-    /// fire-and-forget. `lines` is the copied text's line count.
     pub(super) fn track_selection(&mut self, lines: usize) {
         if self.selection_adoption_emitted {
             return;
@@ -172,7 +161,6 @@ impl SessionUi {
         }
     }
 
-    /// The run's first click-driven interaction (`tui click used`).
     pub(crate) fn track_click(&mut self, surface: &'static str) {
         if self.click_adoption_emitted {
             return;
@@ -185,20 +173,14 @@ impl SessionUi {
         }
     }
 
-    /// Take a pending `app.suspend` request: the interactive loop owns the
-    /// renderer that hands the terminal over.
     pub(crate) fn take_suspend_request(&mut self) -> bool {
         std::mem::take(&mut self.suspend_requested)
     }
 
-    /// Take a pending `app.editor.external` request: the interactive loop
-    /// performs the editor child's terminal handoff.
     pub(crate) fn take_external_editor_request(&mut self) -> Option<String> {
         self.external_editor_request.take()
     }
 
-    /// Report the run's first suspend cycle (`tui suspend used`),
-    /// fire-and-forget. `outcome` is `resumed` or `failed`.
     pub(crate) fn track_suspend_used(&mut self, outcome: &'static str) {
         if self.suspend_adoption_emitted {
             return;
@@ -211,9 +193,6 @@ impl SessionUi {
         }
     }
 
-    /// Report a builtin command submission (`agent command used`),
-    /// fire-and-forget like the scroll event: the command's handling never
-    /// waits on the telemetry flush.
     pub(super) fn track_command_used(&mut self, command: &'static str) {
         if let Some(telemetry) = self.telemetry.clone() {
             tokio::spawn(async move {
@@ -222,8 +201,6 @@ impl SessionUi {
         }
     }
 
-    /// Report a feature attempt's observed outcome (`agent feature
-    /// outcome`), fire-and-forget.
     pub(super) fn track_feature_outcome(
         &mut self,
         feature: &'static str,
@@ -249,9 +226,6 @@ impl SessionUi {
                 if active_session_id != self.active_session_id {
                     return;
                 }
-                // The run's stash keys the LATEST sequence the worker has reported: a turn during
-                // this run advances it, so the re-entry matches the post-turn value the next attach
-                // reports. Monotonic max: a replayed event never lowers it.
                 if meta_sequence > self.last_event_sequence {
                     self.last_event_sequence = meta_sequence;
                 }
@@ -289,9 +263,6 @@ impl SessionUi {
                     if let Some(factory_view) = view.run_page_mut() {
                         factory_view.apply_runs(Vec::new());
                     }
-                    // The factory page keeps its all-session rows: its
-                    // cache is not the closed session's scoped graph, so
-                    // only the epoch retires an in-flight reply.
                     self.update_subagent_summary(view);
                     match reason.as_str() {
                         "shutdown" => self.error_row(
@@ -356,7 +327,6 @@ impl SessionUi {
                     }
                 }
             }
-            // The roster push keeps the subagent summary counts live.
             DaemonClientEvent::RosterUpdate {
                 changed,
                 removed,
@@ -366,18 +336,12 @@ impl SessionUi {
                 self.update_subagent_summary(view);
                 self.dirty = true;
             }
-            // A heartbeat catalog change anywhere in the daemon: the scoped catalog refreshes in
-            // the background — the dock's counts follow even with the view closed.
             DaemonClientEvent::HeartbeatsChanged => {
                 self.spawn_heartbeat_refresh();
             }
-            // A background daemon-side catalog refresh changed the served snapshot (Rust-only
-            // no-stall picker-open extension): clients re-fetch instantly from the warm caches.
             DaemonClientEvent::ModelCatalogChanged => {
                 self.spawn_model_catalog_refresh();
             }
-            // A worker replacement superseded the id this client holds: the loop
-            // re-attaches to the session's current id (silent rebind, no banner).
             DaemonClientEvent::SessionBinding {
                 previous_active_session_id,
                 active_session_id,
@@ -404,7 +368,6 @@ impl SessionUi {
                 }
                 self.settled = None;
                 self.turn_error_shown = false;
-                // A new turn also settles leftovers from a lost turn-end frame.
                 crate::snapshot::settle_pending_tool_cards(
                     view,
                     &mut self.pending_tools,
@@ -424,13 +387,11 @@ impl SessionUi {
                     None => view.push_entry(ChatEntry::User { text }),
                 }
             }
-            // The other-client arm of a display-name move (`/name` sets it locally).
             TurnUpdate::SessionInfoChanged { name } => {
                 self.session_name = name;
                 view.chrome.chat_name = self.session_display();
                 self.dirty = true;
             }
-            // Keep the local tier state current; `/fast` reads it.
             TurnUpdate::ServiceTierChanged { tier } => {
                 self.service_tier = Some(tier);
                 view.chrome.service_tier.clone_from(&self.service_tier);
@@ -451,11 +412,6 @@ impl SessionUi {
                 tool_name,
                 args,
             } => {
-                // The failed frame's sweep owns the call: the run's late tool frames land
-                // on nothing. A start outside a live turn is one of those late
-                // frames — it would allocate a fresh card whose timer then
-                // reticks the settled id on this run's paints, so it lands
-                // on nothing too.
                 if !self.aborted_tools.contains(&tool_call_id) && self.turn_active {
                     crate::snapshot::apply_tool_execution_start(
                         view,
@@ -463,8 +419,6 @@ impl SessionUi {
                         &tool_name,
                         args,
                     );
-                    // Re-register the call in the pending map (a card may predate a
-                    // pending-state reset or arrive without its own streamed frame).
                     self.pending_tools.insert(tool_call_id.clone());
                     Self::set_working_activity("Executing", false, view);
                     self.track_live_tool_timer();
@@ -474,9 +428,6 @@ impl SessionUi {
                 tool_call_id,
                 partial,
             } => {
-                // A `starting` partial (python-kernel bootstrap) owns the loader note; other
-                // updates leave any current note alone. The note rides the landed-result gate so an
-                // aborted card's late frames cannot clobber the delivered turn's loader.
                 let loader_message = crate::snapshot::working_message_from_update(&partial);
                 if self.apply_tool_result(&tool_call_id, &partial, false, true, view) {
                     if let (Some(message), Some(working)) = (loader_message, view.working.as_mut())
@@ -490,8 +441,6 @@ impl SessionUi {
                 result,
                 is_error,
             } => {
-                // The landed-result gate keeps the loader safe: a late end frame from the aborted
-                // run must not rewrite the new turn's activity label or clear its loader note.
                 if self.apply_tool_result(&tool_call_id, &result, is_error, false, view) {
                     Self::set_working_activity("Waiting", false, view);
                     if let Some(working) = &mut view.working {
@@ -525,8 +474,6 @@ impl SessionUi {
                     "the turn ended before this call returned",
                 );
                 self.aborted_tools.clear();
-                // A provider failure already surfaced through the failed assistant message
-                // or the retry-exhausted banner; the turn result error is only a backstop.
                 if let (Some(error), false) = (error, self.turn_error_shown) {
                     view.push_entry(ChatEntry::Status {
                         text: format!("turn failed: {error}"),
@@ -541,11 +488,6 @@ impl SessionUi {
                 error_message,
                 reason,
             } => {
-                // The retry countdown loader replaces the working loader until the loop settles; a
-                // backup reason names the backup provider (no countdown). SANCTIONED DIVERGENCE
-                // (operator ruling 2026-09-23): the just-failed attempt's error row leaves the chat
-                // — the transient loader line is the ONE error shown while the episode runs, and
-                // the durable outcome row replaces it at the settle.
                 pop_superseded_attempt_row(view);
                 view.retry = Some(RetryState {
                     attempt,
@@ -571,10 +513,8 @@ impl SessionUi {
                 }
                 if final_error.is_some() {
                     self.turn_error_shown = true;
-                    // The give-up's final attempt is superseded by the ONE terminal line.
                     pop_superseded_attempt_row(view);
                 }
-                // A settled switch restores the primary provider.
                 if let Some(restored_model) = restored_model {
                     view.push_entry(ChatEntry::Status {
                         text: format!("Primary provider recovered — back on {restored_model}"),
@@ -586,22 +526,15 @@ impl SessionUi {
                 reason,
                 custom_instructions,
             } => {
-                // The compaction loader replaces the working loader; the generation bump retires
-                // every in-flight abort outcome from an earlier run's loader.
                 view.working = None;
                 view.compaction_generation += 1;
                 view.compaction = Some(CompactionState {
                     reason: CompactionReason::parse(&reason),
                     custom_instructions,
-                    // A fresh run starts with an empty live summary: a replayed
-                    // `compaction_start` after a re-attach drops the old partial text too.
                     summary: String::new(),
                 });
             }
             TurnUpdate::CompactionSummaryDelta { delta } => {
-                // One streamed chunk of the summary: append onto the live loader's state. A delta
-                // without a live loader (late attach, stale frame) drops — the settling end still
-                // carries the full summary.
                 if let Some(compaction) = view.compaction.as_mut() {
                     compaction.summary.push_str(&delta);
                 }
@@ -625,8 +558,6 @@ impl SessionUi {
                     }
                 }
                 if let Some(result) = result {
-                    // The display transcript keeps every row: the summary appends at the
-                    // compaction's own position.
                     view.push_entry(ChatEntry::CompactionSummary {
                         summary: result
                             .get("summary")
@@ -641,7 +572,6 @@ impl SessionUi {
                     });
                     self.compaction_settled = true;
                 } else if reason == "manual" {
-                    // Aborts and error messages surface only for user-issued compactions.
                     if aborted {
                         view.push_entry(ChatEntry::Status {
                             text: "\u{26a0} Error: Compaction cancelled".to_string(),
@@ -746,8 +676,6 @@ impl SessionUi {
                     injected_prompts,
                     suspended,
                 };
-                // A queue change under an active browse reconciles the selection: the cursor
-                // survives only when the addressed item is unchanged; a stale selection drops.
                 if let Some(selected) = self.queue_selection.selected() {
                     let (lane, index, text) =
                         (selected.lane, selected.index, selected.text.clone());
@@ -863,8 +791,6 @@ impl SessionUi {
         });
     }
 
-    /// Apply an assistant message frame: an open streaming message is updated in place; otherwise
-    /// the message expands into a chat component plus a card per tool call.
     fn apply_assistant_message(
         &mut self,
         message: &Value,
@@ -876,8 +802,6 @@ impl SessionUi {
             Self::track_stream_activity(event, view);
         }
         let (blocks, tool_calls) = assistant_message_parts(message);
-        // A message_start always opens a new streaming message; later frames
-        // update it in place.
         let starts_message = stream_event
             .and_then(|event| event.get("type"))
             .and_then(Value::as_str)
@@ -945,19 +869,12 @@ impl SessionUi {
             }
         }
         for (id, name, args) in &tool_calls {
-            // A streamed tool call first appears queued; the execution start flips it to running,
-            // later frames refresh its name and args. The failed run's late frames touch no card.
             if !self.aborted_tools.contains(id) {
                 crate::snapshot::apply_streamed_tool_card(view, id, name, args);
             }
             if starts_message {
-                // A new assistant message re-arms a reused id; a late `message_update` from a
-                // failed run must not. The re-armed invocation's next frame pushes its own fresh
-                // card.
                 self.aborted_tools.remove(id);
             }
-            // `message_update` registers every streamed call in the pending map
-            // (`message_start` and the final frame never do).
             if streaming && !starts_message && !self.aborted_tools.contains(id) {
                 self.pending_tools.insert(id.clone());
             }
@@ -968,9 +885,6 @@ impl SessionUi {
         }
     }
 
-    /// The final frame of a failed assistant message renders its error row: `aborted` always shows,
-    /// `error` only when the message carries no tool calls. A content-less provider failure stacks
-    /// its own error row per failed attempt instead of decorating the previous reply.
     fn finalize_assistant_error(
         &mut self,
         message: &Value,
@@ -978,8 +892,6 @@ impl SessionUi {
         open: Option<usize>,
         view: &mut AgentView,
     ) {
-        // An aborted run's row text is the client's own — the retry count and the working-elapsed
-        // suffix never ride the wire — and every pending tool card settles with the failure text.
         let stop_reason = message.get("stopReason").and_then(Value::as_str);
         let abort_text = if stop_reason == Some("aborted") {
             Some(crate::chat::live_abort_text(
@@ -1043,8 +955,6 @@ impl SessionUi {
         )));
     }
 
-    /// Attach a (partial or final) tool result to the matching card. Returns whether the result
-    /// landed (a card exists and is not aborted): the caller's loader work rides the same gate.
     fn apply_tool_result(
         &mut self,
         tool_call_id: &str,
@@ -1062,8 +972,6 @@ impl SessionUi {
             details: result.get("details").cloned().unwrap_or(Value::Null),
             is_error,
         };
-        // The result lands on the newest card carrying the id; the older settled
-        // card keeps its sweep-written result.
         let card_index = view
             .chat
             .iter()
@@ -1071,7 +979,6 @@ impl SessionUi {
         if let Some(index) = card_index {
             view.prepare_entry_mutation(index);
             if let Some(ChatEntry::Tool(card)) = view.chat.get_mut(index) {
-                // The failed frame's sweep owns the call: late result frames land on nothing.
                 if self.aborted_tools.contains(tool_call_id) || card.aborted {
                     return false;
                 }
@@ -1089,7 +996,6 @@ impl SessionUi {
         false
     }
 
-    /// Count live timer starts with the session's other interaction counters.
     fn track_live_tool_timer(&self) {
         let Some(telemetry) = self.telemetry.clone() else {
             return;
@@ -1099,8 +1005,6 @@ impl SessionUi {
         });
     }
 
-    /// `tui ipython bash rendered`: the settled ipython card that renders
-    /// as bash reports its bash share, primitives only.
     fn track_ipython_bash_rendered(&self, card: &crate::tool_card::ToolCallCard) {
         if !pa_types::ai::is_python_tool_name(&card.name) {
             return;
@@ -1118,7 +1022,6 @@ impl SessionUi {
         });
     }
 
-    /// Update the loader activity label (agent-activity tracker subset).
     fn set_working_activity(activity: &'static str, download: bool, view: &mut AgentView) {
         if let Some(working) = &mut view.working {
             working.activity = activity;

@@ -1,6 +1,3 @@
-//! The interactive run's entry points and open routes, the terminal/headless surface loop with the
-//! reconnect and settle gates, and the loop's timing constants.
-
 use super::{
     apply_startup_chrome, check_tmux_keyboard_setup, mpsc, run_onboarding_phase,
     spawn_session_reader, AgentView, Connection, ConnectionEffect, ConnectionEvent, DaemonClient,
@@ -12,59 +9,24 @@ use super::{
 use crate::suspend::SuspendTerminal;
 use anyhow::Context;
 
-/// Headless-only bound on the exit gate after [`UiInput::HeadlessDone`]: a settle member that never
-/// drains would otherwise park the run forever; green settles take milliseconds.
 const HEADLESS_SETTLE_TIMEOUT_MS: u64 = 60_000;
 
 const MIN_RENDER_INTERVAL: Duration = Duration::from_millis(16);
-/// The spinner's wall-clock cadence, not the render rate.
 const SPINNER_INTERVAL_MS: u128 = 80;
-/// The input-idle window the quiet tick waits out before materializing parked work.
 const QUIET_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The animating loader's next phase boundary, the wake the select needs
-/// while a quiet turn waits out its stream: TS `Loader`'s `setInterval`
-/// keeps painting the 80ms cadence through quiet turns, and this
-/// boundary is that interval's timer. The wake always precedes the
-/// phase change it observes — an off-by-one here parks the loop for a
-/// whole boundary instead of firing at the phase edge.
 fn next_spinner_deadline(started: Instant, now: Instant) -> Instant {
-    // The remainder form keeps the arithmetic bounded by one phase: a
-    // wide phase counter would truncate through `as usize` on 32-bit
-    // targets after ~10.9 years of continuous animation and arm an
-    // already-expired deadline, hot-spinning the select's wake.
     let into_phase = now.duration_since(started).as_millis() % SPINNER_INTERVAL_MS;
     now + Duration::from_millis((SPINNER_INTERVAL_MS - into_phase) as u64)
 }
 
-/// Run the interactive UI until the user exits (terminal) or the plan
-/// completes (headless).
-///
-/// Every error return funnels through the one exit restore: an early `?`
-/// between the surface mount and the deliberate tail teardown (a draw
-/// failure, a key-handler transport error, a suspend/resume failure)
-/// must not hand the shell a terminal still in TUI state — raw mode,
-/// the alternate screen, the enhancement modes armed. The restore is
-/// idempotent, so a return after the tail already ran (the startup
-/// refusal path finishes the surface itself) only re-emits the two
-/// unconditional tail bytes.
-/// The open route for one interactive run (TS `runAgentsViewLoop`'s
-/// open versus the CLI's own open): the agents-view open waits through a
-/// daemon update restart (TS #2391) instead of failing the open hard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionOpenRoute {
-    /// The CLI's open (`prime-agent`, `--resume`, `--attach`): a single attempt.
     Cli,
-    /// The agents view's open: waits through the update-restart window and retries; `panel`
-    /// mounts on open and its close returns to the agents view.
     AgentsView { panel: Option<SessionPanel> },
-    /// The return from a session the run requested: the requesting session reopens with its
-    /// origin panel mounted; waits through the update restart like the agents view's open.
     Origin(SelectionOrigin),
 }
 
-/// Run one interactive session (the CLI open route).
-///
 /// # Errors
 ///
 /// Returns `Err` when the interactive surface fails; the restore runs first whenever this run owned
@@ -76,9 +38,6 @@ pub async fn run_interactive(
     run_interactive_route(options, ui, SessionOpenRoute::Cli).await
 }
 
-/// Run one interactive session opened from the agents view (see
-/// [`SessionOpenRoute::AgentsView`]).
-///
 /// # Errors
 ///
 /// Returns `Err` when the interactive surface fails or the open waits out the update-restart
@@ -91,8 +50,6 @@ pub async fn run_interactive_agents_view_open(
     run_interactive_route(options, ui, SessionOpenRoute::AgentsView { panel }).await
 }
 
-/// Reopen the session that requested the session just left (see [`SessionOpenRoute::Origin`]).
-///
 /// # Errors
 ///
 /// Returns `Err` when the interactive surface fails or the open waits out the update-restart
@@ -110,17 +67,12 @@ async fn run_interactive_route(
     ui: UiMode,
     route: SessionOpenRoute,
 ) -> Result<InteractiveOutcome> {
-    // The headless harness never owned the terminal, so its error returns must not run a restore.
     let owns_terminal = matches!(ui, UiMode::Terminal);
-    // A terminal-mode error that fired BEFORE this surface mounted must not tear down whatever the
-    // CALLER had up.
     let surface_mounted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mounted = std::sync::Arc::clone(&surface_mounted);
     match run_interactive_surface(options, ui, route, mounted).await {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
-            // The adopting surface owns the release even when it fails before mounting; a
-            // fresh-pane pre-mount failure has nothing to release.
             if owns_terminal
                 && (surface_mounted.load(std::sync::atomic::Ordering::SeqCst)
                     || crate::altscreen::active())
@@ -132,10 +84,6 @@ async fn run_interactive_route(
     }
 }
 
-/// The `SubmitAndSettle` barrier's daemon round trip: submit the message
-/// as a `prompt_and_wait`, then read the session's event sequence through
-/// `get_rlm_children` — the one read-only command that reports it. Both
-/// requests are bounded by `timeout_ms`.
 async fn settled_sequence(
     client: &DaemonClient,
     active_session_id: String,
@@ -265,17 +213,11 @@ async fn run_interactive_surface(
     );
     if let Some(settings) = &options.client_settings {
         view.show_hardware_cursor = settings.show_hardware_cursor();
-        // A chat opens at the persisted `chatDetail` level; an unset store reads as the collapsed
-        // `overview` startup level (operator directive 2026-09-28).
         view.detail = crate::chat::Detail::from_wire_name(&settings.chat_detail());
     }
     apply_startup_chrome(&mut view, &options);
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiInput>();
-    // Headless verification runs capture the OSC 52 clipboard channel instead of the plain pipes.
     let headless = matches!(ui, UiMode::Headless(_));
-    // A panic between the mount below and the deliberate teardown must still hand the terminal
-    // back whole: the unwind guard fires the one exit restore (a set_hook cannot — tokio catches
-    // task panics).
     let _surface_restore = crate::exit_restore::SurfaceRestore::armed();
     let mut renderer = Renderer::setup(
         ui,
@@ -284,25 +226,6 @@ async fn run_interactive_surface(
         options.fullscreen_mouse,
         &surface_mounted,
     )?;
-    // The startup chrome paints before the session loads only for a NEW
-    // chat (TS `ui.start()` renders the banner once before the session
-    // loads): the startup chrome carries the zero dock a fresh session
-    // mounts (`apply_startup_chrome`), so the placeholder frame never
-    // reflows when the attach lands. A direct open into an existing
-    // session holds the previous surface instead (TS attaches BEFORE
-    // the chat mounts — main.ts and the agents view construct the chat
-    // over an already-attached connection whose `getInitialSnapshot`
-    // is cached, so the first visible frame is the content): the queued
-    // clear rides the first draw's single flush, which carries the
-    // complete frame — no splash flash, no panel appearing late over a
-    // half-open view.
-    //
-    // The same predicate names the surface the opening phase below may
-    // repaint: a NEW chat's chrome already mounted (its echo frames
-    // paint at the frame scheduler's cadence), while a held surface
-    // (a direct open into an existing session) and headless capture
-    // runs never paint during the open — the first draw stays the
-    // open's content frame.
     let opening_paints = !headless
         && matches!(
             &options.session,
@@ -313,23 +236,6 @@ async fn run_interactive_surface(
             crate::app::draw(renderer, &mut view)?;
         }
     }
-    // The startup open (TS `runAgentsViewLoop` -> `openAgentsViewSession`,
-    // TS #2391): an agents-view open that lands while the daemon prepares an
-    // update restart waits through the restart window (bounded, 500ms retry
-    // cadence, the attached-session reconnect budget) and retries against
-    // the successor instead of failing the open; the CLI route keeps the
-    // single attempt. The first attempt reuses the pre-mount connection; a
-    // retry reconnects fresh. Only the open waits — once the session is up,
-    // the reconnect loop owns the mid-chat restart window.
-    //
-    // The open runs as a BACKGROUND task: the opening phase below serves
-    // keystrokes while it completes. TS `init()` runs `ui.start()` (the
-    // input surface is live) and awaits `rebindCurrentSession()` on an
-    // already-serving event loop; the port's old shape ran the whole open
-    // pipeline before the run loop took its first input, so time-to-type
-    // waited on the create, the attach, the dock folds, and every daemon
-    // readiness behind them (the operator's input-latency report: first
-    // frame 40-52ms, keystroke echo ~250ms later warm, ~0.6-1.6s cold).
     let mut first_connection = Some((client, events));
     let mut open_task = {
         let options = options.clone();
@@ -355,11 +261,6 @@ async fn run_interactive_surface(
                 crate::update_restart_wait::DAEMON_UPDATE_RESTART_OPEN_WAIT_MS,
                 crate::update_restart_wait::DAEMON_UPDATE_RESTART_OPEN_RETRY_MS,
                 || {
-                    // The attempt future owns everything it touches (an
-                    // `async move` over clones taken here): an `FnMut`
-                    // closure's captures may not escape into the returned
-                    // future, so the synchronous body moves the pieces out
-                    // instead.
                     let first = first_connection.take();
                     let options = options.clone();
                     let notes_tx = notes_tx.clone();
@@ -415,36 +316,7 @@ async fn run_interactive_surface(
             .await
         })
     };
-    // The opening phase: the input surface serves keystrokes while the
-    // open task runs (AGENTS.md "Performance and the critical path": the
-    // input box mounts and accepts keystrokes without waiting on
-    // daemon/kernel/config readiness that is not user-visible work).
-    // Editor-level keys echo into the mounted startup chrome at the frame
-    // scheduler's cadence; everything else (submits, commands, overlay
-    // keys) queues in `pending` — the same deque the run loop drains —
-    // so typed-ahead is delivered, in order, the moment the open lands:
-    // never lost, never errored. The open's own result (success or the
-    // daemon-refusal arms below) is unchanged; only the WAIT moved off
-    // the input path.
-    //
-    // ORDERING (the contract the headless plans pin): the editor always
-    // holds a PREFIX of the user's input stream. The first input that
-    // must queue (a submit, an overlay key, a mouse report) parks the
-    // echo path for the rest of the phase — every later input queues
-    // behind it, so a typed `H` can never land in the editor ahead of a
-    // queued `ctrl+home` the user pressed first.
     let mut pending: VecDeque<UiInput> = VecDeque::new();
-    // Base parity for the stash restore (finding #3): a session-reopen
-    // launch (Resume/Attach — the shape that can carry a stashed draft)
-    // never accepts typed-ahead into the editor during the open. The
-    // fold's `restore_prompt_stash_on_open` gates on the editor being
-    // EMPTY, so echoing into it pre-restore would silently consume the
-    // restore (the draft stays stashed while the typed-ahead sits in its
-    // place). A reopen's typed-ahead queues instead and dispatches
-    // through the editor AFTER the fold's restore — base ordering
-    // exactly. A NEW session owns no stash, so its launches keep the
-    // echo path (headless new-session plans included: no stash exists to
-    // protect).
     let mut echoing = matches!(
         &options.session,
         SessionSelection::New | SessionSelection::NewChild { .. }
@@ -453,19 +325,9 @@ async fn run_interactive_surface(
     let mut last_render_at: Option<Instant> = None;
     let mut render_deadline: Option<Instant> = None;
     let mut opening_dirty = false;
-    // A first-run onboarding task owns the pane BEFORE the chat surface:
-    // the phase below consumes `ui_rx` itself once the open lands (it
-    // needs the session, so it cannot run during the opening phase). The
-    // opening loop must therefore not touch the channel on an onboarding
-    // launch — the login/trace dialogs' keystrokes stay queued in the
-    // channel for the phase to consume in order, exactly the base
-    // ordering for this flow (the editor-level echo service below is the
-    // chat chrome's surface, the pane a New chat's open actually mounts).
     let opening_serves_input = options.onboarding.is_none();
     let open_outcome = loop {
         tokio::select! {
-            // The open completing is the phase's exit; the failure arms
-            // below run against the same error exactly as before.
             open_result = &mut open_task => {
                 break match open_result {
                     Ok(outcome) => outcome,
@@ -483,24 +345,11 @@ async fn run_interactive_surface(
             }, if opening_serves_input => {
                 match maybe_input {
                     None => {
-                        // The reader side is gone: park the arm instead of
-                        // hot-spinning on the instantly-ready closed
-                        // channel while the open task still runs.
                         ui_input_closed = true;
                     }
                     Some(input) => match input {
                         UiInput::Key(key) => {
                             if let Some(id) = crate::keys::key_event_to_id(&key) {
-                                // `app.exit` on the empty editor (default
-                                // ctrl+d) is the one exit that must not
-                                // wait out the open: hand the terminal
-                                // back now (the open task dies with the
-                                // runtime; the daemon-side create, if it
-                                // already ran, leaves a resumable session
-                                // exactly like an exit right after the
-                                // open). A queue already holding input
-                                // keeps the exit's ordering instead: the
-                                // exit dispatches with the rest.
                                 if view
                                     .editor
                                     .keybindings()
@@ -515,23 +364,6 @@ async fn run_interactive_surface(
                                         ..Default::default()
                                     });
                                 }
-                                // Pure editor keys echo now (the TS
-                                // editor path) while the stream is still a
-                                // clean prefix — but only when the
-                                // effective keymap leaves the key to the
-                                // editor fallback (finding #1): a key the
-                                // post-open dispatch would claim for an
-                                // app/session action keeps its normal
-                                // route, queued behind the open and
-                                // dispatched through the full
-                                // keymap-aware ladder at the fold, instead
-                                // of becoming a stray editor motion (the
-                                // misroute: default `left` on the empty
-                                // editor is `app.agents.back`, and a
-                                // user-bound space or single char runs its
-                                // bound action). The first queue parks
-                                // the echo path so later keys cannot jump
-                                // it.
                                 let editor_motion = matches!(
                                     id.as_str(),
                                     "backspace" | "delete" | "left" | "right" | "space"
@@ -561,19 +393,11 @@ async fn run_interactive_surface(
                             }
                         }
                         UiInput::Resize => {
-                            // Geometry is order-insensitive, so the resize
-                            // always applies now: the same update the run
-                            // loop's resize arm performs, so the editor lays
-                            // its window out against the new row count and
-                            // the echo frames below paint at the new
-                            // geometry instead of the stale one.
                             if let Ok((_width, height)) = crossterm::terminal::size() {
                                 view.set_terminal_rows(height);
                             }
                             opening_dirty = true;
                         }
-                        // A write boundary carries no input: the echo continues, and queued
-                        // typed-ahead materializes on the run loop's tick after the open.
                         UiInput::InputChunkEnd => {}
                         other => {
                             echoing = false;
@@ -581,9 +405,6 @@ async fn run_interactive_surface(
                         }
                     },
                 }
-                // The echo frame coalesces on the run loop's own
-                // MIN_RENDER_INTERVAL: a typing burst paints as one
-                // frame, a lone key paints immediately.
                 if opening_paints && opening_dirty {
                     let now = Instant::now();
                     if last_render_at
@@ -601,8 +422,6 @@ async fn run_interactive_surface(
                     }
                 }
             }
-            // The coalesced echo frame's deadline (armed only while a
-            // dirty frame waits out the render interval).
             () = async {
                 match render_deadline {
                     Some(deadline) => {
@@ -623,11 +442,6 @@ async fn run_interactive_surface(
     let ((events, mut session), waited_for_update_restart) = match open_outcome {
         Ok(opened) => opened,
         Err(error) => {
-            // A daemon refusal for the startup create/attach/resume: the pane hands off to the
-            // agents view instead of dying to the shell; only transport/protocol failures stay
-            // fatal. The unknown-session check matches the daemon's RAW refusal message exactly -
-            // it must name this attach's own selector - so a selector containing the phrase could
-            // not forge it.
             let unknown_session_refusal = |selector: &str| {
                 let expected = format!("Unknown active session: {selector}");
                 error.chain().any(|cause| {
@@ -638,7 +452,6 @@ async fn run_interactive_surface(
             };
             if let SessionSelection::Attach(selector) = &options.session {
                 if unknown_session_refusal(selector) {
-                    // The handoff keeps the process alive: disarm the double-Ctrl+C watchdog.
                     exit_guard.cancel();
                     let frames = renderer.finish(&mut view, true);
                     return Ok(InteractiveOutcome {
@@ -651,9 +464,6 @@ async fn run_interactive_surface(
                     });
                 }
             }
-            // A response/handshake timeout (the daemon alive but slow at load) is a hiccup, not a
-            // protocol failure: the same session-picker fallback, never a fatal exit (operator
-            // directive 2026-09-24).
             if crate::daemon_client::is_daemon_timeout(&error) {
                 exit_guard.cancel();
                 let frames = renderer.finish(&mut view, true);
@@ -675,8 +485,6 @@ async fn run_interactive_surface(
                     ..Default::default()
                 });
             }
-            // The open wait's deadline failure is the same handoff: the guidance to retry must land
-            // on the view the user came from.
             if crate::update_restart_wait::is_update_restart_deadline_error(&error) {
                 exit_guard.cancel();
                 let frames = renderer.finish(&mut view, true);
@@ -687,7 +495,6 @@ async fn run_interactive_surface(
                     ..Default::default()
                 });
             }
-            // The surface is already up: hand the terminal back before the CLI reports the failure.
             if renderer.is_terminal() {
                 exit_guard.arm_for_exit();
             }
@@ -732,7 +539,6 @@ async fn run_interactive_surface(
         });
         session.dirty = true;
     }
-    // An open that waited through the update restart says so in the session's first status row.
     if waited_for_update_restart {
         let notice = crate::update_restart_wait::DAEMON_UPDATE_RESTART_WAIT_NOTICE;
         view.push_entry(crate::chat::ChatEntry::Status {
@@ -741,7 +547,6 @@ async fn run_interactive_surface(
         });
         session.dirty = true;
     }
-    // The ban-risk warning on an Anthropic subscription credential at startup.
     if let Some(provider) = session.current_model_provider().await {
         session
             .maybe_warn_anthropic_subscription_auth_if_subscribed(
@@ -750,14 +555,7 @@ async fn run_interactive_surface(
             )
             .await;
     }
-    // The once-per-installation telemetry disclosure (TS
-    // agent-session-services): rendered as an info row here — the alt
-    // screen hides any pre-TUI stderr print, so the row is the only
-    // shape the user actually sees.
     session.maybe_show_telemetry_notice(&mut view);
-    // TS `restorePromptStashOnOpen`: a draft stashed on the way out (a
-    // previous chat view of this session left via the agents view or a
-    // switch) returns to the editor when its chat reopens.
     session.restore_prompt_stash_on_open(&mut view);
     match route {
         SessionOpenRoute::AgentsView { panel: Some(panel) } => {
@@ -768,14 +566,9 @@ async fn run_interactive_surface(
         }
         SessionOpenRoute::AgentsView { panel: None } | SessionOpenRoute::Cli => {}
     }
-    // Declared above the onboarding phase: the pane's drive marks it.
     let mut headless_done = false;
-    // The settle bound's deadline (see [`HEADLESS_SETTLE_TIMEOUT_MS`]).
     let mut headless_settle_deadline: Option<Instant> = None;
     let mut headless_settle_pending = false;
-    // First-run onboarding owns the pane before the session screen: a ready home sees the trace
-    // question alone, a not-ready home runs the full sign-in flow, and the marker gate keeps it
-    // one-shot.
     if let Some(task) = options.onboarding.clone() {
         let mut drive = PaneDrive {
             ui_rx: &mut ui_rx,
@@ -788,11 +581,8 @@ async fn run_interactive_surface(
         let exit_requested =
             run_onboarding_phase(&task, &mut session, &mut view, &mut drive).await?;
         if exit_requested {
-            // The exit deadline is armed from the moment the run decides to leave: no cleanup below
-            // may block past it.
             exit_guard.arm_for_exit();
             session.detach_for_exit().await;
-            // The user quit at the onboarding screen: still hand the terminal back.
             renderer.finish(&mut view, false);
             return Ok(InteractiveOutcome {
                 active_session_id: session.active_session_id.clone(),
@@ -819,12 +609,6 @@ async fn run_interactive_surface(
             .await?;
     }
 
-    // The fold's first frame must land before the opening phase's
-    // typed-ahead queue dispatches: base painted it between the fold and
-    // the first input (the select round-trip owns one frame per
-    // iteration), and a pre-loaded queue would otherwise starve it — the
-    // queued inputs would paint only their own deltas over a state the
-    // verifier never saw rendered.
     if !pending.is_empty() && session.dirty {
         if let Some(renderer) = renderer.is_terminal_mut() {
             crate::app::draw(renderer, &mut view)?;
@@ -885,9 +669,6 @@ async fn run_interactive_surface(
             }
         }
 
-        // The OSC 8 hyperlink capability settles once per run: one adoption event reports the gate.
-        // The flush shutdown can wait out a slow endpoint, so the event is spawned instead of
-        // awaited.
         if hyperlinks_pending {
             if let Some(telemetry) = session.telemetry.clone() {
                 let enabled = crate::hyperlinks::hyperlinks_enabled();
@@ -898,18 +679,10 @@ async fn run_interactive_surface(
             hyperlinks_pending = false;
         }
 
-        // Drain the whole queued input batch in this one iteration (TS dispatches every event of
-        // a stdin chunk): a burst applies as one batch instead of one render pass per event. A
-        // WaitIdle step is a barrier: it holds at the queue head until the turn finishes.
         let mut inputs_pending = !pending.is_empty();
         while inputs_pending {
             if let Some(UiInput::WaitIdle { timeout_ms }) = pending.front() {
                 let timeout_ms = *timeout_ms;
-                // A parked follow-up/steering message keeps the barrier waiting until the session
-                // delivers it, and so does a picked-up message whose turn is still preparing (the
-                // daemon drops it from the lanes before the turn starts); a submit whose round
-                // trip is still armed holds the barrier too (the async submit resolves off the
-                // render path).
                 if session.turn_active
                     || !view.queued.is_empty()
                     || view.queued.starting.is_some()
@@ -934,9 +707,6 @@ async fn run_interactive_surface(
                 }
                 _ => None,
             } {
-                // The supervisor races its response and event queues in
-                // one select, so the response arriving proves nothing:
-                // hold until this run has processed the settled sequence.
                 let Some((settled, deadline)) = settle_target else {
                     match settled_sequence(
                         &session.client,
@@ -976,10 +746,6 @@ async fn run_interactive_surface(
                 }
                 _ => None,
             } {
-                // The render barrier: `WaitRender` holds until a frame rendered after arming
-                // contains the needle; `WaitGone` holds until the newest frame cleared it (the
-                // baseline is recorded at arming). The timeout note never embeds the needle:
-                // quoting it would make a timed-out wait satisfy the very condition that failed.
                 let current_state_ok = renderer.headless_frames().is_some_and(|frames| {
                     frames
                         .last()
@@ -1028,10 +794,6 @@ async fn run_interactive_surface(
                     }
                 }
             } else if let Some(input) = pending.pop_front() {
-                // Timing markers observe the previous frame without dirtying the view or
-                // adding a select/render iteration to the measured input sequence. The render
-                // count rides along: the frame capture dedupes on plain text, so restyle-only
-                // renders need a separate witness.
                 if let UiInput::Timestamp(sender) = input {
                     sender.send((Instant::now(), renderer.headless_renders()))?;
                     continue;
@@ -1045,22 +807,14 @@ async fn run_interactive_surface(
                         session.stop_selection_auto_scroll();
                         match session.handle_key(key, &mut view, &mut running).await {
                             Ok(()) => {}
-                            // A daemon refusal or a connection failure on this key's request
-                            // surfaces an error row and keeps the loop running with the editor
-                            // state preserved — a failed request never exits the client.
                             Err(error)
                                 if crate::daemon_client::is_daemon_rejection(&error)
                                     || crate::daemon_client::is_daemon_unreachable(&error) =>
                             {
                                 session.error_row(&format!("{error:#}"), &mut view);
                             }
-                            // Everything else (protocol corruption) stays fatal.
                             Err(error) => return Err(error),
                         }
-                        // Hand the terminal to the shell and stop the process group; execution
-                        // continues here once the user foregrounds the process, where the cycle
-                        // re-applies raw mode, the alt screen, and SGR mouse tracking. Headless
-                        // runs keep no terminal renderer, so the request is observed and dropped.
                         if session.pending_traces_login() {
                             session.run_traces_login(&mut view);
                         }
@@ -1076,15 +830,10 @@ async fn run_interactive_surface(
                                 Err(error) => {
                                     session.track_suspend_used("failed");
                                     session.error_row(&format!("{error:#}"), &mut view);
-                                    // Try to take the terminal back so the run stays usable; if
-                                    // that also fails, the draw below surfaces the broken frame.
                                     let _ = renderer.resume();
                                 }
                             }
                         }
-                        // Hand the terminal to the editor, then resume. The input reader would
-                        // steal the editor's keys, so it stops (flag + join) and respawns after the
-                        // resume.
                         if let Some(command) = session.take_external_editor_request() {
                             let reader = match &renderer {
                                 Renderer::Terminal {
@@ -1124,12 +873,10 @@ async fn run_interactive_surface(
                                     }
                                     Err(error) => Err(error),
                                 };
-                                // SIGINT is back to default before the surface takes over.
                                 if crate::suspend::supported() {
                                     use crate::suspend::SuspendSignals;
                                     let _ = signals.restore_sigint();
                                 }
-                                // The surface returns even when the editor run failed.
                                 let resumed = TerminalHandoff {
                                     renderer: &mut renderer,
                                     view: &mut view,
@@ -1173,8 +920,6 @@ async fn run_interactive_surface(
                             )
                             .await;
                         if let Err(error) = dispatched {
-                            // A rejected submission surfaces the `⚠ Error` row and keeps the client
-                            // mounted with the draft restored.
                             session.error_row(&format!("{error:#}"), &mut view);
                             view.editor.set_text(&text);
                             session.dirty = true;
@@ -1203,21 +948,13 @@ async fn run_interactive_surface(
                         unreachable!("barrier handled above")
                     }
                 }
-                // Paint the handled input in this iteration: the select below can otherwise wait
-                // out its 50ms tick before the next draw, felt as keystroke-to-render lag. A
-                // handoff paints nothing: the next surface owns the pane.
                 if let Some(renderer) = renderer
                     .is_terminal_mut()
                     .filter(|_| !chunk_end || session.dirty)
                 {
                     if !session.open_agents_view && session.pending_selection.is_none() {
-                        // The inline paint must reflect tray state the handled key just armed (the
-                        // Ctrl+C exit hint): the refresh below the select only reaches the frame
-                        // gate, and the inline paint clears `dirty` — an idle terminal would
-                        // otherwise never show the armed hint.
                         view.chrome.tray_override = session.tray_override(&view);
                         crate::app::draw(renderer, &mut view)?;
-                        // The 16ms gate measures its interval from this frame.
                         last_render_at = Some(Instant::now());
                         last_pulse_phase = view.pulse_frame;
                         render_deadline = None;
@@ -1246,23 +983,13 @@ async fn run_interactive_surface(
                     session.exit_reason = "session_request";
                     break;
                 }
-                // Headless input keeps the one-step-per-iteration order the plans were written
-                // against: every step renders before the next applies (the captured frame sequence
-                // IS the verifier evidence). The terminal path keeps the full batch drain.
                 if !renderer.is_terminal() {
                     inputs_pending = false;
                 }
             } else {
-                // Without this arm the drain loop would spin on the empty queue — the select
-                // below would never run again, starving every render and input after the first
-                // batch.
                 inputs_pending = false;
             }
         }
-        // The headless exit gate: the plan completed, and the run ends once every settle member
-        // drains (an in-flight `/share` upload or inline auth flow holds the run open like an
-        // active turn; a live terminal never ends the run on its own). The members are snapshotted
-        // so the bound below can name what stuck.
         let settle = headless_done.then(|| {
             HeadlessSettle::snapshot(&session, &view, pending.len(), wait_idle_deadline.is_some())
         });
@@ -1270,9 +997,6 @@ async fn run_interactive_surface(
             if settle.settled() {
                 break;
             }
-            // The settle bound: the gate's wait is the harness's only unbounded one, so a member
-            // that never drains fails the run with its name instead of wedging the test binary
-            // forever (the CI wedge family).
             headless_settle_pending = true;
             let deadline = headless_settle_deadline
                 .get_or_insert(Instant::now() + Duration::from_millis(HEADLESS_SETTLE_TIMEOUT_MS));
@@ -1285,20 +1009,11 @@ async fn run_interactive_surface(
             }
         }
 
-        // An exit key must not wait out the select: the loop condition consumes
-        // `running`/`exit_requested` at the NEXT wake, and the input batch's bare `break` only
-        // leaves the batch. The frame arm is the one that can wake now, so a pending exit takes it
-        // immediately — the tail pass paints its final frame within the same iteration.
         if (!running || session.exit_requested)
             && render_deadline.is_none_or(|deadline| deadline > Instant::now())
         {
             render_deadline = Some(Instant::now());
         }
-        // The frame-wake inventory: every pending-work state whose observation needs a loop
-        // iteration arms the frame deadline here, pre-select. A dirty frame (the open's first
-        // paint; a keystroke's toast or hint) must not park behind a select that has no other wake.
-        // The headless barriers' deadlines and the hint/toast expiry arm HERE, not after the frame
-        // gate.
         if (session.dirty || session.wants_transcript_page(&view)) && render_deadline.is_none() {
             render_deadline = Some(Instant::now());
         }
@@ -1324,12 +1039,6 @@ async fn run_interactive_surface(
                 render_deadline = Some(expiry);
             }
         }
-        // The animating loader's next phase boundary: every paint clears
-        // the deadline it satisfied, and the boundary is the only wake a
-        // quiet turn has between stream events (a running tool, a
-        // provider gap, silent thinking) — without this arm the select
-        // parked until the 2s bash-activity poll, freezing the spinner
-        // and skipping whole seconds of the elapsed counter.
         if let Some(started) = anim_started {
             let next = next_spinner_deadline(started, Instant::now());
             if render_deadline.is_none_or(|armed| next < armed) {
@@ -1379,22 +1088,14 @@ async fn run_interactive_surface(
             } => {
                                 if let Some(event) = maybe_event {
                     session.apply_client_event(event, &mut view);
-                    // Batch the rest of the queued frames: a stream burst applies as one
-                    // transcript pass instead of one full re-layout per frame.
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    // A settled turn or compaction refreshes the tray's context usage.
                     let compaction_settled = std::mem::take(&mut session.compaction_settled);
                     if compaction_settled || (was_active && !session.turn_active) {
                         session.refresh_stats().await;
                         session.rebuild_tray(&mut view);
                     }
-                    // A `session_binding` supersede notice: the session lives under a new active
-                    // id, so re-attach to it — the transcript rebuilds from the snapshot (silent,
-                    // no banner). A failed re-attach changes nothing (the old one detaches only
-                    // after a new attach succeeds); the next supersede notice or submit-path retry
-                    // re-attaches once a worker can serve the session.
                     if let Some(current) = session.pending_rebind.take() {
                         match session
                             .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
@@ -1439,10 +1140,6 @@ async fn run_interactive_surface(
                 }
             }
             maybe_input = async {
-                // The headless driver drops its sender once it has queued its last step, while
-                // that step can still wait behind a barrier in `pending`. A closed recv is
-                // always ready: polling it would keep this loop from ever parking and starve the
-                // daemon reader that delivers the turn end the barrier waits for.
                 if ui_input_closed {
                     std::future::pending::<Option<UiInput>>().await
                 } else {
@@ -1450,8 +1147,6 @@ async fn run_interactive_surface(
                 }
             } => {
                 if let Some(input) = maybe_input {
-                    // A keystroke restarts the window: the rest of a typed burst (a
-                    // command plus its Enter) applies before a parked request materializes.
                     if matches!(input, UiInput::Key(_) | UiInput::Paste(_)) {
                         quiet_tick_deadline = None;
                     }
@@ -1468,10 +1163,6 @@ async fn run_interactive_surface(
             } => {
                 match maybe_theme {
                     Some(loaded) => {
-                        // The background resolve landed: swap the painted
-                        // `prime` placeholder for the resolved theme unless a
-                        // newer `/settings` selection or `/reload` already
-                        // took effect while startup was resolving.
                         if !session.theme_override_applied {
                             if session.theme_preview_active {
                                 session.pending_startup_theme = Some(loaded);
@@ -1650,7 +1341,6 @@ async fn run_interactive_surface(
                         session.connection_event(ConnectionEvent::ConnectFailed, &mut view);
                     }
                     Err(_) => {
-                        // The attempt leg was dropped: the next tick re-arms.
                     }
                 }
             }
@@ -1679,8 +1369,6 @@ async fn run_interactive_surface(
                 .await;
                 match attempt {
                     Ok(Ok(())) => {
-                        // The resynced transcript replaces the chat, then the reconnected status
-                        // lands on the rebuilt chat.
                         session.resync_view(anchor, &mut view).await;
                         session.connection_event(ConnectionEvent::SessionAttached, &mut view);
                         session.spawn_heartbeat_refresh();
@@ -1702,10 +1390,6 @@ async fn run_interactive_surface(
                 }
             }
             () = async {
-                // The quiet tick runs only while work is actually pending: a parked editor
-                // autocomplete request (suggestions resolve asynchronously after the keystroke
-                // batch, so the dropdown opens only once typing pauses) or an armed selection
-                // auto-scroll. An idle surface parks this arm.
                 match quiet_tick_deadline {
                     Some(deadline) => {
                         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
@@ -1734,12 +1418,6 @@ async fn run_interactive_surface(
                 session.refresh_heartbeat_countdowns(&mut view);
             }
             () = async {
-                // The factory lane's 2s poll: the bash poll's cadence
-                // and gate, armed on daemons that advertise the
-                // factory lane. The poll runs whether or not the page
-                // is open (the dock's factory count stays live); an
-                // open page adds its selected run's watch ahead of the
-                // graph inside the same serialized cycle.
                 if !factory_refresh_wanted {
                     std::future::pending::<()>().await;
                 }
@@ -1789,9 +1467,6 @@ async fn run_interactive_surface(
             if phase != last_pulse_phase {
                 session.dirty = true;
             }
-            // Arm the next phase boundary: without a deadline the select
-            // would only wake on the 50ms tick, adding up to a full tick
-            // of spinner latency to every phase change.
             let next_phase = next_spinner_deadline(started, now);
             if render_deadline.is_none_or(|deadline| deadline > next_phase) {
                 render_deadline = Some(next_phase);
@@ -1801,9 +1476,6 @@ async fn run_interactive_surface(
             last_pulse_phase = usize::MAX;
         }
 
-        // The Ctrl+C exit hint expires on a timer: once the window passed, the hint row repaints
-        // away — the expiry's wake arm lives in the pre-select inventory, and the same
-        // iteration's frame gate repaints it away.
         if session.ctrl_c_hint_expiry().is_some() {
             hint_painted = true;
         } else if hint_painted {
@@ -1811,20 +1483,12 @@ async fn run_interactive_surface(
             hint_painted = false;
         }
 
-        // The action toasts auto-dismiss on their TTL: once one goes, the overlay repaints away.
         if view.toasts.prune_expired(Instant::now()) {
             session.dirty = true;
         }
 
-        // The tray override row follows the session's hint state on every frame. Refreshed here —
-        // after the select, right before the paint — because a loop-top refresh goes stale across
-        // the select's sleep: the expiry wake would repaint the hint with the pre-sleep value.
         view.chrome.tray_override = session.tray_override(&view);
 
-        // The frame gate: at most one render per MIN_RENDER_INTERVAL_MS — every state change inside
-        // the window coalesces into the next frame (a stream burst renders at most one frame per
-        // tick), and a dirty state waits for the deadline arm above instead of burning a render
-        // now.
         if session.dirty {
             if let Some(renderer) = renderer.is_terminal_mut() {
                 let interval_elapsed =
@@ -1835,9 +1499,6 @@ async fn run_interactive_surface(
                     last_render_at = Some(Instant::now());
                     last_pulse_phase = view.pulse_frame;
                     render_deadline = None;
-                    // The attach fold arms this once: the first frame that renders the rebuilt
-                    // transcript materializes its visible window, so return that freed heap right
-                    // after the frame paints instead of keeping the resume's peak resident.
                     if session.take_trim_after_frame() {
                         pa_types::memory_release::trim_freed_heap();
                     }
@@ -1845,21 +1506,12 @@ async fn run_interactive_surface(
                     render_deadline = Some(last_render_at.unwrap() + MIN_RENDER_INTERVAL);
                 }
             } else {
-                // Headless capture keeps the per-change frame sequence
-                // the verifiers assert on: no wall-clock interval applies.
-                // The paint bookkeeping matches the terminal's: a paint
-                // satisfied the armed deadline, and the pre-select
-                // inventory re-arms every wake still pending, so the
-                // harness runs the terminal's wake path.
                 renderer.render_headless(&mut session, &mut view);
                 session.dirty = false;
                 last_pulse_phase = view.pulse_frame;
                 render_deadline = None;
             }
         } else if render_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-            // A fired deadline with nothing dirty to paint must not re-fire on every iteration
-            // (the arm would return immediately): drop it. A future arm (the spinner's next phase
-            // boundary) stays — the select needs that wakeup.
             render_deadline = None;
         }
         if session.exit_requested {
@@ -1868,17 +1520,8 @@ async fn run_interactive_surface(
         }
     }
 
-    // The run decided to leave: arm the force-quit deadline so every cleanup step below is
-    // best-effort — a wedged shutdown cannot hold the process open past it. A handoff (agents-back,
-    // a `/resume` selection) is a view switch, not an exit: arming here turned a busy box's slow
-    // switch into a mid-teardown process kill ("shutdown stalled; forced exit.", the live report),
-    // so the deadline covers only the leaves that end this process.
     let handing_off = session.open_agents_view || session.pending_selection.is_some();
     if renderer.is_terminal() && !session.open_agents_view {
-        // Leaving the run flushes only the history already loaded and contiguous with
-        // the tail: an unfinished page is abandoned (dropping the task aborts its
-        // request), a page that already arrived applies, and a resident run cut off
-        // from the tail drops before the flush.
         session.window.retire_fetch();
         while let Ok(note) = page_rx.try_recv() {
             session.apply_transcript_page(note, &mut view);
@@ -1888,14 +1531,8 @@ async fn run_interactive_surface(
     if renderer.is_terminal() && !handing_off {
         exit_guard.arm_for_exit();
     }
-    // A handoff stashes the live draft for the session being left; every exit releases the
-    // run's binding (a held draft stays in the store for the next view).
     if session.open_agents_view || session.pending_selection.is_some() {
         session.stash_draft_for_agents_view(&view);
-        // The cross-view layout handoff (view::handoff): hold the last frame's visible-window packs
-        // keyed by the LATEST event sequence this run has seen, so the unchanged-session re-entry's
-        // first draw reuses them. A cursor-less attach never keys (the collapsed default identity
-        // could alias).
         if session.attach_cursor_present {
             view.stash_layout_handoff(
                 &session.session_id,
@@ -1905,25 +1542,16 @@ async fn run_interactive_surface(
         }
     }
     session.release_prompt_stash_session();
-    // Fetch the session stats while the connection is alive, then print the resume hint after
-    // teardown; the agents-view handoff never prints it, so the round-trip is dead work on that
-    // path.
     let resume_hint = if session.open_agents_view {
         None
     } else {
         session.exit_resume_hint().await
     };
-    // Detach explicitly so the session's attached-client count stays honest; bounded hard: a
-    // wedged worker socket can never hold the exit path. The agents-view handoff fires the detach
-    // in the background instead (bookkeeping must not delay the switch).
     if session.open_agents_view {
         session.detach_for_handoff();
     } else {
         session.detach_for_exit().await;
     }
-    // `tui exit` (schema v1): how the run ended. Bounded the same way as the detach — telemetry
-    // must never hold the exit path open. The handoff still emits the event but does not wait for
-    // the flush.
     let exit_reason = session.exit_reason();
     let turn_active_at_exit = session.turn_active;
     if let Some(telemetry) = session.telemetry.clone() {
@@ -1940,8 +1568,6 @@ async fn run_interactive_surface(
                     .await;
         }
     }
-    // Agents-back and `/resume` hand the pane to the agents view; the alternate screen stays in
-    // place for it (TS `stop({ preserveAltScreen: true })`).
     let preserve_alt_screen = session.open_agents_view;
     let outcome = InteractiveOutcome {
         active_session_id: session.active_session_id.clone(),
@@ -1949,8 +1575,6 @@ async fn run_interactive_surface(
         resume_hint,
         last_assistant_text: session.last_assistant_text.clone(),
         frames: renderer.finish(&mut view, preserve_alt_screen),
-        // The headless OSC 52 capture (terminal runs wrote the sequences to stdout as they
-        // happened).
         clipboard_emissions: session.take_osc_emissions(),
         return_to_agents_view: preserve_alt_screen,
         agents_view_scope: session.scoped_agents_view.take(),
@@ -1959,7 +1583,6 @@ async fn run_interactive_surface(
         selection_origin: session.pending_selection_origin,
         copies: std::mem::take(&mut session.copies),
         opened_urls: std::mem::take(&mut session.opened_urls),
-        // The view's status line keeps the wait notice when the chat hands back.
         agents_view_notice: if waited_for_update_restart && preserve_alt_screen {
             Some(crate::update_restart_wait::DAEMON_UPDATE_RESTART_WAIT_NOTICE.to_string())
         } else {
@@ -1967,24 +1590,15 @@ async fn run_interactive_surface(
         },
         handoff_seeds: view.handoff_seeds,
     };
-    // The agents-view handoff's background detach owns this connection now; every other exit
-    // closes it here.
     if !preserve_alt_screen {
         session.client.close();
     }
-    // A handoff lets the process keep running: retire the watchdog. Every other completion is a
-    // process exit, where the deadline dies with the process — or fires when the exit wedged,
-    // which is the point.
     if outcome.return_to_agents_view || outcome.selection_request.is_some() {
         exit_guard.cancel();
     }
     Ok(outcome)
 }
 
-/// Resolve the theme name for a chat surface open/reopen: prefer the live
-/// persisted setting so switching themes in `/settings` carries over when
-/// reopening a chat from the agents view instead of snapping back to the
-/// process-startup `options.theme`.
 fn resolve_startup_theme_name(
     fallback: &str,
     settings: Option<&dyn crate::client_settings::ClientSettings>,
@@ -2014,9 +1628,6 @@ fn startup_theme(
                 Some(resolution),
             );
         }
-        // Built-in themes paint immediately with zero I/O, while warming the
-        // package/theme context off-thread so opening `/settings` reads a warm
-        // cache without ever blocking the UI task.
         tokio::task::spawn_blocking(move || {
             let _ = settings.theme_context();
         });
@@ -2031,12 +1642,6 @@ fn startup_theme(
 mod tests {
     use super::*;
 
-    /// The boundary the select arms is always the current phase's
-    /// 80ms edge — the wake must precede the phase change it observes
-    /// (an off-by-one parks the loop for a whole boundary). Samples sit
-    /// at least a millisecond inside their phase because `Instant`
-    /// round-trips can lose sub-millisecond ticks on the platform
-    /// clock, and the phase is floored from whole milliseconds.
     #[test]
     fn spinner_deadline_is_the_current_phase_edge() {
         let started = Instant::now();
@@ -2049,12 +1654,6 @@ mod tests {
         assert_eq!(next_spinner_deadline(started, at(239)), at(240));
     }
 
-    /// The first paint must never await the custom theme's package resolve
-    /// (AGENTS.md): the gated settings stand in for a wedged `npm root -g`
-    /// behind `PackageManager::resolve`. The startup plan hands back the
-    /// `prime` placeholder while the resolver still hangs, and the released
-    /// resolver still delivers the loaded theme; a built-in name never
-    /// reaches the resolver at all.
     #[test]
     fn startup_theme_never_blocks_the_first_frame_on_a_hanging_resolver() {
         tokio::runtime::Runtime::new()
@@ -2083,7 +1682,6 @@ mod tests {
             gate.clone(),
         ));
 
-        // Built-in names skip the resolver entirely: no channel, no I/O.
         let (builtin, builtin_resolution) = startup_theme("dark", Some(settings.clone()));
         assert!(builtin_resolution.is_none());
         assert!(
@@ -2091,15 +1689,9 @@ mod tests {
             "a built-in name loads without the resolver"
         );
 
-        // The paint path's contract, run as its own task so a regression
-        // back to an awaited resolve reds the timeout instead of wedging
-        // the suite (an inner assert failure reds through the join error).
         let hand_off = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             tokio::spawn(async move {
-                // A panic anywhere below must not leave the parked resolver
-                // wedging the runtime shutdown: the guard releases the gate
-                // on the way out.
                 struct ReleaseGateOnDrop(std::sync::Arc<crate::client_settings::ThemeContextGate>);
                 impl Drop for ReleaseGateOnDrop {
                     fn drop(&mut self) {
@@ -2123,10 +1715,6 @@ mod tests {
                     "the first frame paints the prime placeholder"
                 );
 
-                // The resolve must have entered the gated settings before the
-                // boundary is meaningful: a resolver that never starts reports
-                // here, not as a vacuous hand-off (the wait self-bounds so the
-                // parked probe cannot outlive the join).
                 let entered_gate = gate.clone();
                 let entered = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
@@ -2141,9 +1729,6 @@ mod tests {
                     "the background resolve entered the gated settings"
                 );
 
-                // The released resolve still delivers the loaded theme:
-                // completion is awaited on the channel, the timeout only
-                // bounds failure.
                 gate.release();
                 let delivered =
                     tokio::time::timeout(std::time::Duration::from_secs(1), resolution.recv())

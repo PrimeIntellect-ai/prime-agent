@@ -4,7 +4,6 @@ fn provider(base: &str) -> CombinedAutocompleteProvider {
     CombinedAutocompleteProvider::from_registry(std::path::PathBuf::from(base))
 }
 
-/// The suggestions of a synchronous lookup (every source except `@`).
 fn ready(lookup: Option<SuggestionLookup>) -> Suggestions {
     match lookup {
         Some(SuggestionLookup::Ready(suggestions)) => suggestions,
@@ -24,22 +23,17 @@ fn item(value: &str) -> CompletionItem {
 
 #[test]
 fn slash_context_matches_ts_positions() {
-    // Name at the prompt start.
     let ctx = get_slash_command_context(&["/he".to_string()], 0, 3).unwrap();
     assert_eq!(ctx.kind, SlashKind::Name);
     assert_eq!(ctx.prefix, "/he");
     assert!(ctx.at_prompt_start);
-    // Argument position carries the command name.
     let ctx = get_slash_command_context(&["/goal ship".to_string()], 0, 10).unwrap();
     assert_eq!(ctx.kind, SlashKind::Argument);
     assert_eq!(ctx.command_name.as_deref(), Some("goal"));
     assert_eq!(ctx.prefix, "ship");
-    // Leading whitespace still counts as the command position.
     let ctx = get_slash_command_context(&["  /he".to_string()], 0, 5).unwrap();
     assert_eq!(ctx.prefix, "/he");
-    // A second `/` inside the token kills the context.
     assert!(get_slash_command_context(&["/a/b".to_string()], 0, 4).is_none());
-    // A mid-line `/token` completes without prompt-start status.
     let ctx = get_slash_command_context(&["run /he".to_string()], 0, 7).unwrap();
     assert_eq!(ctx.kind, SlashKind::Name);
     assert_eq!(ctx.prefix, "/he");
@@ -54,10 +48,8 @@ fn slash_suggestions_filter_fuzzily() {
     assert_eq!(suggestions.kind, Some(SuggestionKind::SlashCommand));
     assert_eq!(suggestions.prefix, "/se");
     assert!(suggestions.items.iter().any(|i| i.value == "settings"));
-    // Aliases join the search text: /think matches the effort command.
     let suggestions = ready(provider.get_suggestions(&["/think".to_string()], 0, 6, false));
     assert_eq!(suggestions.items[0].value, "effort");
-    // The bare '/' shows the whole registry.
     let suggestions = ready(provider.get_suggestions(&["/".to_string()], 0, 1, false));
     assert_eq!(
         suggestions.items.len(),
@@ -83,7 +75,6 @@ fn hidden_commands_drop_rows_from_the_menu() {
     );
 }
 
-/// `/update` stays VISIBLE: the fast filter is the only hidden-command policy.
 #[test]
 fn update_lists_in_the_menu_under_every_hidden_set() {
     let mut provider = provider("/tmp");
@@ -102,8 +93,6 @@ fn update_lists_in_the_menu_under_every_hidden_set() {
     );
 }
 
-/// The `/tier` argument position offers the injected items, filtered by the typed term,
-/// with the current tier marked; other commands fall through to path completion.
 #[test]
 fn tier_argument_completions_list_filter_and_mark_current() {
     let mut provider = provider("/tmp");
@@ -124,7 +113,6 @@ fn tier_argument_completions_list_filter_and_mark_current() {
             .collect::<Vec<_>>()
     };
     provider.set_argument_completions("tier", tier_items("flex"));
-    // No term: every tier lists, the current one marked.
     let suggestions = provider.get_suggestions(&["/tier ".to_string()], 0, 6, false);
     let items = ready(suggestions).items;
     assert_eq!(
@@ -137,7 +125,6 @@ fn tier_argument_completions_list_filter_and_mark_current() {
     assert!(items
         .iter()
         .any(|item| item.description.as_deref() == Some("tier (current)")));
-    // A term filters by prefix.
     let suggestions = provider.get_suggestions(&["/tier pr".to_string()], 0, 8, false);
     let items = ready(suggestions).items;
     assert_eq!(
@@ -147,7 +134,6 @@ fn tier_argument_completions_list_filter_and_mark_current() {
             .collect::<Vec<_>>(),
         ["priority"]
     );
-    // A term with no match answers nothing.
     assert!(provider
         .get_suggestions(&["/tier zz".to_string()], 0, 8, false)
         .is_none());
@@ -192,7 +178,6 @@ fn path_completion_lists_directories_first() {
     assert_eq!(suggestions.kind, Some(SuggestionKind::File));
     assert_eq!(suggestions.items.len(), 1);
     assert_eq!(suggestions.items[0].value, "./main.rs");
-    // Directories first, both with trailing slashes.
     let suggestions = ready(provider.get_suggestions(&["./".to_string()], 0, 3, false));
     let values: Vec<&str> = suggestions.items.iter().map(|i| i.value.as_str()).collect();
     assert!(values.contains(&"./docs/"));
@@ -208,19 +193,15 @@ fn path_completion_lists_directories_first() {
             ready(provider.get_suggestions(&[text.to_string()], 0, text.chars().count(), false));
         assert_eq!(suggestions.items[0].value, "./main.rs");
     }
-    // Non-path tokens do not trigger on natural typing.
     assert!(provider
         .get_suggestions(&["hello wor".to_string()], 0, 9, false)
         .is_none());
-    // ...but an explicit request (Tab) completes any token.
     assert!(provider
         .get_suggestions(&["hello ma".to_string()], 0, 8, true)
         .is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Dot entries list only for an explicit dot-prefix anchor (operator ruling 2026-09-25):
-/// a directory browse never surfaces the cwd's dotfiles.
 #[test]
 fn dotfiles_list_only_for_a_dot_prefix_anchor() {
     let outer = tempfile::TempDir::new().expect("temp dir");
@@ -239,7 +220,6 @@ fn dotfiles_list_only_for_a_dot_prefix_anchor() {
             .map(|item| item.value)
             .collect()
     };
-    // The root browse: non-hidden entries only.
     assert_eq!(
         values("./"),
         ["./src/", "./main.rs"],
@@ -247,22 +227,16 @@ fn dotfiles_list_only_for_a_dot_prefix_anchor() {
     );
     assert_eq!(values("src/"), ["src/module.rs"]);
     assert_eq!(values(""), ["src/", "main.rs"]);
-    // A bare `.` is the dot-name browse; a bare `..` searches a `..`
-    // filename prefix, so nothing matches.
     assert_eq!(values("."), [".claude/", ".hidden"]);
     assert!(provider
         .get_suggestions(&["..".to_string()], 0, 2, true)
         .is_none());
     assert_eq!(values("./.cl"), ["./.claude/"]);
     assert_eq!(values(".h"), [".hidden"]);
-    // A trailing `.` after a separator is the same explicit dot-name
-    // browse.
     assert_eq!(values("src/."), ["src/.local"]);
     assert_eq!(values("./."), ["./.claude/", "./.hidden"]);
 }
 
-/// Nested matches list with fd's semantics, the scoped form keeps the typed scope in the
-/// display, and applying a file item leaves the trailing space.
 #[test]
 fn at_prefix_lists_nested_fuzzy_matches() {
     let outer = tempfile::TempDir::new().expect("temp dir");
@@ -284,8 +258,6 @@ fn at_prefix_lists_nested_fuzzy_matches() {
             .map(|item| item.value)
             .collect()
     };
-    // The exact `.hidden/partial` name sorts ahead of the
-    // `partial_match.rs` prefix match; `.git` never lists.
     assert_eq!(
         values("see @partial"),
         ["@.hidden/partial", "@src/deep/partial_match.rs"]
@@ -332,12 +304,9 @@ fn render_uses_the_menu_panel_grammar() {
     let lines = state.render(&theme(), 60);
     let text = |line: &Line| -> String { line.iter().map(|s| s.content.as_str()).collect() };
     let rendered: Vec<String> = lines.iter().map(text).collect();
-    // The selected row carries the menu marker; the selection band
-    // spans the row.
     assert!(rendered[0].starts_with("\u{203a} cmd0"));
     assert_eq!(rendered[0].chars().count(), 60);
     assert!(rendered.iter().any(|l| l.ends_with("[arg]")));
-    // The shared scroll status row, not a directional form.
     assert!(rendered.iter().any(|l| l.trim() == "(1/7)"));
     assert!(rendered.iter().any(|l| l.contains("description 0")));
 }
@@ -350,7 +319,6 @@ fn empty_items_render_the_shared_no_match_row() {
     assert_eq!(text, "  No matching commands");
 }
 
-/// An unclamped `(n/m)` would overwrite the adjacent terminal cells.
 #[test]
 fn narrow_renders_never_exceed_the_frame_width() {
     let mut described = item("cmd0");
@@ -388,7 +356,6 @@ fn best_match_prefers_exact_then_prefix() {
     assert_eq!(state.best_match_index("zzz"), None);
 }
 
-/// A `skill:` entry as the daemon `get_commands` response carries it.
 fn skill_entry(name: &str, description: &str, scope: &str) -> serde_json::Value {
     serde_json::json!({
         "name": name,
@@ -419,7 +386,6 @@ fn provider_with_skill(base: &str) -> CombinedAutocompleteProvider {
 
 #[test]
 fn skill_commands_list_after_the_builtins() {
-    // The skill commands follow the builtin commands in the list.
     let provider = provider_with_skill("/tmp");
     let items = provider.slash_suggestions("/");
     assert!(items.len() > SlashCommandRegistry::builtin().all().len());
@@ -436,8 +402,6 @@ fn skill_commands_list_after_the_builtins() {
 
 #[test]
 fn skill_commands_suggest_for_the_typed_prefix_and_inline_references() {
-    // A `/skill:brain` prefix suggests the skill command, and a
-    // mid-line reference does too.
     let provider = provider_with_skill("/tmp");
     let items = provider.slash_suggestions("/skill:brain");
     let values: Vec<&str> = items.iter().map(|item| item.value.as_str()).collect();
@@ -457,9 +421,6 @@ fn skill_commands_suggest_for_the_typed_prefix_and_inline_references() {
 
 #[test]
 fn skill_command_completes_into_the_argument_position() {
-    // A skill invocation always wants the request text, so the
-    // completion lands in the argument position: the trailing space
-    // stays and the cursor sits after it.
     let provider = provider_with_skill("/tmp");
     let item = item("skill:brainstorm");
     let result = provider.apply_slash_completion(
@@ -475,8 +436,6 @@ fn skill_command_completes_into_the_argument_position() {
 
 #[test]
 fn skill_completions_apply_through_the_slash_path() {
-    // A menu-confirmed skill keeps the leading `/` and stays a command
-    // submission (the file path would drop it).
     let provider = provider_with_skill("/tmp");
     let item = item("skill:brainstorm");
     let result = provider.apply_completion(&["/skill:brain".to_string()], 0, 12, &item);
@@ -486,7 +445,6 @@ fn skill_completions_apply_through_the_slash_path() {
 
 #[test]
 fn command_catalog_parse_keeps_skills_and_source_labels() {
-    // Only `skill`-source commands list, through the source ladder.
     let response = serde_json::json!({
         "commands": [
             {
@@ -523,8 +481,6 @@ fn command_catalog_parse_keeps_skills_and_source_labels() {
         Some("#project:npm:@prime/skill-pack")
     );
     assert_eq!(entries[2].source_tag.as_deref(), Some("#temporary"));
-    // Prompt-template entries stay out; a malformed response yields
-    // no entries.
     assert!(skill_command_entries(&serde_json::json!({})).is_empty());
     assert!(skill_command_entries(&serde_json::json!({"commands": []})).is_empty());
     for entry in &entries {
@@ -545,9 +501,6 @@ fn source_tag_ladder_matches_ts() {
         }
         value
     };
-    // Builtins keep their own tag; auto/local/cli take the scope
-    // prefix; an unknown scope reads temporary; an npm source appends
-    // its spec.
     assert_eq!(
         autocomplete_source_label(&source_info("builtin", None)).as_deref(),
         Some("#builtin")
@@ -573,8 +526,6 @@ fn source_tag_ladder_matches_ts() {
 
 #[test]
 fn render_shows_the_source_tag_as_a_trailing_segment() {
-    // The source tag renders after the argument hint, both muted
-    // trailing segments.
     let mut described = item("skill:web-search");
     described.description = Some("Search Google".to_string());
     described.source_tag = Some("#user".to_string());
@@ -602,8 +553,6 @@ fn render_shows_the_source_tag_as_a_trailing_segment() {
     );
 }
 
-/// One `@` provider query's answer: the built index's inline one, or the background
-/// walk's once it finishes.
 fn at_suggestions(provider: &CombinedAutocompleteProvider, text: &str) -> Option<Suggestions> {
     match provider.get_suggestions(&[text.to_string()], 0, text.chars().count(), false) {
         Some(SuggestionLookup::Searching(search)) => {
@@ -614,14 +563,12 @@ fn at_suggestions(provider: &CombinedAutocompleteProvider, text: &str) -> Option
     }
 }
 
-/// The `@` suggestion items of one provider query.
 fn at_values(provider: &CombinedAutocompleteProvider, text: &str) -> Vec<CompletionItem> {
     at_suggestions(provider, text)
         .map(|suggestions| suggestions.items)
         .unwrap_or_default()
 }
 
-/// The `@` item values of one provider query.
 fn at_item_values(provider: &CombinedAutocompleteProvider, text: &str) -> Vec<String> {
     at_values(provider, text)
         .into_iter()
@@ -650,7 +597,6 @@ fn at_completion_keeps_the_typed_quoting() {
     assert_eq!(at_item_values(&provider, r"@my\ ta"), [r"@my\ target/"]);
 }
 
-/// A typed directory scope with an empty query lists the directory's children.
 #[test]
 fn at_directory_scope_lists_its_children() {
     let base = tempfile::TempDir::new().expect("temp dir");
@@ -677,8 +623,6 @@ fn at_directory_scope_lists_its_children() {
     );
 }
 
-/// The `@` ranking: match class, hidden entries below unless the query is dotted, fewer
-/// segments, fewer chars, directories before files, then byte order.
 #[test]
 fn at_ranking_orders_by_class_hidden_and_length() {
     let base = tempfile::TempDir::new().expect("temp dir");
@@ -720,9 +664,6 @@ fn at_ranking_orders_by_class_hidden_and_length() {
     }
 }
 
-/// The parity fixture: nested directories, a hidden file, a pruned `.git`, a gitignored
-/// directory (the `.git` directory makes the gitignore rules apply), a directory entry,
-/// and mixed case.
 fn parity_fixture() -> tempfile::TempDir {
     let outer = tempfile::TempDir::new().expect("temp dir");
     let base = outer.path().join("base");
@@ -740,9 +681,6 @@ fn parity_fixture() -> tempfile::TempDir {
     outer
 }
 
-/// The index answers exactly what the walk answers: one provider on the built index,
-/// one forced onto the walk path (an over-cap build disables its index), across the
-/// scope and case shapes the two paths could drift on.
 #[test]
 fn at_index_matches_the_walk_suggestions() {
     let outer = parity_fixture();
@@ -790,7 +728,6 @@ fn at_lookup_answers_inline_from_a_built_index() {
     ));
 }
 
-/// A xorshift generator: the random trees need no dependency.
 struct XorShift(u64);
 
 impl XorShift {
@@ -806,10 +743,6 @@ impl XorShift {
     }
 }
 
-/// A random tree of at least `entries` index entries under `base`, returned as their
-/// printed forms: nested directories; names mixing ASCII case, Unicode (case-fold
-/// outliers included), and regex metacharacters; a hidden file; and a gitignored
-/// directory beside `.git`.
 fn random_tree(base: &std::path::Path, rng: &mut XorShift, entries: usize) -> Vec<String> {
     const WORDS: [&str; 16] = [
         "src", "Lib", "main", "README", "Test", "util", "MODULE", "café", "Straße", "İzmir",
@@ -847,9 +780,6 @@ fn random_tree(base: &std::path::Path, rng: &mut XorShift, entries: usize) -> Ve
     forms
 }
 
-/// Queries over a random tree: the bare query, metacharacter and Unicode fragments (an
-/// invalid regex among them), and from real entries their exact names, prefixes,
-/// substrings, case variants, scoped, `./` scoped, and full-path shapes.
 fn random_queries(forms: &[String], rng: &mut XorShift) -> Vec<String> {
     let mut queries: Vec<String> = [
         "", ".", "-", "#", "&", "~", "+", "(", "[", "$", ".*", "s.c", "[a-z]+0", "é", "ß", "SS",
@@ -880,10 +810,6 @@ fn random_queries(forms: &[String], rng: &mut XorShift) -> Vec<String> {
     queries
 }
 
-/// The index answers what the full, uncut walk ranks — fd's walk rules, the shared
-/// matcher, and the shared ranking — on random trees, one small and one large enough
-/// for a multi-chunk scan; where the walk's result cut cannot apply (at most
-/// [`fuzzy_file_search::MAX_WALK_RESULTS`] matches), the walk provider answers the same.
 #[test]
 fn at_index_matches_the_walk_on_random_trees() {
     const SEEDS: u64 = 1;
@@ -953,9 +879,6 @@ fn at_index_matches_the_walk_on_random_trees() {
     }
 }
 
-/// Watched changes land: a new file and a new directory with a file appear in the
-/// index, and vanish with their deletion. The bounded polling waits on external
-/// OS events.
 #[test]
 fn at_index_tracks_watcher_events() {
     let outer = parity_fixture();
@@ -996,7 +919,6 @@ fn at_index_tracks_watcher_events() {
     std::fs::create_dir_all(base.join("watched_dir")).expect("mkdir");
     std::fs::write(base.join("watched_dir/inside.rs"), "x").expect("write");
     settle(true);
-    // A directory replaced by a file drops the directory's descendants too.
     std::fs::remove_dir_all(base.join("watched_dir")).expect("remove");
     std::fs::write(base.join("watched_dir"), "x").expect("write");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1015,8 +937,6 @@ fn at_index_tracks_watcher_events() {
     std::fs::remove_file(base.join("watched.rs")).expect("remove");
     std::fs::remove_file(base.join("watched_dir")).expect("remove");
     settle(false);
-    // A deleted session base drops the whole index: the next query rebuilds into
-    // whatever the tree still holds (nothing) instead of serving stale entries.
     std::fs::remove_dir_all(base).expect("remove");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {

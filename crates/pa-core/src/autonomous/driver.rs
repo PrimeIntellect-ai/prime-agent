@@ -1,7 +1,3 @@
-//! The autonomous continuation driver: the policy seam between a session turn loop and the
-//! autonomous runtime state.the engine asks the driver what follows; it never inspects autonomous
-//! state itself.
-
 use std::path::PathBuf;
 use std::pin::Pin;
 
@@ -15,47 +11,32 @@ use super::{
 pub type AutonomousFollowUpFuture<'a> =
     Pin<Box<dyn std::future::Future<Output = AutonomousFollowUp> + Send + 'a>>;
 
-/// How one settled assistant turn is followed up.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AutonomousFollowUp {
-    /// Autonomous mode does not apply (disabled, or the turn errored or was
-    /// aborted): the session behaves like a normal run.
     Inactive,
-    /// Inject this user-message text as the next turn.
-    Continue { text: String },
-    /// Stop the run; the reason and a final status snapshot are surfaced durably by
-    /// the engine.
+    Continue {
+        text: String,
+    },
     Stop {
         reason: AutonomousStopReason,
         status: Box<AgentAutonomousStatus>,
     },
 }
 
-/// Why an autonomous run stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AutonomousStopReason {
-    /// Every configured gate command passed: the run is complete.
     GatePassed,
-    /// A failing gate exhausted its retry window without a pass.
     GateRetryExhausted,
-    /// A configured budget limit stopped the run.
     Limit(AutonomousLimitReason),
 }
 
-/// Per-turn policy for the autonomous continuation loop.
-///
-/// The engine calls [`AutonomousDriver::account_message`] for every settled
-/// assistant message and [`AutonomousDriver::after_turn`] once per settled turn;
-/// implementations decide entirely through these two methods.
 pub trait AutonomousDriver: Send + Sync {
-    /// Account one settled assistant message into the run state.
     fn account_message(
         &self,
         state: &mut AutonomousRuntimeState,
         message: &pa_types::ai::AssistantMessage,
     );
 
-    /// Decide the follow-up for one settled turn.
     fn after_turn<'a>(
         &'a self,
         state: &'a mut AutonomousRuntimeState,
@@ -63,8 +44,6 @@ pub trait AutonomousDriver: Send + Sync {
     ) -> AutonomousFollowUpFuture<'a>;
 }
 
-/// The product driver: per-message usage accounting, gate evaluation through
-/// a [`GateCommandRunner`], and continuation text from the run state.
 #[derive(Clone)]
 pub struct ShellAutonomousDriver<R = ShellGateRunner> {
     gates: R,
@@ -79,7 +58,6 @@ impl ShellAutonomousDriver<ShellGateRunner> {
 }
 
 impl<R: GateCommandRunner> ShellAutonomousDriver<R> {
-    /// The driver over a custom gate runner (eval harnesses, tests).
     pub fn with_gate_runner(gates: R) -> Self {
         Self { gates }
     }
@@ -202,8 +180,6 @@ mod tests {
         }
     }
 
-    /// Scripted gate runner with per-call results, so driver tests are
-    /// deterministic without touching the shell.
     struct ScriptedRunner {
         results: Vec<ChildProcessResult>,
         call: std::sync::atomic::AtomicUsize,
@@ -334,7 +310,6 @@ mod tests {
             other => panic!("expected continuation, got {other:?}"),
         }
         assert_eq!(state.continuations_used, 1);
-        // Gate timeouts surface through the same continuation.
         let mut state = create_autonomous_runtime_state(Some(&config), None);
         let driver = driver_with(vec![ChildProcessResult {
             status: None,
@@ -357,8 +332,6 @@ mod tests {
             ..Default::default()
         }));
         let mut state = create_autonomous_runtime_state(Some(&config), None);
-        // Every consult runs the same failing gate over the same snapshot: attempt 1
-        // fails, attempt 2 is held (workspace unchanged), attempt 3 exhausts the window.
         let driver = ShellAutonomousDriver::with_gate_runner(HeldRunner {
             snapshot: GitWorktreeSnapshot::default(),
         });
@@ -385,8 +358,6 @@ mod tests {
         );
     }
 
-    /// A runner whose snapshot matches the recorded failure, so gate
-    /// consults take the held (not-rerun) path.
     struct HeldRunner {
         snapshot: GitWorktreeSnapshot,
     }
@@ -433,12 +404,10 @@ mod tests {
         assert_eq!(state.tokens_used, 140);
         driver.account_message(&mut state, &message(StopReason::Error, usage(100, 40)));
         assert_eq!(state.turns_used, 1);
-        // Aborted turns still count, like the settled message it was.
         driver.account_message(&mut state, &message(StopReason::Aborted, usage(10, 10)));
         assert_eq!(state.turns_used, 2);
     }
 
-    /// A stop carries the reason and a status snapshot; the stop itself never writes a row.
     #[tokio::test]
     async fn stop_carries_reason_and_status_only() {
         let config = enabled_config(Some(AgentAutonomousGateConfig {

@@ -1,9 +1,3 @@
-//! The prompt-admission surface: the supervisor's cancellation registry
-//! for `prompt` / `prompt_and_wait` and the worker-side admission
-//! bookkeeping. A prompt carrying `admissionId` registers at dispatch and
-//! clears when the route settles; `cancel_prompt_admission` answers the
-//! TS status ladder.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +10,6 @@ use crate::supervisor::{
 };
 use crate::worker::Worker;
 
-/// The admission status vocabulary (TS `SupervisorPromptAdmission.status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionStatus {
     Waiting,
@@ -24,12 +17,10 @@ pub(crate) enum AdmissionStatus {
     Cancelled,
 }
 
-/// The TS admission key: session + public admission id.
 fn prompt_admission_key(active_session_id: &str, admission_id: &str) -> String {
     format!("{active_session_id}\u{0}{admission_id}")
 }
 
-/// One registered admission (the TS supervisor record).
 struct PromptAdmission {
     worker_admission_id: String,
     status: AdmissionStatus,
@@ -37,28 +28,20 @@ struct PromptAdmission {
     worker_active_session_id: Option<String>,
 }
 
-/// The per-connection admission registry.
 #[derive(Default)]
 pub(crate) struct PromptAdmissionTable {
     admissions: Mutex<HashMap<String, PromptAdmission>>,
 }
 
 impl PromptAdmissionTable {
-    /// The TS parse-time registration: a `prompt/prompt_and_wait` carrying
-    /// an `admissionId` reserves it (duplicates answer the TS error).
     pub(crate) fn register(
         &self,
         active_session_id: &str,
         admission_id: &str,
     ) -> Result<(), String> {
-        // The TS checks in order: the empty admission id answers its own
-        // error, then a missing session selector answers the generic one.
         if admission_id.is_empty() {
             return Err("admissionId must not be empty".to_string());
         }
-        // The registry key joins its halves with NUL, so a NUL in either
-        // half makes the separator ambiguous (a forged suffix match or a
-        // different half-split of the same key).
         if admission_id.contains('\0') {
             return Err("admissionId must not contain NUL".to_string());
         }
@@ -108,8 +91,6 @@ impl PromptAdmissionTable {
         admissions.get_mut(key).map(f)
     }
 
-    /// Move one admission under a new key: `false` when the source is
-    /// settled or the destination is occupied.
     fn rekey(&self, from: &str, to: &str) -> bool {
         if from == to {
             return true;
@@ -130,8 +111,6 @@ impl PromptAdmissionTable {
         }
     }
 
-    /// The single admission whose key carries this admission id, when
-    /// exactly one does (the admission id is its own idempotency key).
     fn sole_key_for_admission_id(&self, admission_id: &str) -> Option<String> {
         if admission_id.is_empty() {
             return None;
@@ -153,8 +132,6 @@ impl PromptAdmissionTable {
             .remove(key);
     }
 
-    /// The disconnect cleanup (TS `cancelWaitingPromptAdmissionsForClient`):
-    /// every waiting admission cancels so its in-flight prompt fails.
     pub(crate) fn cancel_all_waiting(&self) {
         let mut admissions = self
             .admissions
@@ -168,9 +145,6 @@ impl PromptAdmissionTable {
     }
 }
 
-/// The admission id a prompt-family command carries (the registration and
-/// route hooks match the same pair). The wire field is the TS
-/// `admissionId`: it rides the command's lossless `rest` map.
 pub(crate) fn input_admission_id(command: &pa_types::daemon::DaemonCommand) -> Option<&str> {
     use pa_types::daemon::DaemonCommand;
     match command {
@@ -184,8 +158,6 @@ pub(crate) fn input_admission_id(command: &pa_types::daemon::DaemonCommand) -> O
 }
 
 impl Supervisor {
-    /// Route one admitted prompt: the cancellation checks around the worker
-    /// round trip, the admission-id rewrite, and the owned commit.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn route_prompt_with_admission(
         self: &Arc<Self>,
@@ -218,14 +190,11 @@ impl Supervisor {
             .prompt_admissions
             .with(&key, |admission| admission.worker_admission_id.clone())
         else {
-            // An admission that vanished before the route: prompt through
-            // the generic path.
             return self
                 .route_client_command(command, client_id, attached, command_id, type_name, None)
                 .await;
         };
         let timeout = client_route_timeout(command);
-        // Resolve the session (the generic route's wake-aware resolution).
         let mut rebound_to: Option<String> = None;
         let resident = if let Ok(resident) = self.registry.resolve(active_session_id).await {
             resident
@@ -234,15 +203,10 @@ impl Supervisor {
             match self.registry.resolve(active_session_id).await {
                 Ok(resident) => resident,
                 Err(_) => {
-                    // The stale-active-id rebind: the admission id stays the
-                    // idempotency key — the prompt never reached a worker,
-                    // so routing to the current resident is exactly-once.
                     if let Some(resident) = self.binding_target(active_session_id).await {
                         let current = self
                             .rebind_connection(active_session_id, &resident, attached)
                             .await;
-                        // The admission follows the rebind: a cancel by the
-                        // advertised current id must find it in flight.
                         let rekeyed = prompt_admission_key(
                             &current,
                             input_admission_id(command).unwrap_or_default(),
@@ -263,8 +227,6 @@ impl Supervisor {
                 }
             }
         };
-        // A cancellation that landed during the resolution fails the
-        // prompt first.
         let cancelled = connection
             .prompt_admissions
             .with(&key, |admission| {
@@ -288,15 +250,11 @@ impl Supervisor {
                 return Self::admission_failure(&command_id, &type_name, &error.to_string())
             }
         };
-        // The worker echoes the client's own id on the run's `agent_start`.
         payload["clientAdmissionId"] = payload["admissionId"].clone();
         payload["admissionId"] = json!(worker_admission_id);
         if let Some(current) = &rebound_to {
             payload["activeSessionId"] = json!(current);
         }
-        // The replacement-aware route: a prompt aimed at a worker being
-        // replaced waits out the replay inside its own budget; the
-        // admission id keeps a retried send exactly-once.
         let response = self
             .route_command_ready_typed(
                 &resident,
@@ -309,7 +267,6 @@ impl Supervisor {
         let mut response = match response {
             Ok(response) => response,
             Err(error) => {
-                // The route failed: the admission clears with it.
                 connection.prompt_admissions.remove(&key);
                 return Self::admission_failure(&command_id, &type_name, &error.to_string());
             }
@@ -319,15 +276,11 @@ impl Supervisor {
                 .prompt_admissions
                 .update(&key, |admission| admission.status = AdmissionStatus::Owned);
         }
-        // The prompt settled: the admission clears (TS `finally`).
         connection.prompt_admissions.remove(&key);
         response.id = Some(command_id);
         (vec![response_line(&response)], false)
     }
 
-    /// `cancel_prompt_admission` (the TS supervisor arm): the status
-    /// ladder, with the worker forward for a cancellation racing a live
-    /// prompt route.
     pub(crate) async fn handle_cancel_prompt_admission(
         self: &Arc<Self>,
         connection: &Arc<crate::input_pause_lease::ClientConnectionState>,
@@ -346,9 +299,6 @@ impl Supervisor {
         };
         let mut key = prompt_admission_key(active_session_id, admission_id);
         if connection.prompt_admissions.with(&key, |_| ()).is_none() {
-            // The stale-active-id rebind: a cancel addressed by the
-            // superseded id follows the re-keyed admission; when no session
-            // half remains, the admission id alone settles it, unambiguous.
             let mut rebound = None;
             if let Some(resident) = self.binding_target(active_session_id).await {
                 let candidate = prompt_admission_key(&resident.worker_id, admission_id);
@@ -481,17 +431,11 @@ impl Supervisor {
     }
 }
 
-/// The worker's admission registry: admission id -> status (the TS
-/// daemon-mode `promptAdmissions` map), plus the client's own admission id
-/// behind a supervisor-assigned one (the run's `agent_start` echoes it).
-/// Shared with the turn runner, which clears an admitted prompt when its
-/// turn settles.
 #[derive(Default, Clone)]
 pub(crate) struct WorkerAdmissions {
     admissions: Arc<Mutex<HashMap<String, WorkerAdmission>>>,
 }
 
-/// One admission's status and the client's own id behind it.
 type WorkerAdmission = (AdmissionStatus, Option<String>);
 
 impl WorkerAdmissions {
@@ -509,7 +453,6 @@ impl WorkerAdmissions {
             );
     }
 
-    /// The client's own id for one admission, when its prompt named one.
     pub(crate) fn client_id(&self, admission_id: &str) -> Option<String> {
         self.admissions
             .lock()
@@ -518,8 +461,6 @@ impl WorkerAdmissions {
             .and_then(|(_, client_id)| client_id.clone())
     }
 
-    /// Admission at prompt enqueue: a waiting id becomes owned. A cancelled
-    /// or removed id refuses delivery, including cancellation before enqueue.
     pub(crate) fn commit(&self, admission_id: &str) -> bool {
         let mut admissions = self
             .admissions
@@ -535,7 +476,6 @@ impl WorkerAdmissions {
         }
     }
 
-    /// The prompt settled: its admission clears (TS `clearAdmission`).
     pub(crate) fn clear(&self, admission_id: &str) {
         self.admissions
             .lock()
@@ -543,9 +483,6 @@ impl WorkerAdmissions {
             .remove(admission_id);
     }
 
-    /// Cancel one admission: a waiting one marks cancelled (its queued
-    /// prompt never runs), any other status reports as-is, an unknown id
-    /// answers `None` (the wire `unknown`).
     pub(crate) fn cancel(&self, admission_id: &str) -> Option<AdmissionStatus> {
         let mut admissions = self
             .admissions
@@ -564,14 +501,10 @@ impl WorkerAdmissions {
 }
 
 impl Worker {
-    /// Register a prompt's admission; the queued item carries the id so
-    /// the turn runner can commit it.
     pub(crate) fn register_prompt_admission(&self, admission_id: &str, client_id: Option<&str>) {
         self.prompt_admissions.register(admission_id, client_id);
     }
 
-    /// `cancel_prompt_admission` (the worker arm the supervisor forwards
-    /// to): the TS status ladder over the worker's registry.
     pub(crate) fn handle_cancel_prompt_admission(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("cancel_prompt_admission") {
             return response;
@@ -615,7 +548,6 @@ impl Worker {
             self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
                 operation: "queue_dropped",
             });
-            // A cancelled idle admission has no turn-end event to refresh the roster.
             self.push_roster_delta();
         }
         if abort_running {
@@ -682,14 +614,10 @@ mod tests {
     #[test]
     fn a_nul_in_either_key_half_is_refused_at_registration() {
         let table = PromptAdmissionTable::default();
-        // A NUL in the admission id forges the stale-id cancel's
-        // NUL-prefixed suffix match.
         assert_eq!(
             table.register("sess-a", "prefix\0target"),
             Err("admissionId must not contain NUL".to_string())
         );
-        // A NUL in the session id forges a different half-split of the
-        // same exact key.
         assert_eq!(
             table.register("s\0t", "u"),
             Err("activeSessionId must not contain NUL".to_string())

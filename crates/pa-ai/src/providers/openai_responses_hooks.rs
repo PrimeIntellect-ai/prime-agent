@@ -1,10 +1,7 @@
-//! `OpenAI` Responses stream hooks, reasoning-summary options, and service-tier pricing.
-
 use crate::types::Usage;
 
-/// Reasoning summary mode requested from the Responses API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // full TS option surface; variants set by callers
+#[allow(dead_code)]
 pub enum ReasoningSummary {
     Auto,
     Detailed,
@@ -21,13 +18,10 @@ impl ReasoningSummary {
     }
 }
 
-/// Hook resolving the effective service tier from response and request tiers.
 pub type ResolveServiceTierFn =
     Box<dyn Fn(Option<String>, Option<String>) -> Option<String> + Send>;
-/// Hook applying service-tier pricing to a usage block.
 pub type ApplyServiceTierPricingFn = Box<dyn Fn(&mut Usage, Option<String>) + Send>;
 
-/// Service-tier hooks mirroring the TS `OpenAIResponsesStreamOptions`.
 #[derive(Default)]
 pub struct ResponsesStreamHooks {
     pub request_service_tier: Option<crate::types::ServiceTier>,
@@ -35,7 +29,6 @@ pub struct ResponsesStreamHooks {
     pub apply_service_tier_pricing: Option<ApplyServiceTierPricingFn>,
 }
 
-/// Multipliers per <https://developers.openai.com/api/docs/pricing>.
 pub fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&str>) -> f64 {
     match service_tier {
         Some("flex") => 0.5,
@@ -50,7 +43,6 @@ pub fn get_service_tier_cost_multiplier(model_id: &str, service_tier: Option<&st
     }
 }
 
-/// Apply service-tier pricing multipliers to a usage block.
 pub fn apply_service_tier_pricing(usage: &mut Usage, service_tier: Option<&str>, model_id: &str) {
     let multiplier = get_service_tier_cost_multiplier(model_id, service_tier);
     // The multiplier table is discrete; equality with the 1.0 sentinel is the no-op contract.

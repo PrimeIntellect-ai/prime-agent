@@ -1,13 +1,6 @@
-//! Browser launch for clicked hyperlinks: darwin `open`, Windows
-//! `rundll32 url.dll,FileProtocolHandler`, otherwise `xdg-open` — the TUI opens them itself because
-//! terminals gate native link handling while mouse reporting is active. The opener always resolves
-//! to an absolute path: a bare name would search the inherited `PATH`.
-
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-/// The fixed `xdg-open` tool slots — searched in order, the first that
-/// exists wins.
 #[cfg(all(unix, not(target_os = "macos")))]
 const XDG_OPEN_SLOTS: [&str; 3] = [
     "/usr/bin/xdg-open",
@@ -15,8 +8,6 @@ const XDG_OPEN_SLOTS: [&str; 3] = [
     "/bin/xdg-open",
 ];
 
-/// The absolute opener path and its argument list for one URL, or `None`
-/// when the platform's tool is not installed.
 fn opener(url: &str) -> Option<(PathBuf, Vec<String>)> {
     #[cfg(target_os = "macos")]
     {
@@ -45,9 +36,6 @@ fn opener(url: &str) -> Option<(PathBuf, Vec<String>)> {
     }
 }
 
-/// Open `url` in the user's browser. Fire-and-forget: a failed launch never fails the click.
-/// The child is reaped on a parked thread — an unwaited spawn would leak one zombie per click in
-/// the long-running TUI.
 pub(crate) fn open_in_browser(url: &str) {
     let Some((program, args)) = opener(url) else {
         return;

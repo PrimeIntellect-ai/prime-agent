@@ -1,7 +1,3 @@
-//! Per-skill status: why each discovered skill is or is not part of the
-//! session, read off the resolution and load results (`prime-agent skills`
-//! lists them; a session start reports the problems).
-
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -9,22 +5,16 @@ use serde::Serialize;
 use crate::packages::{DisabledBy, MetadataSource, ResolvedResource};
 use crate::skills::{ResourceDiagnostic, Skill};
 
-/// Why a discovered skill is or is not part of the session.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum SkillState {
     Active,
-    /// `disable-model-invocation`: out of the prompt, callable via `/skill:<name>`.
     Hidden,
-    /// A project Python skill: its markdown loads, its code does not.
     ProjectCodeNotLoaded,
-    /// Another skill with the same name loaded first.
     #[serde(rename_all = "camelCase")]
     Shadowed {
         winner_path: String,
     },
-    /// The bundled skill with the same name wins; `"skills": ["-<name>"]` in
-    /// the global settings file disables it so this one loads.
     #[serde(rename_all = "camelCase")]
     IgnoredForBundled {
         winner_path: String,
@@ -39,8 +29,6 @@ pub enum SkillState {
 }
 
 impl SkillState {
-    /// The states a session start reports: the user expects these skills
-    /// and does not get them.
     #[must_use]
     pub fn is_problem(&self) -> bool {
         match self {
@@ -55,7 +43,6 @@ impl SkillState {
     }
 }
 
-/// One discovered skill file and its state.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SkillStatus {
     pub name: String,
@@ -65,7 +52,6 @@ pub struct SkillStatus {
 }
 
 impl SkillStatus {
-    /// The state in plain words.
     #[must_use]
     pub fn describe(&self) -> String {
         match &self.state {
@@ -93,8 +79,6 @@ impl SkillStatus {
     }
 }
 
-/// A skill name from its file: the directory of a `SKILL.md`, else the
-/// file stem (the loader's fallback when frontmatter names nothing).
 fn name_from_path(path: &Path) -> String {
     let named = if path.file_name().is_some_and(|name| name == "SKILL.md") {
         path.parent().and_then(Path::file_name)
@@ -104,11 +88,6 @@ fn name_from_path(path: &Path) -> String {
     named.map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
-/// The status of every discovered skill: the loaded skills (with the
-/// project-code demotion `demoted` marks), the collision losers, the
-/// disabled resolved entries, and the files that failed to load. Sorted by
-/// name, then path. A collision lost to a bundled skill also gets the
-/// settings hint in its diagnostic message.
 pub(super) fn skill_statuses(
     skills: &[Skill],
     demoted: &[PathBuf],
@@ -160,8 +139,6 @@ pub(super) fn skill_statuses(
                 }
                 statuses.push(status);
             }
-            // A warning on a skill file that did not load is why it did not
-            // load; warnings on loaded skills (and on pyproject files) are not.
             ResourceDiagnostic::Warning {
                 message,
                 path: Some(path),

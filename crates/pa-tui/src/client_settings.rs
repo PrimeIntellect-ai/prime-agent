@@ -279,15 +279,10 @@ pub trait ClientSettings: Send + Sync {
 pub(crate) struct ThemeStubSettings {
     theme: Option<String>,
     context: crate::theme::ThemeLoadContext,
-    /// When set, `theme_context()` blocks until the gate is released — the
-    /// hanging-resolver tests' stand-in for a wedged `npm root -g` behind the
-    /// startup `PackageManager::resolve`.
     gate: Option<std::sync::Arc<ThemeContextGate>>,
     fail_set_theme: bool,
 }
 
-/// A release valve for [`ThemeStubSettings::theme_context`]: the resolver
-/// marks itself entered, then parks until the test releases it.
 #[cfg(test)]
 pub(crate) struct ThemeContextGate {
     entered: std::sync::Mutex<u32>,
@@ -307,9 +302,6 @@ impl ThemeContextGate {
         })
     }
 
-    /// Block until a resolver has entered [`ThemeStubSettings::theme_context`],
-    /// or `timeout` elapses (a self-bound so a resolver that never starts
-    /// cannot wedge the runtime shutdown).
     pub(crate) fn wait_until_entered_within(&self, timeout: std::time::Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut entered = self.entered.lock().expect("gate lock");
@@ -327,7 +319,6 @@ impl ThemeContextGate {
         true
     }
 
-    /// Let the parked resolver through.
     pub(crate) fn release(&self) {
         *self.released.lock().expect("gate lock") = true;
         self.release_signal.notify_all();
@@ -360,7 +351,6 @@ impl ThemeStubSettings {
         self
     }
 
-    /// [`Self::new`] with a [`ThemeContextGate`] parking `theme_context()`.
     pub(crate) fn gated(
         theme: Option<&str>,
         context: crate::theme::ThemeLoadContext,

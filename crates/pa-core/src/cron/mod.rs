@@ -1,7 +1,3 @@
-//! Cron scheduling core: schedule parsing (`in`/`every`/`at`/cron),
-//! five-field cron expression evaluation, and `/heartbeat` command parsing;
-//! the file-backed job store lives in the `store` submodule.
-
 pub mod scheduler;
 pub mod store;
 
@@ -43,13 +39,10 @@ pub enum DeliveryMode {
 pub struct AgentCronSchedule {
     pub kind: ScheduleKind,
     pub expression: String,
-    /// Only for `interval` schedules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_ms: Option<u64>,
 }
 
-/// One scheduled job (persisted wire shape). Session identity fields are
-/// required (the TS guard rejects records without them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCronJob {
@@ -59,7 +52,6 @@ pub struct AgentCronJob {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_kind: Option<String>,
-    /// Delivery mode for heartbeat jobs when the session is busy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_mode: Option<DeliveryMode>,
     pub active_session_id: String,
@@ -103,10 +95,7 @@ pub enum ParsedHeartbeatCommand {
     },
 }
 
-/// Session activity snapshot used by heartbeat deferral.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-// The mirrored TS API shape is deliberate (the booleans are the
-// product's own surface).
 #[allow(clippy::struct_excessive_bools)]
 pub struct HeartbeatSessionActivity {
     pub is_streaming: bool,
@@ -117,9 +106,6 @@ pub struct HeartbeatSessionActivity {
     pub unfinished_action_count: usize,
 }
 
-/// Parse a schedule expression into a schedule plus its first run time.
-/// `now_millis` is the epoch time in milliseconds.
-///
 /// # Errors
 ///
 /// Returns an error when the expression is empty, an `at` one-shot is invalid,
@@ -132,7 +118,6 @@ pub fn parse_agent_cron_schedule(
     if text.is_empty() {
         anyhow::bail!("Cron schedule cannot be empty");
     }
-    // `in <n> <unit>`: one-shot.
     let lower = text.to_lowercase();
     if let Some(rest) = lower.strip_prefix("in ") {
         if let Some(next) = parse_in_delay(rest, now_millis) {
@@ -146,7 +131,6 @@ pub fn parse_agent_cron_schedule(
             ));
         }
     }
-    // `every|each <n> <unit>`: recurring interval.
     for prefix in ["every ", "each "] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             if let Some(next) = parse_every_delay(rest, now_millis)? {
@@ -162,7 +146,6 @@ pub fn parse_agent_cron_schedule(
             }
         }
     }
-    // `at <ISO date>`: one-shot.
     if lower.starts_with("at ") {
         let when = parse_iso_millis(text[3..].trim())
             .ok_or_else(|| anyhow::anyhow!("Invalid one-shot schedule. Use: at <ISO date>"))?;
@@ -214,7 +197,6 @@ fn parse_in_delay(rest: &str, now_millis: u64) -> Option<u64> {
     Some(now_millis + amount.saturating_mul(multiplier))
 }
 
-/// `<digits> <unit?>` with the unit optionally attached (`10m`, `10 m`).
 fn split_amount_unit(rest: &str) -> Option<(u64, &str)> {
     let rest = rest.trim();
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -260,8 +242,6 @@ pub fn normalize_heartbeat_schedule(input: Option<&str>) -> String {
     text.to_string()
 }
 
-/// Normalize an optional heartbeat delivery mode string.
-///
 /// # Errors
 ///
 /// Returns an error when `value` is `Some` but neither `"steer"` nor `"follow_up"`.
@@ -286,8 +266,6 @@ pub fn resolve_heartbeat_streaming_behavior(delivery_mode: Option<DeliveryMode>)
     }
 }
 
-/// Parse a `/heartbeat ...` command body.
-///
 /// # Errors
 ///
 /// Returns an error when the command body is malformed.
@@ -366,7 +344,6 @@ fn consume_delivery_option(text: &str) -> anyhow::Result<(Option<DeliveryMode>, 
     }
     let mut trailing_delivery_mode: Option<DeliveryMode> = None;
     while let Some((mode, remaining)) = consume_trailing_delivery_flag(&rest)? {
-        // Consume all trailing flags but keep the rightmost (textually latest).
         trailing_delivery_mode = trailing_delivery_mode.or(Some(mode));
         rest = remaining.trim().to_string();
     }
@@ -472,7 +449,6 @@ fn consume_every_option(text: &str) -> anyhow::Result<Option<(String, String)>> 
         Some(value) => value.to_string(),
         None => match rest.strip_prefix(char::is_whitespace) {
             Some(value) => value.to_string(),
-            // No separator: "--everyfoo" is not an every option.
             None if !rest.is_empty() => return Ok(None),
             None => String::new(),
         },
@@ -518,7 +494,6 @@ fn consume_leading_every_schedule(text: &str) -> Option<(String, String)> {
                 let consumed = prefix.len() + first_token.len();
                 let consumed = consumed.min(text.len());
                 let remainder = text[consumed..].trim();
-                // Strip a standalone "--" separator, never a flag.
                 let remainder = remainder
                     .strip_prefix("--")
                     .filter(|after| after.is_empty() || after.starts_with(char::is_whitespace))
@@ -560,8 +535,6 @@ pub fn should_defer_heartbeat_cron_job(
     activity.is_streaming
 }
 
-/// Next run time for a schedule after `after_millis`.
-///
 /// # Errors
 ///
 /// Returns an error when the interval is zero or the cron matches nothing within one year.
@@ -584,8 +557,6 @@ pub fn next_run_at_for_schedule(
     }
 }
 
-/// One-line job summary (TS format; the local-rendered timestamps are
-/// approximated by UTC).
 #[must_use]
 pub fn format_agent_cron_job(job: &AgentCronJob) -> String {
     let next = job.next_run_at.as_deref().unwrap_or("-");
@@ -630,7 +601,6 @@ struct CronFields {
 
 fn next_cron_run_after(expression: &str, after_millis: u64) -> anyhow::Result<u64> {
     let fields = parse_cron_expression(expression)?;
-    // Start at the next whole minute.
     let mut candidate = (after_millis / ONE_MINUTE_MS + 1) * ONE_MINUTE_MS;
     let deadline = candidate + 366 * 24 * 60 * ONE_MINUTE_MS;
     while candidate <= deadline {
@@ -710,7 +680,6 @@ fn parse_cron_number(value: Option<&str>, min: u32, max: u32) -> anyhow::Result<
     Ok(parsed)
 }
 
-/// UTC civil-time matching for the five-field cron expression.
 fn matches_cron_fields(timestamp_ms: u64, fields: &CronFields) -> bool {
     let (minute, hour, day, month, weekday) = civil_time(timestamp_ms);
     let day_matches =
@@ -722,13 +691,11 @@ fn matches_cron_fields(timestamp_ms: u64, fields: &CronFields) -> bool {
         && day_matches
 }
 
-/// (minute, hour, day-of-month, month, weekday) in UTC. Weekday: 0=Sunday.
 fn civil_time(timestamp_ms: u64) -> (u32, u32, u32, u32, u32) {
     let days = timestamp_ms / (24 * 60 * ONE_MINUTE_MS);
     let seconds_of_day = (timestamp_ms % (24 * 60 * ONE_MINUTE_MS)) / ONE_SECOND_MS;
     let minute = (seconds_of_day / 60) % 60;
     let hour = seconds_of_day / 3600;
-    // Civil date from days-since-epoch (Howard Hinnant's algorithm).
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -739,7 +706,7 @@ fn civil_time(timestamp_ms: u64) -> (u32, u32, u32, u32, u32) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
-    let weekday = ((days + 4) % 7) as u32; // 1970-01-01 was a Thursday.
+    let weekday = ((days + 4) % 7) as u32;
     let _ = year;
     (
         minute as u32,
@@ -772,7 +739,6 @@ fn strip_matching_quotes(value: &str) -> &str {
     value
 }
 
-/// ISO-8601 parse to epoch millis (RFC 3339 subset).
 #[must_use]
 pub fn parse_iso_millis(text: &str) -> Option<u64> {
     let text = text.trim();
@@ -787,7 +753,6 @@ pub fn parse_iso_millis(text: &str) -> Option<u64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    // Days since epoch via civil-date inverse.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -800,7 +765,6 @@ pub fn parse_iso_millis(text: &str) -> Option<u64> {
     Some(millis as u64)
 }
 
-/// Time-of-day parse: HH:MM[:SS[.fff]][Z|(+/-HH:MM)] -> millis + offset.
 fn parse_time_with_offset(time: &str) -> Option<(i64, i64)> {
     let (time, offset) = if let Some(stripped) = time.strip_suffix('Z') {
         (stripped, 0i64)
@@ -874,7 +838,7 @@ pub fn is_due_job(job: &AgentCronJob, now_millis: u64) -> bool {
 mod tests {
     use super::*;
 
-    const BASE: u64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z
+    const BASE: u64 = 1_700_000_000_000;
 
     #[test]
     fn parse_one_shot_and_interval_schedules() {
@@ -902,7 +866,6 @@ mod tests {
 
     #[test]
     fn cron_expressions_evaluate() {
-        // @hourly fires at the next whole hour.
         let (schedule, next) = parse_agent_cron_schedule("@hourly", BASE).unwrap();
         assert_eq!(schedule.kind, ScheduleKind::Cron);
         assert_eq!(schedule.expression, "0 * * * *");
@@ -915,9 +878,8 @@ mod tests {
         let (minute, _, _, _, weekday) = civil_time(next);
         assert_eq!(minute % 15, 0);
         assert!((1..=5).contains(&weekday));
-        // Day-of-week 7 matches Sunday.
         let fields = parse_cron_expression("0 0 * * 7").unwrap();
-        assert!(matches_cron_fields(4_102_617_600_000, &fields)); // a Sunday
+        assert!(matches_cron_fields(4_102_617_600_000, &fields));
         assert!(parse_agent_cron_schedule("* * * *", BASE).is_err());
         assert!(parse_agent_cron_schedule("60 * * * *", BASE).is_err());
         assert!(parse_agent_cron_schedule("a * * * *", BASE).is_err());

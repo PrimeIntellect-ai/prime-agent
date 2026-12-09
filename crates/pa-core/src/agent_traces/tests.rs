@@ -1,7 +1,3 @@
-//! The `agent_traces` unit battery: the header validation, the scripted upload's
-//! request + cursor + trace-log contract, the retry/rate gates, the parent-chain +
-//! git-context resolution, the preview, the find walk, and the outbox entry hash.
-
 use super::*;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -9,11 +5,8 @@ use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::Mutex;
 
-/// One captured request (url, headers, body).
 type CapturedRequest = (String, Vec<(String, String)>, String);
 
-/// A scripted transport: one PUT slot at a time with its captured
-/// request and scripted answer.
 pub(super) struct ScriptedTraceHttp {
     requests: Mutex<Vec<CapturedRequest>>,
     answers: Mutex<VecDeque<Result<TraceHttpResponse, TraceHttpError>>>,
@@ -61,8 +54,6 @@ pub(super) fn response(status: u16, body: &str) -> TraceHttpResponse {
 }
 
 pub(super) struct Fixture {
-    /// The temp dir stays alive for the fixture's life (the paths
-    /// point into it); it is never read.
     _dir: tempfile::TempDir,
     pub(super) cwd: PathBuf,
     pub(super) agent_dir: PathBuf,
@@ -115,16 +106,12 @@ impl Fixture {
     }
 }
 
-/// The engine reads process env (the credential keys); the tests that
-/// touch it serialize on one lock.
 pub(super) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Clears the credential env vars under the lock and restores the prior
-/// values (or absence) on drop — including on assertion panics.
 pub(super) struct TraceEnvCredentials {
     saved: [(&'static str, Option<std::ffi::OsString>); 2],
 }
@@ -158,7 +145,6 @@ fn the_header_validation_matches_ts() {
     let fixture = Fixture::new();
     let good = fixture.write_session("good.jsonl", "s1");
     assert!(read_trace_session_header(&good).is_some());
-    // A message first line is not a session header.
     let bad = fixture.session_dir.join("bad.jsonl");
     std::fs::write(
         &bad,
@@ -166,14 +152,12 @@ fn the_header_validation_matches_ts() {
     )
     .expect("bad file");
     assert!(read_trace_session_header(&bad).is_none());
-    // A blank first line has no header.
     let blank = fixture.session_dir.join("blank.jsonl");
     std::fs::write(&blank, "   \n").expect("blank file");
     assert!(read_trace_session_header(&blank).is_none());
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn the_upload_sends_the_ts_request_and_records_the_cursor() {
     let _env = env_lock();
@@ -225,8 +209,6 @@ async fn the_upload_sends_the_ts_request_and_records_the_cursor() {
 async fn the_disabled_requirement_gate_matches_ts() {
     let fixture = Fixture::new();
     let session = fixture.write_session("s.jsonl", "sid");
-    // Sharing defaults ON, so the disabled gate needs an explicit
-    // opt-out on disk; `reload_config` re-reads it before the gate.
     let mut settings = crate::settings::SettingsManager::create(&fixture.cwd, &fixture.agent_dir);
     settings
         .set_agent_traces_enabled(false)
@@ -240,7 +222,6 @@ async fn the_disabled_requirement_gate_matches_ts() {
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn a_missing_credential_short_circuits_the_request() {
     let _env = env_lock();
@@ -253,7 +234,6 @@ async fn a_missing_credential_short_circuits_the_request() {
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn an_oversize_session_reports_the_limit() {
     let _env = env_lock();
@@ -286,7 +266,6 @@ async fn an_oversize_session_reports_the_limit() {
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn an_error_response_carries_the_status_and_message() {
     let _env = env_lock();
@@ -307,7 +286,6 @@ async fn an_error_response_carries_the_status_and_message() {
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn the_retriable_statuses_back_off_and_503_honors_retry_after() {
     let _env = env_lock();
@@ -336,12 +314,10 @@ async fn the_retriable_statuses_back_off_and_503_honors_retry_after() {
     }));
     let result = upload_trace_file(&options).await;
     assert!(matches!(result, TraceUploadResult::Uploaded { .. }));
-    // The Retry-After second won over the exponential backoff.
     assert_eq!(delays.load(Ordering::SeqCst), 1000);
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn the_outbox_cursor_makes_an_enabled_upload_unchanged() {
     let _env = env_lock();
@@ -349,8 +325,6 @@ async fn the_outbox_cursor_makes_an_enabled_upload_unchanged() {
     std::env::set_var("PRIME_AGENT_TRACES_API_KEY", "trace-key");
     let fixture = Fixture::new();
     let session = fixture.write_session("s.jsonl", "sid");
-    // The sharing flag gates the run before the cursor: an enabled
-    // setting reaches the unchanged check.
     let mut settings = crate::settings::SettingsManager::create(&fixture.cwd, &fixture.agent_dir);
     settings
         .set_agent_traces_enabled(true)
@@ -412,13 +386,10 @@ async fn the_active_git_context_walks_leaf_to_root() {
 #[test]
 fn the_content_preview_splits_head_and_tail() {
     let body = "0123456789abcdef".repeat(4);
-    // The marker takes 33 chars of the window; the remaining 6 split
-    // into the head and tail halves.
     let (content, truncated) = trace_content_preview(&body, 33 + 6);
     assert!(truncated);
     let parts: Vec<&str> = content.split("... middle of trace omitted ...").collect();
     assert_eq!(parts.len(), 2);
-    // The marker's newlines stay with their sides after the split.
     assert_eq!(parts[0].trim_end(), "012");
     assert_eq!(parts[1].trim_start(), "def");
     let (whole, truncated) = trace_content_preview("short", 10);
@@ -512,7 +483,6 @@ fn format_http_date(ms: u64) -> String {
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn the_upload_all_sweeps_with_the_gate_and_tallies() {
     let _env = env_lock();
@@ -537,7 +507,6 @@ async fn the_upload_all_sweeps_with_the_gate_and_tallies() {
         request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
         cancel: None,
         on_upload_delay: None,
-        // One file keeps the platform rate gate out of the test's wall clock.
         concurrency: Some(1),
         progress: Some(progress_tx),
     };
@@ -560,7 +529,6 @@ async fn the_upload_all_sweeps_with_the_gate_and_tallies() {
 }
 
 #[tokio::test(start_paused = true)]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn the_rate_gate_reports_the_wait_and_serializes() {
     let _env = env_lock();
@@ -587,7 +555,6 @@ async fn the_rate_gate_reports_the_wait_and_serializes() {
             }
         })),
     };
-    // The first slot arms the interval; the second waits it out.
     gate.before_request(options.cancel, options.on_upload_delay.as_ref())
         .await
         .expect("the first slot");
@@ -598,7 +565,6 @@ async fn the_rate_gate_reports_the_wait_and_serializes() {
 }
 
 #[tokio::test]
-// The env lock is held across awaits by design (env must stay stable).
 #[allow(clippy::await_holding_lock)]
 async fn the_cancel_stops_the_sweep_between_files() {
     let _env = env_lock();

@@ -1,20 +1,8 @@
-//! Typed builders for the catalog's lifecycle events (onboarding, startup,
-//! installation stages) and the run vocabulary enums. Every field is typed (numbers are `u64`,
-//! enums are Rust enums, nullable durations are `Option<u64>`), so a firing
-//! site cannot emit a stringly-typed or out-of-vocabulary value. Optional
-//! fields are `Option` and simply omit the property when `None`.
-//!
-//! The builders only carry event-specific properties; the client merges the
-//! base properties (version, platform, execution mode) under them, and the
-//! worker normalizes every batch through [`crate::catalog::sanitize`]
-//! before any sink sees it.
-
 use serde_json::Value;
 
 use crate::properties::Properties;
 use crate::TelemetryClient;
 
-/// A fresh prompt or a loop continuation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunTrigger {
     Prompt,
@@ -23,7 +11,6 @@ pub enum RunTrigger {
 }
 
 impl RunTrigger {
-    /// The wire vocabulary value.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -34,8 +21,6 @@ impl RunTrigger {
     }
 }
 
-/// The fixed tool-category vocabulary: `from_tool_name` maps a concrete tool
-/// name onto it, `unknown` for anything unrecognized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolCategory {
     Read,
@@ -52,7 +37,6 @@ pub enum ToolCategory {
 }
 
 impl ToolCategory {
-    /// Map a concrete tool name onto the fixed category vocabulary.
     #[must_use]
     pub fn from_tool_name(tool_name: &str) -> Self {
         let normalized = tool_name.to_ascii_lowercase();
@@ -72,7 +56,6 @@ impl ToolCategory {
         }
     }
 
-    /// The category's wire name.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -91,8 +74,6 @@ impl ToolCategory {
     }
 }
 
-/// `onboarding stage`: one onboarding journey stage, the flow's real
-/// stages only.
 #[derive(Debug, Clone)]
 pub struct OnboardingStage {
     pub onboarding_id: String,
@@ -126,7 +107,6 @@ impl OnboardingStage {
     }
 }
 
-/// `agent startup stage`: one startup phase's timing.
 #[derive(Debug, Clone)]
 pub struct AgentStartupStage {
     pub stage: &'static str,
@@ -155,7 +135,6 @@ impl AgentStartupStage {
     }
 }
 
-/// `agent installation stage`: one installer/updater stage outcome.
 #[derive(Debug, Clone)]
 pub struct AgentInstallationStage {
     pub installation_attempt_id: String,
@@ -212,16 +191,12 @@ impl AgentInstallationStage {
     }
 }
 
-/// `update_homebrew_refusal`: an installer update rejected because Homebrew
-/// owns the executable. Only the fixed formula/cask layout kind is recorded.
 #[derive(Debug, Clone, Copy)]
 pub struct UpdateHomebrewRefusal {
-    /// `formula` or `cask`; never the executable path.
     pub kind: &'static str,
 }
 
 impl UpdateHomebrewRefusal {
-    /// Record this refusal on the shared lifecycle telemetry client.
     pub fn track(&self, client: &TelemetryClient) {
         let mut properties = Properties::new();
         properties.set("kind", Value::from(self.kind));

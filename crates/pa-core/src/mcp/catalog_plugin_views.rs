@@ -1,6 +1,3 @@
-//! Cards for the service-catalog view: the shared projection of resolved catalog services and
-//! user-declared MCP servers. No secrets ever leave this module.
-
 use std::collections::HashMap;
 
 use super::catalog_schema::{AuthStrategy, SetupStatus};
@@ -16,44 +13,29 @@ use super::connection_store::McpConnectionRecord;
 use super::service_catalog::{DescriptorTransport, McpServiceDescriptor};
 use super::McpServerConfig;
 
-/// The pinned-definition hint: shown when a connection record outlives its catalog entry. The claim
-/// "the catalog source is unavailable" is honest only when a validated remote catalog snapshot is
-/// in hand — unlike TS, which always has one.
 pub(crate) const PINNED_FROM_RECORD_HINT: &str =
     "This service's catalog source is unavailable; its connection keeps the pinned definition.";
 
-/// One card for the service-catalog view.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpPluginView {
-    /// Catalog service id, or the user server name.
     pub service_id: String,
     pub label: String,
     pub connection_status: McpConnectionStatus,
-    /// True when the service can be connected through the host OAuth flow
-    /// right now.
     pub connectable: bool,
     pub add_account_allowed: Option<bool>,
-    /// Active login ownership, distinct from pending endpoint verification.
     pub login_pending: Option<bool>,
     pub uses_oauth: bool,
     pub source: ViewSource,
-    /// Kernel dispatch ids; empty unless credentials make dispatch possible.
     pub connection_ids: Vec<String>,
-    /// View-only marker: this row opens the inline paste panel. Never a connected/verified claim.
     pub paste_token: Option<bool>,
-    /// Catalog metadata aliases (searchable; never runtime claims).
     pub aliases: Option<Vec<String>>,
     pub description: Option<String>,
     pub category: Option<String>,
     pub publisher: Option<String>,
     pub docs_url: Option<String>,
-    /// Honest requirement or failure detail; non-empty for `setup_required` and
-    /// error states.
     pub setup_hint: Option<String>,
-    /// True when the catalog entry itself has not been vetted.
     pub unverified: Option<bool>,
-    /// From the connection record, when connected.
     pub verified_at: Option<u64>,
     pub tool_count: Option<usize>,
 }
@@ -66,14 +48,11 @@ pub enum ViewSource {
     Acp,
 }
 
-/// Inputs for the view builders.
 pub struct BuildViewsInputs<'a> {
     pub services: &'a [McpServiceDescriptor],
     pub user_servers: Option<&'a HashMap<String, McpServerConfig>>,
     pub credentials: &'a SnapshotCredentials,
     pub records: &'a HashMap<String, McpConnectionRecord>,
-    /// A validated remote catalog snapshot is in hand: the pinned-definition hint renders only when
-    /// a snapshot can PROVE the service left the catalog.
     pub catalog_available: bool,
 }
 
@@ -120,7 +99,6 @@ fn not_connected_catalog_view(service: &McpServiceDescriptor) -> McpPluginView {
         ),
         source: ViewSource::Catalog,
         connection_ids: Vec::new(),
-        // A pasteable token service opens the inline paste panel from this row.
         paste_token: is_pasteable_token_service(service).then_some(true),
         aliases: (!service.aliases.is_empty()).then(|| service.aliases.clone()),
         description: service.description.clone(),
@@ -401,8 +379,6 @@ fn user_server_view(
     }
 }
 
-/// Cards for the service-catalog view: the resolved services plus user-declared servers, sorted
-/// connected-first then label, then id.
 pub fn build_plugin_views(inputs: &BuildViewsInputs<'_>) -> Vec<McpPluginView> {
     let reserved: std::collections::HashSet<&str> = inputs
         .services
@@ -412,7 +388,6 @@ pub fn build_plugin_views(inputs: &BuildViewsInputs<'_>) -> Vec<McpPluginView> {
         .collect();
     let mut user_views: HashMap<String, McpPluginView> = HashMap::new();
     for (name, config) in inputs.user_servers.iter().flat_map(|m| m.iter()) {
-        // Dead shadows: a user entry cannot override a bundled catalog service.
         if reserved.contains(name.as_str()) {
             continue;
         }
@@ -423,8 +398,6 @@ pub fn build_plugin_views(inputs: &BuildViewsInputs<'_>) -> Vec<McpPluginView> {
     }
     let mut views: Vec<McpPluginView> = Vec::new();
     for service in inputs.services {
-        // A user-declared server owns the id for non-bundled services; no
-        // duplicate card.
         if !service.legacy_builtin && user_views.contains_key(&service.service_id) {
             continue;
         }
@@ -512,7 +485,6 @@ fn ownership_setup_hint(ownership: &ReservedOwnership) -> Option<String> {
     }
 }
 
-/// An ACP session server for [`build_connection_views`]: name + transport.
 pub struct AcpServerRow {
     pub name: String,
     pub transport: String,
@@ -533,8 +505,6 @@ impl AcpServerRow {
     }
 }
 
-/// The kernel connection inventory (TS `buildConnectionViews`): one row per dispatchable account,
-/// plus the session-scoped ACP servers a catalog/user id does not already shadow.
 pub fn build_connection_views(
     inputs: &BuildViewsInputs<'_>,
     acp_servers: &[AcpServerRow],
@@ -579,8 +549,6 @@ pub fn build_connection_views(
             }
             continue;
         }
-        // One inventory row per account, each with the SAME centralized, honestly-computed status
-        // (credential binding) — never a raw record.status that could claim a stale Connected.
         for account in account_states_for(service, inputs.credentials, inputs.records) {
             connected.insert(account.connection_id.clone());
             let label = if account.connection_id == service.service_id {
@@ -656,7 +624,6 @@ pub fn build_connection_views(
     views
 }
 
-/// Filter the plugin cards by an exact connection status.
 pub fn filter_plugin_views_by_status(views: &[McpPluginView], status: &str) -> Vec<McpPluginView> {
     views
         .iter()
@@ -665,8 +632,6 @@ pub fn filter_plugin_views_by_status(views: &[McpPluginView], status: &str) -> V
         .collect()
 }
 
-/// Search the plugin cards by service ids, labels, aliases, account ids, descriptions, categories,
-/// publishers, and docs URLs.
 pub fn search_plugin_views(
     views: &[McpPluginView],
     query: &str,
@@ -701,7 +666,6 @@ pub fn search_plugin_views(
     matches
 }
 
-/// Decode one page cursor: digits only, `None` for the first page.
 pub fn decode_plugin_cursor(cursor: Option<&str>) -> Result<usize, String> {
     let Some(cursor) = cursor else {
         return Ok(0);
@@ -717,10 +681,6 @@ pub fn decode_plugin_cursor(cursor: Option<&str>) -> Result<usize, String> {
         .map_err(|_| "mcp.list_plugins received an invalid cursor".to_string())
 }
 
-/// Slice one bounded page out of the plugin cards.
-///
-/// A cursor at or past the end yields an empty page and no continuation — the TS float-arithmetic
-/// outcome.
 pub fn page_plugin_views(
     views: &[McpPluginView],
     cursor: usize,
@@ -769,8 +729,6 @@ mod connection_view_tests {
         record
     }
 
-    /// A usable OAuth grant bound to the service endpoint: what a Connected
-    /// row requires (the status machine refuses record-only claims).
     fn bound_grant(connection_id: &str) -> crate::auth::types::AuthCredential {
         crate::auth::types::AuthCredential::Oauth {
             access: format!("access-{connection_id}"),
@@ -816,8 +774,6 @@ mod connection_view_tests {
         SnapshotCredentials::empty()
     }
 
-    /// The contract: one row per dispatchable account (the verified record wins), a legacy-builtin
-    /// shadow surfaces as an error row.
     #[test]
     fn connection_views_cover_accounts_user_and_acp_rows() {
         let services = vec![
@@ -909,8 +865,6 @@ mod connection_view_tests {
         assert_eq!(acp.source, ViewSource::Acp);
     }
 
-    /// An oversized cursor pages to an empty page with NO continuation
-    /// instead of overflowing `cursor + limit` (the TS float outcome).
     #[test]
     fn oversized_cursor_yields_empty_page_without_overflow() {
         let views: Vec<McpPluginView> = (0..4)
@@ -946,8 +900,6 @@ mod connection_view_tests {
         }
     }
 
-    /// A service with no dispatchable accounts and no reserved conflict
-    /// produces NO row (TS skips the empty connectionIds path silently).
     #[test]
     fn connection_views_skip_undispatchable_services() {
         let services = vec![http_descriptor("beta", false)];
@@ -958,11 +910,6 @@ mod connection_view_tests {
         assert!(build_connection_views(&view_inputs, &[]).is_empty());
     }
 
-    /// After a daemon restart, OAuth connections with a valid endpoint-bound grant in auth.json
-    /// (and either no record yet or a stale error-free pending record without an active login
-    /// attemptId) must surface as Connected rather than stuck in Pending, while active logins,
-    /// explicit verification errors, cross-endpoint tokens, and expired-no-refresh tokens stay
-    /// fail-closed.
     #[test]
     fn oauth_connection_with_usable_grant_without_record_is_connected_after_restart() {
         let services = vec![

@@ -1,9 +1,5 @@
-//! The python-skill manifest concern: the pyproject parsing, and the normalization that
-//! deduplicates and resolves sibling-local dependencies.
-
 use super::{Digest, KernelPythonSkill, Path};
 
-/// One normalized skill as recorded in the bootstrap version file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BootstrapPythonSkill {
     pub(super) import_name: String,
@@ -61,8 +57,6 @@ pub(super) fn read_python_skill_project_name(skill: &BootstrapPythonSkill) -> St
     name.unwrap_or_else(|| skill.import_name.replace('_', "-"))
 }
 
-/// The identity uv replaces distributions by: project names are compared
-/// case-insensitively with `-`/`_` equivalent.
 pub(super) fn normalize_project_name(name: &str) -> String {
     name.replace('_', "-").to_lowercase()
 }
@@ -82,7 +76,6 @@ fn parse_dependency_package_name(dependency: &str) -> Option<String> {
     Some(name.replace('_', "-").to_lowercase())
 }
 
-/// Names in the `[project] dependencies` array, tolerating quotes/escapes.
 pub(super) fn read_python_skill_dependency_names(skill: &BootstrapPythonSkill) -> Vec<String> {
     let Some(section) = read_toml_project_section(Path::new(&skill.pyproject_path)) else {
         return Vec::new();
@@ -122,8 +115,6 @@ pub(crate) fn to_bootstrap_skill(skill: &KernelPythonSkill) -> BootstrapPythonSk
     }
 }
 
-/// Deduplicate skills (by importName + packagePath), resolve sibling-local
-/// dependencies, and sort deterministically — matching `normalizePythonSkills`.
 pub(crate) fn normalize_python_skills(
     python_skills: &[KernelPythonSkill],
 ) -> Vec<BootstrapPythonSkill> {

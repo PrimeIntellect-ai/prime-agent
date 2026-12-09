@@ -1,5 +1,3 @@
-"""Shared real-binary lifecycle check infrastructure: owned daemons, PTY terminals,
-protocol fixture supervisors, terminal screen capture and owned-process cleanup."""
 import codecs
 import hashlib
 import json
@@ -68,13 +66,11 @@ def env_for(root):
 
 
 def skill_pythonpath():
-    """The bundled skill sources used by a test-selected kernel interpreter."""
     skills = Path(__file__).resolve().parent.parent / "skills"
     return os.pathsep.join(sorted(str(path) for path in skills.glob("*/src")))
 
 
 def use_skill_python(root, env):
-    """Give a selected test interpreter the bundled skills without changing product startup."""
     python = env.get("PRIME_AGENT_KERNEL_PYTHON")
     if python:
         wrapper = root / "kernel-python-with-skills"
@@ -105,7 +101,6 @@ def actual_hello(binary, root, env):
                             raise RuntimeError(f"invalid actual hello: {hello}")
                         return hello
                 except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
-                    # Poll actual socket readiness, bounded by the discovery deadline.
                     threading.Event().wait(0.05)
             raise TimeoutError("hello-discovery socket readiness")
         finally:
@@ -113,7 +108,6 @@ def actual_hello(binary, root, env):
 
 
 class Screen:
-    """Minimal xterm cell capture; raw ANSI is retained separately for audit."""
     def __init__(self, width=120, height=40):
         self.width, self.height = width, height
         self.cells = [[" "] * width for _ in range(height)]
@@ -233,8 +227,6 @@ class Supervisor:
         sock.sendall((json.dumps(data) + "\n").encode())
 
     def settle(self, sock, active, key, index, emit=True):
-        # Each admitted synthetic turn finishes once; cached result replay
-        # does not execute another turn. No real provider is called.
         marker = f"Fixture settled {index}"
         message = {"role": "assistant", "stopReason": "stop",
                    "api": "openai-completions", "provider": "parity-local", "model": "parity-1",
@@ -250,7 +242,7 @@ class Supervisor:
             self.messages.extend([{"role": "user", "content": [{"type": "text", "text": prompt["message"]}],
                                    "timestamp": 1750000000000}, message])
         if not emit:
-            return  # Completed history survives lost events and is delivered by attach.
+            return
         for event in ({"type": "turn_start"},
                       {"type": "message_start", "message": message},
                       {"type": "message_end", "message": message},
@@ -294,8 +286,6 @@ class Supervisor:
                     response = {"type": "response", "id": request_id, "command": name,
                                 "success": True, "data": {}}
                     if name == "ack_result":
-                        # The supervisor acknowledges its journal and returns nothing;
-                        # this one-way command must not receive a synthetic response.
                         with self.lock:
                             ack_key = (client_id, command.get("commandId"))
                             self.result_acks.append({"clientId": client_id, "commandId": command.get("commandId")})
@@ -318,7 +308,6 @@ class Supervisor:
                             self.attaches += 1
                             if self.closed: self.post_close_attached = True
                     elif name == "prompt":
-                        # daemon-mode's accepted prompt success has no data payload.
                         response.pop("data", None)
                         if not client_id or not request_id:
                             raise RuntimeError("prompt envelope lacks clientId/id for recovery identity")
@@ -378,7 +367,6 @@ class Supervisor:
                     elif name == "get_messages":
                         # pa-daemon worker::commands::handle_get_messages returns
                         # the actual transcript.
-                        # Fixture turns only append; no branches/pagination are used.
                         with self.lock:
                             response["data"] = {"messages": list(self.messages)}
                     elif name == "get_session_context":
@@ -518,7 +506,6 @@ class OwnedProcesses:
                     if row.get('pid') == pid:
                         return verify_worker(row, row['rootActiveSessionId'], self.binary, self.socket_path) == (pid, identity)
                 return False
-            # Kernels retain the owner PID supplied by the actual launcher.
             return ('python' in Path(command[0].decode()).name
                     and env.get(b'PRIME_AGENT_KERNEL_OWNER_PID') in
                     {str(owner).encode() for owner in self.targets})
@@ -526,7 +513,6 @@ class OwnedProcesses:
             return False
 
     def discover(self):
-        # Capture verified workers before their kernels, including detached workers.
         for path in (self.root / 'agent' / 'daemon-workers').rglob('*.json'):
             try:
                 row = json.loads(path.read_text())
@@ -534,7 +520,7 @@ class OwnedProcesses:
                 if self.ownership(pid, identity):
                     self.targets[pid] = identity
             except (OSError, ValueError, KeyError, AssertionError):
-                pass  # A partial/retired descriptor is not an ownership proof.
+                pass
         for entry in Path('/proc').iterdir():
             if entry.name.isdigit():
                 pid = int(entry.name)
@@ -585,7 +571,6 @@ class OwnedProcesses:
 
 
 def finish(scope, client, daemon, observation):
-    """Fallback can reap leftovers but never converts failed shutdown into success."""
     observation['cleanup_verified'] = False
     try:
         scope.discover()
@@ -593,17 +578,9 @@ def finish(scope, client, daemon, observation):
             assert client is not None, 'owned daemon cleanup client unavailable'
             client.call('shutdown', force=True)
             observation['shutdown_wire'] = client.wire
-            client.close()  # The daemon's close waits for raw fixture connections.
-            # The supervisor's forced shutdown waits on its workers; under a
-            # loaded CI host the exit crossed the old 15s bound and the
-            # fallback found every process already gone (a clean exit read as
-            # a failure). The bound stays finite: a hung daemon still fails.
+            client.close()
             daemon.wait(timeout=30)
             assert daemon.returncode == 0, 'owned goal daemon shutdown failed'
-        # The supervisor's workers exit asynchronously after the daemon's
-        # acknowledgement; a five-second bound raced them on a loaded host
-        # (a different case failed each run). The bound stays finite: a
-        # genuinely leaked process still fails the check.
         scope.wait_gone(20)
         observation['cleanup_verified'] = True
     except Exception as error:
@@ -638,7 +615,6 @@ def finish(scope, client, daemon, observation):
 
 
 class DockScreen:
-    """Existing xterm cell capture with explicit per-cell SGR attributes."""
     def __init__(self, width=120, height=40):
         self.width, self.height = width, height
         self.cells = [[" "] * width for _ in range(height)]

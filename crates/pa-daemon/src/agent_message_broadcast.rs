@@ -1,7 +1,3 @@
-//! Supervisor arms for the agent-message ingestion surface: the
-//! selector-less `agent_messages_status`, `_pause`, and `_resume` broadcast
-//! forms.
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -16,7 +12,6 @@ use crate::registry::ResidentWorker;
 use crate::supervisor::{client_command_payload, Supervisor, ROUTE_TIMEOUT_MS};
 
 impl Supervisor {
-    /// A live, connected, non-stopping resident (TS `isLiveWorker`).
     pub(crate) async fn is_live_connected_worker(&self, resident: &Arc<ResidentWorker>) -> bool {
         if self.is_stopping(resident) {
             return false;
@@ -25,7 +20,6 @@ impl Supervisor {
         lifecycle == DaemonWorkerLifecycle::Ready && resident.route_state().connected
     }
 
-    /// The live connected residents in creation order (TS walks its insertion-ordered map).
     pub(crate) async fn live_workers_in_creation_order(&self) -> Vec<Arc<ResidentWorker>> {
         let mut residents = Vec::new();
         for resident in self.registry.list().await {
@@ -33,8 +27,6 @@ impl Supervisor {
                 residents.push(resident);
             }
         }
-        // The descriptors are read before the sort so the closure stays
-        // sync.
         let mut ordered: Vec<(String, Arc<ResidentWorker>)> = Vec::new();
         for resident in residents {
             let created_at = resident.descriptor.lock().await.created_at.clone();
@@ -44,8 +36,6 @@ impl Supervisor {
         ordered.into_iter().map(|(_, resident)| resident).collect()
     }
 
-    /// Forward one client command to a specific resident (the generic
-    /// route path minus the selector resolution).
     async fn forward_client_command(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -74,8 +64,6 @@ impl Supervisor {
         }
     }
 
-    /// Selector-less `agent_messages_status`: the first live worker's status, or the TS
-    /// empty-status object.
     pub(crate) async fn handle_agent_messages_status_broadcast(
         &self,
         command: &pa_types::daemon::DaemonCommand,
@@ -99,9 +87,6 @@ impl Supervisor {
         )
     }
 
-    /// Selector-less `agent_messages_pause` / `_resume`: broadcast to
-    /// every live worker, answer the first failure, else the first
-    /// success's data (`data: null` when none answered).
     pub(crate) async fn handle_agent_messages_pause_resume_broadcast(
         &self,
         command: &pa_types::daemon::DaemonCommand,

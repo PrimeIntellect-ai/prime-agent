@@ -1,20 +1,11 @@
-//! Supervisor kill -9 restart e2e: sessions must survive a supervisor death.
-//! Three scripted sessions, kill -9 the supervisor, assert workers and their
-//! in-flight turns survive, restart on the same socket, and assert
-//! re-registration, the rebuilt roster, and a scripted turn.
-// Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
-// Narrowing casts sit at OS boundaries (pid/fd/time/size) where the kernel
-// bounds the values.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Style gate only, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -59,9 +50,6 @@ fn spawn_supervisor_env(socket: &Path, agent_dir: &Path, extra_env: &[(&str, Str
         .arg(agent_dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers
-        // into later test binaries: the worker's supervisor-lost exit runs
-        // on this short window instead of the 5-minute default.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -76,9 +64,6 @@ fn spawn_supervisor_env(socket: &Path, agent_dir: &Path, extra_env: &[(&str, Str
     }
 }
 
-/// Wait until the supervisor socket accepts connections (a restarted
-/// supervisor parks on the stale socket file for up to a second before
-/// replacing it, so file existence is not readiness).
 fn wait_socket_ready(socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -90,8 +75,6 @@ fn wait_socket_ready(socket: &Path) {
     }
 }
 
-/// Liveness that ignores zombies (a re-parented child nobody reaps keeps its
-/// /proc entry until the status is collected).
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -194,9 +177,6 @@ impl Client {
         }
     }
 
-    /// Read until the response for `id`, buffering the outbound lines seen
-    /// first: the daemon emits events before the command reply (TS order),
-    /// so a bare `read_response` would discard them.
     fn read_response_and_lines(&mut self, id: &str) -> (Value, std::collections::VecDeque<Value>) {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut lines = std::collections::VecDeque::new();
@@ -229,8 +209,6 @@ impl Client {
     }
 }
 
-/// A raw private-frame client for one session worker's own socket (the
-/// worker serves direct connections even while no supervisor exists).
 struct WorkerClient {
     stream: UnixStream,
 }
@@ -323,9 +301,6 @@ struct WorkerDescriptor {
     token: String,
 }
 
-/// Wait until the recovery journal holds the admission `busy: true` record
-/// (the durable busy-at-crash evidence): the kill that follows provably
-/// lands mid-turn, whatever the runner's pacing does to the stream.
 fn wait_for_busy_journal_evidence(agent_dir: &Path, socket: &Path, session_id: &str) {
     let journal_path = pa_daemon::descriptor::descriptor_dir(agent_dir, socket)
         .join(format!("{session_id}.recovery.jsonl"));
@@ -405,9 +380,6 @@ fn distinct(values: Vec<String>) -> Vec<String> {
     values
 }
 
-// The restart regression families live in the child modules (same tree
-// position); every child's use-super glob resolves through this root's
-// harness, and the one test binary stays one CI shard unit.
 mod boot_cleanup;
 mod plain_boot;
 mod restart;

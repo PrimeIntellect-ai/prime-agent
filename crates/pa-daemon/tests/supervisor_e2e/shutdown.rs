@@ -1,6 +1,3 @@
-//! The supervisor process-exit paths - the shutdown command and the SIGTERM
-//! graceful drain - with the /proc process-tree helpers they lean on.
-
 use super::*;
 
 fn child_pids_of(ppid: u32) -> Vec<u32> {
@@ -13,12 +10,11 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{entry_pid}/stat")) else {
             continue;
         };
-        // `comm` can contain spaces and parens, so parse after the last ')'.
         let Some((_, rest)) = stat.rsplit_once(')') else {
             continue;
         };
         let mut fields = rest.split_whitespace();
-        fields.next(); // process state
+        fields.next();
         let Ok(parent) = fields.next().unwrap_or_default().parse::<u32>() else {
             continue;
         };
@@ -29,14 +25,10 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
     pids
 }
 
-/// Liveness that ignores zombies: a detached child nobody reaps keeps its
-/// `/proc` entry (exit status pending), so path existence alone would call
-/// an exited process alive.
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    // `comm` can contain spaces and parens, so parse after the last ')'.
     let Some((_, rest)) = stat.rsplit_once(')') else {
         return false;
     };
@@ -57,8 +49,6 @@ fn wait_child_exit(child: &mut Child, timeout: Duration) -> Option<std::process:
     }
 }
 
-/// The shutdown must stop every worker and exit the supervisor, cleaning
-/// up its socket: a supervisor parked on its socket blocks replacement.
 #[test]
 fn shutdown_command_exits_the_supervisor_process() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -88,7 +78,6 @@ fn shutdown_command_exits_the_supervisor_process() {
     );
     let created = client.read_response("c1");
     assert_eq!(created["success"], true, "create failed: {created}");
-    // The supervisor spawned exactly one worker child for the session.
     let deadline = Instant::now() + Duration::from_secs(10);
     let worker_pids = loop {
         let children = child_pids_of(supervisor_pid);
@@ -121,9 +110,6 @@ fn shutdown_command_exits_the_supervisor_process() {
     }
 }
 
-/// SIGTERM to the live supervisor is the graceful drain, not the default
-/// signal death: the process exits 0 and cleans its socket file up. A
-/// connected client rides the drain.
 #[test]
 fn a_sigterm_exits_the_supervisor_through_the_graceful_drain() {
     let dir = tempfile::TempDir::new().expect("temp dir");

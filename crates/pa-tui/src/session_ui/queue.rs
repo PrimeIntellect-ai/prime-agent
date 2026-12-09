@@ -1,6 +1,3 @@
-//! Browsing, reordering, and editing the parked steering/follow-up messages. The browse walks the
-//! user-typed items only (operator decision 2026-10-16): internal prompts are a separate channel,
-//! shown only as the strip's condensed row.
 use super::{
     anyhow, AgentView, DaemonCommand, Duration, Map, QueueBrowseDirection, QueueLane, Result,
     SessionUi, Value, UI_REQUEST_TIMEOUT_MS,
@@ -11,7 +8,6 @@ impl SessionUi {
         view.queue_selected = self.queue_selection.selected().cloned();
     }
 
-    /// Report a queue-edit adoption event (`tui queue edited`), fire-and-forget.
     fn emit_queue_edit(&self, action: &'static str) {
         if let Some(telemetry) = self.telemetry.clone() {
             tokio::spawn(async move {
@@ -20,8 +16,6 @@ impl SessionUi {
         }
     }
 
-    /// Move the selection one parked message older/newer and show it in the editor. Entering the
-    /// browse stashes the editor draft; reaching the draft again restores it.
     pub(crate) fn browse_queue_selection(
         &mut self,
         direction: QueueBrowseDirection,
@@ -34,16 +28,12 @@ impl SessionUi {
         if let Some(text) = text {
             view.editor.set_text(&text);
         }
-        // Entering the browse (first selection of a parked message) is the
-        // queue-edit adoption signal; per-arrow moves are not.
         if entering && self.queue_selection.is_browsing() {
             self.emit_queue_edit("select");
         }
         self.sync_queue_selection(view);
     }
 
-    /// Send one `mutate_queued_message` and return its status string (every outcome answers
-    /// `success` with `{ status }`; only a malformed request fails the command).
     async fn queue_mutation(
         &self,
         lane: QueueLane,
@@ -72,9 +62,6 @@ impl SessionUi {
             .map(str::to_string))
     }
 
-    /// Swap the selected message with the adjacent user message in its lane (a silent no-op at the
-    /// lane's first/last user message); the move is mirrored locally — the `session_action_update`
-    /// event may land after the response.
     pub(crate) async fn move_queue_selection(
         &mut self,
         direction: i64,
@@ -83,8 +70,6 @@ impl SessionUi {
         let Some(selected) = self.queue_selection.selected().cloned() else {
             return Ok(());
         };
-        // Internal items keep their positions: the swap partner is the adjacent user item, so
-        // the daemon's move direction spans any internal items between the two.
         let Some(target) = self.queue_selection.reorder_target(direction) else {
             return Ok(());
         };
@@ -115,16 +100,12 @@ impl SessionUi {
                 self.dirty = true;
             }
             Ok(Some(status)) => self.note(&queue_mutation_status_note(&status, false), view),
-            // A malformed request (never sent by this build) surfaces the
-            // daemon error like every other command.
             Ok(None) => {}
             Err(error) => self.note(&format!("{error:#}"), view),
         }
         Ok(())
     }
 
-    /// Apply the edited editor text to the selected parked message: empty text deletes it;
-    /// otherwise the edit replaces it and moves it to `target_lane` (Enter steers).
     pub(crate) async fn apply_queue_selection(
         &mut self,
         text: &str,
@@ -135,8 +116,6 @@ impl SessionUi {
             return Ok(());
         };
         let trimmed = text.trim();
-        // `images` stays absent on a replace: the server keeps the item's
-        // attachments (some markers cannot be resolved by this client).
         let mutation = if trimmed.is_empty() {
             serde_json::json!({ "type": "delete" })
         } else {
@@ -155,8 +134,6 @@ impl SessionUi {
                 view.editor.set_text(&draft);
             }
             Ok(Some(status)) => {
-                // Enter submissions clear the editor before the mutation;
-                // a failed edit returns to the editor, never swallowed.
                 view.editor.set_text(text);
                 self.note(&queue_mutation_status_note(&status, true), view);
             }
@@ -172,8 +149,6 @@ impl SessionUi {
     }
 }
 
-/// The mutation status vocabulary (`applied`, `rejected`, `invalid`,
-/// `unsupported`) maps to the status rows; `is_edit` picks the edit phrasing.
 fn queue_mutation_status_note(status: &str, is_edit: bool) -> String {
     match status {
         "invalid" => {

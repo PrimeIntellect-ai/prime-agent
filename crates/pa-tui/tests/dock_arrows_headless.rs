@@ -1,9 +1,3 @@
-//! Headless e2e for the activity dock's keyboard contract: focus expands the
-//! dock into one row per group, Up/Down walk the rows (Down wraps from the
-//! bottom row to the top), Enter/Right open the row's page, and Left/Esc
-//! collapse back to the prompt; the TS dock has no group rows (Rust divergence).
-//! The event-driven pins below hold the dock's update contract: every dock
-//! input repaints on its own daemon event, never on a per-wake recompute.
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -23,19 +17,10 @@ use support::{
 
 struct MockSupervisor {
     listener: UnixListener,
-    /// The `heartbeats_list` catalog to answer with (`None` serves the empty catalog — the
-    /// 0-heartbeats dock).
     heartbeats: Option<Value>,
-    /// The live `goal_update` event to serve on attach (`None` mounts no goal row — the all-zero
-    /// dock).
     goal: Option<Value>,
-    /// Successive `roster_subscribe` snapshots, one per attach; an exhausted list keeps serving
-    /// the last one, and an empty list serves the empty roster.
     roster: Vec<Value>,
-    /// Live frames to push right after the `roster_subscribe` response (the events the dock pins
-    /// drive): each attach re-sends them.
     pushes: Vec<Value>,
-    /// Advertise the factory lane (an empty run list), which mounts the dock's factory group.
     factory_lane: bool,
 }
 
@@ -58,8 +43,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one client connection until it goes quiet (bounded, so the plan teardown join always
-    /// finishes).
     fn serve(self) {
         let Some(stream) = accept_within_idle_window(&self.listener) else {
             return;
@@ -149,8 +132,6 @@ impl MockSupervisor {
     }
 }
 
-/// The dock's live goal row: the session has no subagents, heartbeats, or shells, so every other
-/// section renders empty and the arrows must still visit them.
 fn live_goal() -> Value {
     json!({
         "type": "goal_update",
@@ -166,8 +147,6 @@ fn live_goal() -> Value {
     })
 }
 
-/// One session heartbeat row: the session's own job, so it scopes into the dock's heartbeats
-/// section and its view.
 fn canary_heartbeats() -> Value {
     json!({
         "heartbeats": [
@@ -186,7 +165,6 @@ fn canary_heartbeats() -> Value {
     })
 }
 
-/// One alt+a key event (the dock's focus hand-off, `app.subagents.focus`).
 fn alt_a() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)
 }
@@ -207,8 +185,6 @@ fn enter() -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
 }
 
-/// One Esc key event (`tui.select.cancel`: the open view closes and the focus returns to the
-/// editor).
 fn escape() -> KeyEvent {
     KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
 }
@@ -221,8 +197,6 @@ fn run_plan(
     run_plan_with_roster(steps, heartbeats, goal, Vec::new(), Vec::new())
 }
 
-/// `run_plan` plus the `roster_subscribe` snapshots and the live frames pushed after each
-/// subscription reply (the event-driven dock pins' mock surface).
 fn run_plan_with_roster(
     steps: Vec<HeadlessStep>,
     heartbeats: Option<Value>,
@@ -241,7 +215,6 @@ fn run_plan_with_roster(
     )
 }
 
-/// The full mock surface: `run_plan_with_roster` plus the factory lane and the client keybindings.
 fn run_scenario(
     steps: Vec<HeadlessStep>,
     heartbeats: Option<Value>,
@@ -270,13 +243,10 @@ fn run_scenario(
     )
 }
 
-/// The line index of the first frame line containing `needle`.
 fn line_of(frame: &str, needle: &str) -> Option<usize> {
     frame.lines().position(|line| line.contains(needle))
 }
 
-/// Focusing the dock expands it into one row per group in the groups' order (an empty group keeps
-/// its row); unfocusing collapses it back to the single line.
 #[test]
 fn focus_expands_the_dock_into_one_row_per_group_and_unfocus_collapses_it() {
     let collapsed =
@@ -337,8 +307,6 @@ fn focus_expands_the_dock_into_one_row_per_group_and_unfocus_collapses_it() {
     );
 }
 
-/// Enter and Right each open the selected row's page on every row (the factory row included while
-/// the lane is advertised); Down steps the rows and wraps from the bottom (goal) row to the top.
 #[test]
 fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
     for open in [enter(), right()] {
@@ -355,7 +323,6 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
                 needle: "No running or paused heartbeats".to_string(),
                 timeout_ms: 5_000,
             },
-            // A page's exit lands back on its own dock row.
             HeadlessStep::Key(escape()),
             HeadlessStep::WaitMs(100),
             HeadlessStep::Key(down()),
@@ -366,8 +333,6 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
             },
             HeadlessStep::Key(escape()),
             HeadlessStep::WaitMs(100),
-            // The factory row's page is the machines page: an empty
-            // library answers its list fetch.
             HeadlessStep::Key(down()),
             HeadlessStep::Key(open),
             HeadlessStep::WaitRender {
@@ -384,7 +349,6 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
             },
             HeadlessStep::Key(escape()),
             HeadlessStep::WaitMs(100),
-            // Down from the bottom (goal) row wraps to the subagents row.
             HeadlessStep::Key(down()),
             HeadlessStep::Key(open),
             HeadlessStep::WaitMs(300),
@@ -414,8 +378,6 @@ fn enter_and_right_open_every_rows_page_and_down_wraps_to_the_top() {
     }
 }
 
-/// Up from a lower row steps one row up instead of leaving the dock: Down then Up lands back on
-/// the subagents row, whose Enter opens the agents view.
 #[test]
 fn up_from_a_lower_row_steps_to_the_row_above() {
     let steps = vec![
@@ -437,8 +399,6 @@ fn up_from_a_lower_row_steps_to_the_row_above() {
     );
 }
 
-/// A rebound key keeps its configured action: with `tui.select.up` bound to Right, Right on the
-/// heartbeats row steps up to the subagents row instead of opening the heartbeats page.
 #[test]
 fn a_rebound_right_keeps_its_configured_action() {
     let keybindings = pa_tui::keybindings::KeybindingsManager::with_user_bindings(
@@ -473,8 +433,6 @@ fn a_rebound_right_keeps_its_configured_action() {
     );
 }
 
-/// The all-zero dock (the operator's 2026-09-28 directive): the dock row still renders zero
-/// counts, and Enter on the Subagents group opens the scoped agents view's empty roster.
 #[test]
 fn an_all_zero_dock_renders_and_opens_the_empty_scoped_agents_view() {
     let steps = vec![
@@ -509,7 +467,6 @@ fn an_all_zero_dock_renders_and_opens_the_empty_scoped_agents_view() {
     );
 }
 
-/// The attached session's own roster row: the family root the title cost bills.
 fn parent_row() -> Value {
     json!({
         "agentId": "s1",
@@ -524,7 +481,6 @@ fn parent_row() -> Value {
     })
 }
 
-/// One direct subagent of the attached session: the dock's running count and the family cost.
 fn child_row(id: &str, status: &str, cost: f64) -> Value {
     json!({
         "agentId": id,
@@ -541,17 +497,14 @@ fn child_row(id: &str, status: &str, cost: f64) -> Value {
     })
 }
 
-/// One `roster_update` push (the supervisor's live roster deltas).
 fn roster_push(changed: &[Value]) -> Value {
     json!({ "type": "roster_update", "changed": changed, "removed": [], "resync": false })
 }
 
-/// The `roster_subscribe` snapshot reply's data object.
 fn roster_snapshot(rows: &[Value]) -> Value {
     json!({ "roster": rows })
 }
 
-/// One `goal_update` session event that starts pursuing a goal.
 fn goal_event_push(seconds: u64) -> Value {
     json!({
         "type": "session_event",
@@ -571,8 +524,6 @@ fn goal_event_push(seconds: u64) -> Value {
     })
 }
 
-/// The dock's event-driven update contract, pinned ahead of the run loop's per-wake recompute
-/// removal: a `roster_update` push alone repaints the running count and the title's family cost.
 #[test]
 fn a_roster_push_alone_remounts_the_dock_count_and_the_title_cost() {
     let steps = vec![
@@ -598,7 +549,6 @@ fn a_roster_push_alone_remounts_the_dock_count_and_the_title_cost() {
     );
 }
 
-/// A `goal_update` event alone mounts the dock's goal row.
 #[test]
 fn b_a_goal_update_alone_mounts_the_dock_goal_row() {
     let steps = vec![HeadlessStep::WaitRender {
@@ -615,8 +565,6 @@ fn b_a_goal_update_alone_mounts_the_dock_goal_row() {
     );
 }
 
-/// A child's settle — the roster push flipping it running to idle — drops the dock's running count
-/// on its own event.
 #[test]
 fn c_a_child_settle_alone_drops_the_dock_running_count() {
     let steps = vec![HeadlessStep::WaitRender {
@@ -637,9 +585,6 @@ fn c_a_child_settle_alone_drops_the_dock_running_count() {
     );
 }
 
-/// The attach fold: the `roster_subscribe` snapshot's running counts mount in the open's FIRST
-/// frame, and a session switch's fresh snapshot re-mounts them in the switch's first rebuilt
-/// frame — the counts follow the newly attached session.
 #[test]
 fn d_the_attach_mounts_the_snapshot_counts_in_its_first_frame_and_a_switch_follows() {
     let steps = vec![

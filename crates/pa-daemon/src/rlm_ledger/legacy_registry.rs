@@ -1,14 +1,9 @@
-//! The legacy subagent topology surfaces: the pre-ledger per-parent registry reader with its
-//! bounded header-line probe, and the per-child display sidecar entry with its atomic writer.
 use std::io::Write as _;
 
 use anyhow::Context as _;
 
 use super::{fs, Deserialize, HashMap, Path, PathBuf, Result, Serialize, Value};
 
-/// One legacy `rlm-subagents.jsonl` registry entry (the pre-ledger topology
-/// store; still read for seeding and hydration metadata). The fields beyond
-/// the edge (prompt, model, node ids) are display-grade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyRlmSubagentEntry {
@@ -40,12 +35,9 @@ pub struct LegacyRlmSubagentEntry {
     pub created_at: u64,
 }
 
-/// The per-child display file (`rlm-subagent.json` in the child's session
-/// dir): display-grade hydration metadata, never topology.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RlmSubagentDisplayEntry {
-    /// Always `rlm_subagent`; a file of any other type is not a display entry and reads as absent.
     #[serde(default, rename = "type")]
     pub type_tag: String,
     #[serde(default)]
@@ -84,12 +76,7 @@ pub fn read_rlm_subagent_display(child_session_dir: &Path) -> Option<RlmSubagent
     Some(entry)
 }
 
-/// Atomically write one child's display entry (a tombstone refusal keeps the
-/// deleted child deleted).
-///
 /// # Errors
-///
-/// Returns an error on a display-dir, serialization, or temp-write failure.
 pub fn write_rlm_subagent_display(entry: &RlmSubagentDisplayEntry) -> Result<bool> {
     if entry.status != "deleted"
         && read_rlm_subagent_display(Path::new(&entry.session_dir))
@@ -100,37 +87,24 @@ pub fn write_rlm_subagent_display(entry: &RlmSubagentDisplayEntry) -> Result<boo
     let dir = Path::new(&entry.session_dir);
     fs::create_dir_all(dir)?;
     let payload = serde_json::to_string(entry)?;
-    // TS `writeFileAtomicSync` temp naming: a unique temp per writer, so
-    // two processes never share one temp.
     let temp = dir.join(format!(
         "rlm-subagent.json.{}.{}.tmp",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    // The temp carries the TS display writer's 0o600 mode; the rename
-    // preserves it onto the final file.
     let mut options = fs::OpenOptions::new();
     options.create(true).write(true).truncate(true);
     pa_core::platform::perms::set_private_mode(&mut options);
     let mut file = options.open(&temp)?;
     file.write_all(format!("{payload}\n").as_bytes())?;
-    // TS `writeFileAtomicSync(..., { fsync: true })`: the temp is durable
-    // before the rename, so a crash mid-write leaves a stale temp and the
-    // previous file intact - never a half-written display state.
     file.sync_all()?;
     pa_core::platform::rename_onto(&temp, &dir.join("rlm-subagent.json"))
         .with_context(|| format!("persist rlm-subagent display at {}", dir.display()))?;
     Ok(true)
 }
 
-/// The bounded header read cap for the legacy registry probe: the header id rides the file's first
-/// line, so the read stays bounded; a first line longer than the cap reads as absent.
 pub(super) const LEGACY_REGISTRY_HEADER_READ_MAX_BYTES: usize = 64 * 1024;
 
-/// The legacy registry path for one parent session file: the parent's
-/// artifacts dir, keyed by the session header id. The probe stays bounded
-/// — the passive walk probes every parent once, so a whole-file read
-/// would be linear in transcript bytes.
 pub(super) fn legacy_registry_path(session_file: &Path) -> Option<PathBuf> {
     let line = crate::session_store::read_first_line_bounded(
         session_file,
@@ -139,14 +113,10 @@ pub(super) fn legacy_registry_path(session_file: &Path) -> Option<PathBuf> {
     let text = std::str::from_utf8(&line).ok()?;
     let header: Value = serde_json::from_str(text.trim()).ok()?;
     let header_id = header.get("id")?.as_str()?;
-    // TS `getSessionArtifactsRoot`: the artifacts tree is the sibling of
-    // the session file's directory, keyed by the session header id.
     let artifacts_root = session_file.parent()?.parent()?.join("session-artifacts");
     Some(artifacts_root.join(header_id).join("rlm-subagents.jsonl"))
 }
 
-/// Tolerant reader for a per-parent legacy registry (TS `readLegacyRlmSubagentRegistry`): latest
-/// entry per childId, malformed lines ignored, a missing file an empty registry.
 pub(crate) fn read_legacy_registry(session_file: &Path) -> Vec<LegacyRlmSubagentEntry> {
     let Some(registry) = legacy_registry_path(session_file) else {
         return Vec::new();

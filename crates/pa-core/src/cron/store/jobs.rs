@@ -1,7 +1,3 @@
-//! Generic cron job operations: create/list/cancel, session binding and
-//! rebinding, run and skip result recording, and due-claim dispatch with
-//! result recording and interrupted-dispatch recovery.
-
 use uuid::Uuid;
 
 use super::state::{
@@ -26,8 +22,6 @@ impl AgentCronJobStore {
         jobs
     }
 
-    /// List all stored cron jobs, failing closed on I/O errors or corrupt JSON.
-    ///
     /// # Errors
     ///
     /// Returns an error when the cron jobs state cannot be read or parsed.
@@ -39,8 +33,6 @@ impl AgentCronJobStore {
         Ok(jobs)
     }
 
-    /// Create a cron job from the input schedule and prompt.
-    ///
     /// # Errors
     ///
     /// Returns an error when the prompt is empty, the schedule text cannot be
@@ -80,9 +72,6 @@ impl AgentCronJobStore {
         Ok(job)
     }
 
-    /// Bind jobs stored for a session file to a live session id on restore, or
-    /// move a live session's jobs to a new file when it switches.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state cannot be read, locked, or written.
@@ -194,8 +183,6 @@ impl AgentCronJobStore {
         Ok(cancelled)
     }
 
-    /// Record one run: bump counters, roll `nextRunAt`, complete one-shots.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state cannot be read, locked, or written.
@@ -249,8 +236,6 @@ impl AgentCronJobStore {
         Ok(updated)
     }
 
-    /// Record a skipped run: roll `nextRunAt`, stamp `lastSkippedAt`.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state lock or write fails.
@@ -284,13 +269,6 @@ impl AgentCronJobStore {
         Ok(updated)
     }
 
-    /// Push a job's next run later, never earlier (the scheduler's consecutive-failure backoff); an
-    /// already-later `nextRunAt` wins.
-    ///
-    /// Runs under the store's state locks: a cancel landing between the failure and this
-    /// defer must stay cancelled, so the status check and the write are one atomic
-    /// state mutation.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state lock or write fails.
@@ -329,8 +307,6 @@ impl AgentCronJobStore {
             .collect()
     }
 
-    /// Atomically claim due jobs: advance their schedule and record dispatches.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state lock or write fails.
@@ -342,8 +318,6 @@ impl AgentCronJobStore {
         self.mutate_states(|state| claim_due_in_state(state, due_at, claimed_at))
     }
 
-    /// Look up an active claimed job, failing closed on I/O errors or corrupt JSON.
-    ///
     /// # Errors
     ///
     /// Returns an error when the cron jobs state cannot be read or parsed.
@@ -381,9 +355,6 @@ impl AgentCronJobStore {
         None
     }
 
-    /// Record the outcome of a claimed dispatch: release the claim, roll the job's next run, and
-    /// complete one-shots. Returns the updated job.
-    ///
     /// # Errors
     ///
     /// Returns an error when the state lock or write fails.
@@ -674,8 +645,6 @@ mod tests {
             crate::cron::parse_iso_millis(current.next_run_at.as_deref().unwrap()),
             Some(deferred)
         );
-        // Cancelled jobs are never deferred. Fresh clock: the jobs file merges on
-        // `updatedAt` freshness, so a stale stamp would lose the cancel.
         store.cancel(&job.id, now_millis()).unwrap();
         assert!(store
             .defer_next_run(&job.id, now + 2_000_000)

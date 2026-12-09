@@ -1,8 +1,3 @@
-//! The subscription logins (TS `showLoginDialog` over the `anthropic`,
-//! `githubCopilot`, and `xai` providers), rendered through the inline auth
-//! panel. Cancellation (#2770): each flow checks the cancel flag between poll
-//! steps and before the credential write.
-
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -18,14 +13,9 @@ use pa_core::auth::{
 use pa_tui::auth_panel::{AuthPanelHandle, PastePromptTone, PasteStyle};
 use pa_tui::provider_auth::ProviderAuthOutcome;
 
-/// The manual-input prompt (the callback-server providers' paste line).
 const MANUAL_INPUT_PROMPT: &str = "Paste redirect URL below, or complete login in browser:";
-/// `showWaiting` for the Copilot device flow.
 const COPILOT_WAITING: &str = "Waiting for browser authentication...";
 
-/// The inline auth panel as the subscription logins' surface: the browser URL
-/// block (the flow opens the browser), the prompts, the progress lines, and the
-/// manual paste racing the browser callback.
 pub(crate) struct PanelSubscriptionLoginUi {
     panel: AuthPanelHandle,
     provider_id: String,
@@ -45,8 +35,6 @@ impl OAuthLoginUi for PanelSubscriptionLoginUi {
         self.panel.auth_url(url, instructions);
         pa_core::platform::browser::open_in_browser(url);
         if self.provider_id == GITHUB_COPILOT_PROVIDER_ID {
-            // `showWaiting` is the dialog's own method, no onboarding guard —
-            // never the `onProgress` chatter arm.
             self.panel.waiting(COPILOT_WAITING);
         }
     }
@@ -59,14 +47,11 @@ impl OAuthLoginUi for PanelSubscriptionLoginUi {
         let message = prompt.message.clone();
         let allow_empty = prompt.allow_empty;
         let message = match &prompt.placeholder {
-            // The placeholder renders as an example.
             Some(placeholder) => format!("{message} (e.g. {placeholder})"),
             None => message,
         };
         Box::pin(async move {
             if allow_empty {
-                // `allowEmpty`: a blank submit is a valid answer (the Copilot domain prompt's
-                // "blank for github.com").
                 panel
                     .paste_prompt_allow_empty(&message, PastePromptTone::Text, PasteStyle::Visible)
                     .await
@@ -79,8 +64,6 @@ impl OAuthLoginUi for PanelSubscriptionLoginUi {
     }
 
     fn on_progress(&self, message: &str) {
-        // The `onProgress` arm is unguarded chatter — a direct progress line: renders on every
-        // surface.
         self.panel.progress_line(message);
     }
 
@@ -104,8 +87,6 @@ impl OAuthLoginUi for PanelSubscriptionLoginUi {
     }
 }
 
-/// Run the Anthropic flow, store the credential, and report the status. A
-/// cancelled surface stays silent; a failed flow reports the error row.
 pub(crate) async fn run_anthropic_login(
     agent_dir: &Path,
     provider_name: &str,
@@ -123,15 +104,12 @@ pub(crate) async fn run_anthropic_login(
             ));
         }
     };
-    // The pane exited while the login ran: no credential write lands.
     if ui.is_cancelled() {
         return ProviderAuthOutcome::Cancelled;
     }
     store_anthropic_login(agent_dir, provider_name, credentials)
 }
 
-/// TS `completeProviderAuthentication` for Anthropic: store the
-/// credential under the provider id and report the TS status.
 fn store_anthropic_login(
     agent_dir: &Path,
     provider_name: &str,
@@ -162,8 +140,6 @@ fn store_anthropic_login(
     login_status(agent_dir, provider_name)
 }
 
-/// The GitHub Copilot flow: the Copilot token stores as the access, the GitHub
-/// token as the refresh, the enterprise domain riding the credential.
 pub(crate) async fn run_github_copilot_login(
     agent_dir: &Path,
     provider_name: &str,
@@ -254,7 +230,6 @@ pub(crate) async fn run_xai_login(
     login_status(agent_dir, provider_name)
 }
 
-/// The oauth status row.
 fn login_status(agent_dir: &Path, provider_name: &str) -> ProviderAuthOutcome {
     ProviderAuthOutcome::Status(format!(
         "Logged in to {provider_name}. Credentials saved to {}",
@@ -271,8 +246,6 @@ mod tests {
 
     use pa_ai::oauth::ProviderHttpResponse;
 
-    /// A scripted transport: queued responses per url (popped in order; unknown urls fail the
-    /// request).
     struct ScriptedHttp {
         queued: std::sync::Mutex<HashMap<String, VecDeque<ProviderHttpResponse>>>,
     }
@@ -319,7 +292,6 @@ mod tests {
         }
     }
 
-    /// A scripted surface: the prompt answer and a shared cancel flag.
     struct ScriptedUi {
         prompt: String,
         cancelled: Arc<AtomicBool>,
@@ -366,7 +338,6 @@ mod tests {
         }
     }
 
-    /// The Copilot happy flow's scripted endpoints.
     fn copilot_http() -> ScriptedHttp {
         ScriptedHttp::new()
             .queue(
@@ -389,7 +360,6 @@ mod tests {
             )
     }
 
-    /// The xAI happy flow's scripted endpoints.
     fn xai_http() -> ScriptedHttp {
         ScriptedHttp::new()
             .queue(
@@ -432,8 +402,6 @@ mod tests {
             }
             other => panic!("expected the logged-in status, got {other:?}"),
         }
-        // The packaged auth.json wire shape: the Copilot token as the access, the GitHub token as
-        // the refresh.
         let document: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(agent.join("auth.json")).unwrap())
                 .unwrap();
@@ -441,8 +409,6 @@ mod tests {
         assert_eq!(stored["type"], "oauth");
         assert_eq!(stored["access"], "copilot-token");
         assert_eq!(stored["refresh"], "gh-token");
-        // The stored credential resolves as the provider's api key (the subscription models become
-        // selectable).
         let mut auth = AuthStorage::create(&agent);
         assert_eq!(
             auth.get_api_key("github-copilot"),
@@ -478,7 +444,6 @@ mod tests {
         assert_eq!(stored["type"], "oauth");
         assert_eq!(stored["access"], "grok-access");
         assert_eq!(stored["refresh"], "grok-refresh");
-        // The expiry is `now + expires_in * 1000 - 5 minutes` (TS's convention).
         let expires = stored["expires"].as_i64().expect("the expiry is numeric");
         let after_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -492,8 +457,6 @@ mod tests {
         assert_eq!(auth.get_api_key("xai"), Some("grok-access".to_string()));
     }
 
-    /// The Anthropic login's store step: the credential's wire shape
-    /// under the provider id (the flow is covered in pa-ai).
     #[test]
     fn the_anthropic_login_stores_the_credential_and_reports_the_ts_status() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -530,7 +493,6 @@ mod tests {
         );
     }
 
-    /// A cancelled pane never receives the credential — the abort-cleanup regression.
     #[tokio::test]
     async fn a_cancelled_pane_writes_no_credential() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -580,12 +542,8 @@ mod tests {
         let http = xai_http();
         let ui = ScriptedUi::new();
         run_xai_login(&agent, "xAI (Grok)", &http, &ui).await;
-        // Reload through the default integration (the daemon's path): an unexpired credential
-        // resolves its access token.
         let mut auth = AuthStorage::create(&agent);
         assert_eq!(auth.get_api_key("xai"), Some("grok-access".to_string()));
-        // An expired credential refreshes through the integration's scripted endpoint and the fresh
-        // token resolves.
         let mut data = auth.get_all();
         if let Some(document) = data.0.get_mut("xai") {
             document["expires"] = serde_json::json!(1);

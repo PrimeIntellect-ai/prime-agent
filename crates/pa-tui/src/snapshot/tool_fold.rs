@@ -1,13 +1,5 @@
-//! The live tool-card fold (create-on-identify, settle on execution
-//! start/end, the failed-frame sweep) and the assistant message decode
-//! family.
 use super::{AssistantMessage, ChatEntry, MessageBlock, ToolCallCard, ToolResultView, Value};
 
-/// Fold one streamed tool call into the live transcript: a card is only
-/// created once the call is identifiable AND named — the wire `toolCall`
-/// block first arrives with an empty `name`, and a card created earlier
-/// would carry it forever and render the raw arguments JSON. An existing
-/// card refreshes from the latest frame; a settled card is not a match.
 pub fn apply_streamed_tool_card(
     view: &mut crate::view::AgentView,
     id: &str,
@@ -39,9 +31,6 @@ pub fn apply_streamed_tool_card(
     }
 }
 
-/// TS `message_end`'s failed-frame sweep: every still-pending tool card
-/// settles with the failure text and drops late result frames
-/// (`resetPendingToolState` cleared the pending map).
 pub fn settle_pending_tool_cards<S: std::hash::BuildHasher + Default>(
     view: &mut crate::view::AgentView,
     pending: &mut std::collections::HashSet<String, S>,
@@ -49,8 +38,6 @@ pub fn settle_pending_tool_cards<S: std::hash::BuildHasher + Default>(
     text: &str,
 ) {
     for tool_call_id in pending.drain() {
-        // Later message updates may repeat an already-completed call's id.
-        // Drain that stale pending entry without changing its final result.
         let card_index = view
             .chat
             .iter()
@@ -60,12 +47,10 @@ pub fn settle_pending_tool_cards<S: std::hash::BuildHasher + Default>(
         ) {
             continue;
         }
-        // Calls without a card also record as aborted, blocking their late frames.
         aborted.insert(tool_call_id.clone());
         if let Some(index) = card_index {
             view.prepare_entry_mutation(index);
             if let Some(ChatEntry::Tool(card)) = view.chat.get_mut(index) {
-                // Keep any partial output when an abort or turn boundary settles the call.
                 let result = card.result.get_or_insert_with(|| ToolResultView {
                     content: vec![serde_json::json!({ "type": "text", "text": text })],
                     details: serde_json::Value::Null,
@@ -81,11 +66,6 @@ pub fn settle_pending_tool_cards<S: std::hash::BuildHasher + Default>(
     }
 }
 
-/// `tool_execution_start` folded into the live transcript: mark the
-/// matching card running, or create it when the assistant-message frames
-/// have not arrived yet (the daemon-reported tool name backfills an
-/// empty streamed name). A settled card is not a match: a reused id
-/// gets a fresh card.
 pub fn apply_tool_execution_start(
     view: &mut crate::view::AgentView,
     tool_call_id: &str,
@@ -120,20 +100,11 @@ pub fn apply_tool_execution_start(
     })));
 }
 
-/// The failure row a failed assistant message renders (TS
-/// `AssistantMessageComponent.rebuild`): an abort always shows; a
-/// provider `error` only without tool calls.
 pub struct AssistantErrorRow {
-    /// The rendered row text (provider errors carry the `Error: ` prefix).
     pub text: String,
-    /// `stopReason: "aborted"` (drives the tool-call trailing spacer).
     pub aborted: bool,
 }
 
-/// The failed-attempt error row a retry supersedes (SANCTIONED
-/// DIVERGENCE, operator ruling 2026-09-23): a provider-error-only assistant
-/// entry (`Error: ...`), no blocks, no tool calls, not an abort and not an
-/// output-budget `stopReason: "length"` truncation diagnostic.
 #[must_use]
 pub fn is_superseded_attempt_row(entry: &ChatEntry) -> bool {
     matches!(
@@ -149,9 +120,6 @@ pub fn is_superseded_attempt_row(entry: &ChatEntry) -> bool {
     )
 }
 
-/// Decode a failed or output-budget-truncated empty assistant message's
-/// diagnostic row (TS `createErrorComponent` inputs); `None` for settled
-/// messages that produced visible text or tool calls.
 pub fn assistant_error_row(
     message: &Value,
     tool_calls: &[(String, String, Value)],
@@ -213,13 +181,9 @@ pub fn assistant_error_row(
     }
 }
 
-/// Decode an assistant wire message into a message component plus tool cards.
 #[must_use]
 pub fn assistant_value_to_entries(message: &Value) -> Vec<ChatEntry> {
     let (blocks, tool_calls) = assistant_message_parts(message);
-    // The component exists for every assistant message, so a
-    // content-less failed provider attempt still folds into its own
-    // error row.
     let error = assistant_error_row(message, &tool_calls);
     if blocks.is_empty() && tool_calls.is_empty() && error.is_none() {
         return Vec::new();
@@ -246,8 +210,6 @@ pub fn assistant_value_to_entries(message: &Value) -> Vec<ChatEntry> {
     entries
 }
 
-/// The ordered visible blocks (thinking, text) and tool calls of one
-/// assistant wire message.
 pub fn assistant_message_parts(
     message: &Value,
 ) -> (Vec<MessageBlock>, Vec<(String, String, Value)>) {
@@ -291,7 +253,6 @@ pub fn assistant_message_parts(
                         ));
                     }
                     None => {
-                        // Untagged text blocks (the scripted engine's form).
                         let text = block.get("text").and_then(Value::as_str);
                         if let Some(text) = text.filter(|text| !text.is_empty()) {
                             blocks.push(MessageBlock::Text(text.to_string()));

@@ -1,7 +1,3 @@
-//! The worker's live side-question runs: the run registry, the
-//! `start_side_question`/`abort_side_question` handlers with their exact
-//! error strings, and the `side_question_event` frames pushed to the supervisor.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,8 +23,6 @@ pub(crate) struct SideQuestionManager {
     events: Arc<EventPump>,
     active_session_id: String,
     runs: Arc<Mutex<HashMap<String, SideQuestionRun>>>,
-    /// Set (under the registry lock) once a close path begins aborting: a run
-    /// admitted after would wedge on a turn no terminal event will ever settle.
     closing: AtomicBool,
 }
 
@@ -47,8 +41,6 @@ impl SideQuestionManager {
         }
     }
 
-    /// `start_side_question`: one run per client per session; the response
-    /// acknowledges before the run answers, results stream as `side_question_event` frames.
     pub(crate) fn start(&self, payload: &Value) -> DaemonResponse {
         let side_question_id = payload
             .get("sideQuestionId")
@@ -95,9 +87,6 @@ impl SideQuestionManager {
         let controller = pa_agent::abort::AbortController::new();
         {
             let mut runs = self.runs.lock().unwrap();
-            // The admission check rides the registry lock: `abort_all` sets
-            // `closing` under the same lock, so a start is either admitted
-            // before the close's aborts or rejected once the close owns the registry.
             if self.closing.load(Ordering::SeqCst) {
                 return response_failure(
                     None,
@@ -134,7 +123,6 @@ impl SideQuestionManager {
         response_success(None, "start_side_question", None)
     }
 
-    /// `abort_side_question` (TS handler): only the owner client can abort.
     pub(crate) fn abort(&self, payload: &Value) -> DaemonResponse {
         let side_question_id = payload
             .get("sideQuestionId")
@@ -161,9 +149,6 @@ impl SideQuestionManager {
         )
     }
 
-    /// Abort every run owned by `client_id`. The entries STAY registered: each
-    /// run drops its own entry and queues its terminal cancelled event under
-    /// one registry hold, so a detach racing a close cannot empty the registry.
     pub(crate) fn abort_for_client(&self, client_id: &str) {
         let runs = self.runs.lock().unwrap();
         for run in runs.values() {
@@ -173,8 +158,6 @@ impl SideQuestionManager {
         }
     }
 
-    /// Abort every live run (session close) and close the admission gate: the
-    /// drained registry means every cancelled event was queued.
     pub(crate) fn abort_all(&self) {
         let runs = self.runs.lock().unwrap();
         self.closing.store(true, Ordering::SeqCst);
@@ -183,8 +166,6 @@ impl SideQuestionManager {
         }
     }
 
-    /// Abort every live run and wait (bounded) for their terminal events to
-    /// queue: the cancelled events must reach the client before the exit.
     pub(crate) async fn abort_all_and_settle(&self, settle_timeout: Duration) {
         self.abort_all();
         let deadline = tokio::time::Instant::now() + settle_timeout;
@@ -197,8 +178,6 @@ impl SideQuestionManager {
         }
     }
 
-    /// Spawn the run task: the engine call runs on a blocking thread while
-    /// the task emits the event frames and owns the registry lifetime.
     fn spawn_run(
         &self,
         side_question_id: String,
@@ -222,7 +201,6 @@ impl SideQuestionManager {
             question: question.clone(),
             previous_turns,
         };
-        // The streaming sink emits one running event per partial answer.
         let sink: SideQuestionSink = Arc::new(move |answer| {
             let event = side_question_event_value(
                 &sink_request,
@@ -234,8 +212,6 @@ impl SideQuestionManager {
             true
         });
         tokio::spawn(async move {
-            // The run opens with a running event before the engine streams (TS emits
-            // `running` at the start of the done chain).
             let initial = SideQuestionRequest {
                 side_question_id: side_question_id.clone(),
                 question: question.clone(),
@@ -270,10 +246,6 @@ impl SideQuestionManager {
                 outcome.status_str(),
                 outcome.error_message(),
             );
-            // The registry entry drops BEFORE the terminal frame queues, both under
-            // ONE registry hold: a same-id restart reacting to the cancelled event
-            // reads the id as free (with the emit first, TS's own order, a fast
-            // restart could read a stale "Side question already exists").
             {
                 let mut runs = runs.lock().unwrap();
                 runs.remove(&side_question_id);
@@ -301,9 +273,6 @@ mod tests {
         EngineEvent, PromptRequest, SessionEngine, SideQuestionOutcome, SideQuestionRequest,
     };
 
-    /// A side-question engine that parks until the abort lands, then settles
-    /// cancelled with the partial answer still streamed; a settle gate holds
-    /// the return until the test releases it (synchronization, not a timing budget).
     struct AbortableEngine {
         settle_gate: Option<Arc<AtomicBool>>,
     }
@@ -387,9 +356,6 @@ mod tests {
         })
     }
 
-    /// Take the registry hold while the aborted run cannot settle, open the
-    /// settle gate under the hold, and probe the pump: no cancelled frame may
-    /// queue while the hold is taken. Synchronous by construction.
     fn probe_no_cancelled_frame_while_registry_held(
         manager: &SideQuestionManager,
         receiver: &mut tokio::sync::broadcast::Receiver<Arc<OutboundFrame>>,
@@ -400,8 +366,6 @@ mod tests {
             runs.contains_key("sq-1"),
             "the aborted run is still registered when the hold opens"
         );
-        // The run settles only from here on: the gate opens under the hold, so the
-        // emit races the probe, never predates it.
         settle_gate.store(true, Ordering::SeqCst);
         let deadline = std::time::Instant::now() + Duration::from_millis(500);
         while std::time::Instant::now() < deadline {
@@ -423,8 +387,6 @@ mod tests {
         drop(runs);
     }
 
-    /// The close paths abort every live run and wait for the cancelled events to
-    /// queue: the settle returns only after the terminal frame reached the pump.
     #[tokio::test]
     async fn shutdown_settle_queues_the_cancelled_events() {
         let pump = Arc::new(EventPump::new());
@@ -462,8 +424,6 @@ mod tests {
         );
     }
 
-    /// A close owns the registry's tail: a racing start is rejected instead of
-    /// being admitted into a worker about to exit (its pane would wedge).
     #[tokio::test]
     async fn start_during_the_close_is_rejected() {
         let pump = Arc::new(EventPump::new());
@@ -487,8 +447,6 @@ mod tests {
         );
     }
 
-    /// The detach abort keeps the registry entry until the run's terminal
-    /// cancelled event queued (a detach racing a close must not empty the registry).
     #[tokio::test]
     async fn detach_abort_settles_the_entry_it_aborts() {
         let pump = Arc::new(EventPump::new());
@@ -503,8 +461,6 @@ mod tests {
 
         manager.abort_for_client("client-1");
 
-        // The aborted run settles on its own: the terminal frame queues and the entry drops after
-        // it (bounded by the engine's abort latency).
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !manager.runs.lock().unwrap().is_empty() {
             assert!(
@@ -532,9 +488,6 @@ mod tests {
         );
     }
 
-    /// A same-id restart reacting to the cancelled event must never read a
-    /// stale entry (the probe runs without awaiting, so the multi-thread
-    /// flavor is required — a current-thread runtime would deadlock).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn same_id_restart_after_the_cancelled_event_is_admitted() {
         let pump = Arc::new(EventPump::new());
@@ -548,12 +501,9 @@ mod tests {
         let response = manager.start(&start_payload("sq-1", "client-1"));
         assert!(response.success, "{response:?}");
 
-        // The detach abort parks the run behind the registry hold the probe
-        // takes: the emit needs the same registry lock that removed the entry.
         manager.abort_for_client("client-1");
         probe_no_cancelled_frame_while_registry_held(&manager, &mut receiver, &settle_gate);
 
-        // The hold released, the terminal path settles and the cancelled frame queues.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let cancelled = loop {
             if let Ok(frame) = receiver.try_recv() {
@@ -572,11 +522,9 @@ mod tests {
         };
         assert_eq!(cancelled.get("id"), Some(&serde_json::json!("sq-1")));
 
-        // The fast same-id restart reads a registry where the id is already free.
         let restart = manager.start(&start_payload("sq-1", "client-1"));
         assert!(restart.success, "same-id restart after cancel: {restart:?}");
 
-        // Tidy: settle the restarted run so its blocking thread exits.
         manager.abort_for_client("client-1");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !manager.runs.lock().unwrap().is_empty() {

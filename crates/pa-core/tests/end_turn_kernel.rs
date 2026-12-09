@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,17 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier: the end-turn contract over a REAL kernel and the full
-//! session-engine tool path. One scripted `python_repl` turn runs
-//! `rlm.end_turn()`; the kernel marks the cell, the tool result carries
-//! the "turn ended" confirmation, the batch terminates, and no further
-//! assistant response is streamed (the pushed second turn stays
-//! unconsumed). The settled ruling's second half is pinned too: the turn
-//! returns to the user while the cell's detached `bash()` job keeps
-//! running, and its `[bash-done]` completion notice lands on the agent
-//! AFTER the turn returned, collecting the result. No model call: the
-//! `ScriptedProvider` answers from the pushed turns.
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -33,9 +21,6 @@ use pa_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE;
 use pa_core::session_engine::PromptOptions;
 use serde_json::json;
 
-/// The kernel Python with prime-agent-runtime installed (the interpreter the
-/// TS product's kernel venv bootstraps). Skipped (with a note) on machines
-/// without a live install; `PA_CORE_KERNEL_PYTHON` points at an explicit one.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -60,8 +45,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// Scoped process-env overrides: applied on construction, restored on drop.
-/// This binary carries exactly one live-kernel test, so nothing races.
 struct EnvOverride {
     saved: Vec<(String, Option<String>)>,
 }
@@ -103,7 +86,6 @@ fn scripted_model() -> pa_agent::types::Model {
     .expect("faux loop model")
 }
 
-/// The registry model `model.info` reports from: input modalities included.
 fn registry_model() -> pa_types::ai::Model {
     serde_json::from_value(json!({
         "id": "faux-1", "name": "Faux", "api": "test", "provider": "faux",
@@ -126,8 +108,6 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).expect("project dir");
 
-    // Hermeticity: the kernel runs on the bootstrapped kernel venv, and no
-    // ambient agent state leaks in.
     let _env = EnvOverride::apply(&[
         (
             "PRIME_AGENT_KERNEL_PYTHON",
@@ -137,15 +117,11 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         ("PRIME_API_KEY", None),
     ]);
 
-    // A persisted session: the transcript rows land in the session file.
     let mut session = SessionManager::in_memory(&cwd);
     session.materialize_session_file(Some(sessions_dir));
 
     let model = scripted_model();
     let provider = std::sync::Arc::new(ScriptedProvider::new(model.clone()));
-    // The daemonless bash-notice wake (the same registration seam the
-    // daemon worker keeps): the detached job's completion row steers
-    // onto the session's agent and fires the wake.
     let wakes = Arc::new(AtomicUsize::new(0));
     let wake = {
         let wakes = Arc::clone(&wakes);
@@ -154,10 +130,6 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         }) as BashNoticeWake
     };
 
-    // One tool-call turn: the cell starts a detached `bash()` job, then
-    // ends the turn through the sanctioned call. The pushed second turn
-    // exists to catch a revert of the terminate mapping: the loop would
-    // ask for another assistant response and consume it.
     provider.push_turn(ScriptedTurn::Events(tool_call_turn_steps(
         &model,
         Some("ending the turn"),
@@ -225,22 +197,17 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         pa_core::session_engine::PromptOutcome::Prompt,
         "the prompt must reach the model loop"
     );
-    // The settled ruling's first half: the turn returned to the user
-    // while the detached `bash()` job was still running — no completion
-    // notice has landed yet, and the ended turn did not wait for it.
     assert_eq!(
         wakes.load(Ordering::SeqCst),
         0,
         "the background job must still be running when the ended turn returns"
     );
 
-    // The tool result rows land in the session transcript.
     let serialized = {
         let entries = engine.session.entries().await;
         serde_json::to_string(&entries).expect("entries json")
     };
 
-    // The turn ended on the tool result: no second provider call.
     assert_eq!(
         provider.calls().len(),
         1,
@@ -255,9 +222,6 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         "the cell must surface the host reply: {serialized}"
     );
 
-    // The settled ruling's second half: the background job keeps running
-    // after the turn returned, and its completion notice lands on the
-    // agent afterwards — the `[bash-done` row that collects the result.
     let deadline = Instant::now() + Duration::from_secs(30);
     while wakes.load(Ordering::SeqCst) == 0 {
         assert!(

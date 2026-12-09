@@ -1,7 +1,3 @@
-//! Python-side preview analysis: `previewPythonCode`/
-//! `previewIpythonCode` and their statement scanner. Behavior matches the
-//! TS source.
-
 use super::bash::re_once;
 use super::bash::{
     descriptor, is_comment_line, js_trim, js_trim_end, path_tail, preview_bash_command,
@@ -9,7 +5,6 @@ use super::bash::{
 };
 use super::cell::parse_ipython_bash_cell;
 
-/// Skip blank, comment, and import lines when scoring python previews.
 fn is_skippable_python_line(line: &str) -> bool {
     let trimmed = js_trim(line);
     trimmed.is_empty()
@@ -263,7 +258,6 @@ struct PythonStringScan {
     value: String,
     end: usize,
     closed: bool,
-    /// Saw a cooked escape whose value is not computed here.
     unsupported_escape: bool,
 }
 
@@ -274,8 +268,6 @@ fn is_unsupported_escape_char(ch: char) -> bool {
     )
 }
 
-/// Walk a python string-literal body from just after the opening delimiter, following python's
-/// escape rules (in raw strings backslash-quote never closes). Offsets index bytes into `code`.
 fn scan_python_string_literal(
     code: &str,
     start: usize,
@@ -298,7 +290,7 @@ fn scan_python_string_literal(
                     unsupported_escape = true;
                 }
                 match next {
-                    '\n' => {} // backslash-newline is a line continuation
+                    '\n' => {}
                     '"' => value.push('"'),
                     '\'' => value.push('\''),
                     '\\' => value.push('\\'),
@@ -323,7 +315,7 @@ fn scan_python_string_literal(
             };
         }
         if quote.len() == 1 && ch == '\n' {
-            break; // single-quoted literals cannot span lines
+            break;
         }
         value.push(ch);
         i += ch.len_utf8();
@@ -336,8 +328,6 @@ fn scan_python_string_literal(
     }
 }
 
-/// Keep source-line positions while masking multiline-string continuations.
-///
 /// # Panics
 ///
 /// Cannot panic for any valid `code`: the loop only ever advances to a
@@ -403,7 +393,6 @@ fn extract_bash_skill_command(code: &str) -> Option<String> {
     .captures(code)?;
     let quote = m.get(1)?.as_str();
     let start = m.get(0)?.end();
-    // The character before the quote (r/R) marks a raw literal.
     let head: Vec<char> = code[..start].chars().collect();
     let quote_chars = quote.chars().count();
     let prefix_char = if head.len() > quote_chars {
@@ -417,15 +406,12 @@ fn extract_bash_skill_command(code: &str) -> Option<String> {
         return None;
     }
     let rest = code[scan.end..].trim_start();
-    // Require a plain literal first argument; concatenation or other
-    // expressions fall back.
     if !rest.starts_with(',') && !rest.starts_with(')') {
         return None;
     }
     Some(scan.value)
 }
 
-/// Pick the highest-signal line of a python cell as its preview.
 pub fn preview_python_code(code: &str) -> CodePreview {
     let raw_lines: Vec<String> = code.split('\n').map(String::from).collect();
     let lines: Vec<String> = python_statement_lines(code)
@@ -446,8 +432,6 @@ pub fn preview_python_code(code: &str) -> CodePreview {
 
     if let Some(best_index) = best_index.filter(|_| best_score >= 0) {
         let preview_index = python_preview_index(&lines, best_index);
-        // Keep the original tail for multiline commands, excluding any
-        // preceding string continuation.
         let mut joined = String::new();
         if let Some(first) = lines.get(preview_index) {
             joined.push_str(first);
@@ -465,7 +449,6 @@ pub fn preview_python_code(code: &str) -> CodePreview {
     CodePreview::python(String::new())
 }
 
-/// Preview an ipython cell: %%bash cells preview as bash, the rest as python.
 #[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn preview_ipython_code(code: &str) -> CodePreview {

@@ -1,8 +1,3 @@
-//! The `/model` inline selector: a bordered "Search models" field over `›`-marker rows with effort
-//! squares and a right-aligned `current · provider` trailing, a price-detail block, and the
-//! model/effort key hint. The daemon supplies the catalog (bundled fallback); this module owns
-//! ordering, filtering, effort state, and the inline geometry.
-
 mod render;
 
 use std::collections::{HashMap, HashSet};
@@ -16,14 +11,12 @@ use crate::keybindings::KeybindingsManager;
 use crate::search_input::SearchInput;
 use crate::theme::Theme;
 
-/// The session's current model, matched against the catalog (the key is provider plus id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentModel {
     pub provider: String,
     pub model_id: String,
 }
 
-/// The model Enter applies, plus the effort the user edited (if any).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSelectionApplied {
     pub provider: String,
@@ -75,7 +68,6 @@ use sort::{natural_cmp, version_desc, version_key};
 #[cfg(test)]
 mod tests;
 
-/// Effort-column layout for the visible window (TS `EffortLayout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffortLayout {
     name_column: usize,
@@ -152,8 +144,6 @@ impl ModelPicker {
         self.search.value()
     }
 
-    /// Replace the catalog snapshot (the daemon refresh landing): re-sort, re-filter with the live
-    /// query, and keep the selection on the same model when it survived the refresh.
     pub fn update_state(
         &mut self,
         current: Option<CurrentModel>,
@@ -279,8 +269,6 @@ impl ModelPicker {
 
     pub(crate) fn detail_rows(&self) -> usize {
         let detail_rows = if self.render_width >= 58 { 4 } else { 5 };
-        // The fixed floor is the search field (3), the scroll row (1), the hint (1), and the
-        // trailing blank (1): the detail block needs that plus its own rows to render at all.
         if self.viewport_rows >= 6 + detail_rows {
             detail_rows
         } else {
@@ -327,8 +315,6 @@ impl ModelPicker {
         self.selected.min(self.filtered.len().saturating_sub(1))
     }
 
-    /// Move the selection to one filtered position: a position past the filtered list keeps the
-    /// selection; a click lands the user in the list, so arrows adjust the clicked row's effort.
     pub(crate) fn select_filtered(&mut self, position: usize) {
         if position < self.filtered.len() {
             self.selected = position;
@@ -336,7 +322,6 @@ impl ModelPicker {
         }
     }
 
-    /// The provider-sorted catalog (TS `sortModels`).
     fn load_models(&mut self, models: Vec<Model>) {
         let mut models = models;
         models.sort_by(|a, b| self.compare(a, b));
@@ -361,14 +346,12 @@ impl ModelPicker {
 
     fn compare(&self, a: &Model, b: &Model) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        // Configured providers first.
         let configured = |model: &Model| self.configured_providers.contains(&model.provider);
         match (configured(b), configured(a)) {
             (true, false) => return Ordering::Greater,
             (false, true) => return Ordering::Less,
             _ => {}
         }
-        // Signed-in Prime Inference pinned above the rest.
         let pinned =
             |model: &Model| model.provider == PRIME_INFERENCE_PROVIDER_ID && configured(model);
         match (pinned(b), pinned(a)) {
@@ -376,14 +359,12 @@ impl ModelPicker {
             (false, true) => return Ordering::Less,
             _ => {}
         }
-        // The current model leads.
         let is_current = |model: &Model| self.is_current(model);
         match (is_current(a), is_current(b)) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
             _ => {}
         }
-        // Then the recent-use rank.
         let rank = |model: &Model| {
             self.recent_rank
                 .get(&Self::model_key_provider(&model.provider, &model.id))
@@ -394,24 +375,18 @@ impl ModelPicker {
         if a_rank != b_rank {
             return a_rank.cmp(&b_rank);
         }
-        // Then the provider name.
         if a.provider != b.provider {
             return a.provider.cmp(&b.provider);
         }
-        // Featured models of the same provider lead.
         let featured = |model: &Model| model.featured == Some(true);
         match (featured(a), featured(b)) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
             _ => {}
         }
-        // Finally the model id, numeric-aware.
         natural_cmp(&a.id, &b.id)
     }
 
-    /// Rebuild the filtered view: a non-empty query scores every model and orders the matches by
-    /// configured provider, pin, match quality, score, version descending, currency, recent rank,
-    /// and key. The selection resets to the top only when the query changed.
     fn filter_models(&mut self, query: &str) {
         let query_changed = query != self.last_query;
         self.last_query = query.to_string();
@@ -449,8 +424,6 @@ impl ModelPicker {
                         .partial_cmp(&b_match.score)
                         .unwrap_or(Ordering::Equal);
                 }
-                // The version tier: newer releases first (the version runs parsed from
-                // the ids stand in for release recency).
                 let order =
                     version_desc(&self.version_keys[*a_index], &self.version_keys[*b_index]);
                 if order != Ordering::Equal {
@@ -490,8 +463,6 @@ impl ModelPicker {
     }
 
     fn should_treat_as_back(&self, kb: &KeybindingsManager, key: &str) -> bool {
-        // Left arrow acts like Esc only when the search cursor sits at the
-        // field's start.
         kb.matches(key, "app.modal.back") && self.search.cursor() == 0
     }
 
@@ -514,7 +485,6 @@ impl ModelPicker {
         }))
     }
 
-    /// The selectable effort levels of a model; an off-only model has none.
     pub(crate) fn selectable_levels(model: &Model) -> Vec<ModelThinkingLevel> {
         let levels = get_supported_thinking_levels(model);
         if levels.len() == 1 && levels[0] == ModelThinkingLevel::Off {
@@ -523,8 +493,6 @@ impl ModelPicker {
         levels
     }
 
-    /// Seed the default effort for every model with a thinking surface (resolved
-    /// eagerly so rendering stays pure).
     fn resolve_effort_defaults(&mut self) {
         let initial = self
             .initial_thinking_level
@@ -567,8 +535,6 @@ impl ModelPicker {
             .copied()
     }
 
-    /// Move the model's effort one level (`direction` ±1, wrapping); returns whether the effort
-    /// changed.
     fn adjust_effort(&mut self, model: &Model, direction: isize) -> bool {
         let levels = Self::selectable_levels(model);
         if levels.is_empty() {
@@ -675,16 +641,12 @@ impl ModelPicker {
             .max()
             .unwrap_or(0);
         let cluster_width = square_slots;
-        // Fixed label cell sized to the longest supported level name, so
-        // changing the level never changes the cluster span.
         let label_width = reasoning
             .iter()
             .flat_map(|model| Self::selectable_levels(model))
             .map(|level| crate::width::str_width(level.wire_name()))
             .max()
             .unwrap_or(0);
-        // Sit the cluster near the row's horizontal center, clamped between
-        // the name column and the trailing zone.
         let place = |name_column: usize, show_label: bool| {
             let span = cluster_width + if show_label { label_width + 5 } else { 4 };
             let desired = (width / 2)
@@ -720,7 +682,6 @@ impl ModelPicker {
         empty
     }
 
-    /// The trailing segments of one row: `current`, `require sign in`, then the provider.
     pub(crate) fn trailing_segments(&self, model: &Model) -> Vec<String> {
         let mut segments: Vec<String> = Vec::new();
         if self.is_current(model) {
@@ -746,8 +707,6 @@ fn provider_label(model: &Model) -> &str {
 }
 
 impl ModelPicker {
-    /// Dispatch `/model [search]`: open the picker with `current` checked and `search` prefilled;
-    /// TS always opens the menu — an empty catalog renders the empty panel, never a note.
     pub(crate) fn open(options: ModelPickerOptions, search: &str) -> ModelCommandOutcome {
         let mut picker = ModelPicker::new(options);
         let search = search.trim();
@@ -757,7 +716,6 @@ impl ModelPicker {
         ModelCommandOutcome::Open(Box::new(picker))
     }
 
-    /// A bracketed paste into the search field (newlines stripped, tabs expanded).
     pub fn paste(&mut self, text: &str) {
         let previous = self.search.value().to_string();
         self.search.paste(text);
@@ -768,8 +726,6 @@ impl ModelPicker {
         }
     }
 
-    /// Prefill the filter (`/model <search>`), the caret at the search's end so
-    /// typing extends it.
     pub fn set_query(&mut self, query: &str) {
         self.search.prefill(query);
         self.filter_models(query);

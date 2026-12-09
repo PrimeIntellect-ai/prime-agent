@@ -1,5 +1,3 @@
-//! Shared constants, result shapes, and host-bridge types for the kernel layer.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -121,44 +119,33 @@ impl ExecuteStatus {
     }
 }
 
-/// Stream a streamed chunk belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamName {
     Stdout,
     Stderr,
 }
 
-/// Callback receiving streamed output chunks as they arrive.
 pub type StreamCallback = Arc<dyn Fn(&str, StreamName) + Send + Sync>;
 
-/// Fires when the kernel's last live background `bash()` handle settles, so owed continuations can
-/// resume.
 pub type BackgroundWorkSettledCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Callback receiving an agent message sent late by the kernel.
 pub type LateSentAgentMessageCallback = Arc<dyn Fn(KernelSentAgentMessage) + Send + Sync>;
 
-/// One file edit, captured from a [`DIFF_DISPLAY_MIME`] display payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelDiffDisplay {
     pub path: String,
     pub old_str: String,
     pub new_str: String,
-    /// 1-based line where `old_str` begins in the file, for absolute line numbers.
     pub start_line: Option<u64>,
 }
 
-/// One media attachment, captured from an [`ATTACHMENT_DISPLAY_MIME`] display payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelAttachment {
     pub mime_type: String,
-    /// base64-encoded bytes.
     pub data: String,
-    /// Source path, surfaced to the TUI renderer.
     pub path: Option<String>,
 }
 
-/// A delivery receipt for one agent message sent from the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelSentAgentMessage {
     pub id: String,
@@ -199,7 +186,6 @@ pub struct SentAgentMessageTarget {
     pub session_name: Option<String>,
 }
 
-/// The `bash()` commands one cell started, summarized for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelBashCommands {
     pub first: String,
@@ -207,7 +193,6 @@ pub struct KernelBashCommands {
     pub lines: usize,
 }
 
-/// A kernel error reported by a failed cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelError {
     pub ename: String,
@@ -215,61 +200,38 @@ pub struct KernelError {
     pub traceback: Vec<String>,
 }
 
-/// Result of executing one cell.
 #[derive(Debug, Clone)]
 pub struct ExecuteResult {
     pub stdout: String,
     pub stderr: String,
-    /// Text of the cell's trailing expression value, if the cell produced one.
     pub result: Option<String>,
-    /// Diffs emitted via display events, in order.
     pub diffs: Option<Vec<KernelDiffDisplay>>,
-    /// Media attachments emitted via display events, in order.
     pub attachments: Option<Vec<KernelAttachment>>,
-    /// Agent messages sent from this cell, in order.
     pub sent_agent_messages: Option<Vec<KernelSentAgentMessage>>,
-    /// The `bash()` commands this cell started, summarized for display.
     pub bash_commands: Option<KernelBashCommands>,
-    /// The cell's `rlm.session.messages` reads, one display record each.
     pub transcript_reads: Option<Vec<Value>>,
     /// The messages the cell's `rlm.inbox.read` calls returned, in order.
     pub inbox_messages: Option<Vec<Value>>,
-    /// Output that arrived without this cell's id (user threads, other cells' leftovers, raw fd writes).
     pub background_output: Option<String>,
-    /// The cell called the sanctioned `rlm.end_turn()`: the host marked
-    /// this execution, and the turn ends once the batch settles.
     pub ended_turn: bool,
     pub status: ExecuteStatus,
     pub error: Option<KernelError>,
     pub duration_ms: u64,
-    /// `Some` when this call did not wait for the cell: the wait returned
-    /// early (a wake, or the wait budget) and the cell keeps running. `None`
-    /// when the cell settled within the call.
     pub detached: Option<DetachedCell>,
 }
 
-/// Why a running cell's wait returned early. The cell is never signalled;
-/// it keeps running either way, and its completion arrives as a notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetachReason {
-    /// A user message or inbox arrival interrupted the wait.
     Interrupted,
-    /// The cell outlived this call's wait budget (milliseconds).
     WaitBudget(u64),
 }
 
-/// The early-return marker on an [`ExecuteResult`]: the call did not wait
-/// for the cell, which keeps running in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetachedCell {
     pub reason: DetachReason,
-    /// The cell's request id; the completion notice names it.
     pub cell_id: String,
 }
 
-/// One auto-backgrounded cell's late completion, handed to the session's
-/// callback so the embedding can land a notice (the daemon routes it into
-/// the inbox).
 #[derive(Debug, Clone)]
 pub struct BackgroundCellOutcome {
     pub cell_id: String,
@@ -305,11 +267,6 @@ impl PendingDetachedCompletions {
     }
 }
 
-/// One detached cell's residency hold: acquired before the detached result
-/// returns and released exactly once on drop — the normal path releases by
-/// dropping after the synchronous terminal sink call, and the error,
-/// absent-sink, dropped-task, and unwound-callback paths release the same
-/// way (a panic inside the sink must not strand the session-wide count).
 pub struct DetachedCompletionHold {
     owner: std::sync::Arc<PendingDetachedCompletions>,
 }
@@ -389,7 +346,6 @@ where
     }
 }
 
-/// Build a [`HostRequestHandler`] from a closure returning a future.
 pub fn host_handler<F, Fut>(f: F) -> HostHandlerFn
 where
     F: Fn(HostRequestPayload) -> Fut + Send + Sync + 'static,
@@ -398,7 +354,6 @@ where
     Arc::new(move |payload| Box::pin(f(payload)) as HostHandlerFuture)
 }
 
-/// Host request handlers keyed by request type (e.g. `rlm.run`, `goal.complete`).
 #[derive(Clone, Default)]
 pub struct HostRequestHandlers {
     handlers: Arc<HashMap<String, HostHandlerFn>>,
@@ -417,8 +372,6 @@ impl HostRequestHandlers {
         self.handlers = Arc::new(map);
     }
 
-    /// Merge another registry into this one; the other registry's entries
-    /// win on key collisions (later registrations override).
     pub fn merge(&mut self, other: Self) {
         let other_map = Arc::try_unwrap(other.handlers).unwrap_or_else(|shared| (*shared).clone());
         let mut map = Arc::try_unwrap(std::mem::take(&mut self.handlers))
@@ -445,57 +398,36 @@ impl HostRequestHandlers {
     }
 }
 
-/// Where and how to persist the kernel's user namespace so it survives resume.
 #[derive(Debug, Clone)]
 pub struct KernelSnapshotConfig {
-    /// Absolute path for the dill payload.
     pub path: std::path::PathBuf,
-    /// Absolute path for the JSON manifest written alongside the payload.
     pub manifest_path: std::path::PathBuf,
-    /// Maximum aggregate snapshot size. Default 256 MiB.
     pub max_bytes: Option<u64>,
-    /// Maximum serialized size of one variable. Default 16 MiB.
     pub max_variable_bytes: Option<u64>,
-    /// Debounce window for the auto-snapshot after a successful execution. Default 1500 ms.
     pub debounce_ms: Option<u64>,
 }
 
-/// Options for constructing a [`ReplKernelManager`].
 #[derive(Clone, Default)]
 pub struct KernelManagerOptions {
-    /// Python interpreter with the kernel runtime available. Defaults to the auto-bootstrapped kernel.
     pub python: Option<std::path::PathBuf>,
     pub cwd: Option<std::path::PathBuf>,
     pub env: HashMap<String, String>,
     pub session_id: Option<String>,
     pub host_handlers: HostRequestHandlers,
     pub python_skills: Vec<KernelPythonSkill>,
-    /// Fires when the last live background `bash()` handle settles (its activity
-    /// track empties or the kernel tears down), so owed continuations can resume.
     pub on_background_work_settled: Option<BackgroundWorkSettledCallback>,
-    /// The session-scoped count of detached cells awaiting their terminal
-    /// admission (the residency gates' live-work term): shared with every
-    /// manager the owning provisioner creates, so a replacement manager
-    /// cannot hide an older pending notice. `None` gives the manager its own
-    /// private count (a direct manager owns its default count).
     pub pending_detached_completions: Option<std::sync::Arc<PendingDetachedCompletions>>,
-    /// Persist/revive the user namespace across kernel restarts and session resume.
     pub snapshot: Option<KernelSnapshotConfig>,
-    /// Runtime bootstrap re-run on a protocol-repaired kernel so live handles (rlm, bash, skills) exist again.
     pub bootstrap_code: Option<String>,
-    /// File receiving the kernel process's stderr, rotated once at each spawn.
     pub stderr_log_path: Option<std::path::PathBuf>,
 }
 
-/// Shutdown options: whether to flush a final namespace snapshot and drain
-/// in-flight host requests before tearing the kernel down.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct KernelShutdownOptions {
     pub snapshot: bool,
     pub drain_host_requests: bool,
 }
 
-/// Parse a [`DIFF_DISPLAY_MIME`] payload, tolerating malformed input.
 #[must_use]
 pub fn parse_diff_display(payload: &Value) -> Option<KernelDiffDisplay> {
     let obj = payload.as_object()?;
@@ -514,8 +446,6 @@ pub fn parse_diff_display(payload: &Value) -> Option<KernelDiffDisplay> {
     })
 }
 
-/// Parse an [`ATTACHMENT_DISPLAY_MIME`] payload. Malformed payloads are tolerantly ignored;
-/// [`MAX_ATTACHMENT_DATA_CHARS`] is reported as [`AttachmentParse::Oversized`].
 pub fn parse_attachment_display(
     payload: &Value,
 ) -> Option<Result<KernelAttachment, AttachmentOversized>> {
@@ -532,11 +462,9 @@ pub fn parse_attachment_display(
     }))
 }
 
-/// Marker for an attachment exceeding the size ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachmentOversized;
 
-/// Parse an [`AGENT_MESSAGE_DISPLAY_MIME`] payload, tolerating malformed input.
 pub fn parse_sent_agent_message(payload: &Value) -> Option<KernelSentAgentMessage> {
     let obj = payload.as_object()?;
     let target = obj.get("target")?.as_object()?;

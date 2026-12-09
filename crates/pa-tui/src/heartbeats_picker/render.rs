@@ -1,23 +1,13 @@
-//! The render concern: the column geometry, the list's chrome, the
-//! detail drill-in's pairs, and the action rows.
-
 use super::{
     fill_row, hug_row, human_schedule, next_run_label, plain_cell, row_primary, session_label,
     single_line, source_label, status_dot, str_width, truncate_line, HeartbeatEntry, Line, Span,
     Theme, ThemeColor,
 };
 
-/// The table's column width caps: the schedule expression and the label
-/// shrink to their content, the next-run column is the fixed cell, and
-/// the status word keeps its own width.
 const INTERVAL_CAP: usize = 18;
 const LABEL_CAP: usize = 32;
-/// The next-run column's fixed cell: wide enough for its header and every
-/// countdown the schedule can produce (the next run is bounded within a
-/// year, so at most "365d").
 const NEXT_RUN_CELL: usize = 8;
 
-/// The delivery word (TS: `follow_up` renders `follow-up`).
 fn delivery_label(entry: &HeartbeatEntry) -> &'static str {
     if entry.job.delivery_mode.as_deref() == Some("follow_up") {
         "follow-up"
@@ -26,8 +16,6 @@ fn delivery_label(entry: &HeartbeatEntry) -> &'static str {
     }
 }
 
-/// The detail drill-in's labeled pairs (the `/model` picker's detail-block
-/// idiom): who created the heartbeat and the structured schedule facts.
 pub(super) fn detail_pairs(entry: &HeartbeatEntry, now_ms: u64) -> Vec<(&'static str, String)> {
     let mut pairs = vec![
         ("created", source_label(entry).to_string()),
@@ -49,9 +37,6 @@ pub(super) fn detail_pairs(entry: &HeartbeatEntry, now_ms: u64) -> Vec<(&'static
     pairs
 }
 
-/// The schedule fact for the drill-in's pairs: the human-readable form,
-/// with the raw cron riding beside it whenever the interpretation covers
-/// it (the storage format stays reachable, "every 2 minutes (*/2 * * * *)").
 fn human_schedule_pair(entry: &HeartbeatEntry) -> String {
     let expression = entry.job.schedule_expression.trim();
     let human = human_schedule(expression);
@@ -62,8 +47,6 @@ fn human_schedule_pair(entry: &HeartbeatEntry) -> String {
     }
 }
 
-/// Render a `(label, value)` detail block: the dim label column padded
-/// against muted values, one row per pair.
 pub(super) fn detail_block_lines(
     theme: &Theme,
     width: usize,
@@ -94,9 +77,6 @@ pub(super) fn detail_block_lines(
         .collect()
 }
 
-/// The table's column geometry: the interval, label, next-run, and status
-/// cells sized over the rows and their header labels, with the label
-/// column taking whatever width remains.
 pub(super) struct Columns {
     interval: usize,
     label: usize,
@@ -111,8 +91,6 @@ impl Columns {
             .max()
             .unwrap_or(0)
             .min(INTERVAL_CAP);
-        // The status cell carries the operator's status dot beside the
-        // word (menu_panel::status_dot).
         let status = entries
             .iter()
             .map(|entry| str_width(&entry.job.status) + 2)
@@ -125,8 +103,6 @@ impl Columns {
             .chain([str_width("Label")])
             .max()
             .unwrap_or(0);
-        // The fixed cells: the indent, the three two-column gaps, the
-        // next-run column, and the status column.
         let fixed = 2 + 2 + 2 + 2 + 2 + NEXT_RUN_CELL + status;
         let label = label_content
             .min(LABEL_CAP)
@@ -137,7 +113,6 @@ impl Columns {
         }
     }
 
-    /// The dim column header row.
     pub(super) fn header_row(&self, theme: &Theme, width: usize) -> Line {
         let mut row = vec![Span::raw("  ")];
         row.push(theme.fg_span(ThemeColor::Dim, plain_cell("Interval", self.interval)));
@@ -150,8 +125,6 @@ impl Columns {
         truncate_line(&row, width, "")
     }
 
-    /// One columned row. The selected row's wash spans the full frame
-    /// width while the columns keep their content-hug geometry.
     pub(super) fn entry_row(
         &self,
         theme: &Theme,
@@ -194,16 +167,10 @@ impl Columns {
         row.push(Span::raw("  "));
         let (dot, _) = status_dot(&entry.job.status);
         row.push(theme.fg_span(status_color, format!("{dot} {}", entry.job.status)));
-        // The selected row paints the ONE shared selection style (the operator's
-        // 2026-09-28 consistency rule): the same band the dock's groups and the
-        // agents view's rows carry.
         fill_row(&row, selected, width, theme.selection_row_style())
     }
 }
 
-/// One action row (the `/mcp` view's control pattern): the `›`-marker
-/// label with its dim description trailing, the selected row washed over
-/// its hug.
 pub(super) fn action_row(
     theme: &Theme,
     width: usize,
@@ -228,9 +195,6 @@ pub(super) fn action_row(
     )
 }
 
-/// The pane's header block: a muted separator rule, then the title row
-/// (plain text, the status counts trailing flush right), an optional muted
-/// subtitle, and a blank line.
 pub(super) fn pane_header_lines(
     theme: &Theme,
     width: usize,
@@ -276,7 +240,6 @@ pub(super) fn pane_header_lines(
     lines
 }
 
-/// The hint row (TS `keyHint`: dim key text, muted ` description`).
 pub(super) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
     let line = vec![
         Span::raw("  "),
@@ -285,7 +248,6 @@ pub(super) fn hint_line(theme: &Theme, width: usize, hint: &str) -> Line {
     truncate_line(&line, width, "")
 }
 
-/// An error line (TS `Error: <message>` in the error color).
 pub(super) fn error_line(theme: &Theme, width: usize, message: &str) -> Line {
     let line = vec![
         Span::raw("  "),

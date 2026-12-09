@@ -1,27 +1,17 @@
-//! Filesystem collectors for resource discovery: recursive file collection
-//! under `.gitignore`/`.ignore`/`.fdignore` rules, skill-entry scanning with
-//! the `SKILL.md` stopping rule, prompt/theme auto-discovery, and the
-//! `.agents/skills` ancestor scan.
-
 use std::path::{Path, PathBuf};
 
 use globset::GlobBuilder;
 
 use super::super::source::path_relative;
 
-/// Ignore-file names consulted during resource discovery.
 const IGNORE_FILE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".fdignore"];
 
-/// Skill discovery styles: `pi` reads root markdown skills in addition to
-/// `SKILL.md` packages; `agents` only reads `SKILL.md` packages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SkillDiscoveryMode {
     Pi,
     Agents,
 }
 
-/// One directory entry: name, path, and whether it is a symlink (classified
-/// through the target, matching the TS `statSync`-after-readdir flow).
 struct DirEntry {
     name: String,
     path: PathBuf,
@@ -42,8 +32,6 @@ fn read_entries_sorted(dir: &Path) -> Vec<DirEntry> {
     entries
 }
 
-/// Follow symlinks: classify an entry as (`is_dir`, `is_file`); unreadable
-/// symlinks classify as nothing.
 fn classify(path: &Path) -> (bool, bool) {
     match std::fs::metadata(path) {
         Ok(meta) => (meta.is_dir(), meta.is_file()),
@@ -55,7 +43,6 @@ fn is_node_modules(name: &str, skip_node_modules: bool) -> bool {
     skip_node_modules && name == "node_modules"
 }
 
-/// One parsed ignore-file rule.
 struct IgnoreRule {
     glob: Option<globset::GlobMatcher>,
     anchored: bool,
@@ -63,9 +50,6 @@ struct IgnoreRule {
     dir_only: bool,
 }
 
-/// Ordered gitignore-style rule set, added incrementally as the walk enters
-/// nested directories (patterns from nested files are prefixed with their
-/// directory, so a single root-relative matcher stays correct).
 pub(crate) struct IgnoreMatcher {
     rules: Vec<IgnoreRule>,
 }
@@ -75,7 +59,6 @@ impl IgnoreMatcher {
         Self { rules: Vec::new() }
     }
 
-    /// Add the ignore-file rules found in `dir` (relative to `root`).
     pub(crate) fn add_rules(&mut self, dir: &Path, root: &Path) {
         let relative_dir = path_relative(root, dir);
         let prefix = if relative_dir.is_empty() {
@@ -120,8 +103,6 @@ impl IgnoreMatcher {
         });
     }
 
-    /// True when the root-relative path is ignored. Dirs pass `is_dir` true
-    /// (the TS side passes trailing-slash paths).
     pub(crate) fn ignores(&self, rel_path: &str, is_dir: bool) -> bool {
         let path = rel_path.strip_suffix('/').unwrap_or(rel_path);
         let segments: Vec<&str> = path.split('/').collect();
@@ -135,7 +116,6 @@ impl IgnoreMatcher {
             let path_matched = if rule.anchored {
                 matcher.is_match(path)
             } else {
-                // Unanchored patterns match at any depth.
                 segments
                     .iter()
                     .enumerate()
@@ -149,10 +129,6 @@ impl IgnoreMatcher {
     }
 }
 
-/// Prepare one ignore-file line for the root-relative matcher: comments
-/// drop, `!`/`\!` negation/escape prefixes and leading `/` anchors
-/// normalize, and nested-directory patterns get their directory prefix
-/// (returns the negation-prefixed pattern, `None` for blank/comment).
 fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -186,15 +162,12 @@ fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
     }
 }
 
-/// File-name suffixes recognized per resource type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileKind {
     Markdown,
     Json,
 }
 
-/// Lowercase file-name extension test (a bare `.md` name has no extension and
-/// does not match).
 fn extension_is(name: &str, wanted: &[&str]) -> bool {
     Path::new(name)
         .extension()
@@ -211,8 +184,6 @@ impl FileKind {
     }
 }
 
-/// Collect all files of a kind under `dir`, honoring ignore rules and
-/// skipping dotfiles and `node_modules`.
 pub(crate) fn collect_files(dir: &Path, kind: FileKind) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
     collect_files_inner(dir, kind, true, &mut matcher, dir)
@@ -257,8 +228,6 @@ fn collect_files_inner(
     files
 }
 
-/// Scan one directory level for skill entries: a `SKILL.md` file present in
-/// the directory stops the scan there.
 pub(crate) fn collect_skill_entries(dir: &Path, mode: SkillDiscoveryMode) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
     collect_skill_entries_inner(dir, mode, &mut matcher, dir)
@@ -295,7 +264,6 @@ fn collect_skill_entries_inner(
         }
         let (is_dir, is_file) = classify(&entry.path);
         let rel_path = path_relative(root, &entry.path);
-        // Root markdown skills apply only in `pi` mode at the scan root.
         if mode == SkillDiscoveryMode::Pi
             && dir == root
             && !is_dir
@@ -322,12 +290,10 @@ fn collect_skill_entries_inner(
     entries
 }
 
-/// Auto-discovery of top-level `.md` prompt files (no recursion).
 pub(crate) fn collect_auto_prompt_entries(dir: &Path) -> Vec<PathBuf> {
     collect_top_level_files(dir, FileKind::Markdown)
 }
 
-/// Auto-discovery of top-level `.json` theme files (no recursion).
 pub(crate) fn collect_auto_theme_entries(dir: &Path) -> Vec<PathBuf> {
     collect_top_level_files(dir, FileKind::Json)
 }
@@ -355,8 +321,6 @@ fn collect_top_level_files(dir: &Path, kind: FileKind) -> Vec<PathBuf> {
     entries
 }
 
-/// The `pi` manifest in a package's `package.json` (parse failures are no
-/// manifest, per the TS product).
 pub(crate) fn read_pi_manifest(package_root: &Path) -> Option<super::PiManifest> {
     let package_json = package_root.join("package.json");
     if !package_json.exists() {
@@ -389,8 +353,6 @@ fn string_array(value: Option<&serde_json::Value>) -> Option<Vec<String>> {
     }
 }
 
-/// Collect resource files from a directory by kind: skills use the
-/// skill-entry scanner, others recursive file collection.
 pub(crate) fn collect_resource_files(
     dir: &Path,
     resource_type: super::ResourceType,
@@ -402,7 +364,6 @@ pub(crate) fn collect_resource_files(
     }
 }
 
-/// Find the nearest ancestor containing a `.git` entry.
 fn find_git_repo_root(start_dir: &Path) -> Option<PathBuf> {
     let mut dir = start_dir.to_path_buf();
     loop {
@@ -417,8 +378,6 @@ fn find_git_repo_root(start_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Every ancestor's `.agents/skills` directory from the start dir up to the
-/// git repo root (or the filesystem root outside a repo), nearest first.
 pub(crate) fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let git_root = find_git_repo_root(start_dir);

@@ -1,6 +1,4 @@
-//! Result clipping must preserve UTF-8 and leave the reader serving later cells.
 #![cfg(unix)]
-// Kernel manager futures follow the crate's existing integration-test disposition.
 #![allow(clippy::large_futures)]
 
 mod script;
@@ -56,7 +54,6 @@ async fn result_clipping_counts_characters_and_preserves_follow_up_cells() {
     let long = format!("'{}'", "é".repeat(70_000));
     let long_prefix = format!("'{}", "é".repeat(65_535));
     let cases = [
-        // The leading quote puts byte 65,536 inside an accented character.
         (long.as_str(), None, long_prefix.as_str(), true),
         ("é界🦀x", Some(3), "é界🦀", true),
         ("é界🦀", Some(3), "é界🦀", false),

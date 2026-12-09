@@ -1,11 +1,5 @@
-//! The saved-catalog data path: progressive streaming, identity upserts,
-//! and the carried seed the load flags.
-
 use super::*;
 
-/// The streamed catalog lands progressively: the row the scan streams first (newest) is
-/// selectable inside the first batch window instead of after the whole scan (the operator's
-/// `Still loading sessions` hold).
 #[test]
 fn streamed_catalog_rows_land_progressively_and_settle_the_anchor() {
     let mut mode = mode_with_anchor(
@@ -28,8 +22,6 @@ fn streamed_catalog_rows_land_progressively_and_settle_the_anchor() {
     assert_ne!(mode.status_text(), Some(ANCHOR_LOADING_HINT));
 }
 
-/// The streamed upsert never duplicates: a re-streamed row replaces by path (then durable id),
-/// and the final response's authoritative array replaces the whole catalog.
 #[test]
 fn streamed_catalog_upserts_by_identity_and_the_final_response_replaces() {
     let mut mode = mode_with_anchor(None, vec![]);
@@ -63,8 +55,6 @@ fn streamed_catalog_upserts_by_identity_and_the_final_response_replaces() {
     assert!(mode.saved_stream.is_empty());
 }
 
-/// The carried catalog seeds the mode: the link's rows paint the Inactive section immediately,
-/// and a terminal load flips the loaded flag for the flow's next run.
 #[test]
 fn the_carried_catalog_paints_and_the_load_flags_the_carry() {
     let mut mode = mode_with_anchor(Some("s2"), vec![]);

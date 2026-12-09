@@ -1,5 +1,3 @@
-//! Plain-fsync durability for append-only row writes.
-
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -14,7 +12,6 @@ pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
 }
 
 /// fsync a directory so a completed rename survives a crash on POSIX.
-///
 /// # Errors
 ///
 /// Returns an error when the directory cannot be opened or synced.
@@ -23,8 +20,6 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-/// Directory fsync is not exposed by the standard library on this platform.
-///
 /// # Errors
 ///
 /// This implementation never fails.
@@ -33,9 +28,7 @@ pub fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Flush one file's written bytes with a plain `fsync(2)`; std's
-/// `sync_data`/`sync_all` take the `F_FULLFSYNC` barrier on Apple.
-///
+// std's `sync_data`/`sync_all` take the `F_FULLFSYNC` barrier on Apple; flush with a plain `fsync(2)`.
 /// # Errors
 ///
 /// Returns the OS error when the sync fails.

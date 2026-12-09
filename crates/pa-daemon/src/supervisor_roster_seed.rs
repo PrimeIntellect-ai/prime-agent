@@ -1,8 +1,3 @@
-//! The roster's seeding and hydration arms: the boot ledger seed that
-//! keeps passivated RLM children in the live roster, the create path's
-//! edge-only family seed, and the bounded background hydration that
-//! fills their durable display rows.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,15 +11,11 @@ use crate::session_store::read_session_info;
 use crate::supervisor::Supervisor;
 
 impl Supervisor {
-    /// Seed passivated ledger-descended children into the live roster, once per boot after adoption
-    /// settles (see [`Self::spawn_roster_boot_seed`]). Only live edges descending from a root seed.
     async fn seed_roster_ledger(self: &Arc<Self>) {
         let roots = self.roster_seed_roots().await;
         if roots.is_empty() {
             return;
         }
-        // The same ledger instance the family walk read, so its replay
-        // cache carries deletions that land during this seed.
         let Ok(ledger) = self.rlm_spawn_ledger_for(None).await else {
             return;
         };
@@ -41,8 +32,6 @@ impl Supervisor {
             .iter()
             .map(|edge| (PathBuf::from(&edge.child), PathBuf::from(&edge.parent)))
             .collect();
-        // Roots re-snapshot after the ledger awaits: a root that
-        // stopped mid-read must not receive seeded rows.
         let roots = self.roster_seed_roots().await;
         let mut changed = Vec::new();
         let mut retry = Vec::new();
@@ -52,28 +41,19 @@ impl Supervisor {
                 continue;
             }
             let candidate = SeededRosterEntry::edge_only(edge);
-            // The collision guards run BEFORE the hydration read: a
-            // rostered row never re-reads its transcript, except an
-            // unhydrated seeded row.
             if let Some(existing) = self.roster_row_for_candidate(&candidate) {
                 if existing.seeded_cwd == Some(true) {
                     retry.push(existing);
                 }
                 continue;
             }
-            // Hydration reads one child at a time, outside the roster
-            // lock (a large ledger must not fan out).
             let candidate = candidate.hydrate().await;
-            // The hydrate awaited, so both sides of the edge are
-            // revalidated: a stopped root or a tombstoned edge must
-            // not receive rows.
             if !ledger.edge_is_live(&edge.child_id, &edge.child)
                 || !family_descends_from(&parent_by_child, parent, &self.roster_seed_roots().await)
             {
                 continue;
             }
             let mut roster = self.roster.lock().unwrap();
-            // Re-check under the lock: never clobber a row that landed during the read.
             if roster.get(&candidate.agent_id).is_some()
                 || roster.has_session_file(&candidate.child_file)
             {
@@ -82,18 +62,11 @@ impl Supervisor {
             changed.push(roster.write_seeded(candidate.summary, candidate.seeded_cwd));
         }
         self.push_seeded_rows(changed);
-        // Unhydrated seeded rows the guards found already rostered retry here.
         self.hydrate_seeded_rows(retry).await;
     }
 
-    /// The boot seed task: `seed_roster_ledger` exactly once, in the
-    /// background, once adoption has settled. Deliberate divergence from
-    /// TS (which awaits its seed before adoption): the seed runs after the registry fills.
     pub(crate) fn spawn_roster_boot_seed(self: &Arc<Self>) {
-        // The boot seed rides the same ordering barrier as the
-        // registration seeds: spawn + register under the lock a subscribe drains.
         if let Ok(mut pending) = self.pending_registration_seeds.lock() {
-            // Self-pruning: finished handles drop.
             pending.retain(|handle| !handle.is_finished());
             let supervisor = Arc::clone(self);
             pending.push(tokio::spawn(async move {
@@ -132,8 +105,6 @@ impl Supervisor {
         }
     }
 
-    /// The seeded candidate's roster row when already present (TS
-    /// `roster().has` + `hasSessionFile`): by agent id or session file.
     fn roster_row_for_candidate(&self, candidate: &SeededRosterEntry) -> Option<AgentRosterEntry> {
         let roster = self.roster.lock().unwrap();
         roster
@@ -142,9 +113,6 @@ impl Supervisor {
             .cloned()
     }
 
-    /// The create path's family seed: a newly resident root renders its
-    /// passive descendants from the ledger edges alone, while the root is
-    /// still resident. Edge-only rows carry the dirname cwd and the `seededCwd` marker.
     pub(crate) async fn seed_roster_family_edges(
         self: &Arc<Self>,
         root: &Path,
@@ -161,9 +129,6 @@ impl Supervisor {
                 return Vec::new();
             }
         };
-        // The root's residency is revalidated after the awaits: a dead
-        // root must not receive ghost family rows (the walk holds no
-        // further await).
         if !self
             .roster_seed_roots()
             .await
@@ -173,8 +138,6 @@ impl Supervisor {
         }
         let candidates: Vec<&RlmLedgerEdge> = edges
             .iter()
-            // The edge snapshot predates this pass: a child deleted in
-            // that window never seeds.
             .filter(|edge| ledger.edge_is_live(&edge.child_id, &edge.child))
             .collect();
         let mut changed = Vec::new();
@@ -183,7 +146,6 @@ impl Supervisor {
             let mut roster = self.roster.lock().unwrap();
             for edge in candidates {
                 let candidate = SeededRosterEntry::edge_only(edge);
-                // Present rows never republish; an unhydrated seeded row stays a candidate.
                 if let Some(existing) = roster
                     .get(&candidate.agent_id)
                     .or_else(|| roster.by_session_file(&candidate.child_file))
@@ -197,13 +159,10 @@ impl Supervisor {
             }
         }
         self.push_seeded_rows(changed.clone());
-        // The returned hydration set: fresh rows first, then unhydrated re-finds.
         changed.extend(retry);
         changed
     }
 
-    /// The bounded background hydration over edge-only seeded rows:
-    /// serial, one read per row, write-back only while the roster still holds the snapshotted row.
     pub(crate) fn spawn_seeded_hydration(
         self: &Arc<Self>,
         seeded: Vec<AgentRosterEntry>,
@@ -214,9 +173,6 @@ impl Supervisor {
         })
     }
 
-    /// One hydration pass over edge-only seeded rows: each reads its
-    /// child transcript once, and the hydrated rows publish as one
-    /// update. The identity gate is whole-entry equality, not TS's object identity.
     async fn hydrate_seeded_rows(self: &Arc<Self>, seeded: Vec<AgentRosterEntry>) {
         let mut changed = Vec::new();
         for entry in seeded {
@@ -228,8 +184,6 @@ impl Supervisor {
             else {
                 continue;
             };
-            // Still the same unhydrated row we wrote: a replacement
-            // already wins.
             if !self.seeded_row_unchanged(&entry) {
                 continue;
             }
@@ -239,8 +193,6 @@ impl Supervisor {
             }
             {
                 let mut roster = self.roster.lock().unwrap();
-                // The identity gate: the write-back lands only while the roster
-                // holds the pre-read row.
                 if roster.get(&entry.agent_id) != Some(&entry) {
                     continue;
                 }
@@ -250,8 +202,6 @@ impl Supervisor {
         self.push_seeded_rows(changed);
     }
 
-    /// Publish seeded rows only while the roster still holds the exact
-    /// row written (a stale snapshot would regress the subscriber's view).
     fn push_seeded_rows(&self, changed: Vec<AgentRosterEntry>) {
         let changed = {
             let roster = self.roster.lock().unwrap();
@@ -260,21 +210,15 @@ impl Supervisor {
                 .filter(|entry| roster.get(&entry.agent_id) == Some(entry))
                 .collect::<Vec<_>>()
         };
-        // The replay arm, not the guarded mutation push: re-shipping a
-        // row the roster still holds is this path's contract.
         self.push_roster_update_unguarded(&changed, Vec::new());
     }
 
-    /// Whether the roster still holds exactly the given seeded row (the
-    /// identity gate's pre-read half).
     fn seeded_row_unchanged(&self, entry: &AgentRosterEntry) -> bool {
         let roster = self.roster.lock().unwrap();
         roster.get(&entry.agent_id) == Some(entry)
     }
 }
 
-/// One seeded roster row candidate: the edge-built summary, its agent
-/// id, the canonical child file (duplicate guard), and the `seededCwd` marker.
 struct SeededRosterEntry {
     agent_id: String,
     child_file: String,
@@ -283,8 +227,6 @@ struct SeededRosterEntry {
 }
 
 impl SeededRosterEntry {
-    /// TS `rosterEntryForSpawnLedgerEdge`: the row comes from the edge
-    /// alone - no transcript read; `seededCwd` rides it for lazy hydration.
     fn edge_only(edge: &RlmLedgerEdge) -> Self {
         let child = Path::new(&edge.child);
         let persisted_session_id = child
@@ -326,8 +268,6 @@ impl SeededRosterEntry {
         }
     }
 
-    /// The one lazy hydration read (TS `hydratedSeedEntry`): display
-    /// fields only; an unreadable file keeps the dirname fallback.
     async fn hydrate(mut self) -> Self {
         let file = self
             .summary
@@ -342,9 +282,6 @@ impl SeededRosterEntry {
     }
 }
 
-/// The one lazy display read behind both hydration paths (TS
-/// `hydratedSeedEntry`): the child file's durable rows - the same rows
-/// a live worker's summary reports. The parse runs on the blocking pool.
 async fn hydrate_summary_display(summary: &mut Value, file: PathBuf) -> bool {
     let info = tokio::task::spawn_blocking(move || read_session_info(&file))
         .await
@@ -368,8 +305,6 @@ async fn hydrate_summary_display(summary: &mut Value, file: PathBuf) -> bool {
     true
 }
 
-/// TS `rosterFamilyDescendsFrom`: descent is membership at any step of the parent walk (workers can
-/// register mid-tree), never a comparison against the ultimate root alone.
 pub(crate) fn family_descends_from(
     parent_by_child: &HashMap<PathBuf, PathBuf>,
     start: &Path,
@@ -417,7 +352,6 @@ pub(crate) mod tests {
         paths.iter().map(|path| PathBuf::from(*path)).collect()
     }
 
-    /// Await every in-flight seed task the way `handle_roster_subscribe` does.
     pub(crate) async fn drain_pending_seeds_for_tests(supervisor: &Supervisor) {
         let pending = std::mem::take(&mut *supervisor.pending_registration_seeds.lock().unwrap());
         for handle in pending {
@@ -478,7 +412,6 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("pa-seed-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let child = dir.join("sub-9.jsonl");
-        // The child file carries the durable display rows the hydration reads.
         std::fs::write(
             &child,
             "{\"type\":\"session\",\"version\":3,\"id\":\"persisted-id\",\"timestamp\":\"t\",\"cwd\":\"/tmp/project\"}\n             {\"type\":\"model_change\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"t\",\"provider\":\"p\",\"modelId\":\"m\"}\n             {\"type\":\"thinking_level_change\",\"id\":\"t1\",\"parentId\":\"m1\",\"timestamp\":\"t\",\"thinkingLevel\":\"high\"}\n",
@@ -495,8 +428,6 @@ pub(crate) mod tests {
         .await;
         assert!(!candidate.seeded_cwd);
         assert_eq!(candidate.summary["cwd"], "/tmp/project");
-        // TS `rosterEntryForSpawnLedgerEdge`: the persisted session id is
-        // the child file stem, never read from the file's own header.
         assert_eq!(candidate.summary["sessionId"], "sub-9");
         assert_eq!(candidate.summary["runtimeKind"], "subagent");
         assert_eq!(candidate.summary["rlmChildId"], "sub-9");
@@ -537,8 +468,6 @@ pub(crate) mod tests {
         assert!(missing.summary.get("thinkingLevel").is_none());
     }
 
-    /// A temp supervisor home: agent dir, sessions dir, a root
-    /// transcript, and a child transcript carrying the durable display rows.
     pub(crate) async fn roster_fixture() -> (PathBuf, Arc<Supervisor>, PathBuf, PathBuf) {
         let dir = std::env::temp_dir()
             .canonicalize()
@@ -561,7 +490,6 @@ pub(crate) mod tests {
         (dir, supervisor, root_file, child_file)
     }
 
-    /// A session transcript with the durable display rows.
     pub(crate) fn write_display_file(path: &Path, cwd: &str) {
         std::fs::write(
             path,
@@ -572,7 +500,6 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// The ledger edge parent -> child over the supervisor's own sessions dir.
     pub(crate) fn append_family_edge(
         agent_dir: &Path,
         sessions_dir: &Path,
@@ -595,7 +522,6 @@ pub(crate) mod tests {
             .expect("append spawn");
     }
 
-    /// One resident root worker carrying the given session file (the seed roots' source).
     pub(crate) async fn register_root_worker(
         supervisor: &Supervisor,
         worker_id: &str,
@@ -648,8 +574,6 @@ pub(crate) mod tests {
             .await;
     }
 
-    /// A live worker's roster summary for the child: the durable display
-    /// rows plus the live-runtime fields passivation strips.
     pub(crate) fn live_child_summary(root_file: &Path, child_file: &Path) -> Value {
         json!({
             "id": "persisted-id",
@@ -675,7 +599,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// Drain the pushed roster frames; other channel events are skipped.
     pub(crate) fn drain_roster_pushes(
         events: &mut tokio::sync::broadcast::Receiver<(ClientRouting, std::sync::Arc<Value>)>,
     ) -> Vec<Value> {
@@ -698,7 +621,6 @@ pub(crate) mod tests {
         pushes
     }
 
-    /// The one seeded child row (by ledger child id).
     pub(crate) fn roster_row_for_child(
         supervisor: &Supervisor,
         child_id: &str,
@@ -742,7 +664,6 @@ pub(crate) mod tests {
         assert_eq!(row.worker_id, None);
         assert_eq!(row.status, AgentRosterStatus::Inactive);
 
-        // Once-per-boot: a second run never re-reads and never pushes.
         supervisor.seed_roster_ledger().await;
         let pushes = drain_roster_pushes(&mut events);
         assert!(pushes.is_empty(), "present rows skip: {pushes:?}");
@@ -854,7 +775,6 @@ pub(crate) mod tests {
         let seeded = supervisor.seed_roster_family_edges(&root_file).await;
         let _ = drain_roster_pushes(&mut events);
 
-        // A worker write lands between the seed and the hydration.
         supervisor
             .write_roster_summary(&live_child_summary(&root_file, &child_file), Some("w-live"));
         let _ = drain_roster_pushes(&mut events);
@@ -883,7 +803,6 @@ pub(crate) mod tests {
             &root_file,
             &child_file,
         );
-        // A stale seeded snapshot: the row the family seed wrote.
         let stale = {
             let mut roster = supervisor.roster.lock().unwrap();
             let candidate = crate::supervisor_roster_seed::SeededRosterEntry::edge_only(
@@ -902,7 +821,6 @@ pub(crate) mod tests {
             );
             roster.write_seeded(candidate.summary, candidate.seeded_cwd)
         };
-        // A newer worker write replaces it and publishes the live row.
         let mut events = supervisor.events.subscribe();
         supervisor
             .write_roster_summary(&live_child_summary(&root_file, &child_file), Some("w-live"));
@@ -913,14 +831,12 @@ pub(crate) mod tests {
             drain_roster_pushes(&mut events).is_empty(),
             "a stale seeded row never publishes"
         );
-        // A snapshot the roster still holds verbatim publishes.
         let current = roster_row_for_child(&supervisor, "sub-9");
         supervisor.push_seeded_rows(vec![current]);
         assert_eq!(drain_roster_pushes(&mut events).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The row is corrupt but present (the liveness walk drops deleted files).
     #[tokio::test]
     async fn an_unhydrated_seeded_row_retries_on_the_next_family_walk() {
         let (dir, supervisor, root_file, child_file) = roster_fixture().await;
@@ -934,7 +850,6 @@ pub(crate) mod tests {
         );
         register_root_worker(&supervisor, "w-root", &root_file).await;
         let mut events = supervisor.events.subscribe();
-        // The child transcript is corrupt (present, but no readable session info).
         std::fs::write(&child_file, "not a session transcript\n").expect("corrupt child");
         let seeded = supervisor.seed_roster_family_edges(&root_file).await;
         assert_eq!(seeded.len(), 1);
@@ -950,7 +865,6 @@ pub(crate) mod tests {
         );
         let _ = drain_roster_pushes(&mut events);
 
-        // The transcript becomes readable: the next walk re-finds the row.
         write_display_file(&child_file, "/the/real/cwd");
         let retry = supervisor.seed_roster_family_edges(&root_file).await;
         assert_eq!(retry.len(), 1, "the marked row is the candidate");
@@ -990,10 +904,7 @@ pub(crate) mod tests {
         let mut events = supervisor.events.subscribe();
 
         supervisor.spawn_roster_registration_seed(&root_file);
-        // The subscribe drain, exactly like `handle_roster_subscribe`.
         drain_pending_seeds_for_tests(&supervisor).await;
-        // The subscribe drain lands the SEED publish; the hydration is
-        // detached inside the task, so a bounded retry-drain waits for it.
         let mut pushes = drain_roster_pushes(&mut events);
         for _ in 0..100 {
             if pushes.len() >= 2 {

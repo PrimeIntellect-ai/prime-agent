@@ -1,8 +1,3 @@
-//! The user bash surface: the worker arms for `execute_bash`,
-//! `execute_bash_and_wait`, and `abort_bash`, with
-//! `bash_start`/`bash_output`/`bash_end` events and the `bashExecution`
-//! durable row. A TS-stack port: sanitization, the 50KB window, the spill.
-
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,32 +11,17 @@ use tokio_util::sync::CancellationToken;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
-/// How long a run still reads output after its shell exits (TS `EXIT_STDIO_GRACE_MS`): a
-/// background process holding the inherited pipes must not hold the run open.
 const EXIT_STDIO_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
-/// How long a closing session waits for its aborted runs to settle (TS
-/// `UPDATE_RESTART_ABORT_BASH_TIMEOUT_MS`).
 const CLOSE_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Streaming window: chunks are retained (spilled to disk beyond this).
 const DEFAULT_MAX_BYTES: usize = 50 * 1024;
-/// Streaming retention cap: the in-memory tail (TS `maxOutputBytes`).
 const STREAM_MAX_BYTES: usize = DEFAULT_MAX_BYTES * 2;
-/// Tail truncation line budget (TS `DEFAULT_MAX_LINES`).
 const DEFAULT_MAX_LINES: usize = 2000;
-/// The TS spill prefix (temp file names in `$TMPDIR`).
 const SPILL_PREFIX: &str = "pa-bash";
 
-/// The user-bash slot: one command runs at a time (TS `_userBashRunning`),
-/// with a kill switch `abort_bash` pulls.
 pub(crate) struct UserBash {
-    /// The user-bash claim (`execute_bash` only; TS `runUserBash` guard).
     running: AtomicBool,
-    /// Awaited bash runs in flight (TS `_bashAbortControllers.size`):
-    /// they count toward `isBashRunning` without claiming the slot.
     awaited: AtomicUsize,
-    /// Each invocation owns its cancellation state; a later start cannot clear an earlier abort.
     controllers: std::sync::Mutex<Vec<std::sync::Weak<CancellationToken>>>,
-    /// Signals each settle (the slot's release or an awaited run's end).
     settled: Notify,
 }
 
@@ -55,7 +35,6 @@ impl UserBash {
         }
     }
 
-    /// Claim and register synchronously, before the spawned task can race an abort.
     fn claim(&self) -> Option<Arc<CancellationToken>> {
         let mut controllers = self.controllers.lock().unwrap();
         if self.running.swap(true, Ordering::SeqCst) {
@@ -72,13 +51,10 @@ impl UserBash {
         self.settled.notify_waiters();
     }
 
-    /// Whether a user bash or an awaited bash run is in flight (TS `isBashRunning`).
     pub(crate) fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst) || self.awaited.load(Ordering::SeqCst) > 0
     }
 
-    /// Count one awaited run (`execute_bash_and_wait`) toward [`Self::is_running`]; the returned
-    /// bracket decrements on drop, so a dropped future cannot leave the count stuck on.
     pub(crate) fn begin_awaited(&self) -> AwaitedRun<'_> {
         let mut controllers = self.controllers.lock().unwrap();
         let cancellation = Arc::new(CancellationToken::new());
@@ -91,8 +67,6 @@ impl UserBash {
         }
     }
 
-    /// Notify every in-flight run to kill its process tree (TS `abortBash`
-    /// aborts every controller); the settled runs report cancelled.
     pub(crate) fn abort(&self) {
         let mut controllers = self.controllers.lock().unwrap();
         controllers.retain(|controller| {
@@ -105,13 +79,10 @@ impl UserBash {
         });
     }
 
-    /// [`Self::abort`], then wait (bounded) until no run is in flight: each run kills its tree
-    /// in its own task, so a close must not exit ahead of the kills (TS `abortBashForClose`).
     pub(crate) async fn abort_and_settle(&self) {
         self.abort();
         let settled = async {
             loop {
-                // Armed before the check, so a settle in between still wakes this wait.
                 let notified = self.settled.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -126,8 +97,6 @@ impl UserBash {
 }
 
 impl Worker {
-    /// Rust-native kernel bash activity commands. These inspect the Python
-    /// handle registry, not the user-bash slot or a client-supplied PID.
     pub(crate) async fn handle_kernel_bash_activity(
         &self,
         command_type: &str,
@@ -173,7 +142,7 @@ impl Worker {
                     object.remove("event");
                     object.remove("status");
                     object.remove("reason");
-                    object.remove("id"); // kernel request id, not activity id
+                    object.remove("id");
                     object.remove("activityId");
                     if let Some(activity_id) = activity_id {
                         object.insert("id".to_string(), json!(activity_id));
@@ -185,10 +154,6 @@ impl Worker {
         }
     }
 
-    /// `execute_bash { command, excludeFromContext?, transient?, runId? }`
-    /// (TS `runUserBash`): the running guard rejects a second command;
-    /// the response goes out before completion, output streams as
-    /// `bash_output`, and the settled `bash_end` (plus the durable row) follows.
     pub(crate) fn handle_execute_bash(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("execute_bash") {
             return response;
@@ -201,11 +166,6 @@ impl Worker {
                 None,
             );
         };
-        // Claim the slot synchronously (TS claims before the async dispatch
-        // could slip a second command through), through the admission gate:
-        // the gate re-check and the claim share the lock, so the close's
-        // abort cannot miss the new token (a claim its `abort_and_settle`
-        // missed would leave the child running past the exit).
         let cancellation = match self.admit_streamed_bash() {
             Ok(cancellation) => cancellation,
             Err(response) => return response,
@@ -227,8 +187,6 @@ impl Worker {
         });
         let start = merge_identity(start, &identity);
         self.emit_worker_event(start);
-        // The run outlives the response (bash can exceed the client's
-        // request timeout); completion streams via bash_end.
         let core = Arc::clone(&self.core);
         let events = self.events.clone();
         let user_bash = Arc::clone(&self.user_bash);
@@ -255,8 +213,6 @@ impl Worker {
                 on_chunk: Some((Arc::clone(&core), Arc::clone(&events))),
             })
             .await;
-            // Persist the durable row (transient runs live only in their
-            // pane; reloads and rebuilds cannot resurface them).
             if !transient {
                 record_bash_result(
                     &core,
@@ -286,20 +242,11 @@ impl Worker {
             }
             let event = merge_identity(event, &identity);
             emit_session_event_frame(&core, &events, event);
-            // The queue drains after the slot is released (TS
-            // `_drainQueuedMessagesAfterBash`).
             work_notify.notify_one();
         });
         response_success(None, "execute_bash", None)
     }
 
-    /// `require_created`'s shutdown gate re-checked with the streamed slot
-    /// claim under the same lock: the claim cannot interleave with the gate's
-    /// close, so the close's abort always sees — and cancels — the new token
-    /// (a claim its `abort_and_settle` missed would leave the child running
-    /// past the exit).
-    // DaemonResponse is the wire response struct and is deliberately wide; the
-    // error channel here carries the whole response, so allow the large-err lint.
     #[allow(clippy::result_large_err)]
     pub(crate) fn admit_streamed_bash(&self) -> Result<Arc<CancellationToken>, DaemonResponse> {
         let core = self.core.lock().unwrap();
@@ -321,13 +268,6 @@ impl Worker {
         })
     }
 
-    /// `require_created`'s shutdown gate re-checked and the awaited run
-    /// registered under the same lock: the registration cannot interleave
-    /// with the gate's close, so the close's abort always sees — and cancels —
-    /// the new token (a registration its `abort_and_settle` missed would let
-    /// a child outlive the exit).
-    // DaemonResponse is the wire response struct and is deliberately wide; the
-    // error channel here carries the whole response, so allow the large-err lint.
     #[allow(clippy::result_large_err)]
     pub(crate) fn admit_awaited_bash(&self) -> Result<AwaitedRun<'_>, DaemonResponse> {
         let core = self.core.lock().unwrap();
@@ -342,8 +282,6 @@ impl Worker {
         Ok(self.user_bash.begin_awaited())
     }
 
-    /// `execute_bash_and_wait { command }` (TS `executeBash`): run to
-    /// completion, record the row, answer the `BashResult` wire shape.
     pub(crate) async fn handle_execute_bash_and_wait(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("execute_bash_and_wait") {
             return response;
@@ -368,13 +306,6 @@ impl Worker {
             )
         };
         let command = command.to_string();
-        // The awaited run counts toward `isBashRunning` without
-        // blocking a streamed user bash. The admission re-checks the
-        // shutdown gate and registers under the same lock, so a close
-        // cannot slip between them: it either sees the gate shut (and
-        // the dispatch is rejected) or aborts a token that is already
-        // registered (a registration after its abort would leave a
-        // child the exit orphans).
         let awaited = match self.admit_awaited_bash() {
             Ok(awaited) => awaited,
             Err(response) => return response,
@@ -385,14 +316,9 @@ impl Worker {
             prefix: prefix.as_deref(),
             shell_path: shell_path.as_deref(),
             cancellation: &awaited.cancellation,
-            // The awaited path emits nothing (TS passes no `onChunk`).
             on_chunk: None,
         })
         .await;
-        // The durable row lands while the run still counts: the orphan
-        // monitor treats `!is_running` as exit permission, so an awaited
-        // result released before its row (the streamed path persists,
-        // then releases) could be lost to a racing orphan exit.
         self.roster_pushes.push();
         if let Some(error) = &end.error_message {
             drop(awaited);
@@ -414,8 +340,6 @@ impl Worker {
         )
     }
 
-    /// `abort_bash` (TS `abortBash`): kill the in-flight command; the
-    /// settled run reports cancelled. Always a success.
     pub(crate) fn handle_abort_bash(&self) -> DaemonResponse {
         if let Err(response) = self.require_created("abort_bash") {
             return response;
@@ -425,7 +349,6 @@ impl Worker {
     }
 }
 
-/// The wire identity echoed on `bash_start`/`bash_end` (TS `identity`).
 fn bash_identity(transient: bool, run_id: Option<&str>) -> Value {
     let mut identity = serde_json::Map::new();
     if transient {
@@ -446,8 +369,6 @@ fn merge_identity(mut event: Value, identity: &Value) -> Value {
     event
 }
 
-/// The drop-bracket [`UserBash::begin_awaited`] returns: one awaited run's contribution to the
-/// `isBashRunning` flag, released even when the run's future is dropped mid-await.
 pub(crate) struct AwaitedRun<'a> {
     user_bash: &'a UserBash,
     cancellation: Arc<CancellationToken>,
@@ -460,7 +381,6 @@ impl Drop for AwaitedRun<'_> {
     }
 }
 
-/// The TS `BashResult` wire shape.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BashResult {
@@ -473,8 +393,6 @@ struct BashResult {
     full_output_path: Option<String>,
 }
 
-/// The settled user-bash run (TS `UserBashEndDetails` plus the output it
-/// carries for the durable row).
 struct BashEnd {
     output: String,
     exit_code: Option<i64>,
@@ -484,24 +402,18 @@ struct BashEnd {
     error_message: Option<String>,
 }
 
-/// One process run (TS `executeBashWithOperations` over the local bash
-/// operations): the streaming window, the spill, and the tail truncation.
 struct RunBash<'a> {
     command: &'a str,
     cwd: &'a str,
     prefix: Option<&'a str>,
     shell_path: Option<&'a str>,
     cancellation: &'a CancellationToken,
-    /// The streaming emit target for each sanitized chunk; `None` on
-    /// the awaited path, which emits nothing.
     on_chunk: Option<(
         Arc<std::sync::Mutex<crate::worker::SessionCore>>,
         Arc<crate::worker::EventPump>,
     )>,
 }
 
-/// The streaming accumulator (TS `onData`): the sanitizing decode, the
-/// spill, the in-memory tail window, and the chunk callback.
 struct OutputStream {
     chunks: Vec<String>,
     retained_bytes: usize,
@@ -526,8 +438,6 @@ impl Clone for OutputStream {
 }
 
 impl OutputStream {
-    /// The collected view (the shared clone path): this port never clones
-    /// mid-run, but the fallback keeps the collected chunks.
     fn clone_stream(&self) -> Self {
         self.clone()
     }
@@ -544,7 +454,6 @@ impl OutputStream {
         self.spill.write(&text);
         self.chunks.push(text.clone());
         self.retained_bytes += self.chunks.last().map(String::len).unwrap_or_default();
-        // The in-memory window keeps the tail (TS `maxOutputBytes`).
         while self.retained_bytes > STREAM_MAX_BYTES && self.chunks.len() > 1 {
             let removed = self.chunks.remove(0);
             self.retained_bytes -= removed.len();
@@ -573,7 +482,6 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
         error_message: Some(message),
     };
     if !std::path::Path::new(run.cwd).exists() {
-        // TS local operations reject before spawning.
         return spawn_failure(format!(
             "Working directory does not exist: {}\nCannot execute bash commands.",
             run.cwd
@@ -591,9 +499,7 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Its own process group on POSIX, so a kill reaches every process the
-    // command started (TS `detached: true`); Windows tree kills go through
-    // `taskkill /T`.
+    // Its own process group on POSIX, so a kill reaches every process the command started; Windows tree kills go through `taskkill /T`.
     #[cfg(unix)]
     pa_core::platform::process::set_new_process_group(command.as_std_mut());
     let mut child = match command.spawn() {
@@ -602,8 +508,6 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    // Only this run kills its tree, and only before it reaps the child: a
-    // reaped pid can be reused. A failed tree kill still stops the shell.
     let kill_tree = |child: &mut tokio::process::Child| {
         let killed = child
             .id()
@@ -614,7 +518,6 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     };
     let abort = run.cancellation.cancelled();
     tokio::pin!(abort);
-    // Cancellation remains sticky even if another command starts before this task runs.
     let mut killed = run.cancellation.is_cancelled();
     if killed {
         kill_tree(&mut child);
@@ -626,10 +529,6 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
         spill: OutputSpill::new(),
         on_chunk: run.on_chunk,
     }));
-    // stdout and stderr merge into one stream (TS wires both pipes to the
-    // same `onData`); the shared accumulator keeps the arrival order.
-    // A read can end inside a multi-byte character; each pipe's decoder holds its leading
-    // bytes for the next read (TS `TextDecoder`, `stream: true`).
     let pump = |mut reader: Box<dyn AsyncRead + Unpin + Send>| {
         let stream = Arc::clone(&stream);
         async move {
@@ -660,11 +559,8 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
         }
     });
     let mut pumps_done = false;
-    // The run settles on the shell's exit, not on its pipes closing
-    // (abort_bash may kill it meanwhile; a cancelled run reports no exit code).
     let status = loop {
         tokio::select! {
-            // If both are ready, kill while the unreaped child still pins its PID.
             biased;
             () = &mut abort, if !killed => {
                 killed = true;
@@ -674,21 +570,16 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
             () = &mut pumps, if !pumps_done => pumps_done = true,
         }
     };
-    // Descendants still holding the pipes (a `cmd &`) get the grace, then the
-    // pipes close (TS `waitForChildProcess`).
     if !pumps_done {
         let _ = tokio::time::timeout(EXIT_STDIO_GRACE, &mut pumps).await;
     }
     drop(pumps);
-    // A signal death reports 128 + the signal number, like a shell's `$?` (TS
-    // `normalizedExitCode`); a cancelled run still reports none below.
+    // A signal death reports 128 + the signal number, like a shell's `$?`.
     let exit_code = status
         .ok()
         .and_then(|status| pa_core::platform::process::normalized_exit_code(&status))
         .map(i64::from);
     let cancelled = run.cancellation.is_cancelled();
-    // The pumps are dropped, so this is the last reference; a poisoned
-    // lock (a reader panicked) keeps whatever it collected.
     let mut stream = match Arc::try_unwrap(stream) {
         Ok(mutex) => mutex
             .into_inner()
@@ -700,8 +591,6 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     };
     let full_output = stream.chunks.join("");
     let (output, truncated) = truncate_tail(&full_output);
-    // A line-truncated run spills at settle even under the byte budget,
-    // so the truncation notice can always name a full-output file.
     if truncated {
         stream.spill.open(&stream.chunks);
     }
@@ -716,8 +605,6 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     }
 }
 
-/// Record one bash outcome as the durable `bashExecution` row (TS
-/// `recordBashResult`); it joins the model context unless excluded.
 fn record_bash_result(
     core: &Arc<std::sync::Mutex<crate::worker::SessionCore>>,
     command: &str,
@@ -748,20 +635,15 @@ fn record_bash_result(
     let _ = store.persist_entry("message", json!({ "message": row }));
 }
 
-/// Sanitize one output chunk (TS `strip-ansi` + `sanitizeBinaryOutput` +
-/// the `\r` strip in the executor's `onData`).
 fn sanitize_output(text: &str) -> String {
     let stripped = strip_ansi(text);
     let mut out = String::with_capacity(stripped.len());
     for character in stripped.chars() {
         let code = character as u32;
-        // Tab, newline, carriage return stay.
         if matches!(code, 0x09 | 0x0a | 0x0d) {
             out.push(character);
             continue;
         }
-        // Control characters and the format characters that break width
-        // rendering drop.
         if code <= 0x1f || (0xfff9..=0xfffb).contains(&code) {
             continue;
         }
@@ -770,8 +652,6 @@ fn sanitize_output(text: &str) -> String {
     out.replace('\r', "")
 }
 
-/// Strip ANSI escape sequences (CSI sequences and the simple two-byte
-/// escapes the `strip-ansi` package handles).
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -781,7 +661,6 @@ fn strip_ansi(text: &str) -> String {
             continue;
         }
         match chars.next() {
-            // CSI: parameters and intermediates run to the final byte (0x40-0x7e).
             Some('[') => {
                 for next in chars.by_ref() {
                     if ('\u{40}'..='\u{7e}').contains(&next) {
@@ -789,17 +668,13 @@ fn strip_ansi(text: &str) -> String {
                     }
                 }
             }
-            // A simple escape sequence: one following byte.
             Some(_) => {}
-            // A trailing escape with nothing after it drops.
             None => break,
         }
     }
     out
 }
 
-/// The output spill (TS `OutputSpill`): opened once the output outgrows
-/// the window; a degraded spill never advertises a path.
 struct OutputSpill {
     file: Option<std::fs::File>,
     path: Option<String>,
@@ -866,8 +741,6 @@ impl OutputSpill {
     }
 }
 
-/// Tail truncation (TS `truncateTail`): the last 2000 lines within 50KB
-/// win; an oversized last line keeps its tail, blank trailing lines permitting.
 fn truncate_tail(content: &str) -> (String, bool) {
     let total_bytes = content.len();
     let lines: Vec<&str> = content.split('\n').collect();
@@ -883,9 +756,6 @@ fn truncate_tail(content: &str) -> (String, bool) {
         }
         let line_bytes = line.len() + usize::from(!collected.is_empty());
         if output_bytes + line_bytes > DEFAULT_MAX_BYTES {
-            // The oversized-line rescue: trailing blanks must not defeat
-            // the rescue, so keep as many as the budget allows and unshift
-            // the line's own tail.
             if collected.iter().all(|collected| collected.is_empty()) {
                 let kept_blanks = collected.len().min(DEFAULT_MAX_BYTES.saturating_sub(1));
                 let budget = DEFAULT_MAX_BYTES.saturating_sub(kept_blanks);
@@ -906,7 +776,6 @@ fn truncate_tail(content: &str) -> (String, bool) {
     (collected.join("\n"), true)
 }
 
-/// The tail `maxBytes` of one string, on char boundaries (TS `truncateStringToBytesFromEnd`).
 fn truncate_string_to_bytes_from_end(text: &str, max_bytes: usize) -> String {
     let mut end = text.len().min(max_bytes);
     while end > 0 && !text.is_char_boundary(end) {
@@ -915,8 +784,6 @@ fn truncate_string_to_bytes_from_end(text: &str, max_bytes: usize) -> String {
     text[text.len() - end..].to_string()
 }
 
-/// Sequence and broadcast one `session_event` frame (the free-standing
-/// form of the worker's emitter the spawned bash task uses).
 pub(crate) fn emit_session_event_frame(
     core: &Arc<std::sync::Mutex<crate::worker::SessionCore>>,
     events: &Arc<crate::worker::EventPump>,
@@ -1021,7 +888,6 @@ mod tests {
         assert_eq!(rows[0]["exitCode"], json!(0));
         assert!(rows[0].get("excludeFromContext").is_none());
 
-        // Failures carry the exit status and the merged stderr.
         let response = worker
             .dispatch(
                 "execute_bash_and_wait",
@@ -1046,14 +912,11 @@ mod tests {
         );
     }
 
-    /// Multi-byte characters that straddle a pipe read decode intact: a per-read decode replaced
-    /// both halves with U+FFFD in the stream and the row the model reads.
     #[cfg(unix)]
     #[tokio::test]
     async fn characters_split_across_reads_decode_intact() {
         let cwd = tempfile::tempdir().expect("tempdir");
         let worker = created_worker(cwd.path()).await;
-        // 1,500 seven-byte lines cross an 8 KiB read without reaching either output cap.
         let response = worker
             .dispatch(
                 "execute_bash_and_wait",
@@ -1069,8 +932,6 @@ mod tests {
         assert_eq!(output, "\u{20ac}\u{20ac}\n".repeat(1500));
     }
 
-    /// A command whose shell dies by a signal reports 128 + the signal number, like a shell's
-    /// `$?` (TS `normalizedExitCode`): with no exit code the model would read it as a success.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_signal_death_reports_128_plus_the_signal() {
@@ -1252,7 +1113,6 @@ mod tests {
         );
     }
 
-    /// The next `session_event` of `event_type` (bounded: a missing event fails the test).
     #[cfg(unix)]
     async fn next_session_event(
         events: &mut tokio::sync::broadcast::Receiver<Arc<crate::worker::OutboundFrame>>,
@@ -1275,11 +1135,8 @@ mod tests {
             .unwrap_or_else(|_| panic!("no {event_type} event arrived"))
     }
 
-    /// The child a running user bash command forked (the shell runs `sh`, which execs `sleep`).
-    /// The child holds a FIFO's write end, so the FIFO reader's EOF is the child's death.
     #[cfg(unix)]
     struct ForkedChild {
-        /// Killed on drop until [`Self::assert_killed`] saw the death: a failing run leaks nothing.
         pid: Option<i32>,
         gone: Option<tokio::task::JoinHandle<()>>,
     }
@@ -1313,7 +1170,6 @@ mod tests {
                 .and_then(|chunk| chunk.trim().strip_prefix("ready "))
                 .and_then(|pid| pid.parse().ok());
             assert!(pid.is_some(), "the child reports its pid: {ready}");
-            // The child opened its end before `ready`, so this open returns at once.
             let mut reader = std::fs::File::open(&fifo).expect("open the fifo");
             let gone = tokio::task::spawn_blocking(move || {
                 std::io::copy(&mut reader, &mut std::io::sink()).expect("drain the fifo");
@@ -1346,8 +1202,6 @@ mod tests {
         }
     }
 
-    /// `abort_bash` kills every process the command started, not just the shell: a surviving
-    /// child would keep running and hold the output pipes open.
     #[cfg(unix)]
     #[tokio::test]
     async fn abort_bash_kills_the_commands_child_processes() {
@@ -1371,8 +1225,6 @@ mod tests {
         );
     }
 
-    /// The graceful stop's abort reaches the command's children too: the worker's exit never
-    /// leaves the user's processes running.
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_kills_the_running_commands_child_processes() {
@@ -1389,8 +1241,6 @@ mod tests {
         child.assert_killed().await;
     }
 
-    /// A command that backgrounds a process settles when its shell exits: the background process
-    /// holding the inherited output pipes does not hold the run open (TS `waitForChildProcess`).
     #[cfg(unix)]
     #[tokio::test]
     async fn a_backgrounded_process_does_not_hold_the_run_open() {
@@ -1407,7 +1257,6 @@ mod tests {
             ),
         )
         .await;
-        // The background process outlives the run (TS leaves it running too).
         if let Some(pid) = std::fs::read_to_string(cwd.path().join("background.pid"))
             .ok()
             .and_then(|pid| pid.trim().parse().ok())
@@ -1506,7 +1355,6 @@ mod tests {
         assert!(!truncated);
         assert_eq!(content, "one\ntwo\nthree\n");
 
-        // A long output keeps only its tail (the TS window).
         let big = "x".repeat(DEFAULT_MAX_BYTES + 10_000);
         let (kept, truncated) = truncate_tail(&big);
         assert!(truncated);
@@ -1514,9 +1362,6 @@ mod tests {
         assert!(big.ends_with(&kept), "the tail wins");
     }
 
-    /// Readiness wait for a racing thread's entered signal: the signal is
-    /// what the caller proceeds on — the deadline only bounds failure, it can
-    /// never make an assertion pass.
     fn wait_for(signal: &AtomicBool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !signal.load(Ordering::SeqCst) {
@@ -1534,23 +1379,15 @@ mod tests {
         let cwd = tempfile::tempdir().expect("tempdir");
         let worker = created_worker(cwd.path()).await;
 
-        // Gate shut: the admission's own re-check rejects, nothing claims.
         worker.core.lock().unwrap().shutdown_requested = true;
         assert!(worker.admit_streamed_bash().is_err());
         assert!(!worker.user_bash.is_running());
 
-        // A gate that closes while a claim waits on the admission lock: the
-        // gate check and the claim are one critical section, so the claim
-        // cannot slip past the close (a claim the close's abort missed would
-        // leave the child running past the exit).
         {
             let mut core = worker.core.lock().unwrap();
             core.shutdown_requested = false;
         }
         let mut gate = worker.core.lock().unwrap();
-        // Readiness is the racing admission's own signal, not a fixed sleep:
-        // once the thread is inside its call, the held gate pins it to enter
-        // the critical section only after the close.
         let entered = Arc::new(AtomicBool::new(false));
         let racing = std::thread::spawn({
             let worker = Arc::clone(&worker);
@@ -1577,23 +1414,15 @@ mod tests {
         let cwd = tempfile::tempdir().expect("tempdir");
         let worker = created_worker(cwd.path()).await;
 
-        // Gate shut: the admission's own re-check rejects, nothing registers.
         worker.core.lock().unwrap().shutdown_requested = true;
         assert!(worker.admit_awaited_bash().is_err());
         assert!(!worker.user_bash.is_running());
 
-        // A gate that closes while an admission waits on the admission
-        // lock: the gate check and the registration are one critical
-        // section, so the admission cannot slip past the close (a
-        // registration the close's abort missed would leave the child
-        // running past the exit).
         {
             let mut core = worker.core.lock().unwrap();
             core.shutdown_requested = false;
         }
         let mut gate = worker.core.lock().unwrap();
-        // Readiness is the racing admission's own signal, not a fixed sleep
-        // (same as the streamed claim's gate test).
         let entered = Arc::new(AtomicBool::new(false));
         let racing = std::thread::spawn({
             let worker = Arc::clone(&worker);
@@ -1625,16 +1454,12 @@ mod tests {
             let worker = Arc::clone(&worker);
             async move { worker.user_bash.abort_and_settle().await }
         });
-        // The close's abort cancels the admitted run's token: the token's
-        // own cancellation is the observable signal, and the bound only
-        // bounds failure.
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
             awaited.cancellation.cancelled(),
         )
         .await
         .expect("the abort never reached the admitted token");
-        // The settle still waits: the run counts until it settles.
         assert!(!settle.is_finished());
         drop(awaited);
         tokio::time::timeout(std::time::Duration::from_secs(2), settle)

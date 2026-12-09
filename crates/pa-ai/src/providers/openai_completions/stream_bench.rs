@@ -88,7 +88,6 @@ fn stream_event_snapshots() {
     }
 }
 
-/// Feed each `reasoning_details` array as one delta and return the stream-end state.
 fn stream_reasoning_details(deltas: &[Value]) -> StreamingState {
     let model: Model = serde_json::from_value(json!({
         "id": "parity", "name": "parity", "api": "openai-completions",
@@ -141,8 +140,6 @@ fn reasoning_details_merge_by_index() {
     );
 }
 
-/// Gemini streams its reasoning text and its encrypted reasoning both at index 0. Merging them
-/// into one record changes the replayed assistant message, so every next call branches.
 #[test]
 fn text_and_encrypted_details_at_the_same_index_stay_separate_records() {
     let encrypted = json!({"type":"reasoning.encrypted","data":"enc","id":"call-1","format":"google-gemini-v1","index":0});
@@ -178,7 +175,6 @@ fn text_fragments_with_the_same_type_and_index_concatenate() {
     );
 }
 
-/// GPT and `DeepSeek` send one detail per index; their records are unchanged by the type key.
 #[test]
 fn one_detail_per_index_keeps_one_record_per_index() {
     let state = stream_reasoning_details(&[

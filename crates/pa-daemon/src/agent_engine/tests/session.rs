@@ -56,8 +56,6 @@ async fn get_commands_enumerates_skills_before_the_first_prompt() {
         .iter()
         .filter(|command| command.get("source").and_then(Value::as_str) == Some("skill"))
         .collect();
-    // The checkout's bundled skills enumerate too, so the assertion is
-    // on the test's own skill, not the count.
     let command = skill_commands
         .iter()
         .find(|command| command.get("name").and_then(Value::as_str) == Some("skill:demo-skill"))
@@ -73,7 +71,6 @@ async fn get_commands_enumerates_skills_before_the_first_prompt() {
             .and_then(Value::as_str),
         Some("user")
     );
-    // Every skill command carries the `skill:` name form and source info.
     for command in &skill_commands {
         assert!(command
             .get("name")
@@ -212,7 +209,6 @@ async fn replacement_teardown_retires_the_session_and_the_funnel_adopts_the_bran
     };
     assert!(engine.session.lock().await.is_some());
 
-    // Retire: the built session drops with its mirrored goal handles.
     engine.retire_session_runtime().await;
     assert!(engine.session.lock().await.is_none());
     assert!(engine.built_handles().is_none());
@@ -244,7 +240,6 @@ async fn replacement_teardown_retires_the_session_and_the_funnel_adopts_the_bran
         .expect("pending branch lock")
         .is_some());
 
-    // The async funnel's build adopts the parked branch.
     let model = engine.resolve_model().expect("model");
     engine
         .ensure_core_session_async(&model)
@@ -280,8 +275,6 @@ async fn replacement_teardown_retires_the_session_and_the_funnel_adopts_the_bran
     drop(texts);
     drop(state);
     drop(session);
-    // The engine owns a private runtime; dropping it from an async
-    // context panics — the teardown rides a blocking thread.
     tokio::task::spawn_blocking(move || drop(engine))
         .await
         .expect("engine drop join");
@@ -321,8 +314,6 @@ async fn live_branch_rebuild_reloads_the_goal_state_from_the_moved_branch() {
                 .block_on(async { handles.session.lock().await })
                 .get_all_entries()
                 .to_vec();
-            // The moved branch is the post-header path (the worker's
-            // store form carries no header row).
             entries
                 .iter()
                 .filter(|entry| !matches!(entry, pa_types::session::FileEntry::Header { .. }))
@@ -333,7 +324,6 @@ async fn live_branch_rebuild_reloads_the_goal_state_from_the_moved_branch() {
         .expect("branch capture join")
     };
 
-    // A pre-goal branch: no `thread_goal_state` entry anywhere.
     let mut store = crate::session_store::SessionFile::create("/tmp", None, 0);
     store.append_message(&json!({
         "role": "user",
@@ -471,7 +461,6 @@ fn run_skill_prompt_body(
     (engine, events)
 }
 
-/// The single-prompt form of [`run_skill_prompt_body`].
 fn run_skill_prompt(prompt: &str) -> Vec<EngineEvent> {
     run_skill_prompt_body("Run the demo protocol.", prompt, &[]).1
 }

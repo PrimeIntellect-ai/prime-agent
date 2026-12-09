@@ -1,4 +1,3 @@
-//! Prompt-image parsing tests.
 use super::*;
 use serde_json::json;
 
@@ -43,7 +42,6 @@ fn test_worker() -> Arc<Worker> {
     Arc::new(Worker::new(config, None))
 }
 
-/// The attachments ride the queue item into the engine as multimodal user content.
 #[tokio::test]
 async fn prompt_with_images_queues_the_images_with_the_message() {
     let worker = test_worker();
@@ -54,7 +52,6 @@ async fn prompt_with_images_queues_the_images_with_the_message() {
         )
         .await;
     assert!(created.success, "create failed: {created:?}");
-    // Busy session: the prompt lands on the follow-up lane.
     worker.core.lock().unwrap().busy = true;
     let response = worker
         .dispatch(
@@ -84,8 +81,6 @@ async fn prompt_with_images_queues_the_images_with_the_message() {
         }],
         "the attachment rides the queue item"
     );
-    // A prompt with neither text nor images stays rejected (this port's
-    // guard; the TS worker has no empty check).
     let rejected = worker.dispatch("prompt", &json!({ "message": "" })).await;
     assert!(!rejected.success);
     assert_eq!(rejected.error.as_deref(), Some("Prompt cannot be empty"));

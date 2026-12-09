@@ -1,7 +1,3 @@
-//! Round-trip and cross-check tests for the update-flow artifact schemas: the golden roster
-//! example,
-//! the intent/status/marker artifacts, and the watchdog/transition tables.
-
 use pa_types::daemon::update_flow::{
     prepared_marker_expiry, update_transition_allowed, PreparedMarkerExpiry, UpdateId,
     UpdateIntent, UpdatePreparedMarker, UpdateProcessIdentity, UpdateRoster, UpdateState,
@@ -9,8 +5,6 @@ use pa_types::daemon::update_flow::{
 };
 use pa_types::JsonMap;
 
-/// Lossless round-trip contract (crate-wide): parse, serialize, re-parse,
-/// require equality with the original JSON value.
 fn rt<T: serde::de::DeserializeOwned + serde::Serialize>(json: &str) {
     let original: serde_json::Value = serde_json::from_str(json).unwrap();
     let parsed: T = serde_json::from_str(json).expect("deserialize");
@@ -19,8 +13,6 @@ fn rt<T: serde::de::DeserializeOwned + serde::Serialize>(json: &str) {
     assert_eq!(original, reparsed, "round trip changed the value: {out}");
 }
 
-/// The spec §8 example roster, verbatim (JSONC comments removed, `parent_session_id: null` written
-/// absent - the same value in the schema). Any schema change must keep it round-tripping.
 const SPEC_ROSTER: &str = r#"{
     "format_version": 1,
     "update_id": "018f-uuidv7",
@@ -95,7 +87,6 @@ fn full_artifact_set_roundtrips() {
     rt::<UpdatePreparedMarker>(
         r#"{"update_id":"018f","expires_at":"2026-10-01T12:00:45.000Z","supervisor":{"pid":4242,"process_start_id":"4242/170000","generation":"gen-7"}}"#,
     );
-    // Unknown fields survive and absent collections stay absent.
     rt::<UpdateIntent>(r#"{"update_id":"u","pid":9,"heartbeat_at":"t","note":"kept"}"#);
     rt::<UpdateStatus>(
         r#"{"version":1,"updateId":"u2","socketPath":"/s","state":"complete","epoch":7,"predecessor":{"pid":1},"successor":{"pid":2,"supervisorGeneration":"g"},"counts":{"total":3,"restored":2,"resumed":1,"failed":1},"failures":[{"sessionFile":"/sessions/a.jsonl","message":"worker refused"}],"message":"updated","startedAt":"a","updatedAt":"b","unknownField":true}"#,
@@ -109,21 +100,19 @@ fn full_artifact_set_roundtrips() {
     );
 }
 
-/// Every watchdog outcome (spec §9) must name a transition the coordinator
-/// table (spec §4) allows from the state it guards.
 #[test]
 fn watchdog_outcomes_are_legal_transitions() {
     let legal = [
-        (UpdateState::Downloading, UpdateState::Aborted), // download/validate failed
-        (UpdateState::Staged, UpdateState::Aborted),      // prepare RPC timeout
-        (UpdateState::Preparing, UpdateState::Aborted),   // T_prepare exceeded
-        (UpdateState::Prepared, UpdateState::Aborted),    // marker expired
-        (UpdateState::Stopping, UpdateState::Aborted),    // worker stop budget exceeded
-        (UpdateState::Stopped, UpdateState::Rollback),    // predecessor never exited
-        (UpdateState::Activating, UpdateState::Rollback), // swap/probe budget
-        (UpdateState::Booting, UpdateState::Rollback),    // T_boot exceeded
-        (UpdateState::Rollback, UpdateState::Failed),     // rollback boot failed
-        (UpdateState::Restoring, UpdateState::Complete),  // restore pass finished
+        (UpdateState::Downloading, UpdateState::Aborted),
+        (UpdateState::Staged, UpdateState::Aborted),
+        (UpdateState::Preparing, UpdateState::Aborted),
+        (UpdateState::Prepared, UpdateState::Aborted),
+        (UpdateState::Stopping, UpdateState::Aborted),
+        (UpdateState::Stopped, UpdateState::Rollback),
+        (UpdateState::Activating, UpdateState::Rollback),
+        (UpdateState::Booting, UpdateState::Rollback),
+        (UpdateState::Rollback, UpdateState::Failed),
+        (UpdateState::Restoring, UpdateState::Complete),
     ];
     for (from, to) in legal {
         assert!(
@@ -133,12 +122,9 @@ fn watchdog_outcomes_are_legal_transitions() {
     }
 }
 
-/// The marker timestamp written with the budgeted window must expire
-/// exactly when the watchdog says so (spec §5, §7, §9).
 #[test]
 fn prepared_expiry_window_and_marker_verdict_agree() {
     let budget = UpdateTimeoutBudget::default();
-    // A marker written at 12:00:00 with the default 45 s window.
     let marker = UpdatePreparedMarker {
         update_id: UpdateId::from(String::from("018f")),
         expires_at: String::from("2026-10-01T12:00:45.000Z"),
@@ -157,12 +143,9 @@ fn prepared_expiry_window_and_marker_verdict_agree() {
         prepared_marker_expiry(&marker.expires_at, "2026-10-01T12:00:45.000Z"),
         PreparedMarkerExpiry::Expired
     );
-    // The default window really is 45 s (spec §9).
     assert_eq!(budget.prepared_expiry_ms, 45_000);
 }
 
-/// The status file keeps the TS schema shape: the version constant and the counts field names match
-/// the TS writer's, so differential tests compare artifacts directly.
 #[test]
 fn status_schema_is_ts_shaped() {
     assert_eq!(UPDATE_STATUS_FORMAT_VERSION, 1);
@@ -191,7 +174,6 @@ fn status_schema_is_ts_shaped() {
     assert_eq!(status.socket_path, "/s");
     assert_eq!(status.state, UpdateState::Complete);
     let encoded = serde_json::to_value(&status).unwrap();
-    // camelCase, TS-shaped.
     assert!(encoded.get("socketPath").is_some());
     assert!(encoded.get("updatedAt").is_some());
     assert!(encoded.get("epoch").is_some());

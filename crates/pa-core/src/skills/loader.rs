@@ -1,5 +1,3 @@
-//! Skill loading from all configured locations.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -8,13 +6,9 @@ use super::discovery::{load_skill_from_file, load_skills_from_dir};
 use super::Skill;
 
 pub struct LoadSkillsOptions {
-    /// Working directory for project-local skills.
     pub cwd: PathBuf,
-    /// Agent config directory for global skills.
     pub agent_dir: PathBuf,
-    /// Explicit skill paths (files or directories).
     pub skill_paths: Vec<String>,
-    /// Include default skills directories.
     pub include_defaults: bool,
 }
 
@@ -23,7 +17,6 @@ pub struct LoadSkillsResult {
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
 
-/// Agent-side config dir name.
 pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
 fn normalize_path(input: &str) -> PathBuf {
@@ -53,7 +46,6 @@ fn resolve_skill_path(path: &str, cwd: &Path) -> PathBuf {
     }
 }
 
-/// canonicalizePath: realpath on success, the input path otherwise.
 #[must_use]
 pub fn canonicalize_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -65,12 +57,8 @@ fn is_under_path(target: &Path, root: &Path) -> bool {
     target == root || target.starts_with(&root)
 }
 
-/// Load skills from all configured locations.
 #[must_use]
 pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
-    // TS keeps a JS `Map` (insertion-ordered): skills list in load order (first-wins collisions),
-    // so the prompt inventory and the `skill:` command enumeration are deterministic. The vector
-    // preserves that order; the name index answers the collision lookup.
     let mut skills: Vec<Skill> = Vec::new();
     let mut name_winner: HashMap<String, PathBuf> = HashMap::new();
     let mut real_path_set: HashSet<PathBuf> = HashSet::new();
@@ -270,7 +258,6 @@ mod tests {
         let names: Vec<&str> = result.skills.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"alpha"));
         assert!(names.contains(&"beta"));
-        // The user-scope skill wins; the project copy reports a collision.
         let beta = result.skills.iter().find(|s| s.name == "beta").unwrap();
         assert_eq!(beta.source_info.scope, SourceScope::User);
         assert!(result
@@ -281,15 +268,11 @@ mod tests {
 
     #[test]
     fn skills_list_in_load_order_ts_map_semantics() {
-        // TS `Map` insertion order: user dir first, then project, then the
-        // explicit paths in order — the loser of a collision never appears.
         let tmp = tempfile::tempdir().unwrap();
         let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
         fs::create_dir_all(agent_dir.join("skills")).unwrap();
         fs::create_dir_all(project.join(".prime").join("agent").join("skills")).unwrap();
-        // One skill per source: the cross-source order is the contract
-        // (intra-directory order is readdir order on both sides).
         write_skill(&agent_dir.join("skills"), "zeta", "user zeta");
         write_skill(
             &project.join(".prime").join("agent").join("skills"),
@@ -328,7 +311,6 @@ mod tests {
             skill_paths: vec![lone.display().to_string(), "/missing/skill".to_string()],
             include_defaults: false,
         });
-        // lone.md: name falls back to the parent directory name.
         assert!(result.skills.iter().any(|s| s.name == "project"));
         assert!(result.diagnostics.iter().any(
             |d| matches!(d, ResourceDiagnostic::Warning { message, path }

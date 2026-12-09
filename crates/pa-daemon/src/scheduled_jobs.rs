@@ -1,8 +1,3 @@
-//! The scheduling surface: the worker arms for the cron/heartbeat catalog,
-//! the per-session artifact store, and the scheduler that fires due jobs
-//! into the session queue. Deviation: TS `promptHeartbeat` steers a running
-//! turn mid-stream; this port's lanes deliver at the next turn boundary.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -23,11 +18,8 @@ use pa_core::cron::{
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::{admit_inbox_notice_locked_with_route, Lane, QueuedItem, SessionCore, Worker};
 
-/// How long a fire waits for its turn to settle before answering the scheduler with a skip (a stuck
-/// turn must not pin the dispatch lane forever).
 const FIRE_SETTLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 
-/// The session-artifact directory for one session file: `<sessions>/../session-artifacts/<id>`.
 pub(crate) fn session_artifact_dir(session_file: &Path, session_id: &str) -> Option<PathBuf> {
     session_file
         .parent()?
@@ -46,13 +38,11 @@ struct InboxSeam {
     agent_dir: PathBuf,
 }
 
-/// The scheduler hooks: how a claimed job reaches this session.
 pub(crate) struct QueueHooks {
     core: Arc<Mutex<SessionCore>>,
     work_notify: Arc<crate::worker::WorkNotify>,
     user_bash: Arc<crate::user_bash::UserBash>,
     store: Arc<AgentCronJobStore>,
-    /// The worker recovery journal (the fire checkpoint's busy evidence).
     recovery: Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,
     /// The client event stream (an inbox-routed fire's queue strip refresh).
     events: Arc<crate::worker::EventPump>,
@@ -62,7 +52,6 @@ pub(crate) struct QueueHooks {
 }
 
 impl QueueHooks {
-    /// The session's activity snapshot: busy flags off the core plus the bash slot.
     fn activity(&self) -> HeartbeatSessionActivity {
         let core = self
             .core
@@ -71,8 +60,6 @@ impl QueueHooks {
         HeartbeatSessionActivity {
             is_streaming: core.busy,
             is_compacting: core.compacting,
-            // The abort flag the retry lane reads: the closest live signal
-            // for an in-flight retry.
             is_retrying: core.retry_abort_requested,
             is_bash_running: self.user_bash.is_running(),
             has_pending_session_work: !core.pending_next_turn.is_empty(),
@@ -82,8 +69,6 @@ impl QueueHooks {
 }
 
 impl QueueHooks {
-    /// A persisted job may only fire at a session that still exists — file
-    /// present, still the job's session, still `active`.
     fn persisted_target_gone(job: &AgentCronJob) -> bool {
         if job.session_file.is_empty() {
             return true;
@@ -94,8 +79,6 @@ impl QueueHooks {
         }
     }
 
-    /// The failed-runnable cancel: the store cancels the dead session's whole
-    /// job set by file, so the artifact never re-fires.
     fn cancel_jobs_for_dead_target(&self, job: &AgentCronJob) -> anyhow::Result<()> {
         self.store.cancel_jobs_for_session(
             &CancelJobsFilter {
@@ -239,7 +222,6 @@ impl AgentCronSchedulerHooks for QueueHooks {
         let (done_tx, done_rx) = oneshot::channel();
         let heartbeat = is_heartbeat_cron_job(job);
         let queue_key = heartbeat.then(|| format!("heartbeat:{}", job.id));
-        // A heartbeat rides its delivery-mode lane; a plain cron job queues on the follow-up lane.
         let rides_steering =
             heartbeat && !matches!(job.delivery_mode, Some(DeliveryMode::FollowUp));
         {
@@ -326,10 +308,6 @@ impl AgentCronSchedulerHooks for QueueHooks {
         )
         .await
         {
-            // The typed settle classifies the fire (never the error text): a
-            // settled or failed turn counts as a run (the failure backoff
-            // stretches the next fire; deviation: TS re-fires per schedule);
-            // an aborted turn is a clean run; a withdrawn fire skips, no backoff.
             Ok(Ok(settle)) => match settle {
                 crate::worker::TurnSettle::Completed | crate::worker::TurnSettle::Aborted => {
                     Ok(None)
@@ -337,17 +315,12 @@ impl AgentCronSchedulerHooks for QueueHooks {
                 crate::worker::TurnSettle::Withdrawn(_) => Ok(Some("skipped")),
                 crate::worker::TurnSettle::Failed(error) => Err(anyhow::anyhow!(error)),
             },
-            // The queued item was consumed without a settle handshake (its waiter dropped):
-            // the fire ran as far as the queue could deliver it.
             Ok(Err(_)) => Ok(None),
-            // The settle window expired: the fire did not run.
             Err(_) => Ok(Some("skipped")),
         }
     }
 }
 
-/// The worker's schedule catalog: the shared artifact store plus the scheduler (started when the
-/// first session binds).
 pub(crate) struct ScheduledJobs {
     store: Arc<AgentCronJobStore>,
     hooks: Arc<QueueHooks>,
@@ -409,8 +382,6 @@ impl ScheduledJobs {
         });
     }
 
-    /// Bind the live session (TS `rebindCronJobsToState`): register the session's artifact
-    /// partition, move its stored jobs onto the live ids, and start (or wake) the scheduler.
     pub(crate) async fn bind_session(
         &self,
         binding: SessionBinding,
@@ -438,7 +409,6 @@ impl ScheduledJobs {
         Ok(())
     }
 
-    /// Re-arm the timer after a catalog mutation (TS `cronScheduler.wake`).
     pub(crate) async fn wake(&self) {
         let guard = self.scheduler.lock().await;
         if let Some(scheduler) = guard.as_ref() {
@@ -446,8 +416,6 @@ impl ScheduledJobs {
         }
     }
 
-    /// The kernel rlm heartbeat mutation hook (after every create/update/delete):
-    /// without the wake, a heartbeat created after the bind never fires.
     pub(crate) fn mutation_hook(
         self: &std::sync::Arc<Self>,
     ) -> pa_core::session_engine::host_requests::RlmHeartbeatMutationHook {
@@ -463,7 +431,6 @@ impl ScheduledJobs {
         })
     }
 
-    /// Drop the queued fire of a heartbeat job from the session's queue.
     pub(crate) fn remove_queued_heartbeat_follow_up(&self, job: &AgentCronJob) {
         if !is_heartbeat_cron_job(job) {
             return;
@@ -524,8 +491,6 @@ impl ScheduledJobs {
     }
 }
 
-/// The bind inputs of one live session plus the session's artifact partition:
-/// `None` for in-memory sessions.
 pub(crate) fn live_binding(core: &SessionCore) -> Option<(SessionBinding, Option<PathBuf>)> {
     let store = core.store.as_ref()?;
     if store.path.as_os_str().is_empty() {
@@ -543,8 +508,6 @@ pub(crate) fn live_binding(core: &SessionCore) -> Option<(SessionBinding, Option
 }
 
 impl Worker {
-    /// Register the live session's artifact partition on the store (idempotent) so catalog reads
-    /// see this session's jobs.
     fn bind_store_artifact(&self, core: &SessionCore) {
         let Some(store) = core.store.as_ref() else {
             return;
@@ -559,9 +522,6 @@ impl Worker {
         }
     }
 
-    /// The killed close's cancel: the session's whole job set cancels by any of
-    /// its three identities — durably, so the session's own heartbeats can
-    /// never revive it.
     pub(crate) async fn cancel_session_scheduled_jobs(&self) -> anyhow::Result<()> {
         let (active_session_id, session_id, session_file) = {
             let core = self
@@ -595,8 +555,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Only a subagent's RLM heartbeat jobs cancel here (the plain cron jobs
-    /// survive the replacement); a top-level session cancels nothing.
     pub(crate) async fn cancel_session_rlm_heartbeats(&self) -> anyhow::Result<()> {
         let (is_subagent, active_session_id) = {
             let core = self
@@ -625,9 +583,6 @@ impl Worker {
         Ok(())
     }
 
-    /// The saved-session delete's cancel: cancel the deleted file's whole job
-    /// set by file (its partition derives from the file's stem); best-effort —
-    /// the deletion never fails on a store error.
     pub(crate) fn cancel_deleted_session_jobs(&self, session_file: &std::path::Path) {
         let Some(session_id) = session_file
             .file_stem()
@@ -661,10 +616,7 @@ impl Worker {
     }
 }
 
-// The scheduling protocol arms live in scheduled_jobs::arms as the same
-// inherent impl Worker block.
 mod arms;
 
-// The inline unit battery lives in scheduled_jobs::tests.
 #[cfg(test)]
 mod tests;

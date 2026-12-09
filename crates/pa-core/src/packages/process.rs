@@ -1,16 +1,9 @@
-//! Child-process helpers for the package manager: an inherit-stdio runner for
-//! user-facing installs (`npm install`, `git clone`) and a capturing runner
-//! with a timeout for network probes (`npm view`, `git ls-remote`). Error
-//! strings are part of the CLI parity surface.
-
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Poll interval for the capture timeout loop.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Run a command with inherited stdio, failing on a non-zero exit.
 pub fn run_command(
     program: &str,
     args: &[&str],
@@ -34,7 +27,6 @@ pub fn run_command(
     anyhow::bail!("{program} {} failed with {exit_status}", args.join(" "));
 }
 
-/// Run a command capturing stdout/stderr, trimmed like the TS capture helper.
 pub fn run_command_capture(
     program: &str,
     args: &[&str],
@@ -106,7 +98,6 @@ pub fn run_command_capture(
     }
 }
 
-/// Node-style spawn failure text (`spawn npm ENOENT`).
 fn spawn_error(program: &str, error: &std::io::Error) -> String {
     if error.kind() == std::io::ErrorKind::NotFound {
         return format!("spawn {program} ENOENT");

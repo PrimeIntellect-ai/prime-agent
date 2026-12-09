@@ -1,16 +1,3 @@
-//! The update flow's client-side support (spec §4 coordinator `Planning`
-//! through `Staged`): release-manifest fetch, semver/channel policy, the
-//! managed install-root layout, and candidate staging. The coordinator
-//! driver lives in pa-cli; everything here is the mechanism it drives, kept
-//! daemon-free so pa-core stays the shared client/service layer. The
-//! `installer` module is the other update body: the installer-takeover
-//! funnel `prime-agent update` and the TUI's `/update` run — the update
-//! channel's installer (never a GitHub raw or workflow URL) owns the whole
-//! move, exec'd through the trusted absolute `/bin/sh` (never a
-//! `PATH`-resolved interpreter), kept beside the staged flow the
-//! `package update` self target still serves. The `homebrew` detector
-//! lets CLI and TUI refuse package-manager installs before that funnel.
-
 pub mod download;
 pub mod homebrew;
 pub mod install;
@@ -18,15 +5,6 @@ pub mod installer;
 pub mod release;
 pub mod version;
 
-/// Whether an update/installer URL is safe to fetch: `https`, or plain
-/// `http` to a LOOPBACK host (the test servers and a local mirror). The
-/// manifest the updater trusts carries the archive digests, so a plaintext
-/// manifest is a full compromise - the digest check cannot help when the
-/// document that names the digest arrived over the same channel.
-///
-/// The URL is read with the parser the HTTP client uses, so the checked host
-/// is the host the request reaches (`http://example.com\@localhost/` is
-/// `example.com`).
 #[must_use]
 pub fn is_secure_update_url(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
@@ -44,13 +22,9 @@ pub fn is_secure_update_url(url: &str) -> bool {
     }
 }
 
-/// The refusal a caller raises for a URL that is not secure.
 pub const INSECURE_UPDATE_URL_MESSAGE: &str =
     "refusing to fetch an update over an insecure URL: https is required (plain http only to loopback)";
 
-/// The HTTP client for every update fetch: each redirect hop must pass
-/// [`is_secure_update_url`] too, so an https URL cannot hand the fetch to a
-/// plaintext one; the hop limit stays reqwest's default of ten.
 fn update_client() -> reqwest::Client {
     pa_ai::utils::tls::http_client_builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -78,11 +52,9 @@ mod tests {
         assert!(is_secure_update_url(
             "https://app.primeintellect.ai/prime-agent/install.sh"
         ));
-        // A local mirror and the tests' own servers stay usable.
         assert!(is_secure_update_url("http://127.0.0.1:8080/latest.json"));
         assert!(is_secure_update_url("http://localhost:9/install.sh"));
         assert!(is_secure_update_url("http://[::1]:8080/beta.json"));
-        // A remote plaintext URL is refused in any spelling.
         assert!(!is_secure_update_url(
             "http://pub.example.r2.dev/latest.json"
         ));
@@ -91,7 +63,6 @@ mod tests {
         assert!(!is_secure_update_url("ftp://example.com/x"));
         assert!(!is_secure_update_url("file:///tmp/install.sh"));
         assert!(!is_secure_update_url("http://127.0.0.1.evil.com/x"));
-        // The client's parser reads `\` as `/`: the host here is example.com.
         assert!(!is_secure_update_url(
             "http://example.com\\@localhost/install.sh"
         ));

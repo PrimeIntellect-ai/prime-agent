@@ -1,19 +1,13 @@
-//! Continual harness state: entries, refinement events, persistence,
-//! merge, history, and prompt rendering.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Refinement entry kinds (the continual harness component set).
 pub const REFINEMENT_KINDS: [&str; 5] = ["prompt", "memory", "skill", "subagent", "factory"];
 
-/// Directory name under the agent dir (or session artifact dir).
 pub const HARNESS_STATE_DIR_NAME: &str = "harness";
 pub const REFINEMENT_HISTORY_FILE_NAME: &str = "refinement_history.jsonl";
 
-/// Default overview limits (TS `DEFAULT_OVERVIEW_*` constants).
 pub const DEFAULT_OVERVIEW_ENTRY_LIMIT: usize = 3;
 pub const DEFAULT_OVERVIEW_REFINEMENT_LIMIT: usize = 10;
 pub const DEFAULT_OVERVIEW_CONTENT_LIMIT: usize = 140;
@@ -43,9 +37,6 @@ pub enum HarnessScope {
     Global,
 }
 
-/// One editable continual harness entry. The TS schema keeps
-/// `created_at`/`updated_at` snake-cased (the rest of the fields are
-/// single words).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessEntry {
@@ -76,7 +67,6 @@ pub struct HarnessRefinementEvent {
     pub changes: Vec<String>,
     pub evidence: String,
     pub outcome: String,
-    /// The TS event schema keeps the snake-cased `created_at`.
     #[serde(rename = "created_at")]
     pub created_at: String,
 }
@@ -84,9 +74,6 @@ pub struct HarnessRefinementEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HarnessState {
     pub schema: u64,
-    /// Entries keyed by kind, then id. Ordered (`BTreeMap`): the state
-    /// serializes to the on-disk harness JSON, and unordered iteration
-    /// would write random key order (and churn the file between runs).
     pub entries: BTreeMap<RefinementKind, BTreeMap<String, HarnessEntry>>,
     pub refinements: Vec<HarnessRefinementEvent>,
 }
@@ -174,12 +161,6 @@ pub const FACTORY_SETTINGS_FILE_NAME: &str = "settings.json";
 /// both sides of the gate.
 pub const FACTORY_DISABLED_MESSAGE: &str = "the factory is disabled; run /factory on to enable it";
 
-/// The `factory.enabled` opt-in setting (default off), read leniently from
-/// the agent dir's settings.json exactly like the kernel-side
-/// `rlm.factory.factory_enabled()`: a missing file or key, a wrong-typed
-/// value, or a corrupt document all read as the fail-closed disabled
-/// default, so an unreadable setting refuses the factory instead of
-/// silently enabling it.
 #[must_use]
 pub fn factory_enabled(agent_dir: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(agent_dir.join(FACTORY_SETTINGS_FILE_NAME)) else {
@@ -250,8 +231,6 @@ pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> Harn
     state
 }
 
-/// Merge global + local states: local ids conflict-prefixed with their scope.
-///
 /// # Panics
 ///
 /// The `get_mut(kind).unwrap()` cannot panic: the empty state pre-populates every kind map.
@@ -300,8 +279,6 @@ pub fn merge_harness_states(
     merged
 }
 
-/// Atomically save harness state (0o600 for new files).
-///
 /// # Errors
 ///
 /// Error when the directory cannot be created, serialization fails, or the atomic write fails.
@@ -322,9 +299,6 @@ pub fn save_harness_state(
     Ok(state_path)
 }
 
-/// Locked read-modify-write of the harness state file: both writer sides
-/// (the kernel and refine) take `{file}.lock` around the reload and the save.
-///
 /// # Errors
 ///
 /// Error when the directory cannot be created, the state lock cannot be acquired, or the atomic write fails.
@@ -336,7 +310,6 @@ pub fn update_harness_state<R>(
     try_update_harness_state(harness_state_dir, scope, |state| Ok(update(state)))
 }
 
-/// A rejected update must exit before saving, including an apply-time setting gate.
 pub(crate) fn try_update_harness_state<R>(
     harness_state_dir: &Path,
     scope: HarnessScope,
@@ -364,7 +337,6 @@ pub fn get_refinement_history_path(harness_state_dir: &Path) -> PathBuf {
     harness_state_dir.join(REFINEMENT_HISTORY_FILE_NAME)
 }
 
-/// One refinement outcome (applied-edit record), persisted for rollback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefinementResult {
@@ -380,9 +352,6 @@ pub struct RefinementResult {
     pub scope: Option<HarnessScope>,
 }
 
-/// One applied (or failed) edit with before/after snapshots: the TS
-/// `AppliedRefinementEdit extends RefinementEdit` shape — the planned
-/// edit's own fields ride along with the snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppliedRefinementEdit {
@@ -413,9 +382,6 @@ pub struct AppliedRefinementEdit {
 }
 
 impl AppliedRefinementEdit {
-    /// Start one applied-edit row from a planned edit (the TS wire shape
-    /// carries the plan's own fields); the applying branch fills the
-    /// action/kind/id resolution and the outcome fields.
     fn planned(
         edit: &planner::RefinementEdit,
         action: RefinementAction,
@@ -462,8 +428,6 @@ pub fn infer_refinement_result_scope(result: &RefinementResult) -> Option<Harnes
     (scopes.len() == 1).then(|| scopes[0])
 }
 
-/// Append a refinement to the global history log (JSONL).
-///
 /// # Errors
 ///
 /// Error when the directory cannot be created, serialization fails, or the
@@ -485,7 +449,6 @@ pub fn append_global_refinement(
     Ok(history_path)
 }
 
-/// Load the global refinement history; malformed lines are skipped.
 #[must_use]
 pub fn load_global_refinement_history(harness_state_dir: &Path) -> Vec<RefinementResult> {
     let history_path = get_refinement_history_path(harness_state_dir);
@@ -508,8 +471,6 @@ pub fn load_global_refinement_history(harness_state_dir: &Path) -> Vec<Refinemen
     results
 }
 
-/// Merge global and session history by id; session entries win, inheriting an
-/// existing scope when they carry none.
 #[must_use]
 pub fn merge_refinement_history(
     global: &[RefinementResult],
@@ -544,7 +505,6 @@ pub(crate) fn compact_text(text: &str, max_length: usize) -> String {
     format!("{truncated}...")
 }
 
-/// Digest-notation notice body for a refinement.
 #[must_use]
 pub fn format_refinement_notice_body(result: &RefinementResult) -> String {
     let mut lines = vec![compact_text(
@@ -755,10 +715,6 @@ mod tests {
     fn concurrent_update_harness_state_writes_all_land() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = get_global_harness_state_dir(tmp.path());
-        // Each round, two fresh writers race one read-modify-write. The lock
-        // is unfair and its wait is bounded (~1s, shared with the kernel), so
-        // no writer loops back into it while the other polls: a waiter faces
-        // one foreign hold.
         for round in 0..40u32 {
             std::thread::scope(|scope| {
                 for worker in 0..2u32 {

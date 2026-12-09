@@ -1,22 +1,15 @@
-//! Detect Homebrew-owned Prime Agent binaries before the installer update funnel.
-//! Homebrew links `<prefix>/bin/prime-agent` into a Cellar formula or a
-//! Caskroom cask: resolving the executable symlink is load-bearing because
-//! checking only the invoked `bin` path would miss both managed installs.
+//! Homebrew links `<prefix>/bin/prime-agent` into a Cellar formula or Caskroom cask; resolving the symlink is load-bearing.
 
 use std::ffi::OsStr;
 use std::path::Path;
 
-/// The Homebrew package layout that owns the running binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomebrewKind {
-    /// A formula keg under `Cellar/prime-agent`.
     Formula,
-    /// A cask version under `Caskroom/prime-agent`.
     Cask,
 }
 
 impl HomebrewKind {
-    /// The fixed telemetry vocabulary for this Homebrew layout.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -26,8 +19,6 @@ impl HomebrewKind {
     }
 }
 
-/// Resolve the executable and identify a Homebrew-managed ancestor pair.
-/// Unresolvable paths and unrelated install layouts are not Homebrew-owned.
 #[must_use]
 pub fn managed_kind(executable: &Path) -> Option<HomebrewKind> {
     let resolved = executable.canonicalize().ok()?;
@@ -46,7 +37,6 @@ pub fn managed_kind(executable: &Path) -> Option<HomebrewKind> {
     None
 }
 
-/// The package-manager command to print instead of attempting self-update.
 #[must_use]
 pub fn upgrade_instruction(kind: HomebrewKind) -> String {
     match kind {

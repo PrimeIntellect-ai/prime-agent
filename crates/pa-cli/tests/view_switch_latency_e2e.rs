@@ -1,6 +1,3 @@
-// large_futures: stack-resident futures on hot paths by design.
-// too_many_lines: style gate, not correctness. Casts: 64-bit targets;
-// narrowing sits at bounded OS/protocol boundaries.
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -9,12 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Latency regression guard for the operators' agents-view round trip
-//! (operator ruling 2026-09-24: the Esc handoff took close to 5-10
-//! seconds): the handoff is a fresh surface attaching to the live session
-//! — a daemon `attach` plus the client-side rebuild. This test times that
-//! second surface under a seeded store and asserts a sub-second round trip.
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]
@@ -26,16 +17,10 @@ use std::time::{Duration, Instant};
 
 use pa_types::daemon::DaemonCommand;
 
-/// A healthy attach is tens of milliseconds; one full second is the regression ceiling.
 const VIEW_SWITCH_CEILING: Duration = Duration::from_millis(1_000);
 
-/// Enough rows that the context-tree cache warm does real work, without
-/// doubling the daemon-side guard's fixture cost (box-shaped per the
-/// operator's real store: 66 children).
 const SEEDED_CHILDREN: usize = 60;
 const SEEDED_MESSAGES_PER_CHILD: usize = 50;
-/// The transcript the round trip re-attaches to: a multi-hundred-message
-/// session file (the snapshot ships the whole history).
 const SEEDED_TRANSCRIPT_MESSAGES: usize = 400;
 
 struct Supervisor {
@@ -52,7 +37,6 @@ impl Drop for Supervisor {
     }
 }
 
-/// Stop the daemon on `socket` by protocol; kill the child when it fails.
 fn graceful_shutdown(socket: &Path) {
     use std::io::{BufRead, BufReader, Write};
     let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) else {
@@ -64,7 +48,7 @@ fn graceful_shutdown(socket: &Path) {
     let mut reader = BufReader::new(stream);
     let mut writer = write_half;
     let mut hello = String::new();
-    let _ = reader.read_line(&mut hello); // daemon_hello
+    let _ = reader.read_line(&mut hello);
     let command = serde_json::json!({
         "type": "command",
         "id": "test-shutdown",
@@ -120,8 +104,6 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     Supervisor { child, socket }
 }
 
-/// Create a live session FROM a pre-written session file (the
-/// operator-scale attach snapshot): the worker opens the file's history.
 async fn create_session_from_file_via_daemon(
     socket: &Path,
     script_path: &Path,
@@ -163,7 +145,6 @@ async fn create_session_from_file_via_daemon(
         .to_string()
 }
 
-/// Seed one persisted child session file (a version-3 header plus a parent-chained message run).
 fn seed_child_session(dir: &Path, child_id: &str) {
     std::fs::create_dir_all(dir).expect("child dir");
     let file = dir.join(format!("{child_id}.jsonl"));
@@ -203,8 +184,6 @@ fn seed_child_session(dir: &Path, child_id: &str) {
     std::fs::write(&file, content).expect("write seeded child session");
 }
 
-/// The test's interactive options: a headless chat attach to the live
-/// session (the same surface the agents-view Esc handoff reopens).
 fn chat_options(
     socket: &Path,
     dir: &Path,
@@ -256,8 +235,6 @@ async fn agents_view_round_trip_reattaches_under_the_ceiling() {
     std::fs::create_dir_all(&session_dir).expect("session dir");
     let supervisor = spawn_supervisor(dir.path());
 
-    // The multi-hundred-message transcript, written directly (the
-    // operator-scale attach snapshot ships the whole history).
     let durable = format!("01a0vs-{:012x}", u64::from(std::process::id()));
     let transcript_path = session_dir.join(format!("{durable}.jsonl"));
     {
@@ -314,14 +291,12 @@ async fn agents_view_round_trip_reattaches_under_the_ceiling() {
     )
     .await;
 
-    // A seeded artifact tree: the attach warm does real background work.
     let artifacts_root = agent_dir.join("session-artifacts").join(&durable);
     for index in 0..SEEDED_CHILDREN {
         let child_id = format!("viewswitch-child-{index:03}");
         seed_child_session(&artifacts_root.join(format!("sub-{child_id}")), &child_id);
     }
 
-    // The first chat surface: attach, one scripted turn, idle.
     let first_plan = pa_tui::interactive::HeadlessPlan {
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("hi".to_string()),
@@ -341,8 +316,6 @@ async fn agents_view_round_trip_reattaches_under_the_ceiling() {
         .await
         .expect("first interactive run");
 
-    // The Esc handoff's own path: a fresh surface attaching to the same
-    // live session; the wall time is the reported 5-10s round trip.
     let second_plan = pa_tui::interactive::HeadlessPlan {
         steps: Vec::new(),
         width: 100,

@@ -1,8 +1,3 @@
-//! Supervisor-side parent-death cleanup for RLM children: TS hosts them in the
-//! parent's process (they die with it, even SIGKILL); the Rust redesign hosts each
-//! child as its own worker, so the worker-death monitor closes them instead — a plain
-//! kill (spawn edge and passive row survive; grandchildren ride the child's handler).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,17 +8,10 @@ use crate::registry::ResidentWorker;
 use crate::supervisor::{Supervisor, ROUTE_TIMEOUT_MS};
 use pa_types::daemon::DaemonWorkerDescriptor;
 
-/// Retries for a child that could not be closed at death time (the kill route can
-/// arrive before the worker's socket exists).
 const CHILD_CLOSE_RETRY_ATTEMPTS: u32 = 3;
-/// Space between the close retries: long enough for a starting child to
-/// finish connecting, short enough to bound the orphan window.
 const CHILD_CLOSE_RETRY_DELAY_MS: u64 = 5_000;
 
 impl Supervisor {
-    /// Close the resident RLM children of a worker that died without a teardown,
-    /// before the crash recovery, so a relaunched parent never resumes beside an
-    /// orphaned child. Best-effort: the close never blocks the restart.
     pub(crate) async fn close_children_of_dead_parent(
         self: &Arc<Self>,
         parent: &Arc<ResidentWorker>,
@@ -55,9 +43,6 @@ impl Supervisor {
         }
     }
 
-    /// Bounded retries for children the death close could not reach: never a fresh
-    /// registry join (the respawned parent shares the dead worker's id, so a re-join
-    /// could catch its legitimate children).
     async fn retry_close_children(self: Arc<Self>, children: Vec<Arc<ResidentWorker>>) {
         let mut unclosed = children;
         for _ in 0..CHILD_CLOSE_RETRY_ATTEMPTS {
@@ -88,10 +73,6 @@ impl Supervisor {
         }
     }
 
-    /// Close one child of a dead parent: the same plain-kill route the worker-side
-    /// close drives, plus the supervisor-side completion: registry + roster drop,
-    /// ledger reseed (the passive row appears). The child keeps its resume entry - no
-    /// job cancel, no `archived` state - exactly like TS. `false` means still resident.
     async fn close_dead_child(self: &Arc<Self>, child: &Arc<ResidentWorker>) -> bool {
         match self
             .route_command_typed(
@@ -104,10 +85,6 @@ impl Supervisor {
             .await
         {
             Ok(response) if response.success => {
-                // The kill is already routed, so the child dies regardless of the
-                // tombstone's durability: the exit must read as intentional BEFORE the
-                // cleanup, or a failed tombstone persist would look like a crash — the
-                // monitor would relaunch the orphan.
                 child.transition(crate::registry::WorkerTransition::RequestStop);
                 if let Err(error) = self.stop_worker(child).await {
                     self.log_line(&format!(
@@ -137,9 +114,6 @@ impl Supervisor {
         }
     }
 
-    /// The resident workers whose durable create names the dead worker as their RLM
-    /// parent. The join is the metadata's `parentActiveSessionId` alone: a resumed or
-    /// forked copy of the parent's session must never adopt another worker's children.
     async fn resident_children_of(&self, parent: &Arc<ResidentWorker>) -> Vec<Arc<ResidentWorker>> {
         let parent_id = {
             let descriptor = parent.descriptor.lock().await;
@@ -160,8 +134,6 @@ impl Supervisor {
     }
 }
 
-/// Whether one resident's durable create names `parent_id` as its RLM parent. Top-level
-/// and depth-0 roots never match.
 fn child_names_parent(descriptor: &DaemonWorkerDescriptor, parent_id: &str) -> bool {
     descriptor
         .create_command
@@ -176,11 +148,7 @@ fn child_names_parent(descriptor: &DaemonWorkerDescriptor, parent_id: &str) -> b
 mod tests {
     use super::*;
 
-    /// One durable descriptor from a JSON literal (the same fields the
-    /// supervisor persists at launch).
     fn descriptor(runtime_metadata: Option<Value>) -> DaemonWorkerDescriptor {
-        // The durable create command flattens its `rest` map, so the runtime metadata
-        // sits directly under `createCommand`.
         let mut create_command = json!({
             "sessionPath": "/tmp/child.jsonl",
             "noSession": false,
@@ -222,10 +190,7 @@ mod tests {
 
     #[test]
     fn a_top_level_session_never_matches_a_parent() {
-        // No runtime metadata: a plain top-level session create.
         assert!(!child_names_parent(&descriptor(None), "parent-root"));
-        // A depth-0 `rlm.create_session` root carries metadata with no
-        // parent link.
         let root = descriptor(Some(json!({ "kind": "root" })));
         assert!(!child_names_parent(&root, "parent-root"));
     }

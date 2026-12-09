@@ -1,6 +1,3 @@
-//! The auth panel's unit battery: the request folds, the paste field, the team picker, the URL
-//! block, the per-surface chrome, the scrub hygiene, and the cancel-signal contract.
-
 use super::*;
 use crate::keybindings::KeybindingsManager;
 
@@ -8,7 +5,6 @@ fn kb() -> KeybindingsManager {
     KeybindingsManager::new()
 }
 
-/// The copy path's captured OSC 52 channel (a headless run's sink).
 fn sink() -> crate::clipboard::OscSink {
     crate::clipboard::OscSink::Buffer(Vec::new())
 }
@@ -45,12 +41,10 @@ fn frame_text(panel: &mut AuthPanel) -> Vec<String> {
         .collect()
 }
 
-/// A paste prompt mounted over a panel with its oneshot pair.
 fn mount_paste() -> (AuthPanel, oneshot::Receiver<Option<String>>) {
     mount_paste_tone(PastePromptTone::Muted)
 }
 
-/// A paste prompt with its own tone.
 fn mount_paste_tone(tone: PastePromptTone) -> (AuthPanel, oneshot::Receiver<Option<String>>) {
     let mut panel = AuthPanel::new("Login to Prime Inference");
     let (reply, answer) = oneshot::channel();
@@ -64,7 +58,6 @@ fn mount_paste_tone(tone: PastePromptTone) -> (AuthPanel, oneshot::Receiver<Opti
     (panel, answer)
 }
 
-/// A team picker mounted with its oneshot pair.
 fn mount_teams(
     teams: Vec<PrimeTeamOption>,
     current: Option<&str>,
@@ -156,8 +149,6 @@ fn the_paste_prompt_submits_the_typed_value() {
         rows[0].chars().all(|c| c == '\u{2500}'),
         "the rule opens the panel"
     );
-    // The paste-only panel keeps its own hint row; the auth-actions row rides only under a
-    // shown URL block (pinned by the URL block's tests below).
     assert!(rows
         .iter()
         .any(|row| row.contains("Enter submit  Esc cancel")));
@@ -296,8 +287,6 @@ fn the_masked_field_draws_the_caret_at_the_cursor() {
     for character in "ghp_secretvalue".chars() {
         panel.handle_key(character.to_string().as_str(), &kb(), &mut sink());
     }
-    // Two lefts pull the cursor off the value's end: the caret must ride the cursor, not the
-    // end (a mid-value edit needs a visible caret position).
     panel.handle_key("left", &kb(), &mut sink());
     panel.handle_key("left", &kb(), &mut sink());
     let (before, at) = masked_caret_cell(&mut panel, 90);
@@ -325,8 +314,6 @@ fn the_masked_field_scrolls_the_window_around_the_cursor() {
     for character in secret.chars() {
         panel.handle_key(character.to_string().as_str(), &kb(), &mut sink());
     }
-    // Walk the cursor back into the middle: the key is longer than the field, so the window
-    // must scroll to keep the caret (on its own bullet) in view.
     for _ in 0..20 {
         panel.handle_key("left", &kb(), &mut sink());
     }
@@ -341,8 +328,6 @@ fn the_masked_field_scrolls_the_window_around_the_cursor() {
     );
 }
 
-/// The masked field row's caret cell: the span content before the reversed caret and the caret
-/// itself (the row that carries the bullet projection).
 fn masked_caret_cell(panel: &mut AuthPanel, width: usize) -> (String, String) {
     let is_caret = |span: &Span| span.style.add_modifier.contains(Modifier::REVERSED);
     let row = panel
@@ -479,7 +464,6 @@ fn the_picker_navigation_clamps_instead_of_wrapping() {
     );
 }
 
-/// A dropped reply cancels the flow (the old terminal input's EOF contract).
 #[tokio::test]
 async fn a_dropped_prompt_reply_cancels_the_flow() {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -509,12 +493,8 @@ fn a_paste_payload_lands_in_the_mounted_field() {
     assert_eq!(answer.try_recv(), Ok(PrimeTeamPick::Team(acme())));
 }
 
-/// Provider-supplied text can never execute terminal control operations: the panel scrubs
-/// control characters out of every provider-fed row (the URL is single-line for OSC 8).
 #[test]
 fn provider_text_is_scrubbed_never_a_terminal_sequence() {
-    // Pin the capability off so the frame's only bytes are the scrubbed text;
-    // the enabled side is pinned in the wrap test below.
     crate::hyperlinks::set_hyperlinks_override(Some(false));
     let mut panel = AuthPanel::new("Login to \u{1b}]8;;https://evil.example\u{7}Evil");
     panel.push_progress("Loading\u{1b}[2J teams...");
@@ -554,8 +534,6 @@ fn provider_text_is_scrubbed_never_a_terminal_sequence() {
 
 #[test]
 fn the_auth_url_link_carries_the_url_as_display_text() {
-    // The capability-off frame (pinned, never the host terminal's env): the URL
-    // rides its row as plain text.
     crate::hyperlinks::set_hyperlinks_override(Some(false));
     let mut panel = AuthPanel::new("Login to Linear");
     panel.show_auth_url("https://fixture.example/authorize".to_string(), None);
@@ -571,8 +549,6 @@ fn the_auth_url_link_carries_the_url_as_display_text() {
     crate::hyperlinks::set_hyperlinks_override(None);
 }
 
-/// The capability-on frame (pinned): the app wraps the visible URL in its own OSC 8
-/// region — the URL is the display text — on every host and terminal env.
 #[test]
 fn the_enabled_capability_wraps_the_url_row_in_the_apps_own_osc8() {
     crate::hyperlinks::set_hyperlinks_override(Some(true));
@@ -595,8 +571,6 @@ fn the_enabled_capability_wraps_the_url_row_in_the_apps_own_osc8() {
     crate::hyperlinks::set_hyperlinks_override(None);
 }
 
-/// The session surface's panel chrome: the rule, the muted one-space title — and NO bottom
-/// rule, NO leading blank (the content's own `startContent` blank opens the body).
 #[test]
 fn the_session_chrome_is_the_ts_inline_panel() {
     let mut panel = AuthPanel::new("Login to Prime Inference");
@@ -631,8 +605,6 @@ fn the_session_chrome_is_the_ts_inline_panel() {
 
 #[test]
 fn the_onboarding_panel_is_chrome_less() {
-    // The plain URL frames are the capability-off contract; pin the decision so
-    // the test never rides the host terminal's env (the markdown-tests pattern).
     crate::hyperlinks::set_hyperlinks_override(Some(false));
     let mut panel = AuthPanel::onboarding("Login to Prime Inference");
     let rows = frame_text(&mut panel);
@@ -665,12 +637,8 @@ fn the_onboarding_panel_is_chrome_less() {
     crate::hyperlinks::set_hyperlinks_override(None);
 }
 
-/// With provider instructions the URL renders in the text colour (never the accent), and a
-/// code-carrying line becomes the verification code block.
 #[test]
 fn the_url_block_renders_the_ts_instruction_frames() {
-    // The plain URL frames are the capability-off contract; pin the decision so
-    // the test never rides the host terminal's env (the markdown-tests pattern).
     crate::hyperlinks::set_hyperlinks_override(Some(false));
     let mut panel = AuthPanel::onboarding("Login to Linear");
     panel.show_auth_url(
@@ -785,8 +753,6 @@ fn the_copy_binding_copies_the_mounted_url_into_the_actions_row() {
             || row.contains("Failed to copy sign-in link")),
         "the copy outcome rides the actions row: {rows:?}"
     );
-    // Without a mounted URL the copy binding does nothing: the plain `c` lands in the paste
-    // field as input (the URL guard holds).
     let (mut panel, mut _answer) = mount_paste();
     panel.handle_key("c", &kb(), &mut sink());
     let rows = frame_text(&mut panel);
@@ -804,7 +770,6 @@ fn the_copy_binding_copies_the_mounted_url_into_the_actions_row() {
     );
 }
 
-/// Headless login exposes every URL byte even when the terminal cannot carry OSC 8 links.
 #[test]
 fn long_auth_url_wraps_without_losing_bytes_or_controls() {
     let url = format!("https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&state={}&simplified_flow=true", "s".repeat(256));
@@ -876,9 +841,6 @@ fn every_wrapped_auth_url_row_links_to_the_complete_target() {
     }
 }
 
-/// Bugbot (cursor) finding: the URL wrap must preserve every byte on screen. `scrub_controls`
-/// spaces control characters and word wrap drops spaces at the break - the visible rows would
-/// no longer match the copied or hyperlinked target. A URL is one token: char-level wrap.
 #[test]
 fn wrapped_auth_url_keeps_spaces_between_the_rows() {
     let url = format!(
@@ -895,8 +857,6 @@ fn wrapped_auth_url_keeps_spaces_between_the_rows() {
         let mut shown = String::new();
         for row in &lines[1..] {
             let raw = visible_auth_row(row);
-            // The URL block ends at the first truly empty row; a wrapped space renders
-            // as a whitespace-only URL row and must not end it.
             if raw.is_empty() {
                 break;
             }

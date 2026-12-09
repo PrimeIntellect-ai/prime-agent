@@ -1,6 +1,3 @@
-//! Resolve config values: `!command` (successful results are cached),
-//! env var, or literal.
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -8,8 +5,6 @@ use anyhow::Result;
 
 static COMMAND_RESULT_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-/// Resolve a config value: `!command` executes and caches successful results;
-/// otherwise the environment wins over the literal string (set-but-empty means missing).
 pub fn resolve_config_value(config: &str) -> Option<String> {
     if let Some(command) = config.strip_prefix('!') {
         return execute_command(config, command);
@@ -17,7 +12,6 @@ pub fn resolve_config_value(config: &str) -> Option<String> {
     resolve_env_or_literal(config)
 }
 
-/// Never-cached variant used when a command key was marked stale.
 pub fn resolve_config_value_uncached(config: &str) -> Option<String> {
     if let Some(command) = config.strip_prefix('!') {
         return run_command(command).ok().flatten();
@@ -25,8 +19,6 @@ pub fn resolve_config_value_uncached(config: &str) -> Option<String> {
     resolve_env_or_literal(config)
 }
 
-/// Unset env var falls back to the literal string; set-but-empty is a missing
-/// credential (never the variable name).
 fn resolve_env_or_literal(config: &str) -> Option<String> {
     match std::env::var(config) {
         Ok(value) if !value.is_empty() => Some(value),
@@ -42,8 +34,6 @@ fn execute_command(cache_key: &str, command: &str) -> Option<String> {
         return Some(cached.clone());
     }
     let value = run_command(command).ok().flatten();
-    // A command that produced no value is not a resolution: a transient failure
-    // must be retried instead of pinning the failure for the process lifetime (TS #2497).
     if let Some(value) = &value {
         cache.insert(cache_key.to_string(), value.clone());
     }
@@ -62,8 +52,6 @@ fn run_command(command: &str) -> Result<Option<String>> {
     Ok((!value.is_empty()).then_some(value))
 }
 
-/// Hidden command execution for `!command` config values: Unix runs the default
-/// shell; Windows tries the configured shell first and falls back to `ComSpec`.
 #[cfg(unix)]
 fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
     use std::process::{Command, Stdio};
@@ -90,8 +78,6 @@ fn hidden_spawn(command: &str) -> Result<Option<std::process::Output>> {
             .output()
         {
             Ok(output) => return Ok(Some(output)),
-            // ENOENT: the configured shell is missing; other spawn
-            // errors are `executed` with no value.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Ok(None),
         }
@@ -131,8 +117,6 @@ mod tests {
             Some("resolved-value")
         );
 
-        // A failing command is retried on every lookup (TS #2497: a transient failure must
-        // not disable the credential for the process lifetime).
         let counter = std::env::temp_dir().join(format!("pa-resolve-retry-{}", std::process::id()));
         let _ = std::fs::remove_file(&counter);
         let command = format!("echo x >> {} ; exit 1", counter.display());

@@ -1,13 +1,5 @@
-//! Faithful port of jsdiff v9 `diffLines` (Myers O(ND) with the diagonal-bounds
-//! optimization) as the TS product vendors it (`Diff.diffLines`). Ordinary diffs
-//! match the TS algorithm; pathological searches use a bounded whole-block fallback.
-
-// Bound speculative Myers history. Beyond this budget, a whole-block
-// replacement preserves both texts without quadratic search memory.
 const MAX_DIFF_COMPONENTS: usize = 100_000;
 
-/// Tokenize a string the way jsdiff's `diffLines` does: split keeping `\n` / `\r\n` separators,
-/// drop a trailing empty element, and merge each newline into the preceding line token.
 fn jsdiff_line_tokenize(value: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -25,11 +17,9 @@ fn jsdiff_line_tokenize(value: &str) -> Vec<String> {
         }
     }
     parts.push(current);
-    // Ignore the final empty token that occurs if the string ends with a newline.
     if parts.last().is_some_and(String::is_empty) {
         parts.pop();
     }
-    // Merge the content and line separators into single tokens.
     let mut ret_lines: Vec<String> = Vec::new();
     for (i, part) in parts.into_iter().enumerate() {
         if i % 2 == 1 {
@@ -143,7 +133,6 @@ impl DiffEngine<'_> {
     }
 
     fn build_values(&mut self, last_component: Option<usize>) -> Vec<DiffPart> {
-        // Convert the linked list of components to an ordered array.
         let mut component_indices: Vec<usize> = Vec::new();
         let mut next = last_component;
         while let Some(idx) = next {
@@ -185,16 +174,12 @@ impl DiffEngine<'_> {
         parts
     }
 
-    /// Port of jsdiff `Diff.diffWithOptionsObj` (no options, sync).
     fn run(&mut self) -> Vec<DiffPart> {
         let new_len = self.new_tokens.len() as isize;
         let old_len = self.old_tokens.len() as isize;
         let mut edit_length: isize = 1;
         let max_edit_length = new_len + old_len;
 
-        // jsdiff stores best-path entries in a JS array/object indexed by the
-        // (possibly negative) diagonal path; emulate that with a map so
-        // negative indices work exactly like in JavaScript.
         let mut best_path: std::collections::HashMap<isize, PathEntry> =
             std::collections::HashMap::new();
         best_path.insert(
@@ -204,7 +189,6 @@ impl DiffEngine<'_> {
                 last_component: None,
             },
         );
-        // Seed editLength = 0, i.e. the content starts with the same values.
         let mut base = *best_path.get(&0).expect("seeded");
         let mut new_pos = self.extract_common(&mut base, 0);
         best_path.insert(0, base);
@@ -251,7 +235,6 @@ impl DiffEngine<'_> {
                 let can_remove = remove_path.is_some_and(|remove| remove.old_pos + 1 < old_len);
 
                 if !can_add && !can_remove {
-                    // If this path is a terminal then prune.
                     best_path.remove(&diagonal_path);
                     diagonal_path += 2;
                     continue;
@@ -289,8 +272,6 @@ impl DiffEngine<'_> {
             edit_length += 1;
         }
 
-        // The loop always terminates via the done path for well-formed input (maxEditLength =
-        // newLen + oldLen bounds the Myers search), but the seed is kept as a safe terminal answer.
         self.build_values(
             best_path
                 .get(&(-max_edit_length))
@@ -299,12 +280,9 @@ impl DiffEngine<'_> {
     }
 }
 
-/// jsdiff `diffLines` with default options (case-sensitive, newlines merged
-/// into line tokens). Returns the change parts in order.
 pub(super) fn diff_lines(old_str: &str, new_str: &str) -> Vec<DiffPart> {
     let mut old_tokens = jsdiff_line_tokenize(old_str);
     let mut new_tokens = jsdiff_line_tokenize(new_str);
-    // removeEmpty: drop empty tokens.
     old_tokens.retain(|t| !t.is_empty());
     new_tokens.retain(|t| !t.is_empty());
 

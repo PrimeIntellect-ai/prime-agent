@@ -119,12 +119,6 @@ def _unit_package(unit_id: str) -> str:
 
 
 def enumerate_units() -> list[dict]:
-    """The workspace's test units, exactly what `cargo test --workspace` covers.
-
-    `cargo metadata --no-deps` reads the manifests without building; targets
-    carry the same test/doctest flags cargo honors, so this enumeration is
-    byte-identical to what the serial workspace test would build and run.
-    """
     out = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"],
         cwd=REPO_ROOT, capture_output=True, text=True, check=True,
@@ -175,8 +169,6 @@ def unit_command(unit: dict) -> list[str]:
 def run_unit(unit: dict) -> dict:
     cmd = unit_command(unit)
     start = time.monotonic()
-    # Streaming (not capture-then-print) so a hung binary is attributable from
-    # the live log: the unit header is printed before the invocation starts.
     proc = subprocess.Popen(
         cmd, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace",
@@ -195,12 +187,6 @@ def run_unit(unit: dict) -> dict:
 
 
 def _failed_tests(lines: list[str]) -> list[str]:
-    """Test names cargo lists under the `failures:` blocks of a red binary.
-
-    The harness prints a `failures:` section header before the per-test
-    stdout dumps and then the closing `failures:` block with the name list;
-    every block is scanned, so the closing list is always found.
-    """
     names, in_block = [], False
     for line in lines:
         if line.strip() == "failures:" and not in_block:
@@ -209,11 +195,11 @@ def _failed_tests(lines: list[str]) -> list[str]:
         if not in_block:
             continue
         if not line.strip():
-            continue  # blank lines sit around the failure name list
+            continue
         if line.startswith("    ") and not line.lstrip().startswith("..."):
             names.append(line.strip())
         else:
-            in_block = False  # a stdout dump or result line closes the block
+            in_block = False
     return list(dict.fromkeys(names))
 
 
@@ -240,7 +226,6 @@ def write_manifest(path: Path, shard: int, total: int, all_ids: list[str],
         "scope": scope_manifest(crates),
         "selected_unit_ids": selection_ids,
         "units": results,
-        # Complete means: every unit this wave SELECTED for this shard ran.
         "complete": len(results) == sum(1 for i in selection_ids
                                         if assignment[i] == shard - 1),
     }
@@ -272,7 +257,6 @@ def summary_md(shard: int, total: int, results: list[dict],
 
 
 def parse_crates(raw: str | None) -> list[str] | None:
-    """The selection scope: None = the full union; a crate list narrows it."""
     if raw is None or not raw.strip():
         return None
     crates = sorted({name.strip() for name in raw.split(",") if name.strip()})
@@ -280,14 +264,12 @@ def parse_crates(raw: str | None) -> list[str] | None:
 
 
 def scope_manifest(crates: list[str] | None) -> dict:
-    """The manifest's scope record (the summary audits against it)."""
     if crates is None:
         return {"kind": "all"}
     return {"kind": "crates", "crates": crates}
 
 
 def selected_units(units: list[dict], crates: list[str] | None) -> list[dict]:
-    """The units this wave runs: the full union, or the named crates' subset."""
     if crates is None:
         return units
     return [u for u in units if u["package"] in set(crates)]
@@ -316,9 +298,6 @@ def main() -> int:
 
     units = enumerate_units()
     if crates is not None:
-        # Fail closed on a mapping bug: a named package the workspace does
-        # not build would narrow the wave to a silent zero (the selection
-        # cannot name what the enumeration never saw).
         known = {u["package"] for u in units}
         unknown = sorted(set(crates) - known)
         if unknown:
@@ -339,8 +318,6 @@ def main() -> int:
     if args.print_selection:
         for u in mine:
             print(f"  selected: {u['id']}")
-        # The workflow's sibling-binary build reads this (an empty selection
-        # needs no workspace bins): one machine line + the GITHUB_OUTPUT row.
         print(f"SELECTED={len(mine)}")
         github_output = os.environ.get("GITHUB_OUTPUT")
         if github_output:

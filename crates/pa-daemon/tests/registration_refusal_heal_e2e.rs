@@ -1,11 +1,3 @@
-//! The stranded-worker registration heal e2e: a worker whose supervisor destroyed its
-//! descriptor is the live-box incident's leftover holder — alive, invisible, holding its
-//! runtime session lease. Its registration is refused (TS unknown-worker error); the self-heal
-//! retires it so the lease releases and the session file resumes.
-// The suite's liveness and child-discovery helpers read Linux procfs;
-// on other unixes they cannot observe processes, and the waits would
-// pass vacuously — skip the suite there instead of reporting a false
-// green.
 #![cfg(all(unix, target_os = "linux"))]
 
 use std::io::{BufRead, BufReader, Write};
@@ -18,7 +10,6 @@ use serde_json::{json, Value};
 
 struct Daemon {
     child: Child,
-    // The socket path rides the struct for harness symmetry; no case reads it here.
     #[allow(dead_code)]
     socket: PathBuf,
 }
@@ -30,8 +21,6 @@ impl Drop for Daemon {
     }
 }
 
-// The timeout panic path cannot wait on the child; the test process exits
-// immediately afterwards, reaping it.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pa-daemon"));
@@ -148,8 +137,6 @@ fn write_script(dir: &Path, responses: &[&str]) -> PathBuf {
     script_path
 }
 
-/// Liveness that ignores zombies (a re-parented child nobody reaps keeps
-/// its /proc entry until the status is collected).
 fn process_alive(pid: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
@@ -161,9 +148,6 @@ fn process_alive(pid: u32) -> bool {
     !state.starts_with('Z') && !state.starts_with('X')
 }
 
-/// SIGSTOP the worker and wait until every one of its threads is parked:
-/// `kill` returns once the stop is queued, and a runtime thread still running
-/// serves the next command before it stops.
 fn freeze(pid: u32) {
     let status = Command::new("kill")
         .arg("-STOP")
@@ -178,7 +162,6 @@ fn freeze(pid: u32) {
     }
 }
 
-/// Whether every `/proc/<pid>/task/<tid>/stat` reads `T` (stopped).
 fn all_threads_stopped(pid: u32) -> bool {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return false;
@@ -194,7 +177,6 @@ fn all_threads_stopped(pid: u32) -> bool {
     !states.is_empty() && states.iter().all(|state| *state == Some('T'))
 }
 
-/// Pids whose parent is `ppid` (the supervisor's worker children).
 fn child_pids_of(ppid: u32) -> Vec<u32> {
     let mut pids = Vec::new();
     let entries = std::fs::read_dir("/proc").expect("read /proc");
@@ -220,7 +202,6 @@ fn child_pids_of(ppid: u32) -> Vec<u32> {
     pids
 }
 
-/// Wait until the pid is gone or the deadline passes.
 fn wait_gone(pid: u32, deadline: Instant) -> bool {
     while process_alive(pid) {
         if Instant::now() >= deadline {
@@ -231,13 +212,10 @@ fn wait_gone(pid: u32, deadline: Instant) -> bool {
     true
 }
 
-/// End a possibly-stopped worker by force (SIGKILL reaches a stopped
-/// process; SIGTERM does not deliver while it is stopped).
 fn force_kill(pid: u32) {
     let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
 }
 
-/// The one worker child of `daemon_pid`, awaited within a bounded window.
 fn the_one_worker_of(daemon_pid: u32) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -253,7 +231,6 @@ fn the_one_worker_of(daemon_pid: u32) -> u32 {
     }
 }
 
-/// The active id a create response answered (the summary's `id`, what a pane attaches by).
 fn create_session(client: &mut Client, request_id: &str, config: &Value) -> (String, Value) {
     client.send_command(request_id, &json!({ "type": "create", "config": config }));
     let created = client.read_response(request_id);
@@ -266,7 +243,6 @@ fn create_session(client: &mut Client, request_id: &str, config: &Value) -> (Str
     (id, created)
 }
 
-/// The session's durable file (TS `get_session_stats` -> sessionFile).
 fn session_file_of(client: &mut Client, id: &str, request_id: &str) -> String {
     client.send_command(
         request_id,
@@ -280,8 +256,6 @@ fn session_file_of(client: &mut Client, id: &str, request_id: &str) -> String {
         .to_string()
 }
 
-/// Run one scripted turn to completion so the worker sits idle holding its session lease
-/// (the completed turn makes the file a real transcript).
 fn run_one_turn(client: &mut Client, id: &str, request_id: &str) {
     client.send_command(
         request_id,
@@ -302,14 +276,8 @@ fn a_refused_registration_retires_the_worker() {
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(agent_dir.join("sessions")).expect("sessions dir");
     let _daemon = spawn_daemon(&socket, &agent_dir);
-    // Binding the socket precedes the boot predecessor census. Wait for the
-    // accept loop's hello before spawning our intentionally descriptorless
-    // worker, so startup cannot mistake it for a predecessor to reap.
     drop(Client::connect(&socket));
 
-    // A bare worker with an identity no descriptor backs: the supervisor can only refuse it.
-    // The scripted engine keeps the runtime self-contained, so the retire path under test
-    // is the registration close alone.
     let script_path = write_script(dir.path(), &["unused"]);
     let mut worker = Command::new(env!("CARGO_BIN_EXE_pa-daemon"))
         .arg("worker")
@@ -350,8 +318,6 @@ fn a_refused_registration_retires_the_worker() {
         .expect("spawn worker");
     let worker_pid = worker.id();
 
-    // The refusal lands in the daemon's rotating log (the operator-facing trace the incident
-    // lacked) — and the worker exits instead of retrying forever.
     let log_path = pa_daemon::paths::daemon_log_path(&socket, &agent_dir);
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -372,7 +338,6 @@ fn a_refused_registration_retires_the_worker() {
     }
     let _ = worker.wait();
 
-    // The refusal leaves the worker's own socket behind: a graceful exit owns its endpoint.
     assert!(
         !dir.path().join("orphan.sock").exists(),
         "the retired worker cleaned up its own socket"
@@ -380,7 +345,6 @@ fn a_refused_registration_retires_the_worker() {
     let _ = std::fs::remove_file(dir.path().join("orphan.sock"));
 }
 
-/// The box incident, end to end.
 #[test]
 fn a_descriptorless_leftover_dies_and_its_session_resumes() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -403,8 +367,6 @@ fn a_descriptorless_leftover_dies_and_its_session_resumes() {
     let session_file = session_file_of(&mut client, &worker_id, "s1");
     let worker_process_id = the_one_worker_of(daemon_pid);
 
-    // The supervisor dies hard; the detached worker survives it, holding its session lease.
-    // Its descriptor is then destroyed — the stranded state the incident left on disk.
     drop(client);
     let _ = daemon.child.kill();
     let _ = daemon.child.wait();
@@ -430,8 +392,6 @@ fn a_descriptorless_leftover_dies_and_its_session_resumes() {
         .expect("the worker's descriptor is on disk");
     std::fs::remove_file(&descriptor).expect("destroy the descriptor");
 
-    // The next daemon cycle: the re-registration is refused (no descriptor), so it retires (or
-    // the boot reap clears it); the lease releases, the session resumes through a fresh worker.
     let daemon2 = spawn_daemon(&socket, &agent_dir);
     if !wait_gone(worker_process_id, Instant::now() + Duration::from_secs(20)) {
         force_kill(worker_process_id);
@@ -459,7 +419,6 @@ fn a_descriptorless_leftover_dies_and_its_session_resumes() {
         .to_string();
     run_one_turn(&mut client, &resumed_id, "p2");
 
-    // Teardown: the resumed worker dies with the daemon, never leaking into later binaries.
     let _ = client.writer.shutdown(std::net::Shutdown::Both);
     for pid in child_pids_of(daemon2.child.id()) {
         let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
@@ -484,7 +443,6 @@ fn an_owned_stop_kills_a_worker_that_missed_the_shutdown() {
         "sessionDir": sessions_dir.to_string_lossy(),
         "script": script_path.to_string_lossy(),
     });
-    // A client-owned session: its owner's stop must escalate past a wedged worker.
     client.send_command(
         "c1",
         &json!({
@@ -504,19 +462,12 @@ fn an_owned_stop_kills_a_worker_that_missed_the_shutdown() {
     let session_file = session_file_of(&mut client, &worker_id, "s1");
     let worker_process_id = the_one_worker_of(daemon_pid);
 
-    // The worker freezes mid-flight: it cannot process the routed shutdown (the route times
-    // out), survives SIGTERM, and only SIGKILL ends it.
     freeze(worker_process_id);
 
-    // The owner stops its session: the stop must confirm the worker's process death
-    // (escalating to SIGKILL) before retiring its descriptor; the response waits it out.
     client.send_command(
         "k1",
         &json!({ "type": "complete_owned_session", "activeSessionId": worker_id }),
     );
-    // The stop's durable intent is observable on disk BEFORE the worker is told: the descriptor
-    // must already carry its stop tombstone while the routed shutdown waits — a supervisor that
-    // died mid-stop would adopt the tombstone, never re-adopt a stopped worker as healthy.
     let descriptor_path = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket)
         .join(format!("{worker_id}.json"));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -545,8 +496,6 @@ fn an_owned_stop_kills_a_worker_that_missed_the_shutdown() {
         panic!("the stopped worker outlived its stop — the per-session stop must escalate (SIGKILL) instead of stranding a live lease holder");
     }
 
-    // The frozen worker's lease released with its death: the session file
-    // opens again instead of answering the hold refusal.
     client.send_command(
         "r1",
         &json!({
@@ -567,7 +516,6 @@ fn an_owned_stop_kills_a_worker_that_missed_the_shutdown() {
         .to_string();
     run_one_turn(&mut client, &resumed_id, "p2");
 
-    // Teardown: the resumed worker dies with the daemon.
     let _ = client.writer.shutdown(std::net::Shutdown::Both);
     for pid in child_pids_of(daemon.child.id()) {
         let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();

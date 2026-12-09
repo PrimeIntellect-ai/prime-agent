@@ -1,11 +1,5 @@
-//! The heartbeat-catalog fetch for the agents-view rows' `◷ N` badges.
 use super::{mpsc, DaemonClient, DaemonCommand, UiInput};
 
-/// The heartbeat-catalog fetch (TS `refreshHeartbeats` over
-/// `listDaemonHeartbeats`): the selector-less `heartbeats_list` the
-/// activity dock reads. A landed catalog re-enters the loop tagged with
-/// its generation; a failed fetch keeps the last catalog (the dock's
-/// stale-while-revalidate) and the next `heartbeats_changed` retries.
 pub(super) fn spawn_heartbeat_catalog_fetch(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,

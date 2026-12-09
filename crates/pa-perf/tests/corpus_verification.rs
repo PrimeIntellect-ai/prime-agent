@@ -1,8 +1,3 @@
-//! The corpus verification battery: every generated file loads through the
-//! PRODUCT's own readers (pa-daemon SessionFile, pa-core parse, the RLM
-//! ledger replay), the tree is seed-deterministic, and the marker discipline
-//! holds. Kept small and fast: tiny corpora in temp dirs only.
-
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -18,7 +13,6 @@ fn tiny(profile: Profile, out: &Path) -> CorpusOptions {
     }
 }
 
-/// Every generated session file must parse through the daemon's own store.
 #[test]
 fn sessions_load_through_the_product_store() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -45,7 +39,6 @@ fn sessions_load_through_the_product_store() {
     assert_eq!(checked, options.sessions, "every sessions-dir file checked");
 }
 
-/// The ledger the corpus writes replays through the product's own reader.
 #[test]
 fn the_ledger_replays_through_the_product_reader() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -70,9 +63,6 @@ fn the_ledger_replays_through_the_product_reader() {
     );
 }
 
-/// Same seed, same tree: every file the generator owns is byte-identical
-/// (the ledger's `at` stamps come from the product writer's wall clock; the
-/// edge content is compared field-by-field instead).
 #[test]
 fn the_same_seed_rebuilds_the_identical_tree() {
     let first = tempfile::tempdir().expect("temp dir");
@@ -81,8 +71,6 @@ fn the_same_seed_rebuilds_the_identical_tree() {
     let second_root = second.path().canonicalize().expect("canonical second");
     generate(&tiny(Profile::Small, &first_root)).expect("first generate");
     generate(&tiny(Profile::Small, &second_root)).expect("second generate");
-    // The ledger file NAME is the hash of the canonical sessions dir, so
-    // two corpus roots name it differently; normalize it for comparison.
     fn normalized(mut files: Vec<String>) -> Vec<String> {
         for file in &mut files {
             if let Some(hash) = file
@@ -137,9 +125,6 @@ fn the_same_seed_rebuilds_the_identical_tree() {
             );
             continue;
         }
-        // corpus.json embeds absolute paths and the ledger's hash name; the
-        // ledger itself and child headers embed the corpus root in
-        // parentSession/child paths. Normalize the root, skip the manifest.
         if relative == "corpus.json" {
             continue;
         }
@@ -167,8 +152,6 @@ fn the_same_seed_rebuilds_the_identical_tree() {
     }
 }
 
-/// Entry ids are unique 8-hex counters even past the ~22k-row collision
-/// cliff the product's uuid-prefix ids hit.
 #[test]
 fn entry_ids_stay_unique_past_the_uuid_prefix_collision_cliff() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -206,8 +189,6 @@ fn entry_ids_stay_unique_past_the_uuid_prefix_collision_cliff() {
     assert_eq!(ids.len(), rows, "no id collides across {rows} rows");
 }
 
-/// The one ledger file under a corpus root (its name is the sessions-dir
-/// hash, which differs per root).
 fn ledger_of(root: &Path) -> std::path::PathBuf {
     let dir = root.join("agent/rlm-ledger");
     std::fs::read_dir(dir)

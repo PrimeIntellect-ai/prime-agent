@@ -1,12 +1,8 @@
-//! `prime-agent prompt`: dump the fully-assembled effective system prompt with
-//! its per-layer breakdown, without starting a session or a provider.
-
 use pa_core::resources::{load_resources, LoadedResources, ResourceLoaderOptions};
 use pa_core::settings::SettingsManager;
 
 use crate::config::get_agent_dir;
 
-/// The command's parsed arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PromptCommandArgs {
     model: Option<String>,
@@ -41,7 +37,6 @@ fn parse_args(args: &[String]) -> Result<PromptCommandArgs, String> {
     Ok(parsed)
 }
 
-/// Run the `prompt` command; returns the process exit code.
 pub fn run_prompt_command(args: &[String]) -> i32 {
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,
@@ -76,10 +71,6 @@ pub fn run_prompt_command(args: &[String]) -> i32 {
     }
 }
 
-/// The resources a fresh root session in `cwd` loads: its settings,
-/// auto-discovery, and the user's MCP gating (auth-gated built-in
-/// integrations drop their skills), plus the enabled generic MCP servers the
-/// prompt's MCP guidance names. `prompt` and `skills` share it.
 pub(crate) fn load_session_resources(
     cwd: &std::path::Path,
     agent_dir: &std::path::Path,
@@ -155,7 +146,6 @@ fn assemble_breakdown(
             model_prompt_extras: model_prompts.extras.as_deref(),
             model_input: &model.input,
             cwd: cwd.display().to_string(),
-            // A dump has no session file; the tail states the value it uses.
             messages_path: None,
             generic_mcp_servers: generic_servers,
             // A fresh daemon root session.
@@ -280,7 +270,6 @@ mod tests {
         assert!(breakdown
             .assembled
             .contains("Image input: this model cannot see images"));
-        // Every static segment sits inside the cached prefix.
         for segment in &breakdown.segments {
             let inside = breakdown
                 .assembled

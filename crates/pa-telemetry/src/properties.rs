@@ -1,12 +1,6 @@
-//! Property maps for telemetry events.
-//!
-//! Contract: JSON primitives only - the privacy boundary; non-primitive
-//! values are rejected at insertion with a warning instead of being emitted.
-
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-/// A primitive-only property map.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Properties(Map<String, Value>);
 
@@ -16,8 +10,6 @@ impl Properties {
         Self(Map::new())
     }
 
-    /// Insert a property. Non-primitive values are rejected (warn + skip) so
-    /// no structured payload can ever reach a sink.
     pub fn set(&mut self, key: &str, value: Value) {
         if !is_primitive(&value) {
             tracing::warn!(key, value = %value, "rejected non-primitive telemetry property");
@@ -26,28 +18,21 @@ impl Properties {
         self.0.insert(key.to_string(), value);
     }
 
-    /// Insert an already-validated value (catalog sanitize path, the
-    /// primitive-map exception). Not public: the public surface stays
-    /// primitive-only.
     pub(crate) fn insert_validated(&mut self, key: &str, value: Value) {
         self.0.insert(key.to_string(), value);
     }
 
-    /// Merge every primitive of `other` into this map (later value wins).
     pub fn merge(&mut self, other: &Properties) {
         for (key, value) in other.iter() {
             self.0.insert(key.clone(), value.clone());
         }
     }
 
-    /// Insert a nested primitive map (values already primitive by
-    /// construction), e.g. `phase_timings`.
     pub fn set_map(&mut self, key: &str, value: &Properties) {
         self.0
             .insert(key.to_string(), Value::Object(value.0.clone()));
     }
 
-    /// Read back a property (test + schema-check surface).
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.get(key)
@@ -63,12 +48,10 @@ impl Properties {
         self.0.is_empty()
     }
 
-    /// Iterate `(key, value)` pairs, values guaranteed primitive.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Value)> {
         self.0.iter()
     }
 
-    /// Serialized form used by every sink (guaranteed an object).
     pub(crate) fn to_map(&self) -> &Map<String, Value> {
         &self.0
     }
@@ -80,7 +63,6 @@ impl From<Properties> for Map<String, Value> {
     }
 }
 
-/// True for JSON primitives only.
 pub(crate) fn is_primitive(value: &Value) -> bool {
     matches!(
         value,

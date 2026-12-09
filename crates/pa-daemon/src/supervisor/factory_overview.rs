@@ -1,20 +1,3 @@
-//! The supervisor's `factory_activity` `overview` arm: the read-only,
-//! all-session assembly behind the factory page's consolidated view.
-//!
-//! The supervisor owns the `overview` command: the request itself is
-//! never forwarded to a worker or a kernel. Its live half reads every
-//! owner's kernel through the non-arming `peek` action — the unscoped
-//! graph minus the rehydration re-arm, an additive executor read (the
-//! one executor seam this feature touches: `activity()` skips the
-//! re-arm for `peek` alone), so a display refresh in one session never
-//! completes another owner's interrupted flows and never boots or wakes
-//! an owner. Every owner the daemon knows contributes those live runs
-//! and its durable run records (the executor's registry under the
-//! owner's artifact dir), both projected into the same snapshot shape
-//! the scoped lane answers, keyed by owner identity, and filtered by the
-//! live predicate AFTER the overlay. No registry, ownership, or control
-//! behavior changes.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -298,18 +281,9 @@ impl Supervisor {
         )
     }
 
-    /// Spawn the live-half refresh: one guarded background read per
-    /// resident (never only the owners with durable records — a terminal
-    /// run whose children still run has no record), each folding into the
-    /// cache the moment it lands. The overview request never awaits any
-    /// of them — the reply stays bounded by the catalog scan, a busy
-    /// owner keeps its last rows until its read lands, and one owner's
-    /// pending read never delays another owner's fold.
     fn spawn_factory_live_refresh(self: &Arc<Self>, owners: &[ResidentOwner]) {
         let mut guard = self.factory_live.lock().unwrap();
         let cache = &mut *guard;
-        // A worker that left the resident list took its kernel with it:
-        // its rows go (the session's durable records still answer).
         cache.resident = owners.iter().map(ResidentOwner::live_key).collect();
         let resident = &cache.resident;
         cache.rows.retain(|worker, _| resident.contains(worker));
@@ -317,7 +291,7 @@ impl Supervisor {
         cache.warnings.retain(|worker, _| resident.contains(worker));
         for owner in owners {
             if !cache.in_flight.insert(owner.live_key()) {
-                continue; // this worker's read is still pending: never stack a second
+                continue;
             }
             let supervisor = Arc::clone(self);
             let owner = owner.clone();
@@ -328,11 +302,6 @@ impl Supervisor {
         }
     }
 
-    /// One owner's live read: the non-arming `peek` through its resident.
-    /// A resident that is still booting (its worker socket not yet wired,
-    /// its create not yet complete) has no live rows to read yet: `None`
-    /// skips it without a warning — the same silent empty the no-kernel
-    /// peek answers, never a boot-window "unavailable" flash on the page.
     async fn read_factory_live(
         self: &Arc<Self>,
         owner: &ResidentOwner,
@@ -372,13 +341,10 @@ impl Supervisor {
     ) {
         let mut cache = self.factory_live.lock().unwrap();
         cache.in_flight.remove(worker);
-        // The worker left the resident list while its read was out: its
-        // rows, timeout, or failure belong to nobody now.
         if !cache.resident.contains(worker) {
             return;
         }
         match outcome {
-            // Not route-ready yet: no live rows, no warning.
             None => {
                 cache.warnings.remove(worker);
             }
@@ -504,9 +470,6 @@ fn catalog_and_records(
     // out.
     let resident_ids: BTreeSet<&str> = live_owner_ids.iter().map(String::as_str).collect();
     let mut records: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    // The record paths the scan projects this pass: the cache prunes to
-    // them at the end, so entries for retired or aged-out records drop
-    // and the cache holds exactly the rows the page still lists.
     let mut projected: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for owner in owners.values() {
         let Some(log) = &owner.log else { continue };
@@ -526,9 +489,6 @@ fn catalog_and_records(
             }
         };
         let mut rows = Vec::new();
-        // The retention bound's gate: an owner with a resident worker
-        // reads its runs live, so its records are reachable rows, never
-        // ghosts that age out.
         let resident = resident_ids.contains(owner.id.as_str());
         for entry in entries.flatten() {
             let path = entry.path();
@@ -544,13 +504,6 @@ fn catalog_and_records(
                 ));
                 continue;
             };
-            // The retention bound: a durable-only row of an owner with
-            // no resident worker lists only while its record is younger
-            // than the window. An abandoned run's persisted running or
-            // paused state is the page's only claim for it, and a
-            // record nothing has written for this long has no live
-            // kernel behind it — the row stops listing; the record
-            // stays on disk.
             if !resident
                 && modified
                     .elapsed()
@@ -559,11 +512,6 @@ fn catalog_and_records(
                 continue;
             }
             projected.insert(path.clone());
-            // The mtime-keyed cache: an unchanged record reuses its
-            // last projection instead of re-reading and re-parsing on
-            // every poll; a changed one re-reads below. The guard drops
-            // before the read, so the miss path never re-locks against
-            // itself.
             let cached = {
                 let cache = records_cache.lock().unwrap();
                 cache
@@ -572,12 +520,6 @@ fn catalog_and_records(
                     .map(|cached| cached.row.clone())
             };
             let row = if let Some(cached) = cached {
-                // A cache hit re-serves the last projection, malformed
-                // included: the CachedRecord contract warns the
-                // malformed shape at every scan exactly as a fresh
-                // parse would, so a hit whose cached row is None warns
-                // again — the record's partial failure stays visible on
-                // every poll, never only the scan that first read it.
                 if cached.is_none() {
                     warnings.push(format!(
                         "session {}: malformed run record {}",
@@ -619,9 +561,6 @@ fn catalog_and_records(
                 rows.push(row);
             }
         }
-        // A stable order for disk-only rows: run ids, never a monotonic
-        // clock (the record's `started_at` is kernel-monotonic, not
-        // comparable across boots).
         rows.sort_by(|left, right| {
             left.get("runId")
                 .and_then(Value::as_str)
@@ -642,9 +581,6 @@ fn catalog_and_records(
     (owners, live_owner_ids, records, warnings)
 }
 
-/// Whether a merged row is LIVE in the page's sense — the exact rule the
-/// TUI's `FactoryRunSnapshot::is_live` reads: a live state, or children
-/// still in flight (a terminal run whose residents still run stays).
 fn row_is_live(row: &Value) -> bool {
     LIVE_RUN_STATES.contains(&row.get("state").and_then(Value::as_str).unwrap_or_default())
         || row
@@ -655,20 +591,12 @@ fn row_is_live(row: &Value) -> bool {
             > 0
 }
 
-/// The live half's fold of one successful `peek` reply: its run
-/// rows, each through the display-only allowlist. `None` marks a
-/// malformed reply (no `runs` list) — the warning path, never a
-/// silent zero.
 fn live_rows_from_snapshot(data: Option<&Value>) -> Option<Vec<Value>> {
     data.and_then(|data| data.get("runs"))
         .and_then(Value::as_array)
         .map(|runs| runs.iter().map(live_row).collect())
 }
 
-/// One owner's live-read outcome: the rows when the lane answered,
-/// busy when the read outlived its budget (the route's own timeout
-/// wording at `routing.rs`/`backpressure.rs`), and the real reason
-/// when the read actually failed.
 #[derive(Debug)]
 enum LiveRead {
     Rows(Vec<Value>),
@@ -676,12 +604,6 @@ enum LiveRead {
     Failed(String),
 }
 
-/// Classify one owner's `peek` reply: a successful reply folds its rows
-/// (a malformed one fails with the reason); the read budget elapsing is
-/// BUSY, never broken — a kernel whose event loop runs a synchronous
-/// cell holds the frame, and the owner keeps its last rows with no
-/// warning until a later poll answers; every other failure (a refused
-/// reply, a gone socket) carries its real reason into the warning.
 fn live_read_outcome(reply: &anyhow::Result<DaemonResponse>) -> LiveRead {
     match reply {
         Ok(response) if response.success => live_rows_from_snapshot(response.data.as_ref()).map_or(
@@ -699,18 +621,6 @@ fn live_read_outcome(reply: &anyhow::Result<DaemonResponse>) -> LiveRead {
     }
 }
 
-/// The fields a live snapshot row carries into the overview: the
-/// page's own row fields — the same cut the saved projection makes, so
-/// no declared run block, transition guards, milestone tail, pause
-/// reason, or budget ever travels to another session's page — plus
-/// the live lane's own `elapsedMs` age and the peek lane's `armed`
-/// marker (false only while the run still awaits its re-arm).
-/// `machine` and `nodes` project one level deeper; every other key
-/// drops. `usage` rides whole, so the kernel report's integer
-/// counters travel inside it — the saved projection's six counters
-/// plus `maxChildren`, a live-only limit the page never reads; what
-/// the cut removes is the run block's own copy under `machine.run`,
-/// never the counters.
 const LIVE_ROW_FIELDS: &[&str] = &[
     "runId",
     "specId",
@@ -721,9 +631,6 @@ const LIVE_ROW_FIELDS: &[&str] = &[
     "usage",
 ];
 
-/// One live node row's fields: the state report's status, counters,
-/// occupancy, and error — never the state-level `answerPreview` or
-/// `needsVerify` hint.
 const LIVE_NODE_FIELDS: &[&str] = &[
     "id",
     "status",
@@ -736,14 +643,8 @@ const LIVE_NODE_FIELDS: &[&str] = &[
     "error",
 ];
 
-/// One live entry row's fields: index, status, error. The needs-verify
-/// pair — the boolean and its `provisionalAnswer`, child answer text —
-/// never travels; the entry's owner reads it through its own scoped
-/// surfaces.
 const LIVE_ENTRY_FIELDS: &[&str] = &["index", "status", "error"];
 
-/// One live instance row's fields: identity, status, and the live
-/// child id the page's node parser reads.
 const LIVE_INSTANCE_FIELDS: &[&str] = &[
     "index",
     "entry",
@@ -754,10 +655,6 @@ const LIVE_INSTANCE_FIELDS: &[&str] = &[
     "error",
 ];
 
-/// Copy one object row field by field through a key allowlist; any
-/// other key drops. A non-object row projects to the empty object
-/// (the page's parser drops it, the same way the scoped lane's parser
-/// drops a malformed row).
 fn allowed_fields(row: &Value, keys: &[&str]) -> serde_json::Map<String, Value> {
     let mut projected = serde_json::Map::new();
     if let Some(object) = row.as_object() {
@@ -771,16 +668,6 @@ fn allowed_fields(row: &Value, keys: &[&str]) -> serde_json::Map<String, Value> 
     projected
 }
 
-/// One live snapshot row through the page's own field set — the saved
-/// projection's cut (the machine's state ids alone) plus the live
-/// lane's own `elapsedMs` and `armed`, with `nodes` one level deeper.
-/// The scoped `graph` lane keeps its own reply contract; the overview's
-/// copy never carries answer text (a paused needs-verify entry's
-/// `provisionalAnswer` stays with its owner's own surfaces) — the
-/// same privacy rule the saved projection applies to records, and the
-/// same field cut: the run page never mounts an overview row (owned
-/// rows open it over the scoped graph, foreign rows report their
-/// owner), so the page's row fields are all this copy ever needs.
 fn live_row(row: &Value) -> Value {
     let mut projected = allowed_fields(row, LIVE_ROW_FIELDS);
     projected.insert("machine".to_string(), saved_machine(row));
@@ -795,8 +682,6 @@ fn live_row(row: &Value) -> Value {
     Value::Object(projected)
 }
 
-/// One live node row through the display-only allowlist, its entries
-/// and instances one level deeper.
 fn live_node(node: &Value) -> Value {
     let mut projected = allowed_fields(node, LIVE_NODE_FIELDS);
     projected.insert(
@@ -810,7 +695,6 @@ fn live_node(node: &Value) -> Value {
     Value::Object(projected)
 }
 
-/// The rows of one node array, each through its own allowlist.
 fn allowed_rows(rows: Option<&Value>, keys: &[&str]) -> Vec<Value> {
     rows.and_then(Value::as_array)
         .map(|rows| {
@@ -821,14 +705,6 @@ fn allowed_rows(rows: Option<&Value>, keys: &[&str]) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Project one durable registry record into the page's row shape: the
-/// fields an overview row needs — identity, name, state, the machine's
-/// state ids, the node statuses, and the usage counters — derived from
-/// the persisted fields. The raw record never travels, and neither does
-/// the persisted machine's declared shape: prompts, params, answers,
-/// events, budgets, and pause reasons stay on disk (the page reads a
-/// saved row's machine for its state ids alone, and paints the saved
-/// marker, never a live elapsed age).
 fn saved_row(record: &Value) -> Option<Value> {
     let run_id = record.get("run_id").and_then(Value::as_str)?;
     if run_id.is_empty() {
@@ -845,13 +721,6 @@ fn saved_row(record: &Value) -> Option<Value> {
     }))
 }
 
-/// The machine's state ids alone — the cut BOTH halves make: the saved
-/// projection reads the persisted record, the live allowlist the
-/// kernel's own snapshot. The page's run parser reads
-/// `machine.states[].id` (`FactoryState::parse` needs only the id), so
-/// the declared rows — the run block with its copied defaults, the
-/// transitions and their guards, the order, and every state's callable,
-/// model, or subagent declaration — never travel to the page.
 fn saved_machine(record: &Value) -> Value {
     json!({
         "states": record
@@ -869,10 +738,6 @@ fn saved_machine(record: &Value) -> Value {
     })
 }
 
-/// One run's node rows from the persisted state map, in the run's own
-/// order: the status the executor derives (the last entry's status, or
-/// pending/cancelled), the entry statuses, the per-stage agent occupancy,
-/// and the error — never the prompts or answers the entries carry.
 fn saved_nodes(record: &Value) -> Vec<Value> {
     let Some(states) = record.get("states").and_then(Value::as_object) else {
         return Vec::new();
@@ -899,11 +764,8 @@ fn saved_nodes(record: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// One persisted state's node row.
 fn saved_node(state: &Value) -> Value {
     let entries = state.get("entries").and_then(Value::as_array);
-    // The executor's derived status: the last entry's status, else
-    // cancelled/pending (`_StateRun.status` in rlm/factory.py).
     let last_entry_status = entries
         .and_then(|entries| entries.last())
         .and_then(|entry| entry.get("status").and_then(Value::as_str));
@@ -946,8 +808,6 @@ fn saved_node(state: &Value) -> Value {
     })
 }
 
-/// The usage block derived from the persisted counters and the state map —
-/// the same counts the live `_usage_report` reads.
 fn saved_usage(record: &Value) -> Value {
     let running = record
         .get("states")
@@ -1052,11 +912,6 @@ mod tests {
         })
     }
 
-    /// The saved projection carries exactly the fields an overview row
-    /// needs — identity, name, state, the machine's state ids, the node
-    /// statuses, and the usage counters — and nothing else: the run
-    /// block, transitions, order, pause reasons, budgets, and milestone
-    /// events stay on disk with the prompts and answers.
     #[test]
     fn a_durable_record_projects_into_the_graph_row_shape() {
         let row = saved_row(&durable_record()).expect("the record projects");
@@ -1079,14 +934,6 @@ mod tests {
             !serialized.contains("params"),
             "the machine's bound params stay on disk:\n{serialized}"
         );
-        // The declared machine shape never travels: no run block (and
-        // none of its copied kernel defaults), no transitions, no order,
-        // no callable, no subagent name or model, no pause reason, no
-        // budget, and no milestone events — the page reads a saved row's
-        // machine for its state ids alone and paints the saved marker.
-        // The machine's key set pins the run block's absence exactly:
-        // `maxParallel` rides the usage block alone (the live lane's own
-        // `_usage_report` counter), never the machine's run block.
         let machine_keys: Vec<&str> = row["machine"]
             .as_object()
             .map(|machine| machine.keys().map(String::as_str).collect())
@@ -1097,8 +944,6 @@ mod tests {
             "the saved machine carries only its states:
 {serialized}"
         );
-        // (`transitionsFired` is the usage counter, so the substring
-        // pins live in the machine key set above, not the list below.)
         for absent in [
             "maxTransitions",
             "failurePolicy",
@@ -1118,22 +963,12 @@ mod tests {
                 "the saved row ships {absent}, a field the page never reads:\n{serialized}"
             );
         }
-        // A record without a run id is not a row.
         let identity_less = json!({"spec_id": "hold", "state": "running", "machine": {}});
         assert!(saved_row(&identity_less).is_none());
     }
 
-    /// The live half classifies a timed-out read as busy, not broken: a
-    /// kernel whose event loop runs a synchronous cell holds the peek
-    /// frame past the read budget, and the overview answers without the
-    /// "unavailable" warning (the owner keeps its durable rows; the next
-    /// poll re-reads). Every other failure carries its real reason.
     #[test]
     fn a_timed_out_live_read_is_busy_not_broken() {
-        // The route builds this wording from the one shared constant
-        // (`routing::WORKER_READ_TIMED_OUT`), so the classifier reads
-        // the same binding the route writes — a wording change cannot
-        // strand a busy owner as broken with this test green.
         let timeout: anyhow::Result<DaemonResponse> = Err(anyhow::anyhow!(WORKER_READ_TIMED_OUT));
         match live_read_outcome(&timeout) {
             LiveRead::Busy => {}
@@ -1192,14 +1027,6 @@ mod tests {
         }
     }
 
-    /// One owner's read folds into the live cache by outcome: a
-    /// successful read replaces its rows and stamps their read time; a
-    /// timed-out read keeps the rows with their OLD stamp and no warning
-    /// (the busy owner's live claim is bounded by the stamp's age at
-    /// serve time, and the next read that lands restores it); a real
-    /// failure keeps them and carries its reason; a skipped (booting)
-    /// owner keeps them with no warning. Every fold frees the owner's
-    /// in-flight slot.
     #[tokio::test]
     async fn one_owners_read_folds_into_the_live_cache() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1245,9 +1072,6 @@ mod tests {
             assert!(cache.warnings.is_empty());
             assert!(!cache.in_flight.contains("w-busy"));
         }
-        // A timed-out read keeps the rows and their OLD stamp: the busy
-        // owner's claim ages into the saved marker at serve time instead
-        // of staying an unqualified live row forever.
         let stamped = supervisor.factory_live.lock().unwrap().read_at["w-busy"];
         supervisor.fold_factory_live("w-busy", "busy", Some(timeout));
         {
@@ -1263,7 +1087,6 @@ mod tests {
             assert!(cache.warnings.is_empty(), "a busy owner is not a failure");
             assert!(!cache.in_flight.contains("w-busy"));
         }
-        // A real failure keeps them and carries its reason.
         supervisor.fold_factory_live("w-busy", "busy", Some(refused));
         {
             let cache = supervisor.factory_live.lock().unwrap();
@@ -1273,8 +1096,6 @@ mod tests {
                 "session busy: live factory graph unavailable: Kernel is not running"
             );
         }
-        // A skipped (booting) owner keeps its rows through the boot
-        // window and clears the owner's warning slot.
         supervisor.fold_factory_live("w-busy", "busy", None);
         {
             let cache = supervisor.factory_live.lock().unwrap();
@@ -1288,10 +1109,6 @@ mod tests {
         }
     }
 
-    /// The live cache is keyed by worker: a worker that left the resident
-    /// list loses its rows at the next refresh, and its read that lands
-    /// afterwards (the session passivated, or came back on a new worker)
-    /// restamps and warns nothing, while a worker that stays keeps its rows.
     #[tokio::test]
     async fn a_gone_workers_rows_drop_and_its_late_read_never_lands() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1360,11 +1177,7 @@ mod tests {
         assert!(!cache.in_flight.contains("w-gone/owner"));
     }
 
-    /// An owner re-admitted under a different worker starts a new
-    /// residency with an empty live half: the first overview after the
-    /// re-admission serves none of the previous worker's cached rows
-    /// (not as saved, not as live) before the new worker's read lands.
-    #[allow(clippy::await_holding_lock)] // the env guard must span the async overview read
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_readmitted_owner_serves_no_rows_from_its_previous_residency() {
         let _env = without_session_dir_override();
@@ -1378,7 +1191,6 @@ mod tests {
             })
             .expect("supervisor"),
         );
-        // The previous worker `w-old` cached one fresh live run.
         {
             let mut cache = supervisor.factory_live.lock().unwrap();
             cache.resident.insert("w-old".to_string());
@@ -1389,7 +1201,6 @@ mod tests {
             );
             cache.read_at.insert("w-old".to_string(), Instant::now());
         }
-        // The owner is re-admitted on `w-new`.
         supervisor
             .registry
             .insert(memory_only_resident("w-new", "owner"))
@@ -1403,11 +1214,6 @@ mod tests {
         );
     }
 
-    /// A memory-only resident (no session file: the saved catalog never
-    /// lists it, no ledger edge reaches it) joins the overview through
-    /// the resident push alone, and its cached live rows — the
-    /// background refresh's last successful read — reach the reply with
-    /// their owner/run identity and progress, marked live while fresh.
     #[allow(clippy::await_holding_lock)] // the env guard must span the async overview read
     #[tokio::test]
     async fn a_memory_only_residents_cached_live_rows_reach_the_overview() {
@@ -1424,9 +1230,6 @@ mod tests {
         );
         let resident = memory_only_resident("w-mem", "mem-owner");
         supervisor.registry.insert(Arc::clone(&resident)).await;
-        // The background refresh's last successful read cached one live
-        // run for it — through the fold's projection, the production
-        // cache shape — stamped now.
         {
             let mut cache = supervisor.factory_live.lock().unwrap();
             cache.rows.insert(
@@ -1460,9 +1263,6 @@ mod tests {
             });
         assert_eq!(row["saved"], false, "a fresh cached row serves live");
         assert_eq!(row["state"], "paused", "the run's state rides the row");
-        // The peek lane omits the marker on a fresh run; the served row
-        // carries it explicit null — the key's presence is the page's
-        // live-backing provenance, so the fill must survive the merge.
         assert_eq!(
             row.get("armed"),
             Some(&Value::Null),
@@ -1478,12 +1278,6 @@ mod tests {
         );
     }
 
-    /// Cached live rows older than the freshness bound (two page poll
-    /// windows) never serve as unqualified live: the saved marker rides
-    /// them until a later read restamps them. This is the busy-owner and
-    /// closed-page bound — a snapshot with no confirmed read behind it
-    /// must not paint a ticking live claim, even while the run it holds
-    /// may still be executing behind its owner's pending read.
     #[allow(clippy::await_holding_lock)] // the env guard must span the async overview read
     #[tokio::test]
     async fn stale_cached_live_rows_serve_saved_not_live() {
@@ -1502,8 +1296,6 @@ mod tests {
         supervisor.registry.insert(Arc::clone(&resident)).await;
         {
             let mut cache = supervisor.factory_live.lock().unwrap();
-            // The cached rows are the fold's projection output — the
-            // production cache shape, never the raw lane wire.
             cache.rows.insert(
                 "w-stale/stale-owner".to_string(),
                 live_rows_from_snapshot(Some(&json!({ "runs": [live_snapshot_row()] })))
@@ -1541,13 +1333,6 @@ mod tests {
         );
     }
 
-    /// One busy owner never delays another owner's refresh: each
-    /// resident's read folds into the cache the moment it lands, so a
-    /// healthy owner's rows reach the overview while the busy owner's
-    /// read is still pending — never behind an all-owner completion
-    /// barrier — and the reply itself stays nonblocking. At most one
-    /// read per owner is in flight: a poll that returns while a read is
-    /// pending never stacks a second one.
     #[allow(clippy::await_holding_lock)] // the env guard must span the async overview read
     #[tokio::test]
     async fn a_busy_owner_never_delays_a_healthy_owners_refresh() {
@@ -1600,10 +1385,6 @@ mod tests {
                 }
             }
         });
-        // Poll the overview until the healthy owner's run reads live —
-        // the deadline sits UNDER the busy owner's 5 s read budget, so
-        // the test fails on any design that folds only after every
-        // owner's read lands.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let started = Instant::now();
@@ -1635,11 +1416,6 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // A second refresh pass while the busy read is still pending:
-        // the healthy row landed inside the first pass, so the busy
-        // owner's read has barely started its 5 s budget — the pass must
-        // not stack a second read on it, and its reply still serves the
-        // healthy owner's row.
         let response = supervisor.factory_overview("c2", "factory_activity").await;
         assert!(
             response.success,
@@ -1658,16 +1434,10 @@ mod tests {
             }),
             "the healthy owner's row still serves live on the second pass: {second_runs:#?}"
         );
-        // At most one read per owner in flight: the busy owner's channel
-        // saw exactly one peek across both passes (a pass that stacks
-        // reads would stack requests).
         let mut busy_requests = 0;
         while busy_rx.try_recv().is_ok() {
             busy_requests += 1;
         }
-        // The window sits far under the busy read's 5 s budget, so a
-        // guarded pass has nothing left to send; a stacked read would
-        // land inside it.
         let stacked = tokio::time::timeout(Duration::from_millis(100), busy_rx.recv()).await;
         assert!(
             stacked.is_err(),
@@ -1679,8 +1449,6 @@ mod tests {
         );
     }
 
-    /// One memory-only resident: a worker descriptor with no session
-    /// file, its durable identity the active id alone.
     fn memory_only_resident(worker_id: &str, active_session_id: &str) -> Arc<ResidentWorker> {
         let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
             "version": 2,
@@ -1705,9 +1473,6 @@ mod tests {
         )
     }
 
-    /// The live predicate keeps live states and terminal runs with running
-    /// children, and drops fully terminal rows — the exact rule the
-    /// kernel's unscoped list and the TUI's `is_live` share.
     #[test]
     fn the_live_predicate_matches_the_pages_own_rule() {
         let live =
@@ -1717,9 +1482,6 @@ mod tests {
         assert!(row_is_live(&live("done", 2)));
         assert!(!row_is_live(&live("done", 0)));
         assert!(!row_is_live(&live("failed", 0)));
-        // A running row without a usage block is live: `LIVE_RUN_STATES`
-        // keeps every live state before the usage read, the same rule the
-        // TUI's `FactoryRunSnapshot::is_live` applies.
         assert!(row_is_live(&json!({ "state": "running" })));
         assert!(!row_is_live(&json!({})));
     }
@@ -1734,8 +1496,6 @@ mod tests {
         }
     }
 
-    /// One minimal saved session file (the scan's exact shapes), written
-    /// wherever the caller needs it.
     fn write_saved_session(dir: &std::path::Path, id: &str, name: &str) -> PathBuf {
         let path = dir.join(format!("{id}.jsonl"));
         std::fs::create_dir_all(dir).expect("sessions dir");
@@ -1749,8 +1509,6 @@ mod tests {
         path
     }
 
-    /// One owner's durable run record under its artifact dir (the
-    /// executor's own layout under the log's implied artifact root).
     fn write_run_record(log: &std::path::Path, record: &Value) {
         let artifact_dir = session_artifact_dir_for_log(log).expect("artifact dir for log");
         let dir = artifact_dir.join(FACTORY_RUNS_DIR_NAME);
@@ -1765,21 +1523,14 @@ mod tests {
         .expect("write run record");
     }
 
-    /// An unreadable sessions catalog warns instead of answering a
-    /// successful empty overview, while a missing directory stays an
-    /// empty catalog: the difference the shared `list_sessions` fold
-    /// erases.
     #[test]
     fn an_unreadable_catalog_warns_but_a_missing_one_stays_empty() {
         let dir = tempfile::tempdir().expect("temp dir");
         let agent_dir = dir.path().join("agent");
-        // A missing sessions directory: no owners, no warnings.
         let missing = agent_dir.join("sessions-missing");
         let (owners, _, records, warnings) =
             catalog_and_records(&no_roots(&missing), &[], &FactoryRecordsCache::default());
         assert!(owners.is_empty() && records.is_empty() && warnings.is_empty());
-        // A sessions path that is a regular file (ENOTDIR, the probe's
-        // shape): the read failure warns — never a silent empty catalog.
         let unreadable = agent_dir.join("sessions");
         std::fs::create_dir_all(&agent_dir).expect("agent dir");
         std::fs::write(&unreadable, "not a directory").expect("regular file");
@@ -1794,11 +1545,6 @@ mod tests {
         );
     }
 
-    /// A passive child of a custom session directory's resident joins the
-    /// overview through that directory's own ledger: the parent root
-    /// walks against the custom dir's spawn edges (a passive child's log
-    /// sits outside the default catalog, so the ledger edge is the only
-    /// route to it).
     #[test]
     fn a_custom_directory_root_walks_its_own_ledger() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1827,8 +1573,6 @@ mod tests {
                 refine_child: false,
             })
             .expect("append ledger spawn");
-        // The child is outside the default sessions catalog; the custom
-        // dir's ledger edge is the only route to it.
         let default_sessions = agent_dir.join("sessions");
         std::fs::create_dir_all(&default_sessions).expect("default sessions dir");
         let mut ledgers = BTreeMap::new();
@@ -1864,14 +1608,6 @@ mod tests {
         );
     }
 
-    /// An old durable record of an owner with no resident worker does
-    /// not list: the executor retires a record only when its run goes
-    /// terminal, so an abandoned run keeps its persisted running or
-    /// paused state forever — without the record-age bound the page
-    /// folds every ghost a session ever left, and the live runs the
-    /// page exists for drown in them. A fresh record of the same owner
-    /// lists, marked saved: the bound is the record's age, never the
-    /// owner's erasure (the record stays on disk).
     #[allow(clippy::await_holding_lock)] // the env guard must span the async overview read
     #[tokio::test]
     async fn an_old_durable_record_of_a_non_resident_owner_does_not_list() {
@@ -1885,8 +1621,6 @@ mod tests {
             "machine": {"states": [], "transitions": [], "order": []},
         });
         write_run_record(&owner_log, &record);
-        // The abandoned run's shape: nothing has written its record for
-        // longer than the retention window.
         let record_path = session_artifact_dir_for_log(&owner_log)
             .expect("artifact dir")
             .join(FACTORY_RUNS_DIR_NAME)
@@ -1906,7 +1640,6 @@ mod tests {
             })
             .expect("supervisor"),
         );
-        // No resident owns the run, so the aged record does not list.
         let response = supervisor.factory_overview("c1", "factory_activity").await;
         assert!(response.success, "the overview answered: {response:?}");
         let runs = response
@@ -1923,8 +1656,6 @@ mod tests {
             "an aged durable record of a non-resident owner never lists:
 {runs:#?}"
         );
-        // A fresh record of the same owner lists, marked saved: the
-        // bound gates the record's age, not the owner's rows.
         write_run_record(
             &owner_log,
             &json!({
@@ -1949,18 +1680,6 @@ mod tests {
         assert_eq!(row["saved"], true, "a durable-only row serves saved");
     }
 
-    /// The scan reads a record once per change, not once per poll: the
-    /// mtime-keyed cache reuses an unchanged record's last projection
-    /// (a rewrite that leaves the file's modification time alone is not
-    /// re-read), a touched record re-reads, and a record the scan stops
-    /// projecting — an aged-out ghost — prunes its entry, so the cache
-    /// holds exactly the rows the page still lists. The same aged
-    /// record under a RESIDENT owner lists: the retention bound gates
-    /// non-resident ghosts alone, never a live owner's records. A
-    /// malformed record's warning fires on EVERY scan — its cached
-    /// None projection warns again on a hit, never only the scan that
-    /// first read it, so the page's partial-failure contract stays
-    /// visible on every poll.
     #[test]
     fn unchanged_records_reuse_their_last_projection_and_prune_when_they_leave() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1973,8 +1692,6 @@ mod tests {
                 "machine": {"states": [], "transitions": [], "order": []},
             })
         };
-        // The record's FILE is the cache key, so the rewrite below keeps
-        // the same path with a different run id inside it.
         let record_path = session_artifact_dir_for_log(&owner_log)
             .expect("artifact dir")
             .join(FACTORY_RUNS_DIR_NAME)
@@ -2009,13 +1726,10 @@ mod tests {
             (owners, records, warnings)
         };
         let gone: Vec<ResidentOwner> = Vec::new();
-        // The first scan reads and caches the record.
         let (owners, records, warnings) = scan(&gone, &cache);
         assert_eq!(owners.len(), 1, "the saved session is the one owner");
         assert!(warnings.is_empty(), "no partial failures: {warnings:?}");
         assert_eq!(records["cache-owner"][0]["runId"], "run-c1");
-        // A rewrite that leaves the modification time alone is not
-        // re-read: the cached projection still answers.
         let stamped = std::fs::metadata(&record_path)
             .expect("stat the record")
             .modified()
@@ -2031,15 +1745,12 @@ mod tests {
             records["cache-owner"][0]["runId"], "run-c1",
             "an unchanged record reuses its last projection instead of re-reading"
         );
-        // A touched record re-reads: the modification time moved.
         set_mtime(SystemTime::now());
         let (_, records, _) = scan(&gone, &cache);
         assert_eq!(
             records["cache-owner"][0]["runId"], "run-c2",
             "a changed record re-reads"
         );
-        // An aged-out record stops listing and its cache entry prunes,
-        // so the cache holds exactly the rows the page still lists.
         set_mtime(SystemTime::now() - FACTORY_SAVED_RECORD_RETENTION - Duration::from_secs(1));
         let (_, records, _) = scan(&gone, &cache);
         assert!(
@@ -2052,8 +1763,6 @@ mod tests {
             cache.lock().unwrap().is_empty(),
             "the scan prunes entries it no longer projects"
         );
-        // The retention bound gates ghosts alone: the same aged record
-        // under a resident owner lists — its kernel reads the runs live.
         let residents = vec![ResidentOwner {
             id: "cache-owner".to_string(),
             active_session_id: "cache-owner".to_string(),
@@ -2066,10 +1775,6 @@ mod tests {
             records["cache-owner"][0]["runId"], "run-c2",
             "a resident owner's record lists unaged"
         );
-        // A malformed record's warning fires on EVERY scan, its cached
-        // None projection included — never only the scan that first
-        // read it: the page's partial-failure contract stays visible on
-        // every poll, exactly as a fresh parse would.
         let bad_record = session_artifact_dir_for_log(&owner_log)
             .expect("artifact dir")
             .join(FACTORY_RUNS_DIR_NAME)
@@ -2103,17 +1808,6 @@ mod tests {
         );
     }
 
-    /// One live snapshot row in the lane's wire shape (`_wire_payload`'s
-    /// camelCase of the compact `_graph_snapshot`), with a paused
-    /// needs-verify entry — the child answer text that must never
-    /// travel — and a state-level `answerPreview`, an unparsed extra
-    /// the allowlist must drop too. The peek lane omits `armed` on a
-    /// fresh executing run (it marks only a rehydrated one false), so
-    /// the row omits the key too. The `usage` block carries the
-    /// kernel report's real keys (`_usage_report`'s camelCase,
-    /// `maxParallel`/`maxChildren` included) — the block rides whole,
-    /// so a fixture without them would pass cuts the real row never
-    /// makes.
     fn live_snapshot_row() -> Value {
         json!({
             "runId": "run-live",
@@ -2164,13 +1858,6 @@ mod tests {
         })
     }
 
-    /// The live half folds the snapshot reply's rows through the page's
-    /// own field set — the saved projection's cut plus the live lane's
-    /// `elapsedMs` and `armed`: the page's row fields survive, while the
-    /// declared run block, transitions, milestone events, budget, pause
-    /// reason, and a needs-verify entry's provisional answer (child
-    /// answer text) never travel — the live half of the saved
-    /// projection's privacy AND field rules.
     #[test]
     fn the_live_half_sheds_answer_text_and_keeps_the_page_fields() {
         let reply = json!({ "runs": [live_snapshot_row()] });
@@ -2184,20 +1871,11 @@ mod tests {
         assert_eq!(row["nodes"][0]["entries"][0]["status"], "error");
         assert_eq!(row["nodes"][0]["instances"][0]["child"], "child-1");
         assert_eq!(row["usage"]["spawns"], 1);
-        // The peek lane omits `armed` on a fresh run (it marks only a
-        // rehydrated one false) and the page routes by the marker's
-        // PRESENCE: the allowlist fills the absent key with null, so a
-        // live-cached row always carries the marker the router reads —
-        // a projection that dropped absent keys would strand every
-        // fresh run on the page's saved report.
         assert_eq!(
             row.get("armed"),
             Some(&Value::Null),
             "the absent armed marker folds to explicit null on the served row"
         );
-        // The peek lane marks a still-unarmed rehydrated run false: the
-        // marker rides the allowlist untouched, so the merge can paint
-        // the saved marker for a run no loop drives.
         let mut unarmed = live_snapshot_row();
         unarmed["armed"] = json!(false);
         let rows = live_rows_from_snapshot(Some(&json!({ "runs": [unarmed] })))
@@ -2208,8 +1886,6 @@ mod tests {
             !serialized.contains("SENTINEL"),
             "no child answer or unparsed preview travels:\n{serialized}"
         );
-        // The machine's key set pins the run block's absence exactly,
-        // the same cut the saved projection makes.
         let machine_keys: Vec<&str> = row["machine"]
             .as_object()
             .map(|machine| machine.keys().map(String::as_str).collect())
@@ -2224,11 +1900,6 @@ mod tests {
             json!([{"id": "hold"}]),
             "the live machine ships its state ids alone:\n{serialized}"
         );
-        // `usage` rides whole through `LIVE_ROW_FIELDS`: the saved
-        // projection's six counters plus the live-only `maxChildren`
-        // limit, an integer the page never reads, so the absent list
-        // cannot name any of them — the machine key-set assert above
-        // pins the run block's own copy under `machine.run` out.
         assert_eq!(
             row["usage"],
             live_snapshot_row()["usage"],
@@ -2249,18 +1920,10 @@ mod tests {
                 "the live row ships {absent}, a field the page never reads:\n{serialized}"
             );
         }
-        // A reply without the runs list is malformed — the warning
-        // path, never a silent zero.
         assert!(live_rows_from_snapshot(Some(&json!({}))).is_none());
         assert!(live_rows_from_snapshot(None).is_none());
     }
 
-    /// A roster-known passivated owner of a custom session directory
-    /// stays in the overview: `worker_idle_passivation` removes registry
-    /// residency, but the roster keeps the owner's row with its custom
-    /// `sessionFile` and the saved catalog never lists that directory —
-    /// the roster root (not residency) is what keeps the owner and its
-    /// passive child readable, through that directory's own ledger.
     #[allow(clippy::await_holding_lock)] // the env guard must span the async overview read
     #[tokio::test]
     async fn a_passivated_custom_directory_owner_stays_in_the_overview() {
@@ -2277,8 +1940,6 @@ mod tests {
                 "machine": {"states": [], "transitions": [], "order": []},
             }),
         );
-        // The owner's passive child at the real nested layout, reachable
-        // only through the custom directory's ledger edge.
         let child_log = write_saved_session(
             &session_artifact_dir_for_log(&owner_log)
                 .expect("owner artifact dir")
@@ -2293,11 +1954,6 @@ mod tests {
                 "machine": {"states": [], "transitions": [], "order": []},
             }),
         );
-        // The child edge in the DEFAULT sessions dir's ledger — the
-        // placement production admission writes (`record_rlm_child_
-        // admission` ignores the create's sessionDir), so the roster
-        // root's walk must consult the default ledger, not just its own
-        // directory's.
         let default_sessions = agent_dir.join("sessions");
         std::fs::create_dir_all(&default_sessions).expect("default sessions dir");
         let ledger =
@@ -2322,8 +1978,6 @@ mod tests {
             })
             .expect("supervisor"),
         );
-        // The roster row a passivated owner keeps: an inactive top-level
-        // entry with its custom sessionFile.
         {
             let mut roster = supervisor.roster.lock().unwrap();
             roster.write_seeded(

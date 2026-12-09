@@ -1,7 +1,3 @@
-//! The saved-catalog loading lifecycle: a terminal `list_saved_sessions`
-//! failure settles the entry anchor's wait and reports the honest error —
-//! an Enter after the failure opens the default row, and the fetch
-//! re-arms on the next query change (TS `rearmSavedSearchFetch`).
 #![cfg(unix)]
 #![warn(clippy::allow_attributes_without_reason)]
 
@@ -18,8 +14,6 @@ use serde_json::{json, Value};
 
 use support::{respond, respond_failure, write_json};
 
-/// The failure the daemon answers `list_saved_sessions` with (the honest terminal error class: the
-/// scan itself refused).
 const SAVED_SCAN_ERROR: &str = "the session scan failed: no such directory";
 
 struct MockSupervisor {
@@ -35,8 +29,6 @@ impl MockSupervisor {
         }
     }
 
-    /// Serve one agents-view connection: the roster answers one live session; the catalog answers
-    /// the terminal failure.
     fn serve(self) {
         let (stream, _) = self.listener.accept().expect("accept view connection");
         stream
@@ -106,8 +98,6 @@ impl MockSupervisor {
     }
 }
 
-/// One line with a bounded quiet window; `None` ends the serve loop on EOF or the quiet cap (a
-/// failing test's teardown never hangs the thread).
 fn read_line(reader: &mut BufReader<UnixStream>) -> Option<String> {
     const QUIET_WINDOW_MS: u32 = 60;
     let mut quiet_windows: u32 = 0;
@@ -137,8 +127,6 @@ fn read_line(reader: &mut BufReader<UnixStream>) -> Option<String> {
     }
 }
 
-/// One view options set: anchored on a session whose row can only come from the saved catalog (the
-/// roster carries a different live session).
 fn view_options(socket: &std::path::Path) -> AgentsViewOptions {
     AgentsViewOptions {
         session_dir: Some(PathBuf::from("/tmp/none-such-sessions")),
@@ -147,8 +135,6 @@ fn view_options(socket: &std::path::Path) -> AgentsViewOptions {
     }
 }
 
-/// The terminal saved-catalog failure settles the entry anchor's wait: the status line keeps the
-/// honest error, and an Enter after the failure opens the default row (never the loading hint).
 #[tokio::test]
 async fn a_terminal_saved_catalog_failure_settles_the_anchor_wait() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -159,11 +145,7 @@ async fn a_terminal_saved_catalog_failure_settles_the_anchor_wait() {
 
     let plan = AgentsHeadlessPlan {
         steps: vec![
-            // The roster snapshot and the failed catalog land inside the settle window; the failure
-            // settles the anchor's wait.
             AgentsStep::WaitSettle { timeout_ms: 2000 },
-            // Enter after the failure: pre-settle it would re-arm the loading hint instead of
-            // opening the default row.
             AgentsStep::Key("enter".to_string()),
         ],
         width: 120,
@@ -178,8 +160,6 @@ async fn a_terminal_saved_catalog_failure_settles_the_anchor_wait() {
     .expect("the agents view run")
     .outcome;
 
-    // The saved catalog was asked for (the lifecycle's fetch really ran) and answered with the
-    // terminal failure.
     {
         let requests = saved_requests.lock().unwrap();
         assert_eq!(
@@ -197,8 +177,6 @@ async fn a_terminal_saved_catalog_failure_settles_the_anchor_wait() {
         frames_text.contains(SAVED_SCAN_ERROR),
         "the error names the scan failure: {frames_text}"
     );
-    // The loading hint never re-armed: the last frames carry the error, and Enter opened the
-    // default row instead of parking the open.
     assert!(
         !outcome
             .frames
@@ -216,8 +194,6 @@ async fn a_terminal_saved_catalog_failure_settles_the_anchor_wait() {
     let _ = server.join();
 }
 
-/// The failed fetch re-arms on the next query change (TS `rearmSavedSearchFetch`): a typed query
-/// after the failure sends a SECOND saved-catalog request.
 #[tokio::test]
 async fn a_failed_fetch_rearms_on_the_next_query_change() {
     let dir = tempfile::TempDir::new().expect("temp dir");
@@ -250,7 +226,6 @@ async fn a_failed_fetch_rearms_on_the_next_query_change() {
         2,
         "the query change after the failure re-armed the saved-catalog fetch: {requests:?}"
     );
-    // The typed query survived into the outcome (the view state rides it).
     assert_eq!(outcome.query.as_deref(), Some("q"));
     let _ = server.join();
 }

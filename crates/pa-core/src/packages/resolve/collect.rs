@@ -1,6 +1,3 @@
-//! Package resource collection: the manifest, convention-directory, and
-//! filter-pattern flows behind a package's contributed resources.
-
 use std::path::{Path, PathBuf};
 
 use super::super::PackageManager;
@@ -13,8 +10,6 @@ use super::{
 };
 
 impl PackageManager {
-    /// Collect a package's resources. True when the package contributes any
-    /// resources (filter patterns always count as contributing).
     pub(super) fn collect_package_resources(
         package_root: &Path,
         accumulator: &mut ResourceAccumulator,
@@ -62,11 +57,9 @@ impl PackageManager {
             let dir = package_root.join(resource_type_dir_name(resource_type));
             if dir.exists() {
                 for file in collect_resource_files(&dir, resource_type) {
-                    accumulator.map(resource_type).add(
-                        &file,
-                        metadata.clone(),
-                        /*disabled_by*/ None,
-                    );
+                    accumulator
+                        .map(resource_type)
+                        .add(&file, metadata.clone(), None);
                 }
                 has_any_dir = true;
             }
@@ -74,8 +67,6 @@ impl PackageManager {
         has_any_dir
     }
 
-    /// One resource kind of a package with user filter patterns applied on
-    /// top of the package's own manifest patterns.
     fn apply_package_filter(
         package_root: &Path,
         user_patterns: &[String],
@@ -84,7 +75,6 @@ impl PackageManager {
         metadata: &PathMetadata,
     ) {
         let all_files = Self::collect_manifest_files(package_root, resource_type);
-        // An explicit empty list disables this resource type.
         if user_patterns.is_empty() {
             for file in &all_files {
                 accumulator.map(resource_type).add(
@@ -104,8 +94,6 @@ impl PackageManager {
         }
     }
 
-    /// All files a package offers for one kind: manifest entries (filtered by
-    /// the manifest's own override patterns) or the convention directory.
     fn collect_manifest_files(package_root: &Path, resource_type: ResourceType) -> Vec<PathBuf> {
         let manifest = read_pi_manifest(package_root);
         let entries = manifest
@@ -135,8 +123,6 @@ impl PackageManager {
         collect_resource_files(&convention_dir, resource_type)
     }
 
-    /// Manifest entries of one kind: non-override entries resolve to paths
-    /// (plain or glob), override patterns filter them.
     fn add_manifest_entries(
         entries: Option<&[String]>,
         root: &Path,
@@ -156,11 +142,9 @@ impl PackageManager {
         let enabled_paths = apply_patterns(&all_files, &patterns, root);
         for file in all_files {
             if enabled_paths.contains(&file) {
-                accumulator.map(resource_type).add(
-                    &file,
-                    metadata.clone(),
-                    /*disabled_by*/ None,
-                );
+                accumulator
+                    .map(resource_type)
+                    .add(&file, metadata.clone(), None);
             }
         }
     }
@@ -181,8 +165,6 @@ impl PackageManager {
         collect_files_from_paths(&resolved, resource_type)
     }
 
-    /// Manifest-less default collection for one kind: manifest entries when
-    /// present, else the convention directory.
     fn collect_default_resources(
         package_root: &Path,
         resource_type: ResourceType,
@@ -206,11 +188,9 @@ impl PackageManager {
         let dir = package_root.join(resource_type_dir_name(resource_type));
         if dir.exists() {
             for file in collect_resource_files(&dir, resource_type) {
-                accumulator.map(resource_type).add(
-                    &file,
-                    metadata.clone(),
-                    /*disabled_by*/ None,
-                );
+                accumulator
+                    .map(resource_type)
+                    .add(&file, metadata.clone(), None);
             }
         }
     }

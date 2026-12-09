@@ -1,28 +1,14 @@
-//! The interaction-telemetry concern: the pa-tui interactive loop reports
-//! through the `InteractionTelemetry` trait. Interactions only count into
-//! the session run's counters, which ride its one `tui exit` event. The
-//! standalone events remain their own (TS parity, plus upstream additions):
-//! `agent command used`, `tui ipython bash rendered` — the
-//! settled-shell-cell metric upstream #3307 tracks per render, kept intact
-//! from main.
-
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::{Future, PathBuf, Pin};
 
-/// The interactive client's telemetry: per-session-run adoption counters
-/// flushed with `tui exit`, plus the standalone events — the TS
-/// `agent command used`, the upstream #3307 `tui ipython bash rendered` — each on a one-shot client. Telemetry must
-/// never fail the session: opt-out or a broken install id drops the events.
 pub(super) struct CliInteractionTelemetry {
     pub(super) cwd: PathBuf,
     pub(super) agent_dir: PathBuf,
     pub(super) counters: Mutex<TuiCounters>,
 }
 
-/// The session run's adoption counters (`tui_*_count`, `feature_*_count`,
-/// `input_*`) and its terminal capability flags.
 #[derive(Default)]
 pub(super) struct TuiCounters {
     counts: BTreeMap<String, u64>,
@@ -42,7 +28,6 @@ impl CliInteractionTelemetry {
         pa_core::settings::SettingsManager::create(&self.cwd, &self.agent_dir)
     }
 
-    /// A one-shot client, or `None` when telemetry is opted out.
     fn client(&self) -> Option<pa_telemetry::TelemetryClient> {
         let settings = self.settings();
         if crate::mode::telemetry_disabled(&settings) {
@@ -54,8 +39,6 @@ impl CliInteractionTelemetry {
         ))
     }
 
-    /// Count only while telemetry is on, so turning it on later never
-    /// sends what happened while it was off.
     fn with(&self, update: impl FnOnce(&mut TuiCounters)) {
         if crate::mode::telemetry_disabled(&self.settings()) {
             return;
@@ -282,9 +265,6 @@ impl pa_tui::interactive::InteractionTelemetry for CliInteractionTelemetry {
         turn_active: bool,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            // Every session run of the process shares these counters (the
-            // agents view hands one telemetry handle to each session it
-            // opens), so each `tui exit` takes what its run counted.
             let counters = std::mem::take(
                 &mut *self
                     .counters
@@ -309,9 +289,6 @@ impl pa_tui::interactive::InteractionTelemetry for CliInteractionTelemetry {
     }
 
     fn command_used(&self, command: &'static str) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        // `agent command used` (TS `captureAgentCommandUsed`): every
-        // submitted builtin reports from the client, session commands
-        // included (the session engine reports none).
         Box::pin(async move {
             let Some(client) = self.client() else {
                 return;
@@ -330,8 +307,6 @@ mod tests {
 
     use super::CliInteractionTelemetry;
 
-    /// Interactions while telemetry is off never count, so a later
-    /// `/telemetry on` cannot send them with `tui exit`.
     #[test]
     fn interactions_while_off_never_count() {
         crate::mode::tests::with_clean_telemetry_env(|| {
@@ -364,8 +339,6 @@ mod tests {
         assert_eq!(counters.counts.get("tui_scroll_count"), Some(&1));
     }
 
-    /// The agents view shares one telemetry handle across the sessions it
-    /// opens: each `tui exit` reports only its own run's interactions.
     #[test]
     fn each_tui_exit_reports_only_its_own_run() {
         crate::mode::tests::with_clean_telemetry_env(|| {

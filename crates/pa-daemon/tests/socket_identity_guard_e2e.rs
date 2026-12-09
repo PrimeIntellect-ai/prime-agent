@@ -1,36 +1,3 @@
-//! Bind-time socket-identity guard e2e (the bind-choreography parity
-//! audit's D1 fix): the three exit cleanups used to pass a cleanup-time
-//! `socket_identity(path)` read as their own "expected" guard, comparing a
-//! fresh read with itself - the guard never discriminated, so any file
-//! REPLACED at the path after the bind was unlinked by the dying owner's
-//! exit. TS captures the identity at LISTEN time (daemon-supervisor.ts:879,
-//! daemon-mode.ts:718) and compares THAT at exit (daemon-mode.ts:1078-1080),
-//! so a replaced file survives the old owner's exit. The fix carries the
-//! bind-time capture to the three call sites; these oracles pin the
-//! replaced-file direction at each of them:
-//!
-//! * `supervisor_lost.rs` `exit_orphaned` - the reachable failure: a
-//!   force-stopped worker survives its stop verdict, the supervisor
-//!   relaunches its replacement on the SAME deterministic path
-//!   (supervision.rs reuses `descriptor.socket_path`), and the survivor's
-//!   late orphan exit must not unlink the replacement's live socket.
-//! * `worker.rs` `exit_after_close` - the same class through the routed
-//!   `shutdown` arm.
-//! * `supervisor.rs` `run`'s exit cleanup - the external-sweep edge: the
-//!   socket file is removed under a serving supervisor, a successor binds
-//!   the path, and the original's graceful exit must not unlink the
-//!   successor's live socket.
-//!
-//! The still-ours direction (the unlink DOES run on the same exit paths
-//! when the file is the binder's own) is pinned by the in-tree controls
-//! `worker_orphan_exit_e2e::orphaned_worker_exits_when_the_supervisor_socket_never_answers`
-//! and
-//! `supervisor_e2e::shutdown::a_sigterm_exits_the_supervisor_through_the_graceful_drain`,
-//! plus the routed-shutdown control below. Each replacement is bound with
-//! the original file renamed aside first: a freed inode can be handed
-//! straight back to a fresh bind, which the dev+ino gate cannot see, so
-//! keeping the original inode allocated guarantees the identities differ
-//! and the oracle is never vacuous on inode reuse.
 #![cfg(unix)]
 
 #[path = "support/daemon_socket.rs"]
@@ -45,17 +12,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// The filesystem identity the guard compares: dev + ino of the file
-/// currently at the path.
 fn socket_identity(path: &Path) -> (u64, u64) {
     let metadata = std::fs::symlink_metadata(path).expect("stat socket file");
     (metadata.dev(), metadata.ino())
 }
 
-/// Bind a replacement listener at `socket` while the original file is
-/// renamed aside: the original inode stays allocated, so the replacement's
-/// identity is guaranteed to differ from `original_identity`. Returns the
-/// replacement listener and its identity.
 fn bind_replacement_at(socket: &Path, original_identity: (u64, u64)) -> (UnixListener, (u64, u64)) {
     let aside: PathBuf = socket.parent().expect("socket parent").join(format!(
         "{}.replaced-aside",
@@ -74,8 +35,6 @@ fn bind_replacement_at(socket: &Path, original_identity: (u64, u64)) -> (UnixLis
     (replacement, identity)
 }
 
-/// A live replacement socket must answer connects after the old owner's
-/// exit: the file survived AND it still serves.
 fn assert_replacement_serves(socket: &Path, identity: (u64, u64)) {
     assert!(
         socket.exists(),
@@ -90,8 +49,6 @@ fn assert_replacement_serves(socket: &Path, identity: (u64, u64)) {
     drop(connect);
 }
 
-/// Kill a leftover process at scope exit (the oracle children exit on
-/// their own; this is the teardown safety net).
 struct ProcessGuard {
     child: Child,
 }
@@ -103,10 +60,6 @@ impl Drop for ProcessGuard {
     }
 }
 
-/// Wait until the child exits on its own within `budget`, asserting a
-/// clean exit: the exit paths under test all end in `std::process::exit(0)`
-/// (or a graceful supervisor return), so a signal death or a nonzero exit
-/// means the wrong path ran.
 fn wait_clean_exit(child: &mut Child, budget: Duration) -> std::process::ExitStatus {
     let deadline = Instant::now() + budget;
     loop {
@@ -141,8 +94,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> ProcessGuard {
         .arg(socket)
         .arg("--agent-dir")
         .arg(agent_dir)
-        // Hermetic agent dir: the ambient environment may export a real
-        // agent dir; point every fallback at the test sandbox instead.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PA_API_KEY")
         .stdin(Stdio::null())
@@ -153,9 +104,6 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path) -> ProcessGuard {
     ProcessGuard { child }
 }
 
-/// Spawn the real `pa-daemon worker` binary on its own socket, monitoring a
-/// supervisor socket that never answers. `lost_window_ms` sets the
-/// supervisor-lost exit window (`None` keeps the default five minutes).
 fn spawn_worker(
     dir: &Path,
     socket: &Path,
@@ -199,8 +147,6 @@ fn wait_worker_socket(socket: &Path) {
     daemon_socket::wait_until_listening(socket, Duration::from_secs(15));
 }
 
-/// A raw private-frame client for the worker socket (the same wire the
-/// supervisor's request pump speaks).
 struct WorkerClient {
     stream: UnixStream,
 }
@@ -316,11 +262,6 @@ fn orphan_exit_never_unlinks_a_replacement_bound_on_the_worker_path() {
     assert_replacement_serves(&socket, replacement_identity);
 }
 
-/// The routed `shutdown` control (the still-ours direction of
-/// `exit_after_close`): a worker's graceful exit owns its socket file - it
-/// must remove it so a respawn does not wait out the stale-socket path.
-/// The still-ours directions of the other two call sites are pinned by the
-/// in-tree controls named in the module doc.
 // `unix_listener_definitely_closed` never claims closure off Linux (a full
 // backlog also refuses there), so the exit deliberately keeps the file.
 #[cfg(target_os = "linux")]
@@ -366,13 +307,6 @@ fn routed_shutdown_never_unlinks_a_replacement_bound_on_the_worker_path() {
     assert_replacement_serves(&socket, replacement_identity);
 }
 
-/// The replaced-socket scenario on the supervisor exit (`supervisor.rs`
-/// `run`'s cleanup): the socket file is removed under a serving
-/// supervisor (a tmpfiles age sweep; the TS module names the same edge)
-/// and a successor binds the path while the original still serves its
-/// nameless listener. The original's graceful drain must not unlink the
-/// successor's live socket - every new connect would fail ENOENT while
-/// the socket looks alive.
 #[test]
 fn a_drained_supervisor_never_unlinks_a_replaced_socket_file() {
     let dir = tempfile::TempDir::new().expect("temp dir");

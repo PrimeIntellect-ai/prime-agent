@@ -1,8 +1,5 @@
-//! The model-compat family: the OpenAI-completions compat block, the format enums, the
-//! OpenAI-responses and Anthropic compat blocks, and the `ModelCompat`/`CompatKind` descriptor.
 use super::{Deserialize, JsonMap, OpenRouterRouting, Serialize, Value, VercelGatewayRouting};
 
-/// Compatibility settings for OpenAI-compatible completions APIs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAiCompletionsCompat {
@@ -67,7 +64,6 @@ pub enum CacheControlFormat {
     Anthropic,
 }
 
-/// Compatibility settings for `OpenAI` Responses APIs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAiResponsesCompat {
@@ -77,7 +73,6 @@ pub struct OpenAiResponsesCompat {
     pub supports_long_cache_retention: Option<bool>,
 }
 
-/// Compatibility settings for Anthropic Messages-compatible APIs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnthropicMessagesCompat {
@@ -85,19 +80,10 @@ pub struct AnthropicMessagesCompat {
     pub supports_eager_tool_input_streaming: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_long_cache_retention: Option<bool>,
-    /// Whether replayed thinking blocks must carry the provider's signature. When true, unsigned
-    /// thinking is left out of the replayed history; when false, it is replayed as an unsigned
-    /// `thinking` block. Default: true for Claude models, false otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_thinking_signature: Option<bool>,
 }
 
-/// TS models `Model.compat` as an API-dependent conditional type; on the wire it is one of the
-/// three
-/// compat objects, all with optional fields, so the variant cannot be tagged. This wrapper keeps
-/// the
-/// raw object and offers typed views: [`ModelCompat::kind`] sniffs distinctive keys and decodes the
-/// matching struct, [`ModelCompat::from_kind`] encodes one back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ModelCompat {
@@ -109,7 +95,6 @@ const ANTHROPIC_COMPAT_KEYS: &[&str] = &[
     "requiresThinkingSignature",
 ];
 const RESPONSES_COMPAT_KEYS: &[&str] = &["sendSessionIdHeader"];
-/// Which compat object a `Model.compat` wire value carries.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompatKind {
     AnthropicMessages(AnthropicMessagesCompat),

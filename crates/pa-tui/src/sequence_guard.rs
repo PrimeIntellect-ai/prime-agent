@@ -1,8 +1,3 @@
-//! Escape-sequence guard over the reader's event seam (TS `StdinBuffer`). crossterm's 0.28 reader
-//! commits a lone trailing `ESC` when an OS read ends on it, so the sequence it opened arrives in
-//! the next read and parses as plain `Char` presses. TS holds a trailing `ESC` until the next chunk
-//! completes the sequence or proves it stood alone; this module ports that discipline.
-
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -12,32 +7,22 @@ use crossterm::event::{
 
 use crate::mouse::{self, MouseEvent as Report};
 
-/// How long a lone `ESC` (or a half-assembled sequence) waits for its continuation before flushing.
 pub(crate) const HOLD: Duration = Duration::from_millis(10);
 
-/// What the guard emits in place of one reader event: a passthrough event,
-/// or a mouse report decoded from a reassembled sequence ([`crate::input::ReaderInput::Mouse`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GuardOutput {
     Event(Event),
     Mouse(Report),
 }
 
-/// One held `ESC` and the sequence reassembled behind it, if any.
 struct PendingEscape {
-    /// The committed `Esc` press; re-emitted when nothing continues it.
     head: KeyEvent,
-    /// The reassembled bytes so far, the opening `ESC` included.
     assembled: Vec<u8>,
-    /// The event that carried the first continuation byte: the
-    /// `ESC`+single-byte forms re-emit it with `ALT` added.
     first: Option<Event>,
     deadline: Instant,
 }
 
 impl PendingEscape {
-    /// The deadline flush: a bare held `ESC` is the key press it looked
-    /// like; a half-assembled sequence is dropped whole.
     fn flush(self) -> Vec<GuardOutput> {
         if self.assembled.len() == 1 {
             vec![GuardOutput::Event(Event::Key(self.head))]
@@ -47,8 +32,6 @@ impl PendingEscape {
     }
 }
 
-/// The reader's escape guard: holds committed lone `ESC`s and reassembles the sequences they opened
-/// (see the module docs).
 #[derive(Default)]
 pub(crate) struct SequenceGuard {
     pending: Option<PendingEscape>,
@@ -70,17 +53,12 @@ impl SequenceGuard {
                 _ => vec![GuardOutput::Event(event)],
             },
             Some(mut pending) => {
-                // The hold expired before this event arrived: the held `ESC` already stood alone,
-                // so the flush goes out first and the event is a fresh input — never a continuation
-                // (a late keystroke would otherwise arrive as Alt+<key>).
                 if now >= pending.deadline {
                     let mut out = pending.flush();
                     out.extend(self.feed(event, now));
                     return out;
                 }
                 let Some(bytes) = continuation_bytes(&event) else {
-                    // Not a continuation: the held `ESC` stood alone (or the
-                    // sequence broke) — flush it, pass the event on.
                     let mut out = pending.flush();
                     out.push(GuardOutput::Event(event));
                     return out;
@@ -89,7 +67,6 @@ impl SequenceGuard {
                     pending.first = Some(event);
                 }
                 pending.assembled.extend_from_slice(&bytes);
-                // Every chunk that extends the buffer resets the flush timeout.
                 pending.deadline = now + HOLD;
                 if is_complete_sequence(&pending.assembled) {
                     classify(&pending)
@@ -101,8 +78,6 @@ impl SequenceGuard {
         }
     }
 
-    /// The parking wait: the remaining flush deadline while a partial
-    /// sequence is held, or `None` to park until real input.
     pub(crate) fn poll_deadline(&self, now: Instant) -> Option<Duration> {
         self.pending
             .as_ref()
@@ -121,14 +96,10 @@ impl SequenceGuard {
     }
 }
 
-/// A bare `Esc` press: the event a committed lone-`ESC` byte produces
-/// (kitty releases and repeats are never sequence heads).
 fn is_bare_esc_press(key: &KeyEvent) -> bool {
     key.code == KeyCode::Esc && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
 }
 
-/// The byte(s) the event stands for in the terminal stream — the continuation forms crossterm's
-/// byte parser produces after a committed `ESC`; `None` flushes and passes through.
 fn continuation_bytes(event: &Event) -> Option<Vec<u8>> {
     let Event::Key(key) = event else {
         return None;
@@ -137,8 +108,6 @@ fn continuation_bytes(event: &Event) -> Option<Vec<u8>> {
         return None;
     }
     match (&key.code, key.modifiers) {
-        // A bare byte's parse: uppercase bytes carry SHIFT
-        // (`char_code_to_event`), everything printable is itself.
         (KeyCode::Char(c), m) if m.is_empty() || (m == KeyModifiers::SHIFT && c.is_uppercase()) => {
             Some(c.to_string().into_bytes())
         }
@@ -151,10 +120,6 @@ fn continuation_bytes(event: &Event) -> Option<Vec<u8>> {
     }
 }
 
-/// crossterm's control-byte parse (`parse_event`), reversed: the `Char` a raw control byte is
-/// reported as, with `CONTROL`. Only the forms its parser produces are inverted; without the
-/// 0x1c-0x1f rows (`Char('4'..='7')`) an Alt+Ctrl+digit combo after a read boundary would split
-/// wrong.
 fn control_byte(c: char) -> Option<u8> {
     match c {
         'a'..='z' => Some(c as u8 - b'a' + 1),
@@ -164,7 +129,6 @@ fn control_byte(c: char) -> Option<u8> {
     }
 }
 
-/// Whether `data` is a complete escape sequence or needs more bytes; non-ESC payloads are complete.
 fn is_complete_sequence(data: &[u8]) -> bool {
     if data.first() != Some(&0x1b) {
         return true;
@@ -175,7 +139,6 @@ fn is_complete_sequence(data: &[u8]) -> bool {
     match data[1] {
         b'[' => {
             if data.len() >= 3 && data[2] == b'M' {
-                // X10 mouse report: `ESC [ M Cb Cx Cy` — six bytes.
                 return data.len() >= 6;
             }
             is_complete_csi(data)
@@ -187,8 +150,6 @@ fn is_complete_sequence(data: &[u8]) -> bool {
     }
 }
 
-/// A CSI completes when its final byte is in the 0x40-0x7E range — except `<` payloads, which only
-/// complete as an exact SGR mouse report.
 fn is_complete_csi(data: &[u8]) -> bool {
     if data.len() < 3 {
         return false;
@@ -204,7 +165,6 @@ fn is_complete_csi(data: &[u8]) -> bool {
     is_sgr_mouse_payload(payload)
 }
 
-/// TS's SGR mouse matcher: `<cb;cx;cy` + `M|m`, three digit fields.
 fn is_sgr_mouse_payload(payload: &[u8]) -> bool {
     let last = payload[payload.len() - 1];
     if last != b'M' && last != b'm' {
@@ -220,13 +180,10 @@ fn is_sgr_mouse_payload(payload: &[u8]) -> bool {
             .all(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// String sequences end at `ESC \` (ST); OSC also accepts BEL.
 fn ends_with_terminator(after_esc: &[u8], bel: bool) -> bool {
     after_esc.ends_with(b"\x1b\\") || (bel && after_esc.ends_with(b"\x07"))
 }
 
-/// Classify a complete reassembled sequence before anything reaches the editor as text: mouse
-/// reports decode, recognized keys synthesize their crossterm event, everything else is consumed.
 fn classify(pending: &PendingEscape) -> Vec<GuardOutput> {
     let bytes = pending.assembled.as_slice();
     if bytes.starts_with(b"\x1b[<") {
@@ -246,8 +203,6 @@ fn classify(pending: &PendingEscape) -> Vec<GuardOutput> {
     Vec::new()
 }
 
-/// An rxvt mouse report: three semicolon fields behind `ESC [`, `M` at the end — `cb` one-based by
-/// 32, coordinates one-based, no release form; malformed fields decode to nothing.
 fn decode_rxvt_report(bytes: &[u8]) -> Vec<GuardOutput> {
     let Ok(text) = std::str::from_utf8(&bytes[2..bytes.len() - 1]) else {
         return Vec::new();
@@ -283,7 +238,6 @@ fn decode_rxvt_report(bytes: &[u8]) -> Vec<GuardOutput> {
     }
 }
 
-/// The modifier bits of a report's button byte: shift, alt, control, above the button bits.
 fn report_modifiers(cb: u8) -> KeyModifiers {
     let mut modifiers = KeyModifiers::empty();
     if cb & 0b0000_0100 != 0 {
@@ -298,9 +252,6 @@ fn report_modifiers(cb: u8) -> KeyModifiers {
     modifiers
 }
 
-/// Decode a reassembled mouse report: the button byte maps through the same table crossterm's
-/// parser uses, then `mouse::from_crossterm` keeps the single dispatch filter (wheel and
-/// left-button classes; other buttons consumed at the source, like crossterm's own reports).
 fn decode_report(bytes: &[u8], sgr: bool) -> Vec<GuardOutput> {
     let (cb, column, row, press) = if sgr {
         let Ok(text) = std::str::from_utf8(&bytes[3..bytes.len() - 1]) else {
@@ -345,7 +296,6 @@ fn decode_report(bytes: &[u8], sgr: bool) -> Vec<GuardOutput> {
     }
 }
 
-/// The X10/SGR button byte to event kind; an SGR release (`m`) turns a press report into a release.
 fn report_kind(cb: u8, press: bool) -> Option<MouseEventKind> {
     let button = (cb & 0b0000_0011) | ((cb & 0b1100_0000) >> 4);
     let dragging = cb & 0b0010_0000 != 0;
@@ -370,15 +320,12 @@ fn report_kind(cb: u8, press: bool) -> Option<MouseEventKind> {
     })
 }
 
-/// Recognized key sequences: their crossterm event; `None` consumes the sequence — unknown
-/// sequences are dropped, never typed.
 fn classify_key(bytes: &[u8], first: Option<&Event>) -> Option<Event> {
     match bytes {
         b"\x1b\x1b" => Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))),
         // `ESC` + one character: crossterm re-parses the character's bytes and adds `ALT` — a
         // single byte for the ASCII and control forms, the whole UTF-8 character otherwise (never
         // split across events). The sequence openers below are excluded so they fall to their own
-        // arms.
         [0x1b, byte, ..] if !matches!(byte, b'[' | b']' | b'P' | b'_' | b'O' | 0x1b) => match first
         {
             Some(Event::Key(key)) => {
@@ -394,7 +341,6 @@ fn classify_key(bytes: &[u8], first: Option<&Event>) -> Option<Event> {
     }
 }
 
-/// SS3 (`ESC O <fin>`): arrows, Home/End, F1-F4.
 fn ss3_key(fin: u8) -> Option<Event> {
     let code = match fin {
         b'A' => KeyCode::Up,
@@ -412,9 +358,6 @@ fn ss3_key(fin: u8) -> Option<Event> {
     Some(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
 
-/// CSI key forms crossterm's parser produces, plus the sequences it consumes
-/// internally (focus, cursor position, kitty replies, paste markers) — all
-/// consumed here so a reassembled one never reaches the editor as text.
 fn csi_key(payload: &[u8]) -> Option<Event> {
     let final_byte = *payload.last()?;
     let body = &payload[..payload.len() - 1];
@@ -456,9 +399,6 @@ fn csi_key(payload: &[u8]) -> Option<Event> {
     }
 }
 
-/// The `1;mods(:kind)` parameter tail: an empty or `"1"`-only tail carries no modifiers, a
-/// digit-only tail is the mask itself (the legacy omitted-1 form), `mods:kind` the kitty event
-/// kind.
 fn modifier_params(body: &[u8]) -> (KeyModifiers, KeyEventKind) {
     let Ok(text) = std::str::from_utf8(body) else {
         return (KeyModifiers::NONE, KeyEventKind::Press);
@@ -466,7 +406,6 @@ fn modifier_params(body: &[u8]) -> (KeyModifiers, KeyEventKind) {
     let mut fields = text.split(';');
     let first = fields.next().unwrap_or_default();
     let Some(mods_field) = fields.next() else {
-        // `ESC [ 5 A`: the digit directly before the final byte is the mask (the omitted-1 form).
         let mask = first
             .bytes()
             .next_back()
@@ -485,7 +424,6 @@ fn modifier_params(body: &[u8]) -> (KeyModifiers, KeyEventKind) {
     (parse_modifiers(mask), kind)
 }
 
-/// crossterm's `parse_modifiers`: the mask is one-based (bit 1 = shift).
 fn parse_modifiers(mask: u8) -> KeyModifiers {
     let mask = mask.saturating_sub(1);
     let mut modifiers = KeyModifiers::empty();
@@ -518,8 +456,6 @@ fn parse_kind(kind: u8) -> KeyEventKind {
     }
 }
 
-/// The tilde forms: navigation, function keys, and modifyOtherKeys reports.
-/// Other forms, including paste markers, are consumed.
 fn tilde_key(body: &[u8]) -> Option<Event> {
     let text = std::str::from_utf8(body).ok()?;
     let mut fields = text.split(';');
@@ -570,9 +506,6 @@ fn tilde_key(body: &[u8]) -> Option<Event> {
     Some(Event::Key(KeyEvent::new_with_kind(code, modifiers, kind)))
 }
 
-/// CSI-u / kitty: printable codepoints and the control specials, with the shifted alternate
-/// resolving to the produced character. The 57xxx functional range is consumed — a split keypad
-/// report must not leak, and no surface this reader feeds dispatches those keys.
 fn csi_u_key(body: &[u8]) -> Option<Event> {
     let text = std::str::from_utf8(body).ok()?;
     let mut fields = text.split(';');
@@ -636,7 +569,6 @@ fn csi_u_key(body: &[u8]) -> Option<Event> {
         ),
         0x1b => (KeyCode::Esc, KeyEventState::empty()),
         0x0d => (KeyCode::Enter, KeyEventState::empty()),
-        // Raw mode is always on under this reader, so LF is not Enter.
         0x0a => (KeyCode::Char('\n'), KeyEventState::empty()),
         0x09 if modifiers.contains(KeyModifiers::SHIFT) => {
             (KeyCode::BackTab, KeyEventState::empty())
@@ -666,8 +598,6 @@ fn csi_u_key(body: &[u8]) -> Option<Event> {
     )))
 }
 
-/// The lock bits ride the mask above the modifier bits — caps lock and num lock, delivered as event
-/// state.
 fn lock_state(mask: u8) -> KeyEventState {
     let mask = mask.saturating_sub(1);
     let mut state = KeyEventState::empty();

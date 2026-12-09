@@ -1,10 +1,3 @@
-//! The #2117 error classifier: a failed model call's message becomes a
-//! fixed (category, subtype, code, `http_status`) tuple plus a fixed
-//! diagnostic; raw provider text never uploads. Order: a bounded HTTP
-//! status, then a safe error code, then the reviewed fixed-string set.
-
-/// The fixed diagnostic messages per subtype (#2117 `TELEMETRY_ERROR_MESSAGES`):
-/// the only error descriptions eligible for upload.
 pub const ERROR_DIAGNOSTICS: &[(&str, &str)] = &[
     ("credential_missing", "No API key found for [provider]."),
     (
@@ -71,13 +64,6 @@ pub const ERROR_DIAGNOSTICS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The fixed provider transport disclosures pa-ai emits when the turn's
-/// auto-retries exhaust (`ProviderConnectionError::message` and the
-/// AWS h2 failure texts, `crates/pa-ai/src/utils_inner/stream_failure.rs`):
-/// a recognized disclosure prefix is typed evidence, unlike a bare
-/// keyword. Prefix-matched because some families append a cause
-/// (`Request timed out: <cause>`) or the SDK's wrapper
-/// (`Unexpected HTTP client error: TypeError: <raw>`).
 const TRANSPORT_DISCLOSURES: &[(&str, &str)] = &[
     ("Connection error.", "network_error"),
     ("Request timed out", "timeout"),
@@ -95,8 +81,6 @@ const TRANSPORT_DISCLOSURES: &[(&str, &str)] = &[
     ("The pending stream has been canceled", "network_error"),
 ];
 
-/// The reviewed fixed-string error messages (#2117
-/// `TELEMETRY_SAFE_ERROR_MESSAGES`): an exact match may ride as `error_message`.
 const REVIEWED_MESSAGES: &[(&str, &str)] = &[
     ("cancelled", "Request was aborted"),
     ("cancelled", "The operation was aborted."),
@@ -124,8 +108,6 @@ const REVIEWED_MESSAGES: &[(&str, &str)] = &[
     ("filesystem_error", "Auth storage lock was compromised"),
 ];
 
-/// The safe error codes and their subtypes (#2117 `CODE_SUBTYPES`): a code
-/// token classifies the error; the message text itself never uploads.
 const CODE_SUBTYPES: &[(&str, &str)] = &[
     ("invalid_api_key", "credential_invalid"),
     ("invalid_token", "credential_invalid"),
@@ -182,8 +164,6 @@ const CODE_SUBTYPES: &[(&str, &str)] = &[
     ("ELOCKED", "filesystem_error"),
 ];
 
-/// The subtype's legacy category: structured evidence names the
-/// category, never the raw message wording.
 fn subtype_category(subtype: &str) -> &'static str {
     match subtype {
         "credential_missing"
@@ -199,8 +179,6 @@ fn subtype_category(subtype: &str) -> &'static str {
     }
 }
 
-/// Whether the subtype's failures are retryable by the auto-retry policy
-/// (the classifier's static verdict).
 fn subtype_retryable(subtype: &str) -> bool {
     matches!(
         subtype,
@@ -215,47 +193,26 @@ fn subtype_retryable(subtype: &str) -> bool {
     )
 }
 
-/// One failed call's classification. No raw message text is carried.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ErrorClassification {
-    /// The fixed diagnostic for the subtype.
     pub diagnostic: &'static str,
-    /// The reviewed fixed-string message, when the raw text matched one
-    /// exactly (the only message text eligible for upload).
     pub safe_message: Option<(&'static str, &'static str)>,
-    /// `category` is the legacy `error_category` vocabulary.
     pub category: &'static str,
     pub subtype: &'static str,
-    /// The recognized safe error code, when one named the subtype.
     pub code: Option<&'static str>,
-    /// A bounded HTTP status observed in the text.
     pub http_status: Option<u64>,
-    /// How the classification was reached.
     pub classification_source: &'static str,
-    /// The static retryability verdict for the subtype.
     pub retryable: bool,
 }
 
 impl ErrorClassification {
-    /// The nano-rlm #200 ACP-boundary view: only the exhausted model
-    /// connection family is `model_transport` (the one class a host may
-    /// re-prompt on). HTTP status errors keep their provider categories —
-    /// a host retry is a fresh prompt, not an idempotent replay, so
-    /// `retryable` verdicts from the auto-retry policy (rate limits,
-    /// quota, balance, malformed responses) do not transfer to the
-    /// boundary.
     #[must_use]
     pub fn is_model_transport(&self) -> bool {
-        // An HTTP-status classification (a 408 reads as `timeout`) is a
-        // provider answer over a live connection, not a model-connection
-        // failure: the status verdicts keep their provider categories.
         matches!(self.subtype, "network_error" | "stream_drop" | "timeout")
             && self.http_status.is_none()
     }
 }
 
-/// Classify one failed call's error message. The message itself never
-/// uploads: only the fixed tuples, the diagnostic, and a reviewed string.
 #[must_use]
 pub fn classify_error_message(message: &str) -> ErrorClassification {
     let diagnostic = |subtype: &str| {
@@ -267,7 +224,6 @@ pub fn classify_error_message(message: &str) -> ErrorClassification {
                 |(_, diagnostic)| *diagnostic,
             )
     };
-    // 1. A bounded HTTP status is the strongest structured evidence.
     if let Some(status) = bounded_http_status(message) {
         let subtype = match status {
             401 | 403 => "authentication_rejected",
@@ -290,9 +246,6 @@ pub fn classify_error_message(message: &str) -> ErrorClassification {
             retryable: subtype_retryable(subtype),
         };
     }
-    // 2. A recognized safe error code token names the subtype. The match
-    // runs case-insensitively in both directions; the code keeps its
-    // canonical spelling.
     let lowered = message.to_ascii_lowercase();
     if let Some((code, subtype)) = CODE_SUBTYPES.iter().find(|(code, _)| {
         let lowered_code = code.to_ascii_lowercase();
@@ -309,10 +262,6 @@ pub fn classify_error_message(message: &str) -> ErrorClassification {
             retryable: subtype_retryable(subtype),
         };
     }
-    // 3. A fixed provider transport disclosure (prefix match): the
-    // exhausted-connection family pa-ai itself discloses, so the most
-    // common real connection failures classify instead of reading as
-    // `unknown`.
     if let Some((_, subtype)) = TRANSPORT_DISCLOSURES
         .iter()
         .find(|(disclosure, _)| message.starts_with(disclosure))
@@ -328,8 +277,6 @@ pub fn classify_error_message(message: &str) -> ErrorClassification {
             retryable: subtype_retryable(subtype),
         };
     }
-    // 4. A reviewed fixed-string message (exact match, the only text that
-    // may upload).
     if let Some((subtype, reviewed)) = REVIEWED_MESSAGES
         .iter()
         .find(|(_, reviewed)| reviewed == &message)
@@ -345,7 +292,6 @@ pub fn classify_error_message(message: &str) -> ErrorClassification {
             retryable: subtype_retryable(subtype),
         };
     }
-    // 5. Unmatched: the generic diagnostic; the raw text never uploads.
     ErrorClassification {
         diagnostic: diagnostic("unknown"),
         safe_message: None,
@@ -358,7 +304,6 @@ pub fn classify_error_message(message: &str) -> ErrorClassification {
     }
 }
 
-/// A digit-bounded `[45]dd` HTTP status in the text.
 fn bounded_http_status(message: &str) -> Option<u64> {
     let bytes = message.as_bytes();
     for index in 0..bytes.len() {
@@ -371,8 +316,6 @@ fn bounded_http_status(message: &str) -> Option<u64> {
         }
         let digit_before = index > 0 && bytes[index - 1].is_ascii_digit();
         let digit_after = index + 3 < bytes.len() && bytes[index + 3].is_ascii_digit();
-        // A word boundary, not just a digit boundary: `500ms` / `429s`
-        // (durations in the message text) never read as statuses.
         let unit_after = index + 3 < bytes.len() && bytes[index + 3].is_ascii_alphabetic();
         if !digit_before && !digit_after && !unit_after {
             let status = u64::from(bytes[index] - b'0') * 100
@@ -443,8 +386,6 @@ mod tests {
             classification.safe_message,
             Some(("reviewed_literal", "Provider rate limit exceeded"))
         );
-        // The abort literal's subtype is the catalog vocabulary
-        // (`cancelled`, never a message id that sanitize would rewrite).
         let aborted = classify("Request was aborted");
         assert_eq!(aborted.subtype, "cancelled");
         assert!(pa_telemetry::ERROR_SUBTYPES.contains(&aborted.subtype));
@@ -456,8 +397,6 @@ mod tests {
 
     #[test]
     fn stream_drop_messages_classify_as_the_stream_drop_category() {
-        // The provider's drop disclosure (pa-ai `stream_drop_failure`):
-        // every block detail names the same class.
         let classification = classify(
             "Provider dropped the response stream (stream_drop): the stream ended inside a thinking block before the stop signal"
         );
@@ -466,14 +405,12 @@ mod tests {
         assert_eq!(classification.code, Some("stream_drop"));
         assert_eq!(classification.classification_source, "typed_error");
         assert!(classification.retryable);
-        // The raw message never uploads; the fixed diagnostic rides.
         assert!(classification.safe_message.is_none());
         assert_eq!(
             classification.diagnostic,
             "The provider ended the response stream without a stop signal."
         );
         assert!(pa_telemetry::ERROR_SUBTYPES.contains(&classification.subtype));
-        // The empty-stream variant classifies identically.
         let empty = classify(
             "Provider dropped the response stream (stream_drop): the stream ended before any response content or stop signal"
         );
@@ -508,8 +445,6 @@ mod tests {
 
     #[test]
     fn transport_disclosures_classify_the_exhausted_connection_family() {
-        // The fixed pa-ai disclosures (`ProviderConnectionError::message`):
-        // the most common real connection failures, all typed transport.
         let cases = [
             ("Connection error.", "network_error"),
             ("Request timed out.", "timeout"),
@@ -529,8 +464,6 @@ mod tests {
             assert_eq!(classification.classification_source, "transport_disclosure");
             assert!(classification.is_model_transport(), "{message}");
         }
-        // A disclosure embedded mid-message is not evidence: only the
-        // provider layer's own prefix form is a typed disclosure.
         let embedded = classify("tool output: Request timed out mid-run");
         assert_eq!(embedded.subtype, "unknown");
         assert!(!embedded.is_model_transport());
@@ -541,10 +474,6 @@ mod tests {
         for message in ["ECONNRESET mid-stream", "Provider dropped the response stream (stream_drop): the stream ended inside a thinking block before the stop signal"] {
             assert!(classify(message).is_model_transport(), "{message}");
         }
-        // HTTP status errors keep their provider categories (#200: they
-        // retain the existing behavior, so none is boundary-retryable) —
-        // including the 408, whose `timeout` subtype is a provider
-        // rejection over a live connection, not an exhausted connect.
         for message in [
             "API Error: 429 rate limit exceeded",
             "401 unauthorized",
@@ -556,7 +485,6 @@ mod tests {
             let classification = classify(message);
             assert!(!classification.is_model_transport(), "{message}");
         }
-        // The SDK timeout disclosure (no status) is the transport family.
         assert!(classify("Request timed out.").is_model_transport());
     }
 

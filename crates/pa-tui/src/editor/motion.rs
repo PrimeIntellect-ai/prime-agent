@@ -1,6 +1,3 @@
-//! Editor cursor movement: word/char motion, jump mode, sticky-column vertical
-//! movement over the visual line map.
-
 use super::text_utils::{char_find_after, char_find_before, char_prefix, char_suffix};
 use super::{is_atomic_marker, is_whitespace_char, word_wrap_line, Editor, VisualLine};
 use crate::width::{is_punctuation_char, str_width};
@@ -14,7 +11,6 @@ impl Editor {
 
     pub(crate) fn move_to_line_start(&mut self) {
         self.last_action = None;
-        // Home lands after the hidden bang prefix.
         self.set_cursor_col(self.line_start_col(self.cursor_line));
     }
 
@@ -24,15 +20,12 @@ impl Editor {
         self.set_cursor_col(len);
     }
 
-    /// Move to the start of the whole text (no TS doc jump; the standard `Ctrl+Home` / macOS
-    /// `Cmd+Up` motion).
     pub(crate) fn move_to_doc_start(&mut self) {
         self.last_action = None;
         self.cursor_line = 0;
         self.set_cursor_col(self.line_start_col(0));
     }
 
-    /// Move to the end of the whole text (`Ctrl+End` / `Cmd+Down`).
     pub(crate) fn move_to_doc_end(&mut self) {
         self.last_action = None;
         self.cursor_line = self.lines.len() - 1;
@@ -40,8 +33,6 @@ impl Editor {
         self.set_cursor_col(len);
     }
 
-    /// The first line of the paragraph containing `line` (paragraphs are
-    /// blank-line separated; the bang prefix's line 0 is its own).
     fn paragraph_start(&self, mut line: usize) -> usize {
         while line > 0 && self.lines[line].trim().is_empty() {
             line -= 1;
@@ -52,7 +43,6 @@ impl Editor {
         line
     }
 
-    /// The last line of the paragraph containing `line`.
     fn paragraph_end(&self, mut line: usize) -> usize {
         let last = self.lines.len() - 1;
         while line < last && self.lines[line].trim().is_empty() {
@@ -64,9 +54,6 @@ impl Editor {
         line
     }
 
-    /// Move up one paragraph (readline's `backward-paragraph` shape): from
-    /// inside a paragraph to its first line; already at the paragraph's
-    /// first line, to the previous paragraph's first line. `Ctrl+Up`.
     pub(crate) fn move_paragraph_backward(&mut self) {
         self.last_action = None;
         let start = self.paragraph_start(self.cursor_line);
@@ -79,9 +66,6 @@ impl Editor {
         self.set_cursor_col(self.line_start_col(target));
     }
 
-    /// Move down one paragraph (readline's `forward-paragraph`):
-    /// `Ctrl+Down` lands at the END of the current paragraph's last line;
-    /// already at that line, at the next paragraph's end.
     pub(crate) fn move_paragraph_forward(&mut self) {
         self.last_action = None;
         let end = self.paragraph_end(self.cursor_line);
@@ -99,9 +83,6 @@ impl Editor {
     pub(crate) fn move_word_backwards(&mut self) {
         self.last_action = None;
         let current_line = self.lines[self.cursor_line].clone();
-        // The hidden bang prefix floors the word skip (TS
-        // `moveWordBackwards` at or before the line start jumps to the
-        // previous line's end).
         let line_start = self.line_start_col(self.cursor_line);
         if self.cursor_col <= line_start {
             if self.cursor_line > 0 {
@@ -240,8 +221,6 @@ impl Editor {
     pub fn build_visual_line_map(&self, width: usize) -> Vec<VisualLine> {
         let mut visual_lines = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {
-            // The hidden bang prefix on line 0 offsets the visual map
-            // (TS `buildVisualLineMap` slices the display line first).
             let hidden = self.line_start_col(i);
             let display = char_suffix(line, hidden);
             let line_vis_width = str_width(&display);
@@ -271,10 +250,6 @@ impl Editor {
     }
 
     fn find_visual_line_at(&self, visual_lines: &[VisualLine], line: usize, col: usize) -> usize {
-        // A cursor column inside the hidden bang prefix (a backward
-        // `jump_to_char` onto the `!` lands there) maps to the logical
-        // line's first visual segment instead of falling through to the
-        // whole map's last (TS `findVisualLineAt`'s hidden-prefix arm).
         let hidden = self.line_start_col(line);
         for (i, vl) in visual_lines.iter().enumerate() {
             if vl.logical_line != line {
@@ -365,7 +340,6 @@ impl Editor {
         let logical_len = self.lines[target_vl.logical_line].chars().count();
         self.cursor_col = target_col.min(logical_len);
 
-        // Snap to atomic segment boundaries so the cursor never lands mid-marker.
         let logical_line = self.lines[self.cursor_line].clone();
         for seg in self.segment(&logical_line) {
             if seg.index > self.cursor_col {
@@ -433,8 +407,6 @@ impl Editor {
                     .segment(&before)
                     .last()
                     .map_or(1, |g| g.segment.chars().count());
-                // The hidden bang prefix floors the move (TS
-                // `moveCursorHorizontally` clamps at the line start).
                 self.set_cursor_col(
                     (self.cursor_col.saturating_sub(back))
                         .max(self.line_start_col(self.cursor_line)),

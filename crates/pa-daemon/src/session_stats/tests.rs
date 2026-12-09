@@ -1,10 +1,5 @@
-//! The session-stats unit battery: the counts, the kept-region messages, the context usage,
-//! and the cost.
-
 use super::*;
 
-/// The captured-attribution fixture end to end: the folded totals — cost
-/// $0 → $0.0089957, input 2690 → 52898 — `totalTokens` stays 23032.
 #[test]
 fn captured_attribution_fixture_stats_count_the_fold() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -93,7 +88,6 @@ fn entry_with_usage(total_tokens: u64) -> (&'static str, Value) {
     )
 }
 
-/// The usage accounting bridges the gap; the context estimate stays on the strict branch.
 #[test]
 fn ghost_gap_does_not_zero_the_token_totals() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -132,8 +126,6 @@ fn ghost_gap_does_not_zero_the_token_totals() {
     assert_eq!(stats["tokens"]["total"], json!(115));
     assert_eq!(stats["assistantMessages"], json!(1));
     assert_eq!(stats["userMessages"], json!(2));
-    // The context estimate anchors on the strict branch only: the gap
-    // entry's user message estimates, the pre-gap assistant does not.
     assert_eq!(
         stats["contextUsage"]["tokens"],
         json!(4),
@@ -172,7 +164,6 @@ fn counts_messages_tool_calls_and_tokens() {
 
 #[test]
 fn context_usage_sums_trailing_estimates() {
-    // No usage at all: everything is estimated.
     let store = store_with(&[(
         "message",
         json!({ "message": message("user", &json!({ "content": "12345678" })) }),
@@ -241,26 +232,16 @@ fn aborted_assistant_usage_is_skipped() {
         entry_with_usage(128),
     ]);
     let stats = session_stats(&store, Some(1000));
-    // The aborted turn still counts as an assistant message, but only the valid usage
-    // anchors the estimate.
     assert_eq!(stats["assistantMessages"], 2);
-    // Token totals sum every assistant usage, aborted or not (TS `getSessionStats` does not
-    // filter on stopReason).
     assert_eq!(stats["tokens"]["total"], 17);
     assert_eq!(stats["contextUsage"]["tokens"], 128);
 }
 
-/// The compaction boundary against the windowed reader: the windowed store
-/// never loads the pre-cut ancestry and must still report the same numbers
-/// as the full store — the kept region's counts and the whole branch's spend,
-/// the billed rows on both sides of the cut included.
 #[test]
 fn compaction_boundary_serves_the_windowed_reader() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("windowed-boundary.jsonl");
     let usage = |input: u64, output: u64, cache_read: u64, total: u64, cost: f64| {
-        // The full `UsageCost` shape: a bare `{ "total": ... }` fails the
-        // payload parse and the boundary never forms.
         json!({
             "input": input, "output": output, "cacheRead": cache_read,
             "cacheWrite": 0, "totalTokens": total,
@@ -295,7 +276,6 @@ fn compaction_boundary_serves_the_windowed_reader() {
     };
     let lines = [
         json!({"type": "session", "version": 3, "id": "s1", "timestamp": "2026-09-23T00:00:00.000Z", "cwd": "/tmp"}).to_string(),
-        // Pre-cut ancestry: the window folds its spend, a side call included.
         user("u1", None),
         assistant("a1", Some("u1"), usage(1000, 200, 5000, 6200, 0.75)),
         json!({
@@ -310,8 +290,6 @@ fn compaction_boundary_serves_the_windowed_reader() {
         .to_string(),
         user("u2", Some("m1")),
         assistant("a2", Some("u2"), usage(800, 150, 3000, 3950, 1.25)),
-        // The kept region starts at u3 (firstKeptEntryId); the kept rows precede the
-        // compaction entry in file order, as in a real compacted file.
         user("u3", Some("a2")),
         assistant("a3", Some("u3"), usage(600, 120, 2000, 2720, 0.25)),
         json!({
@@ -321,7 +299,6 @@ fn compaction_boundary_serves_the_windowed_reader() {
             "usage": usage(9999, 99, 0, 10098, 0.5),
         })
         .to_string(),
-        // Post-compaction tail; a5 is the leaf the window follows.
         user("u4", Some("c1")),
         assistant("a4", Some("u4"), usage(400, 80, 1000, 1480, 0.125)),
         user("u5", Some("a4")),
@@ -356,16 +333,9 @@ fn compaction_boundary_serves_the_windowed_reader() {
         },
     });
     assert_eq!(session_stats(&full, Some(1_000)), expected);
-    // The windowed store (retained region plus the folded older path) reports
-    // the full store's numbers.
     assert_eq!(session_stats(&windowed, Some(1_000)), expected);
 }
 
-/// The audit's captured devbox session (sanitized): the kept region's counts
-/// and context usage are what TS reports post-compaction; the spend covers
-/// the whole branch, where the windowed and full stores must agree. Point
-/// `PA_ACTIVE_STATS_CAPTURED_FIXTURE` at a local copy to run it (real
-/// captures are never committed).
 #[test]
 #[ignore = "set PA_ACTIVE_STATS_CAPTURED_FIXTURE to the captured session path"]
 fn captured_compaction_boundary_matches_ts_active_stats() {
@@ -401,10 +371,6 @@ fn captured_compaction_boundary_matches_ts_active_stats() {
     assert_eq!(session_stats(&windowed, Some(200_000)), stats);
 }
 
-/// The compaction boundary in miniature: kept rows plus a ghost-parent row
-/// are what the counts report, while the spend covers the gap-bridged branch
-/// (the pre-cut ancestry and the compaction call); the side-question FORK is
-/// spend off the branch (it survives on whole-file surfaces).
 #[test]
 fn compaction_boundary_drops_the_pre_cut_ancestry() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -438,8 +404,6 @@ fn compaction_boundary_drops_the_pre_cut_ancestry() {
         assistant("a1", Some("u1"), 0.125),
         user("u2", Some("a1")),
         assistant("a2", Some("u2"), 0.25),
-        // The kept region starts at u3 (firstKeptEntryId); the kept rows precede the
-        // compaction entry in file order, as in a real compacted file.
         user("u3", Some("a2")),
         assistant("a3", Some("u3"), 0.25),
         json!({
@@ -465,8 +429,6 @@ fn compaction_boundary_drops_the_pre_cut_ancestry() {
     std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
     let full = SessionFile::open(&path).unwrap();
     let windowed = SessionFile::open_windowed(&path).unwrap();
-    // The ghost parent dangles the windowed reader's chain-following, so it falls back
-    // to the full reader: both stores still serve the same kept-region numbers.
     assert!(windowed.window.is_none());
     let expected = json!({
         "sessionFile": path.display().to_string(),
@@ -478,16 +440,12 @@ fn compaction_boundary_drops_the_pre_cut_ancestry() {
         "totalMessages": 6,
         "tokens": { "input": 1_049, "output": 34, "cacheRead": 0, "cacheWrite": 0, "total": 1_083 },
         "cost": 2.125,
-        // The strict branch truncates at the ghost parent, so the context estimate anchors on
-        // the last row alone.
         "contextUsage": { "tokens": 15, "contextWindow": 1000, "percent": 1.5 },
     });
     assert_eq!(session_stats(&full, Some(1000)), expected);
     assert_eq!(session_stats(&windowed, Some(1000)), expected);
 }
 
-/// TS `buildSessionContext` records the last compaction along its leaf-to-root path only,
-/// so the active line keeps its own full history.
 #[test]
 fn an_abandoned_branchs_compaction_never_bounds_the_active_list() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -521,8 +479,6 @@ fn an_abandoned_branchs_compaction_never_bounds_the_active_list() {
         assistant("a1", Some("u1"), 0.25),
         user("u2", Some("a1")),
         assistant("a2", Some("u2"), 0.25),
-        // An abandoned fork off u2: its rows AND its compaction sit in the file AFTER the fork
-        // point but BEFORE the active line continues.
         user("x1", Some("a2")),
         assistant("x2", Some("x1"), 0.25),
         json!({
@@ -533,7 +489,6 @@ fn an_abandoned_branchs_compaction_never_bounds_the_active_list() {
                        "totalTokens": 1008, "cost": { "total": 0.75 } },
         })
         .to_string(),
-        // The active line continues from a2 (the fork was abandoned).
         user("u3", Some("a2")),
         assistant("a3", Some("u3"), 0.25),
     ];
@@ -551,8 +506,6 @@ fn an_abandoned_branchs_compaction_never_bounds_the_active_list() {
     .unwrap();
     let store = SessionFile::open(&path).unwrap();
     let stats = session_stats(&store, None);
-    // The active branch keeps its own full history — the abandoned fork's compaction does
-    // not bound it.
     assert_eq!(stats["userMessages"], json!(3));
     assert_eq!(stats["assistantMessages"], json!(3));
     assert_eq!(stats["totalMessages"], json!(6));

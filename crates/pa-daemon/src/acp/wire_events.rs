@@ -1,22 +1,9 @@
-//! Daemon session-event mapping: the TS `acpUpdatesForSessionEvent` port
-//! for the wire shapes a daemon worker streams (`message_start/update/end`,
-//! `tool_execution_*`, `bash_*`, `compaction_end`, `goal_update`, ...): the
-//! ACP frames the daemon worker's session events produce.
-//!
-//! Events with no ACP counterpart (`turn_end`, `auto_retry_*`,
-//! `agent_begin/end`, `session_action_update`) map to nothing, exactly like
-//! the TS switch's default arm.
-
 use serde::Deserialize as _;
 use serde_json::{json, Value};
 
 use super::meta::{prime_agent_meta, PrimeAgentCompactionMeta, PrimeAgentSessionMeta};
 use super::types::{AcpCost, AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBlock};
 
-/// Correlates streamed chunks with their owning assistant message (the
-/// daemon stream carries the delta on `assistantMessageEvent`), bash
-/// output chunks with the run that produced them, and session-level
-/// context-window / cumulative cost accounting for `usage_update` frames.
 #[derive(Debug, Default)]
 pub struct WireMappingState {
     next_assistant_message_sequence: u64,
@@ -28,8 +15,6 @@ pub struct WireMappingState {
 }
 
 impl WireMappingState {
-    /// Update the live model context window used as `size` in `usage_update`
-    /// notifications.
     pub fn set_context_window(&mut self, context_window: u64) {
         self.context_window = context_window;
     }
@@ -51,15 +36,10 @@ impl WireMappingState {
     }
 }
 
-/// The assistant stop reason carried by one `message_end` event: the
-/// transport keeps the newest one and reads it after the turn for the
-/// stop-reason response.
 pub struct AssistantStop {
     pub stop_reason: Option<pa_types::ai::StopReason>,
 }
 
-/// Extract the assistant stop reason from one wire event, when the event
-/// settles an assistant message.
 pub fn assistant_stop(event: &Value) -> Option<AssistantStop> {
     if event.get("type").and_then(Value::as_str) != Some("message_end") {
         return None;
@@ -75,7 +55,6 @@ pub fn assistant_stop(event: &Value) -> Option<AssistantStop> {
     })
 }
 
-/// Token usage from one settled assistant `message_end` event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AssistantUsage {
     pub input_tokens: u64,
@@ -85,8 +64,6 @@ pub struct AssistantUsage {
     pub total_tokens: u64,
 }
 
-/// Extract token usage from a valid assistant `message_end` event
-/// (skipping aborted and error stops, matching `pa_types::usage`).
 pub fn assistant_usage(event: &Value) -> Option<AssistantUsage> {
     if event.get("type").and_then(Value::as_str) != Some("message_end") {
         return None;
@@ -107,7 +84,6 @@ pub fn assistant_usage(event: &Value) -> Option<AssistantUsage> {
     })
 }
 
-/// Map one daemon session event to zero or more ACP updates.
 pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessionUpdate> {
     let event_type = event
         .get("type")
@@ -271,8 +247,6 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
             };
             vec![update]
         }
-        // User-level bash runs outside the tool-call lifecycle: a synthetic
-        // tool call keyed by run id keeps the streamed chunks addressable.
         "bash_start" => {
             let command = event
                 .get("command")
@@ -487,9 +461,6 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
     }
 }
 
-/// The synthetic tool-call id of a user-level bash run:
-/// `prime-agent-bash-<runId>`; a run without an id keys the bare prefix
-/// (TS `bashToolCallId`).
 fn bash_tool_call_id(run_id: Option<String>) -> String {
     match run_id {
         Some(run_id) => format!("prime-agent-bash-{run_id}"),
@@ -497,10 +468,6 @@ fn bash_tool_call_id(run_id: Option<String>) -> String {
     }
 }
 
-/// TS `toolResultText`: the text of a tool result, wherever the engine
-/// carries it. Empty text blocks drop out before the join and an empty
-/// text yields `None`, so no update carries empty content (the TS call
-/// site's `text ? { content } : {}`).
 fn tool_result_text(result: Option<&Value>) -> Option<String> {
     let result = result?;
     if let Some(text) = result.as_str() {
@@ -527,7 +494,6 @@ fn tool_result_text(result: Option<&Value>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-/// Extract image content blocks from a tool result for ACP `tool_call_update` content.
 fn tool_result_images(result: Option<&Value>) -> Vec<super::types::ToolCallContent> {
     let Some(content) = result
         .and_then(|result| result.get("content"))
@@ -548,7 +514,6 @@ fn tool_result_images(result: Option<&Value>) -> Vec<super::types::ToolCallConte
         .collect()
 }
 
-/// Decoded byte length of a base64 payload, without materializing it.
 fn base64_byte_length(data: &str) -> u64 {
     let padding = if data.ends_with("==") {
         2
@@ -558,7 +523,6 @@ fn base64_byte_length(data: &str) -> u64 {
     (data.len() as u64 * 3 / 4).saturating_sub(padding)
 }
 
-/// Media and diffs ride the namespaced meta.
 fn ipython_rich_output(result: Option<&Value>) -> Option<Value> {
     let details = result?.get("details")?;
     let attachments = details
@@ -644,8 +608,6 @@ mod tests {
 
     #[test]
     fn goal_update_maps_to_the_namespaced_goal_meta() {
-        // The GoalState fields the meta carries,
-        // nothing else.
         let mut state = WireMappingState::default();
         let updates = wire_updates(
             &json!({
@@ -1025,7 +987,6 @@ mod tests {
         assert!((amount - 0.0075).abs() < 1e-12, "cumulative cost: {amount}");
         assert_eq!(value["cost"]["currency"], "USD");
 
-        // Error and aborted stops emit no usage_update and return no usage.
         for stop_reason in ["error", "aborted"] {
             let skipped = json!({
                 "type": "message_end",

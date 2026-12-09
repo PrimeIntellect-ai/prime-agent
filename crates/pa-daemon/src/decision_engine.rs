@@ -1,12 +1,3 @@
-//! The Decision API child engine (`rlm.spawn kind="decision"`): a spawned
-//! session whose every message is one decision request, answered by a
-//! single decision model call — the registry-resolved
-//! `decisionModel` model (resolved once at engine start)
-//! over the shared decision path (`pa_core::session_engine::decision_api`).
-//! Each answer returns to the parent as a tagged
-//! `decision_api.decision` message (the parent's goal rides the
-//! request's `state`, the only guidance channel the model reads).
-
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -29,18 +20,10 @@ use pa_core::session_engine::decision_api::{
 use pa_core::session_engine::side_question::SideQuestionSink;
 use tokio_util::sync::CancellationToken;
 
-/// The decision child's engine.
 pub struct DecisionEngine {
-    /// The decision model resolved once at engine start, or the actionable
-    /// refusal every decision answers with.
     model: Result<ResolvedDecisionModel, String>,
-    /// The tagged-reply sender over the supervisor link.
     sender: Arc<LinkAgentMessageController>,
-    /// The sender's identity source: the worker's session summary.
     own_summary: Arc<Mutex<Option<Value>>>,
-    /// The engine's own runtime: the decision call and the reply send are
-    /// async, `run_prompt` is not — a current-thread runtime serves every
-    /// `block_on` (the engine spawns nothing).
     runtime: AsyncSafeRuntime,
     /// The running turn's cancellation: replaced at the start of every
     /// `run_prompt`, cancelled by `abort_in_flight_turn`.
@@ -48,13 +31,7 @@ pub struct DecisionEngine {
 }
 
 impl DecisionEngine {
-    /// Build the engine over the worker's supervisor link; the worker's
-    /// session summary (pushed through `set_session_summary`) becomes the
-    /// sender identity.
-    ///
     /// # Panics
-    ///
-    /// Panics when the engine runtime cannot start.
     #[must_use]
     pub fn new(
         cwd: &Path,
@@ -86,8 +63,6 @@ impl DecisionEngine {
         }
     }
 
-    /// The raw delivered body: the agent-message row carries it in
-    /// `details.message`; a plain prompt is its own body.
     fn raw_message(request: &PromptRequest) -> &str {
         request
             .custom_message
@@ -210,9 +185,6 @@ impl DecisionEngine {
                 timestamp: now,
                 rest: serde_json::Map::default(),
             };
-            // The role-tagged session shape: the row persists and reads
-            // back as an assistant message (the store's `AgentMessage`
-            // tag), so the answer stays reachable for every later reader.
             serde_json::to_value(pa_types::session::AgentMessage::Assistant(message))
                 .expect("the typed assistant row serializes")
         };
@@ -227,8 +199,6 @@ impl DecisionEngine {
 }
 
 impl SessionEngine for DecisionEngine {
-    /// The worker's live session summary: the sender identity block of the
-    /// tagged replies.
     fn set_session_summary(&self, summary: Value) {
         *self
             .own_summary
@@ -236,11 +206,6 @@ impl SessionEngine for DecisionEngine {
             .unwrap_or_else(PoisonError::into_inner) = Some(summary);
     }
 
-    /// The whole-worker gate passes: the engine holds no kernel, no cron,
-    /// no RLM children of its own, and no memory-only input — the
-    /// worker-side idle fences (attachment, queued lanes, live bash) are
-    /// the whole gate, so an idle decision child passivates instead of
-    /// staying resident.
     fn can_passivate_worker(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
@@ -310,7 +275,6 @@ impl SessionEngine for DecisionEngine {
             .turn_cancel
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = cancel.clone();
-        // The accepted row: the injected agent-message row, or the plain prompt.
         let accepted_row = match &request.custom_message {
             Some(custom) => custom.clone(),
             None => json!({
@@ -357,12 +321,6 @@ impl SessionEngine for DecisionEngine {
                     return;
                 }
             }
-            // The ready answer is also the child's first tagged reply: the
-            // parent's registry records it (`replied_since_task`), so the
-            // spawn's settle watcher withholds the no-reply exit notice —
-            // one less parent run — and the caller learns the child serves.
-            // The reply is best-effort: a child whose parent edge is not
-            // known yet still readies (the notice is the fallback).
             let reply = self.send_reply(
                 &json!({
                     "type": "decision_api.decision",
@@ -482,8 +440,6 @@ impl SessionEngine for DecisionEngine {
                         }
                     }
                 }
-                // The failure reaches the parent as a tagged error reply, so
-                // its await fails fast instead of timing out.
                 let reply = json!({
                     "type": "decision_api.decision",
                     "seq": seq,
@@ -548,9 +504,6 @@ mod tests {
         )
     }
 
-    /// The cancellation recheck, pinned: the decision call is bounded,
-    /// so `run_prompt` regains control when it returns and must recheck
-    /// `aborted()` before either reply reaches the parent.
     #[test]
     fn a_cancellation_during_the_decision_call_sends_no_reply() {
         let dir = tempfile::tempdir().unwrap();
@@ -570,8 +523,6 @@ mod tests {
             custom_message: None,
             batch: Vec::new(),
         };
-        // Cancellation arrives while the decision call runs: the check
-        // before the call passes, the flag flips for every later one.
         let checks = std::cell::Cell::new(0u32);
         let aborted = || {
             let seen = checks.get();
@@ -583,8 +534,6 @@ mod tests {
             events.push(event);
             true
         });
-        // The cancelled turn settles cancelled — not with the decision's
-        // failure, which the unconfigured fixture dir makes deterministic.
         assert_eq!(
             events.last(),
             Some(&EngineEvent::Done(Err("prompt cancelled".to_string()))),
@@ -712,8 +661,6 @@ mod tests {
                     input: Some(vec![pa_types::ai::ModelInput::Text]),
                     ..Default::default()
                 }]),
-                // The paced answer holds the stream far past the decision
-                // bound, the way a slow completion does.
                 tokens_per_second: Some(0.1),
                 ..Default::default()
             });
@@ -798,9 +745,6 @@ mod tests {
             },
         );
         let elapsed = started.elapsed();
-        // The interrupt beats the 30 s decision bound by orders of
-        // magnitude; a check-after-serve alone holds the turn for the
-        // whole call.
         assert!(
             elapsed < std::time::Duration::from_secs(10),
             "an abort mid-call must interrupt the bounded serve, held {elapsed:?}"
@@ -814,8 +758,6 @@ mod tests {
             commands.lock().unwrap().is_empty(),
             "a cancelled decision must not reply to the parent"
         );
-        // The interrupted call cancels its provider request instead of
-        // running on detached: the token the factory captured flipped.
         let signal = captured
             .lock()
             .unwrap()
@@ -848,9 +790,6 @@ mod tests {
             Some(EngineEvent::Done(Ok(()))),
             "the spawn prompt must settle ready, not with a decision outcome: {events:?}"
         );
-        // The ready answer is the only assistant content on the turn, and
-        // it rides a typed assistant row: the deserialization is the exit
-        // capture's read (a row that does not parse loses the text).
         let answered: Vec<String> = events
             .iter()
             .filter_map(|event| match event {
@@ -941,16 +880,10 @@ mod tests {
         commands
     }
 
-    /// A stub supervisor over `socket`: it answers each command on its own
-    /// connection — the direct-transport probe fails, the
-    /// supervisor-routed send delivers — and records every command it
-    /// answers.
     #[cfg(unix)]
     fn stub_supervisor(socket: &std::path::Path, connections: usize) -> Arc<Mutex<Vec<Value>>> {
         let commands: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let stub_commands = Arc::clone(&commands);
-        // Bind before returning so the engine's first connect cannot race
-        // the listener setup (a lost race fails the connect with ENOENT).
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
             use std::io::{BufRead, Write};
@@ -978,8 +911,6 @@ mod tests {
                 let id = envelope["id"].as_str().unwrap_or_default().to_string();
                 let command = envelope["command"].clone();
                 stub_commands.lock().unwrap().push(command.clone());
-                // No direct transport: the send falls back to the
-                // supervisor route, which answers with a receipt.
                 let response = match command["type"].as_str().unwrap_or_default() {
                     "get_worker_peer_transport" => json!({
                         "id": id, "command": "get_worker_peer_transport",
@@ -1002,13 +933,6 @@ mod tests {
         commands
     }
 
-    /// The intake's reply contract, pinned: the kickoff's ready answer
-    /// reaches the parent as a tagged reply (so `replied_since_task` is
-    /// set and the spawn's settle watcher withholds the no-reply exit
-    /// notice), and every decision request answers — a body without a
-    /// `seq` replies with `seq: null` instead of ending the turn
-    /// silently, and whatever `seq` value the request carried echoes
-    /// back verbatim.
     #[cfg(unix)]
     #[test]
     fn the_kickoff_replies_ready_and_every_request_answers() {
@@ -1105,7 +1029,6 @@ mod tests {
         };
         assert_eq!(replies("decision_api.decision"), 1);
         assert_eq!(replies("Decision child ready."), 1);
-        // A request without a seq still answers: the reply echoes null.
         let seqless = run(json!({
             "state": {"observation": 1},
             "questions": {"action": {
@@ -1170,12 +1093,6 @@ mod tests {
         );
     }
 
-    /// The reply route, pinned: a reply routes to the parent id the
-    /// worker already knows — the pushed summary's `parentActiveSessionId`
-    /// — and never fetches the family roster to find it; a child without
-    /// a parent edge fails fast without touching the link. The reply also
-    /// rides the follow-up lane: a decision never steers (interrupts) the
-    /// parent's running turn.
     #[cfg(unix)]
     #[test]
     fn a_reply_targets_the_known_parent_id_never_the_roster() {
@@ -1189,8 +1106,6 @@ mod tests {
             "decision-child".to_string(),
             "token".to_string(),
         );
-        // No pushed summary: no known parent id, so the reply fails fast —
-        // the roster fetch the old path made would dial the link first.
         let never_aborted = || false;
         let error = engine
             .send_reply(
@@ -1306,8 +1221,6 @@ mod tests {
             events.push(event);
             true
         });
-        // The reply delivered through the stub supervisor, so the turn
-        // settles done and its answer row exists.
         assert!(
             matches!(events.last(), Some(EngineEvent::Done(Ok(())))),
             "the served decision must settle: {events:?}"
@@ -1320,10 +1233,6 @@ mod tests {
                 _ => None,
             })
             .expect("a served decision emits its answer row");
-        // The row is a typed assistant message (one text block, the
-        // resolved model's api, a real usage, `StopReason::Stop`): the
-        // round trip is the read every later consumer makes — the revived
-        // child's context and the exit capture's `last_assistant_text_from_file`.
         let typed: pa_types::ai::AssistantMessage = serde_json::from_value(answer.clone())
             .expect("the answer row must deserialize as a typed assistant message");
         assert_eq!(typed.stop_reason, pa_types::ai::StopReason::Stop);
@@ -1337,8 +1246,6 @@ mod tests {
             usage["output"].as_u64().is_some_and(|output| output > 0),
             "the answer row must carry the completion's usage: {answer}"
         );
-        // The run's closing frame carries the whole message set: the
-        // accepted request row and the assistant decision row.
         let agent_end = events
             .iter()
             .find_map(|event| match event {
@@ -1373,16 +1280,8 @@ mod tests {
         );
     }
 
-    /// The delivery-failure contract, pinned: a completed decision whose
-    /// reply cannot reach the parent still persists its answer rows and
-    /// usage (the transcript and the cost ledger keep the decision), and
-    /// the turn settles with the delivery error instead of dropping it.
-    /// The engine without a pushed session summary fails the send fast:
-    /// no known parent id.
     #[test]
     fn a_failed_reply_still_persists_the_decision_rows() {
-        // A private api name: the faux provider registry is global, so a
-        // shared name would race the other decision tests' response queues.
         let registration =
             pa_ai::faux::register_faux_provider(pa_ai::faux::RegisterFauxProviderOptions {
                 api: Some("faux-decision-undelivered".to_string()),
@@ -1416,8 +1315,6 @@ mod tests {
             } } }"#,
         )
         .unwrap();
-        // No set_session_summary: the reply fails fast on the missing
-        // parent edge, the only deterministic delivery failure.
         let engine = engine(dir.path());
         let body = json!({
             "seq": 7,

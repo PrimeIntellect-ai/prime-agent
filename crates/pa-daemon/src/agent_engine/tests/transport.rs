@@ -1,5 +1,3 @@
-//! The `transport` setting rides every request of the built session that did
-//! not pin a transport, and a live `set_transport` applies from the next one.
 use std::sync::{Arc, Mutex};
 
 use pa_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};

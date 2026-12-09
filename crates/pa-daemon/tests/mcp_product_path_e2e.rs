@@ -1,18 +1,11 @@
-//! MCP product-path e2e: a settings-declared stdio MCP server reaches the
-//! kernel's MCP client through the whole product stack — settings entry ->
-//! create -> `mcp.config` host request -> fixture spawn over stdio ->
-//! `tools/list` -> `tools/call` on the real kernel.
 #![allow(clippy::large_futures)]
-// 64-bit-only targets; the narrowing casts sit at bounded OS boundaries.
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-// Fn length is a style gate, not correctness.
 #![allow(clippy::too_many_lines)]
-// API-shape opinions, not defects; the surfaces are deliberate.
 #![allow(
     clippy::unnecessary_wraps,
     clippy::zero_sized_map_values,
@@ -42,8 +35,6 @@ impl Drop for Daemon {
     }
 }
 
-/// The kernel Python with prime-agent-runtime (and its `mcp` package) installed; skipped (with a
-/// note) without a live install.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_E2E_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -78,15 +69,10 @@ fn spawn_supervisor(socket: &Path, agent_dir: &Path, kernel_python: &Path) -> Da
         .arg("--agent-dir")
         .arg(agent_dir)
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
-        // Hermetic agent dir: the ambient environment exports this var globally; point
-        // it at the test agent dir so every fallback (supervisor, worker, kernel)
-        // resolves inside the sandbox.
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env_remove("PRIME_API_KEY")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        // A supervisor killed at teardown must not leak its session workers into later
-        // test binaries: the supervisor-lost exit runs here.
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
@@ -177,8 +163,6 @@ impl Client {
     }
 }
 
-/// The kernel cell: list the fixture's tools, call `echo`, record the round trip on
-/// disk (and print it so the tool result carries the same proof).
 fn mcp_cell(receipt_path: &Path) -> String {
     format!(
         "from rlm import mcp\nimport json, traceback\ntry:\n    tools = await mcp.list_tools(\"fixture-echo\")\n    result = await mcp.call_tool(\"fixture-echo\", \"echo\", {{\"message\": \"hello from the daemon e2e\"}})\n    payload = {{\"tools\": tools, \"result\": result}}\n    open({receipt_path:?}, \"w\").write(json.dumps(payload))\n    print(json.dumps(payload))\nexcept Exception:\n    open({error_path:?}, \"w\").write(traceback.format_exc())\n    raise",
@@ -237,8 +221,6 @@ fn settings_declared_stdio_server_round_trips_through_the_kernel_mcp_client() {
     let sessions_dir = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    // The committed stdio echo fixture (absolute paths: the kernel spawns the
-    // server process itself).
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
@@ -260,8 +242,6 @@ fn settings_declared_stdio_server_round_trips_through_the_kernel_mcp_client() {
     )
     .expect("write settings.json");
 
-    // The turn script: one ipython cell that runs the MCP round trip, then a closing
-    // text turn.
     let receipts_dir = dir.path().join("receipts");
     std::fs::create_dir_all(&receipts_dir).expect("receipts dir");
     let receipt = receipts_dir.join("mcp.json");
@@ -321,7 +301,6 @@ fn settings_declared_stdio_server_round_trips_through_the_kernel_mcp_client() {
     let idle = client.read_response("w1");
     assert_eq!(idle["success"], true, "wait_for_idle failed: {idle}");
 
-    // The kernel cell recorded the round trip (or its failure, with the traceback).
     let error_path = receipt.with_extension("error");
     let deadline = Instant::now() + Duration::from_secs(5);
     let payload = loop {
@@ -350,8 +329,6 @@ fn settings_declared_stdio_server_round_trips_through_the_kernel_mcp_client() {
         "echo result: {payload}"
     );
 
-    // The same proof reached the session: the ipython tool result carries the
-    // tool name and the echoed argument.
     let session_messages = messages(&mut client, "m1", &session_id);
     let tool_results = tool_result_texts(&session_messages);
     let ipython_result = tool_results

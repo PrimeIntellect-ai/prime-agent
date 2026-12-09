@@ -1,6 +1,3 @@
-//! The provider-login unit battery (moved beside its module at the
-//! 2026-09-30 file-size cap: the flows and their tests stay one tree).
-
 use super::*;
 
 #[test]
@@ -9,7 +6,6 @@ fn the_status_indicator_maps_the_ts_labels() {
         key: "k".to_string(),
         prime_team: None,
     };
-    // A matching stored credential is configured.
     assert_eq!(
         status_indicator(
             Some(&stored_api_key),
@@ -24,7 +20,6 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "configured".to_string()
         })
     );
-    // A subscription credential on an api-key row warns.
     assert_eq!(
         status_indicator(
             Some(&AuthCredential::Oauth {
@@ -48,7 +43,6 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "subscription configured".to_string()
         })
     );
-    // An env key marks the api-key row configured.
     assert_eq!(
         status_indicator(
             None,
@@ -64,7 +58,6 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "env: OPENAI_API_KEY".to_string()
         })
     );
-    // An unconfigured subscription row stays muted.
     assert_eq!(
         status_indicator(None, &AuthStatus::default(), AuthType::Oauth),
         Some(AuthStatusIndicator {
@@ -72,12 +65,10 @@ fn the_status_indicator_maps_the_ts_labels() {
             label: "unconfigured".to_string()
         })
     );
-    // An unconfigured api-key row hides its meta (TS inline rule).
     assert_eq!(
         status_indicator(None, &AuthStatus::default(), AuthType::ApiKey),
         None
     );
-    // A stale credential warns.
     assert_eq!(
         status_indicator(
             None,
@@ -107,13 +98,8 @@ fn the_display_names_match_the_ts_map() {
 fn the_api_key_login_rule_matches_ts() {
     let mut built_in = std::collections::HashSet::new();
     built_in.insert("anthropic".to_string());
-    // The display-name map marks api-key logins.
     assert!(is_api_key_login_provider("openai", &built_in));
-    // A provider the built-in set does not know is a custom api-key
-    // provider.
     assert!(is_api_key_login_provider("my-endpoint", &built_in));
-    // A built-in provider without a display name is not an api-key
-    // login (its subscription flows apply).
     assert!(!is_api_key_login_provider("faux", &{
         let mut set = std::collections::HashSet::new();
         set.insert("faux".to_string());
@@ -130,9 +116,6 @@ async fn login_options_list_providers_only() {
     std::env::remove_var("PRIME_API_KEY");
     let auth = ProviderAuth::new(dir.path(), agent.clone());
     let rows = auth.login_options().await;
-    // The TS OAuth registry rows render; every subscription flow is
-    // ported, so every row selects (the flows answer through the
-    // panel — never an after-selection error wall).
     for (id, name) in SUBSCRIPTION_PROVIDERS {
         let row = rows
             .iter()
@@ -143,12 +126,8 @@ async fn login_options_list_providers_only() {
             "the {id} row's flow is ported and selectable"
         );
     }
-    // The operator's 2026-09-24 directive: /login is providers only —
-    // the service rows (MCP OAuth integrations, the web search
-    // credential) never appear; the /mcp view owns MCP logins.
     assert!(!rows.iter().any(|row| row.id == "serper"));
     assert!(!rows.iter().any(|row| row.id.starts_with("mcp:")));
-    // Prime Inference sorts first among the api-key rows (TS rule).
     assert!(
         rows.iter()
             .position(|row| row.id == PRIME_INFERENCE_PROVIDER_ID)
@@ -157,10 +136,6 @@ async fn login_options_list_providers_only() {
     );
 }
 
-/// Port of the TS #2645 warning detection: the ban-risk warning is
-/// reported exactly when the active Anthropic credential is the
-/// subscription (a stored OAuth login or an `sk-ant-oat` key), and
-/// its text names the risk.
 #[tokio::test]
 async fn the_anthropic_subscription_warning_matches_the_active_credential() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -169,10 +144,8 @@ async fn the_anthropic_subscription_warning_matches_the_active_credential() {
     std::env::remove_var("ANTHROPIC_API_KEY");
     let auth = ProviderAuth::new(dir.path(), agent.clone());
 
-    // No credential: no warning.
     assert_eq!(auth.anthropic_subscription_warning().await, None);
 
-    // A plain API key: no warning (an API key avoids the risk).
     let mut storage = pa_core::auth::AuthStorage::create(&agent);
     storage.set(
         "anthropic",
@@ -183,7 +156,6 @@ async fn the_anthropic_subscription_warning_matches_the_active_credential() {
     );
     assert_eq!(auth.anthropic_subscription_warning().await, None);
 
-    // A subscription token key (TS `isAnthropicSubscriptionAuthKey`).
     storage.set(
         "anthropic",
         AuthCredential::ApiKey {
@@ -199,7 +171,6 @@ async fn the_anthropic_subscription_warning_matches_the_active_credential() {
     assert!(warning.contains("restricted or banned"));
     assert!(warning.contains("An Anthropic API key avoids the risk"));
 
-    // A stored OAuth login is the subscription too.
     storage.set(
         "anthropic",
         AuthCredential::Oauth {
@@ -218,7 +189,6 @@ async fn the_anthropic_subscription_warning_matches_the_active_credential() {
     );
     assert!(auth.anthropic_subscription_warning().await.is_some());
 
-    // An env subscription key resolves active with no stored credential.
     storage.remove("anthropic");
     std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-oat-env");
     assert!(auth.anthropic_subscription_warning().await.is_some());
@@ -249,14 +219,12 @@ async fn login_stores_an_api_key_and_logout_removes_it() {
         }
         other => panic!("expected the store status, got {other:?}"),
     }
-    // An empty key answers the TS error.
     assert_eq!(
         auth.login(&row, Some("")).await,
         ProviderAuthOutcome::Error(
             "Failed to save API key for OpenAI: API key cannot be empty.".to_string()
         )
     );
-    // The logout lists the stored credential and removes it.
     let stored = auth.logout_options().await;
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].id, "openai");
@@ -276,8 +244,6 @@ async fn a_stored_web_search_key_pairs_with_the_logout_row() {
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(&agent).expect("agent dir");
     let auth = ProviderAuth::new(dir.path(), agent);
-    // A key stored at the runtime's slot (the `/mcp` view's key flow
-    // writes the same store through the same form).
     let row = ProviderRow {
         id: "serper".to_string(),
         name: "Serper (web search)".to_string(),
@@ -296,8 +262,6 @@ async fn a_stored_web_search_key_pairs_with_the_logout_row() {
         }
         other => panic!("expected the store status, got {other:?}"),
     }
-    // The logout row pairs with the stored key: the `/logout` surface
-    // lists it by its credential name and removes it.
     let stored = auth.logout_options().await;
     let row = stored
         .iter()
@@ -406,8 +370,6 @@ async fn mcp_logout_reports_error_when_connection_record_removal_fails() {
             enterprise_url: None,
         },
     );
-    // Make `mcp-connections.json` a directory so the atomic rename fails immediately
-    // while `LockDir` on `mcp-connections.json.lock` succeeds.
     std::fs::create_dir_all(agent.join("mcp-connections.json"))
         .expect("create blocking directory at mcp-connections.json");
 

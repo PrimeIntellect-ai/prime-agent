@@ -1,5 +1,3 @@
-//! Worker supervision: the watch loop, the restart backoff, and
-//! the spawn/connect plumbing.
 use super::routing::{fail_unsent_request, WORKER_REQUEST_TIMEOUT_MS, WORKER_SOCKET_CLOSED};
 use super::{
     anyhow, connect_transport, create_command_payload, json, mpsc, persist_worker,
@@ -13,7 +11,6 @@ use crate::lease::is_process_alive;
 use crate::registry::WorkerRelay;
 use pa_types::platform::process::RecordedProcess;
 
-/// The immutable cleanup identity of one worker process lifetime.
 #[derive(Clone, Debug)]
 pub(super) struct OrphanGeneration {
     pub(super) pid: u32,
@@ -30,8 +27,6 @@ impl OrphanGeneration {
         })
     }
 
-    /// The caller has observed this generation exit; no resident lookup or
-    /// fallible liveness recheck may substitute a different process here.
     async fn reap(&self) {
         let generation = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -46,20 +41,12 @@ impl OrphanGeneration {
     }
 }
 
-/// A child and its cleanup identity must survive descriptor replacements together.
 #[derive(Debug)]
 pub(crate) struct SpawnedWorker {
     child: Child,
     orphan_generation: OrphanGeneration,
 }
 
-/// Compose the worker spawn env (TS `launchWorker`'s merged env,
-/// `daemon-supervisor.ts`): the daemon's own process env stays the
-/// inherited base, the client-forwarded launch env rides over it, and
-/// the internal identity overrides ride over both — then `RLM_DEPTH`
-/// never survives: a client may itself run inside an agent (its env
-/// carries the recursion marker), and a worker that inherited it would
-/// stamp every root session it creates with a stale depth (audit #9).
 fn apply_worker_env(
     command: &mut Command,
     client_launch_env: Option<&std::collections::BTreeMap<String, String>>,
@@ -85,13 +72,10 @@ impl SpawnedWorker {
 }
 
 pub(super) const MAX_CONSECUTIVE_FAILURES: u32 = 5;
-/// A crash-path child that lived at least this long proved health: its death resets
-/// the failure count instead of accumulating toward the give-up cap.
 pub(super) const STABLE_LIFETIME_MS: u64 = 30_000;
 const BASE_BACKOFF_MS: u64 = 250;
 const MAX_BACKOFF_MS: u64 = 30_000;
 
-/// A failed/cancelled authentication must close both pump-owned socket halves.
 struct PreAuthPumps {
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
@@ -105,9 +89,6 @@ impl Drop for PreAuthPumps {
         if !self.installed {
             self.writer.abort();
             self.reader.abort();
-            // A cancelled auth future skips route_command_on's timed-out
-            // cleanup. Its dropped oneshot receiver identifies only this
-            // attempt's pending slot, without disturbing newer routes.
             let resident = Arc::clone(&self.resident);
             let epoch = self.epoch;
             tokio::spawn(async move {
@@ -121,13 +102,9 @@ impl Drop for PreAuthPumps {
         }
     }
 }
-/// The adopted-worker liveness poll used only where the kernel exit watch
-/// cannot register (no pidfd, descriptor exhaustion, Windows).
 const ADOPTED_EXIT_FALLBACK_POLL: Duration = Duration::from_secs(30);
 
 impl Supervisor {
-    /// The crash path's failure-count update: a stable-lifetime child was healthy, so its
-    /// death starts a fresh count; a spawn-dies-fast child (or an adopted pid) accumulates.
     pub(super) fn next_failure_count(resident: &ResidentWorker, now_ms: u64) -> u32 {
         let spawned_at = resident.spawned_at_ms.load(Ordering::SeqCst);
         let stable = spawned_at > 0 && now_ms.saturating_sub(spawned_at) >= STABLE_LIFETIME_MS;
@@ -150,11 +127,6 @@ impl Supervisor {
         tokio::spawn(supervisor.watch_worker(resident, child, pid, orphan_generation));
     }
 
-    /// Watch one process lifetime for the resident. The generation claim is
-    /// synchronous, so the newest arm owns the resident before its task is
-    /// even polled: a watch whose generation a later arm superseded returns
-    /// at the exit check instead of running crash bookkeeping over the new
-    /// owner's process.
     pub(super) fn watch_worker(
         self: Arc<Self>,
         resident: Arc<ResidentWorker>,
@@ -197,12 +169,6 @@ impl Supervisor {
                     return;
                 }
             } else if adopted_pid != 0 {
-                // Adopted worker (no Child handle): park on the kernel's
-                // exit notification for the pid. A previous relaunch that
-                // produced no worker leaves pid 0 here - there is nothing
-                // to watch, and a watch on pid 0 would report a phantom
-                // exit; fall straight to the failure/backoff/relaunch arm
-                // instead.
                 let exited = match pa_core::platform::process::wait_for_exit(adopted_pid as u32)
                     .await
                 {
@@ -224,33 +190,20 @@ impl Supervisor {
                 if let Some(generation) = orphan_generation.take().filter(|_| exited) {
                     generation.reap().await;
                 }
-                // A known-resident registration naming a new pid writes it under
-                // the descriptor lock before its monitor arm claims the generation:
-                // the pid fence keeps the predecessor's exit out of crash recovery
-                // over the registrant in that window.
                 if resident.descriptor.lock().await.pid != adopted_pid {
                     return;
                 }
             }
-            // The exit is the watched process's, not the resident's: a later
-            // monitor arm (a registration re-arm, an update abandon) owns the
-            // resident now.
             if self.superseded(&resident, monitor_epoch) {
                 return;
             }
             self.note_daemon_event("worker_exited", Some("crash"));
-            // A hard-killed parent bypasses every worker-side close (#246): close the
-            // resident RLM children here, before the restart, so a relaunched parent
-            // never resumes beside an orphaned child worker.
             self.close_children_of_dead_parent(&resident).await;
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_millis() as u64);
             let failures = Self::next_failure_count(&resident, now_ms);
             if failures > MAX_CONSECUTIVE_FAILURES {
-                // A stop during the storm owns the terminal state: the give-up must
-                // not persist `Failed` over the stop's tombstone or recreate a deleted
-                // descriptor (the next boot would adopt a stopped worker as `GaveUp`).
                 if self.is_stopping(&resident) {
                     return;
                 }
@@ -262,9 +215,6 @@ impl Supervisor {
                 let owner_start_id = descriptor.process_start_id.clone();
                 let _ = persist_worker(&resident.descriptor_path, &descriptor);
                 drop(descriptor);
-                // The give-up settles its own revival evidence: the journal's busy records
-                // are what a later boot reads as "interrupted live work" — the give-up
-                // verdict must outlive them.
                 if RecordedProcess::probe(owner_pid, owner_start_id.as_deref())
                     == RecordedProcess::Gone
                 {
@@ -313,18 +263,11 @@ impl Supervisor {
                 resident.worker_id
             ));
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-            // The backoff can span a registration re-arm or an update
-            // commit's abandon: both claim the resident while this watch
-            // slept, and a superseded watch must not relaunch a second
-            // worker next to the new owner's.
             if self.superseded(&resident, monitor_epoch) {
                 return;
             }
             match self.relaunch_worker(&resident).await {
                 Ok(new_child) => {
-                    // No counter reset on a successful relaunch: a spawn that dies fast must
-                    // accumulate toward the give-up cap (the reset comes only from a stable
-                    // lifetime on the crash path).
                     self.note_daemon_event("worker_restarted", None);
                     child = Some(new_child);
                 }
@@ -338,8 +281,6 @@ impl Supervisor {
                     if self.is_stopping(&resident) {
                         return;
                     }
-                    // A failed relaunch has no lifetime of its own: clear
-                    // the spawn time so the count accumulates to the give-up cap.
                     resident.spawned_at_ms.store(0, Ordering::SeqCst);
                 }
             }
@@ -350,25 +291,14 @@ impl Supervisor {
         self.shutting_down.load(Ordering::SeqCst) || resident.route_state().stop_requested()
     }
 
-    /// Whether this watch no longer owns the resident's process: the stop
-    /// flag is read before the generation, so an update abandon's clear and
-    /// bump can never both slip past the same check.
     fn superseded(&self, resident: &Arc<ResidentWorker>, monitor_epoch: u64) -> bool {
         self.is_stopping(resident) || resident.monitor_epoch.load(Ordering::SeqCst) != monitor_epoch
     }
 
-    /// Whether the supervisor is tearing down (long-lived daemon tasks
-    /// poll this instead of holding their own shutdown wiring).
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// A relaunch outside the crash path that takes the resident's supervision over.
-    /// The caller has already retired the current watch (a `monitor_epoch` bump: one
-    /// sleeping in its backoff returns at its superseded check instead of relaunching a
-    /// second worker). The outcome gets a monitor — the new child's, or a failed
-    /// relaunch handed to the crash path's backoff instead of leaving the resident
-    /// unsupervised.
     pub(crate) async fn relaunch_supervised(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -388,7 +318,6 @@ impl Supervisor {
         }
     }
 
-    /// Spawn a fresh worker process, connect, and replay the durable create.
     pub(crate) async fn relaunch_worker(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -396,24 +325,14 @@ impl Supervisor {
         if self.is_stopping(resident) {
             return Err(anyhow!("supervisor is shutting down"));
         }
-        // The replacement's create replay is pending: routed client commands must wait
-        // for the replayed session (the replacement-aware route gates on this).
         resident.transition(WorkerTransition::SessionReplaying);
-        // The old worker is gone for good: a run with a pending abort is declared
-        // terminal HERE, before the create payload is built, so the journal record
-        // rides this replay even when the dead connection's EOF is late.
         self.declare_compaction_terminal(resident, || resident.compaction.observe_worker_gone())
             .await;
         let deadline = self.connect_deadline();
-        // The relaunch REPLACES an established, already-durable
-        // descriptor: its spawn record keeps the synced persist (the
-        // fresh create is the only launch class that rides the unsynced
-        // TS `persistWorker` shape).
         let child = self
             .spawn_worker_process(resident, deadline, TempSync::Synced)
             .await?;
         if let Err(error) = self.connect_worker(resident, deadline).await {
-            // Never leave a spawned-but-unwired worker process behind.
             let mut child = child;
             let _ = child.kill().await;
             return Err(error);
@@ -421,9 +340,6 @@ impl Supervisor {
         let (payload, injected_compaction_abort) = {
             let descriptor = resident.descriptor.lock().await;
             let mut payload = create_command_payload(&descriptor.create_command);
-            // The pending terminal record rides the create replay: the replacement
-            // discloses the aborted run in the rebuilt transcript, and the record is
-            // consumed by the reply.
             let pending = {
                 match self.with_compaction_journal(|journal| {
                     Ok(journal
@@ -441,8 +357,6 @@ impl Supervisor {
                 }
             };
             if let Some(record) = pending {
-                // `declaredAt` is the disclosure row's identity: the replacement stamps it
-                // into the persisted entry, so a replay of the same declaration is idempotent.
                 payload["interruptedCompaction"] = serde_json::json!({
                     "reason": record.reason,
                     "sessionFile": record.session_file,
@@ -464,8 +378,6 @@ impl Supervisor {
             .await
         {
             Ok(response) => response,
-            // The replay never answered: the freshly spawned worker is not supervised by the
-            // monitor path, so it must die with the relaunch attempt instead of orphaning.
             Err(error) => {
                 let mut child = child;
                 let _ = child.kill().await;
@@ -473,8 +385,6 @@ impl Supervisor {
             }
         };
         if self.is_stopping(resident) {
-            // A shutdown raced the relaunch: stop the freshly spawned worker
-            // instead of leaving it running with nobody supervising it.
             let _ = self
                 .route_command_typed(
                     resident,
@@ -489,8 +399,6 @@ impl Supervisor {
             return Err(anyhow!("supervisor is shutting down"));
         }
         if !response.success {
-            // Same rule as the route error above: a worker whose create replay failed must
-            // not be left running; a typed rejection relays verbatim like the launch path.
             let mut child = child;
             let _ = child.kill().await;
             return Err(match response.error_info {
@@ -510,8 +418,6 @@ impl Supervisor {
                 ),
             });
         }
-        // The create replay consumed the terminal record only when the disclosure it
-        // carried is durable; a replay whose persist failed keeps the record pending.
         if let Some(root_active_session_id) = injected_compaction_abort {
             let persisted = response
                 .data
@@ -598,7 +504,6 @@ impl Supervisor {
         let stderr_log_path =
             crate::worker_stderr::log_path(&self.options.agent_dir, &resident.worker_id);
         let stderr_log = crate::worker_stderr::open_for_spawn(&stderr_log_path)?;
-        // The client launch env travels from the resident (TS `launchEnv`).
         let client_launch_env = resident
             .launch_env
             .lock()
@@ -610,14 +515,10 @@ impl Supervisor {
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            // The worker's stderr lands in its per-worker log (a detached supervisor has no
-            // inherited stderr): the launch failure errors below tail this file.
             .stderr(std::process::Stdio::from(stderr_log));
         if std::path::Path::new(&cwd).is_dir() {
             command.current_dir(&cwd);
         }
-        // Detached and window-hidden, the TS worker spawn (`spawnHidden`, `{ detached: true }`):
-        // the worker leaves the supervisor's console group and shows no fresh console.
         pa_core::platform::process::set_new_process_group(command.as_std_mut());
         let child = command
             .spawn()
@@ -686,8 +587,6 @@ impl Supervisor {
         Ok(child)
     }
 
-    /// Connect to the worker socket, authenticate, and wire the request pump.
-    /// The auth handshake must complete inside the remaining connect budget.
     pub(super) async fn connect_worker(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -766,17 +665,12 @@ impl Supervisor {
                     );
                 }
                 if written.is_err() {
-                    // The frame never fully reached the worker (a dead or mid-replacement
-                    // socket): resolve it with the not-connected failure so a route may
-                    // safely retry it.
                     if let Some(resident) = writer_resident.upgrade() {
                         fail_unsent_request(&resident, &request.request_id).await;
                     }
                     break;
                 }
             }
-            // Requests still queued when the pump ends were never written:
-            // provably unsent, so they carry the same retryable failure.
             cmd_rx.close();
             if let Some(resident) = writer_resident.upgrade() {
                 while let Ok(request) = cmd_rx.try_recv() {
@@ -785,7 +679,6 @@ impl Supervisor {
                 resident.note_connection_lost(connection_epoch).await;
             }
         });
-        // Reader: route responses to pending requests, forward session events.
         let reader_pump = {
             let reader_resident = Arc::clone(resident);
             let reader_supervisor = Arc::clone(self);
@@ -811,9 +704,6 @@ impl Supervisor {
                         .unwrap_or_default()
                         .to_string();
                     if outbound_type == "response" {
-                        // The response rides as bytes: the route splices the client's command
-                        // id in front of the worker's own line; the bookkeeping scalars travel
-                        // in the frame's routing header.
                         if let Some(reply) =
                             reader_resident.pending.lock().await.remove(&request_id)
                         {
@@ -838,9 +728,6 @@ impl Supervisor {
                             .get("activeSessionId")
                             .and_then(Value::as_str)
                             .map(str::to_string);
-                        // The abort supervision rides the forwarded events: `compaction_start`
-                        // arms the token, a settled `compaction_end` clears it; only live
-                        // frames drive it.
                         if let Some(event) = payload
                             .get("event")
                             .filter(|_| reader_resident.connection_is_current(connection_epoch))
@@ -854,9 +741,6 @@ impl Supervisor {
                                             .and_then(Value::as_str)
                                             .unwrap_or_default(),
                                     );
-                                    // A pending fallback abort rode this start frame
-                                    // onto the run it reveals: the carried epoch needs
-                                    // its own watcher (the old epoch never matches again).
                                     if let Some(epoch) = carried_abort {
                                         let supervisor = Arc::clone(&reader_supervisor);
                                         let resident = Arc::clone(&reader_resident);
@@ -888,9 +772,6 @@ impl Supervisor {
                                 _ => {}
                             }
                         }
-                        // The send-time delivery pass (TS `handleWorkerFrame` parity):
-                        // attached connections get the frame; an event without an active
-                        // session id is dropped, not broadcast.
                         if let Some(active_session_id) = active_session_id {
                             reader_supervisor.publish_session_event(
                                 &active_session_id,
@@ -909,27 +790,16 @@ impl Supervisor {
                             );
                         }
                     } else if outbound_type == "heartbeats_changed" {
-                        // The worker's own catalog changed: its last-good snapshot can no longer be
-                        // trusted as fresh (Rust bumps the generation, so an in-flight read can
-                        // never publish over this invalidation), and every client re-reads.
                         reader_resident
                             .heartbeat_snapshot_generation
                             .fetch_add(1, Ordering::Relaxed);
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
                     } else if outbound_type == "model_catalog_changed" {
-                        // A worker's background catalog refresh changed the served snapshot:
-                        // every client re-fetches (the pickers fold the fresh catalog
-                        // without flicker).
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
                     }
                 }
-                // The connection is gone: no reply can arrive on it any
-                // more (TS `notifyClosed` -> `rejectAll`); each waiting
-                // route fails with the dropped-request error. A stale
-                // reader drops nothing - the newer connection's handshake
-                // inserts only after its epoch bump.
                 {
                     let mut pending = reader_resident.pending.lock().await;
                     if reader_resident.connection_is_current(connection_epoch) {
@@ -937,9 +807,6 @@ impl Supervisor {
                     }
                 }
                 reader_resident.note_connection_lost(connection_epoch).await;
-                // The connection ended (EOF or frame error): a run without an abort request
-                // dies with the worker; an abort-requested run is declared terminal
-                // immediately — the record must be durable before the relaunch replays.
                 if reader_resident.connection_is_current(connection_epoch) {
                     reader_supervisor
                         .declare_compaction_terminal(&reader_resident, || {
@@ -956,14 +823,8 @@ impl Supervisor {
             epoch: connection_epoch,
             installed: false,
         };
-        // The handshake owns the channel privately (TS `pendingClient`): any non-`worker_auth`
-        // route winning the enqueue race would strand the handshake for the whole connect
-        // budget. A pre-auth route finds no installed channel; the install is epoch-guarded.
         let auth_tx = cmd_tx.clone();
 
-        // Authenticate within the remaining connect budget (TS `handshakeBudgetMs`: probes,
-        // connect, and auth share one deadline). A worker whose probes ate the whole budget
-        // still proved it is alive, so the handshake always gets at least the auth floor.
         let remaining_ms = connect_deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .as_millis() as u64;
@@ -993,8 +854,6 @@ impl Supervisor {
             )
             .await
             .map_err(|error| {
-                // A handshake that never finishes is a launch failure, not a
-                // route timeout: report it with the worker's stderr tail.
                 let message = match error.to_string().as_str() {
                     "Session worker timed out" => {
                         format!("session worker {} did not come up in time", resident.worker_id)
@@ -1016,13 +875,9 @@ impl Supervisor {
                 response.error.unwrap_or_default()
             ));
         }
-        // The handshake answered: install the channel for routing (TS
-        // `worker.client = client`). A superseded connect never installs over it.
         resident
             .install_command_channel(connection_epoch, cmd_tx)
             .await;
-        // Peer-transport capability rides on the worker instance id (the TS
-        // worker only advertises `direct_peer_transport` with one).
         let peer_transport_capable = response
             .data
             .as_ref()
@@ -1036,10 +891,6 @@ impl Supervisor {
         resident
             .peer_transport_capable
             .store(peer_transport_capable, Ordering::SeqCst);
-        // The scoped-abort gate rides the same advertisement: the worker
-        // reads `abort` with a `background_cell` scope, so a
-        // mixed-version daemon never routes the scoped request to a
-        // worker that would treat it as the full abort.
         let background_cell_abort_capable = response
             .data
             .as_ref()
@@ -1062,12 +913,6 @@ impl Supervisor {
 mod tests {
     use super::*;
 
-    /// The spawn env precedence (TS `launchWorker`): the client's env
-    /// rides over the inherited daemon base, the internal identity
-    /// overrides ride over the client's env (a client-supplied worker
-    /// token never wins), and `RLM_DEPTH` is an explicit removal even
-    /// when the client forwarded one — the only removal, so the daemon's
-    /// own env stays the inherited base.
     #[test]
     fn the_client_env_rides_under_the_internal_overrides() {
         let client = std::collections::BTreeMap::from([
@@ -1113,9 +958,6 @@ mod tests {
         );
     }
 
-    /// The recursion marker is stripped even with no client env at all
-    /// (audit #9): a supervisor started inside an agent's shell spawns
-    /// depth-0 workers.
     #[test]
     fn rlm_depth_is_stripped_without_a_client_env() {
         let internal = std::collections::BTreeMap::from([(

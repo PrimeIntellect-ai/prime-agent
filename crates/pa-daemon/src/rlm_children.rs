@@ -1,8 +1,3 @@
-//! Supervisor-backed RLM child sessions: the daemon's [`RlmSubagentHost`]
-//! seam. `rlm.spawn`/`rlm.create_session` create real daemon sessions and
-//! keep the parent-side roster the kernel reads. Unlike TS, each child runs
-//! in its own supervised worker process; the kernel surface stays TS parity.
-
 use serde_json::Map;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,9 +34,6 @@ use crate::util::now_ms;
 
 pub use pa_core::session_engine::rlm_host::DEFAULT_RLM_MAX_DEPTH;
 
-/// Close reasons: `Killed` — jobs cancel, the session file archives;
-/// `Shutdown` — the resume entry survives, so a later scheduled wake can
-/// fire the jobs; `Replaced` — cron jobs survive, RLM heartbeats cancel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildCloseReason {
     Killed,
@@ -50,8 +42,6 @@ pub enum ChildCloseReason {
 }
 
 impl ChildCloseReason {
-    /// The `rlmCloseReason` rest marker routed to the child worker; the
-    /// plain client kill carries none and stays `Killed`.
     fn wire_marker(self) -> Option<&'static str> {
         match self {
             Self::Killed => None,
@@ -113,8 +103,6 @@ impl ParentIdentity {
     }
 }
 
-/// One child's family-addressing identity, snapshotted without a worker
-/// refresh; only the agent-message family view reads children through this shape.
 #[derive(Debug, Clone)]
 pub struct RlmChildIdentity {
     pub rlm_child_id: String,
@@ -123,17 +111,10 @@ pub struct RlmChildIdentity {
     pub session_name: String,
 }
 
-/// The selector that reaches a child whether or not its worker is
-/// resident: the persisted session id (the session-file stem the
-/// supervisor's ledger wake resolves), else the RLM child id. The
-/// spawn-time live id stops resolving once the worker passivates.
 pub(crate) fn durable_child_selector(session_id: Option<&str>, rlm_child_id: &str) -> String {
     session_id.unwrap_or(rlm_child_id).to_string()
 }
 
-/// Peer rows can contain pushed snapshots or older supervisor pulls.
-/// At equal embedded counters retain a direct observation conservatively;
-/// a greater counter refreshes either source normally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ChildObservationSource {
     Roster,
@@ -148,7 +129,6 @@ struct ChildObservation {
     source: ChildObservationSource,
 }
 
-/// One tracked child session.
 #[derive(Debug)]
 struct ChildRecord {
     rlm_child_id: String,
@@ -258,9 +238,6 @@ impl ChildRecord {
         snapshot
     }
 
-    /// Kernel-roster status: `running` | `completed` | `error` |
-    /// `cancelled` (TS keeps a cancelled run's status verbatim in the
-    /// registry row).
     fn roster_status(&self) -> &'static str {
         match self.run.verdict() {
             None => "running",
@@ -270,8 +247,6 @@ impl ChildRecord {
         }
     }
 
-    /// Project the child registry's tracked outcome onto the canonical
-    /// camelCase wire summary carried on the child's supervisor roster row.
     fn outcome_summary(&self) -> pa_types::daemon::agent_roster::ChildOutcomeSummary {
         pa_types::daemon::agent_roster::ChildOutcomeSummary {
             task_state: self.roster_status().to_string(),
@@ -285,8 +260,6 @@ impl ChildRecord {
         self.matches_id(target) || self.session_name == target
     }
 
-    /// The id selectors (the rename target resolution): every field a
-    /// child handle or full session id can carry — never the name.
     fn matches_id(&self, target: &str) -> bool {
         self.rlm_child_id == target
             || self.active_session_id == target
@@ -294,7 +267,6 @@ impl ChildRecord {
     }
 }
 
-/// Count how many tracked child runs have not settled yet.
 async fn count_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> usize {
     let mut active = 0;
     for record in children {
@@ -305,16 +277,10 @@ async fn count_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> usize {
     active
 }
 
-/// Whether any record's settle funnel has not fired yet.
 async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
     count_unsettled(children).await > 0
 }
 
-/// A deleted child's retained identity (TS `_deletedRlmChildRuns`
-/// tombstone, #2388): the delete receipt promised a collectable cancelled
-/// envelope, and only the fields that envelope reads survive the registry
-/// removal, so a long-lived parent's deletions stay bounded (TS keeps the
-/// label and the last progress note for the same reason).
 #[derive(Debug, Clone)]
 struct DeletedChild {
     rlm_child_id: String,
@@ -323,20 +289,13 @@ struct DeletedChild {
     session_name: String,
     session_dir: String,
     started_at_ms: u64,
-    /// The roster status the row carried at its delete (the idempotent
-    /// re-delete receipt reports it verbatim, so a repeated retire reads
-    /// the same verdict as the first).
     status: &'static str,
     factory: bool,
     answer_preview: Option<String>,
-    /// The envelope's error: the child's own terminal error when one was
-    /// recorded, else the delete reason.
     error: String,
 }
 
 impl DeletedChild {
-    /// The registry identity stands in for the session selectors a
-    /// mid-teardown run still answered to (no session object is left).
     fn matches(&self, target: &str) -> bool {
         self.rlm_child_id == target
             || self.active_session_id == target
@@ -345,8 +304,6 @@ impl DeletedChild {
     }
 }
 
-/// RAII release of a spawn-name reservation: the name frees on settle,
-/// failure, and cancellation of the admission future alike.
 struct SpawnNameReservationGuard {
     inner: std::sync::Arc<SupervisorChildSessionsInner>,
     name: String,
@@ -358,14 +315,10 @@ impl Drop for SpawnNameReservationGuard {
     }
 }
 
-/// RLM children as supervisor-managed daemon sessions. A cheap shared handle:
-/// the daemon hands the same children registry to every kernel handler call.
 pub struct SupervisorChildSessions {
     inner: Arc<SupervisorChildSessionsInner>,
 }
 
-/// The `delete_subagent` completion hook (context-tree cache
-/// invalidation): once per completed delete with the deleted child's id.
 pub type DeleteNotifier = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) type ChildUpdateSink = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
@@ -465,9 +418,6 @@ impl Drop for SupervisorChildSessionsInner {
     }
 }
 
-/// Coalescing background publisher for `worker_child_outcome` RPCs (mirrors
-/// `RosterPushQueue` so 5s supervisor RPC timeouts never block the settle tail
-/// or user-cancel abort path, and bursts coalesce in order).
 struct OutcomePublishQueue {
     link: Arc<SupervisorLink>,
     worker_token: String,
@@ -606,9 +556,6 @@ async fn publish_child_outcome_once_with(
         record.last_published_outcome = Some(snapshot);
         true
     } else {
-        // An ambiguous failure may still have been applied by the supervisor;
-        // clear the cached acknowledgement so a rollback to a previously
-        // acknowledged state still sends a corrective update.
         let mut record = record.lock().await;
         record.last_published_outcome = None;
         false
@@ -624,11 +571,6 @@ impl Clone for SupervisorChildSessions {
 }
 
 impl SupervisorChildSessions {
-    /// Children registry bound to one parent session worker. The worker's
-    /// supervisor token is known at construction (the daemon hands the same
-    /// config to the message controllers) and rides the registry from the
-    /// start: a roster read that joins the children's live summaries
-    /// authenticates with it.
     pub fn new(
         link: Arc<SupervisorLink>,
         agent_dir: PathBuf,
@@ -672,10 +614,6 @@ impl SupervisorChildSessions {
         }
     }
 
-    /// Invalidate cached child outcome acknowledgements after a supervisor
-    /// (re-)registration and enqueue a republish of every tracked child's
-    /// current outcome so a restarted supervisor's fresh `AgentRoster` keeps
-    /// settled child states.
     pub(crate) fn republish_outcomes_after_registration(&self) {
         self.inner
             .outcome_epoch
@@ -683,9 +621,6 @@ impl SupervisorChildSessions {
         self.inner.outcome_queue.push();
     }
 
-    /// Test seam: synchronously drain every tracked child's pending outcome
-    /// through `publish_child_outcome_once` (serialized with the background
-    /// consumer via each child's `outcome_publish_lock`).
     #[cfg(test)]
     pub(crate) async fn flush_child_outcomes(&self) {
         let records = self.inner.children.lock().await.clone();
@@ -694,11 +629,7 @@ impl SupervisorChildSessions {
         }
     }
 
-    /// Wire the delete notification hook (context-tree cache invalidation).
-    ///
     /// # Panics
-    ///
-    /// Panics when the delete-notifier mutex is poisoned.
     pub fn set_delete_notifier(&self, notifier: DeleteNotifier) {
         *self
             .inner
@@ -772,9 +703,6 @@ impl SupervisorChildSessions {
             .expect("semantic edges lock") = recorder;
     }
 
-    /// Whether a spawn-name reservation currently holds `name` (the TS
-    /// test peeks `_pendingRlmSubagentSessionNames`; the reservation must
-    /// span the whole admission and release at its settle).
     #[cfg(test)]
     pub fn spawn_name_reserved(&self, name: &str) -> bool {
         self.inner
@@ -784,26 +712,19 @@ impl SupervisorChildSessions {
             .contains(name)
     }
 
-    /// The barrier's wake permit (semantics on the `settle_notify` field).
     pub(crate) fn settle_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.inner.settle_notify.notified()
     }
 
-    /// Whether any tracked child run is still unsettled (one whose settle funnel has
-    /// not fired).
     pub async fn any_running(&self) -> bool {
         self.inner.any_running().await
     }
 
-    /// The last [`Self::any_running`] verdict, without awaiting the
-    /// registry: the session summary counts this session as working
-    /// while any of its children still runs.
     #[must_use]
     pub fn has_running_children(&self) -> bool {
         *self.inner.running.borrow()
     }
 
-    /// Last observed count of active (unsettled) direct children, lock-free.
     #[must_use]
     pub fn active_child_count(&self) -> usize {
         self.inner
@@ -836,14 +757,7 @@ impl SupervisorChildSessions {
         *self.inner.identity.lock().expect("identity lock") = identity;
     }
 
-    /// Replace the parent session's live name (the worker's summary — the
-    /// `sessionName` of the spawn kickoff's `from` endpoint); `None` when
-    /// the summary carries none.
-    ///
     /// # Panics
-    ///
-    /// Panics when the name mutex is poisoned (a holder panicked while
-    /// holding the lock).
     pub fn set_parent_session_name(&self, name: Option<String>) {
         *self
             .inner
@@ -852,18 +766,11 @@ impl SupervisorChildSessions {
             .expect("parent session name lock") = name;
     }
 
-    /// Rebuild the children registry from the spawn ledger (a restarted
-    /// parent lists its ledger children again).
     pub async fn reseed_from_ledger(&self) {
         self.inner.reseed_from_ledger().await;
     }
 
-    /// The inherited RLM depth bound (TS `getRlmMaxDepthStatus().maxDepth`
-    /// before any chat override).
-    ///
     /// # Panics
-    ///
-    /// Panics when the identity mutex is poisoned.
     #[must_use]
     pub fn rlm_max_depth(&self) -> u32 {
         self.inner
@@ -873,7 +780,6 @@ impl SupervisorChildSessions {
             .rlm_max_depth
     }
 
-    /// Test-only read of the identity's model selector (for the regression test).
     #[cfg(test)]
     pub(crate) fn parent_model(&self) -> Option<String> {
         self.inner
@@ -884,12 +790,6 @@ impl SupervisorChildSessions {
             .clone()
     }
 
-    /// Wire snapshots of the tracked children (TS
-    /// `RlmChildAgentSnapshot`, the `get_rlm_children` response and the
-    /// context-tree children): the child id, its live identity, label,
-    /// run status, elapsed duration, answer preview, and session dir.
-    /// `parent_id` (the parent's own RLM node id) is overlaid by the
-    /// worker, which owns that identity.
     pub async fn child_snapshots(&self) -> Vec<Value> {
         let children = self.inner.children.lock().await;
         let mut snapshots = Vec::new();
@@ -942,8 +842,6 @@ impl SupervisorChildSessions {
         roots
     }
 
-    /// Registry snapshot for the `agent_message` family view: no
-    /// per-child worker refresh, so addressing never blocks.
     pub async fn child_identities(&self) -> Vec<RlmChildIdentity> {
         let children = self.inner.children.lock().await;
         let mut identities = Vec::with_capacity(children.len());
@@ -993,8 +891,6 @@ impl SupervisorChildSessions {
         }
     }
 
-    /// Test seam: settle a pushed child record (the gate tests need a settled-only
-    /// registry).
     #[cfg(test)]
     pub(crate) async fn settle_test_child(&self, child_active_session_id: &str) {
         let children = self.inner.children.lock().await.clone();
@@ -1036,8 +932,6 @@ impl SupervisorChildSessions {
         .await;
     }
 
-    /// Test seam: settle a pushed child record as failed through
-    /// `emit_child_update` -> `worker_child_outcome`.
     #[cfg(test)]
     pub(crate) async fn settle_test_child_failed(
         &self,
@@ -1075,8 +969,6 @@ impl SupervisorChildSessions {
         }
     }
 
-    /// Test seam: admit one child record without the supervisor round trip
-    /// (the controller tests exercise the family join on registry state).
     #[cfg(test)]
     pub(crate) async fn push_test_child(&self, identity: RlmChildIdentity) {
         self.inner
@@ -1118,22 +1010,12 @@ impl SupervisorChildSessions {
             })));
     }
 
-    /// Set only the inherited model selector (the engine resolves its
-    /// model when it builds the session).
-    ///
     /// # Panics
-    ///
-    /// Panics when the identity mutex is poisoned.
     pub fn set_model(&self, model: String) {
         self.inner.identity.lock().expect("identity lock").model = Some(model);
     }
 
-    /// Set the session's RLM depth bound: the registry is the bound every
-    /// spawn checks, so children respect it immediately.
-    ///
     /// # Panics
-    ///
-    /// Panics when the identity mutex is poisoned.
     pub fn set_rlm_max_depth(&self, max_depth: u32) {
         self.inner
             .identity
@@ -1142,18 +1024,11 @@ impl SupervisorChildSessions {
             .rlm_max_depth = max_depth;
     }
 
-    /// Cancel one live child run: abort the worker's in-flight turn and
-    /// claim the terminal notice. `false` for an unknown or settled id.
     pub async fn cancel_child_run(&self, child_id: &str) -> bool {
         self.inner.cancel_child_run(child_id).await
     }
 
-    /// Delete one inactive child by id: `"running"` while work is in flight,
-    /// `"deleted"` once torn down, `"not_found"` for an unknown id.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when the child teardown fails (the kill times out or errors).
     pub async fn delete_inactive_subagent(&self, child_id: &str) -> Result<&'static str> {
         self.inner.delete_inactive_subagent(child_id).await
     }
@@ -1167,8 +1042,6 @@ impl SupervisorChildSessions {
             session_name: record.session_name.clone(),
             session_dir: record.session_dir.clone(),
             status: record.roster_status(),
-            // Live tool introspection across worker processes is a follow-up;
-            // a running child reports `executing`.
             activity: running.then_some(RlmSubagentActivity {
                 kind: "executing",
                 tool_name: None,
@@ -1184,10 +1057,6 @@ impl SupervisorChildSessions {
         }
     }
 
-    /// The collect envelope of one live record. `board_posts` is the
-    /// child's contribution count on the tree's swarm board, read once
-    /// per collect call by the caller (the inner registry's
-    /// `board_contributions`).
     fn collect_result(record: &ChildRecord, board_posts: Option<u64>) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: record.rlm_child_id.clone(),
@@ -1221,8 +1090,6 @@ impl SupervisorChildSessions {
         }
     }
 
-    /// The envelope for a target whose delete receipt already returned:
-    /// a settled answer, not a snapshot that invites re-polling.
     fn deleted_collect_result(deleted: &DeletedChild) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: deleted.rlm_child_id.clone(),
@@ -1272,17 +1139,11 @@ impl SupervisorChildSessionsInner {
         true
     }
 
-    /// Whether any tracked child run's settle funnel has not fired yet.
     pub(crate) async fn any_running(&self) -> bool {
         let children = self.children.lock().await;
         any_unsettled(&children).await
     }
 
-    /// Re-read [`Self::any_running`] into the `running` feed after a
-    /// registry change (a registration, a settle, a close walk). The read
-    /// and the publish share one hold of the children lock, so racing
-    /// refreshes publish in order and the last one always reflects the
-    /// registry after every change that preceded it.
     pub(crate) async fn refresh_running(&self) {
         let children = self.children.lock().await;
         let active = count_unsettled(&children).await;
@@ -1296,11 +1157,6 @@ impl SupervisorChildSessionsInner {
         });
     }
 
-    /// The supervisor's pushed worker roster (`list_agent_peers`): one
-    /// in-memory read per roster call, no child-worker round trip. `None`
-    /// when no child is live (settled rows keep their cached values), or
-    /// when the supervisor is unreachable: the rows keep the last observed
-    /// values instead of failing the read.
     pub(super) async fn child_roster_rows(
         &self,
         records: &[Arc<Mutex<ChildRecord>>],
@@ -1333,11 +1189,6 @@ impl SupervisorChildSessionsInner {
         )
     }
 
-    /// The tree's swarm-board contribution counts for one `rlm.collect`:
-    /// the board file read once off-thread, each authoring session's
-    /// posts-plus-votes total keyed by durable session id, so the
-    /// per-child lookup stays O(1). `None` when the parent session file
-    /// resolves no board (no durable file, or the tree never wrote one).
     pub(super) async fn board_contributions(
         &self,
     ) -> Option<std::collections::HashMap<String, u64>> {
@@ -1360,8 +1211,6 @@ impl SupervisorChildSessionsInner {
         .flatten()
     }
 
-    /// Merge both read paths by the worker's captured counter, not response
-    /// arrival. Request order breaks ties within one process generation.
     pub(super) async fn observe_live_state(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
@@ -1383,8 +1232,6 @@ impl SupervisorChildSessionsInner {
             let record = record.lock().await;
             Arc::clone(&record.direct_observation)
         };
-        // A roster read must not initialize a generation while an older
-        // direct request is in flight, and must never wait behind that request.
         let _roster_guard = match source {
             ChildObservationSource::Roster => match direct_observation.try_lock() {
                 Ok(guard) => Some(guard),
@@ -1403,7 +1250,6 @@ impl SupervisorChildSessionsInner {
                     _ => request_order > previous.request_order,
                 }
             } else {
-                // Only serialized direct reads establish a replacement.
                 source == ChildObservationSource::Direct
             };
             if !fresh {
@@ -1420,11 +1266,7 @@ impl SupervisorChildSessionsInner {
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());
         }
-        // An omitted count is zero, including after a session replacement.
         record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
-        // The summary's own-usage fold (`inputTokens`/`outputTokens`/`cost`)
-        // is the per-child token telemetry the collect envelope serves; an
-        // omitted object means no billable work was observed yet.
         let usage = summary.get("usage").filter(|usage| !usage.is_null());
         record.input_tokens = usage
             .and_then(|usage| usage.get("inputTokens"))
@@ -1438,10 +1280,6 @@ impl SupervisorChildSessionsInner {
         record.live_observation = Some(observation);
     }
 
-    /// Attempt a single serialized `worker_child_outcome` delivery for one child.
-    /// Returns `true` when the latest outcome for the current registration epoch
-    /// is acknowledged (either already published or just delivered) and `false`
-    /// when the RPC failed.
     #[cfg(test)]
     pub(crate) async fn publish_child_outcome_once(
         &self,
@@ -1476,9 +1314,6 @@ impl SupervisorChildSessionsInner {
         sink(row);
     }
 
-    /// Wait for the parent turn that spawned a task to complete (generation
-    /// strictly greater than the one captured at spawn admission). Bounded:
-    /// a turn that never settles releases the child anyway.
     pub async fn wait_turn_done(&self, generation: u64) {
         let mut receiver = self.parent_turn.subscribe();
         let _ = tokio::time::timeout(
@@ -1488,7 +1323,6 @@ impl SupervisorChildSessionsInner {
         .await;
     }
 
-    /// Send one daemon command over the link; the link owns timeouts/reconnects.
     async fn command(&self, command: &DaemonCommand, timeout_ms: u64) -> Result<Value> {
         let wire = serde_json::to_value(command).context("serialize supervisor link command")?;
         self.link
@@ -1496,8 +1330,6 @@ impl SupervisorChildSessionsInner {
             .await
     }
 
-    /// A name conflicts when any retained or live child already holds it
-    /// (the parent-side half of the check).
     async fn assert_name_available(&self, name: &str, depth: u32) -> Result<()> {
         let children = self.children.lock().await;
         for record in children.iter() {
@@ -1508,7 +1340,6 @@ impl SupervisorChildSessionsInner {
         Ok(())
     }
 
-    /// Reserve a requested spawn name: `false` when another admission already holds it.
     fn reserve_spawn_name(&self, name: &str) -> bool {
         self.pending_spawn_names
             .lock()
@@ -1516,8 +1347,6 @@ impl SupervisorChildSessionsInner {
             .insert(name.to_string())
     }
 
-    /// Release one spawn-name reservation: the registration made the
-    /// name durable, or the admission failed and the name is free again.
     fn release_spawn_name(&self, name: &str) {
         self.pending_spawn_names
             .lock()
@@ -1525,7 +1354,6 @@ impl SupervisorChildSessionsInner {
             .remove(name);
     }
 
-    /// The per-child session directory under the parent's artifacts tree.
     fn child_session_dir(&self, child_id: &str, identity: &ParentIdentity) -> Result<PathBuf> {
         rlm_child_session_dir(&self.agent_dir, identity.session_id.as_deref(), child_id)
             .with_context(|| format!("spawn RLM child session dir {child_id}"))
@@ -1540,7 +1368,5 @@ mod run_state;
 #[cfg(test)]
 mod watch_tests;
 
-/// A gated fake supervisor parks each `create` until the test answers,
-/// so the reservation's lifecycle is observable.
 #[cfg(test)]
 mod spawn_name_reservation_tests;

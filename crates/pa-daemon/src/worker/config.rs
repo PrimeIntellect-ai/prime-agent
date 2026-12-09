@@ -1,5 +1,3 @@
-//! The worker's spawn configuration: `WorkerConfig`, read from the
-//! supervisor-provided environment.
 use super::{
     WORKER_ACTIVE_SESSION_ID_ENV, WORKER_INSTANCE_ID_ENV, WORKER_RECOVERY_JOURNAL_ENV,
     WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV, WORKER_SUPERVISOR_SOCKET_ENV,
@@ -23,21 +21,11 @@ pub struct WorkerConfig {
     pub agent_dir: PathBuf,
     pub recovery_journal_path: PathBuf,
     pub script: Option<Value>,
-    /// Telemetry opt-out inherited from the create command ("1" = disabled;
-    /// absent/other = enabled). Sessions created on this worker install no
-    /// telemetry subscriber.
     pub telemetry_disabled: Option<bool>,
 }
 
 impl WorkerConfig {
-    /// Read the worker spawn env pair into a config: the socket path, the
-    /// authentication token, the root active session id, and the agent dir;
-    /// everything else defaults when unset or unreadable.
-    ///
     /// # Errors
-    ///
-    /// Returns an error when a required env pair is missing or the agent dir
-    /// cannot be resolved.
     pub fn from_env() -> Result<Self> {
         let socket_path: PathBuf = std::env::var_os(WORKER_SOCKET_ENV)
             .map(PathBuf::from)

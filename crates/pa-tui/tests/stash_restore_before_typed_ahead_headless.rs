@@ -1,20 +1,3 @@
-//! Headless e2e for the opening phase's stash ordering (the pre-bar
-//! review's finding: the stash restore must precede typed-ahead
-//! acceptance AND exit-arm evaluation on a session-reopen launch).
-//!
-//! The two-run shape reproduces the operator's exact reopen flow: the
-//! first run opens the session, types a draft, and leaves for the agents
-//! view (the draft auto-stashes as the session's restore-on-open head);
-//! the second run reopens the SAME session against a supervisor whose
-//! attach stalls, and presses Ctrl+D — the `app.exit` key — while the
-//! open is still in flight.
-//!
-//! The contract: base restores the stashed draft BEFORE consuming any
-//! input, so Ctrl+D lands on a NONEMPTY editor (a delete-forward, not an
-//! exit) and the typed-ahead dispatches after the restore. An opening
-//! loop that evaluates the exit arm against the pre-restore EMPTY
-//! editor exits the session silently instead — the run ends with no
-//! restore, no draft, no frames.
 #![cfg(unix)]
 #![allow(clippy::too_many_lines, clippy::large_futures)]
 
@@ -33,26 +16,17 @@ use support::{
     attach_response, serve_connection, session_stats_response, write_json, MockSupervisor, Request,
 };
 
-/// How long the reopen's attach stalls: far past the plan's first step,
-/// so the Ctrl+D provably lands while the open is still in flight.
 const REOPEN_ATTACH_STALL_MS: u64 = 1_500;
 
-/// Ctrl+D (the default `app.exit` key).
 fn ctrl_d() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)
 }
 
-/// Ctrl+Q (user-bound to `app.session.resume` for the first run's way
-/// out to the agents view — the action that fires with a draft in the
-/// editor, unlike agents-back's empty-editor gate).
 fn ctrl_q() -> KeyEvent {
     KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)
 }
 
 impl MockSupervisor {
-    /// Serve the two connections of the flow: the first open (fast
-    /// attach) then the reopen (stalled attach). Each connection is
-    /// served to EOF, so the runs sequence naturally.
     fn serve(self) {
         let (first, _) = self.listener.accept().expect("accept first");
         serve_session(first, false);
@@ -109,7 +83,6 @@ fn serve_session(stream: UnixStream, stall_attach: bool) {
     );
 }
 
-/// The attach result: one live session with an empty transcript.
 fn attach_data(id: &str) -> Value {
     let mut response = attach_response(id, "stash reopen probe");
     response["data"]["snapshot"]["state"]["model"] = json!("faux-1");
@@ -127,14 +100,6 @@ fn options(
     }
 }
 
-/// The stashed-draft reopen flow: the draft typed in the first run
-/// returns in the second run's editor BEFORE the reopen's queued Ctrl+D
-/// is evaluated — so the exit key is a delete-forward on the restored
-/// draft, never a silent session exit.
-///
-/// Red on the pre-wave head: the opening loop evaluated `app.exit`
-/// against the pre-restore empty editor and exited the run during the
-/// stalled attach (no restore, no draft, empty frames).
 #[test]
 fn the_reopen_restores_the_stash_before_the_queued_exit_key_evaluates() {
     std::env::remove_var("TMUX");
@@ -143,8 +108,6 @@ fn the_reopen_restores_the_stash_before_the_queued_exit_key_evaluates() {
     let supervisor = MockSupervisor::bind(&socket);
     let handle = std::thread::spawn(move || supervisor.serve());
 
-    // The shared stash store: the first run's auto-stash is the second
-    // run's restore-on-open head.
     let stash: std::sync::Arc<std::sync::Mutex<pa_tui::prompt_stash::PromptStashStore>> =
         std::sync::Arc::default();
 
@@ -153,8 +116,6 @@ fn the_reopen_restores_the_stash_before_the_queued_exit_key_evaluates() {
         .build()
         .expect("tokio runtime");
 
-    // Run one: type the draft, then leave for the agents view — the draft
-    // auto-stashes as the session's restore-on-open head on the way out.
     let mut first = options(socket.clone(), agents_view_exit_bindings());
     first.prompt_stash = std::sync::Arc::clone(&stash);
     let first_plan = HeadlessPlan {
@@ -169,8 +130,6 @@ fn the_reopen_restores_the_stash_before_the_queued_exit_key_evaluates() {
         .block_on(run_interactive(first, UiMode::Headless(first_plan)))
         .expect("first interactive run");
 
-    // Run two: reopen the SAME session against the stalled attach and
-    // press Ctrl+D while the open is still in flight.
     let mut second = options(socket, pa_tui::keybindings::KeybindingsManager::new());
     second.prompt_stash = std::sync::Arc::clone(&stash);
     let second_plan = HeadlessPlan {
@@ -203,15 +162,10 @@ fn the_reopen_restores_the_stash_before_the_queued_exit_key_evaluates() {
         frames.contains("Restored stashed prompt"),
         "the restore notice must land with the restored draft; frames:\n{frames}"
     );
-    // The run itself must NOT be the Ctrl+D exit: the exit path returns
-    // the outcome with no frames at all, so non-empty frames prove the
-    // exit key was consumed as the editor's delete-forward instead.
     assert!(
         !second_outcome.frames.is_empty(),
         "the run exited during the stalled reopen instead of restoring the draft"
     );
-    // The first run must have taken the agents-view way out (the handoff
-    // that auto-stashes): the draft rode the shared store into run two.
     assert!(
         first_outcome.return_to_agents_view,
         "the first run must hand off to the agents view so its draft \
@@ -219,9 +173,6 @@ fn the_reopen_restores_the_stash_before_the_queued_exit_key_evaluates() {
     );
 }
 
-/// `app.session.resume` user-bound to Ctrl+Q: the one agents-view way
-/// out that fires with a draft in the editor (agents-back's
-/// empty-editor gate would turn the exit key into a cursor motion).
 fn agents_view_exit_bindings() -> pa_tui::keybindings::KeybindingsManager {
     use std::collections::BTreeMap;
     let config = [("app.session.resume".to_string(), vec!["ctrl+q".to_string()])]

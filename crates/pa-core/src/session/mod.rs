@@ -1,4 +1,3 @@
-//! Session entry parsing, migration, context reconstruction, and tree.
 pub mod billed_row;
 pub mod discovery;
 pub mod manager;
@@ -16,20 +15,10 @@ use pa_types::session::{
 };
 use pa_types::JsonMap;
 
-/// Current on-disk session format version.
 pub const CURRENT_SESSION_VERSION: u32 = 3;
 
-/// `custom` entry `customType` marking that this session has already drawn
-/// the Anthropic subscription ban-risk warning (operator directive
-/// 2026-09-29: the warning fires once per session LIFECYCLE, not once per
-/// TUI instance — the shown-state persists in the session's own durable
-/// store, exactly like `thread_goal_state`, so a reattach or a resume of
-/// the same session reads the row and skips the warning; a genuinely new
-/// session, or a fresh auth landing, shows it once). The row's `data` is
-/// `{ "shown": true }`.
 pub const ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE: &str = "anthropic_subscription_warning_shown";
 
-/// Entry types that can represent user intent (vs. daemon bookkeeping).
 pub const CONTENT_ENTRY_TYPES: [&str; 10] = [
     "message",
     "custom_message",
@@ -43,16 +32,12 @@ pub const CONTENT_ENTRY_TYPES: [&str; 10] = [
     "branch_summary",
 ];
 
-/// ISO-8601 timestamp -> unix milliseconds (best effort, UTC assumed).
 #[must_use]
 pub fn timestamp_to_millis(timestamp: &str) -> u64 {
-    // Accept common forms: with/without fractional seconds and Z/offset.
     timeparse(timestamp).unwrap_or(0)
 }
 
 fn timeparse(timestamp: &str) -> Option<u64> {
-    // Minimal ISO-8601 parser for the formats the product writes:
-    // YYYY-MM-DDTHH:MM:SS(.fff)?(Z|+HH:MM|+HHMM)?
     let bytes = timestamp.as_bytes();
     if bytes.len() < 19 {
         return None;
@@ -62,7 +47,6 @@ fn timeparse(timestamp: &str) -> Option<u64> {
     };
     let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    // days from civil epoch
     let days = civil_days(year, month, day)?;
     let mut millis = ((days * 86_400) + hour * 3_600 + minute * 60 + second) * 1_000;
     let mut rest = &timestamp[19..];
@@ -113,7 +97,6 @@ fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-/// Parse a session file body into entries; malformed lines are skipped.
 #[must_use]
 pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
     let mut entries = Vec::new();
@@ -129,8 +112,6 @@ pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
     entries
 }
 
-/// Fold `child_usage_attributed` aggregates into their target assistant
-/// messages so replayed sessions see the same usage the live turn did.
 fn apply_child_usage_attributions(entries: &mut [FileEntry]) {
     let mut assistant_index: HashMap<String, usize> = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -175,7 +156,6 @@ fn generate_id(existing: &std::collections::HashSet<String>) -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// v1 had no ids; threads are the whole file.
 fn migrate_v1_to_v2(entries: &mut [FileEntry]) {
     let mut ids = std::collections::HashSet::new();
     let mut prev_id: Option<String> = None;
@@ -194,8 +174,6 @@ fn migrate_v1_to_v2(entries: &mut [FileEntry]) {
             base.parent_id.clone_from(&prev_id);
         }
         prev_id = Some(id);
-        // Compaction firstKeptEntryIndex references an earlier entry whose id
-        // this pass just assigned; resolve after the loop.
         if let FileEntry::Compaction { payload, .. } = entry {
             if let Some(index) = payload
                 .details
@@ -243,19 +221,14 @@ fn entry_base_mut(entry: &mut FileEntry) -> Option<&mut EntryBase> {
     }
 }
 
-/// v3 renamed the `hookMessage` role to `custom`.
 fn migrate_v2_to_v3(entries: &mut [FileEntry]) {
     for entry in entries.iter_mut() {
         if let FileEntry::Header { header } = entry {
             header.version = Some(3);
         }
-        // hookMessage -> custom happens through raw JSON (AgentMessage
-        // deserializes unknown roles into Unknown); the payload-level
-        // rewrite happens in migrate hooks upstream (v2->v3 in the TS port).
     }
 }
 
-/// Migrate entries to the current version; true when a rewrite happened.
 pub fn migrate_to_current_version(entries: &mut [FileEntry]) -> bool {
     let version = entries
         .iter()
@@ -280,7 +253,6 @@ pub fn migrate_session_entries(entries: &mut [FileEntry]) {
     migrate_to_current_version(entries);
 }
 
-/// The latest compaction on a leaf's ancestor path, or the last one anywhere.
 #[must_use]
 pub fn get_latest_compaction_entry(entries: &[FileEntry]) -> Option<&CompactionEntry> {
     entries.iter().rev().find_map(|entry| match entry {
@@ -289,7 +261,6 @@ pub fn get_latest_compaction_entry(entries: &[FileEntry]) -> Option<&CompactionE
     })
 }
 
-/// Reconstructed conversation state at a leaf.
 pub struct SessionContext {
     pub messages: Vec<AgentMessage>,
     pub thinking_level: String,
@@ -297,8 +268,6 @@ pub struct SessionContext {
     pub model: Option<(String, String)>,
 }
 
-/// Walk the parent chain from the leaf, reconstructing the model context
-/// (summary-first when a compaction is on the path).
 pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> SessionContext {
     let by_id: HashMap<String, usize> = entries
         .iter()
@@ -314,8 +283,6 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         return empty_context();
     };
 
-    // Path from root to leaf. A corrupt file can hold a parent cycle;
-    // the walk must terminate anyway.
     let mut path: Vec<usize> = Vec::new();
     let mut visited = std::collections::HashSet::new();
     let mut current = Some(leaf_index);
@@ -356,10 +323,6 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         }
     }
 
-    // Only the newest harness digest belongs in the built context (TS #2394)
-    // — they are regenerable snapshots: older digest custom messages are
-    // skipped at assembly, and a compaction snapshot yields to any digest
-    // appended after it. Persisted entries keep every copy.
     let mut newest_digest_path_idx: Option<usize> = None;
     let mut newest_digest_entry_id: Option<String> = None;
     for (path_idx, &index) in path.iter().enumerate().rev() {
@@ -371,9 +334,6 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             }
         }
     }
-    // Likewise only the newest post-compaction `ipython_state` notice: each copy restates the
-    // whole live namespace, and a compaction whose cut point stays put keeps every earlier copy in
-    // its retained tail (discussion #3745). Persisted entries keep every copy.
     let newest_kernel_notice_entry_id =
         path.iter().rev().find_map(|&index| match &entries[index] {
             FileEntry::CustomMessage { payload, .. }
@@ -386,8 +346,6 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
         });
     let compaction_path_idx = compaction
         .and_then(|compaction_index| path.iter().position(|&index| index == compaction_index));
-    // True when the compaction snapshot is the newest digest in context, so
-    // every digest custom message is older and skipped entirely.
     let snapshot_outranks_digest = compaction.is_some_and(|compaction_index| {
         let has_snapshot = matches!(
             &entries[compaction_index],
@@ -403,9 +361,6 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
     } else {
         newest_digest_entry_id.as_deref()
     };
-    // The summary's snapshot yields to any digest appended after the
-    // compaction, carrying its fingerprint with it (TS #2400: the summary
-    // render skips the digest block the same way).
     let summary_yields_snapshot = newest_digest_path_idx.is_some_and(|digest_idx| {
         compaction_path_idx.is_some_and(|compaction_idx| digest_idx > compaction_idx)
     });
@@ -594,7 +549,6 @@ mod context_tests {
         );
         let entries = parse_session_entries(&content);
         let session_context = build_session_context(&entries, None);
-        // Summary message, then kept message, then post-compaction message.
         assert_eq!(session_context.messages.len(), 3);
         match &session_context.messages[0] {
             AgentMessage::CompactionSummary(summary) => {
@@ -610,16 +564,12 @@ mod context_tests {
             }
             _ => panic!("expected final user message"),
         }
-        // The retained pre-compaction message follows the summary.
         match &session_context.messages[1] {
             AgentMessage::User(user) => assert_eq!(user.content.text(), "kept"),
             _ => panic!("expected retained user message"),
         }
     }
 
-    /// A harness-digest custom entry (TS #2394 fixtures): `display: false`
-    /// with the raw digest in details. `parent` is the raw `parentId` JSON
-    /// literal (`null` or `"u1"`).
     fn digest_entry_json(id: &str, parent: &str, digest: &str) -> String {
         format!(
             r#"{{"type":"custom_message","id":"{id}","parentId":{parent},"timestamp":"2024-01-01T00:00:00.000Z","customType":"harness_digest","content":"[harness-digest]\n\n{digest}\n</harness_state>","display":false,"details":{{"digest":"{digest}"}}}}"#
@@ -667,10 +617,7 @@ mod context_tests {
         );
         let entries = parse_session_entries(&content);
         let session_context = build_session_context(&entries, None);
-        // Only the newest digest custom message rides the built session_context;
-        // older copies are regenerable redundancy (TS #2394).
         assert_eq!(digest_rows(&session_context), vec!["digest-b".to_string()]);
-        // Non-digest rows keep their order.
         assert_eq!(session_context.messages.len(), 3);
     }
 
@@ -688,9 +635,6 @@ mod context_tests {
         );
         let entries = parse_session_entries(&content);
         let session_context = build_session_context(&entries, None);
-        // The snapshot outranks every retained digest copy, so no digest
-        // custom message rides the session_context and the summary keeps its
-        // snapshot (with the fingerprint of the state behind it).
         assert!(digest_rows(&session_context).is_empty());
         assert_eq!(
             summary_digest(&session_context).as_deref(),
@@ -720,9 +664,6 @@ mod context_tests {
         );
         let entries = parse_session_entries(&content);
         let session_context = build_session_context(&entries, None);
-        // A digest appended after the compaction outranks the snapshot: the
-        // summary yields its digest block (and fingerprint), and only the
-        // newest digest custom message rides the session_context.
         assert_eq!(
             digest_rows(&session_context),
             vec!["newest digest".to_string()]
@@ -753,8 +694,6 @@ mod context_tests {
         );
         let entries = parse_session_entries(&content);
         let session_context = build_session_context(&entries, None);
-        // A compaction without a snapshot never suppresses the retained
-        // digests; only the newest one rides the session_context.
         assert_eq!(
             digest_rows(&session_context),
             vec!["retained newest".to_string()]
@@ -773,7 +712,6 @@ mod context_tests {
             assistant = assistant_json("a1", "null", "m", 10),
         );
         let entries = parse_session_entries(&content);
-        // The folded usage replaces the stored one on replay.
         if let Some(pa_types::session::FileEntry::Message {
             message: AgentMessage::Assistant(assistant),
             ..

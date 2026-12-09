@@ -1,29 +1,9 @@
-//! Pure fold over one or more semantic-edge ledgers into a Verifiers
-//! `SemanticEdgeSet` (`verifiers/v1/semantic.py`: `ai.prime.acp/semantic-edges-v1`).
-//!
-//! Edge semantics:
-//! - `continuation`: committed turn N -> committed turn N+1 when no completed
-//!   compaction intervened.
-//! - `compaction_attempt`: pre-compaction committed turn -> each committed
-//!   compaction summary slice.
-//! - `compaction`: last committed slice of a completed compaction -> next
-//!   committed turn (replaces `continuation` across the compaction boundary).
-//! - `subagent_call`: parent's `spawned_by_request_id` -> child's first
-//!   committed turn.
-//! - `subagent_return`: child's `ChildReturned.request_id` -> next committed
-//!   parent turn (returned to pending if a parent attempt fails so a retry
-//!   re-claims it).
-//! - `subagent_cancel`: parent's cancelling `ChildCancelled.request_id` ->
-//!   child's last committed turn.
-
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::{CompactionStatus, SemanticEdgeLedgerEvent};
 
-/// One semantic edge matching `verifiers.v1.semantic.SemanticEdge`
-/// (`extra="forbid"`, `snake_case` wire names).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SemanticEdge {
     pub source_request_id: String,
@@ -32,8 +12,6 @@ pub struct SemanticEdge {
     pub edge_type: String,
 }
 
-/// Wire payload for `_meta["ai.prime.acp/semantic-edges-v1"]`, matching
-/// `verifiers.v1.semantic.SemanticEdgeSet`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticEdgeSet {
     pub edges: Vec<SemanticEdge>,
@@ -46,8 +24,6 @@ impl SemanticEdgeSet {
     }
 }
 
-/// Validate an ACP request or agent-session id against
-/// `verifiers.v1.semantic.ACP_REQUEST_ID_PATTERN` (`^[A-Za-z0-9._:-]{1,128}$`).
 #[must_use]
 pub fn is_valid_acp_id(id: &str) -> bool {
     !id.is_empty()
@@ -107,8 +83,6 @@ enum InFlightRequest {
     },
 }
 
-/// Fold one or more per-session ledgers (root + descendant children) into a
-/// deduplicated, integrity-checked [`SemanticEdgeSet`].
 #[must_use]
 pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> SemanticEdgeSet {
     let mut sessions: HashMap<String, SessionFold> = HashMap::new();
@@ -311,8 +285,6 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
                     child_session_id: _,
                     request_id,
                 } => {
-                    // `ChildReturned` is only recorded with a child's last
-                    // committed (`RequestFinished`) request id.
                     returned_child_requests.insert(request_id.clone());
                     let session = sessions.entry(session_id.clone()).or_default();
                     if !session.pending_child_returns.contains(request_id) {
@@ -332,8 +304,6 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
         }
     }
 
-    // Cross-session `subagent_call` edges: deterministic order by walking
-    // ledgers in caller-supplied order.
     let mut visited_sessions = HashSet::new();
     for ledger in ledgers {
         for event in ledger {
@@ -357,8 +327,6 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
         }
     }
 
-    // Cross-session `subagent_cancel` edges: parent's cancelling request ->
-    // child's last committed request.
     for (parent_request_id, child_session_id) in child_cancellations {
         if let Some(child_last) = sessions
             .get(&child_session_id)
@@ -372,8 +340,6 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
         }
     }
 
-    // Enforce Verifiers' invariants: committed endpoints, no self-edges,
-    // valid ACP id syntax, deduplicated preserving insertion order.
     let is_committed =
         |id: &str| committed_requests.contains(id) || returned_child_requests.contains(id);
     let mut seen = HashSet::new();

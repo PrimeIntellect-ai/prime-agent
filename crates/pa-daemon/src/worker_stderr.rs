@@ -1,37 +1,20 @@
-//! Per-worker stderr capture for spawn diagnostics: each worker's stderr goes
-//! to a per-worker log under the daemon's logs dir, a bounded tail rides the
-//! not-ready launch errors, and the spawn-time prune keeps only the newest
-//! [`RETAINED_FILES`] logs.
-
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 
-/// The stderr tail attached to not-ready launch failures (Codex
-/// `STDERR_LOG_TAIL_BYTES`).
 const TAIL_BYTES: u64 = 4096;
 
-/// How many worker stderr logs the daemon retains (the prune cap).
 const RETAINED_FILES: usize = 64;
 
-/// Logs younger than this are never prune targets: a concurrent spawn's prune
-/// cannot unlink another launch's fresh log.
 const PRUNE_PROTECTION_SECS: u64 = 120;
 
-/// The worker's stderr log: `worker-<id>.stderr.log` under the
-/// daemon's logs dir.
 pub(crate) fn log_path(agent_dir: &Path, worker_id: &str) -> PathBuf {
     crate::paths::logs_dir(agent_dir).join(format!("worker-{worker_id}.stderr.log"))
 }
 
-/// Open the worker's stderr log for a spawn: created or truncated so
-/// the child starts with an empty log, then the logs dir is pruned.
-///
 /// # Errors
-///
-/// Returns an error when the logs dir cannot be created or the file cannot be opened.
 pub(crate) fn open_for_spawn(log_path: &Path) -> Result<File> {
     let logs_dir = log_path
         .parent()
@@ -47,10 +30,6 @@ pub(crate) fn open_for_spawn(log_path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// Keep only the newest [`RETAINED_FILES`] matching logs: worker ids are
-/// minted per launch and socket paths accumulate, so without the prune
-/// every session ever hosted leaves a log. The `keep` path is spared;
-/// deletion is best-effort.
 fn prune_retained(logs_dir: &Path, keep: &Path, matches: impl Fn(&str) -> bool) -> usize {
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return 0;
@@ -65,8 +44,6 @@ fn prune_retained(logs_dir: &Path, keep: &Path, matches: impl Fn(&str) -> bool) 
         })
         .filter_map(|path| {
             let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-            // A future mtime (clock skew) reads as protected: a skewed clock must not
-            // turn a fresh log into a prune target.
             let fresh = modified.elapsed().map_or(true, |age| {
                 age < std::time::Duration::from_secs(PRUNE_PROTECTION_SECS)
             });
@@ -113,12 +90,7 @@ pub(crate) fn prune_socket_logs(agent_dir: &Path, socket_path: &Path) -> usize {
     prune_retained(&crate::paths::logs_dir(agent_dir), &keep, socket_log_name)
 }
 
-/// Read the last [`TAIL_BYTES`] of a worker stderr log, dropping the leading partial
-/// line (the read is bounded). Returns `Ok(None)` for a missing or empty log.
-///
 /// # Errors
-///
-/// Returns an error when the log cannot be opened, inspected, or read and it exists.
 fn read_tail(path: &Path) -> Result<Option<String>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -154,9 +126,6 @@ fn read_tail(path: &Path) -> Result<Option<String>> {
     Ok(Some(contents))
 }
 
-/// Attach the worker's captured stderr tail to a not-ready launch failure so
-/// the error names the panic the supervisor only saw as silence. The base
-/// headline stays first; an unreadable log degrades to a note.
 pub(crate) fn not_ready_with_tail(base: anyhow::Error, log_path: &Path) -> anyhow::Error {
     match read_tail(log_path) {
         Ok(Some(tail)) => anyhow!(
@@ -179,15 +148,11 @@ mod tests {
 
     fn write_log(dir: &Path, name: &str, contents: &str) -> PathBuf {
         let path = dir.join(name);
-        // The name may carry a subpath (the truncation test writes into
-        // <agent>/logs/): the parent is created, not just the base dir.
         std::fs::create_dir_all(path.parent().expect("log path parent")).expect("create log dir");
         std::fs::write(&path, contents).expect("write log");
         path
     }
 
-    /// Set the file's mtime deterministically regardless of filesystem
-    /// timestamp granularity.
     fn backdate(path: &Path, seconds: i64) {
         let mtime = filetime::FileTime::from_unix_time(seconds, 0);
         filetime::set_file_mtime(path, mtime).expect("set mtime");
@@ -197,8 +162,6 @@ mod tests {
     fn tail_reads_the_last_4k_from_a_line_boundary() {
         use std::fmt::Write as _;
         let dir = tempfile::tempdir().expect("temp dir");
-        // 8 KiB of numbered lines: the tail must be exactly the last
-        // TAIL_BYTES worth, minus the leading partial line.
         let mut contents = String::new();
         let mut line_index = 0;
         while contents.len() < 8192 {
@@ -292,7 +255,6 @@ mod tests {
     fn prune_keeps_the_newest_retained_logs() {
         let dir = tempfile::tempdir().expect("temp dir");
         let logs_dir = dir.path().join("logs");
-        // One file per second of age: RETAINED_FILES plus a few excess.
         for index in 0..(RETAINED_FILES + 6) {
             let path = write_log(
                 &logs_dir,
@@ -301,11 +263,7 @@ mod tests {
             );
             backdate(&path, index as i64);
         }
-        // A foreign file in the logs dir is never pruned (the daemon's
-        // own log lives here too).
         let daemon_log = write_log(&logs_dir, "daemon.sock.abcd1234.log", "supervisor line\n");
-        // The just-opened log sorts OLDEST (a coarse-mtime tie would
-        // do this): the prune must spare it from the deletion window.
         let keep = logs_dir.join("worker-000.stderr.log");
         prune_retained(&logs_dir, &keep, worker_stderr_log_name);
         let mut remaining: Vec<String> = std::fs::read_dir(&logs_dir)
@@ -390,8 +348,6 @@ mod tests {
     fn prune_spares_a_fresh_burst_of_launches() {
         let dir = tempfile::tempdir().expect("temp dir");
         let logs_dir = dir.path().join("logs");
-        // A same-tick launch burst: every log is inside the
-        // prune-protection window.
         for index in 0..(RETAINED_FILES + 6) {
             write_log(
                 &logs_dir,
@@ -402,8 +358,6 @@ mod tests {
         prune_retained(&logs_dir, Path::new("absent-keep"), worker_stderr_log_name);
         let fresh = std::fs::read_dir(&logs_dir).expect("read logs dir").count();
         assert_eq!(fresh, RETAINED_FILES + 6, "a fresh burst is not pruned");
-        // The burst ages past the window: the same prune collapses it to
-        // the retention cap.
         for index in 0..(RETAINED_FILES + 6) {
             backdate(&logs_dir.join(format!("worker-{index:03}.stderr.log")), 0);
         }

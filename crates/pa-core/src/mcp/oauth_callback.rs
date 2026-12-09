@@ -1,7 +1,3 @@
-//! The local OAuth callback server: one fresh listener per candidate port on the registered
-//! redirect ports; the login flow races the browser callback against a manual paste. The served
-//! pages keep the TS product's success/error wording.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -11,13 +7,11 @@ use pa_ai::oauth::query_param;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// `PI_OAUTH_CALLBACK_HOST` (default `127.0.0.1`).
 fn callback_host() -> String {
     std::env::var("PI_OAUTH_CALLBACK_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
-/// A range (not one port) so a leaked or concurrent login cannot wedge all logins with one occupied
-/// socket. Distinct from the Anthropic callback port (53692).
+// A port range, distinct from the Anthropic CLI's fixed callback port (53692).
 const CALLBACK_PORT_BASE: u16 = 53_700;
 const CALLBACK_PORT_COUNT: u16 = 10;
 const CALLBACK_PATH: &str = "/callback";
@@ -43,8 +37,6 @@ fn candidate_ports(callback_port: Option<u16>) -> Result<Vec<u16>> {
     })
 }
 
-/// Every redirect URI a login registers (dynamic client registration
-/// offers them all).
 pub fn redirect_uris(callback_port: Option<u16>) -> Result<Vec<String>> {
     Ok(candidate_ports(callback_port)?
         .into_iter()
@@ -52,19 +44,14 @@ pub fn redirect_uris(callback_port: Option<u16>) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The authorization code plus the echoed `state` from the browser
-/// redirect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackCode {
     pub code: String,
     pub state: String,
 }
 
-/// What a login waits for: [`Some`] code from the browser redirect, or `None` when the callback
-/// settled without one.
 pub type CallbackResult = Option<CallbackCode>;
 
-/// Settled once per login; the first settle wins.
 #[derive(Default, Debug)]
 struct CallbackShared {
     result: tokio::sync::Mutex<Option<CallbackResult>>,
@@ -82,20 +69,15 @@ impl CallbackShared {
     }
 }
 
-/// A running callback server: its redirect URI plus the settled result.
 #[derive(Debug)]
 pub struct CallbackServer {
     shared: Arc<CallbackShared>,
     port: u16,
-    // The task only borrows the socket while polling accept. The owner can close it
-    // synchronously even when the runtime has not polled an aborted task yet.
     listener: Arc<Mutex<Option<TcpListener>>>,
     listener_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl CallbackServer {
-    /// Bind a registered port exactly, or the first free DCR candidate. Never substitute
-    /// an unregistered redirect port when the registered one is occupied.
     pub async fn start(label: &str, callback_port: Option<u16>) -> Result<Self> {
         let host = callback_host();
         let mut last_error: Option<String> = None;
@@ -152,12 +134,10 @@ impl CallbackServer {
         ))
     }
 
-    /// The local URL the authorization redirect must land on.
     pub fn redirect_uri(&self) -> String {
         redirect_uri_for(self.port)
     }
 
-    /// Wait for the browser callback to settle.
     pub async fn wait_for_code(&self) -> CallbackResult {
         loop {
             if let Some(result) = self.shared.result.lock().await.take() {
@@ -167,8 +147,6 @@ impl CallbackServer {
         }
     }
 
-    /// Race a browser callback against manual input. The input future must settle the callback
-    /// (through cancellation) before completing; its outcome remains available to the caller.
     pub async fn wait_for_code_or_input<F: Future + ?Sized>(
         &self,
         input: Pin<&mut F>,
@@ -176,22 +154,17 @@ impl CallbackServer {
         tokio::select! {
             code = self.wait_for_code() => (code, None),
             outcome = input => {
-                // Input cancellation may have lost settle() to an earlier browser redirect.
-                // Read that result even when fair select polls the input branch first.
                 (self.wait_for_code().await, Some(outcome))
             },
         }
     }
 
-    /// Cancel: settle the waiter with `None` so an in-flight redirect loses
-    /// only because the caller chose to stop waiting.
     pub async fn cancel(&self) {
         self.listener.lock().unwrap().take();
         self.shared.settle(None).await;
         let task = self.listener_task.lock().unwrap().take();
         if let Some(task) = task {
             task.abort();
-            // Join cancellation so the listener task cannot outlive explicit cleanup.
             let _ = task.await;
         }
     }
@@ -206,7 +179,6 @@ impl Drop for CallbackServer {
     }
 }
 
-/// One browser request: read it, answer it, settle the login's waiter.
 async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShared) {
     let Some(request) = read_request_head(&mut stream).await else {
         let _ = write_response(
@@ -276,8 +248,6 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
     }
 }
 
-/// Read one request head (until the connection goes quiet); the callback
-/// browser request carries no body worth parsing.
 async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
     let mut buffer = [0u8; 8192];
     let read = stream.read(&mut buffer).await.ok()?;
@@ -316,7 +286,6 @@ fn escape_html(value: &str) -> String {
     out
 }
 
-/// The callback pages: a dark minimal page carrying the login's outcome.
 fn render_page(title: &str, message: &str) -> String {
     format!(
         r#"<!doctype html>
@@ -360,12 +329,8 @@ mod tests {
 
     #[tokio::test]
     async fn settled_browser_code_survives_ready_input_after_listener_exit() {
-        // An accept loop can exit while a previously accepted request is still completing.
-        // Complete listener cleanup first so input cancellation will not yield on a join.
         for _ in 0..64 {
-            let server = CallbackServer::start("Slack", /*callback_port*/ None)
-                .await
-                .unwrap();
+            let server = CallbackServer::start("Slack", None).await.unwrap();
             let task = server.listener_task.lock().unwrap().take().unwrap();
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -438,14 +403,10 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_to_the_next_free_port() {
-        // The base port is occupied, so the login lands on a later candidate (a leaked login
-        // cannot wedge all of them). Skip when a concurrent test already holds the base port.
         let Ok(blocker) = std::net::TcpListener::bind(("127.0.0.1", CALLBACK_PORT_BASE)) else {
             return;
         };
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
-            .await
-            .unwrap();
+        let server = CallbackServer::start("Linear", None).await.unwrap();
         assert_ne!(server.redirect_uri(), redirect_uri_for(CALLBACK_PORT_BASE));
         assert!(server.redirect_uri().starts_with("http://localhost:5370"));
         drop(blocker);
@@ -453,9 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn callback_flow_settles_code_and_state() {
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
-            .await
-            .unwrap();
+        let server = CallbackServer::start("Linear", None).await.unwrap();
         let response = pa_ai::utils::tls::http_client_builder()
             .build()
             .unwrap()
@@ -478,9 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn error_callback_settles_none() {
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
-            .await
-            .unwrap();
+        let server = CallbackServer::start("Linear", None).await.unwrap();
         let response = pa_ai::utils::tls::http_client_builder()
             .build()
             .unwrap()
@@ -497,9 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_route_is_404_without_settling() {
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
-            .await
-            .unwrap();
+        let server = CallbackServer::start("Linear", None).await.unwrap();
         let response = pa_ai::utils::tls::http_client_builder()
             .build()
             .unwrap()
@@ -508,7 +463,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 404);
-        // Unknown routes never settle the login; cancellation does.
         server.cancel().await;
         assert!(server.wait_for_code().await.is_none());
     }

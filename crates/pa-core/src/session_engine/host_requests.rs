@@ -1,6 +1,3 @@
-//! Kernel host-request handlers for the bundled goal and rlm-heartbeat skills: the
-//! `snake_case` bridge the Python REPL skills call.
-
 use std::future::Future;
 use std::pin::Pin;
 
@@ -15,7 +12,6 @@ use crate::session::manager::SessionManager;
 
 use super::goal_driver::GoalDriver;
 
-/// The `snake_case` heartbeat payload returned to the skill.
 pub fn rlm_heartbeat_host_response(job: &AgentCronJob) -> Value {
     json!({
         "id": job.id,
@@ -56,9 +52,6 @@ fn nullable_string(value: Option<String>) -> Value {
     }
 }
 
-/// Handle a `goal.*` host request. All goal state stays host-side; the
-/// kernel only sees the serialized response.
-///
 /// # Errors
 ///
 /// Returns an error when the request payload's fields are invalid, the objective or
@@ -71,8 +64,6 @@ pub fn handle_goal_host_request(
 ) -> anyhow::Result<GoalHostResponse> {
     let record = payload.as_object().cloned().unwrap_or_default();
     match request_type {
-        // The creation-based timer: the served state reads the goal's age
-        // fresh from `created_at` on every read.
         "goal.get" => Ok(goal_host_response(
             &driver.state_with_creation_elapsed(),
             false,
@@ -117,7 +108,6 @@ fn create_goal_from_host(
         GoalStatus::BudgetLimited => anyhow::bail!(
             "cannot create a new goal because a budget-limited goal exists; ask the user to resume it with /goal resume or clear it with /goal clear"
         ),
-        // Idle, or a terminal record (complete / error): start fresh.
         GoalStatus::Idle | GoalStatus::Complete | GoalStatus::Error => {
             driver.start(session, objective, token_budget)
         }
@@ -135,33 +125,22 @@ fn complete_goal_from_host(
     Ok(driver.state_with_creation_elapsed())
 }
 
-/// One kernel `rlm_heartbeat.*` mutation: the changed job plus the daemon-side
-/// post-mutation work it owes. `drop_queued` mirrors the TS update condition:
-/// field updates withdraw the queued fire, label-only or resume-only do not.
 #[derive(Debug, Clone)]
 pub struct RlmHeartbeatMutation {
     pub job: AgentCronJob,
     pub drop_queued: bool,
 }
 
-/// The embedding's seam for kernel rlm heartbeat mutations: invoked after the store
-/// mutation, before the response returns; the daemon worker installs the hook that
-/// withdraws the queued fire and re-arms the scheduler.
 pub type RlmHeartbeatMutationHook = std::sync::Arc<
     dyn Fn(RlmHeartbeatMutation) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;
 
-/// One handled `rlm_heartbeat.*` request: the wire response plus the
-/// mutation the request made (catalog reads carry none).
 #[derive(Debug)]
 pub struct RlmHeartbeatHostOutcome {
     pub response: Value,
     pub mutation: Option<RlmHeartbeatMutation>,
 }
 
-/// Handle an `rlm_heartbeat.*` host request. These heartbeats are internal to the
-/// active session and never touch the user-level /heartbeat.
-///
 /// # Errors
 ///
 /// Returns an error when the request payload's fields are invalid, the
@@ -219,7 +198,6 @@ pub fn handle_rlm_heartbeat_host_request(
                         .map(rlm_heartbeat_host_response)
                         .collect::<Vec<_>>(),
                 }),
-                // A catalog read mutates nothing: no post-mutation work.
                 mutation: None,
             })
         }
@@ -235,8 +213,6 @@ pub fn handle_rlm_heartbeat_host_request(
             create_input.delivery_mode = delivery_mode;
             let heartbeat = store.create_rlm_heartbeat(&create_input)?;
             let response = json!({ "heartbeat": rlm_heartbeat_host_response(&heartbeat) });
-            // TS `createRlmHeartbeatForState` never withdraws a queued
-            // fire; it only wakes the scheduler.
             Ok(RlmHeartbeatHostOutcome {
                 response,
                 mutation: Some(RlmHeartbeatMutation {
@@ -273,9 +249,6 @@ pub fn handle_rlm_heartbeat_host_request(
             {
                 anyhow::bail!("rlm_heartbeat.update requires at least one field to update");
             }
-            // TS `updateRlmHeartbeatForState`: instruction/interval/pause/
-            // delivery updates withdraw the queued fire; label-only and
-            // resume-only updates do not.
             let drop_queued = instruction.is_some()
                 || interval.is_some()
                 || status == Some(RlmHeartbeatStatusUpdate::Pause)
@@ -298,7 +271,6 @@ pub fn handle_rlm_heartbeat_host_request(
                         .as_ref()
                         .map_or(Value::Null, rlm_heartbeat_host_response),
                 }),
-                // TS wakes only when the update found the job.
                 mutation: heartbeat.map(|job| RlmHeartbeatMutation { job, drop_queued }),
             })
         }
@@ -313,8 +285,6 @@ pub fn handle_rlm_heartbeat_host_request(
                         .as_ref()
                         .map_or(Value::Null, rlm_heartbeat_host_response),
                 }),
-                // TS `deleteRlmHeartbeatForState` always withdraws the
-                // queued fire of the deleted job.
                 mutation: heartbeat.map(|job| RlmHeartbeatMutation {
                     job,
                     drop_queued: true,
@@ -325,7 +295,6 @@ pub fn handle_rlm_heartbeat_host_request(
     }
 }
 
-/// The session identity fields heartbeat creation needs.
 pub struct SessionBinding {
     pub session_id: String,
     pub session_file: String,
@@ -386,7 +355,6 @@ mod tests {
         assert_eq!(goal.token_budget, Some(5000));
         assert_eq!(goal.status, GoalStatus::Active);
         assert_eq!(response.remaining_tokens, Some(5000));
-        // Creating while active is rejected with the exact TS error.
         let error = handle_goal_host_request(
             "goal.create",
             &json!({ "objective": "another" }),
@@ -395,7 +363,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("already has an active goal"));
-        // Validation errors from the kernel payload.
         let error = handle_goal_host_request("goal.create", &json!({}), &mut driver, &mut session)
             .unwrap_err();
         assert_eq!(error.to_string(), "goal.create objective must be a string");
@@ -409,7 +376,6 @@ mod tests {
         assert!(error
             .to_string()
             .contains("token_budget must be an integer"));
-        // goal.complete carries the completion budget report.
         let response =
             handle_goal_host_request("goal.complete", &json!({}), &mut driver, &mut session)
                 .unwrap();
@@ -419,7 +385,6 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("Goal achieved."));
-        // Completing with no goal errors.
         let mut bare = GoalDriver::new();
         let mut other_session = persisted_session();
         let error =
@@ -429,7 +394,6 @@ mod tests {
             error.to_string(),
             "cannot complete goal because this thread has no goal"
         );
-        // Unknown types.
         let error = handle_goal_host_request("goal.nope", &json!({}), &mut driver, &mut session)
             .unwrap_err();
         assert!(error.to_string().contains("unknown goal request type"));
@@ -453,8 +417,6 @@ mod tests {
         assert_eq!(heartbeat["label"], "podwatch");
         assert_eq!(heartbeat["delivery_mode"], "steer");
         assert!(heartbeat["schedule"]["kind"].is_string());
-        // Create carries the mutation (wakes; never withdraws a queued
-        // fire).
         let mutation = created.mutation.expect("create mutation");
         assert_eq!(mutation.job.id, heartbeat["id"].as_str().unwrap());
         assert_eq!(mutation.job.source.as_deref(), Some("rlm_heartbeat"));
@@ -480,10 +442,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(paused.response["heartbeat"]["status"], "paused");
-        // A pause withdraws the queued fire (TS `updateRlmHeartbeatForState`).
         let mutation = paused.mutation.expect("pause mutation");
         assert!(mutation.drop_queued);
-        // Update requires a field.
         let error = handle_rlm_heartbeat_host_request(
             "rlm_heartbeat.update",
             &json!({ "id": id }),
@@ -493,7 +453,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("at least one field"));
-        // Resume does not withdraw the queued fire (TS: resume-only keeps it).
         let resumed = handle_rlm_heartbeat_host_request(
             "rlm_heartbeat.update",
             &json!({ "id": id, "status": "resume" }),
@@ -514,7 +473,6 @@ mod tests {
         .unwrap();
         assert_eq!(deleted.response["heartbeat"]["status"], "cancelled");
         assert!(deleted.mutation.expect("delete mutation").drop_queued);
-        // Deleting again re-cancels (the TS delete does not check status).
         let again = handle_rlm_heartbeat_host_request(
             "rlm_heartbeat.delete",
             &json!({ "id": id }),

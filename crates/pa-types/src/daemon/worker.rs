@@ -1,6 +1,3 @@
-//! Worker protocol: the supervisor <-> worker command/event unions, worker
-//! descriptors, and the update-restart manifest.
-
 #[cfg(test)]
 use super::rt;
 use super::{
@@ -16,7 +13,6 @@ pub enum DaemonWorkerLifecycle {
     Failed,
 }
 
-/// Worker -> supervisor roster frames, outside the client-facing schema.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -39,7 +35,6 @@ pub enum DaemonWorkerRosterOutbound {
     },
 }
 
-/// Frame header the worker writes to the supervisor pipe, tagging the payload that follows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -79,7 +74,6 @@ pub enum PayloadEncoding {
     AssistantDelta,
 }
 
-/// A single-use, worker-memory-only admission for one direct peer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonWorkerPeerGrant {
@@ -92,7 +86,6 @@ pub struct DaemonWorkerPeerGrant {
     pub issuer_generation: String,
 }
 
-/// Commands a direct peer may send before it holds an authenticated role.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -112,7 +105,6 @@ pub enum DaemonPeerCommand {
     },
 }
 
-/// Worker lifecycle commands on the supervisor -> worker channel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -203,7 +195,6 @@ pub enum DaemonWorkerCommand {
     },
 }
 
-/// The subset of `create` persisted in the durable worker descriptor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DurableDaemonCreateCommand {
@@ -215,7 +206,6 @@ pub struct DurableDaemonCreateCommand {
     pub rest: JsonMap,
 }
 
-/// Durable supervisor-side worker record (recovery journal), version 1 or 2.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonWorkerDescriptor {

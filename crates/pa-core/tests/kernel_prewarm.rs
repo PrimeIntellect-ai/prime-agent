@@ -1,4 +1,3 @@
-// Pedantic-gate dispositions as src/lib.rs (large_futures/too_many_lines/casts).
 #![allow(
     clippy::large_futures,
     clippy::too_many_lines,
@@ -7,10 +6,6 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-
-//! Verifier integration tests for the session-creation kernel prewarm: a main session with the
-//! config flag boots its kernel at creation (so a compaction with no `ipython` use still lands the
-//! `ipython_state` notice); a depth-1 subagent session keeps the lazy first-call start.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -23,13 +18,8 @@ use pa_core::session_engine::{PromptOptions, PromptOutcome};
 use pa_core::settings::SettingsManager;
 use pa_types::session::FileEntry;
 
-/// The faux provider registry is process-global and both tests drive it:
-/// the std lock serializes them (the only contenders).
 static FAUX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The kernel Python with prime-agent-runtime installed (the interpreter the session-path
-/// provisioner resolves). Skipped (with a note) on machines without a live install; set
-/// `PA_CORE_KERNEL_PYTHON` to point at an explicit interpreter instead.
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
         let explicit = PathBuf::from(explicit);
@@ -54,8 +44,6 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
-/// One faux provider session: the model, its agent-loop shape, and the
-/// stream function, with the scripted responses queued.
 struct FauxSession {
     model: pa_types::ai::Model,
     stream_fn: pa_agent::stream::StreamFn,
@@ -91,13 +79,10 @@ fn faux_session(responses: Vec<String>) -> FauxSession {
     FauxSession { model, stream_fn }
 }
 
-/// The agent-loop model shape the engine config takes.
 fn agent_model(model: &pa_types::ai::Model) -> pa_agent::types::Model {
     json_round_trip(model).expect("model conversion")
 }
 
-/// Wait for the prewarmed boot to finish (a background task): poll the
-/// session's kernel provisioner until a kernel runs.
 async fn wait_for_kernel_boot(engine: &pa_core::session_engine::engine::SessionEngine) {
     let deadline = Instant::now() + Duration::from_mins(2);
     loop {
@@ -116,11 +101,6 @@ async fn wait_for_kernel_boot(engine: &pa_core::session_engine::engine::SessionE
     }
 }
 
-/// The prewarm fires at creation (no `ipython` tool use anywhere): the
-/// background boot completes, the session's compaction sees
-/// a running kernel, and the hidden `ipython_state` notice lands on the
-/// durable entries — with the empty-namespace arm, because the model never
-/// ran a cell.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
@@ -146,8 +126,6 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
     let settings = SettingsManager::create(&cwd, &agent_dir);
     let client = build_client(&settings, &agent_dir);
 
-    // Two plain text turns (a single turn is too short for a cut) and the
-    // compaction summarizer's reply; no `ipython` tool call anywhere.
     let faux = faux_session(vec![
         "history one noted".to_string(),
         "history two noted".to_string(),
@@ -176,7 +154,6 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
     .await
     .expect("create the prewarmed session");
 
-    // The prewarm's boot, without a single ipython tool call.
     wait_for_kernel_boot(&engine).await;
 
     for turn in ["history turn one", "history turn two"] {
@@ -210,9 +187,6 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
         content.contains("Your Python kernel persisted through compaction"),
         "{content}"
     );
-    // The live-names detail arm is environment-dependent (the bootstrap pre-imports the installed
-    // Python skills as live names), so only the persistence sentence is pinned here — same scoping
-    // as the battery's kernel-notice differential.
     let entries = engine.session.entries().await;
     assert!(
         entries.iter().any(|entry| match entry {
@@ -225,9 +199,6 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
     );
 }
 
-/// The TS depth gate: subagent sessions (rlmDepth > 0) keep the lazy
-/// first-call start even when the runtime factory passes
-/// `prewarmIpythonKernel: true` — no boot.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn subagent_sessions_stay_lazy_despite_the_prewarm_flag() {
@@ -270,8 +241,6 @@ async fn subagent_sessions_stay_lazy_despite_the_prewarm_flag() {
     .await
     .expect("create the subagent session");
 
-    // The depth-1 session still carries the kernel-backed `ipython` tool
-    // (the lazy first-call start, just not prewarmed).
     let tool_names: Vec<String> = engine
         .session
         .agent()
@@ -286,7 +255,6 @@ async fn subagent_sessions_stay_lazy_despite_the_prewarm_flag() {
         "the subagent keeps the lazy python_repl tool: {tool_names:?}"
     );
 
-    // Long enough for a wrongly-fired prewarm to boot and report; the lazy session reports nothing.
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         assert!(
@@ -300,9 +268,6 @@ async fn subagent_sessions_stay_lazy_despite_the_prewarm_flag() {
     }
 }
 
-/// The live opt-out env is process-wide: the counters' switch test scrubs
-/// the three override vars (the Cargo test config sets `DO_NOT_TRACK`)
-/// while it runs and restores them after, serialized through its own lock.
 static TELEMETRY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const TELEMETRY_ENV_VARS: [&str; 3] = ["DO_NOT_TRACK", "PI_OFFLINE", "PRIME_AGENT_TELEMETRY"];
@@ -314,8 +279,6 @@ struct CleanTelemetryEnv {
 
 impl CleanTelemetryEnv {
     fn default() -> Self {
-        // Held first: the vars may not be touched while another env test
-        // runs.
         let env_lock = TELEMETRY_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -345,13 +308,6 @@ impl Drop for CleanTelemetryEnv {
     }
 }
 
-/// The counters' live switch is installed at the engine's creation, before
-/// the MCP and kernel seams that count into them capture their handles:
-/// a settings opt-out through the whole prewarm window (the boot
-/// completes while telemetry is off) never records the boot, and a later
-/// enable cannot send what the off period counted. Regression for the
-/// pre-install-window finding: the switch used to arrive only at the
-/// first-turn install, so an off-period prewarm boot counted.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn an_off_switch_at_creation_keeps_the_prewarm_window_uncounted() {
@@ -368,7 +324,6 @@ async fn an_off_switch_at_creation_keeps_the_prewarm_window_uncounted() {
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).expect("cwd");
     let mut settings = SettingsManager::create(&cwd, &agent_dir);
-    // Telemetry off through the whole prewarm window.
     settings.set_telemetry_enabled(false).expect("settings off");
     let mock = std::sync::Arc::new(pa_telemetry::MockSink::new());
     let mut config = pa_telemetry::TelemetryClientConfig::new("install-1");
@@ -401,11 +356,8 @@ async fn an_off_switch_at_creation_keeps_the_prewarm_window_uncounted() {
     .await
     .expect("create the prewarmed session");
 
-    // The boot completes inside the off window (however the creation
-    // interleaved, the switch already gated the counters).
     wait_for_kernel_boot(&engine).await;
 
-    // A later enable must not send the off-period boot.
     settings.set_telemetry_enabled(true).expect("settings on");
     let outcome = engine
         .prompt("hello", PromptOptions::default())

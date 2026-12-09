@@ -1,6 +1,3 @@
-//! The `agent_observe.*` controller: message previews and full session
-//! summaries from the supervisor, the nuclear-family roster derivation, and
-//! the preview text helpers.
 use super::{
     json, row_is_child, row_is_parent, row_is_sibling, row_str, AgentFamilyRelationship,
     AgentFamilyStatus, AgentObserveActivity, AgentObserveController, AgentObserveListResult,
@@ -8,18 +5,10 @@ use super::{
     FamilyIdentity, SupervisorLink, Value, AGENT_OBSERVE_PREVIEW_MAX_CHARS,
 };
 
-/// `agent_observe.*` controller for daemon workers: message previews and
-/// full session summaries from the supervisor. The roster this controller
-/// reports is the caller's NUCLEAR FAMILY, derived from the same durable
-/// parent edges `agent_message.send` resolves through — never the whole daemon.
 pub struct LinkAgentObserveController {
     link: Arc<SupervisorLink>,
-    /// This worker's live active session id (the family-scope anchor).
     active_session_id: String,
-    /// This worker's own session summary, pushed at create and rename.
     own_summary: Arc<std::sync::Mutex<Option<Value>>>,
-    /// This session's resident RLM children (the registry join for Child
-    /// rows the roster may not list).
     children: Option<Arc<crate::rlm_children::SupervisorChildSessions>>,
 }
 
@@ -38,11 +27,7 @@ impl LinkAgentObserveController {
         }
     }
 
-    /// The full roster rows plus the caller's durable family identity.
     async fn roster_and_identity(&self) -> anyhow::Result<(Vec<Value>, FamilyIdentity)> {
-        // The full session walk (`all: true`): live residents plus the
-        // passive ledger children, so a released child's durable row stays
-        // in the caller's nuclear family exactly like the TS roster.
         let data = self
             .link
             .request_success(
@@ -64,8 +49,6 @@ impl LinkAgentObserveController {
         Ok((sessions, identity))
     }
 
-    /// This session's resident children's live active session ids (rows the
-    /// registry owns are Children even before their durable edges hydrate).
     async fn registry_child_active_ids(&self) -> Vec<String> {
         match &self.children {
             Some(children) => children
@@ -78,23 +61,17 @@ impl LinkAgentObserveController {
         }
     }
 
-    /// The nuclear-family summaries every observe handler reads: one
-    /// roster walk plus the registry join.
     async fn family_summaries(&self) -> anyhow::Result<Vec<AgentObserveSummary>> {
         let (sessions, identity) = self.roster_and_identity().await?;
         let child_ids = self.registry_child_active_ids().await;
         Ok(summaries_from_roster(sessions, &identity, &child_ids))
     }
 
-    /// The family member `target` names: the one resolution and permission check
-    /// every read of another session goes through.
     async fn family_target(&self, target: &str) -> anyhow::Result<AgentObserveSummary> {
         find_target(self.family_summaries().await?, target)?
             .ok_or_else(|| anyhow::anyhow!("agent {target} is not reachable"))
     }
 
-    /// One `get_session_messages` read of `agent`'s transcript: its worker answers when one
-    /// holds the session, otherwise the supervisor reads the session file.
     async fn request_session_messages(
         &self,
         agent: &AgentObserveSummary,
@@ -119,9 +96,6 @@ impl LinkAgentObserveController {
             .await
     }
 
-    /// The caller's own summary from its pushed state alone, no roster
-    /// read: the row `list_agents` serves when the walk missed this
-    /// session's live row.
     fn current_summary(&self) -> Option<AgentObserveSummary> {
         let own = self
             .own_summary
@@ -135,9 +109,6 @@ impl LinkAgentObserveController {
     }
 }
 
-/// Resolve within the nuclear family using the registry's normalized id-suffix
-/// and exact-name contract, or the exact RLM child id. Exact active ids retain
-/// direct-lookup precedence.
 fn find_target(
     mut summaries: Vec<AgentObserveSummary>,
     target: &str,
@@ -184,19 +155,12 @@ fn find_target(
 impl AgentObserveController for LinkAgentObserveController {
     async fn list_agents(&self) -> anyhow::Result<AgentObserveListResult> {
         let mut summaries = self.family_summaries().await?;
-        // TS `requireCurrentState`: the caller's own row always rides the
-        // list response. The roster walk can miss it when the caller's own
-        // worker `get_state` degraded to the offline stub, so fall back to
-        // the pushed own summary before erroring.
         let own_row = || {
             self.current_summary().ok_or_else(|| {
                 anyhow::anyhow!("Agent observe state is not ready for this session yet")
             })
         };
         let current = match summaries.iter().position(|summary| summary.is_current) {
-            // A degraded own row is the offline stub (empty sessionId, no
-            // activeSessionId): never serve it as `current` — drop it and
-            // serve the pushed own summary instead.
             Some(at) if !summaries[at].session_id.is_empty() => summaries.remove(at),
             Some(at) => {
                 summaries.remove(at);
@@ -267,8 +231,6 @@ impl AgentObserveController for LinkAgentObserveController {
         })
     }
 
-    /// The member's own worker answers with its store and running calls; the supervisor
-    /// reads the file of a member no worker holds.
     async fn session_messages(
         &self,
         target: &str,
@@ -288,7 +250,6 @@ impl AgentObserveController for LinkAgentObserveController {
     }
 }
 
-/// The `get_session_messages` reply fields a preview reads.
 #[derive(serde::Deserialize)]
 struct SessionMessagesReply {
     messages: Vec<SessionMessageRow>,
@@ -331,7 +292,6 @@ pub(super) fn summaries_from_roster(
             } else if row_is_sibling(&session, identity) {
                 Some(AgentFamilyRelationship::Sibling)
             } else {
-                // Outside the nuclear family: not a family row at all.
                 return None;
             };
             let runtime_kind = session
@@ -364,17 +324,10 @@ pub(super) fn summaries_from_roster(
                 .get("attachedClients")
                 .and_then(Value::as_u64)
                 .unwrap_or_default() as usize;
-            // TS #2493 `classifyAgentStatus`: residency is the row's LIVE `activeSessionId`
-            // - the `all: true` roster's passivated children are INACTIVE, never live.
             let has_live_session = session
                 .get("activeSessionId")
                 .and_then(Value::as_str)
                 .is_some();
-            // A resident session's family status is the busy verdict
-            // (`activity === "working" || isSessionActive`) split into
-            // `running`/`idle`; `inactive` names only rows with no
-            // resident session. A session whose subagents still run
-            // reports `activity: "working"`, so it counts as running.
             let status = if !has_live_session {
                 AgentFamilyStatus::Inactive
             } else if session.get("activity").and_then(Value::as_str) == Some("working")
@@ -384,8 +337,6 @@ pub(super) fn summaries_from_roster(
             } else {
                 AgentFamilyStatus::Idle
             };
-            // TS #2493 `createAgentObserveSummary`: the live activity is its own axis;
-            // `isSessionActive` covers the session's own work, not delegated child work.
             let activity = if is_streaming && is_running_tools {
                 AgentObserveActivity::Tool
             } else if is_streaming {
@@ -423,9 +374,6 @@ pub(super) fn summaries_from_roster(
                 message_count: session.get("messageCount").and_then(Value::as_u64),
                 queued_count: queued,
                 is_session_active,
-                // TS `AgentObserveAgentSummary`: the parent edges and the
-                // child id ride the row when the roster carries them; the
-                // preview cap bounds an inactive child's first message.
                 parent_active_session_id: row_str(&session, "parentActiveSessionId")
                     .map(str::to_string),
                 parent_session_id: row_str(&session, "parentSessionId").map(str::to_string),
@@ -433,9 +381,6 @@ pub(super) fn summaries_from_roster(
                 first_message: row_str(&session, "firstMessage")
                     .map(|text| truncate_chars(text, AGENT_OBSERVE_PREVIEW_MAX_CHARS)),
                 session_file: row_str(&session, "sessionFile").map(str::to_string),
-                // The error/context observability fields (operator
-                // directive 2026-12-06) ride the roster row when the
-                // worker's summary carries them.
                 last_error: row_str(&session, "lastError").map(str::to_string),
                 last_error_at: session.get("lastErrorAt").and_then(Value::as_i64),
                 context_tokens: session.get("contextTokens").and_then(Value::as_u64),
@@ -445,7 +390,6 @@ pub(super) fn summaries_from_roster(
         .collect()
 }
 
-/// Concatenate a stored message's content into preview text.
 fn message_preview_text(message: &Value) -> String {
     match message.get("content") {
         Some(Value::String(text)) => text.clone(),
@@ -454,7 +398,6 @@ fn message_preview_text(message: &Value) -> String {
             .filter_map(|block| block.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join(""),
-        // A `compactionSummary` row keeps its text in `summary`.
         _ => message
             .get("summary")
             .and_then(Value::as_str)

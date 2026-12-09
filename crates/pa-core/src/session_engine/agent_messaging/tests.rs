@@ -1,9 +1,5 @@
-//! Agent-messaging unit battery: validation/prompt shapes, handler round trips, observe rows.
 use super::*;
 
-/// TS #2493: an observation row carries the typed family status and
-/// its live activity (a separate axis), and a member with no live
-/// session omits the activity field entirely.
 #[test]
 fn observe_rows_carry_the_typed_status_and_activity() {
     let mut row = AgentObserveSummary {
@@ -35,7 +31,6 @@ fn observe_rows_carry_the_typed_status_and_activity() {
     let value = row.to_value();
     assert_eq!(value["status"], "running");
     assert_eq!(value["activity"], "tool");
-    // The observability fields omit cleanly when unknown.
     assert!(value.get("lastError").is_none());
     assert!(value.get("lastErrorAt").is_none());
     assert!(value.get("contextTokens").is_none());
@@ -158,8 +153,6 @@ fn the_custom_row_carries_the_ts_agent_message_shape() {
         target: Some(&target),
         timestamp: 123,
     });
-    // TS `createAgentSessionMessage`: custom role, agent_message type, prompt as content, and the
-    // identity details the UI reads.
     assert_eq!(row["role"], "custom");
     assert_eq!(row["customType"], AGENT_MESSAGE_CUSTOM_TYPE);
     assert_eq!(row["content"], prompt);
@@ -170,16 +163,12 @@ fn the_custom_row_carries_the_ts_agent_message_shape() {
     assert_eq!(row["details"]["from"], from);
     assert_eq!(row["details"]["fromRelationship"], "child");
     assert_eq!(row["details"]["target"], target);
-    // An absent relationship omits the key (TS serializes `undefined`
-    // away), not a null.
     let plain = create_agent_session_message_row(&AgentSessionMessageRowPayload {
         id: "agentmsg_2",
         prompt,
         message: "finished the research",
         from: &Value::Null,
         from_relationship: None,
-        // An absent target omits the key too (TS `spawnMessage` carries
-        // none), not a null.
         target: None,
         timestamp: 124,
     });
@@ -223,8 +212,6 @@ fn observe_previews_truncate() {
     assert_eq!(clipped.text.chars().count(), 10);
 }
 
-/// A family of one parent, two siblings (one named "scout"), and two
-/// children both named "dual".
 fn family() -> Vec<AgentFamilyMember> {
     vec![
         AgentFamilyMember {
@@ -288,8 +275,6 @@ impl AgentMessageController for RecordingMessageController {
 }
 
 fn send_request(send: &crate::kernel::shared::HostHandlerFn, data: Value) -> anyhow::Result<Value> {
-    // The handler futures here are plain (no tokio IO), so driving
-    // them on the test executor is safe.
     futures::executor::block_on(send(crate::kernel::shared::HostRequestPayload { data }))
 }
 
@@ -342,7 +327,6 @@ async fn message_host_handler_round_trip() {
         "agent_message.send receiver_name must be omitted for parent messages"
     );
 
-    // Contract errors carry the TS strings verbatim.
     let positional =
         send_request(&send, json!({ "target": "worker", "message": "hi" })).unwrap_err();
     assert_eq!(
@@ -377,8 +361,6 @@ async fn message_host_handler_round_trip() {
         "child selector \"dual\" is ambiguous"
     );
 
-    // Aliased members resolve by every alias form (the daemon lists a
-    // child's RLM child id and persisted session id as aliases).
     let by_child_alias = send_request(
         &send,
         json!({ "message": "hi", "receiver_role": "child", "receiver_name": "sub-kid1" }),
@@ -400,7 +382,6 @@ async fn message_host_handler_round_trip() {
         .iter()
         .all(|receipt| receipt["message"] == "everyone"));
 
-    // The removed roster request answers with the TS migration error.
     let list_agents = handlers.get("agent_message.list_agents").unwrap().clone();
     let removed = send_request(&list_agents, json!({})).unwrap_err();
     assert!(removed.to_string().starts_with(
@@ -453,8 +434,6 @@ async fn broadcast_without_family_is_empty_and_failures_settle() {
         send_request(&send, json!({ "message": "hi", "receiver_role": "parent" })).unwrap_err();
     assert_eq!(no_parent.to_string(), "No parent matches the current agent");
 
-    // One-member family with a failing send: the receipt records the
-    // error instead of aborting the broadcast.
     let mut handlers = HostRequestHandlers::default();
     register_agent_message_host_handlers(std::sync::Arc::new(LoneFamilyController), &mut handlers);
     let send = handlers.get("agent_message.send").unwrap().clone();
@@ -465,8 +444,6 @@ async fn broadcast_without_family_is_empty_and_failures_settle() {
     assert_eq!(receipts[0]["error"], "peer unreachable");
 }
 
-/// The static roster the observe handler tests read: the caller's own
-/// row plus one child.
 struct StaticObserveController;
 
 fn observe_row(active_session_id: &str, is_current: bool) -> AgentObserveSummary {
@@ -498,8 +475,6 @@ fn observe_row(active_session_id: &str, is_current: bool) -> AgentObserveSummary
     }
 }
 
-/// The child row with the supervisor facts TS `AgentObserveAgentSummary`
-/// carries.
 fn child_row() -> AgentObserveSummary {
     AgentObserveSummary {
         cwd: Some("/agent/kid".to_string()),
@@ -565,9 +540,6 @@ impl AgentObserveController for StaticObserveController {
     }
 }
 
-/// TS `AgentObserveListResult`: the caller's own row rides `current`,
-/// the family roster excludes it, and each row carries the supervisor
-/// facts the roster already holds.
 #[tokio::test]
 async fn observe_list_returns_current_and_family_without_self() {
     let mut handlers = HostRequestHandlers::default();
@@ -603,8 +575,6 @@ async fn observe_list_returns_current_and_family_without_self() {
     assert_eq!(current["relationship"], Value::Null);
 }
 
-/// TS `AgentObserveRecentMessagesResult`: the preview window rides with
-/// the target summary and the clamped bounds.
 #[tokio::test]
 async fn observe_recent_returns_the_ts_envelope() {
     let mut handlers = HostRequestHandlers::default();

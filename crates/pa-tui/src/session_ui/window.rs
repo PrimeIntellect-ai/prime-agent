@@ -1,9 +1,3 @@
-//! The transcript window: the resident run of display-transcript chunks above the
-//! live tail. A chunk loads before the viewport reaches the resident edge, and the
-//! chunk farthest from the viewport is evicted, so the view holds a bounded slice of
-//! a session of any length. The tail (the attach rows plus live appends) is never
-//! evicted.
-
 use std::collections::VecDeque;
 
 use anyhow::Result;
@@ -15,20 +9,14 @@ use crate::chat::{ChatEntry, StatusKind};
 use crate::snapshot::BackfillSeam;
 use crate::view::AgentView;
 
-/// Messages per page request.
 pub(crate) const CHUNK_MESSAGES: usize = 256;
-/// Fetched chunks resident above the tail.
 const RESIDENT_CHUNKS: usize = 8;
-/// A page loads once the viewport is this many entries from the resident edge.
 const PREFETCH_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageKind {
-    /// Above the resident run.
     Older,
-    /// Between the resident run and the tail (closing the gap).
     Newer,
-    /// The session's first page, replacing the resident run.
     Head,
 }
 
@@ -52,24 +40,18 @@ struct Chunk {
     last_id: String,
     entries: usize,
     seam: BackfillSeam,
-    /// The request that loaded the chunk: replaying it on the same branch reloads the same rows.
     page: TranscriptPage,
 }
 
-/// Where a paused reader sits, captured before the transcript is replaced so the rebuilt view
-/// can put them back.
 pub(crate) enum ReaderAnchor {
-    /// Inside the tail: restorable while the rebuilt tail starts at the same row.
     Tail {
         tail_first_id: String,
         entry: usize,
         row: usize,
     },
-    /// Inside a resident chunk: its page is reloaded, validated against the old branch.
     Chunk {
         leaf_id: String,
         page: TranscriptPage,
-        /// The tail's first row when the chunk joined the tail directly.
         joins_tail: Option<String>,
         start_resident: bool,
         entry: usize,
@@ -79,30 +61,20 @@ pub(crate) enum ReaderAnchor {
 
 #[derive(Default)]
 pub(crate) struct TranscriptWindow {
-    /// The attached branch: every page request is validated against it.
     leaf_id: Option<String>,
-    /// The tail's oldest row; `None` when nothing older than the tail exists.
     tail_first_id: Option<String>,
     tail_seam: BackfillSeam,
     chunks: VecDeque<Chunk>,
-    /// The oldest resident row is the session's first.
     start_resident: bool,
-    /// Rows between the resident chunks and the tail are evicted; one status row
-    /// marks the boundary.
     gap: bool,
     head_requested: bool,
-    /// A page failed: no more pages until the next reset.
     failed: bool,
-    /// Scroll-up rows owed to the older page: it applies them when it lands.
     pending_scroll_up: usize,
     epoch: u64,
-    /// Dropping the handle aborts the in-flight page; the epoch fences a note
-    /// that was already queued.
     fetch: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 impl TranscriptWindow {
-    /// Start over on a freshly replaced transcript: the view holds only the tail.
     pub(crate) fn reset(
         &mut self,
         leaf_id: Option<String>,
@@ -120,23 +92,19 @@ impl TranscriptWindow {
         };
     }
 
-    /// Fence the in-flight page without touching the resident rows.
     pub(crate) fn retire(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.fetch = None;
     }
 
-    /// Abandon the in-flight page; a note that already arrived still applies.
     pub(crate) fn retire_fetch(&mut self) {
         self.fetch = None;
     }
 
-    /// Whether history the view does not hold exists (or is being loaded).
     pub(crate) fn incomplete(&self) -> bool {
         !self.start_resident || self.gap || self.fetch.is_some()
     }
 
-    /// The top key: the session's first page replaces the resident run.
     pub(crate) fn request_head(&mut self) {
         self.head_requested = !self.start_resident;
         self.pending_scroll_up = 0;
@@ -150,7 +118,6 @@ impl TranscriptWindow {
         self.resident_entries() + usize::from(self.gap)
     }
 
-    /// The page the viewport needs next, if any.
     fn next_page(&self, view: &AgentView) -> Option<(PageKind, TranscriptPage)> {
         if self.fetch.is_some() || self.failed {
             return None;
@@ -188,8 +155,6 @@ impl TranscriptWindow {
         None
     }
 
-    /// Fold a loaded page into the view. Returns how many entries the rows above
-    /// the tail grew by (negative when they shrank).
     fn apply(
         &mut self,
         kind: PageKind,
@@ -206,7 +171,6 @@ impl TranscriptWindow {
             return 0;
         };
         let mut entries = page.entries;
-        // A page that reaches the tail joins it, as an older page joins what lies below.
         if kind != PageKind::Older && !page.more {
             crate::snapshot::join_backfilled_entries(&mut entries, self.tail_seam);
         }
@@ -236,8 +200,6 @@ impl TranscriptWindow {
             }
             PageKind::Newer => {
                 let at = self.resident_entries();
-                // The page joins the chunk it continues: a restored or head chunk never met
-                // the rows after it.
                 let superseded = self.chunks.back_mut().map_or(0, |back| {
                     let rows = &view.chat[at - back.entries..at];
                     let superseded = crate::snapshot::superseded_by_seam(rows, page.seam);
@@ -279,8 +241,6 @@ impl TranscriptWindow {
         }
     }
 
-    /// Scroll the viewport; a scroll up at the top of the resident rows, while older history is
-    /// still to load, is owed to the older page.
     pub(crate) fn scroll(&mut self, delta: isize, view: &mut AgentView) {
         if delta < 0 && view.viewport_at_top() && !self.start_resident && !self.failed {
             self.pending_scroll_up += delta.unsigned_abs();
@@ -290,7 +250,6 @@ impl TranscriptWindow {
         }
     }
 
-    /// A selection auto-scroll drops the owed rows.
     pub(crate) fn scroll_selection(
         &mut self,
         direction: isize,
@@ -301,7 +260,6 @@ impl TranscriptWindow {
         view.scroll_selection(direction, col)
     }
 
-    /// Evict the chunk next to the tail, leaving the gap row in its place.
     fn evict_newest(&mut self, view: &mut AgentView) -> isize {
         let Some(newest) = self.chunks.pop_back() else {
             return 0;
@@ -317,11 +275,9 @@ impl TranscriptWindow {
         }
     }
 
-    /// The anchor of a reader paused with row `row` of `entry` at the viewport top.
     fn reader_anchor(&self, entry: usize, row: usize) -> Option<ReaderAnchor> {
         let tail_start = self.tail_start();
         if entry >= tail_start {
-            // Without an older-history anchor nothing ties the tail to its rebuilt successor.
             return Some(ReaderAnchor::Tail {
                 tail_first_id: self.tail_first_id.clone()?,
                 entry: entry - tail_start,
@@ -348,8 +304,6 @@ impl TranscriptWindow {
         None
     }
 
-    /// Put a reloaded anchor chunk above the freshly reset tail. Returns how many entries
-    /// the rows above the tail grew by; `None` when the page came back empty.
     fn restore_chunk(
         &mut self,
         page: TranscriptPage,
@@ -384,8 +338,6 @@ impl TranscriptWindow {
         Some(inserted as isize)
     }
 
-    /// Drop a disjoint resident run, leaving the contiguous tail. Returns how many
-    /// entries the rows above the tail shrank by.
     fn collapse_to_tail(&mut self, view: &mut AgentView) -> usize {
         self.pending_scroll_up = 0;
         if !self.gap {
@@ -409,13 +361,10 @@ fn gap_row() -> ChatEntry {
 }
 
 impl SessionUi {
-    /// Whether the viewport needs a page that is not yet in flight.
     pub(crate) fn wants_transcript_page(&self, view: &AgentView) -> bool {
         self.window.next_page(view).is_some()
     }
 
-    /// Start the page the viewport needs, if any. Runs at the loop top after a paint,
-    /// so the visible range is the painted one.
     pub(crate) fn spawn_transcript_page(&mut self, view: &mut AgentView) {
         let Some((kind, page)) = self.window.next_page(view) else {
             return;
@@ -477,7 +426,6 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// The follow key and the exit flush: a resident run cut off from the tail drops.
     pub(crate) fn collapse_transcript_window(&mut self, view: &mut AgentView) {
         let dropped = self.window.collapse_to_tail(view);
         if dropped > 0 {
@@ -487,8 +435,6 @@ impl SessionUi {
         }
     }
 
-    /// The session's chat indices all point into the tail: rows changing above it
-    /// move them.
     fn shift_tail_indices(&mut self, delta: isize) {
         for index in [
             &mut self.last_status_index,
@@ -502,14 +448,11 @@ impl SessionUi {
         }
     }
 
-    /// Where the paused reader sits, captured before a transcript replace.
     pub(crate) fn reader_anchor(&self, view: &AgentView) -> Option<ReaderAnchor> {
         let (entry, row) = view.reader_position()?;
         self.window.reader_anchor(entry, row)
     }
 
-    /// Reload the anchor's chunk on the (re)attached session while the old rows are still on
-    /// screen. `None` when the anchor needs no page or the old branch no longer holds it.
     pub(crate) async fn load_reader_anchor(
         &self,
         anchor: Option<&ReaderAnchor>,
@@ -523,8 +466,6 @@ impl SessionUi {
             leaf_id.clone(),
             page.clone(),
         );
-        // Awaited on the interactive loop: the UI request budget bounds it, and a late page
-        // follows the tail instead.
         tokio::time::timeout(
             std::time::Duration::from_millis(super::UI_REQUEST_TIMEOUT_MS),
             fetch,
@@ -534,8 +475,6 @@ impl SessionUi {
         .ok()
     }
 
-    /// Put the reader back on their entry in the rebuilt view; follow the tail when their place
-    /// is gone (another branch, a tail that moved past it).
     pub(crate) fn restore_reader(
         &mut self,
         anchor: Option<ReaderAnchor>,
@@ -581,16 +520,12 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// Rebuild the view from a re-attach snapshot, keeping a paused reader on their entry.
     pub(crate) async fn resync_view(&mut self, anchor: Option<ReaderAnchor>, view: &mut AgentView) {
         let loaded = self.load_reader_anchor(anchor.as_ref()).await;
         self.rebuild_view(view, &super::RebuildKind::Resync);
         self.restore_reader(anchor, loaded, view);
     }
 
-    /// Re-read the transcript tail and replace the view with it (the navigation,
-    /// fork, import, and reload rebuilds), keeping a paused reader on their entry while
-    /// the branch still holds it. Best effort: a failed fetch keeps the view.
     pub(crate) async fn rebuild_transcript(&mut self, view: &mut AgentView) {
         let anchor = self.reader_anchor(view);
         let incomplete_history = self.window.incomplete();
@@ -598,7 +533,6 @@ impl SessionUi {
         view.older_history_loading = false;
         self.last_status_index = None;
         self.pressed_click = None;
-        // The anchor page is validated against the old branch, independent of the tail.
         let (data, anchor_page) = tokio::join!(
             self.bounded_request(
                 std::time::Duration::from_millis(super::UI_REQUEST_TIMEOUT_MS),
@@ -626,7 +560,6 @@ impl SessionUi {
             Err(_) => None,
         };
         let Some(page) = page else {
-            // The resident rows may no longer match the branch: page no further.
             self.window.failed = true;
             if incomplete_history {
                 view.push_entry(ChatEntry::Status {
@@ -647,7 +580,6 @@ impl SessionUi {
     }
 }
 
-/// One display-transcript page validated against the attached branch `leaf_id`.
 async fn fetch_page(
     client: &crate::daemon_client::DaemonClient,
     active_session_id: String,
@@ -661,21 +593,17 @@ async fn fetch_page(
         capabilities: Some(crate::session_ui::attach_capabilities()),
         rest: Map::from_iter([("historyLeafId".to_owned(), Value::String(leaf_id.clone()))]),
     };
-    // A read-only request can safely retry once on a live link. Keep
-    // the same cursor; a second failure must not masquerade as an empty page.
     let data = match client.request_ok(command.clone()).await {
         Ok(data) => data,
         Err(error) if crate::daemon_client::is_daemon_timeout(&error) => return Err(error),
         Err(_) => client.request_ok(command).await?,
     };
-    // Require the echo so workers that ignore the anchor fail closed.
     if data.get("historyLeafId").and_then(Value::as_str) != Some(leaf_id.as_str()) {
         return Err(anyhow::anyhow!("unverified history branch anchor"));
     }
     parse_page(data).await
 }
 
-/// Decode a page response off the UI thread.
 async fn parse_page(mut data: Value) -> Result<LoadedPage> {
     let Some(Value::Array(messages)) = data.get_mut("messages").map(Value::take) else {
         return Err(anyhow::anyhow!("missing messages in history response"));
@@ -805,7 +733,6 @@ mod tests {
         assert_ne!(session.window.epoch, old_epoch);
         assert_eq!(view.chat.len(), 1, "rebuild applied the current transcript");
         let expected = view.chat.clone();
-        // Deliver the note that was demonstrably queued before the real rebuild.
         session.apply_transcript_page(page_rx.try_recv().unwrap(), &mut view);
         assert_eq!(
             view.chat, expected,
