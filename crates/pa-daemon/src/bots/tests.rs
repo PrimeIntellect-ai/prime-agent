@@ -6408,3 +6408,56 @@ async fn spawn_rejects_control_characters_in_bot_name() {
     let err = manager.spawn(&s).await.unwrap_err().to_string();
     assert!(err.contains("control characters"), "{err}");
 }
+
+#[test]
+fn a_legacy_registry_load_scrubs_control_characters_in_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = super::registry::BotRegistry::path_in(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_string(&serde_json::json!({
+            "bots": {
+                "bot-legacy": {
+                    "botId": "bot-legacy",
+                    "name": "bad\x1b]52;c;x\x07name",
+                    "ownerSessionId": "owner-1",
+                    "status": "stopped",
+                    "createdAt": 1_i64
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let registry = super::registry::BotRegistry::load(dir.path()).unwrap();
+    let name = registry.get("bot-legacy").unwrap().name.clone();
+    assert!(!name.contains('\x1b'), "ESC leaked: {name:?}");
+    assert!(!name.contains('\x07'), "BEL leaked: {name:?}");
+    assert!(name.contains("name"), "{name:?}");
+}
+
+#[tokio::test]
+async fn a_guest_child_row_with_a_control_bearing_name_is_dropped() {
+    let (_dir, _platform, manager) = setup();
+    let parent_id = format!("parent-{}", uuid::Uuid::new_v4().simple());
+    let mut parent_spec = spec(&parent_id);
+    parent_spec.bots = true;
+    let parent = manager.spawn(&parent_spec).await.unwrap();
+
+    let child_id = format!("child-{}", uuid::Uuid::new_v4().simple());
+    let forged = serde_json::json!({
+        "botId": child_id,
+        "name": "bad\x1b]52;c;x\x07name",
+        "ownerSessionId": "guest-session",
+        "parentBotId": parent_id,
+        "status": "running",
+        "sandboxId": parent.sandbox_id,
+        "createdAt": 1_i64,
+        "statusSince": 1_i64,
+        "closedRunningMs": 0_i64
+    });
+    manager.merge_children(&parent_id, &[forged]).await.unwrap();
+
+    assert!(manager.get(&child_id).is_none());
+}

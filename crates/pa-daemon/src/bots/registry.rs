@@ -195,12 +195,18 @@ impl BotRegistry {
     /// Returns an error when the file exists but cannot be read or parsed.
     pub fn load(agent_dir: &Path) -> Result<Self> {
         let path = Self::path_in(agent_dir);
-        let file = match std::fs::read_to_string(&path) {
+        let mut file = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<RegistryFile>(&text)
                 .with_context(|| format!("parse {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => RegistryFile::default(),
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
+        // A pre-R7 registry can still carry control characters in bot
+        // names; scrub them once at load so they never survive an
+        // upgrade into a path, a label, or an error format.
+        for record in file.bots.values_mut() {
+            record.name = super::scrub_controls(&record.name);
+        }
         Ok(Self { path, file })
     }
 

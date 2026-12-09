@@ -313,6 +313,12 @@ const EXEC_WAIT: Duration = Duration::from_millis(EXEC_DEADLINE_MS + 60_000);
 const UPLOAD_TIMEOUT: Duration = Duration::from_mins(10);
 /// The daemon keeps this much of each guest output channel; the rest is dropped.
 const MAX_EXEC_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Combined stdout+stderr bytes `run` accepts before it kills the guest
+/// session: an adversarial output flood ends here, not at the exec
+/// deadline.
+const MAX_TOTAL_EXEC_OUTPUT_BYTES: usize = 4 * MAX_EXEC_OUTPUT_BYTES;
+const MAX_STREAM_PENDING_EVENTS: usize = 8;
+const MAX_STREAM_EVENT_FRAME_BYTES: usize = 256 * 1024;
 /// The largest guest file one `download` returns.
 pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
@@ -360,11 +366,18 @@ impl PrimePlatform {
         };
         // The stream does not reattach on its own: a silent reattach loses
         // output, so the loop below reattaches and marks the run attached.
+        // One shared, bounded stream configuration for the start and every
+        // reattach: the run loop owns reconnection, so no stream gets an
+        // internal reconnect budget, and a hostile or buggy peer cannot
+        // pin unbounded memory through the backlog or a single frame.
+        let stream_options = StreamOptions {
+            max_pending_events: Some(MAX_STREAM_PENDING_EVENTS),
+            max_event_frame_bytes: Some(MAX_STREAM_EVENT_FRAME_BYTES),
+            max_reconnects: Some(0),
+            ..StreamOptions::default()
+        };
         let options = StartOptions {
-            stream: StreamOptions {
-                max_reconnects: Some(0),
-                ..StreamOptions::default()
-            },
+            stream: stream_options.clone(),
             connect_timeout_ms: Some(EXEC_DEADLINE_MS),
         };
         // A definitive answer fails now. Any other start fault may have
@@ -389,7 +402,7 @@ impl PrimePlatform {
             }
             Err(error) => {
                 let stream = sessions
-                    .connect(&session_uuid, StreamOptions::default())
+                    .connect(&session_uuid, stream_options.clone())
                     .await
                     .map_err(|_| PlatformError::Transient(error.to_string()))?;
                 (stream, true)
@@ -414,12 +427,13 @@ impl PrimePlatform {
                 })?;
         }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut received_bytes = 0_usize;
         while let Some(event) = stream.next_event().await {
             let event = match event {
                 Ok(event) => event,
                 Err(error) if error.is_recoverable_stream_fault() => {
                     stream = sessions
-                        .connect(&session_uuid, StreamOptions::default())
+                        .connect(&session_uuid, stream_options.clone())
                         .await
                         .map_err(|_| PlatformError::Transient(error.to_string()))?;
                     attached = true;
@@ -429,6 +443,23 @@ impl PrimePlatform {
             };
             match event {
                 CommandSessionEvent::Data { channel, data } => {
+                    received_bytes = received_bytes.saturating_add(data.len());
+                    if received_bytes > MAX_TOTAL_EXEC_OUTPUT_BYTES {
+                        // Kill the session instead of draining an
+                        // adversarial flood until the exec deadline.
+                        let _ = sessions
+                            .send_signal(
+                                &session_uuid,
+                                VmSignal::Terminate,
+                                SendSignalOptions::default(),
+                            )
+                            .await;
+                        return Err(PlatformError::Other(format!(
+                            "the guest command streamed more than \
+                             {MAX_TOTAL_EXEC_OUTPUT_BYTES} bytes of output; \
+                             the session was terminated"
+                        )));
+                    }
                     let buffer = if channel == OutputChannel::Stderr {
                         &mut stderr
                     } else {
@@ -865,8 +896,8 @@ impl BotPlatform for PrimePlatform {
             command,
             StreamOptions {
                 max_reconnects: Some(0),
-                max_pending_events: Some(8),
-                max_event_frame_bytes: Some(256 * 1024),
+                max_pending_events: Some(MAX_STREAM_PENDING_EVENTS),
+                max_event_frame_bytes: Some(MAX_STREAM_EVENT_FRAME_BYTES),
                 ..StreamOptions::default()
             },
         )
@@ -883,8 +914,8 @@ impl BotPlatform for PrimePlatform {
             command,
             StreamOptions {
                 max_reconnects: Some(0),
-                max_pending_events: Some(8),
-                max_event_frame_bytes: Some(256 * 1024),
+                max_pending_events: Some(MAX_STREAM_PENDING_EVENTS),
+                max_event_frame_bytes: Some(MAX_STREAM_EVENT_FRAME_BYTES),
                 max_stdout_bytes: Some(max_stdout_bytes),
                 ..StreamOptions::default()
             },

@@ -349,7 +349,9 @@ where
                 }
             },
         };
-        decoder.push(&chunk);
+        if let Err(error) = decoder.push_checked(&chunk) {
+            return Attempt::Fault(proto_fault(&error, method, &url));
+        }
         loop {
             let frame = match decoder.next_frame() {
                 Ok(Some(frame)) => frame,

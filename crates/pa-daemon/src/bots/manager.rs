@@ -750,21 +750,33 @@ impl BotManager {
                             if let Err(error) =
                                 self.write_guest_prime_config(&sandbox_id, &config).await
                             {
-                                failures.push(format!("{}: {error:#}", record.name));
+                                failures.push(format!(
+                                    "{}: {error:#}",
+                                    super::scrub_controls(&record.name)
+                                ));
                             }
                         }
                     }
                     if let Err(error) = self.commit(&record) {
-                        failures.push(format!("{}: {error:#}", record.name));
+                        failures.push(format!(
+                            "{}: {error:#}",
+                            super::scrub_controls(&record.name)
+                        ));
                     } else if watch {
                         self.watch_logins();
                     }
                 }
-                Err(error) => failures.push(format!("{}: {error:#}", record.name)),
+                Err(error) => failures.push(format!(
+                    "{}: {error:#}",
+                    super::scrub_controls(&record.name)
+                )),
             }
             if record.bots && record.status == BotStatus::Running {
                 if let Err(error) = self.rewrite_nested_context(&record, &sandbox_id).await {
-                    failures.push(format!("{}: {error:#}", record.name));
+                    failures.push(format!(
+                        "{}: {error:#}",
+                        super::scrub_controls(&record.name)
+                    ));
                 }
             }
         }
@@ -4252,9 +4264,15 @@ fn child_record(
     // and the closed running time.
     let status_since = field("statusSince").as_i64()?;
     let running_ms = field("closedRunningMs").as_i64()?;
+    let name = bounded_text(row, "name").unwrap_or_default();
+    // A guest-reported name with control characters drops the whole row:
+    // it never reaches the registry or an error format.
+    if super::has_control_chars(&name) {
+        return None;
+    }
     Some(BotRecord {
         bot_id,
-        name: bounded_text(row, "name").unwrap_or_default(),
+        name,
         owner_session_id: owner_session_id.to_string(),
         owner_active_session_id: None,
         sandbox_id: bounded_text(row, "sandboxId"),
