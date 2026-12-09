@@ -169,6 +169,8 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "mark_anthropic_warning_shown",
     "list_persistent_shells",
     "read_remote_parent",
+    "read_nested_requests",
+    "write_nested_responses",
     "tail_persistent_shell",
     "kill_persistent_shell",
     "get_session_messages",
@@ -184,6 +186,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "set_bot_secret_inject",
     "add_bot_secret",
     "remove_bot_secret",
+    "refresh_bot_rules",
 ];
 
 /// Parsed client command envelope.
@@ -961,12 +964,15 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::SetBotSecretInject { .. }
         | DaemonCommand::AddBotSecret { .. }
         | DaemonCommand::RemoveBotSecret { .. }
+        | DaemonCommand::RefreshBotRules { .. }
         | DaemonCommand::AckResult { .. }
         | DaemonCommand::PrepareUpdateRestart { .. }
         | DaemonCommand::CommitUpdateRestart { .. }
         | DaemonCommand::UpdateRestoreStatus { .. }
         | DaemonCommand::ListPersistentShells { .. }
         | DaemonCommand::ReadRemoteParent { .. }
+        | DaemonCommand::ReadNestedRequests { .. }
+        | DaemonCommand::WriteNestedResponses { .. }
         | DaemonCommand::SearchSessionContent { .. }
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
@@ -1022,6 +1028,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::KillKernelBash { .. } => "kill_kernel_bash",
         DaemonCommand::ListPersistentShells { .. } => "list_persistent_shells",
         DaemonCommand::ReadRemoteParent { .. } => "read_remote_parent",
+        DaemonCommand::ReadNestedRequests { .. } => "read_nested_requests",
+        DaemonCommand::WriteNestedResponses { .. } => "write_nested_responses",
         DaemonCommand::SearchSessionContent { .. } => "search_session_content",
         DaemonCommand::TailPersistentShell { .. } => "tail_persistent_shell",
         DaemonCommand::KillPersistentShell { .. } => "kill_persistent_shell",
@@ -1039,6 +1047,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::SetBotSecretInject { .. } => "set_bot_secret_inject",
         DaemonCommand::AddBotSecret { .. } => "add_bot_secret",
         DaemonCommand::RemoveBotSecret { .. } => "remove_bot_secret",
+        DaemonCommand::RefreshBotRules { .. } => "refresh_bot_rules",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
         DaemonCommand::WaitForIdle { .. } => "wait_for_idle",
         DaemonCommand::WaitForHeadlessCompletion { .. } => "wait_for_headless_completion",

@@ -121,6 +121,10 @@ pub struct BotRecord {
     /// owner's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_bot_id: Option<String>,
+    /// True when the host's broker created this child: the host owns the
+    /// record, while the guest keeps a mirroring row for its own view.
+    #[serde(default)]
+    pub brokered: bool,
     /// When this daemon pauses the idle bot, from the bot's own daemon
     /// (a merged child row); `None` for this daemon's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +220,20 @@ impl BotRegistry {
     /// Returns an error when the file cannot be written.
     pub fn put(&mut self, record: BotRecord) -> Result<()> {
         self.file.bots.insert(record.bot_id.clone(), record);
+        self.save()
+    }
+
+    /// Insert or replace every record in one persist: a caller merging a
+    /// whole child list writes the file once, not once per row.
+    /// # Errors
+    /// Returns an error when the file cannot be written.
+    pub fn put_all(&mut self, records: Vec<BotRecord>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for record in records {
+            self.file.bots.insert(record.bot_id.clone(), record);
+        }
         self.save()
     }
 

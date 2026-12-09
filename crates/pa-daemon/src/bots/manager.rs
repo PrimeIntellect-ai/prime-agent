@@ -550,6 +550,16 @@ impl BotManager {
                 == super::nested::NestedContext::read(&self.agent_dir).map(|context| context.bot_id)
     }
 
+    /// Whether this daemon may rewrite the record's credentials and
+    /// network rules: a record it manages, plus the host-brokered
+    /// children whose rules it planned and only it can rewrite. A guest
+    /// daemon never qualifies: its nested context returns it early.
+    #[must_use]
+    pub fn manages_credentials(&self, record: &BotRecord) -> bool {
+        self.manages(record)
+            || (record.brokered && super::nested::NestedContext::read(&self.agent_dir).is_none())
+    }
+
     /// True while an [`AttachGuard`] for `bot_id` is alive.
     #[must_use]
     pub fn attached(&self, bot_id: &str) -> bool {
@@ -650,14 +660,6 @@ impl BotManager {
         &self,
         record: &BotRecord,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
-        if let Some(context) = super::nested::NestedContext::read(&self.agent_dir) {
-            // No spawn gate here: a refresh strips what the inherited set
-            // no longer carries, so a provider the owner revoked leaves
-            // the child's rules instead of keeping them in place.
-            let (credentials, logins) =
-                self.nested_credentials(&context, record, record.github, false)?;
-            return Ok((credentials, logins, None));
-        }
         let provider = guest_provider(record).to_string();
         let required = self.injects(&provider).await.then_some(provider.as_str());
         self.credentials_for(record, required, record.github).await
@@ -669,6 +671,11 @@ impl BotManager {
     /// leaves out is gone from the new rules, the bot's own model key
     /// included. Returns one message per bot that kept its old rules.
     pub async fn refresh_network_rules(&self) -> Vec<String> {
+        if super::nested::NestedContext::read(&self.agent_dir).is_some() {
+            // A nested bot's children are host-owned: their rules were
+            // planned by the owner daemon and only it can rewrite them.
+            return Vec::new();
+        }
         let mut failures = Vec::new();
         for bot in self.list() {
             let bot_lock = self.lock_for(&bot.bot_id);
@@ -676,10 +683,7 @@ impl BotManager {
             let Ok(mut record) = self.record(&bot.bot_id) else {
                 continue;
             };
-            // A mirrored child row belongs to its parent bot's daemon,
-            // which provisions its rules. Its sandbox id is a guest
-            // claim: this account's policy never reaches it from here.
-            if !self.manages(&record) {
+            if !self.manages_credentials(&record) {
                 continue;
             }
             let Some(sandbox_id) = record
@@ -689,6 +693,28 @@ impl BotManager {
             else {
                 continue;
             };
+            if record.brokered {
+                let expected_bot = bot_label(&record.bot_id);
+                let expected_owner = owner_label(&record.owner_session_id);
+                let expected_parent = record.parent_bot_id.as_deref().map(super::parent_label);
+                let verified = match self.platform.get(&sandbox_id).await {
+                    Ok(sandbox) => {
+                        sandbox.labels.iter().any(|l| l == &expected_bot)
+                            && sandbox.labels.iter().any(|l| l == &expected_owner)
+                            && expected_parent
+                                .as_deref()
+                                .is_some_and(|p| sandbox.labels.iter().any(|l| l == p))
+                    }
+                    _ => false,
+                };
+                if !verified {
+                    failures.push(format!(
+                        "{}: skipped credential refresh for unverified brokered sandbox {sandbox_id}",
+                        super::scrub_controls(&record.name)
+                    ));
+                    continue;
+                }
+            }
             let outcome = match self.refresh_credentials(&record).await {
                 Ok((credentials, logins, relay_host)) => {
                     let prime_config = credentials.prime_config_json.clone();
@@ -712,23 +738,14 @@ impl BotManager {
                 }
                 Err(error) => Err(error),
             };
-            let mut credentials_rules = None;
             match outcome {
-                Ok((rules, logins, relay_host, prime_config, prime_rule)) => {
-                    // The refresher follows the logins the new rules carry,
-                    // and the relay host they now carry.
+                Ok((_rules, logins, relay_host, prime_config, prime_rule)) => {
                     record.logins = logins;
                     record.pause_rule_host = relay_host;
                     record.prime_rule = prime_rule;
                     let running = record.status == BotStatus::Running;
                     let watch = running && !record.logins.is_empty();
-                    if record.bots {
-                        credentials_rules = Some(rules);
-                    } else if running {
-                        // A plain running bot gets its guest prime CLI
-                        // config written to match the rules this refresh
-                        // just set; a paused one gets it from the
-                        // bootstrap at its next wake.
+                    if !record.bots && running {
                         if let Some(config) = prime_config {
                             if let Err(error) =
                                 self.write_guest_prime_config(&sandbox_id, &config).await
@@ -745,14 +762,8 @@ impl BotManager {
                 }
                 Err(error) => failures.push(format!("{}: {error:#}", record.name)),
             }
-            // A bot that spawns bots hands its children the rules this
-            // refresh just computed; a revoked secret must leave the guest's
-            // nested context the same moment it leaves the sandbox policy.
-            if let (Some(rules), true) = (credentials_rules, record.status == BotStatus::Running) {
-                if let Err(error) = self
-                    .rewrite_nested_context(&record, &sandbox_id, rules)
-                    .await
-                {
+            if record.bots && record.status == BotStatus::Running {
+                if let Err(error) = self.rewrite_nested_context(&record, &sandbox_id).await {
                     failures.push(format!("{}: {error:#}", record.name));
                 }
             }
@@ -777,41 +788,33 @@ impl BotManager {
         .context("the bots limits read failed")
     }
 
-    /// Rewrite a running bot's guest nested context from `rules`: the same
-    /// write `allow_spawns` performs, so the children see the current
+    /// Rewrite a running bot's guest nested context: the same write
+    /// `allow_spawns` performs, so the children see the current
     /// credentials, not the bootstrap-time snapshot.
-    async fn rewrite_nested_context(
-        &self,
-        record: &BotRecord,
-        sandbox_id: &str,
-        rules: BTreeMap<String, pa_sandbox::HeaderRule>,
-    ) -> Result<()> {
-        let (max_bots, max_cpu, max_memory_gb) = self.nested_limits().await?;
+    async fn rewrite_nested_context(&self, record: &BotRecord, sandbox_id: &str) -> Result<()> {
         let context = super::nested::NestedContext {
             bot_id: record.bot_id.clone(),
-            owner_session_id: record.owner_session_id.clone(),
-            max_bots,
-            max_cpu,
-            max_memory_gb,
-            network_rules: rules,
+            brokered: true,
         };
-        let owner_prime = self.owner_prime().await?;
+        let owner_prime = self.bots_prime().await?;
         let prime = serde_json::to_value(pa_core::auth::AuthCredential::ApiKey {
             key: super::credentials::GUEST_API_KEY_PLACEHOLDER.to_string(),
             prime_team: owner_prime.team.clone(),
         })?;
-        let prime_config = super::credentials::guest_prime_config(
-            owner_prime.cli_config.as_ref(),
-            owner_prime.team.as_ref(),
-        );
-        let env = BTreeMap::from([
+        let mut env = BTreeMap::from([
             (
                 "BOT_NESTED_JSON".to_string(),
                 serde_json::to_string(&context)?,
             ),
             ("BOT_PRIME_RECORD".to_string(), prime.to_string()),
-            ("BOT_PRIME_CONFIG".to_string(), prime_config.to_string()),
         ]);
+        if owner_prime.bots_key.is_some() {
+            let prime_config = super::credentials::guest_prime_config(
+                owner_prime.cli_config.as_ref(),
+                owner_prime.team.as_ref(),
+            );
+            env.insert("BOT_PRIME_CONFIG".to_string(), prime_config.to_string());
+        }
         let output = self
             .exec_ready(
                 sandbox_id,
@@ -903,7 +906,7 @@ impl BotManager {
     /// # Errors
     /// Returns an error when the effective size is above its cap, or the
     /// caps cannot be read.
-    async fn assert_within_size_caps(
+    pub(super) async fn assert_within_size_caps(
         &self,
         cpu: Option<u32>,
         memory_gb: Option<u32>,
@@ -911,18 +914,11 @@ impl BotManager {
         let cpu = cpu.unwrap_or_else(super::platform::default_cpu_cores);
         let memory_gb = memory_gb.unwrap_or_else(super::platform::default_memory_gb);
         let agent_dir = self.agent_dir.clone();
-        let nested = super::nested::NestedContext::read(&self.agent_dir);
         let (max_cpu, max_memory_gb) = tokio::task::spawn_blocking(move || {
-            nested.map_or_else(
-                || {
-                    let settings =
-                        pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
-                    (
-                        settings.get_bots_max_cpu(),
-                        settings.get_bots_max_memory_gb(),
-                    )
-                },
-                |context| (context.max_cpu, context.max_memory_gb),
+            let settings = pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
+            (
+                settings.get_bots_max_cpu(),
+                settings.get_bots_max_memory_gb(),
             )
         })
         .await
@@ -949,6 +945,32 @@ impl BotManager {
     /// # Errors
     /// Returns an error when provisioning, the install, or the bootstrap fails.
     pub async fn spawn(&self, spec: &BotSpec) -> Result<BotRecord> {
+        self.spawn_with_parent(spec, None, false).await
+    }
+
+    /// Spawns a child the host's nested broker owns: the record carries the
+    /// parent link and the brokered mark, and the sandbox labels name the
+    /// top owner so the child counts toward that owner's bot list.
+    ///
+    /// # Errors
+    pub async fn spawn_brokered_child(
+        &self,
+        spec: &BotSpec,
+        parent: &BotRecord,
+    ) -> Result<BotRecord> {
+        self.spawn_with_parent(spec, Some(&parent.bot_id), true)
+            .await
+    }
+
+    async fn spawn_with_parent(
+        &self,
+        spec: &BotSpec,
+        parent_bot_id: Option<&str>,
+        brokered: bool,
+    ) -> Result<BotRecord> {
+        if super::has_control_chars(&spec.name) {
+            bail!("bot name may not contain control characters");
+        }
         let bot_lock = self.lock_for(&spec.bot_id);
         let _held = bot_lock.lock().await;
         if self.get(&spec.bot_id).is_some() {
@@ -994,8 +1016,8 @@ impl BotManager {
             // The create sets it from the credentials it applies.
             prime_rule: false,
             bots: spec.bots,
-            parent_bot_id: super::nested::NestedContext::read(&self.agent_dir)
-                .map(|context| context.bot_id),
+            parent_bot_id: parent_bot_id.map(str::to_string),
+            brokered,
             pause_at: None,
             pause_held: false,
             cpu: spec.cpu,
@@ -1116,7 +1138,11 @@ impl BotManager {
         let relay_host = self.relay_settings().await.rule_host();
         self.ensure_pause_token(&mut record, relay_host.as_deref())
             .await?;
-        let prime_rule_due = !record.prime_rule && self.owner_prime().await.is_ok();
+        let prime_rule_due = !record.prime_rule
+            && self
+                .bots_prime()
+                .await
+                .is_ok_and(|prime| prime.bots_key.is_some());
         if (relay_host.is_some() && record.pause_rule_host != relay_host) || prime_rule_due {
             if let Err(error) = self.push_relay_rules(&mut record, &sandbox).await {
                 eprintln!(
@@ -1274,7 +1300,16 @@ impl BotManager {
     pub async fn delete(&self, bot_id: &str) -> Result<()> {
         let bot_lock = self.lock_for(bot_id);
         let _held = bot_lock.lock().await;
-        self.delete_descendants_locked(bot_id).await?;
+        // The visited set carries this bot's own id, so a self-parented
+        // sandbox (its labels name it as its own parent) or a label cycle
+        // never comes back for a lock this delete already holds.
+        let owner = self
+            .get(bot_id)
+            .map(|record| record.owner_session_id)
+            .unwrap_or_default();
+        let mut visited = std::collections::HashSet::from([bot_id.to_string()]);
+        self.delete_descendants_locked(bot_id, &owner, &mut visited)
+            .await?;
         self.delete_locked(bot_id).await
     }
 
@@ -1282,8 +1317,17 @@ impl BotManager {
     /// sandbox the parent label names, so children this daemon never
     /// learned go too. Called with the parent's lock held; each child is
     /// settled under its own lock, so a concurrent delete of the child
-    /// cannot interleave.
-    async fn delete_descendants_locked(&self, bot_id: &str) -> Result<()> {
+    /// cannot interleave. `owner` is the bot's recorded owner: a swept
+    /// sandbox must carry that owner's label too, and exactly one valid
+    /// bot label, or it is left alone. `visited` holds every id whose lock
+    /// this cascade already holds (the root included), so a cycle or a
+    /// self-parented label cannot deadlock the sweep.
+    async fn delete_descendants_locked(
+        &self,
+        bot_id: &str,
+        owner: &str,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> Result<()> {
         // The guest can create a child while this delete runs, so the
         // sweep repeats until the parent label names nothing live: one
         // pass can miss a create that landed after its listing.
@@ -1293,6 +1337,7 @@ impl BotManager {
                 .into_iter()
                 .filter(|record| record.parent_bot_id.as_deref() == Some(bot_id))
                 .map(|record| record.bot_id)
+                .filter(|child| super::is_valid_bot_id(child))
                 .collect();
             let parent = super::parent_label(bot_id);
             for sandbox in retry(|| self.platform.list(&parent)).await? {
@@ -1302,19 +1347,46 @@ impl BotManager {
                 if sandbox.status == BotStatus::Stopped {
                     continue;
                 }
-                if let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) {
-                    children.push(child);
+                // Exactly one valid bot label: a sandbox whose labels name
+                // two bots, or none, is not a child this sweep can settle.
+                let bot_labels = sandbox
+                    .labels
+                    .iter()
+                    .filter(|label| label.starts_with(&format!("{BOT_LABEL}:")))
+                    .count();
+                if bot_labels != 1 {
+                    continue;
                 }
+                let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) else {
+                    continue;
+                };
+                if !super::is_valid_bot_id(&child) {
+                    continue;
+                }
+                // The owner label must match the deleted bot's owner: a
+                // sandbox another owner labeled with this parent is not
+                // this cascade's to delete.
+                if !owner.is_empty()
+                    && label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"))
+                        .is_none_or(|labelled| labelled != owner)
+                {
+                    continue;
+                }
+                children.push(child);
             }
             children.sort();
             children.dedup();
+            children.retain(|child| !visited.contains(child));
             if children.is_empty() {
                 return Ok(());
             }
             for child in children {
+                if !visited.insert(child.clone()) {
+                    continue;
+                }
                 let child_lock = self.lock_for(&child);
                 let _held = child_lock.lock().await;
-                Box::pin(self.delete_descendants_locked(&child)).await?;
+                Box::pin(self.delete_descendants_locked(&child, owner, visited)).await?;
                 self.delete_locked(&child).await?;
             }
         }
@@ -1399,34 +1471,73 @@ impl BotManager {
         if !parent.bots {
             return Ok(());
         }
+        // The owner's bot list cap bounds the accepted rows too: a guest
+        // cannot mirror an unbounded child list into this registry. The
+        // host's own settings carry the cap; the broker enforces the same
+        // one when it spawns a child.
+        let max_bots = self.nested_limits().await?.0;
+        let existing_children: BTreeSet<String> = lock(&self.registry)
+            .all()
+            .into_iter()
+            .filter(|record| record.parent_bot_id.as_deref() == Some(parent_bot_id))
+            .map(|record| record.bot_id)
+            .collect();
+        // The owner's bots this registry already holds (the parent
+        // included): the same count the spawn cap checks.
+        let owned = lock(&self.registry)
+            .all()
+            .into_iter()
+            .filter(|record| record.owner_session_id == parent.owner_session_id)
+            .count();
         let mut seen = BTreeSet::new();
+        let mut new_children = 0_usize;
+        let mut accepted: Vec<BotRecord> = Vec::new();
         for row in rows {
-            // A row names this parent's child only when it says so, and
-            // only when its bot id is not already another bot's record:
-            // the rows come from the guest, so they never get to claim a
-            // bot this daemon owns outright.
-            let claims_parent = row
-                .get("parentBotId")
-                .and_then(Value::as_str)
-                .is_none_or(|parent| parent == parent_bot_id);
             let existing = self.get_from_row(row);
-            let foreign = existing
-                .as_ref()
-                .is_some_and(|record| record.parent_bot_id.as_deref() != Some(parent_bot_id));
-            if !claims_parent || foreign {
+            // Host-brokered children are authoritative on the host: never
+            // let a guest child-list row overwrite their sandboxId, github
+            // flag, or model.
+            if existing.as_ref().is_some_and(|record| record.brokered) {
                 continue;
             }
-            let Some(record) = child_record(row, parent_bot_id, existing) else {
+            let Some(record) =
+                Self::merge_child_row(row, parent_bot_id, &parent.owner_session_id, existing)
+            else {
                 continue;
             };
-            seen.insert(record.bot_id.clone());
-            lock(&self.registry).put(record)?;
+            // A duplicate id in one answer is a torn or forged snapshot:
+            // the first row wins and the rest are dropped.
+            if !seen.insert(record.bot_id.clone()) {
+                continue;
+            }
+            // A row for a child the registry never held takes a slot under
+            // the owner's cap; rows past it are dropped before anything is
+            // written.
+            if !existing_children.contains(&record.bot_id) {
+                new_children += 1;
+                if owned + new_children > max_bots {
+                    new_children -= 1;
+                    seen.remove(&record.bot_id);
+                    eprintln!(
+                        "pa-daemon: bots: {parent_bot_id}: a mirrored child row was dropped: \
+                         the owner's bot list is at bots.maxBots {max_bots}"
+                    );
+                    continue;
+                }
+            }
+            accepted.push(record);
         }
+        // One registry write carries every accepted row: a wide child list
+        // is one bounded save, not one full-file rewrite per row.
+        lock(&self.registry).put_all(accepted)?;
         let vanished: Vec<String> = lock(&self.registry)
             .all()
             .into_iter()
             .filter(|record| {
+                // A brokered child is host-owned: its row lives until the
+                // broker deletes it, not until the guest's list drops it.
                 record.parent_bot_id.as_deref() == Some(parent_bot_id)
+                    && !record.brokered
                     && !seen.contains(&record.bot_id)
             })
             .map(|record| record.bot_id)
@@ -1447,6 +1558,67 @@ impl BotManager {
             let _held = bot_lock.lock().await;
             self.delete_locked(&bot_id).await?;
         }
+        Ok(())
+    }
+
+    /// Validates one guest-reported child row into a record. The owner is
+    /// always the named registry's value, never the row's own claim.
+    fn merge_child_row(
+        row: &Value,
+        parent_bot_id: &str,
+        owner_session_id: &str,
+        existing: Option<BotRecord>,
+    ) -> Option<BotRecord> {
+        let claims_parent = row
+            .get("parentBotId")
+            .and_then(Value::as_str)
+            .is_none_or(|parent| parent == parent_bot_id);
+        let foreign = existing
+            .as_ref()
+            .is_some_and(|record| record.parent_bot_id.as_deref() != Some(parent_bot_id));
+        if !claims_parent || foreign {
+            return None;
+        }
+        child_record(row, parent_bot_id, owner_session_id, existing)
+    }
+
+    /// Adopts a host-brokered child row into this (guest-side) registry so
+    /// the bot's own daemon can list and message it. The row came from the
+    /// owner daemon over the link; the platform objects stay host-owned,
+    /// and the owner is this bot's session so its kernel's list and
+    /// messaging filters match the child.
+    ///
+    /// # Errors
+    pub fn adopt_child_row(
+        &self,
+        row: &Value,
+        parent_bot_id: &str,
+        owner_session_id: &str,
+    ) -> Result<Option<BotRecord>> {
+        let existing = self.get_from_row(row);
+        let Some(record) = Self::merge_child_row(row, parent_bot_id, owner_session_id, existing)
+        else {
+            return Ok(None);
+        };
+        lock(&self.registry).put_all(vec![record.clone()])?;
+        Ok(Some(record))
+    }
+
+    /// Drops the local row of a child the host's broker deleted. Only a row
+    /// that names this bot as its parent is removed.
+    ///
+    /// # Errors
+    pub fn forget_child(&self, bot_id: &str) -> Result<()> {
+        let own = super::nested::NestedContext::read(&self.agent_dir).map(|context| context.bot_id);
+        let Some(record) = self.get(bot_id) else {
+            return Ok(());
+        };
+        if record.parent_bot_id.is_none() || record.parent_bot_id != own {
+            return Ok(());
+        }
+        lock(&self.registry).remove(bot_id)?;
+        super::harness_sync::remove_base(&self.agent_dir, bot_id);
+        super::ledger::BotLedger::new(&self.agent_dir, bot_id).delete();
         Ok(())
     }
 
@@ -1522,14 +1694,7 @@ impl BotManager {
             Instant::now() + OPERATION_BUDGET,
         )
         .await?;
-        // The same guest write `refresh_network_rules` performs for a
-        // spawning bot: the settings, the auth record, and the nested
-        // context built from the rules this call just set.
-        self.rewrite_nested_context(&record, &sandbox_id, credentials.network_rules)
-            .await?;
-        // The platform labels are fixed at create, so the durable marker
-        // next to the registry carries the flag for a rebuild — written
-        // only now that the grant succeeded.
+        self.rewrite_nested_context(&record, &sandbox_id).await?;
         let mut spawns = read_spawns_marker(&self.agent_dir);
         spawns.insert(bot_id.to_string());
         write_spawns_marker(&self.agent_dir, &spawns)?;
@@ -1565,25 +1730,23 @@ impl BotManager {
             let Some(bot_id) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) else {
                 continue;
             };
-            // A bot this registry never held is adopted only when its owner
-            // label names a session of this agent dir. Another agent dir's
-            // bot on the same team, or one without an owner label, is left
-            // entirely alone: never adopted, paused, or deleted. Inside a
-            // bot, the nested context names the owner its children's labels
-            // carry: that match is trusted without a provable session.
+            if !super::is_valid_bot_id(&bot_id) {
+                continue;
+            }
             if self.get(&bot_id).is_none() {
-                let owner = label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"));
-                let proved = match owner {
-                    Some(owner) => {
-                        owned_session(
-                            &owner,
-                            nested.as_ref(),
-                            &self.agent_dir,
-                            &mut owned_sessions,
-                        )
-                        .await?
+                // The nested (guest) scope lists only sandboxes carrying
+                // this bot's parent label, which proves them its children;
+                // their owner label names the top owner, not a local
+                // session, so the owner lookup never applies there.
+                let proved = if nested.is_some() {
+                    true
+                } else {
+                    match label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:")) {
+                        Some(owner) => {
+                            owned_session(&owner, &self.agent_dir, &mut owned_sessions).await?
+                        }
+                        None => false,
                     }
-                    None => false,
                 };
                 if !proved {
                     continue;
@@ -1628,8 +1791,12 @@ impl BotManager {
                     record.status = chosen.status;
                     self.commit_observed(&record).await?;
                 } else {
-                    let mut record = rebuilt_record(&bot_id, chosen);
-                    // The label carries the flag; the marker covers a later grant.
+                    // An id the labels forged into a path shape is never
+                    // adopted: the sandbox stays alone until its owner
+                    // claims it.
+                    let Some(mut record) = rebuilt_record(&bot_id, chosen) else {
+                        return Ok(None);
+                    };
                     record.bots |= record.parent_bot_id.is_none()
                         && read_spawns_marker(&self.agent_dir).contains(&bot_id);
                     lock(&self.registry).put(record)?;
@@ -1805,7 +1972,12 @@ impl BotManager {
         // fresh rules. A failed push leaves the stale marker, so the
         // next wake retries.
         let mut logins_changed = false;
-        let prime_rule_due = reused && !record.prime_rule && self.owner_prime().await.is_ok();
+        let prime_rule_due = reused
+            && !record.prime_rule
+            && self
+                .bots_prime()
+                .await
+                .is_ok_and(|prime| prime.bots_key.is_some());
         if (relay_host.is_some() && record.pause_rule_host != relay_host && reused)
             || prime_rule_due
         {
@@ -2618,20 +2790,14 @@ impl BotManager {
         record.prime_rule = credentials
             .network_rules
             .contains_key(&super::credentials::sandbox_api_host());
-        // Inside a bot, the labels name the Mac owner (so its bot list and
-        // bots.maxBots count the children) and the spawning bot (so the
-        // tree and the delete cascade find them).
-        let nested = super::nested::NestedContext::read(&self.agent_dir);
-        let owner = nested.as_ref().map_or(&record.owner_session_id, |context| {
-            &context.owner_session_id
-        });
+        let owner = &record.owner_session_id;
         let mut labels = vec![
             BOT_LABEL.to_string(),
             bot_label(&record.bot_id),
             owner_label(owner),
         ];
-        if let Some(context) = &nested {
-            labels.push(super::parent_label(&context.bot_id));
+        if let Some(parent) = &record.parent_bot_id {
+            labels.push(super::parent_label(parent));
         }
         if record.bots {
             labels.push(super::BOTS_LABEL.to_string());
@@ -2902,23 +3068,19 @@ impl BotManager {
         // so a cold boot still commits as the owner. The relay self-pause
         // settings and the bot-list cap ride the same blocking read.
         let missing_identity = record.git_identity.is_none();
-        let (factory_enabled, identity, self_pause, max_bots, max_cpu, max_memory_gb) =
-            tokio::task::spawn_blocking(move || {
-                let settings = pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
-                let identity = missing_identity
-                    .then(|| super::github::git_identity(&agent_dir))
-                    .flatten();
-                (
-                    settings.get_factory_enabled(),
-                    identity,
-                    SelfPauseSettings::read(&agent_dir),
-                    settings.get_bots_max_bots() as usize,
-                    settings.get_bots_max_cpu(),
-                    settings.get_bots_max_memory_gb(),
-                )
-            })
-            .await
-            .context("the factory settings read failed")?;
+        let (factory_enabled, identity, self_pause) = tokio::task::spawn_blocking(move || {
+            let settings = pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir);
+            let identity = missing_identity
+                .then(|| super::github::git_identity(&agent_dir))
+                .flatten();
+            (
+                settings.get_factory_enabled(),
+                identity,
+                SelfPauseSettings::read(&agent_dir),
+            )
+        })
+        .await
+        .context("the factory settings read failed")?;
         if record.git_identity.is_none() {
             record.git_identity = identity;
         }
@@ -2966,23 +3128,16 @@ impl BotManager {
             }
         }
         if record.bots {
-            // The nested-spawn context: the guest writes it next to its
-            // registry, so its daemon can hand it to spawns and
-            // `bots allow-spawns` can add it to a running bot.
-            if let Some(guest) = record.pending_guest.as_ref() {
-                let context = super::nested::NestedContext {
-                    bot_id: record.bot_id.clone(),
-                    owner_session_id: record.owner_session_id.clone(),
-                    max_bots,
-                    max_cpu,
-                    max_memory_gb,
-                    network_rules: guest.network_rules.clone(),
-                };
-                env.insert(
-                    "BOT_NESTED_JSON".to_string(),
-                    serde_json::to_string(&context)?,
-                );
-            }
+            // Every bootstrap (spawn, resume, wake) rewrites the guest's
+            // minimal nested context: the bot id and the brokered mark.
+            let context = super::nested::NestedContext {
+                bot_id: record.bot_id.clone(),
+                brokered: true,
+            };
+            env.insert(
+                "BOT_NESTED_JSON".to_string(),
+                serde_json::to_string(&context)?,
+            );
         }
         // A local tarball install keeps its copy in the guest, so a bot
         // that spawns bots installs the same build into its children. A
@@ -3235,10 +3390,6 @@ impl BotManager {
         record: &BotRecord,
         github: bool,
     ) -> Result<(GuestCredentials, Vec<String>, Option<String>)> {
-        if let Some(context) = super::nested::NestedContext::read(&self.agent_dir) {
-            let (credentials, logins) = self.nested_credentials(&context, record, github, true)?;
-            return Ok((credentials, logins, None));
-        }
         self.credentials_for(record, Some(guest_provider(record)), github)
             .await
     }
@@ -3256,52 +3407,35 @@ impl BotManager {
         let mut logins = self.logins.prepare(provider.unwrap_or_default()).await?;
         let key_provider =
             provider.filter(|provider| !logins.providers.iter().any(|login| login == provider));
-        // The owner's Prime credential: its key rides every bot's sandbox
-        // API header rule (the platform swaps the guest's placeholder for
-        // it outside the VM), so `prime` works inside any properly
-        // spawned bot, at any depth. A plain bot whose owner holds no key
-        // runs without the rule; a bot that spawns bots always needs it.
-        let prime = match self.owner_prime().await {
-            Ok(prime) => Some(prime),
-            Err(error) if record.bots => return Err(error),
-            Err(error) => {
-                eprintln!(
-                    "bot credentials: the Prime API key could not be read; the bot runs \
-                     without prime CLI access: {error:#}"
-                );
-                None
-            }
-        };
-        // The relay pause rule and the sandbox API rule are inserted
-        // below, so their hosts count against the platform's rule-host
-        // limit from the start: a full plan must not send one host past
-        // the limit on create, on a wake push, or on a `/secrets` refresh.
+        let prime = self.bots_prime().await?;
         let relay = self.relay_settings().await;
         let relay_rule_sized = relay.rule_host().is_some() && record.pause_token.is_some();
         let mut credentials = retry(|| {
             self.platform.credentials(
                 key_provider,
                 github,
-                logins.rules.len() + usize::from(relay_rule_sized) + usize::from(prime.is_some()),
+                logins.rules.len()
+                    + usize::from(relay_rule_sized)
+                    + usize::from(prime.bots_key.is_some()),
             )
         })
         .await?;
         credentials.network_rules.extend(logins.rules);
-        if let Some(prime) = &prime {
-            // The sandbox API rule goes in before the MCP hosts are
-            // fitted, so it counts against the platform's host limit; a
-            // rule the user configured on that host keeps its headers.
-            // The secret the rule references is ensured here, so every
-            // bot that gets the rule can fill it.
+        // The sandbox API rule goes in before the MCP hosts are
+        // fitted, so it counts against the platform's host limit; a
+        // rule the user configured on that host keeps its headers.
+        // The secret the rule references is ensured here, so every
+        // bot that gets the rule can fill it.
+        if let Some(key) = &prime.bots_key {
             self.platform
                 .put_secret(
-                    &super::credentials::bots_secret_name(&prime.key),
-                    &prime.key,
-                    "Prime Agent bot sandbox credential",
+                    &super::credentials::bots_scoped_secret_name(key),
+                    key,
+                    "Prime Agent bot scoped sandbox credential",
                 )
                 .await?;
             let rules = std::mem::take(&mut credentials.network_rules);
-            credentials.network_rules = super::credentials::with_bots_rule(rules, &prime.key);
+            credentials.network_rules = super::credentials::with_bots_rule(rules, key);
             credentials.prime_config_json = Some(super::credentials::guest_prime_config(
                 prime.cli_config.as_ref(),
                 prime.team.as_ref(),
@@ -3428,13 +3562,6 @@ impl BotManager {
             credentials.auth_json = Some(Value::Object(auth));
         }
         if record.bots {
-            // A bot that spawns bots also gets the Prime Inference
-            // placeholder record in its guest auth, so its guest daemon
-            // builds a sandbox client whose Authorization the platform
-            // replaces.
-            let prime = prime
-                .as_ref()
-                .expect("a bot that spawns bots read its owner's Prime key");
             credentials.auth_json = Some(super::credentials::ensure_prime_inference(
                 credentials.auth_json,
                 prime.team.as_ref(),
@@ -3443,139 +3570,21 @@ impl BotManager {
         Ok((credentials, providers, relay_rule_host))
     }
 
-    /// The credentials a bot passes its children: this sandbox's rules
-    /// minus the per-bot pause rules, and this guest's own auth and MCP
-    /// settings. With `check_provider`, the spawn gate refuses a child
-    /// whose model runs on a provider this sandbox holds no credentials
-    /// for; a refresh passes `false`, so it strips what the inherited set
-    /// no longer carries instead of keeping a revoked rule in place.
-    fn nested_credentials(
-        &self,
-        context: &super::nested::NestedContext,
-        record: &BotRecord,
-        github: bool,
-        check_provider: bool,
-    ) -> Result<(GuestCredentials, Vec<String>)> {
-        let auth_json = read_guest_json(&self.agent_dir, "auth.json");
-        // The login dependencies the children carry: the guest auth's
-        // non-API-key records are the injected logins, so the owner-side
-        // refresher keeps their secrets fresh for the children too.
-        let logins: Vec<String> = auth_json
-            .as_ref()
-            .and_then(Value::as_object)
-            .map(|auth| {
-                auth.iter()
-                    .filter(|(_, record)| {
-                        record.get("type").and_then(Value::as_str) != Some("api_key")
-                    })
-                    .map(|(provider, _)| provider.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let provider = guest_provider(record);
-        let mut network_rules = context.child_rules();
-        if !github {
-            // Both GitHub hosts go: the git smart-HTTP host and the REST
-            // host the `gh` CLI and API clients use.
-            network_rules.remove(super::github::GIT_HOST);
-            network_rules.remove(super::github::API_HOST);
-        }
-        // The child's provider needs credentials this sandbox actually
-        // holds: an auth record, and — for a provider whose models ride an
-        // API-key rule — a rule host in the inherited set. The Prime
-        // Inference placeholder is always present (it carries the billing
-        // team), so the record alone proves nothing there; a login-only
-        // provider (Copilot, Codex) has no API-key host, so its record is
-        // the whole proof. The spawn fails here, before anything is billed.
-        let injected: Vec<&str> = auth_json
-            .as_ref()
-            .and_then(Value::as_object)
-            .map(|auth| auth.keys().map(String::as_str).collect())
-            .unwrap_or_default();
-        let mut hosts = super::credentials::provider_rule_hosts(provider);
-        if hosts.is_empty() {
-            // A subscription login has no API-key host; its login rule host
-            // is the proof, so a revoked login (its rule dropped from the
-            // inherited set) refuses the child.
-            hosts = super::logins::login_rule_hosts(provider)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-        }
-        let credible = injected.contains(&provider)
-            && (hosts.is_empty() || hosts.iter().any(|host| network_rules.contains_key(host)));
-        if !credible && check_provider {
-            let known = if injected.is_empty() {
-                "none are".to_string()
-            } else {
-                injected.join(", ")
-            };
-            bail!(
-                "this bot cannot spawn a bot on {provider}: its sandbox holds no {provider} \
-                 credentials; the injected providers are: {known}"
-            );
-        }
-        // The child's guest prime CLI config: this sandbox's own
-        // `~/.prime/config.json` (already placeholder-only) with the key
-        // forced to the placeholder again, so no value a rogue guest
-        // wrote there ever reaches a child. A parent whose config is
-        // missing (spawned before this write existed) falls back to its
-        // auth record's team.
-        let parent_config = super::credentials::read_prime_cli_config_document(
-            &self
-                .agent_dir
-                .parent()
-                .unwrap_or(&self.agent_dir)
-                .join("config.json"),
-        );
-        let team = auth_json
-            .as_ref()
-            .and_then(|auth| auth.get("prime-inference"))
-            .and_then(|record| record.get("primeTeam"))
-            .cloned()
-            .and_then(|team| {
-                serde_json::from_value::<pa_core::auth::PrimeTeamCredential>(team).ok()
-            });
-        Ok((
-            GuestCredentials {
-                network_rules,
-                mcp_servers: read_guest_json(&self.agent_dir, "settings.json")
-                    .as_ref()
-                    .and_then(|settings| settings.get("mcpServers").cloned())
-                    .filter(|servers| !servers.as_object().is_some_and(serde_json::Map::is_empty)),
-                mcp_connections: read_guest_json(&self.agent_dir, "mcp-connections.json"),
-                auth_json,
-                prime_config_json: Some(super::credentials::guest_prime_config(
-                    parent_config.as_ref(),
-                    team.as_ref(),
-                )),
-            },
-            logins,
-        ))
-    }
-
-    /// The owner's Prime credential pieces a bot's guest carries, read
-    /// off the runtime: the sandbox API key (which only ever becomes a
-    /// platform secret), its billing team, and the prime CLI's config
-    /// document.
-    async fn owner_prime(&self) -> Result<OwnerPrime> {
+    async fn bots_prime(&self) -> Result<OwnerPrime> {
+        let injects = self.injects(super::credentials::BOTS_PRIME_AUTH_ID).await;
         let agent_dir = self.agent_dir.clone();
         tokio::task::spawn_blocking(move || {
             let mut auth = pa_core::auth::AuthStorage::create(&agent_dir);
-            let key = auth
-                .get_api_key(pa_core::auth::PRIME_INFERENCE_PROVIDER_ID)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Bots need a Prime API key. Log in to Prime Inference or set \
-                         PRIME_API_KEY."
-                    )
-                })?;
             let team = super::credentials::effective_prime_team_of(&mut auth);
             let cli_config = super::credentials::read_prime_cli_config_document(
                 &pa_core::auth::default_prime_cli_config_path(),
             );
+            let bots_key = injects
+                .then(|| super::credentials::scoped_bots_prime_key(&mut auth))
+                .transpose()?
+                .flatten();
             Ok(OwnerPrime {
-                key,
+                bots_key,
                 team,
                 cli_config,
             })
@@ -3873,14 +3882,10 @@ impl BotManager {
             let _ = write_spawns_marker(&self.agent_dir, &spawns);
         }
         super::harness_sync::remove_base(&self.agent_dir, bot_id);
+        super::harness_sync::remove_pending_queue(&self.agent_dir, bot_id);
         super::ledger::BotLedger::new(&self.agent_dir, bot_id).delete();
         self.delete_orphans(checkpoints).await
     }
-}
-
-/// One JSON file of this daemon's agent dir, when it parses.
-fn read_guest_json(agent_dir: &Path, name: &str) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(agent_dir.join(name)).ok()?).ok()
 }
 
 /// The bot ids that may spawn bots, durably recorded next to the registry:
@@ -3990,17 +3995,17 @@ impl SelfPauseSettings {
         super::credentials::base_url_host(&self.url)
     }
 
-    /// The pause endpoint of one bot: the only relay path the guest calls.
+    /// The pause endpoint of one bot: the only relay path the guest
+    /// calls. The bot id is a URL path segment, encoded as one: a
+    /// forged id never escapes the `/api/bots/` prefix.
     fn pause_endpoint(&self, bot_id: &str) -> Option<String> {
-        let base = self.url.trim_end_matches('/');
-        (!base.is_empty()).then(|| format!("{base}/api/bots/{bot_id}/pause"))
+        bot_endpoint(&self.url, bot_id).map(|endpoint| format!("{endpoint}/pause"))
     }
 
     /// The registration endpoint of one bot: where the daemon introduces
     /// its pause token.
     fn register_endpoint(&self, bot_id: &str) -> Option<String> {
-        let base = self.url.trim_end_matches('/');
-        (!base.is_empty()).then(|| format!("{base}/api/bots/{bot_id}"))
+        bot_endpoint(&self.url, bot_id)
     }
 
     /// The delete endpoint of one bot: where the daemon drops its relay
@@ -4021,9 +4026,11 @@ fn pause_secret_name(bot_id: &str) -> String {
 
 /// The owner's Prime credential pieces a bot's guest carries.
 struct OwnerPrime {
-    /// The sandbox API key: provisioned as a platform secret and injected
-    /// by the sandbox API header rule, never written inside a sandbox.
-    key: String,
+    /// The scoped prime-bots API key: provisioned as a platform
+    /// secret and injected by the sandbox API header rule, never
+    /// written inside a sandbox. `None` when the owner holds no
+    /// dedicated bots key.
+    bots_key: Option<String>,
     /// The team the key bills to.
     team: Option<pa_core::auth::PrimeTeamCredential>,
     /// The prime CLI's config document (`~/.prime/config.json`), whose
@@ -4110,7 +4117,7 @@ pub(super) fn check_exit(action: &str, output: &ExecOutput) -> Result<()> {
     bail!(
         "{action} failed (exit {}): {}",
         output.exit_code,
-        detail.trim()
+        super::scrub_controls(detail.trim())
     )
 }
 
@@ -4155,6 +4162,24 @@ fn label_value(labels: &[String], prefix: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The relay's per-bot endpoint `<base>/api/bots/<bot_id>`, with the bot id
+/// pushed as one encoded URL path segment: a forged id never escapes the
+/// `/api/bots/` prefix or rewrites the path. `None` when no relay URL is
+/// set or the URL cannot host path segments.
+fn bot_endpoint(base: &str, bot_id: &str) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let mut url = url::Url::parse(base).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .push("api")
+        .push("bots")
+        .push(bot_id);
+    Some(url.to_string())
+}
+
 fn sort_newest_first(sandboxes: &mut [BotSandbox]) {
     sandboxes.sort_by(|a, b| b.created_at.cmp(&a.created_at));
 }
@@ -4167,17 +4192,54 @@ fn checkpoint_millis(checkpoint: &BotCheckpoint) -> u64 {
     parse_iso_millis(&checkpoint.created_at).unwrap_or(0)
 }
 
+/// The most bytes a merged child row's string field may carry: the guest
+/// writes them, so a hostile or torn row cannot stuff the registry with
+/// megabyte strings.
+const MAX_CHILD_FIELD_BYTES: usize = 256;
+
+/// A guest row's string field, bounded: `None` past
+/// [`MAX_CHILD_FIELD_BYTES`], so an oversized field drops the row instead
+/// of bloating the registry.
+fn bounded_text(row: &Value, key: &str) -> Option<String> {
+    let text = row.get(key).and_then(Value::as_str)?;
+    (text.len() <= MAX_CHILD_FIELD_BYTES).then(|| text.to_string())
+}
+
 /// One `list_bots` row of a bot's daemon, as this daemon's record for the
 /// child: the row's facts over an existing record's, the fields the row
-/// does not carry kept from it. `None` for a row without identity, or one
-/// whose bot never provisioned (no sandbox and no checkpoint).
+/// does not carry kept from it. `None` for a row without identity, an id
+/// this daemon could never safely name a file or URL by, an oversized
+/// field, or one whose bot never provisioned (no sandbox and no
+/// checkpoint). The owner is the parent bot's recorded owner, never the
+/// row's claim: a mirrored row belongs to the same owner as its parent.
 fn child_record(
     row: &Value,
     parent_bot_id: &str,
+    owner_session_id: &str,
     existing: Option<BotRecord>,
 ) -> Option<BotRecord> {
-    let text = |key: &str| row.get(key).and_then(Value::as_str);
-    let bot_id = text("botId")?;
+    let bot_id = bounded_text(row, "botId")?;
+    if !super::is_valid_bot_id(&bot_id) {
+        return None;
+    }
+    // Every string field the row carries is bounded: an oversized one
+    // drops the whole row instead of bloating the registry.
+    for key in [
+        "name",
+        "sandboxId",
+        "checkpointId",
+        "version",
+        "model",
+        "guestSessionId",
+    ] {
+        if row
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.len() > MAX_CHILD_FIELD_BYTES)
+        {
+            return None;
+        }
+    }
     if row.get("sandboxId").and_then(Value::as_str).is_none()
         && row.get("checkpointId").and_then(Value::as_str).is_none()
     {
@@ -4191,20 +4253,20 @@ fn child_record(
     let status_since = field("statusSince").as_i64()?;
     let running_ms = field("closedRunningMs").as_i64()?;
     Some(BotRecord {
-        bot_id: bot_id.to_string(),
-        name: text("name").unwrap_or_default().to_string(),
-        owner_session_id: text("ownerSessionId").unwrap_or_default().to_string(),
+        bot_id,
+        name: bounded_text(row, "name").unwrap_or_default(),
+        owner_session_id: owner_session_id.to_string(),
         owner_active_session_id: None,
-        sandbox_id: text("sandboxId").map(str::to_string),
+        sandbox_id: bounded_text(row, "sandboxId"),
         status,
-        checkpoint_id: text("checkpointId").map(str::to_string),
+        checkpoint_id: bounded_text(row, "checkpointId"),
         older_checkpoint_ids: existing.older_checkpoint_ids,
-        version: text("version").unwrap_or_default().to_string(),
-        model: text("model").map(str::to_string),
+        version: bounded_text(row, "version").unwrap_or_default(),
+        model: bounded_text(row, "model"),
         thinking: existing.thinking,
         created_at: field("createdAt").as_i64().unwrap_or_default(),
         last_turn_at: field("lastTurnAt").as_i64(),
-        guest_session_id: text("guestSessionId").unwrap_or_default().to_string(),
+        guest_session_id: bounded_text(row, "guestSessionId").unwrap_or_default(),
         guest_session_file: existing.guest_session_file,
         generation: existing.generation,
         github: row.get("github").and_then(Value::as_bool).unwrap_or(false),
@@ -4216,6 +4278,7 @@ fn child_record(
         pause_rule_host: existing.pause_rule_host,
         bots: false,
         parent_bot_id: Some(parent_bot_id.to_string()),
+        brokered: false,
         pause_at: field("pauseAt").as_i64(),
         // The child's own follower verdict, as its daemon reported it.
         pause_held: row.get("pauseHeld").and_then(Value::as_bool) == Some(true),
@@ -4238,10 +4301,14 @@ fn child_record(
     })
 }
 
-/// A registry record rebuilt from a live sandbox's labels.
-fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
+/// A registry record rebuilt from a live sandbox's labels. `None` for an
+/// id this daemon could never safely name a file or URL by.
+fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> Option<BotRecord> {
+    if !super::is_valid_bot_id(bot_id) {
+        return None;
+    }
     let now = now_ms();
-    BotRecord {
+    Some(BotRecord {
         bot_id: bot_id.to_string(),
         name: sandbox.name.clone(),
         owner_session_id: label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"))
@@ -4281,6 +4348,7 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         // fresh rules once, then the marker holds again.
         prime_rule: false,
         parent_bot_id: label_value(&sandbox.labels, &format!("{BOT_LABEL}-parent:")),
+        brokered: false,
         pause_at: None,
         pause_held: false,
         status_since: Some(now),
@@ -4290,7 +4358,7 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
         memory_gb: label_value(&sandbox.labels, super::MEMORY_LABEL_PREFIX)
             .and_then(|memory_gb| memory_gb.parse().ok()),
         pending_guest: None,
-    }
+    })
 }
 
 /// Whether `owner` names a session this agent dir can prove: the nested
@@ -4301,13 +4369,9 @@ fn rebuilt_record(bot_id: &str, sandbox: &BotSandbox) -> BotRecord {
 /// registry never had.
 async fn owned_session(
     owner: &str,
-    nested: Option<&super::nested::NestedContext>,
     agent_dir: &Path,
     owned_sessions: &mut Option<BTreeSet<String>>,
 ) -> Result<bool> {
-    if nested.is_some_and(|context| context.owner_session_id == owner) {
-        return Ok(true);
-    }
     if owned_sessions.is_none() {
         let agent_dir = agent_dir.to_path_buf();
         let sessions = tokio::task::spawn_blocking(move || agent_dir_sessions(&agent_dir))

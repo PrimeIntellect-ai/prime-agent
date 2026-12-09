@@ -399,6 +399,64 @@ fn mcp_injection(
     })
 }
 
+/// The platform secrets `provider`'s stored credential gave bots: the
+/// login's injection names (an MCP login's legacy name included), or the
+/// API key's single name. Empty when the credential type never reaches
+/// bots.
+fn revoked_secret_names(
+    provider: &str,
+    owner: &str,
+    credential: &AuthCredential,
+) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = injection(provider, owner, credential)
+        .map(|injected| {
+            injected
+                .secrets
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if matches!(credential, AuthCredential::ApiKey { .. }) {
+        names.insert(super::credentials::api_key_secret_name(provider, owner));
+    }
+    names
+}
+
+/// Delete the platform secrets `provider`'s stored credential gave bots,
+/// so a logged-out or removed login, static token, or API key stops
+/// reaching them (the header rules inject nothing once the secret is
+/// gone). The credential is the one the logout is about to remove; the
+/// caller reads it before its own removal. Returns the deleted count.
+///
+/// # Errors
+///
+/// Returns an error when the platform secret list or a delete fails.
+pub async fn revoke_login_secrets<T: pa_sandbox::SandboxTransport>(
+    client: &pa_sandbox::PrimeSandboxClient<T>,
+    provider: &str,
+    owner: &str,
+    credential: Option<&AuthCredential>,
+) -> anyhow::Result<usize> {
+    let Some(credential) = credential else {
+        return Ok(0);
+    };
+    let names = revoked_secret_names(provider, owner, credential);
+    if names.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    for secret in client.list_secrets().await? {
+        if names.contains(&secret.name) {
+            client.delete_secret(&secret.id).await?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 /// One read of a login.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Login {
@@ -2151,5 +2209,151 @@ mod tests {
             restarted.login_refresher_running(),
             "reconcile_on_boot must restart the periodic login refresher"
         );
+    }
+
+    /// A scripted HTTP platform for the secret-revocation tests: answers
+    /// from a queue (the last repeats) and records every request.
+    #[derive(Default)]
+    struct SecretPlatform {
+        answers: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+        requests: std::sync::Mutex<Vec<pa_sandbox::transport::TransportRequest>>,
+    }
+
+    impl pa_sandbox::transport::SandboxTransport for &SecretPlatform {
+        fn execute(
+            &self,
+            request: pa_sandbox::transport::TransportRequest,
+        ) -> impl std::future::Future<
+            Output = Result<pa_sandbox::transport::TransportResponse, pa_sandbox::SandboxError>,
+        > + Send {
+            self.requests.lock().unwrap().push(request);
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .front()
+                .cloned()
+                .unwrap_or_default();
+            std::future::ready(Ok(pa_sandbox::transport::TransportResponse {
+                status: 200,
+                body: answer.to_string().into_bytes(),
+            }))
+        }
+
+        fn execute_streaming(
+            &self,
+            _request: pa_sandbox::transport::TransportRequest,
+        ) -> impl std::future::Future<
+            Output = Result<pa_sandbox::transport::StreamedResponse, pa_sandbox::SandboxError>,
+        > + Send {
+            std::future::ready(Ok(pa_sandbox::transport::StreamedResponse {
+                status: 500,
+                headers: Vec::new(),
+                body: pa_sandbox::transport::ResponseChunks::Reqwest(
+                    http::Response::new(Vec::<u8>::new()).into(),
+                ),
+            }))
+        }
+    }
+
+    fn secret_client(platform: &SecretPlatform) -> pa_sandbox::PrimeSandboxClient<&SecretPlatform> {
+        pa_sandbox::PrimeSandboxClient::with_transport(
+            platform,
+            "prime-key",
+            pa_sandbox::ClientOptions {
+                base_url: "https://api.test".to_string(),
+                team_id: None,
+                request_timeout: None,
+                allow_insecure_localhost: false,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A logged-out login's platform secrets are deleted: the plain
+    /// login's stable name, the MCP login's endpoint-qualified and legacy
+    /// names, and an API key's single name all go; a teammate's or another
+    /// provider's secret stays.
+    #[tokio::test]
+    async fn a_removed_logins_platform_secrets_are_deleted() {
+        let platform = SecretPlatform::default();
+        let listed = json!({ "data": [
+            { "id": "id-1", "name": secret_name("anthropic", "OWNER") },
+            { "id": "id-2", "name": mcp_secret_name("mcp:linear", "https://mcp.linear.app/mcp", "OWNER") },
+            { "id": "id-3", "name": legacy_mcp_secret_name("mcp:linear", "OWNER") },
+            { "id": "id-4", "name": super::super::credentials::api_key_secret_name("openai", "OWNER") },
+            { "id": "id-5", "name": secret_name("anthropic", "TEAMMATE") },
+        ] });
+        *platform.answers.lock().unwrap() = std::collections::VecDeque::from([listed]);
+        let client = secret_client(&platform);
+
+        // A subscription login.
+        let login = AuthCredential::Oauth {
+            access: "at".to_string(),
+            refresh: None,
+            expires: i64::MAX,
+            account_id: None,
+            endpoint: None,
+            token_endpoint: None,
+            client_id: None,
+            resource: None,
+            issuer: None,
+            audience_mode: None,
+            enterprise_url: None,
+        };
+        let deleted = revoke_login_secrets(&client, "anthropic", "OWNER", Some(&login))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        // An MCP login: both its names go.
+        let mut mcp = login.clone();
+        if let AuthCredential::Oauth {
+            endpoint: mcp_endpoint,
+            ..
+        } = &mut mcp
+        {
+            *mcp_endpoint = Some("https://mcp.linear.app/mcp".to_string());
+        }
+        let deleted = revoke_login_secrets(&client, "mcp:linear", "OWNER", Some(&mcp))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+
+        // An API key.
+        let key = AuthCredential::ApiKey {
+            key: "sk".to_string(),
+            prime_team: None,
+        };
+        let deleted = revoke_login_secrets(&client, "openai", "OWNER", Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        // Every delete named exactly the revoked secret's id, never the
+        // teammate's.
+        let delete_urls: Vec<String> = platform
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            delete_urls,
+            [
+                "https://api.test/api/v1/secrets/id-1",
+                "https://api.test/api/v1/secrets/id-2",
+                "https://api.test/api/v1/secrets/id-3",
+                "https://api.test/api/v1/secrets/id-4",
+            ]
+        );
+
+        // A credential that never reached bots deletes nothing.
+        let none = revoke_login_secrets(&client, "anthropic", "OWNER", None)
+            .await
+            .unwrap();
+        assert_eq!(none, 0);
     }
 }
