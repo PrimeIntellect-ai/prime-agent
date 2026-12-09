@@ -817,9 +817,27 @@ impl Worker {
             .map_or(0, |provisioner| provisioner.pending_detached_completions())
     }
 
+    /// Whether the headless barrier still holds for backgrounded kernel
+    /// cells: a live detached cell whose terminal notice is not yet
+    /// admitted, a cell completion still queued for delivery, or a turn
+    /// that started behind one (`-p` print parity, `has_background_cells`).
+    /// A lingering background `bash()` handle never holds. An abort that
+    /// suspended queued input, and a shutdown, release the hold instead of
+    /// wedging on a notice the stopped session will not deliver.
+    fn headless_background_hold(&self) -> bool {
+        let pending = self.pending_detached_completions();
+        let core = self.core.lock().unwrap();
+        !core.abort_requested
+            && !core.shutdown_requested
+            && (core.busy || pending > 0 || queued_cell_completion_deliveries(&core) > 0)
+    }
+
     /// `wait_for_headless_completion` (TS daemon command): settle the
-    /// headless run first (same idle wait as `wait_for_idle`), then answer
-    /// the autonomous-run accounting snapshot (`DaemonAutonomousStatus`).
+    /// headless run first (same idle wait as `wait_for_idle`, plus the
+    /// auto-backgrounded-cell hold — the barrier answers only after the
+    /// last detached cell settled and the continuation turn its terminal
+    /// notice wakes ran), then answer the autonomous-run accounting
+    /// snapshot (`DaemonAutonomousStatus`).
     pub(crate) async fn handle_wait_for_headless_completion(
         &self,
         payload: &Value,
@@ -827,7 +845,20 @@ impl Worker {
         if let Err(response) = self.require_created("wait_for_headless_completion") {
             return response;
         }
-        self.wait_until_quiescent(payload).await;
+        loop {
+            self.wait_until_quiescent(payload).await;
+            // The permit registers before the hold read: a cell that
+            // settles between the read and the park still wakes this
+            // waiter (the runner fires the idle notify at the park
+            // boundary behind the notice's continuation turn).
+            let idle = self.idle_notify.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if !self.headless_background_hold() {
+                break;
+            }
+            idle.await;
+        }
         // The idle wait finished, so no turn holds the accounting state;
         // the snapshot read cannot interleave with a running turn.
         let status = self
@@ -869,4 +900,142 @@ pub(super) fn active_lifecycle(runtime_kind: &str, messageless: bool, busy: bool
 /// arrival that covers one).
 fn queued_completion_deliveries(core: &SessionCore) -> usize {
     queued_bash_completion_notices(core) + queued_cell_completion_deliveries(core)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::WorkerConfig;
+
+    /// The session events streamed since `mark` (wire order).
+    fn session_events_since(
+        subscription: &mut tokio::sync::broadcast::Receiver<
+            std::sync::Arc<crate::worker::OutboundFrame>,
+        >,
+    ) -> Vec<Value> {
+        let mut events = Vec::new();
+        while let Ok(frame) = subscription.try_recv() {
+            if frame.outbound_type == "session_event" {
+                if let Ok(outbound) = serde_json::from_slice::<Value>(&frame.payload) {
+                    events.push(outbound["event"].clone());
+                }
+            }
+        }
+        events
+    }
+
+    /// T-0342: the headless barrier holds for an auto-backgrounded Python
+    /// cell — `wait_for_headless_completion` answers only after the
+    /// detached cell settled AND the continuation turn its terminal notice
+    /// woke ran (the `-p` print parity, `has_background_cells`), never
+    /// `end_turn`-early while the cell still runs.
+    #[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
+    #[tokio::test]
+    async fn wait_for_headless_completion_holds_for_an_auto_backgrounded_cell() {
+        let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir =
+            std::env::temp_dir().join(format!("pa-worker-cell-hold-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("agent")).unwrap();
+        // A short cell wait budget so the sleeping cell auto-backgrounds
+        // instead of holding the turn.
+        std::fs::write(
+            dir.join("agent").join("settings.json"),
+            json!({ "pythonCellTimeoutMs": 300 }).to_string(),
+        )
+        .unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "cell-hold-session".to_string(),
+            agent_dir: dir.join("agent"),
+            recovery_journal_path: dir.join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({
+                "engine": "faux",
+                "responses": [
+                    { "content": [
+                        { "type": "toolCall", "name": "python_repl", "id": "toolu_cell01",
+                          "arguments": { "code":
+                            "import time\ntime.sleep(3)\nprint('CELL_DONE')" } },
+                    ] },
+                    { "text": "cell parked, ending the turn" },
+                    { "text": "notice seen" },
+                ],
+            })),
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "noSession": true, "cwd": "/tmp", "name": "cell-hold" }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let mut subscription = worker.events.subscribe();
+        let start = worker
+            .dispatch(
+                "prompt_and_wait",
+                &json!({
+                    "activeSessionId": "cell-hold-session",
+                    "message": "start the cell",
+                }),
+            )
+            .await;
+        assert!(start.success, "the cell turn failed: {start:?}");
+        // A gate run without the kernel environment fails the cell instead
+        // of detaching it: fail with the diagnosis instead of a misleading
+        // hold mismatch.
+        let events = session_events_since(&mut subscription);
+        if let Some(failure) = events.iter().find(|event| {
+            event.get("type").and_then(Value::as_str) == Some("message_end")
+                && event["message"]["role"] == "toolResult"
+                && event["message"]["isError"] == json!(true)
+        }) {
+            panic!(
+                "the cell failed — this test needs the kernel environment \
+                 (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
+            );
+        }
+        // The barrier: it must hold for the detached cell (3s sleep,
+        // detached at 300ms) and answer only after the cell's terminal
+        // notice drove its continuation turn.
+        let started = std::time::Instant::now();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            worker.dispatch(
+                "wait_for_headless_completion",
+                &json!({ "activeSessionId": "cell-hold-session" }),
+            ),
+        )
+        .await
+        .expect("the headless barrier never settled (the cell hold wedged)");
+        assert!(waited.success, "the barrier failed: {waited:?}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the barrier answered before the detached cell settled ({:?})",
+            started.elapsed()
+        );
+        assert_eq!(
+            waited.data.as_ref().unwrap()["outstandingBackgroundJobs"],
+            0,
+            "the barrier answered with cell work still outstanding: {waited:?}"
+        );
+        // The cell's completion notice drove its continuation turn inside
+        // the barrier: the "notice seen" answer landed before the response.
+        let events = session_events_since(&mut subscription);
+        assert!(
+            events.iter().any(|event| {
+                event.get("type").and_then(Value::as_str) == Some("message_end")
+                    && event["message"]["role"] == "assistant"
+                    && event["message"]["content"]
+                        .to_string()
+                        .contains("notice seen")
+            }),
+            "the cell completion's continuation turn never drained inside the barrier: {events:?}"
+        );
+    }
 }
