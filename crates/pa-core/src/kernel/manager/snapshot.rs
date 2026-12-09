@@ -20,14 +20,15 @@ const OVER_CAP_SKIP_REASON: &str = "exceeds per-variable snapshot size cap";
 const STAT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Bound on the capture-side MAC commit (the pinned payload read plus the
-/// sidecar publish, lock wait included): a stalled artifacts filesystem must
-/// not wedge `capture_snapshot` — and through it the dispose flush — waiting
-/// on I/O the snapshot request's own timeout never covered. A timed-out
-/// commit leaves the capture un-memoized (the next snapshot retries the
-/// sidecar); the abandoned blocking task keeps holding the MAC lock, so any
-/// later capture's sidecar still lands after whatever it eventually writes —
-/// the lock order is the write order, and a timed-out commit can never
-/// overwrite a newer MAC.
+/// sidecar publish) and on each task's wait for the MAC lock: a stalled
+/// artifacts filesystem must not wedge `capture_snapshot` — and through it
+/// the dispose flush — waiting on I/O the snapshot request's own timeout
+/// never covered. A timed-out commit leaves the capture un-memoized and
+/// owed (the next settled cell retries the sidecar); a stalled holder keeps
+/// exactly one pool thread (every later waiter gives up within the bound
+/// instead of queueing behind it), and while a task holds the lock the
+/// lock order is the write order — a timed-out commit can never overwrite
+/// a newer MAC.
 const MAC_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Inner {
@@ -263,10 +264,7 @@ impl Inner {
                 // One lock across the pinned payload read and the sidecar write: a
                 // concurrent capture's replacement can never pair with this
                 // capture's older MAC.
-                let _guard = inner
-                    .snapshot_mac_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _guard = inner.acquire_snapshot_mac_lock()?;
                 let payload_stat = snapshot_mac::commit_snapshot_mac(
                     &key_path,
                     &session_id,
@@ -288,16 +286,21 @@ impl Inner {
             )),
             Ok(Ok(Err(error))) => {
                 self.append_diagnostic(&format!("state snapshot mac write failed: {error}"));
+                self.mark_snapshot_mac_owed();
                 None
             }
             Ok(Err(error)) => {
                 self.append_diagnostic(&format!("state snapshot mac write join failed: {error}"));
+                self.mark_snapshot_mac_owed();
                 None
             }
             Err(_elapsed) => {
-                // The blocking task keeps running (and keeps the MAC lock):
-                // see MAC_COMMIT_TIMEOUT for why that cannot reorder writes.
+                // The blocking task keeps running (bounded by its own lock
+                // wait; see MAC_COMMIT_TIMEOUT for why the lock order is
+                // the write order and a timed-out commit cannot overwrite
+                // a newer MAC).
                 self.append_diagnostic("state snapshot mac write timed out");
+                self.mark_snapshot_mac_owed();
                 None
             }
         }
@@ -390,6 +393,47 @@ impl Inner {
             failed: Vec::new(),
             load_error: Some(detail.to_string()),
             path,
+        }
+    }
+
+    /// A MAC commit that could not finish leaves the payload unsigned:
+    /// the capture stays owed so the next settled cell retries the capture
+    /// (and with it the sidecar) instead of abandoning it, exactly like a
+    /// failed capture request.
+    fn mark_snapshot_mac_owed(&self) {
+        self.snapshot_owed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Acquire the snapshot MAC lock with a bounded wait: a stalled commit
+    /// holding the lock must not queue one blocked pool thread per later
+    /// capture — every waiter gives up within the bound and its capture
+    /// fails fast (un-memoized and owed) instead of piling onto the pool.
+    fn acquire_snapshot_mac_lock(&self) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        self.acquire_snapshot_mac_lock_bounded(MAC_COMMIT_TIMEOUT)
+    }
+
+    fn acquire_snapshot_mac_lock_bounded(
+        &self,
+        bound: Duration,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.snapshot_mac_lock.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    return Ok(poisoned.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for the snapshot mac lock",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
         }
     }
 
@@ -961,6 +1005,36 @@ mod tests {
         drop(staged);
         assert!(!payload_path.exists(), "drop must remove the staged file");
         assert!(!dir.exists(), "drop must remove the staging directory");
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_mac_lock_wait_is_bounded() {
+        let manager = super::super::ReplKernelManager::new(
+            crate::kernel::shared::KernelManagerOptions::default(),
+        );
+        // A stalled holder keeps the lock: a later capture's wait must give
+        // up within the bound (TimedOut) instead of queueing a pool thread
+        // behind it forever.
+        let stalled = manager
+            .inner
+            .snapshot_mac_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started = Instant::now();
+        let error = manager
+            .inner
+            .acquire_snapshot_mac_lock_bounded(Duration::from_millis(50))
+            .expect_err("the bounded wait gives up");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "the wait respected the bound"
+        );
+        drop(stalled);
+        let _free = manager
+            .inner
+            .acquire_snapshot_mac_lock_bounded(Duration::from_millis(50))
+            .expect("a free lock acquires immediately");
     }
 
     #[test]
