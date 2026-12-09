@@ -1,1 +1,0 @@
-- Exposed `queuedInputSuspended` on the daemon's `sessionActions` (`get_state`, `get_connection_state`, and `session_action_update`) after abort or manual `/compact`, and the TUI shows a "send a message to resume" hint while queued input is suspended with messages waiting.

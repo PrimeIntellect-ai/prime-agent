@@ -3,7 +3,9 @@
 use serde_json::{json, Map, Value};
 
 use crate::models::{calculate_cost, CostOverrides};
-use crate::providers::openai_completions::{decode_reasoning_details, ResolvedCompat};
+use crate::providers::openai_completions::{
+    decode_reasoning_details, decode_tool_call_extra_content, ResolvedCompat,
+};
 use crate::providers::transform_messages::transform_messages_with_normalizer;
 use crate::types::{
     AssistantContent, Context, MessageExt, Model, ModelInput, StopReason, TextContent,
@@ -220,23 +222,34 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                         "tool_calls".into(),
                         json!(tool_calls
                             .iter()
-                            .map(|tool_call| json!({
-                                "id": tool_call.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tool_call.name,
-                                    "arguments": serde_json::Value::Object(tool_call.arguments.clone()).to_string(),
-                                },
-                            }))
+                            .map(|tool_call| {
+                                let mut serialized = json!({
+                                    "id": tool_call.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tool_call.name,
+                                        "arguments": serde_json::Value::Object(tool_call.arguments.clone()).to_string(),
+                                    },
+                                });
+                                if let Some(extra_content) = decode_tool_call_extra_content(
+                                    tool_call.thought_signature.as_deref(),
+                                ) {
+                                    if let Some(obj) = serialized.as_object_mut() {
+                                        obj.insert("extra_content".into(), extra_content);
+                                    }
+                                }
+                                serialized
+                            })
                             .collect::<Vec<_>>()),
                     );
                     let reasoning_details: Vec<Value> = tool_calls
                         .iter()
                         .filter_map(|tool_call| {
-                            tool_call
-                                .thought_signature
-                                .as_ref()
-                                .and_then(|signature| serde_json::from_str(signature).ok())
+                            let signature = tool_call.thought_signature.as_deref()?;
+                            if decode_tool_call_extra_content(Some(signature)).is_some() {
+                                return None;
+                            }
+                            serde_json::from_str(signature).ok()
                         })
                         .collect();
                     if !reasoning_details.is_empty() && replay_reasoning_details.is_empty() {

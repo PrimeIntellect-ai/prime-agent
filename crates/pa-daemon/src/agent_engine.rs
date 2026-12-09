@@ -255,8 +255,8 @@ pub struct AgentSessionEngine {
     link: Arc<crate::supervisor_link::SupervisorLink>,
     /// Supervisor-backed RLM children; `None` for standalone workers.
     pub(crate) children: Option<Arc<SupervisorChildSessions>>,
-    /// The in-flight refinement children, keyed by the child's active
-    /// session id for the settle's terminal hook.
+    /// The in-flight refinement children, keyed by the child's stable
+    /// `rlm_child_id` for the settle's terminal hook.
     pub(crate) refine_flights: std::sync::Mutex<
         std::collections::HashMap<String, crate::refine_children::RefineChildFlight>,
     >,

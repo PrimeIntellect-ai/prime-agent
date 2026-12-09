@@ -1144,7 +1144,11 @@ impl SessionEngine {
     /// Whether the session's kernel has live backgrounded Python cells:
     /// detached cells whose terminal outcome is not yet admitted (the
     /// provisioner-level count, so a replacement manager cannot hide an
-    /// older pending notice).
+    /// older pending notice). Unlike [`Self::has_background_bash`],
+    /// lingering background `bash()` handles do not count — the
+    /// daemonless print drive must not stay open for a detached process
+    /// the model left behind when it finished, while a cell that is
+    /// still running keeps holding it.
     #[must_use]
     pub fn has_background_cells(&self) -> bool {
         self.kernel_provisioner_weak()

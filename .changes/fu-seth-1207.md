@@ -1,0 +1,1 @@
+- `queuedInputSuspended` is now published only on the daemon's `sessionActions` (`get_state`, `get_connection_state`, and `session_action_update`), and the TUI resume hint now reads "send a message to resume" and shows only while queued messages are waiting.
