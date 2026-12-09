@@ -169,47 +169,25 @@ pub(crate) fn authenticate_snapshot_if_present(
     session_id: &str,
     payload_path: &Path,
 ) -> io::Result<Option<Vec<u8>>> {
-    let payload_stat = match std::fs::symlink_metadata(payload_path) {
-        Ok(stat) => stat,
+    let payload = match read_regular_file_capped(payload_path, MAX_PAYLOAD_BYTES, "payload") {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if payload_stat.is_symlink() {
-        return Err(io::Error::other("payload path is a symlink"));
-    }
-    if !payload_stat.is_file() {
-        return Err(io::Error::other("payload is not a regular file"));
-    }
-    if payload_stat.len() > MAX_PAYLOAD_BYTES {
-        return Err(io::Error::other("payload exceeds the snapshot size cap"));
-    }
     let Some(key_path) = key_path else {
         return Err(io::Error::other("no snapshot mac key location resolved"));
     };
     let sidecar = mac_sidecar_path(payload_path);
-    let sidecar_stat = std::fs::symlink_metadata(&sidecar)?;
-    if sidecar_stat.is_symlink() {
-        return Err(io::Error::other("mac sidecar path is a symlink"));
-    }
-    if !sidecar_stat.is_file() {
-        return Err(io::Error::other("mac sidecar is not a regular file"));
-    }
-    if sidecar_stat.len() > MAX_MAC_FILE_BYTES {
-        return Err(io::Error::other("mac sidecar exceeds its size ceiling"));
-    }
-    let recorded = std::fs::read_to_string(&sidecar)?;
-    let recorded = recorded.trim();
+    let sidecar_bytes = read_regular_file_capped(&sidecar, MAX_MAC_FILE_BYTES, "mac sidecar")?;
+    let recorded = std::str::from_utf8(&sidecar_bytes)
+        .map_err(|error| io::Error::other(format!("mac sidecar is not valid utf-8: {error}")))?
+        .trim();
     let digest = hex::decode(recorded)
         .map_err(|error| io::Error::other(format!("mac sidecar is not valid hex: {error}")))?;
     if digest.len() != SNAPSHOT_MAC_KEY_BYTES {
         return Err(io::Error::other("mac sidecar has the wrong length"));
     }
     let key = read_key(key_path)?;
-    let payload = match read_regular_file(payload_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
     framed_mac(&key, session_id, &payload)?
         .verify_slice(&digest)
         .map_err(|_| io::Error::other("mac mismatch"))?;
@@ -328,21 +306,62 @@ fn create_key(path: &Path) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
     }
 }
 
+#[cfg(unix)]
+fn map_nofollow_open_error(error: io::Error, label: &str) -> io::Error {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return io::Error::other(format!("{label} path is a symlink"));
+    }
+    error
+}
+
 /// Read a regular, non-symlink file in full, bounded by the snapshot cap.
 fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
-    let stat = std::fs::symlink_metadata(path)?;
-    if stat.is_symlink() {
-        return Err(io::Error::other("path is a symlink"));
+    read_regular_file_capped(path, MAX_PAYLOAD_BYTES, "payload")
+}
+
+/// Open a regular file directly without following symlinks on Unix, verify the
+/// opened fd's type and size, and read at most `max_bytes` from that fd.
+fn read_regular_file_capped(path: &Path, max_bytes: u64, label: &str) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let (file, meta) = {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other(format!("{label} path has no parent directory")))?;
+        let leaf = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| io::Error::other(format!("{label} path has no leaf name")))?;
+        let dir = private_fs::open_dir_no_follow(parent)
+            .map_err(|error| map_nofollow_open_error(error, label))?;
+        let file = private_fs::open_read_at(&dir, leaf)
+            .map_err(|error| map_nofollow_open_error(error, label))?;
+        let meta = file.metadata()?;
+        (file, meta)
+    };
+    #[cfg(not(unix))]
+    let (file, meta) = {
+        let stat = std::fs::symlink_metadata(path)?;
+        if stat.is_symlink() {
+            return Err(io::Error::other(format!("{label} path is a symlink")));
+        }
+        if !stat.is_file() {
+            return Err(io::Error::other(format!("{label} is not a regular file")));
+        }
+        let file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        (file, meta)
+    };
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other(format!("{label} is not a regular file")));
     }
-    if !stat.is_file() {
-        return Err(io::Error::other("not a regular file"));
+    if meta.len() > max_bytes {
+        return Err(io::Error::other(format!("{label} exceeds its size cap")));
     }
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(stat.len().min(MAX_PAYLOAD_BYTES) as usize);
-    file.take(MAX_PAYLOAD_BYTES.saturating_add(1))
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PAYLOAD_BYTES {
-        return Err(io::Error::other("file exceeds the snapshot size cap"));
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::other(format!("{label} exceeds its size cap")));
     }
     Ok(bytes)
 }
