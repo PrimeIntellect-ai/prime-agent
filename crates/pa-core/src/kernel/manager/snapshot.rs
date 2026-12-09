@@ -256,12 +256,14 @@ impl Inner {
         }
     }
 
-    /// The restore-side gate: `Some(detail)` refuses the load (fail closed)
-    /// before the kernel ever sees the bytes; `None` authenticates.
+    /// The restore-side gate: `Ok(bytes)` authenticates and returns the exact
+    /// verified payload bytes (the caller stages them for the kernel to
+    /// read); `Err(detail)` refuses the load (fail closed) before the kernel
+    /// ever sees the bytes.
     async fn authenticate_snapshot_payload(
         self: &Arc<Self>,
         cfg: &crate::kernel::shared::KernelSnapshotConfig,
-    ) -> Option<String> {
+    ) -> Result<Vec<u8>, String> {
         // No resolvable key location is itself a refusal: verification that
         // cannot run must never read as verification that passed.
         let Some(key_path) = self
@@ -270,7 +272,7 @@ impl Inner {
             .clone()
             .or_else(snapshot_mac::default_key_path)
         else {
-            return Some("no snapshot mac key location resolved".to_string());
+            return Err("no snapshot mac key location resolved".to_string());
         };
         let payload_path = cfg.path.clone();
         let session_id = self.options.session_id.clone().unwrap_or_default();
@@ -282,9 +284,27 @@ impl Inner {
         })
         .await;
         match verdict {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(error.to_string()),
-            Err(error) => Some(format!("mac verification join failed: {error}")),
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(format!("mac verification join failed: {error}")),
+        }
+    }
+
+    /// The shared fail-closed refusal for an unverifiable or unstageable
+    /// payload: record the diagnostic, never arm the post-restore snapshot
+    /// skip over refused bytes (the next capture is welcome to replace
+    /// them), and answer with the whole-load refusal.
+    fn refuse_restore(self: &Arc<Self>, detail: &str, path: std::path::PathBuf) -> RestoreResult {
+        self.append_diagnostic(&format!("state restore refused: {detail}"));
+        {
+            let mut g = lock(&self.guarded);
+            g.restored_manifest_stat = None;
+        }
+        RestoreResult {
+            restored: Vec::new(),
+            failed: Vec::new(),
+            load_error: Some(snapshot_mac::REFUSAL_REASON.to_string()),
+            path,
         }
     }
 
@@ -310,26 +330,42 @@ impl Inner {
         // so a payload that does not authenticate against this installation's
         // key (bound to this session and the exact bytes) never reaches it —
         // an untrusted session bundle opens a clean kernel instead.
+        //
+        // The verified bytes are staged into a private temporary copy and only
+        // that copy is handed to the kernel: re-opening the original payload
+        // path would leave a swap-or-remove window between authentication and
+        // the kernel's read, so the kernel never touches it.
+        let mut staged: Option<StagedSnapshot> = None;
         if cfg.path.exists() {
-            let verdict = self.authenticate_snapshot_payload(&cfg).await;
-            if let Some(detail) = verdict {
-                self.append_diagnostic(&format!("state restore refused: {detail}"));
-                {
-                    let mut g = lock(&self.guarded);
-                    // Never arm the post-restore snapshot skip over refused
-                    // bytes: the next capture is welcome to replace them.
-                    g.restored_manifest_stat = None;
+            let verified = match self.authenticate_snapshot_payload(&cfg).await {
+                Ok(bytes) => bytes,
+                Err(detail) => return Some(self.refuse_restore(&detail, cfg.path.clone())),
+            };
+            let staged_result =
+                tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)).await;
+            match staged_result {
+                Ok(Ok(staging)) => staged = Some(staging),
+                Ok(Err(error)) => {
+                    return Some(self.refuse_restore(
+                        &format!("snapshot staging failed: {error}"),
+                        cfg.path.clone(),
+                    ));
                 }
-                return Some(RestoreResult {
-                    restored: Vec::new(),
-                    failed: Vec::new(),
-                    load_error: Some(snapshot_mac::REFUSAL_REASON.to_string()),
-                    path: cfg.path.clone(),
-                });
+                Err(error) => {
+                    return Some(self.refuse_restore(
+                        &format!("snapshot staging join failed: {error}"),
+                        cfg.path.clone(),
+                    ));
+                }
             }
         }
+        // The staging guard (when present) drops when this function returns,
+        // removing the private copy after the kernel has finished with it.
+        let restore_path = staged
+            .as_ref()
+            .map_or_else(|| cfg.path.clone(), StagedSnapshot::payload_path);
         let request = Request::Restore {
-            path: cfg.path.to_string_lossy().to_string(),
+            path: restore_path.to_string_lossy().to_string(),
             max_bytes: cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES),
             max_variable_bytes: cfg
                 .max_variable_bytes
@@ -648,4 +684,128 @@ fn as_reason_array(fields: &Value, key: &str) -> Vec<SnapshotSkip> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A private staging copy of the authenticated snapshot bytes: the restore
+/// request points here, never back at the (swappable) original payload path.
+/// Dropping the guard removes the staged file and its directory, on success,
+/// error, or cancel alike.
+struct StagedSnapshot {
+    dir: std::path::PathBuf,
+}
+
+impl StagedSnapshot {
+    fn payload_path(&self) -> std::path::PathBuf {
+        self.dir.join("kernel-state.dill")
+    }
+}
+
+impl Drop for StagedSnapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stage the verified snapshot bytes into a fresh unguessable owner-only
+/// (`0700`) temporary directory holding one owner-only (`0600`, `O_EXCL`)
+/// file: the kernel unpickles exactly the bytes this process authenticated,
+/// so a swap or removal of the original payload path after authentication
+/// cannot reach it.
+fn stage_verified_snapshot(bytes: &[u8]) -> std::io::Result<StagedSnapshot> {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "prime-agent-kernel-restore-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let handle = crate::platform::private_fs::open_dir_no_follow(&dir)?;
+        let mut file =
+            crate::platform::private_fs::create_new_private_at(&handle, "kernel-state.dill")?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&dir)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("kernel-state.dill"))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    Ok(StagedSnapshot { dir })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::snapshot_mac;
+
+    fn committed_payload(
+        dir: &std::path::Path,
+        session_id: &str,
+        payload: &[u8],
+    ) -> std::path::PathBuf {
+        let payload_path = dir.join("kernel-state.dill");
+        std::fs::write(&payload_path, payload).expect("write payload");
+        let key_path = dir.join("mac.key");
+        snapshot_mac::write_snapshot_mac(&key_path, session_id, &payload_path).expect("write mac");
+        payload_path
+    }
+
+    #[test]
+    fn a_post_authentication_path_swap_cannot_change_the_restored_bytes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let key_path = dir.path().join("mac.key");
+        let payload_path = committed_payload(dir.path(), "session-a", b"authenticated bytes");
+        // Authentication reads and verifies the payload once...
+        let verified = snapshot_mac::authenticate_snapshot(&key_path, "session-a", &payload_path)
+            .expect("a locally captured snapshot passes verification");
+        // ...and the original path is then swapped and removed out from
+        // under the restore.
+        std::fs::write(&payload_path, b"attacker bytes").expect("swap payload");
+        std::fs::remove_file(&payload_path).expect("remove payload");
+        // Only the staged copy reaches the kernel, and it holds exactly the
+        // authenticated bytes.
+        let staged = stage_verified_snapshot(&verified).expect("stage verified bytes");
+        assert_eq!(
+            std::fs::read(staged.payload_path()).expect("read staged payload"),
+            b"authenticated bytes",
+            "the kernel must unpickle the authenticated bytes, not the swapped path's"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_staged_snapshot_is_owner_only_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let staged = stage_verified_snapshot(b"payload bytes").expect("stage");
+        let dir = staged.dir.clone();
+        let payload_path = staged.payload_path();
+        assert_eq!(
+            std::fs::metadata(&dir)
+                .expect("staged dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "the staging directory must be owner-only"
+        );
+        assert_eq!(
+            std::fs::metadata(&payload_path)
+                .expect("staged payload")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the staged payload must be owner-only"
+        );
+        drop(staged);
+        assert!(!payload_path.exists(), "drop must remove the staged file");
+        assert!(!dir.exists(), "drop must remove the staging directory");
+    }
 }
