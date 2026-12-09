@@ -759,6 +759,20 @@ impl Inner {
             }
             self.capture_snapshot(Some(SNAPSHOT_EXECUTION_TIMEOUT_MS), false)
                 .await;
+            // A capture (or its MAC commit) that stayed owed gets one final
+            // bounded sidecar attempt here: the flush is the last writer
+            // this session gets, and without it the latest snapshot could
+            // stay unsigned through the process exit — a cleared stall
+            // lands the sidecar, a live one exits bounded and fail closed.
+            if self
+                .snapshot_owed
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let cfg = self.options.snapshot.clone();
+                if let Some(cfg) = cfg {
+                    let _ = self.commit_snapshot_mac(&cfg).await;
+                }
+            }
         }
         .await;
         // Reset: a superseding start() can revive this kernel for new work.

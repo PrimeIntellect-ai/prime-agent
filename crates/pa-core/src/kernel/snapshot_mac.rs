@@ -175,6 +175,23 @@ fn write_snapshot_mac_pinned(
         return Ok(None);
     };
     let mac = compute_mac_hex(&key, session_id, &payload)?;
+    // The sidecar must never describe bytes the path no longer holds: a
+    // later capture can replace the payload while this (lock-holding)
+    // commit is stalled on its own I/O, and publishing the stale MAC
+    // would pair the new payload with a sidecar it can never verify. The
+    // path's identity is re-checked against the pinned descriptor's right
+    // before the publish, and a replacement refuses the sidecar instead.
+    let current = std::fs::metadata(payload_path)
+        .map(|meta| PinnedPayloadStat {
+            modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            len: meta.len(),
+        })
+        .map_err(payload_open_error)?;
+    if current.modified != stat.modified || current.len != stat.len {
+        return Err(io::Error::other(
+            "payload was replaced during the mac commit",
+        ));
+    }
     write_sidecar_atomically(payload_path, mac.as_str())?;
     Ok(Some(stat))
 }
@@ -507,6 +524,19 @@ fn is_partial_key_error(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
     )
+}
+
+/// The re-check stat's error mapper: Unix names a symlinked payload swap,
+/// other platforms surface the raw error.
+fn payload_open_error(error: io::Error) -> io::Error {
+    #[cfg(unix)]
+    {
+        map_nofollow_open_error(error, "payload")
+    }
+    #[cfg(not(unix))]
+    {
+        error
+    }
 }
 
 #[cfg(unix)]
