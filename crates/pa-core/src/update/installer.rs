@@ -981,6 +981,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_private_cwd_shields_python_from_the_shared_temp_directory() {
+        struct ProbeGuard(PathBuf);
+        impl Drop for ProbeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         // Plant the probe directly in the shared temp ROOT with a name no
         // real package uses: a file in a fresh subdirectory would prove
         // nothing, because python never looks there.
@@ -988,12 +995,15 @@ mod tests {
         let planted = std::env::temp_dir().join(format!("{module}.py"));
         std::fs::write(&planted, b"import sys; sys.exit(9)\n")
             .expect("plant the shadowing module in the shared temp root");
+        let _guard = ProbeGuard(planted);
         let cwd = UpdateCwd::create().expect("create the private cwd");
         let run = |current_dir: &Path| {
             std::process::Command::new("python3")
+                .arg("-B")
                 .arg("-c")
                 .arg(format!("import {module}"))
                 .env("PYTHONPATH", "")
+                .env("PYTHONDONTWRITEBYTECODE", "1")
                 .current_dir(current_dir)
                 .output()
                 .map(|output| output.status.code())
@@ -1015,7 +1025,6 @@ mod tests {
                 "python from the private cwd must not see the shared temp directory's modules"
             );
         }
-        let _ = std::fs::remove_file(&planted);
     }
 
     #[test]
