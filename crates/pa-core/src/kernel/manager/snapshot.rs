@@ -116,15 +116,22 @@ impl Inner {
                 {
                     None
                 } else {
-                    // A drop guard, not a trailing store: the capture
-                    // future can be dropped at ANY await, and a cancelled
-                    // probe must release the claim.
-                    let _probe = ProbeClaimGuard(&self.anchor_stat_probe);
+                    let payload_path = cfg.path.clone();
+                    // The claim transfers INTO the spawned task and releases
+                    // only when the stat actually exits: a timeout (or a
+                    // dropped capture future) cannot hand the probe to the
+                    // next capture while the stalled stat is still running,
+                    // so exactly one anchor-stat thread can ever sit on the
+                    // stalled filesystem. There is no await between the swap
+                    // and the spawn, so the claim cannot be orphaned between
+                    // them; if the task never runs, the claim simply stays
+                    // held and every later capture records unverified.
+                    let probe = AnchorProbeClaim(self.anchor_stat_probe.clone());
                     tokio::time::timeout(
                         MAC_COMMIT_TIMEOUT,
-                        tokio::task::spawn_blocking({
-                            let path = cfg.path.clone();
-                            move || snapshot_mac::payload_identity(&path)
+                        tokio::task::spawn_blocking(move || {
+                            let _claim = probe;
+                            snapshot_mac::payload_identity(&payload_path)
                         }),
                     )
                     .await
@@ -851,6 +858,19 @@ impl Drop for ProbeClaimGuard<'_> {
     }
 }
 
+/// Ownership of the anchor-stat probe claim: unlike [`ProbeClaimGuard`],
+/// this is handed INTO the spawned stat task, so the claim is released
+/// only when the filesystem call actually exits — a timeout or a dropped
+/// capture future cannot hand the probe to the next capture while a
+/// stalled stat is still running.
+struct AnchorProbeClaim(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AnchorProbeClaim {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Stat the committed payload + manifest pair, off the executor and SERIALIZED: a stalled artifacts
 /// filesystem must not wedge the capture path. A probe already in flight reads as `(None, None)`,
 /// which NEVER matches.
@@ -1211,6 +1231,28 @@ mod tests {
             lock(&manager.inner.guarded).captured_payload_identity,
             Some(None),
             "the newest capture's sequence may write the anchor"
+        );
+    }
+
+    #[test]
+    fn an_anchor_probe_claim_releases_only_when_dropped() {
+        let probe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(
+            probe
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                .eq(&false),
+            "a free probe is claimed"
+        );
+        {
+            let _claim = AnchorProbeClaim(probe.clone());
+            assert!(
+                probe.load(std::sync::atomic::Ordering::Acquire),
+                "the claim holds the probe while the stat runs"
+            );
+        }
+        assert!(
+            !probe.load(std::sync::atomic::Ordering::Acquire),
+            "dropping the claim (the stat exiting) releases the probe"
         );
     }
 
