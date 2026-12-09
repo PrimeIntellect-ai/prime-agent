@@ -441,7 +441,9 @@ impl Server {
                     crediting: false,
                     turn: Arc::default(),
                 });
-            state.tasks.admit(&task_id, client, message);
+            if let Err(error) = state.tasks.admit(&task_id, client, message) {
+                return Reply::Json(server_error(&id, "TASK_LIMIT_REACHED", &error.to_string()));
+            }
             let (first, frames) = state
                 .tasks
                 .subscribe(&task_id, config.history_length)
