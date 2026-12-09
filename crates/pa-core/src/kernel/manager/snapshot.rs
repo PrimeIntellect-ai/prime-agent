@@ -263,24 +263,20 @@ impl Inner {
     async fn authenticate_snapshot_payload(
         self: &Arc<Self>,
         cfg: &crate::kernel::shared::KernelSnapshotConfig,
-    ) -> Result<Vec<u8>, String> {
-        // No resolvable key location is itself a refusal: verification that
-        // cannot run must never read as verification that passed.
-        let Some(key_path) = self
+    ) -> Result<Option<Vec<u8>>, String> {
+        let key_path = self
             .options
             .snapshot_mac_key
             .clone()
-            .or_else(snapshot_mac::default_key_path)
-        else {
-            return Err("no snapshot mac key location resolved".to_string());
-        };
+            .or_else(snapshot_mac::default_key_path);
         let payload_path = cfg.path.clone();
         let session_id = self.options.session_id.clone().unwrap_or_default();
-        // Off the executor: a stalled artifacts filesystem must not wedge the
-        // async worker during startup or recovery (same discipline as the
-        // manifest stat probe).
         let verdict = tokio::task::spawn_blocking(move || {
-            snapshot_mac::authenticate_snapshot(&key_path, &session_id, &payload_path)
+            snapshot_mac::authenticate_snapshot_if_present(
+                key_path.as_deref(),
+                &session_id,
+                &payload_path,
+            )
         })
         .await;
         match verdict {
@@ -335,16 +331,30 @@ impl Inner {
         // that copy is handed to the kernel: re-opening the original payload
         // path would leave a swap-or-remove window between authentication and
         // the kernel's read, so the kernel never touches it.
-        let mut staged: Option<StagedSnapshot> = None;
-        if cfg.path.exists() {
-            let verified = match self.authenticate_snapshot_payload(&cfg).await {
-                Ok(bytes) => bytes,
-                Err(detail) => return Some(self.refuse_restore(&detail, cfg.path.clone())),
-            };
-            let staged_result =
-                tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)).await;
-            match staged_result {
-                Ok(Ok(staging)) => staged = Some(staging),
+        let Some(verified) = (match self.authenticate_snapshot_payload(&cfg).await {
+            Ok(maybe_bytes) => maybe_bytes,
+            Err(detail) => return Some(self.refuse_restore(&detail, cfg.path.clone())),
+        }) else {
+            self.append_diagnostic("state restore skipped: snapshot not found");
+            {
+                let mut g = lock(&self.guarded);
+                g.restore_failure = None;
+                if !protocol_repair {
+                    g.restore_boot_hold = Some(g.completed_executions);
+                }
+                g.pending_restore = false;
+                g.restore_incomplete = false;
+            }
+            return Some(RestoreResult {
+                restored: Vec::new(),
+                failed: Vec::new(),
+                load_error: None,
+                path: cfg.path,
+            });
+        };
+        let staged =
+            match tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)).await {
+                Ok(Ok(staging)) => staging,
                 Ok(Err(error)) => {
                     return Some(self.refuse_restore(
                         &format!("snapshot staging failed: {error}"),
@@ -357,13 +367,8 @@ impl Inner {
                         cfg.path.clone(),
                     ));
                 }
-            }
-        }
-        // The staging guard (when present) drops when this function returns,
-        // removing the private copy after the kernel has finished with it.
-        let restore_path = staged
-            .as_ref()
-            .map_or_else(|| cfg.path.clone(), StagedSnapshot::payload_path);
+            };
+        let restore_path = staged.payload_path();
         let request = Request::Restore {
             path: restore_path.to_string_lossy().to_string(),
             max_bytes: cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES),
