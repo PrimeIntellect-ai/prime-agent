@@ -981,18 +981,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_private_cwd_shields_python_from_the_shared_temp_directory() {
-        let planted = std::env::temp_dir().join(format!(
-            "prime-agent-update-hijack-shared-{}",
-            uuid::Uuid::now_v7().simple()
-        ));
-        std::fs::create_dir(&planted).expect("create the shared hijack dir");
-        std::fs::write(planted.join("json.py"), b"import sys; sys.exit(9)\n")
-            .expect("plant the shadowing module");
+        // Plant the probe directly in the shared temp ROOT with a name no
+        // real package uses: a file in a fresh subdirectory would prove
+        // nothing, because python never looks there.
+        let module = format!("pa_hijack_probe_{}", uuid::Uuid::now_v7().simple());
+        let planted = std::env::temp_dir().join(format!("{module}.py"));
+        std::fs::write(&planted, b"import sys; sys.exit(9)\n")
+            .expect("plant the shadowing module in the shared temp root");
         let cwd = UpdateCwd::create().expect("create the private cwd");
         let run = |current_dir: &Path| {
             std::process::Command::new("python3")
                 .arg("-c")
-                .arg("import json, sys; sys.exit(0 if json.__name__ == 'json' else 1)")
+                .arg(format!("import {module}"))
                 .env("PYTHONPATH", "")
                 .current_dir(current_dir)
                 .output()
@@ -1000,18 +1000,22 @@ mod tests {
                 .ok()
                 .flatten()
         };
-        if let Some(code) = run(cwd.path()) {
+        // Control: the probe IS importable when the cwd is the shared temp
+        // root itself (the pre-fix exposure).
+        if let Some(code) = run(std::env::temp_dir().as_path()) {
             assert_eq!(
-                code, 0,
+                code, 9,
+                "the control run from the shared temp root must execute the planted module"
+            );
+        }
+        // Shield: the same probe must not be importable from the private cwd.
+        if let Some(code) = run(cwd.path()) {
+            assert_ne!(
+                code, 9,
                 "python from the private cwd must not see the shared temp directory's modules"
             );
         }
-        // Control: without -I, the planted module wins when the cwd IS the
-        // shared directory (the pre-fix exposure).
-        if let Some(code) = run(&planted) {
-            assert_eq!(code, 9, "the control run executes the planted module");
-        }
-        let _ = std::fs::remove_dir_all(&planted);
+        let _ = std::fs::remove_file(&planted);
     }
 
     #[test]
