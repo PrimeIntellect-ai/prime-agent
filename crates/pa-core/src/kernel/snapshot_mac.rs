@@ -147,7 +147,9 @@ pub fn write_snapshot_mac(
 /// Verify a payload against its MAC sidecar, fail closed: a missing sidecar,
 /// a tampered payload, a wrong session id, a symlink, a non-regular file, an
 /// oversized payload, or an unreadable key all refuse the load. The MAC
-/// comparison itself is constant time (`Mac::verify_slice`).
+/// comparison itself is constant time (`Mac::verify_slice`). On success the
+/// exact verified bytes come back, so the caller can hand the kernel its own
+/// staged copy instead of re-opening the (swappable) payload path.
 ///
 /// # Errors
 ///
@@ -157,7 +159,7 @@ pub fn authenticate_snapshot(
     key_path: &Path,
     session_id: &str,
     payload_path: &Path,
-) -> io::Result<()> {
+) -> io::Result<Vec<u8>> {
     let payload_stat = std::fs::symlink_metadata(payload_path)?;
     if payload_stat.is_symlink() {
         return Err(io::Error::other("payload path is a symlink"));
@@ -190,7 +192,8 @@ pub fn authenticate_snapshot(
     let payload = read_regular_file(payload_path)?;
     framed_mac(&key, session_id, &payload)?
         .verify_slice(&digest)
-        .map_err(|_| io::Error::other("mac mismatch"))
+        .map_err(|_| io::Error::other("mac mismatch"))?;
+    Ok(payload)
 }
 
 /// Read exactly the key length from a regular, non-symlink file.
@@ -206,6 +209,7 @@ fn read_key(path: &Path) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
             .ok_or_else(|| io::Error::other("snapshot mac key path has no leaf name"))?;
         let dir = private_fs::open_dir_no_follow(parent)?;
         let mut file = private_fs::open_read_at(&dir, leaf)?;
+        verify_key_fd(&file)?;
         let mut key = [0u8; SNAPSHOT_MAC_KEY_BYTES];
         file.read_exact(&mut key)?;
         let mut trailing = [0u8; 1];
@@ -227,6 +231,37 @@ fn read_key(path: &Path) -> io::Result<[u8; SNAPSHOT_MAC_KEY_BYTES]> {
         file.read_exact(&mut key)?;
         Ok(key)
     }
+}
+
+/// Fail closed on a key fd that is not a regular 32-byte file owned by the
+/// current effective user with no group/other access. The checks run on the
+/// already-open descriptor (`fstat`), so a path swap after the open cannot
+/// smuggle a different file (or a FIFO/socket/device, which a plain read
+/// would happily drain) past them, and a chmod'd-away key is caught even
+/// though the open itself succeeded.
+#[cfg(unix)]
+fn verify_key_fd(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other("snapshot mac key is not a regular file"));
+    }
+    // SAFETY: geteuid only reads this process's effective uid.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(io::Error::other(
+            "snapshot mac key is owned by another user",
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "snapshot mac key is group- or world-accessible",
+        ));
+    }
+    if meta.len() != SNAPSHOT_MAC_KEY_BYTES as u64 {
+        return Err(io::Error::other("snapshot mac key has the wrong length"));
+    }
+    Ok(())
 }
 
 /// Create the key owner-only and atomically (`O_EXCL`, mode `0600`), then read
@@ -444,6 +479,40 @@ mod tests {
         let second = load_or_create_key(&key_path).expect("reload key");
         assert_eq!(first, second, "an existing key is never replaced");
         assert!(load_key(&key_path).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_readable_key_is_refused_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let key_path = dir.path().join("mac.key");
+        load_or_create_key(&key_path).expect("create key");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod key");
+        let error = load_key(&key_path).expect_err("a group-readable key must refuse");
+        assert!(error.to_string().contains("accessible"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_foreign_owned_or_wrong_length_key_is_refused_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let key_path = dir.path().join("mac.key");
+        std::fs::write(&key_path, [0u8; SNAPSHOT_MAC_KEY_BYTES + 1]).expect("long key");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod key");
+        let error = load_key(&key_path).expect_err("a wrong-length key must refuse");
+        assert!(error.to_string().contains("wrong length"), "{error}");
+
+        // Only root can hand the key to another user; a plain CI runner
+        // cannot exercise the ownership check, so it stays best-effort.
+        if std::os::unix::fs::chown(&key_path, Some(1), None).is_ok() {
+            std::fs::write(&key_path, [0u8; SNAPSHOT_MAC_KEY_BYTES]).expect("32-byte key");
+            let error = load_key(&key_path).expect_err("a foreign-owned key must refuse");
+            assert!(error.to_string().contains("another user"), "{error}");
+        }
     }
 
     #[test]
