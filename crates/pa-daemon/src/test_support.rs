@@ -24,13 +24,13 @@ pub(crate) static TELEMETRY_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::
 /// restores the previous directory on drop: every cwd-mutating test in this
 /// binary holds the same lock, so parallel tests can neither observe nor
 /// restore a foreign directory.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct CwdGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: std::path::PathBuf,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl CwdGuard {
     /// Capture the current directory under the shared cwd lock: no other
     /// cwd-mutating test can switch it between capture and restore.
@@ -47,7 +47,7 @@ impl CwdGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for CwdGuard {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir(&self.previous);
