@@ -646,6 +646,9 @@ impl UpdateCwd {
                 "prime-agent-update-cwd-{}",
                 uuid::Uuid::now_v7().simple()
             ));
+            // `mode` needs a mutable builder on unix; Windows has no mode
+            // bits and `create` takes the builder by shared reference.
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -654,7 +657,10 @@ impl UpdateCwd {
             }
             match builder.create(&candidate) {
                 Ok(()) => {
+                    #[cfg(unix)]
                     Self::verify_private(&candidate)?;
+                    #[cfg(not(unix))]
+                    Self::verify_private(&candidate);
                     return Ok(Self(candidate));
                 }
                 // An unguessable name colliding with an existing entry is
@@ -703,9 +709,7 @@ impl UpdateCwd {
     /// Windows arm of [`Self::verify_private`]: new directories inherit
     /// the creating user's ACL, and mode bits do not exist there.
     #[cfg(not(unix))]
-    fn verify_private(_dir: &Path) -> std::result::Result<(), UpdateFailure> {
-        Ok(())
-    }
+    fn verify_private(_dir: &Path) {}
 
     fn path(&self) -> &Path {
         &self.0
