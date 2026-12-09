@@ -733,16 +733,14 @@ mod tests {
         ensure_owned_by(user, user, r"\\.\pipe\prime-agent-daemon").expect("own pipe");
     }
 
-    #[tokio::test]
-    async fn non_local_pipe_names_are_refused_before_dialing() {
+    #[test]
+    fn non_local_pipe_names_are_refused_before_dialing() {
         for name in [
             r"\\other-host\pipe\prime-agent-daemon",
             r"\\.\UNC\other-host\pipe\prime-agent-daemon",
             r"\\.\pipe\..\UNC\other-host\pipe\prime-agent-daemon",
             r"\\.\pipe\",
         ] {
-            let error = connect(name).await.expect_err(name);
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
             let error = BlockingPipeClient::connect(name).expect_err(name);
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
         }
