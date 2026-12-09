@@ -300,7 +300,7 @@ impl PendingDetachedCompletions {
     }
 
     /// Acquire a residency hold for one detached cell until dropped.
-    pub fn acquire(self: &std::sync::Arc<Self>) -> DetachedCompletionHold {
+    pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> DetachedCompletionHold {
         self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DetachedCompletionHold {
             owner: std::sync::Arc::clone(self),
@@ -577,4 +577,30 @@ pub fn parse_sent_agent_message(payload: &Value) -> Option<KernelSentAgentMessag
                 .map(str::to_string),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hold's release wakes an enabled `notified()` waiter: the headless
+    /// barrier parks on that future while a detached cell is live, so the
+    /// release must wake it without any other signal (a drop after the
+    /// completion turn's final `idle_notify` fired).
+    #[tokio::test]
+    async fn a_hold_release_wakes_an_enabled_notified_waiter() {
+        let pending = std::sync::Arc::new(PendingDetachedCompletions::default());
+        let hold = pending.acquire();
+        assert_eq!(pending.count(), 1);
+        let notified = pending.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(hold);
+        assert_eq!(pending.count(), 0);
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(1), notified).await;
+        assert!(
+            woken.is_ok(),
+            "the hold release must wake the enabled notified waiter"
+        );
+    }
 }
