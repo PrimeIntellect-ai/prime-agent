@@ -171,14 +171,7 @@ pub fn is_orphan_process_identity_current(orphan: &ActiveOrphanProcess) -> bool 
 }
 
 fn should_reap(orphan: &ActiveOrphanProcess) -> bool {
-    match orphan.process_start_id {
-        // Fail safe: without a start identity the bare pid may have been
-        // recycled to an unrelated process (and `kill_process_group_or_pid`
-        // takes the whole `taskkill /T` tree on Windows), so the record is
-        // skipped and left to its owner's own cleanup instead of signaled.
-        None => false,
-        Some(_) => is_orphan_process_identity_current(orphan),
-    }
+    is_orphan_process_identity_current(orphan)
 }
 
 /// Kill a journaled orphan: its process group first (`bash()` children are

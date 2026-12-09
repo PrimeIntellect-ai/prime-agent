@@ -24,10 +24,10 @@ const OWNED_WORKER_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
 const MAX_CLIENT_LINE_BYTES: usize = 1024 * 1024;
 
 /// Read one newline-terminated command line into `line`, bounded: the
-/// buffer never grows past `MAX_CLIENT_LINE_BYTES` plus one reader chunk,
-/// so a newline-free stream cannot grow memory without limit. The caller
-/// treats a line longer than `MAX_CLIENT_LINE_BYTES` as a protocol
-/// violation and closes the connection.
+/// buffer stops at `MAX_CLIENT_LINE_BYTES + 1` bytes, so a newline-free
+/// stream cannot grow memory without limit. The caller treats a line
+/// longer than `MAX_CLIENT_LINE_BYTES` as a protocol violation and closes
+/// the connection.
 async fn read_client_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
@@ -43,6 +43,10 @@ async fn read_client_line<R: AsyncBufRead + Unpin>(
             Some(index) => (true, index + 1),
             None => (false, available.len()),
         };
+        let remaining = MAX_CLIENT_LINE_BYTES
+            .saturating_add(1)
+            .saturating_sub(line.len());
+        let used = used.min(remaining);
         line.extend_from_slice(&available[..used]);
         reader.consume(used);
         if newline || eof || line.len() > MAX_CLIENT_LINE_BYTES {
@@ -1351,7 +1355,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_newline_free_client_flood_is_capped_not_unbounded() {
-        let flood = vec![b'x'; MAX_CLIENT_LINE_BYTES + 4096];
+        let flood = vec![b'x'; MAX_CLIENT_LINE_BYTES + 64 * 1024];
         let mut reader = BufReader::new(&flood[..]);
         let mut line = Vec::new();
         let read = read_client_line(&mut reader, &mut line)
@@ -1362,8 +1366,8 @@ mod tests {
             "the capped read must report the over-limit line"
         );
         assert!(
-            line.len() <= MAX_CLIENT_LINE_BYTES + 4096,
-            "the read stopped at the cap plus one buffer chunk: {}",
+            line.len() <= MAX_CLIENT_LINE_BYTES + 1,
+            "the read must stop at MAX_CLIENT_LINE_BYTES + 1: {}",
             line.len()
         );
         assert!(!line.contains(&b'\n'));
