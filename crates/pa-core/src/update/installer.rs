@@ -256,6 +256,12 @@ pub async fn run_bundled_installer(
         })?;
     #[cfg(windows)]
     if caller_owns_payload(prefix) {
+        // One private directory serves the pre-flight and the handed-off
+        // child alike: both run the same script, and the directory lives
+        // until this function returns (on Windows a live child keeps its
+        // cwd unremovable, so the best-effort drop leaves it for the
+        // platform's temp sweep once the child exits).
+        let cwd = UpdateCwd::create()?;
         // THE HANDOFF (Windows rename rule): this process's image sits inside
         // <prefix>/share/prime-agent and Windows refuses to rename a directory
         // that contains a running image, so the script's publish step can only
@@ -283,7 +289,7 @@ pub async fn run_bundled_installer(
         // would die with — the caller exits with the real status, and
         // only the publication itself stays async (the platform-
         // inherent residue).
-        if let Err(error) = local_mode_preflight(&handle, prefix, args).await {
+        if let Err(error) = local_mode_preflight(&handle, prefix, args, cwd.path()).await {
             let _ = std::fs::remove_file(&script);
             return Err(error);
         }
@@ -299,7 +305,7 @@ pub async fn run_bundled_installer(
         let shell = trusted_shell().inspect_err(|_| {
             let _ = std::fs::remove_file(&script);
         })?;
-        let mut command = installer_child(&shell, prefix, None);
+        let mut command = installer_child(&shell, prefix, None, cwd.path());
         command
             .arg("-s")
             .arg("--")
@@ -406,9 +412,10 @@ async fn local_mode_preflight(
     script: &std::fs::File,
     prefix: &Path,
     args: &[&std::ffi::OsStr],
+    cwd: &Path,
 ) -> std::result::Result<(), UpdateFailure> {
     let shell = trusted_shell()?;
-    let mut command = installer_child(&shell, prefix, None);
+    let mut command = installer_child(&shell, prefix, None, cwd);
     command
         .arg("-s")
         .arg("--")
@@ -614,8 +621,107 @@ fn trusted_shell() -> std::result::Result<std::path::PathBuf, UpdateFailure> {
         })
 }
 
+/// The installer child's per-run private working directory.
+///
+/// The shared temp directory is writable by every local user, and a
+/// hostile `TMPDIR` can aim `std::env::temp_dir()` at a location another
+/// user controls; `-I` only drops the cwd from `sys.path` from Python
+/// 3.11 on, and the installer script falls back to a system `python3`.
+/// Installer children therefore run from a fresh directory this user
+/// alone can write (`0o700`, an unguessable name, created new), so a
+/// module planted where a shared temp directory would have put the cwd
+/// can never become the child's cwd. The directory is removed on drop,
+/// best effort: a detached Windows child keeps its own cwd alive (a live
+/// current directory cannot be removed there), and the platform's temp
+/// sweep collects that residue.
+struct UpdateCwd(PathBuf);
+
+impl UpdateCwd {
+    /// # Errors
+    /// Returns the failure when no private directory can be created.
+    fn create() -> std::result::Result<Self, UpdateFailure> {
+        let mut last: Option<std::io::Error> = None;
+        for _ in 0..8 {
+            let candidate = std::env::temp_dir().join(format!(
+                "prime-agent-update-cwd-{}",
+                uuid::Uuid::now_v7().simple()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    Self::verify_private(&candidate)?;
+                    return Ok(Self(candidate));
+                }
+                // An unguessable name colliding with an existing entry is
+                // astronomically unlikely; retry with a fresh one.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last = Some(error);
+                }
+                Err(error) => {
+                    return Err(Self::failure(&error));
+                }
+            }
+        }
+        Err(Self::failure(
+            &last.expect("at least one create_dir attempt ran"),
+        ))
+    }
+
+    fn failure(error: &std::io::Error) -> UpdateFailure {
+        UpdateFailure {
+            message: format!("could not create a private installer working directory: {error}"),
+        }
+    }
+
+    /// Defense in depth for a hostile `TMPDIR`: the directory this run
+    /// just created must be a real directory owned by the current user
+    /// with owner-only permissions before any child runs from it.
+    #[cfg(unix)]
+    fn verify_private(dir: &Path) -> std::result::Result<(), UpdateFailure> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(dir).map_err(|error| Self::failure(&error))?;
+        let mode = metadata.mode() & 0o777;
+        if !metadata.is_dir()
+            || metadata.uid() != crate::platform::process::current_user_id()
+            || mode != 0o700
+        {
+            return Err(UpdateFailure {
+                message: format!(
+                    "the private installer working directory {} is not an owner-only directory owned by this user",
+                    dir.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Windows arm of [`Self::verify_private`]: new directories inherit
+    /// the creating user's ACL, and mode bits do not exist there.
+    #[cfg(not(unix))]
+    fn verify_private(_dir: &Path) -> std::result::Result<(), UpdateFailure> {
+        Ok(())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for UpdateCwd {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Build the installer's child command: [`trusted_shell`]'s interpreter
-/// with the installer's env knobs (the caller completes it with the
+/// running from [`UpdateCwd`]'s private per-run directory (never the
+/// caller's cwd and never the shared temp directory), with the
+/// installer's env knobs (the caller completes it with the
 /// `-s --` form — the `curl|sh` one-liner's own — where the script rides
 /// the child's stdin from the handle [`write_script`] returned and
 /// `args` stay the child's positional parameters), so both wait modes
@@ -627,9 +733,10 @@ fn installer_child(
     shell: &Path,
     prefix: &Path,
     channel: Option<&'static str>,
+    cwd: &Path,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(shell);
-    command.current_dir(std::env::temp_dir());
+    command.current_dir(cwd);
     command.env(ENV_PREFIX, prefix);
     // The check knobs are the PRE-FLIGHT's alone: a user shell carrying
     // either would make the real run validate and exit without
@@ -672,7 +779,8 @@ async fn execute_script(
     let stdin = std::process::Stdio::from(script.try_clone().map_err(|error| UpdateFailure {
         message: format!("could not run the installer: {error}"),
     })?);
-    let mut command = installer_child(&shell, prefix, channel);
+    let cwd = UpdateCwd::create()?;
+    let mut command = installer_child(&shell, prefix, channel, cwd.path());
     command.arg("-s").arg("--").args(args).stdin(stdin);
     match output {
         InstallerOutput::Inherit => {
@@ -798,17 +906,108 @@ mod tests {
     }
 
     #[test]
-    fn the_installer_child_pins_a_safe_working_directory() {
-        let command = installer_child(Path::new("/bin/sh"), Path::new("/opt/prime-agent"), None);
-        let cwd = command
+    fn the_installer_child_pins_a_private_working_directory() {
+        let cwd = UpdateCwd::create().expect("create the private cwd");
+        let command = installer_child(
+            Path::new("/bin/sh"),
+            Path::new("/opt/prime-agent"),
+            None,
+            cwd.path(),
+        );
+        let pinned = command
             .as_std()
             .get_current_dir()
             .expect("the installer child pins a working directory");
         assert_eq!(
-            cwd,
-            std::env::temp_dir(),
-            "the pinned cwd is the neutral temp directory, never inherited from the caller"
+            pinned,
+            cwd.path(),
+            "the pinned cwd is the per-run private directory, never the caller's and never the shared temp directory"
         );
+    }
+
+    /// The private cwd is a fresh owner-only directory under the temp
+    /// directory, and dropping it removes it: nothing another local user
+    /// could plant there can become the installer child's cwd, and no
+    /// residue survives an awaited run.
+    #[cfg(unix)]
+    #[test]
+    fn the_private_cwd_is_fresh_owner_only_and_swept_on_drop() {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let cwd = UpdateCwd::create().expect("create the private cwd");
+            let path = cwd.path().to_path_buf();
+            assert!(
+                path.parent() == Some(std::env::temp_dir().as_path())
+                    || path.starts_with(std::env::temp_dir()),
+                "the private cwd lives under the temp directory: {}",
+                path.display()
+            );
+            assert!(
+                seen.insert(path.clone()),
+                "every run creates a fresh directory: {}",
+                path.display()
+            );
+            let metadata = std::fs::symlink_metadata(&path).expect("stat the private cwd");
+            assert!(metadata.is_dir(), "the private cwd is a real directory");
+            assert_eq!(
+                metadata.uid(),
+                crate::platform::process::current_user_id(),
+                "the private cwd is owned by the current user"
+            );
+            assert_eq!(
+                metadata.mode() & 0o777,
+                0o700,
+                "the private cwd is owner-only"
+            );
+            drop(cwd);
+            assert!(
+                !path.exists(),
+                "dropping the guard sweeps the private cwd: {}",
+                path.display()
+            );
+        }
+    }
+
+    /// A module planted in the SHARED temp directory cannot reach a
+    /// python running from the private cwd: the child's `sys.path` cwd
+    /// entry resolves inside the owner-only directory, not the shared
+    /// one the attacker can write.
+    #[cfg(unix)]
+    #[test]
+    fn the_private_cwd_shields_python_from_the_shared_temp_directory() {
+        let planted = std::env::temp_dir().join(format!(
+            "prime-agent-update-hijack-shared-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir(&planted).expect("create the shared hijack dir");
+        std::fs::write(planted.join("json.py"), b"import sys; sys.exit(9)\n")
+            .expect("plant the shadowing module");
+        let cwd = UpdateCwd::create().expect("create the private cwd");
+        let run = |current_dir: &Path| {
+            std::process::Command::new("python3")
+                .arg("-c")
+                .arg("import json, sys; sys.exit(0 if json.__name__ == 'json' else 1)")
+                .env("PYTHONPATH", "")
+                .current_dir(current_dir)
+                .output()
+                .map(|output| output.status.code())
+                .ok()
+                .flatten()
+        };
+        if let Some(code) = run(cwd.path()) {
+            assert_eq!(
+                code, 0,
+                "python from the private cwd must not see the shared temp directory's modules"
+            );
+        }
+        // Control: without -I, the planted module wins when the cwd IS the
+        // shared directory (the pre-fix exposure).
+        if let Some(code) = run(&planted) {
+            assert_eq!(code, 9, "the control run executes the planted module");
+        }
+        let _ = std::fs::remove_dir_all(&planted);
     }
 
     #[test]
