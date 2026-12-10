@@ -149,7 +149,9 @@ async fn dispatch_worker_board_mentions<C: AgentMessageController + 'static>(
             continue;
         }
         let named = mentions.iter().any(|mention| {
-            *mention == member.member_name() || member.aliases.iter().any(|a| a == mention)
+            *mention == member.id.as_str()
+                || *mention == member.member_name()
+                || member.aliases.iter().any(|a| a == mention)
         });
         if !named {
             continue;
@@ -498,5 +500,25 @@ mod tests {
             "must drop cleanly before tokio::spawn when all permits are occupied"
         );
         drop(permits);
+    }
+
+    #[tokio::test]
+    async fn a_mention_by_live_active_session_id_wakes_named_child_and_sibling() {
+        let (hook, controller) = hook_with(
+            vec![
+                member(AgentFamilyRelationship::Child, "child-live-1", "verifier-1"),
+                member(AgentFamilyRelationship::Sibling, "sib-live-2", "peer-2"),
+            ],
+            Some(json!({ "sessionName": "worker-a", "rlmDepth": 1 })),
+        );
+        hook(event("ping @child-live-1 and @sib-live-2")).await;
+        let sent = controller.sent.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "both live active_session_id mentions woke: {sent:?}"
+        );
+        assert_eq!(sent[0].0, "child-live-1");
+        assert_eq!(sent[1].0, "sib-live-2");
     }
 }
