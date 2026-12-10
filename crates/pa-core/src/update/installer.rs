@@ -991,8 +991,13 @@ mod tests {
     /// it exactly like any other replaceable parent.
     #[cfg(unix)]
     fn private_scratch_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+
         let home = pa_types::platform::home_dir().expect("the home directory resolves");
-        tempfile::TempDir::new_in(home).expect("a private scratch root under home")
+        let dir = tempfile::TempDir::new_in(home).expect("a private scratch root under home");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("tighten the scratch root");
+        dir
     }
 
     #[cfg(unix)]
@@ -1172,8 +1177,26 @@ mod tests {
             .join("missing-prefix")
             .join("prime")
             .join("agent");
-        let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
+        let result = installer_child_cwd(Some(&agent));
         let prime = dir.path().join("missing-prefix").join("prime");
+        if control_mode & 0o022 != 0 {
+            let refused = result.expect_err("a writable missing prefix is refused");
+            assert!(
+                refused.message.contains("group- or world-writable"),
+                "the refusal: {}",
+                refused.message
+            );
+            let prefix_mode = std::fs::symlink_metadata(dir.path().join("missing-prefix"))
+                .expect("stat the missing prefix")
+                .mode()
+                & 0o777;
+            assert_eq!(
+                prefix_mode, control_mode,
+                "the missing prefix was tightened: {prefix_mode:o} vs {control_mode:o}"
+            );
+            return;
+        }
+        let pinned = result.expect("resolve the installer cwd");
         // The product's own directories are owner-only...
         for path in [&prime, &pinned] {
             let mode = std::fs::symlink_metadata(path)
