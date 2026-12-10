@@ -370,6 +370,15 @@ impl AgentSessionEngine {
         *self.subagent_effort.read().expect("subagent effort lock")
     }
 
+    /// Whether this session runs as a refinement child: the fixed-prompt
+    /// lane that refuses spawns, so its identity must never resolve a
+    /// delegation-effort layer.
+    #[must_use]
+    pub fn refine_child(&self) -> bool {
+        self.refine_child
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The effective session thinking level: the create-config flag, then the
     /// settings default, then "medium" — clamped to what the model supports; an
     /// unresolvable model degrades to "off". Resolved once and cached.

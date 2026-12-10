@@ -361,6 +361,13 @@ impl Worker {
             .agent_engine
             .as_ref()
             .and_then(|engine| engine.subagent_effort());
+        // The refinement-child lane rides the rebind too: a replaced
+        // refinement session still refuses spawns, so its identity must
+        // keep skipping the settings-default effort fallback.
+        let refine_child = self
+            .agent_engine
+            .as_ref()
+            .is_some_and(|engine| engine.refine_child());
         match self
             .engine
             .configure_rlm_identity(crate::engine::RlmSessionIdentity {
@@ -375,7 +382,7 @@ impl Worker {
                 // A TS replacement runtime has no semantic spawn.
                 semantic_spawn: None,
                 factory_child: false,
-                refine_child: false,
+                refine_child,
                 factory_contract: None,
             }) {
             Ok(()) => self.reseed_rlm_children().await,
@@ -1547,6 +1554,65 @@ mod tests {
             engine.subagent_effort(),
             Some(pa_types::ai::SubagentEffort::Off),
             "the replacement rebind dropped the configured subagent effort"
+        );
+    }
+
+    /// T-0338: a refinement session stays effort-less across a whole-session
+    /// replacement — the rebind carries the refinement-child lane, so the
+    /// settings default (`defaultSubagentEffort`) cannot re-apply the
+    /// fan-out layer to a session that still refuses every spawn.
+    #[tokio::test]
+    async fn a_replaced_refinement_session_stays_without_the_effort_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        // The settings default the ordinary fallback would apply.
+        std::fs::write(
+            dir.path().join("agent").join("settings.json"),
+            serde_json::json!({ "defaultSubagentEffort": "high" }).to_string(),
+        )
+        .unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "refine-replace-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: None,
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({
+                    "noSession": true,
+                    "cwd": "/tmp",
+                    "name": "refine-replace",
+                    "runtimeMetadata": { "kind": "refine" },
+                }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let engine = worker.agent_engine.as_ref().expect("the engine");
+        assert_eq!(
+            engine.subagent_effort(),
+            None,
+            "the refinement child resolves no effort layer despite the settings default"
+        );
+
+        // The replacement rebind (the `/new`-class swap): the refinement
+        // lane must survive it.
+        worker.refresh_replaced_session_state().await;
+        assert_eq!(
+            engine.subagent_effort(),
+            None,
+            "the replacement rebind re-applied the settings default to a refinement session"
+        );
+        assert!(
+            engine.refine_child(),
+            "the replacement rebind dropped the refinement-child lane"
         );
     }
 }
