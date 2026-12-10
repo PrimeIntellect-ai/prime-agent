@@ -15,6 +15,18 @@ use super::types::{
 /// Terminal tasks kept readable through `GetTask`/`ListTasks`; older ones
 /// are dropped at the settle that pushes them out.
 const RETAINED_TERMINAL_TASKS: usize = 256;
+/// Global cap on simultaneously live (non-terminal) tasks: a task past the
+/// cap is refused at admission with a limit error, never queued silently.
+pub const MAX_LIVE_TASKS: usize = 512;
+/// Per-context cap on queued (admitted, not yet running) tasks: a client
+/// pumping sends onto one context cannot queue turns without bound.
+pub const MAX_QUEUED_TASKS_PER_CONTEXT: usize = 32;
+/// Global cap on bytes reserved for task requests (each admitted task's
+/// serialized user message): the reservation releases when the task
+/// settles, so a flood cannot pin unbounded memory — and settled work can
+/// never wedge the table against new requests. The same cap bounds the
+/// request payloads retained by the terminal window after a settle.
+pub const MAX_RETAINED_TASK_BYTES: usize = 64 * 1024 * 1024;
 /// Frames one subscriber may fall behind before its stream ends.
 const STREAM_CAPACITY: usize = 1024;
 const DEFAULT_PAGE_SIZE: u32 = 50;
@@ -33,6 +45,11 @@ struct TaskEntry {
     context: ContextKey,
     state: TaskState,
     user_message: Message,
+    /// The serialized user message's byte count: reserved against
+    /// [`MAX_RETAINED_TASK_BYTES`] while the task is live, then counted
+    /// against the terminal window's share of the same cap once it
+    /// settles.
+    request_bytes: usize,
     reply_message_id: String,
     /// The final reply: the turn's assistant messages, blank-line joined.
     reply: String,
@@ -143,6 +160,67 @@ pub struct Tasks {
     /// This server run's id: page tokens carry it, so a token from an
     /// earlier run is refused instead of paging a different table.
     run: String,
+    /// Bytes reserved by live (admitted, not yet settled) tasks (see
+    /// [`MAX_RETAINED_TASK_BYTES`]); each reservation releases at the
+    /// task's settle.
+    retained_request_bytes: usize,
+    /// Request-payload bytes retained by settled tasks still inside the
+    /// terminal window: the same [`MAX_RETAINED_TASK_BYTES`] cap, so the
+    /// readable history of finished work stays bounded too. The oldest
+    /// terminal entries leave the window when a settle would pass it.
+    retained_terminal_bytes: usize,
+    /// The table's admission bounds (the consts by default; tests shrink
+    /// them without changing the semantics).
+    limits: TaskLimits,
+}
+
+/// The admission bounds the task table enforces atomically at admit.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskLimits {
+    pub live_tasks: usize,
+    pub queued_tasks_per_context: usize,
+    pub retained_task_bytes: usize,
+}
+
+impl Default for TaskLimits {
+    fn default() -> Self {
+        Self {
+            live_tasks: MAX_LIVE_TASKS,
+            queued_tasks_per_context: MAX_QUEUED_TASKS_PER_CONTEXT,
+            retained_task_bytes: MAX_RETAINED_TASK_BYTES,
+        }
+    }
+}
+
+/// Why a task was refused at admission: the table's own bounds, so excess
+/// work is rejected cleanly instead of queueing unbounded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitError {
+    /// The global live-task cap is exhausted.
+    LiveTasks(usize),
+    /// The context's queued-task cap is exhausted.
+    QueuedTasks { context: String, cap: usize },
+    /// The global retained request-byte budget is exhausted.
+    RetainedBytes(usize),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmitError::LiveTasks(cap) => write!(
+                f,
+                "the server already serves its limit of {cap} live tasks; retry later"
+            ),
+            AdmitError::QueuedTasks { context, cap } => write!(
+                f,
+                "context {context} already has {cap} queued tasks; wait for one to settle"
+            ),
+            AdmitError::RetainedBytes(cap) => write!(
+                f,
+                "the server already retains {cap} bytes of task requests; retry later"
+            ),
+        }
+    }
 }
 
 impl Default for Tasks {
@@ -151,24 +229,74 @@ impl Default for Tasks {
             entries: HashMap::new(),
             terminal_order: VecDeque::new(),
             run: uuid::Uuid::new_v4().simple().to_string()[..8].to_string(),
+            retained_request_bytes: 0,
+            retained_terminal_bytes: 0,
+            limits: TaskLimits::default(),
         }
     }
 }
 
 impl Tasks {
+    /// A table with smaller admission bounds (tests): the semantics are the
+    /// [`TaskLimits`] defaults', only the numbers shrink.
+    #[cfg(test)]
+    pub fn with_limits(limits: TaskLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+
+    /// The bytes one admitted task reserves: its serialized user message.
+    fn request_footprint(message: &Message) -> usize {
+        serde_json::to_vec(message).map_or(0, |bytes: Vec<u8>| bytes.len())
+    }
+
     /// Admit a SUBMITTED task for `message` (its ids already set), owned by
-    /// `client`.
-    pub fn admit(&mut self, id: &str, client: &str, message: Message) {
+    /// `client`. The admission caps are enforced atomically under the
+    /// server's state lock: a global live-task cap, a per-context queued-task
+    /// cap, and a global live request-byte budget, each rejecting
+    /// cleanly with a limit error instead of queueing unbounded work. Every
+    /// reservation releases the moment the task settles (any completion,
+    /// failure, or cancel), so settled work never blocks new requests.
+    pub fn admit(&mut self, id: &str, client: &str, message: Message) -> Result<(), AdmitError> {
         let context = ContextKey {
             client: client.to_string(),
             id: message.context_id.clone().unwrap_or_default(),
         };
+        let live = self
+            .entries
+            .values()
+            .filter(|entry| !entry.state.is_terminal())
+            .count();
+        if live >= self.limits.live_tasks {
+            return Err(AdmitError::LiveTasks(self.limits.live_tasks));
+        }
+        let queued = self
+            .entries
+            .values()
+            .filter(|entry| entry.state == TaskState::Submitted && entry.context == context)
+            .count();
+        if queued >= self.limits.queued_tasks_per_context {
+            return Err(AdmitError::QueuedTasks {
+                context: context.id,
+                cap: self.limits.queued_tasks_per_context,
+            });
+        }
+        let request_bytes = Self::request_footprint(&message);
+        if self.retained_request_bytes.saturating_add(request_bytes)
+            > self.limits.retained_task_bytes
+        {
+            return Err(AdmitError::RetainedBytes(self.limits.retained_task_bytes));
+        }
+        self.retained_request_bytes = self.retained_request_bytes.saturating_add(request_bytes);
         self.entries.insert(
             id.to_string(),
             TaskEntry {
                 context,
                 state: TaskState::Submitted,
                 user_message: message,
+                request_bytes,
                 reply_message_id: uuid::Uuid::new_v4().to_string(),
                 reply: String::new(),
                 open: None,
@@ -180,6 +308,7 @@ impl Tasks {
                 terminal: watch::channel(false).0,
             },
         );
+        Ok(())
     }
 
     pub fn state(&self, id: &str) -> Option<TaskState> {
@@ -285,13 +414,36 @@ impl Tasks {
         entry.streamed = String::new();
         entry.terminal.send_replace(true);
         let snapshot = entry.snapshot(id, None, true);
+        let request_bytes = entry.request_bytes;
+        // The live reservation releases at the settle itself: a completed,
+        // failed, or canceled task frees its admission budget immediately,
+        // so settled work can never wedge the table against new requests.
+        self.retained_request_bytes = self.retained_request_bytes.saturating_sub(request_bytes);
+        // The payload stays readable through the retained window, which
+        // the same byte cap bounds: this settle's bytes join the window's
+        // pool and the oldest terminal entries leave past either bound.
+        self.retained_terminal_bytes = self.retained_terminal_bytes.saturating_add(request_bytes);
         self.terminal_order.push_back(id.to_string());
-        while self.terminal_order.len() > RETAINED_TERMINAL_TASKS {
-            if let Some(oldest) = self.terminal_order.pop_front() {
-                self.entries.remove(&oldest);
+        self.evict_terminal_overflow();
+        Some(snapshot)
+    }
+
+    /// Drop the oldest terminal entries past the retained window: at most
+    /// [`RETAINED_TERMINAL_TASKS`] stay readable, and their retained
+    /// request payloads together stay under [`MAX_RETAINED_TASK_BYTES`].
+    fn evict_terminal_overflow(&mut self) {
+        while self.terminal_order.len() > RETAINED_TERMINAL_TASKS
+            || self.retained_terminal_bytes > self.limits.retained_task_bytes
+        {
+            let Some(oldest) = self.terminal_order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.retained_terminal_bytes = self
+                    .retained_terminal_bytes
+                    .saturating_sub(entry.request_bytes);
             }
         }
-        Some(snapshot)
     }
 
     pub fn snapshot(&self, id: &str, history_length: Option<u32>) -> Option<Task> {
@@ -428,7 +580,7 @@ mod tests {
     #[test]
     fn a_task_streams_chunks_then_its_final_artifact_and_terminal_status() {
         let mut tasks = Tasks::default();
-        tasks.admit("t", "client", message("c"));
+        tasks.admit("t", "client", message("c")).unwrap();
         let (first, mut rx) = tasks.subscribe("t", None).unwrap();
         assert_eq!(first.status.state, TaskState::Submitted);
         assert!(tasks.start("t"));
@@ -496,7 +648,7 @@ mod tests {
     #[test]
     fn a_failed_task_carries_its_own_status_message_and_history_trims() {
         let mut tasks = Tasks::default();
-        tasks.admit("t", "client", message("c"));
+        tasks.admit("t", "client", message("c")).unwrap();
         tasks.start("t");
         tasks.assistant_message_end("t", "partial");
         let failed = tasks
@@ -512,7 +664,7 @@ mod tests {
     #[test]
     fn an_unfinished_message_stays_in_the_reply() {
         let mut tasks = Tasks::default();
-        tasks.admit("t", "client", message("c"));
+        tasks.admit("t", "client", message("c")).unwrap();
         tasks.start("t");
         assert_eq!(
             tasks.snapshot("t", None).unwrap().artifacts,
@@ -535,7 +687,7 @@ mod tests {
     #[test]
     fn a_canceled_submitted_task_never_starts() {
         let mut tasks = Tasks::default();
-        tasks.admit("t", "client", message("c"));
+        tasks.admit("t", "client", message("c")).unwrap();
         let mut terminal = tasks.terminal_watch("t").unwrap();
         tasks.settle("t", TaskState::Canceled, None).unwrap();
         assert!(*terminal.borrow_and_update());
@@ -547,7 +699,7 @@ mod tests {
         let mut tasks = Tasks::default();
         for (index, context) in ["a", "b", "a"].iter().enumerate() {
             let id = format!("t{index}");
-            tasks.admit(&id, "client", message(context));
+            tasks.admit(&id, "client", message(context)).unwrap();
             tasks.entries.get_mut(&id).unwrap().updated_at = index as u64;
         }
         let page = |token: Option<String>| {
@@ -599,6 +751,174 @@ mod tests {
             },
         ] {
             assert!(tasks.list("client", &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn admission_caps_live_tasks_and_releases_on_settle() {
+        let mut tasks = Tasks::with_limits(TaskLimits {
+            live_tasks: 2,
+            ..small_limits()
+        });
+        tasks.admit("t1", "alice", message("c")).unwrap();
+        tasks.admit("t2", "bob", message("c")).unwrap();
+        match tasks.admit("t3", "carol", message("c")) {
+            Err(AdmitError::LiveTasks(2)) => {}
+            other => panic!("the third live task must hit the live cap: {other:?}"),
+        }
+        // Settling one task (a completion) releases its live reservation.
+        tasks.settle("t1", TaskState::Completed, None).unwrap();
+        tasks.admit("t3", "carol", message("c")).unwrap();
+        // A failed settle releases too.
+        tasks
+            .settle("t2", TaskState::Failed, Some("boom".into()))
+            .unwrap();
+        tasks.admit("t4", "dave", message("c")).unwrap();
+        // And a cancel settles the same way.
+        tasks.settle("t3", TaskState::Canceled, None).unwrap();
+        tasks.admit("t5", "erin", message("c")).unwrap();
+    }
+
+    /// The per-context queued cap stops one client from queueing unbounded
+    /// turns on a single context; another context is unaffected.
+    #[test]
+    fn admission_caps_queued_tasks_per_context() {
+        let mut tasks = Tasks::with_limits(TaskLimits {
+            queued_tasks_per_context: 2,
+            ..small_limits()
+        });
+        tasks.admit("q1", "alice", message("ctx-1")).unwrap();
+        tasks.admit("q2", "alice", message("ctx-1")).unwrap();
+        match tasks.admit("q3", "alice", message("ctx-1")) {
+            Err(AdmitError::QueuedTasks { context, cap: 2 }) => {
+                assert_eq!(context, "ctx-1");
+            }
+            other => panic!("the third queued task must hit the context cap: {other:?}"),
+        }
+        tasks.admit("q4", "alice", message("ctx-2")).unwrap();
+        // A task that starts (leaves SUBMITTED) frees the queued slot.
+        assert!(tasks.start("q1"));
+        tasks.admit("q5", "alice", message("ctx-1")).unwrap();
+    }
+
+    /// The retained request-byte budget refuses a message that would push
+    /// the table past it, without touching the table.
+    #[test]
+    fn admission_caps_retained_request_bytes() {
+        let mut tasks = Tasks::with_limits(TaskLimits {
+            retained_task_bytes: 256,
+            ..small_limits()
+        });
+        let mut big = message("c");
+        big.parts = vec![Part::text("x".repeat(512))];
+        match tasks.admit("b1", "alice", big) {
+            Err(AdmitError::RetainedBytes(256)) => {}
+            other => panic!("an over-budget message must be refused: {other:?}"),
+        }
+        // The refused admission reserved nothing.
+        tasks.admit("s1", "alice", message("c")).unwrap();
+        assert_eq!(
+            tasks.retained_request_bytes,
+            Tasks::request_footprint(&message("c"))
+        );
+    }
+
+    /// A settle frees the task's live reservation immediately, so a
+    /// completed, failed, or canceled task never pins admission budget:
+    /// the same message that was refused while the task held the budget
+    /// admits again right after it settles.
+    #[test]
+    fn settled_tasks_free_the_request_byte_budget_immediately() {
+        let mut big = message("c");
+        big.parts = vec![Part::text("x".repeat(512))];
+        let per_task = Tasks::request_footprint(&big);
+        let mut tasks = Tasks::with_limits(TaskLimits {
+            // Room for exactly one such task, never two.
+            retained_task_bytes: per_task,
+            ..small_limits()
+        });
+        tasks.admit("b1", "alice", big.clone()).unwrap();
+        assert_eq!(tasks.retained_request_bytes, per_task);
+        match tasks.admit("b2", "alice", big.clone()) {
+            Err(AdmitError::RetainedBytes(cap)) => assert_eq!(cap, per_task),
+            other => panic!("the second over-budget task must be refused: {other:?}"),
+        }
+        tasks.settle("b1", TaskState::Completed, None).unwrap();
+        assert_eq!(
+            tasks.retained_request_bytes, 0,
+            "the settle must free the reservation immediately"
+        );
+        tasks.admit("b3", "alice", big).unwrap();
+        assert_eq!(tasks.retained_request_bytes, per_task);
+    }
+
+    /// The terminal window keeps settled tasks readable under both its
+    /// bounds: at most [`RETAINED_TERMINAL_TASKS`] entries, and at most
+    /// `retained_task_bytes` of their retained request payloads — the
+    /// oldest entries leave when a settle would pass either bound.
+    #[test]
+    fn terminal_eviction_bounds_the_retained_window() {
+        let per_task = Tasks::request_footprint(&message("c"));
+        let mut tasks = Tasks::with_limits(TaskLimits {
+            // The count window is the binding bound: the byte cap fits
+            // far more than RETAINED_TERMINAL_TASKS small messages.
+            retained_task_bytes: per_task * (RETAINED_TERMINAL_TASKS + 64),
+            ..small_limits()
+        });
+        for i in 0..(RETAINED_TERMINAL_TASKS + 8) {
+            let id = format!("e{i}");
+            tasks.admit(&id, "alice", message("c")).unwrap();
+            tasks.settle(&id, TaskState::Completed, None).unwrap();
+            // Every settle released the live reservation on the spot.
+            assert_eq!(tasks.retained_request_bytes, 0);
+        }
+        // The oldest 8 settled out of the count window and released
+        // their retained payload bytes with them.
+        assert_eq!(tasks.terminal_order.len(), RETAINED_TERMINAL_TASKS);
+        assert_eq!(
+            tasks.retained_terminal_bytes,
+            per_task * RETAINED_TERMINAL_TASKS
+        );
+        assert!(tasks.snapshot("e0", None).is_none());
+        assert!(tasks.snapshot("e7", None).is_none());
+        assert!(tasks.snapshot("e8", None).is_some());
+        tasks.admit("e-late", "alice", message("c")).unwrap();
+        assert_eq!(tasks.retained_request_bytes, per_task);
+    }
+
+    /// The terminal window's byte bound evicts settled tasks even far
+    /// below the count cap: the readable history of finished work never
+    /// retains more request bytes than the budget allows.
+    #[test]
+    fn terminal_eviction_releases_retained_payload_bytes_under_pressure() {
+        let per_task = Tasks::request_footprint(&message("c"));
+        let mut tasks = Tasks::with_limits(TaskLimits {
+            // Room for exactly three retained payloads, never four.
+            retained_task_bytes: per_task * 3,
+            ..small_limits()
+        });
+        for i in 0..6 {
+            let id = format!("p{i}");
+            tasks.admit(&id, "alice", message("c")).unwrap();
+            tasks.settle(&id, TaskState::Completed, None).unwrap();
+        }
+        assert_eq!(tasks.retained_terminal_bytes, per_task * 3);
+        assert_eq!(tasks.terminal_order.len(), 3);
+        // The oldest three settled out of the byte-bounded window.
+        assert!(tasks.snapshot("p0", None).is_none());
+        assert!(tasks.snapshot("p2", None).is_none());
+        assert!(tasks.snapshot("p3", None).is_some());
+        // And the live budget stayed free for new work throughout.
+        assert_eq!(tasks.retained_request_bytes, 0);
+        tasks.admit("p-late", "alice", message("c")).unwrap();
+    }
+
+    /// Bounds small enough to exercise every refusal without flooding.
+    fn small_limits() -> TaskLimits {
+        TaskLimits {
+            live_tasks: MAX_LIVE_TASKS,
+            queued_tasks_per_context: MAX_QUEUED_TASKS_PER_CONTEXT,
+            retained_task_bytes: MAX_RETAINED_TASK_BYTES,
         }
     }
 }

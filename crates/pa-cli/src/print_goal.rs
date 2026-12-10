@@ -528,6 +528,9 @@ impl PrintGoalSurface {
     ) -> Result<bool, String> {
         let mut ran = false;
         loop {
+            if boundary.retry_cancel().is_cancelled() {
+                return Ok(ran);
+            }
             if let Some(message) = self.take_threshold_continuation().await {
                 // A goal that went inactive mid-turn drops its queued continuation.
                 if engine.goal_state().await.status == pa_types::goal::GoalStatus::Active {
@@ -556,14 +559,17 @@ impl PrintGoalSurface {
                     wake_at.saturating_sub(pa_core::autonomous::now_millis()),
                 ))
                 .await;
-                boundary
+                if !boundary
                     .admit_continuation(
                         engine,
                         model,
                         api_key.clone(),
                         pa_core::session_engine::goal_driver::GOAL_BACKOFF_WAKE_MARKER_TEXT,
                     )
-                    .await?;
+                    .await?
+                {
+                    return Ok(ran);
+                }
                 ran = true;
                 continue;
             }

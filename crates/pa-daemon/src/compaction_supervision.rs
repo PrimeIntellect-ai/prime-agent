@@ -990,6 +990,9 @@ mod tests {
         use std::io::Write;
         let dir = std::path::PathBuf::from("/tmp").join(format!("pa-c-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        // `bind_transport` refuses group-writable socket parents, and a
+        // umask such as 0002 would otherwise leave this dir at 0o775.
+        pa_core::platform::perms::restrict_dir(&dir).unwrap();
         let options = crate::supervisor::SupervisorOptions {
             socket_path: dir.join("supervisor.sock"),
             agent_dir: dir.join("agent"),

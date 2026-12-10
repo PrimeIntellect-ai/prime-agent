@@ -79,6 +79,9 @@ impl SessionUi {
             tree_filter_mode: crate::tree_list::filter_mode_from_str(&options.tree_filter_mode),
             branch_summary_skip_prompt: options.branch_summary_skip_prompt,
             last_status_index: None,
+            theme_override_applied: false,
+            theme_preview_active: false,
+            pending_startup_theme: None,
             show_images: options.show_images,
             fullscreen_mouse: options.fullscreen_mouse,
             service_tier: None,
@@ -1409,6 +1412,61 @@ mod backfill_tests {
         .expect("mock session open and reload outcome complete within ten seconds");
     }
 
+    #[tokio::test]
+    async fn reload_outcome_preserves_invalid_theme_warning_after_success_note() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reload-theme-warn.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.client_settings = Some(std::sync::Arc::new(
+                crate::client_settings::ThemeStubSettings::new(
+                    Some("missing-custom-theme"),
+                    crate::theme::ThemeLoadContext::default(),
+                ),
+            ));
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session
+                .apply_reload_outcome(
+                    Ok(crate::session_ui::settings::ReloadOutcome {
+                        catalog_warning: None,
+                        theme_context: crate::theme::ThemeLoadContext::default(),
+                    }),
+                    &mut view,
+                )
+                .await;
+
+            let statuses: Vec<(&str, crate::chat::StatusKind)> = view
+                .chat
+                .iter()
+                .filter_map(|entry| match entry {
+                    ChatEntry::Status { text, kind } => Some((text.as_str(), kind.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                statuses.iter().any(|(text, kind)| {
+                    text.contains("Reloaded keybindings, skills, prompts, themes")
+                        && *kind == crate::chat::StatusKind::Info
+                }),
+                "reload confirmation missing: {statuses:?}"
+            );
+            assert!(
+                statuses.iter().any(|(text, kind)| {
+                    text.contains("missing-custom-theme")
+                        && *kind == crate::chat::StatusKind::Warning
+                }),
+                "invalid theme warning was overwritten or dropped: {statuses:?}"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session reload theme warning test completes within ten seconds");
+    }
+
     /// The open `/heartbeats` view paints its next-run column from the clock at paint time, so
     /// the 2s countdown tick repaints it.
     #[tokio::test]
@@ -1641,5 +1699,49 @@ mod backfill_tests {
         drop(session);
         server.abort();
         }).await.expect("mock session open, warning rebuild complete within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn failed_set_theme_restores_settings_menu_row_and_painted_theme() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("theme-fail.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.client_settings = Some(std::sync::Arc::new(
+                crate::client_settings::ThemeStubSettings::new(
+                    Some("dark"),
+                    crate::theme::ThemeLoadContext::default(),
+                )
+                .with_failing_set_theme(),
+            ));
+            let expected_theme =
+                crate::theme::Theme::builtin("dark", crate::theme::ColorMode::TrueColor);
+            let mut view = AgentView::new(expected_theme.clone());
+            session.open_settings_menu(&mut view).await;
+
+            // Simulate the submenu having previewed and set the row to the rejected choice.
+            view.theme = crate::theme::Theme::builtin("light", crate::theme::ColorMode::TrueColor);
+            if let Some(Overlay::Settings(menu)) = &mut view.overlay {
+                menu.set_row_current("theme", "light");
+            }
+            session.theme_preview_active = true;
+
+            session
+                .apply_settings_change("theme", "light", &mut view)
+                .await;
+
+            assert!(!session.theme_preview_active);
+            assert_eq!(view.theme.name, "dark");
+            let row_current = match &view.overlay {
+                Some(Overlay::Settings(menu)) => menu.row_current("theme").map(str::to_string),
+                _ => None,
+            };
+            assert_eq!(row_current.as_deref(), Some("dark"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("failed set_theme test completes within ten seconds");
     }
 }

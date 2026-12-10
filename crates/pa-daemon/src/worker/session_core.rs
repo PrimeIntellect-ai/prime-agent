@@ -28,6 +28,7 @@ pub(crate) struct SessionCore {
     pub(crate) turn_completed: bool,
     /// The terminal error of the most recent delivery when it failed (`Done(Err)`).
     pub(crate) last_turn_error: Option<String>,
+    pub(crate) last_user_refine_error: Option<String>,
     /// A flow that detaches from the interrupted turn's events (a manual
     /// `compact`, a branch navigation) swallowed the aborted row in TS, so the
     /// gate's aborted-row exception stays closed while it settles its turn.
@@ -99,6 +100,7 @@ pub(crate) struct SessionCore {
     /// by the resume sites: `steer`/`follow_up`, `streamingBehavior`, `resume_queue`,
     /// a queued-message mutation, a cron/heartbeat fire, a compact with an active goal.
     pub(crate) queued_input_suspended: bool,
+    pub(crate) abort_suspended_queue: bool,
     /// Restored next-turn rows (TS `_pendingNextTurnMessages`,
     /// `restore_next_turn`): delivered as prefix rows with the next turn.
     pub(crate) pending_next_turn: Vec<Value>,
@@ -178,6 +180,7 @@ impl SessionCore {
             turn_cancelled: false,
             turn_completed: false,
             last_turn_error: None,
+            last_user_refine_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -202,6 +205,7 @@ impl SessionCore {
             forced_all_steering: false,
             retry_abort_requested: false,
             queued_input_suspended: false,
+            abort_suspended_queue: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,

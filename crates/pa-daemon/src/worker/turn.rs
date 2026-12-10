@@ -224,6 +224,7 @@ impl TurnRunner {
             .collect();
         core.busy = true;
         core.abort_requested = false;
+        core.abort_suspended_queue = false;
         core.retry_abort_requested = false;
         core.run_cut_at_tool_boundary = false;
         core.running_tool_calls.clear();
@@ -998,15 +999,23 @@ impl TurnRunner {
                         "type": "goal_update",
                         "goal": goal,
                     })],
-                    EngineEvent::RefineComplete { result } => vec![json!({
-                        "type": "refine_complete",
-                        "result": result,
-                    })],
-                    EngineEvent::RefineFailed { error, source } => vec![json!({
-                        "type": "refine_failed",
-                        "error": error,
-                        "source": source.as_str(),
-                    })],
+                    EngineEvent::RefineComplete { result } => {
+                        core.last_user_refine_error = None;
+                        vec![json!({
+                            "type": "refine_complete",
+                            "result": result,
+                        })]
+                    }
+                    EngineEvent::RefineFailed { error, source } => {
+                        if source == pa_core::session_engine::refine::RefinementSource::User {
+                            core.last_user_refine_error = Some(error.clone());
+                        }
+                        vec![json!({
+                            "type": "refine_failed",
+                            "error": error,
+                            "source": source.as_str(),
+                        })]
+                    }
                     // The loop's run-boundary frames (TS `agent_start`/
                     // `agent_end`): the run's whole message set rides
                     // `agent_end` (one frame per agent run — retried and

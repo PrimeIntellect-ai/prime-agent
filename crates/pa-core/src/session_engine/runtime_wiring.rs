@@ -528,16 +528,19 @@ impl KernelExecutor for KernelManagerExecutor {
     }
 }
 
-/// Whether the cell time limit arms for this session. Daemonless sessions
-/// keep `await bash()` unbounded by design (#3523): every over-limit cell
-/// there would be a sanctioned long await with no background lane to move
-/// to, so the limit arms only in daemon-backed sessions.
-pub(crate) fn arm_cell_timeout_ms(daemonless: bool, settings_ms: u64) -> Option<u64> {
-    if daemonless {
-        None
-    } else {
-        Some(settings_ms)
-    }
+/// Whether the cell time limit arms for this session: it arms exactly when a
+/// lane can deliver an auto-backgrounded cell's completion — the embedding's
+/// own `on_background_cell` sink (the daemon worker), or the in-process
+/// notice lane the engine defaults for a daemonless embedding with a wake
+/// (the print host). #3523's unbounded over-limit cell stays only where no
+/// lane exists at all (a daemonless embedding with neither sink nor wake):
+/// detaching there would silently drop the completion. `0` is the explicit
+/// disable and still reaches the executor as an armed zero budget.
+pub(crate) fn arm_cell_timeout_ms(
+    on_background_cell: Option<&crate::kernel::shared::BackgroundCellCallback>,
+    settings_ms: u64,
+) -> Option<u64> {
+    on_background_cell.is_some().then_some(settings_ms)
 }
 
 fn convert_status(
@@ -795,14 +798,16 @@ mod tests {
     }
 
     #[test]
-    fn cell_timeout_arms_only_in_daemon_backed_sessions() {
-        // Daemonless sessions keep `await bash()` unbounded by design
-        // (#3523): their over-limit cells are sanctioned long awaits.
-        assert_eq!(arm_cell_timeout_ms(true, 60_000), None);
-        assert_eq!(arm_cell_timeout_ms(true, 0), None);
-        assert_eq!(arm_cell_timeout_ms(false, 60_000), Some(60_000));
+    fn cell_timeout_arms_exactly_when_a_completion_lane_exists() {
+        // T-0328: the budget keys on a deliverable completion lane, not on
+        // the daemon flag — the daemonless print host's in-process lane
+        // arms it too, while a daemonless embedding with no lane (no
+        // `on_background_cell` sink) keeps #3523's unbounded cell.
+        let sink: crate::kernel::shared::BackgroundCellCallback = Arc::new(|_| {});
+        assert_eq!(arm_cell_timeout_ms(Some(&sink), 60_000), Some(60_000));
+        assert_eq!(arm_cell_timeout_ms(None, 60_000), None);
         // A zero setting is the explicit disable: it must reach the
         // executor as an armed zero budget, not fall back to a default.
-        assert_eq!(arm_cell_timeout_ms(false, 0), Some(0));
+        assert_eq!(arm_cell_timeout_ms(Some(&sink), 0), Some(0));
     }
 }

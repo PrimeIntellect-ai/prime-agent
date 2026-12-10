@@ -296,6 +296,7 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
             );
             enrich(&mut merged, "firstMessage", saved);
             enrich(&mut merged, "usage", saved);
+            enrich(&mut merged, "totalUsage", saved);
             enrich(&mut merged, "sessionFile", saved);
             enrich(&mut merged, "parentSessionPath", saved);
             enrich(&mut merged, "created", saved);
@@ -352,6 +353,14 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
         if summary.get("thinkingLevel").is_none_or(Value::is_null) {
             if let Some(object) = summary.as_object_mut() {
                 object.remove("thinkingLevel");
+            }
+        }
+        // The saved catalog row carries the session's spend (`usage` own,
+        // `totalUsage` with subagents): without them an inactive row renders
+        // a $0.00 Cost cell and the empty filter drops a spent session.
+        for field in ["usage", "totalUsage"] {
+            if let Some(value) = saved.get(field).filter(|value| !value.is_null()) {
+                summary[field] = value.clone();
             }
         }
         summary
@@ -1086,6 +1095,61 @@ mod tests {
         assert!(layout.legend.contains("Model"));
         assert!(layout.legend.contains("Cost"));
         assert_eq!(layout.details["session:s1"].trim_end(), "$1.50");
+    }
+
+    #[test]
+    fn saved_only_rows_keep_usage_and_total_usage_and_render_cost() {
+        // An inactive row's Cost cell reads `totalUsage` off the summary: without
+        // forwarding the saved row's spend, every saved-only row renders $0.00.
+        let saved = vec![json!({
+            "id": "spent",
+            "path": "/x/spent.jsonl",
+            "firstMessage": "costly task",
+            "messageCount": 3,
+            "usage": { "cost": 1.5 },
+            "totalUsage": { "cost": 2.25 },
+        })];
+        let records = reconcile_unified_sessions(&[], &saved, None);
+        let summary = summary_for_record(&records[0]);
+        assert_eq!(summary["usage"]["cost"], json!(1.5));
+        assert_eq!(summary["totalUsage"]["cost"], json!(2.25));
+        let rows = crate::agents_view_forest::build_rows::<std::collections::hash_map::RandomState>(
+            &records,
+            None,
+            &std::collections::HashSet::default(),
+            &std::collections::HashSet::default(),
+            &std::collections::HashMap::default(),
+            &crate::agents_view_forest::ActivityCounts::default(),
+            None,
+        );
+        let identity = rows[0].identity.clone();
+        let layout = build_layout(&rows, 120);
+        assert_eq!(layout.details[&identity].trim_end(), "$2.25");
+    }
+
+    #[test]
+    fn a_live_row_without_total_usage_fills_it_from_the_saved_row() {
+        // Daemon data wins, but a live summary that lost its `totalUsage`
+        // takes the saved row's total instead of rendering $0.00.
+        let roster = vec![roster_entry(
+            "s1",
+            "idle",
+            &json!({
+                "sessionId": "s1",
+                "lifecycle": "live",
+                "sessionFile": "/x/s1.jsonl",
+                "usage": { "cost": 1.5 },
+            }),
+        )];
+        let saved = vec![json!({
+            "id": "s1",
+            "path": "/x/s1.jsonl",
+            "totalUsage": { "cost": 2.25 },
+        })];
+        let records = reconcile_unified_sessions(&roster, &saved, None);
+        let summary = summary_for_record(&records[0]);
+        assert_eq!(summary["usage"]["cost"], json!(1.5));
+        assert_eq!(summary["totalUsage"]["cost"], json!(2.25));
     }
 
     #[test]

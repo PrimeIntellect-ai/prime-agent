@@ -121,6 +121,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p pa-types --lib console -- --nocapture
+      - name: The Windows named-pipe transport and DACL regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p pa-types --lib windows_pipe -- --nocapture
       - name: Run the triage battery (the three scripted TUI scenarios)
         shell: bash
         run: |
