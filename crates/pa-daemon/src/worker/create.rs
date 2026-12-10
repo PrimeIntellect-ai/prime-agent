@@ -417,9 +417,7 @@ impl Worker {
                 pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(store.session_id())
             })
         });
-        if let Some(board_path) = tree_board_path {
-            self.engine.set_board_path(board_path);
-        }
+        self.engine.set_board_path(tree_board_path);
 
         self.engine.configure_startup(opened_existing_session);
         // The fresh arms' deferred creation prefix runs here, once the create's

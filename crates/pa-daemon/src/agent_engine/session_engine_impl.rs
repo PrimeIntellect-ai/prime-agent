@@ -271,13 +271,13 @@ impl SessionEngine for AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
     }
 
-    fn set_board_path(&self, path: std::path::PathBuf) {
-        *self
-            .board_path
+    fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        self.board_path
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&path);
         if let Some(children) = &self.children {
-            children.set_board_path(Some(path));
+            children.set_board_path(path);
         }
     }
 

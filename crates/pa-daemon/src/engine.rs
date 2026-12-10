@@ -275,7 +275,7 @@ pub trait SessionEngine: Send + Sync {
 
     /// Tell the engine which ephemeral tree-scoped swarm board path a
     /// `--no-session` tree shares (inherited by spawned descendants).
-    fn set_board_path(&self, path: std::path::PathBuf) {
+    fn set_board_path(&self, path: Option<std::path::PathBuf>) {
         let _ = path;
     }
 

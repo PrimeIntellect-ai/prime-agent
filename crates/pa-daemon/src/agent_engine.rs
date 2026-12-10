@@ -180,7 +180,7 @@ pub struct AgentSessionEngine {
     /// The worker-owned session file (conversation-log path), set at create.
     session_file: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// Tree-scoped ephemeral swarm board path for `--no-session` trees.
-    board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    pub(crate) board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// The authoritative model selection: the process fallback, re-bound when
     /// a create carries explicit wire flags.
     selection: std::sync::RwLock<EngineModelSelection>,
