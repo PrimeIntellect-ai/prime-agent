@@ -68,6 +68,10 @@ pub(crate) struct SessionCore {
     /// env): summary `decisionChild`, so the agents view hides System 1
     /// children from the user while costs still roll up.
     pub(crate) decision_child: bool,
+    /// The `--no-session` tree board path this session minted at create (an
+    /// inherited `boardPath` is never recorded here): the session's close
+    /// removes its directory.
+    pub(crate) minted_board_path: Option<std::path::PathBuf>,
     /// The subagent runtime identity (create `runtimeMetadata`): the child id
     /// and the parent's ids, so the roster keys children `parentPath#childId`.
     pub(crate) rlm_child_id: Option<String>,
@@ -199,6 +203,7 @@ impl SessionCore {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,

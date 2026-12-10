@@ -882,6 +882,7 @@ impl Worker {
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
         }
+        self.remove_minted_board();
         let active_session_id = self.core.lock().unwrap().active_session_id.clone();
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());
         let _ = self.record_recovery(false, reason.recovery_operation());

@@ -412,12 +412,14 @@ impl Worker {
         // the root and every spawned descendant; an inherited `boardPath` from
         // a `--no-session` parent takes precedence so descendants stay on the
         // same board even if a child itself persists a session file.
-        let tree_board_path = inherited_board_path.or_else(|| {
-            store.path.as_os_str().is_empty().then(|| {
+        // Only the root that minted the path owns its directory.
+        let minted_board_path =
+            (inherited_board_path.is_none() && store.path.as_os_str().is_empty()).then(|| {
                 pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(store.session_id())
-            })
-        });
-        self.engine.set_board_path(tree_board_path);
+            });
+        self.engine
+            .set_board_path(inherited_board_path.or_else(|| minted_board_path.clone()));
+        self.core.lock().unwrap().minted_board_path = minted_board_path;
 
         self.engine.configure_startup(opened_existing_session);
         // The fresh arms' deferred creation prefix runs here, once the create's

@@ -467,3 +467,71 @@ async fn concurrent_parent_renames_keep_the_last_applied_name() {
     let rows = sessions.list_subagents().await.expect("roster");
     assert_eq!(rows[0].session_name, "second");
 }
+
+/// A `--no-session` tree's board reaches a spawned child: the parent's
+/// board path rides the child create's `boardPath`, the child worker's
+/// create adopts it over its own session file, and the child's close leaves
+/// the directory to the root that minted it.
+#[tokio::test]
+async fn a_spawned_child_inherits_the_no_session_tree_board() {
+    let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
+    let (verdict_tx, verdict_rx) = mpsc::unbounded_channel();
+    let (rename_seen_tx, _rename_seen_rx) = mpsc::unbounded_channel();
+    let sessions =
+        sessions_with_gated_supervisor(create_seen_tx, verdict_rx, rename_seen_tx, None).await;
+    let board = pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    let board_dir = board.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&board_dir).unwrap();
+    sessions.set_board_path(Some(board.clone()));
+
+    let spawned = tokio::spawn(sessions.spawn(spawn_request("board-kid", "use the board")));
+    let create = create_seen_rx
+        .recv()
+        .await
+        .expect("the create must reach the gated supervisor");
+    verdict_tx.send(true).expect("admit the create");
+    spawned.await.expect("spawn task").expect("spawn admission");
+    let board_path = create["config"]["boardPath"].clone();
+    assert_eq!(board_path, json!(board.to_string_lossy()));
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+    std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+    let child = crate::worker::Worker::new(
+        crate::worker::WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "board-kid".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "engine": "faux", "responses": [] })),
+        },
+        None,
+    );
+    let created = child
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": "/tmp",
+                "sessionDir": dir.path().join("sessions").display().to_string(),
+                "boardPath": board_path,
+            }),
+        )
+        .await;
+    assert!(created.success, "{created:?}");
+    let engine = child.agent_engine.as_ref().expect("concrete agent engine");
+    assert_eq!(engine.board_path.lock().unwrap().as_ref(), Some(&board));
+
+    let killed = child.dispatch("kill", &json!({})).await;
+    assert!(killed.success, "{killed:?}");
+    assert!(
+        board_dir.exists(),
+        "only the minting root removes the board"
+    );
+    std::fs::remove_dir_all(&board_dir).unwrap();
+}

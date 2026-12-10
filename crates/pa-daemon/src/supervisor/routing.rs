@@ -1119,6 +1119,9 @@ impl Supervisor {
                 // durable create command's rest; the wake keeps that shape
                 // so a respawn replays it too.
                 config["parentSessionPath"] = json!(parent_session_path);
+                if let Some(board_path) = self.parent_board_path(&parent_session_path).await {
+                    config["boardPath"] = board_path;
+                }
             }
         }
         let create = DaemonCommand::Create {

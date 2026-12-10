@@ -580,6 +580,11 @@ async fn print_mode_main(
     // bare Drop kill would leak the detached process the model left
     // behind (the daemonless host sets no orphan journal for the reaper).
     engine.dispose_kernel().await;
+    // The `--no-session` root minted the tree's board path; its inline
+    // descendants are disposed above, so the board directory goes with it.
+    if let Some(board_path) = &root_node.board_path {
+        pa_core::session_engine::swarm_board::remove_ephemeral_board_dir(board_path);
+    }
     exit
 }
 

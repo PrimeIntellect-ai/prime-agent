@@ -367,3 +367,88 @@ async fn a_create_config_board_path_survives_into_the_durable_create_command() {
         "the durable create command must carry the tree's boardPath: {spawn_records:?}"
     );
 }
+
+/// A passivated child of a `--no-session` tree wakes from the spawn ledger
+/// onto the tree's board: the wake create replays the resident parent's
+/// durable `boardPath`, so the revived child does not fall back to a board
+/// derived from its own session file.
+#[tokio::test]
+async fn a_ledger_child_wake_replays_the_parent_board_path() {
+    let (supervisor, dir) = spawn_record_witness("wakeboard");
+    let artifacts = dir.join("artifacts");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::create_dir_all(dir.join("agent").join("sessions")).unwrap();
+    let parent_file = artifacts.join("parent.jsonl");
+    let child_file = artifacts.join("kid.jsonl");
+    std::fs::write(&parent_file, "{\"type\":\"session\",\"id\":\"parent\"}\n").unwrap();
+    std::fs::write(
+        &child_file,
+        "{\"type\":\"session\",\"version\":3,\"id\":\"kid\",\"timestamp\":\"t\",\"cwd\":\"/c\",\"rlmDepth\":2}\n",
+    )
+    .unwrap();
+    let board = dir.join("tree-board").join("swarm-board.json");
+    let parent: DaemonWorkerDescriptor = serde_json::from_value(serde_json::json!({
+        "version": 2,
+        "workerId": "w-parent",
+        "pid": 4242,
+        "socketPath": "/tmp/none.sock",
+        "recoveryJournalPath": "/tmp/none.jsonl",
+        "supervisorSocketPath": "/tmp/none.sock",
+        "authenticationToken": "token",
+        "rootActiveSessionId": "w-parent",
+        "sessionFile": parent_file.to_string_lossy(),
+        "createdAt": "2026-10-01T00:00:00Z",
+        "updatedAt": "2026-10-01T00:00:00Z",
+        "lifecycle": "ready",
+        "createCommand": { "boardPath": board.to_string_lossy() },
+        "consecutiveFailures": 0,
+    }))
+    .expect("descriptor");
+    supervisor
+        .registry
+        .insert(ResidentWorker::new(
+            "w-parent".to_string(),
+            parent,
+            dir.join("w-parent.json"),
+        ))
+        .await;
+    supervisor
+        .rlm_spawn_ledger_for(None)
+        .await
+        .expect("the spawn ledger resolves")
+        .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+            child_id: "sub-kid".to_string(),
+            parent: parent_file.to_string_lossy().into_owned(),
+            child: child_file.to_string_lossy().into_owned(),
+            depth: 2,
+            name: "kid".to_string(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+        })
+        .expect("the spawn edge appends");
+
+    let _ = crate::descriptor::atomic_write_probe::take_under(&supervisor.descriptor_dir);
+    let outcome = supervisor
+        .wake_saved_target(
+            &anyhow::anyhow!("Unknown active session: sub-kid"),
+            "sub-kid",
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(outcome, crate::messaging::WakeOutcome::Failed(_)),
+        "no live worker: the wake launch fails at the probe"
+    );
+    let spawn_records =
+        crate::descriptor::atomic_write_probe::take_under(&supervisor.descriptor_dir);
+    let replayed = spawn_records.iter().any(|(_, _, content)| {
+        let value: serde_json::Value = serde_json::from_str(content).expect("descriptor json");
+        value["createCommand"]["boardPath"] == serde_json::json!(board.to_string_lossy())
+    });
+    assert!(
+        replayed,
+        "the wake create must carry the parent's boardPath: {spawn_records:?}"
+    );
+}

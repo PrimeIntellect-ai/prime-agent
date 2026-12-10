@@ -367,13 +367,23 @@ async fn persisted_create_after_no_session_create_clears_ephemeral_board_path() 
         .await;
     assert!(ephemeral.success, "{ephemeral:?}");
     let engine = worker.agent_engine.as_ref().expect("concrete agent engine");
-    assert!(
-        engine.board_path.lock().unwrap().is_some(),
-        "noSession create must set an ephemeral board_path"
-    );
+    let board = engine
+        .board_path
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("noSession create must set an ephemeral board_path");
+    // The first board use creates the directory; the minting root's close
+    // removes it.
+    let board_dir = board.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&board_dir).unwrap();
 
     let closed = worker.dispatch("kill", &json!({})).await;
     assert!(closed.success, "{closed:?}");
+    assert!(
+        !board_dir.exists(),
+        "the minting root's close removes its board directory"
+    );
 
     let persisted = worker
         .dispatch(

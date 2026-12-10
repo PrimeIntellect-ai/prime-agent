@@ -1763,3 +1763,53 @@ fn print_inline_subagents_share_the_swarm_board() {
     assert_eq!(board["votes"]["ship"].as_object().unwrap().len(), 2);
     assert_eq!(board["claims"].as_object().unwrap().len(), 0, "released");
 }
+
+/// `rlm.board` in a `--no-session` print run: the inline child shares the
+/// root's ephemeral temp-dir board, and the root removes the board
+/// directory when the run ends.
+#[test]
+fn print_no_session_inline_subagents_share_and_remove_the_ephemeral_board() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp_path = tmp.path().to_string_lossy().to_string();
+    let (stdout, stderr, code) = lane.run(
+        &["-p", "--no-session", "coordinate on the board"],
+        &board_parent_script(),
+        &kernel,
+        &[
+            ("TMPDIR", &tmp_path),
+            ("TMP", &tmp_path),
+            ("TEMP", &tmp_path),
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(stdout.trim_end(), "COMBINED BOARD DONE");
+
+    let read: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(lane.home.path().join("board-parent-read.json"))
+            .expect("parent read receipt"),
+    )
+    .expect("parent read receipt json");
+    let posts = read["read"]["posts"].as_array().expect("posts");
+    assert!(
+        posts
+            .iter()
+            .any(|post| post["message"] == "child checked in"),
+        "the parent sees the child's post: {read}"
+    );
+    let leftover: Vec<PathBuf> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("prime-agent-board-"))
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the root removes its board dir: {leftover:?}"
+    );
+}
