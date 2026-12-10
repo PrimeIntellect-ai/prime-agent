@@ -948,13 +948,14 @@ impl SessionEngine for AgentSessionEngine {
                 .ok_or_else(|| anyhow::anyhow!("unknown thinking level \"{thinking}\""))?;
         }
         // The session's delegation effort: the create flag or a spawn's
-        // stepped-down inheritance, else the settings default. A world
-        // without the knob stays without it.
-        let subagent_effort = identity.subagent_effort.or_else(|| {
-            let settings =
-                pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
-            settings.get_default_subagent_effort()
-        });
+        // stepped-down inheritance, else the settings default. Refinement
+        // children run a fixed prompt with no delegation machinery, so a
+        // configured default must not inject effort instructions there.
+        let subagent_effort = resolve_session_subagent_effort(
+            identity.subagent_effort,
+            identity.refine_child,
+            &pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir),
+        );
         *self.subagent_effort.write().expect("subagent effort lock") = subagent_effort;
         // The depth bound's precedence: chat override > inherited > global
         // setting > env > default (the shared resolver).
@@ -1804,6 +1805,23 @@ fn collect_and_fold_semantic_edges(
     fold_semantic_edges(&ledgers)
 }
 
+/// The session's delegation effort: the create flag or a spawn's
+/// stepped-down inheritance, else the settings default. Refinement
+/// children run a fixed prompt with no delegation machinery, so a
+/// configured default (`defaultSubagentEffort`) must not inject effort
+/// instructions there.
+fn resolve_session_subagent_effort(
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    refine_child: bool,
+    settings: &pa_core::settings::SettingsManager,
+) -> Option<pa_types::ai::SubagentEffort> {
+    if refine_child {
+        None
+    } else {
+        subagent_effort.or_else(|| settings.get_default_subagent_effort())
+    }
+}
+
 #[cfg(test)]
 mod semantic_edges_export_tests {
     use super::collect_and_fold_semantic_edges;
@@ -2113,5 +2131,44 @@ mod semantic_edges_export_tests {
                 edge_set.edges
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod subagent_effort_resolution_tests {
+    use super::resolve_session_subagent_effort;
+    use pa_core::settings::{Settings, SettingsManager};
+    use pa_types::ai::SubagentEffort;
+
+    fn settings_with_default(effort: Option<SubagentEffort>) -> SettingsManager {
+        SettingsManager::in_memory(&Settings {
+            default_subagent_effort: effort,
+            ..Settings::default()
+        })
+    }
+
+    #[test]
+    fn an_ordinary_session_falls_back_to_the_settings_default() {
+        let settings = settings_with_default(Some(SubagentEffort::High));
+        assert_eq!(
+            resolve_session_subagent_effort(None, false, &settings),
+            Some(SubagentEffort::High)
+        );
+        assert_eq!(
+            resolve_session_subagent_effort(Some(SubagentEffort::Low), false, &settings),
+            Some(SubagentEffort::Low)
+        );
+    }
+
+    #[test]
+    fn a_refinement_child_never_receives_the_settings_default() {
+        let settings = settings_with_default(Some(SubagentEffort::High));
+        assert_eq!(resolve_session_subagent_effort(None, true, &settings), None);
+        // Even an explicitly carried effort is dropped: the refinement
+        // prompt has no delegation layer.
+        assert_eq!(
+            resolve_session_subagent_effort(Some(SubagentEffort::High), true, &settings),
+            None
+        );
     }
 }
