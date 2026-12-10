@@ -264,7 +264,8 @@ impl InboxRouter {
         &self,
         f: impl FnOnce(&mut SessionCore, &SessionInbox, bool) -> (R, bool),
     ) -> Option<R> {
-        self.admit(&self.routing_engine()?, f)
+        let engine = self.routing_engine()?;
+        self.admit(&engine, f)
     }
 
     fn admit<R>(
