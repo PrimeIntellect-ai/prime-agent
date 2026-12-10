@@ -299,7 +299,9 @@ pub async fn run_bundled_installer(
         let shell = trusted_shell().inspect_err(|_| {
             let _ = std::fs::remove_file(&script);
         })?;
-        let mut command = installer_child(&shell, prefix, None);
+        let mut command = installer_child(&shell, prefix, None).inspect_err(|_| {
+            let _ = std::fs::remove_file(&script);
+        })?;
         command
             .arg("-s")
             .arg("--")
@@ -408,7 +410,7 @@ async fn local_mode_preflight(
     args: &[&std::ffi::OsStr],
 ) -> std::result::Result<(), UpdateFailure> {
     let shell = trusted_shell()?;
-    let mut command = installer_child(&shell, prefix, None);
+    let mut command = installer_child(&shell, prefix, None)?;
     command
         .arg("-s")
         .arg("--")
@@ -614,30 +616,69 @@ fn trusted_shell() -> std::result::Result<std::path::PathBuf, UpdateFailure> {
         })
 }
 
-/// The installer child's working directory: a stable, user-owned
-/// directory that is never removed mid-run.
+/// The installer child's working directory: a private, persistent,
+/// user-owned directory under the agent state dir.
 ///
 /// Never the caller's cwd (an untrusted repository checkout can plant
 /// the modules and config a child would execute), never the shared temp
 /// directory (writable by every local user, and a hostile `TMPDIR` can
-/// aim it anywhere), and never a directory this run deletes: the
-/// installer's daemon restart spawns its successor supervisor with the
-/// installer child's cwd (`update_flow/daemon_restart.rs`), so a swept
-/// per-run directory would leave every restarted daemon running from a
-/// deleted cwd. The home directory satisfies all three (user-owned,
-/// persistent, never renamed by the publish); the canonicalized install
-/// prefix is the fallback when no home resolves — the publish step only
-/// renames inside the prefix, never the prefix itself, and a relative
-/// prefix must not resolve against the caller's possibly-hostile cwd.
-fn installer_child_cwd(prefix: &Path) -> PathBuf {
-    pa_types::platform::home_dir().unwrap_or_else(|| {
-        std::fs::canonicalize(prefix)
-            .unwrap_or_else(|_| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }))
-    })
+/// aim it anywhere), never the home directory itself (commonly
+/// world-traversable, and a relative or absent `HOME` must not resolve
+/// against the caller's cwd), and never a directory this run deletes:
+/// the installer's daemon restart spawns its successor supervisor with
+/// the installer child's cwd (`update_flow/daemon_restart.rs`), so a
+/// swept per-run directory would leave every restarted daemon running
+/// from a deleted cwd. `<agent-dir>/update-cwd` satisfies all of it:
+/// created `0700` (best effort on existing directories), then verified —
+/// a real, absolute, owner-only directory owned by the current user —
+/// before any child runs from it, and never removed.
+fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf, UpdateFailure> {
+    let failure = |message: String| UpdateFailure {
+        message: format!("could not resolve a private installer working directory: {message}"),
+    };
+    let Some(agent_dir) = agent_dir else {
+        return Err(failure(
+            "no agent state directory resolves (no home directory)".to_string(),
+        ));
+    };
+    if !agent_dir.is_absolute() {
+        return Err(failure(format!(
+            "the agent state directory {} is not absolute",
+            agent_dir.display()
+        )));
+    }
+    let cwd = agent_dir.join("update-cwd");
+    if let Err(error) = std::fs::create_dir_all(&cwd) {
+        return Err(failure(format!(
+            "could not create {}: {error}",
+            cwd.display()
+        )));
+    }
+    // Best effort on a directory an earlier run (or another tool) left
+    // with looser bits, then verified: a directory this user does not
+    // alone own is refused, never run from.
+    crate::platform::perms::restrict_dir(&cwd)
+        .map_err(|error| failure(format!("could not restrict {}: {error}", cwd.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(&cwd)
+            .map_err(|error| failure(format!("could not stat {}: {error}", cwd.display())))?;
+        if !metadata.is_dir()
+            || metadata.uid() != crate::platform::process::current_user_id()
+            || metadata.mode() & 0o777 != 0o700
+        {
+            return Err(failure(format!(
+                "{} is not an owner-only directory owned by this user",
+                cwd.display()
+            )));
+        }
+    }
+    Ok(cwd)
 }
 
 /// Build the installer's child command: [`trusted_shell`]'s interpreter
-/// running from [`installer_child_cwd`]'s stable user-owned directory
+/// running from [`installer_child_cwd`]'s private persistent directory
 /// (never the caller's cwd and never the shared temp directory), with the
 /// installer's env knobs (the caller completes it with the
 /// `-s --` form — the `curl|sh` one-liner's own — where the script rides
@@ -651,9 +692,11 @@ fn installer_child(
     shell: &Path,
     prefix: &Path,
     channel: Option<&'static str>,
-) -> tokio::process::Command {
+) -> std::result::Result<tokio::process::Command, UpdateFailure> {
     let mut command = tokio::process::Command::new(shell);
-    command.current_dir(installer_child_cwd(prefix));
+    command.current_dir(installer_child_cwd(
+        pa_types::platform::agent_dir().as_deref(),
+    )?);
     command.env(ENV_PREFIX, prefix);
     // The check knobs are the PRE-FLIGHT's alone: a user shell carrying
     // either would make the real run validate and exit without
@@ -667,7 +710,7 @@ fn installer_child(
     if let Some(channel) = channel.or_else(|| installed_channel(prefix)) {
         command.env(ENV_RELEASE_CHANNEL, channel);
     }
-    command
+    Ok(command)
 }
 
 /// Exec the script and wait for it: [`trusted_shell`]'s interpreter
@@ -696,7 +739,7 @@ async fn execute_script(
     let stdin = std::process::Stdio::from(script.try_clone().map_err(|error| UpdateFailure {
         message: format!("could not run the installer: {error}"),
     })?);
-    let mut command = installer_child(&shell, prefix, channel);
+    let mut command = installer_child(&shell, prefix, channel)?;
     command.arg("-s").arg("--").args(args).stdin(stdin);
     match output {
         InstallerOutput::Inherit => {
@@ -821,44 +864,76 @@ mod tests {
             .expect("worktree root")
     }
 
-    /// The installer child runs from the stable user-owned directory, never
-    /// the caller's cwd (an untrusted checkout) and never the shared temp
-    /// directory, and never a directory the run later deletes (the daemon
-    /// restart inherits it).
+    /// The installer child runs from the private persistent directory
+    /// under the agent state dir: created owner-only, owned by this user,
+    /// reused across runs, and never the caller's cwd, the home directory
+    /// itself, or the shared temp directory. A missing or non-absolute
+    /// agent dir, or one another user controls, is refused — never run
+    /// from.
+    #[cfg(unix)]
     #[test]
-    fn the_installer_child_runs_from_a_stable_user_owned_directory() {
-        let command = installer_child(Path::new("/bin/sh"), Path::new("/opt/prime-agent"), None);
-        let pinned = command
-            .as_std()
-            .get_current_dir()
-            .expect("the installer child pins a working directory");
-        let expected = installer_child_cwd(Path::new("/opt/prime-agent"));
+    fn the_installer_child_runs_from_a_private_stable_directory() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = dir.path().join("agent");
+        let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
+        // The pin is deterministic and under the agent state dir — the same
+        // directory every run, whatever the caller's cwd is.
         assert_eq!(
-            pinned, expected,
-            "the pinned cwd is the stable user-owned directory"
-        );
-        if let Some(home) = pa_types::platform::home_dir() {
-            assert_eq!(
-                pinned, home,
-                "the pinned cwd is the home directory when one resolves"
-            );
-        }
-        assert_ne!(
             pinned,
-            std::env::current_dir().expect("the test cwd"),
-            "the pinned cwd is never the caller's cwd"
+            agent.join("update-cwd"),
+            "the pinned cwd is the agent state dir's update-cwd subdirectory"
         );
+        // The built command pins exactly the resolver's directory (the
+        // env-resolved agent dir, whatever it is on this machine).
+        let command = installer_child(Path::new("/bin/sh"), Path::new("/opt/prime-agent"), None)
+            .expect("the installer child builds");
+        assert_eq!(
+            command
+                .as_std()
+                .get_current_dir()
+                .expect("the installer child pins a working directory"),
+            &installer_child_cwd(pa_types::platform::agent_dir().as_deref())
+                .expect("the env-resolved installer cwd")
+        );
+        let metadata = std::fs::symlink_metadata(&pinned).expect("stat the pinned cwd");
+        assert!(metadata.is_dir(), "the pinned cwd is a real directory");
+        assert_eq!(
+            metadata.uid(),
+            crate::platform::process::current_user_id(),
+            "the pinned cwd is owned by the current user"
+        );
+        assert_eq!(
+            metadata.mode() & 0o777,
+            0o700,
+            "the pinned cwd is owner-only"
+        );
+        // A repeated resolve reuses the same directory (nothing is swept:
+        // the daemon restart inherits the cwd).
+        assert_eq!(
+            installer_child_cwd(Some(&agent)).expect("re-resolve"),
+            pinned
+        );
+        // No agent dir (no home) is a clean refusal, never a fallback to
+        // the caller's cwd, `/`, or the shared temp directory.
+        let refused = installer_child_cwd(None).expect_err("no agent dir refuses");
         assert!(
-            !pinned.starts_with(std::env::temp_dir()),
-            "the pinned cwd is never the shared temp directory: {}",
-            pinned.display()
+            refused.message.contains("no agent state directory"),
+            "the refusal: {}",
+            refused.message
+        );
+        // A relative agent dir never resolves against the caller's cwd.
+        assert!(
+            installer_child_cwd(Some(Path::new("relative/agent"))).is_err(),
+            "a relative agent dir is refused"
         );
     }
 
     /// A module planted in the SHARED temp directory cannot reach a
-    /// python running from the stable installer cwd: the child's
-    /// `sys.path` cwd entry resolves inside the stable user-owned
-    /// directory, not the shared one the attacker can write.
+    /// python running from the private installer cwd: the child's
+    /// `sys.path` cwd entry resolves inside the owner-only directory,
+    /// not the shared one the attacker can write.
     #[cfg(unix)]
     #[test]
     fn the_stable_cwd_shields_python_from_the_shared_temp_directory() {
@@ -877,7 +952,8 @@ mod tests {
         std::fs::write(&planted, b"import sys; sys.exit(9)\n")
             .expect("plant the shadowing module in the shared temp root");
         let _guard = ProbeGuard(planted);
-        let cwd = installer_child_cwd(Path::new("/opt/prime-agent"));
+        let agent = tempfile::TempDir::new().unwrap();
+        let cwd = installer_child_cwd(Some(agent.path())).expect("resolve the installer cwd");
         let run = |current_dir: &Path| {
             std::process::Command::new("python3")
                 .arg("-B")
