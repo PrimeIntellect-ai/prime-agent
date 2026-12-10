@@ -1,0 +1,1 @@
+- Fixed MCP OAuth security: server-issued access tokens are now sent literally (a malicious OAuth MCP server can no longer exfiltrate environment variables by naming one as the token), and the local OAuth callback only settles on a redirect whose `state` matches the login (a mismatched callback can no longer wedge the login).

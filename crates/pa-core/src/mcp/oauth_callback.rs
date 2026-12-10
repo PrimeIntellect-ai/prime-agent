@@ -95,8 +95,13 @@ pub struct CallbackServer {
 
 impl CallbackServer {
     /// Bind a registered port exactly, or the first free DCR candidate. Never substitute
-    /// an unregistered redirect port when the registered one is occupied.
-    pub async fn start(label: &str, callback_port: Option<u16>) -> Result<Self> {
+    /// an unregistered redirect port when the registered one is occupied. Only a redirect
+    /// whose `state` matches `expected_state` (the login's CSRF token) settles the login.
+    pub async fn start(
+        label: &str,
+        callback_port: Option<u16>,
+        expected_state: &str,
+    ) -> Result<Self> {
         let host = callback_host();
         let mut last_error: Option<String> = None;
         for port in candidate_ports(callback_port)? {
@@ -111,6 +116,7 @@ impl CallbackServer {
             let task_shared = Arc::clone(&shared);
             let listener = Arc::new(Mutex::new(Some(listener)));
             let task_listener = Arc::clone(&listener);
+            let expected_state = expected_state.to_string();
             let listener_task = tokio::spawn(async move {
                 loop {
                     let accepted = futures::future::poll_fn(|cx| {
@@ -125,8 +131,9 @@ impl CallbackServer {
                         break;
                     };
                     let shared = Arc::clone(&task_shared);
+                    let expected_state = expected_state.clone();
                     tokio::spawn(async move {
-                        serve_callback(stream, &shared).await;
+                        serve_callback(stream, &shared, &expected_state).await;
                     });
                 }
             });
@@ -206,8 +213,14 @@ impl Drop for CallbackServer {
     }
 }
 
-/// One browser request: read it, answer it, settle the login's waiter.
-async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShared) {
+/// One browser request: read it, answer it, settle the login's waiter. Only a
+/// redirect carrying the login's own `expected_state` settles; anything else
+/// answers 400 and leaves the listener alive for the legitimate redirect.
+async fn serve_callback(
+    mut stream: tokio::net::TcpStream,
+    shared: &CallbackShared,
+    expected_state: &str,
+) {
     let Some(request) = read_request_head(&mut stream).await else {
         let _ = write_response(
             &mut stream,
@@ -239,6 +252,15 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
     let code = query_param(query, "code");
     let state = query_param(query, "state");
     let error = query_param(query, "error");
+    if state.as_deref() != Some(expected_state) {
+        let _ = write_response(
+            &mut stream,
+            "400 Bad Request",
+            oauth_error_page("Prime Agent", "State mismatch."),
+        )
+        .await;
+        return;
+    }
     if let Some(error) = error {
         shared.settle(None).await;
         let _ = write_response(
@@ -363,7 +385,7 @@ mod tests {
         // An accept loop can exit while a previously accepted request is still completing.
         // Complete listener cleanup first so input cancellation will not yield on a join.
         for _ in 0..64 {
-            let server = CallbackServer::start("Slack", /*callback_port*/ None)
+            let server = CallbackServer::start("Slack", /*callback_port*/ None, "state")
                 .await
                 .unwrap();
             let task = server.listener_task.lock().unwrap().take().unwrap();
@@ -391,7 +413,9 @@ mod tests {
         let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
-        let server = CallbackServer::start("Slack", Some(port)).await.unwrap();
+        let server = CallbackServer::start("Slack", Some(port), "state")
+            .await
+            .unwrap();
         drop(server);
         let rebound = std::net::TcpListener::bind(("127.0.0.1", port))
             .expect("dropping the callback must release its registered port immediately");
@@ -402,14 +426,16 @@ mod tests {
     async fn registered_port_is_exact_and_released_after_cancel() {
         let blocker = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = blocker.local_addr().unwrap().port();
-        let error = CallbackServer::start("Slack", Some(port))
+        let error = CallbackServer::start("Slack", Some(port), "state")
             .await
             .unwrap_err();
         assert!(error
             .to_string()
             .contains(&format!("registered port {port}")));
         drop(blocker);
-        let server = CallbackServer::start("Slack", Some(port)).await.unwrap();
+        let server = CallbackServer::start("Slack", Some(port), "state")
+            .await
+            .unwrap();
         assert_eq!(
             server.redirect_uri(),
             format!("http://localhost:{port}/callback")
@@ -443,7 +469,7 @@ mod tests {
         let Ok(blocker) = std::net::TcpListener::bind(("127.0.0.1", CALLBACK_PORT_BASE)) else {
             return;
         };
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
+        let server = CallbackServer::start("Linear", /*callback_port*/ None, "state")
             .await
             .unwrap();
         assert_ne!(server.redirect_uri(), redirect_uri_for(CALLBACK_PORT_BASE));
@@ -453,7 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn callback_flow_settles_code_and_state() {
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
+        let server = CallbackServer::start("Linear", /*callback_port*/ None, "the-state")
             .await
             .unwrap();
         let response = pa_ai::utils::tls::http_client_builder()
@@ -477,15 +503,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mismatched_state_callbacks_never_settle_the_listener() {
+        let server = CallbackServer::start("Linear", None, "the-state")
+            .await
+            .unwrap();
+        let client = pa_ai::utils::tls::http_client_builder().build().unwrap();
+        for target in [
+            "/callback?code=attacker-code&state=wrong-state",
+            "/callback?code=attacker-code",
+            "/callback?error=access_denied&state=wrong-state",
+            "/callback?error=access_denied",
+        ] {
+            let response = client
+                .get(format!("http://127.0.0.1:{}{target}", server.port))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{target}"
+            );
+        }
+        let response = client
+            .get(format!(
+                "http://127.0.0.1:{}/callback?code=the-code&state=the-state",
+                server.port
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            server.wait_for_code().await,
+            Some(CallbackCode {
+                code: "the-code".to_string(),
+                state: "the-state".to_string(),
+            }),
+            "the legitimate redirect settles after the mismatched ones were refused"
+        );
+    }
+
+    #[tokio::test]
     async fn error_callback_settles_none() {
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
+        let server = CallbackServer::start("Linear", /*callback_port*/ None, "the-state")
             .await
             .unwrap();
         let response = pa_ai::utils::tls::http_client_builder()
             .build()
             .unwrap()
             .get(format!(
-                "http://127.0.0.1:{}/callback?error=access_denied",
+                "http://127.0.0.1:{}/callback?error=access_denied&state=the-state",
                 server.port
             ))
             .send()
@@ -497,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_route_is_404_without_settling() {
-        let server = CallbackServer::start("Linear", /*callback_port*/ None)
+        let server = CallbackServer::start("Linear", /*callback_port*/ None, "state")
             .await
             .unwrap();
         let response = pa_ai::utils::tls::http_client_builder()
@@ -519,7 +587,9 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("callbackPort"));
-        let error = CallbackServer::start("fixture", Some(0)).await.unwrap_err();
+        let error = CallbackServer::start("fixture", Some(0), "state")
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("callbackPort"));
     }
 
@@ -529,11 +599,15 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
         {
-            let first = CallbackServer::start("Linear", Some(port)).await.unwrap();
+            let first = CallbackServer::start("Linear", Some(port), "state")
+                .await
+                .unwrap();
             assert_eq!(first.redirect_uri(), redirect_uri_for(port));
         }
         tokio::task::yield_now().await;
-        let second = CallbackServer::start("Linear", Some(port)).await.unwrap();
+        let second = CallbackServer::start("Linear", Some(port), "state")
+            .await
+            .unwrap();
         assert_eq!(second.redirect_uri(), redirect_uri_for(port));
     }
 }

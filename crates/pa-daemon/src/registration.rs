@@ -432,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn worker_registers_then_re_registers_with_same_identity() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = crate::test_support::restricted_temp_dir();
         let supervisor_socket = dir.path().join("supervisor.sock");
         // No listener yet: the first attempts must fail and retry with
         // backoff until the supervisor appears.
@@ -510,7 +510,7 @@ mod tests {
     /// in-place `SessionCreated` re-registration can carry the unknown-worker verdict.
     #[tokio::test]
     async fn a_definitive_rejection_on_the_held_connection_retires() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = crate::test_support::restricted_temp_dir();
         let supervisor_socket = dir.path().join("supervisor.sock");
         let config = test_config(dir.path(), &supervisor_socket);
         let handle = start(&config).expect("registration starts");
@@ -563,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tombstoned_registration_refusal_retires_the_worker() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = crate::test_support::restricted_temp_dir();
         let supervisor_socket = dir.path().join("supervisor.sock");
         let config = test_config(dir.path(), &supervisor_socket);
         let listener = bind_transport(&supervisor_socket).await.expect("bind");
@@ -626,7 +626,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_definitive_rejection_retires_and_a_transient_one_retries() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+        let dir = crate::test_support::restricted_temp_dir();
         let supervisor_socket = dir.path().join("supervisor.sock");
         let config = test_config(dir.path(), &supervisor_socket);
         let handle = start(&config).expect("registration starts");

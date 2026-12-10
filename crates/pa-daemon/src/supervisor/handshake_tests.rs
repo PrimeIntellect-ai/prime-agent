@@ -78,6 +78,7 @@ async fn answer_supervisor_frame(socket: &mut FakeWorkerSocket, request_id: &str
 async fn handshake_channel_stays_private_until_auth_answers() {
     let dir = Path::new("/tmp").join(format!("pa-handshake-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let socket_path = dir.join("worker.sock");
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -168,6 +169,7 @@ async fn handshake_channel_stays_private_until_auth_answers() {
 async fn the_scoped_abort_gate_reads_the_workers_own_advertisement() {
     let dir = std::env::temp_dir().join(format!("pa-handshake-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let socket_path = dir.join("worker.sock");
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -266,7 +268,7 @@ async fn cancelled_auth_closes_socket_without_leaving_pending() {
 }
 
 async fn run_silent_peer_auth(cancel_connect: bool) {
-    let dir = tempfile::TempDir::new().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let socket_path = dir.path().join("worker.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -345,6 +347,7 @@ async fn run_silent_peer_auth(cancel_connect: bool) {
 async fn a_mid_handshake_registration_cannot_kill_the_handshake() {
     let dir = Path::new("/tmp").join(format!("pa-wedge-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let socket_path = dir.join("worker.sock");
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -519,7 +522,7 @@ async fn a_stale_epoch_never_overwrites_the_installed_channel() {
 /// ends the epoch, so a crashed worker never reads as connected.
 #[tokio::test]
 async fn an_ended_connection_never_installs_its_channel() {
-    let dir = tempfile::TempDir::new().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
         "version": 2, "workerId": "w-ended", "pid": 0, "socketPath": "/tmp/none.sock",
         "recoveryJournalPath": "/tmp/none.jsonl", "supervisorSocketPath": "/tmp/none.sock",
@@ -552,6 +555,7 @@ async fn an_ended_connection_never_installs_its_channel() {
 async fn a_lost_worker_connection_fails_its_in_flight_route() {
     let dir = Path::new("/tmp").join(format!("pa-lost-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let socket_path = dir.join("worker.sock");
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
@@ -643,7 +647,7 @@ async fn a_lost_worker_connection_fails_its_in_flight_route() {
 /// and the descriptor names the relaunch's spawn instead of `ready`.
 #[tokio::test]
 async fn a_retry_after_a_lost_connection_relaunches_the_worker() {
-    let dir = tempfile::TempDir::new().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let socket_path = dir.path().join("worker.sock");
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();

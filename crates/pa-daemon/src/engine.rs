@@ -457,7 +457,7 @@ pub trait SessionEngine: Send + Sync {
 
     /// An agent message from one of this session's RLM children reached this
     /// session: the child's terminal no-reply notice can be withheld.
-    fn mark_child_reply(&self, _child_active_session_id: &str) {}
+    fn mark_child_reply(&self, _child_active_session_id: &str, _child_session_id: Option<&str>) {}
 
     /// The session's RLM children as wire snapshots (the `get_rlm_children`
     /// response and the context-tree children).

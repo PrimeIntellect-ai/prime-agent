@@ -7,7 +7,7 @@ use crate::test_support::{live_kernel_python, KernelEnvOverride};
 /// never the goal accounting.
 #[test]
 fn abort_in_flight_turn_cancels_a_mid_provider_wait() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     let script = json!({
@@ -378,7 +378,7 @@ fn settled_turn_emits_the_run_agent_end_payload() {
 /// failed row left the loop context first), and its opening frames forward.
 #[test]
 fn retried_run_restarts_with_its_own_agent_frames() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
         dir.path().join("agent").join("settings.json"),
@@ -516,7 +516,7 @@ fn abort_in_flight_turn_cancels_a_running_kernel_cell() {
         ("PRIME_AGENT_CODING_AGENT_DIR", None),
         ("PRIME_API_KEY", None),
     ]);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
         agent_dir: dir.path().join("agent"),

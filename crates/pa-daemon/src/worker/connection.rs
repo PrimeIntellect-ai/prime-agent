@@ -248,7 +248,13 @@ impl Worker {
         // successor's file at the same path survives this worker's exit.
         *self.bound_socket_identity.lock().unwrap() =
             crate::socket::socket_identity(&self.config.socket_path);
-        crate::socket::restrict_socket_path(&self.config.socket_path);
+        if let Err(error) = crate::socket::restrict_socket_path(&self.config.socket_path) {
+            drop(listener);
+            let identity = self.bound_socket_identity.lock().unwrap().clone();
+            crate::socket::cleanup_socket_path_after_close(&self.config.socket_path, identity);
+            self.listener_closed.notify_one();
+            return Err(error);
+        }
         match WorkerRecoveryJournal::open(&self.config.recovery_journal_path) {
             Ok(journal) => *self.recovery.lock().unwrap() = Some(journal),
             Err(error) => {
@@ -282,6 +288,10 @@ impl Worker {
                             eprintln!("[worker {}] accepted connection", std::process::id());
                         }
                         accepted
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        eprintln!("pa-daemon worker rejected unauthorized peer: {error}");
+                        continue;
                     }
                     Err(error) => break Some(anyhow!("worker accept: {error}")),
                 },

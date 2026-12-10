@@ -1,0 +1,1 @@
+- Reconciled `ChildRecord.active_session_id` from live worker summaries and durable `sessionId` child replies so RLM settle watchers stop polling superseded worker IDs and no longer emit spurious `completed_without_reply` notices after worker replacement.

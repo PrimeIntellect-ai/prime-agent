@@ -61,14 +61,25 @@ fn spawn_daemon(socket: &std::path::Path, agent_dir: &std::path::Path) -> Daemon
     spawn_daemon_in(socket, agent_dir, &std::env::current_dir().unwrap())
 }
 
-#[allow(clippy::zombie_processes)] // the timeout path exits the test process
 fn spawn_daemon_in(
     socket: &std::path::Path,
     agent_dir: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Daemon {
+    spawn_daemon_with_env(socket, agent_dir, cwd, &[], &[])
+}
+
+#[allow(clippy::zombie_processes)] // the timeout path exits the test process
+fn spawn_daemon_with_env(
+    socket: &std::path::Path,
+    agent_dir: &std::path::Path,
+    cwd: &std::path::Path,
+    set_env: &[(&str, &str)],
+    remove_env: &[&str],
+) -> Daemon {
     let binary = env!("CARGO_BIN_EXE_pa-daemon");
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .current_dir(cwd)
         .arg("supervisor")
         .arg("--socket")
@@ -83,9 +94,14 @@ fn spawn_daemon_in(
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
             "15000",
-        )
-        .spawn()
-        .expect("spawn pa-daemon supervisor");
+        );
+    for key in remove_env {
+        command.env_remove(key);
+    }
+    for (key, value) in set_env {
+        command.env(key, value);
+    }
+    let child = command.spawn().expect("spawn pa-daemon supervisor");
     daemon_socket::wait_until_listening(socket, Duration::from_secs(10));
     Daemon {
         child,

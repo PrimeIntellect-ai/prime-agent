@@ -4547,6 +4547,20 @@ class FactoryExecutor:
                     )
                 else:
                     entry.status = "done"
+                    if state.spec.get("foreach") is not None:
+                        if "emit" in state.spec:
+                            kinds = _declared_port_types(state.spec, "outputs")
+                            entry.outputs = {
+                                out["name"]: []
+                                for out in (state.spec["emit"].get("outputs") or [])
+                                if kinds.get(out["name"]) != "text"
+                            }
+                        else:
+                            entry.outputs = {
+                                out["name"]: []
+                                for out in (state.spec.get("outputs") or [])
+                                if out.get("type") == "json"
+                            }
                     self._event(
                         run, "node_ready", node=state_id, entry=entry.index,
                         detail="foreach expanded to zero items; nothing to run",
@@ -5121,7 +5135,7 @@ class FactoryExecutor:
             # otherwise: a second verified death (or an entry a sibling
             # failed first) takes the normal retries/policy path below
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_use_count or 0
+        instance.tool_uses = result.tool_uses or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         child_reason: str | None = None
@@ -5221,7 +5235,7 @@ class FactoryExecutor:
             await self._settle_emitted(run, state, entry)
             return
         generation = run.loop_generation
-        capture_failure = await self._capture_outputs(run, state, entry)
+        capture_failure, capture_failed_instances = await self._capture_outputs(run, state, entry)
         if (
             entry.status != "running"
             or run.loop_generation != generation
@@ -5240,11 +5254,12 @@ class FactoryExecutor:
             # Every omitted instance is error before the first failure
             # can publish an escalate pause: a resume() during that
             # pause notice re-admits all of them, not only the first.
-            for failed_instance in failed_instances:
+            targets = capture_failed_instances or failed_instances
+            for failed_instance in targets:
                 failed_instance.status = "error"
                 failed_instance.provisional = True
                 failed_instance.capture_failed = True
-            for failed_instance in failed_instances:
+            for failed_instance in targets:
                 if failed_instance.status != "error":
                     continue
                 await self._apply_instance_failure(
@@ -5345,7 +5360,7 @@ class FactoryExecutor:
         # Preserve the verified death as pending; resume admits it for free
         # instead of collecting the deleted child again.
         instance.duration_ms = result.duration_ms
-        instance.tool_uses = result.tool_use_count or 0
+        instance.tool_uses = result.tool_uses or 0
         run.settle_count += 1
         run.tool_use_total += instance.tool_uses
         instance.infra_respawned = True
@@ -5604,17 +5619,18 @@ class FactoryExecutor:
                 retry=False,
             )
 
-    def _capture_ports(self, state: _StateRun, entry: _StateEntry) -> None:
-        """Capture the state's declared output ports from the entry's answer.
+    def _capture_ports(self, state: _StateRun, entry: _StateEntry) -> list[_NodeInstance]:
+        """Capture the state's declared output ports from the entry's answer(s).
 
-        Text ports keep the captured string; json ports parse as in V1
-        binding, with the parse error recorded on the settle so a reader
-        (guard or input binding) fails deterministically instead of
-        re-parsing. A capture cut at the binding cap names the size and the
-        cap in the parse error.
+        For a ``foreach`` state, ``text`` outputs keep the joined answer while
+        ``json`` outputs parse each instance's answer independently in instance
+        order and bind a list (empty list for zero instances). Returns the
+        instances whose own JSON output failed to capture.
         """
         outputs: dict[str, Any] = {}
         errors: dict[str, str] = {}
+        failed_by_index: dict[int, _NodeInstance] = {}
+        is_foreach = state.spec.get("foreach") is not None
         truncated_at = (
             len(entry.answer) if entry.answer is not None and len(entry.answer) >= ANSWER_BINDING_CAP else None
         )
@@ -5623,6 +5639,37 @@ class FactoryExecutor:
             if port_type == "text":
                 if entry.answer is not None:
                     outputs[name] = entry.answer
+                continue
+            if is_foreach:
+                if not entry.instances:
+                    outputs[name] = []
+                    continue
+                values: list[Any] = []
+                port_error: str | None = None
+                for instance in entry.instances:
+                    if instance.answer is None:
+                        failed_by_index[instance.index] = instance
+                        if port_error is None:
+                            port_error = (
+                                f"output {name!r} captured no value from foreach instance {instance.index}"
+                            )
+                        continue
+                    inst_truncated = (
+                        len(instance.answer) if len(instance.answer) >= ANSWER_BINDING_CAP else None
+                    )
+                    parsed, error = _parse_json_output(
+                        instance.answer, name, truncated_at=inst_truncated
+                    )
+                    if error is None:
+                        values.append(parsed)
+                    else:
+                        failed_by_index[instance.index] = instance
+                        if port_error is None:
+                            port_error = f"foreach instance {instance.index}: {error}"
+                if port_error is None:
+                    outputs[name] = values
+                else:
+                    errors[name] = port_error
                 continue
             if entry.answer is None:
                 continue
@@ -5633,8 +5680,11 @@ class FactoryExecutor:
                 errors[name] = error
         entry.outputs = outputs
         entry.output_errors = errors
+        return [instance for instance in entry.instances if instance.index in failed_by_index]
 
-    async def _capture_outputs(self, run: FactoryRun, state: _StateRun, entry: _StateEntry) -> str | None:
+    async def _capture_outputs(
+        self, run: FactoryRun, state: _StateRun, entry: _StateEntry
+    ) -> tuple[str | None, list[_NodeInstance]]:
         """Capture the settle's outputs, retrying the capture once.
 
         A settle can race the child's answer capture on the host side (a
@@ -5650,7 +5700,7 @@ class FactoryExecutor:
         joined port errors return as the task-failure reason, ``None``
         when every declared port bound a value.
         """
-        self._capture_ports(state, entry)
+        failed_instances = self._capture_ports(state, entry)
         declared = state.spec.get("outputs") or []
         # Presence, not truthiness: a port that parsed as JSON null is a
         # captured value (a downstream binding reads null from it), so the
@@ -5659,10 +5709,10 @@ class FactoryExecutor:
         if not declared or not any(
             out.get("name") not in (entry.outputs or {}) for out in declared
         ):
-            return None  # every declared port bound a value
+            return None, []  # every declared port bound a value
         refreshed = await self._refresh_entry_answers(run, state, entry)
         if refreshed:
-            self._capture_ports(state, entry)
+            failed_instances = self._capture_ports(state, entry)
         failures = []
         for out in declared:
             name = out.get("name")
@@ -5680,7 +5730,7 @@ class FactoryExecutor:
                     detail=f"output {name!r} did not bind after one capture retry",
                 )
                 failures.append(error)
-        return "; ".join(failures) or None
+        return ("; ".join(failures) or None), failed_instances
 
     async def _refresh_entry_answers(self, run: FactoryRun, state: _StateRun, entry: _StateEntry) -> bool:
         """Refresh settled answers, waiting one bounded poll window for a

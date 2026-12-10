@@ -64,6 +64,7 @@ pub(super) async fn serve(
                         ErrorKind::ConnectionAborted
                             | ErrorKind::ConnectionReset
                             | ErrorKind::Interrupted
+                            | ErrorKind::PermissionDenied
                     ) {
                         supervisor.log_line(&format!(
                             "supervisor accept error (recoverable), retrying: {error}"
@@ -197,6 +198,7 @@ mod tests {
                     accept_error(ErrorKind::ConnectionAborted, "aborted"),
                     accept_error(ErrorKind::ConnectionReset, "reset"),
                     accept_error(ErrorKind::Interrupted, "interrupted"),
+                    accept_error(ErrorKind::PermissionDenied, "wrong peer uid"),
                     Ok(accepted_stream()),
                 ]
                 .into(),

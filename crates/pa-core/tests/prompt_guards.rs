@@ -68,6 +68,7 @@ fn session_options<'a>(
         factory_child: None,
         refine_child: false,
         daemonless: false,
+        cell_wait_budget: false,
         can_spawn: false,
     }
 }
