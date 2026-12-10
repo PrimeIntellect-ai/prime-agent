@@ -187,26 +187,54 @@ impl InboxRouter {
     /// waits behind a running turn, or `None` when the caller delivers
     /// the notice directly (`agentInbox.enabled` is off).
     pub(crate) fn route(&self, notice: InboxNotice, lane: Lane) -> Option<bool> {
+        self.route_notice(notice, lane, true)
+    }
+
+    /// [`Self::route`], except a closing session refuses the notice
+    /// (`None`): during a replacement the published store is already the
+    /// successor's, and the caller's direct lane row keeps the notice with
+    /// the outgoing session.
+    pub(crate) fn route_unless_closed(&self, notice: InboxNotice, lane: Lane) -> Option<bool> {
+        self.route_notice(notice, lane, false)
+    }
+
+    fn route_notice(&self, notice: InboxNotice, lane: Lane, closed_stores: bool) -> Option<bool> {
         // Read before the lock: the settings lookup touches the disk.
         let wake_delay = wake_delay(&notice, self.engine.upgrade().as_deref());
-        let allow_inline = self.record_arrival();
-        self.admission(|core, inbox, closed| {
+        self.arrival_admission(|core, inbox, closed, allow_inline| {
+            if closed && !closed_stores {
+                return (None, false);
+            }
             (
-                store_and_announce(core, inbox, closed, notice, lane, wake_delay, allow_inline),
+                Some(store_and_announce(
+                    core,
+                    inbox,
+                    closed,
+                    notice,
+                    lane,
+                    wake_delay,
+                    allow_inline,
+                )),
                 true,
             )
         })
+        .flatten()
     }
 
-    /// Record one arrival with the session's frequency router and answer
-    /// whether its wake row may inline items
-    /// ([`record_arrival_allow_inline`]). Read before the core lock: the
-    /// settings lookup touches the disk.
-    pub(crate) fn record_arrival(&self) -> bool {
-        self.engine
-            .upgrade()
-            .as_deref()
-            .is_none_or(record_arrival_allow_inline)
+    /// [`Self::admission`] for one routed arrival: the arrival is recorded
+    /// with the session's frequency router only once notices route to the
+    /// inbox, and `f` also gets whether its wake row may inline items
+    /// ([`record_arrival_allow_inline`]). Recorded before the core lock:
+    /// the settings lookup touches the disk.
+    pub(crate) fn arrival_admission<R>(
+        &self,
+        f: impl FnOnce(&mut SessionCore, &SessionInbox, bool, bool) -> (R, bool),
+    ) -> Option<R> {
+        let engine = self.routing_engine()?;
+        let allow_inline = record_arrival_allow_inline(&engine);
+        self.admit(engine, |core, inbox, closed| {
+            f(core, inbox, closed, allow_inline)
+        })
     }
 
     /// Store one notice in the session's inbox without announcing it: an
@@ -236,7 +264,14 @@ impl InboxRouter {
         &self,
         f: impl FnOnce(&mut SessionCore, &SessionInbox, bool) -> (R, bool),
     ) -> Option<R> {
-        let engine = self.routing_engine()?;
+        self.admit(self.routing_engine()?, f)
+    }
+
+    fn admit<R>(
+        &self,
+        engine: Arc<AgentSessionEngine>,
+        f: impl FnOnce(&mut SessionCore, &SessionInbox, bool) -> (R, bool),
+    ) -> Option<R> {
         let (result, admitted, closed) = {
             let mut core = self.core.lock().unwrap();
             let inbox = engine.inbox()?;

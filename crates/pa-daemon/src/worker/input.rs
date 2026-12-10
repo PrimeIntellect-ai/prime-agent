@@ -300,7 +300,7 @@ impl Worker {
         ) else {
             return false;
         };
-        router.route(fields, lane).is_some()
+        router.route_unless_closed(fields, lane).is_some()
     }
 
     /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue

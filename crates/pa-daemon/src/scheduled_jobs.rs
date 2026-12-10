@@ -105,8 +105,7 @@ impl QueueHooks {
     /// fire (`agentInbox.enabled: false`).
     fn route_heartbeat_fire(&self, job: &AgentCronJob) -> Option<RoutedFire> {
         let router = self.inbox_router.get()?;
-        let allow_inline = router.record_arrival();
-        router.admission(|core, inbox, closed| {
+        router.arrival_admission(|core, inbox, closed, allow_inline| {
             if !core.created || core.shutdown_requested {
                 return (Some(RoutedFire::Skipped), false);
             }
