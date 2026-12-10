@@ -17,17 +17,22 @@ use tokio::io::AsyncBufRead;
 /// keeps running after its owner's last connection closes.
 const OWNED_WORKER_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
 
-/// The most bytes one client command line may hold, newline included: the
-/// worker plane's private-frame header cap. A client that streams bytes
-/// without a newline (or one oversized line) is dropped at this bound
-/// instead of growing the connection's memory without limit.
-const MAX_CLIENT_LINE_BYTES: usize = 1024 * 1024;
+/// The most bytes one client command line may hold, newline included,
+/// aligned with the kernel plane's protocol line cap
+/// (`MAX_PROTOCOL_LINE_BYTES`): the largest legitimate single line is a
+/// `prompt_and_wait` carrying base64 images (the CLI's file processor
+/// allows 4.5 MB of base64 per image, several per prompt) or an ACP
+/// prompt with image blocks, all serialized onto one JSONL line. A
+/// client that streams bytes without a newline (or one oversized line)
+/// is dropped at this bound instead of growing the connection's memory
+/// without limit.
+const MAX_CLIENT_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Read one newline-terminated command line into `line`, bounded: the
 /// buffer stops at `MAX_CLIENT_LINE_BYTES + 1` bytes, so a newline-free
 /// stream cannot grow memory without limit. The caller treats a line
-/// longer than `MAX_CLIENT_LINE_BYTES` as a protocol violation and closes
-/// the connection.
+/// longer than `MAX_CLIENT_LINE_BYTES` as a protocol violation, answers
+/// with a `command too large` failure, and closes the connection.
 async fn read_client_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
@@ -224,8 +229,24 @@ impl Supervisor {
                     // At end of stream, bytes a cancelled read took are still
                     // buffered: they are the client's last command, even
                     // without its newline. The next read finds `line` empty.
-                    // An over-limit line is a protocol violation: drop it.
-                    if read == 0 || line.len() > MAX_CLIENT_LINE_BYTES {
+                    // An over-limit line is a protocol violation: answer with
+                    // an actionable failure, then close.
+                    if line.len() > MAX_CLIENT_LINE_BYTES {
+                        let _ = write_line(
+                            &mut writer,
+                            &response_line(&response_failure(
+                                None,
+                                "parse",
+                                &format!(
+                                    "command too large: the line exceeds {MAX_CLIENT_LINE_BYTES} bytes"
+                                ),
+                                None,
+                            )),
+                        )
+                        .await;
+                        break 'serve Ok(());
+                    }
+                    if read == 0 {
                         break 'serve Ok(());
                     }
                     let Ok(line) = String::from_utf8(std::mem::take(&mut line)) else {
@@ -1371,6 +1392,79 @@ mod tests {
             line.len()
         );
         assert!(!line.contains(&b'\n'));
+    }
+
+    /// An over-limit line is answered with an actionable `command too large`
+    /// failure instead of a silent close, so the caller can report the
+    /// rejection (a legitimate image-bearing command sits far below the cap).
+    #[tokio::test]
+    async fn an_oversized_client_line_is_answered_with_a_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let socket_path = dir.path().join("client.sock");
+        let listener = pa_types::platform::transport::bind_transport(&socket_path)
+            .await
+            .expect("bind the test client listener");
+        let served = {
+            let supervisor = Arc::clone(&supervisor);
+            tokio::spawn(async move {
+                let stream = listener.accept().await.expect("accept the test client");
+                supervisor.handle_client(stream).await.expect("serve");
+            })
+        };
+        let client = pa_types::platform::transport::connect_transport(&socket_path)
+            .await
+            .expect("connect the test client");
+        let (read_half, write_half) = client.split();
+        let mut reader = BufReader::new(read_half);
+        let mut writer = write_half;
+        // The hello line arrives first; consume it so the failure is the next line.
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("read the hello");
+        assert!(hello.contains("daemon_hello"), "the hello line: {hello}");
+        // Stream a newline-free flood past the cap; the supervisor stops
+        // reading at the bound and closes, so later writes fail harmlessly.
+        let flood = tokio::spawn(async move {
+            let chunk = vec![b'x'; 1024 * 1024];
+            let rounds = MAX_CLIENT_LINE_BYTES / chunk.len() + 2;
+            for _ in 0..rounds {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = String::new();
+        reader
+            .read_line(&mut response)
+            .await
+            .expect("read the failure");
+        assert!(
+            response.contains("command too large"),
+            "the failure line: {response}"
+        );
+        assert!(
+            response.contains("\"success\":false"),
+            "the failure line: {response}"
+        );
+        // The failure is the last line: the connection ends after it. The
+        // peer still holds unread flood bytes, so its close arrives as a
+        // reset, never as more data — the trailing read sees EOF or a
+        // connection error.
+        flood.abort();
+        let mut trailing = String::new();
+        match reader.read_line(&mut trailing).await {
+            Ok(0) => {}
+            Ok(_) => panic!("no further lines, got: {trailing}"),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("the trailing read failed: {error}"),
+        }
+        served.await.expect("the serve loop exited cleanly");
     }
 
     /// A response-write failure can retire the serve loop while an accepted
