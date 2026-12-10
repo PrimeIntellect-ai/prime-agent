@@ -183,7 +183,7 @@ impl Supervisor {
         if matches!(admission, RouteAdmission::ClientRequest) && resident.route_state().retired() {
             return Err(anyhow!(WORKER_NOT_CONNECTED));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         let request_id = uuid::Uuid::new_v4().to_string();
         resident
             .pending
@@ -192,10 +192,17 @@ impl Supervisor {
             .insert(request_id.clone(), reply_tx);
         // A full channel means the writer pump is wedged: client commands answer the same
         // overload refusal (a cancelled send enqueues nothing, so a retry cannot duplicate).
+        let (committed_tx, mut committed_rx) = if enqueue_done.is_some() {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let request = WorkerRequest {
             request_id: request_id.clone(),
             command_type: command_type.to_string(),
             payload,
+            committed: committed_tx,
         };
         let unsent = match cmd_tx.try_send(request) {
             Ok(()) => None,
@@ -229,8 +236,25 @@ impl Supervisor {
                 }
             }
         }
-        drop(enqueue_done.take());
-        match tokio::time::timeout_at(deadline, reply_rx).await {
+        let reply_outcome = loop {
+            if let Some(rx) = committed_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    committed = rx => {
+                        committed_rx = None;
+                        if committed.is_ok() {
+                            drop(enqueue_done.take());
+                        }
+                    }
+                    outcome = tokio::time::timeout_at(deadline, &mut reply_rx) => {
+                        break outcome;
+                    }
+                }
+            } else {
+                break tokio::time::timeout_at(deadline, &mut reply_rx).await;
+            }
+        };
+        match reply_outcome {
             // The writer pump resolves provably-unsent requests with the not-connected
             // failure: surface it as the retryable route error, not a worker response.
             Ok(Ok(WorkerReply::Typed(response)))

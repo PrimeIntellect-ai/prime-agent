@@ -774,6 +774,9 @@ impl Supervisor {
                     }
                     break;
                 }
+                if let Some(committed) = request.committed {
+                    let _ = committed.send(());
+                }
             }
             // Requests still queued when the pump ends were never written:
             // provably unsent, so they carry the same retryable failure.
