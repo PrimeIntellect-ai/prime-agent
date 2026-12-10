@@ -299,8 +299,13 @@ pub async fn run_bundled_installer(
         let shell = trusted_shell().inspect_err(|_| {
             let _ = std::fs::remove_file(&script);
         })?;
-        let mut command = installer_child(&shell, prefix, None, pa_types::platform::agent_dir().as_deref())
-            .inspect_err(|_| {
+        let mut command = installer_child(
+            &shell,
+            prefix,
+            None,
+            pa_types::platform::agent_dir().as_deref(),
+        )
+        .inspect_err(|_| {
             let _ = std::fs::remove_file(&script);
         })?;
         command
@@ -411,8 +416,12 @@ async fn local_mode_preflight(
     args: &[&std::ffi::OsStr],
 ) -> std::result::Result<(), UpdateFailure> {
     let shell = trusted_shell()?;
-    let mut command =
-        installer_child(&shell, prefix, None, pa_types::platform::agent_dir().as_deref())?;
+    let mut command = installer_child(
+        &shell,
+        prefix,
+        None,
+        pa_types::platform::agent_dir().as_deref(),
+    )?;
     command
         .arg("-s")
         .arg("--")
@@ -1148,7 +1157,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &agent).expect("plant the agent-dir symlink");
         let pinned = installer_child_cwd(Some(&agent)).expect("the resolved cwd");
         assert!(
-            pinned.starts_with(&target),
+            pinned.starts_with(target.canonicalize().expect("canonical target")),
             "the child runs from the resolved target: {}",
             pinned.display()
         );
