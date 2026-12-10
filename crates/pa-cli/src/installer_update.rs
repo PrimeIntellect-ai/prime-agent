@@ -250,6 +250,14 @@ fn save_channel(channel: UpdateChannel) {
     }
 }
 
+/// The skip notice for an explicit `--check` under `PI_SKIP_VERSION_CHECK`:
+/// `latest_release` short-circuits on the variable's presence (even `=0`), so
+/// the report says the check was skipped instead of blaming the manifest.
+fn version_check_skip_notice() -> Option<&'static str> {
+    pa_core::update::release::version_check_skipped()
+        .then_some("Version check skipped: PI_SKIP_VERSION_CHECK is set.")
+}
+
 /// The `--check` report: the running version vs the update channel's
 /// published release (`latest.json` / `beta.json`). Nothing downloads.
 async fn run_check(flag: Option<UpdateChannel>) -> i32 {
@@ -276,6 +284,10 @@ async fn run_check(flag: Option<UpdateChannel>) -> i32 {
     let latest = match latest {
         Ok(Some(latest)) => latest,
         Ok(None) => {
+            if let Some(notice) = version_check_skip_notice() {
+                println!("{notice}");
+                return 0;
+            }
             eprintln!(
                 "Error: could not read the {} release manifest at {base}/{}",
                 channel.wire_name(),
@@ -420,5 +432,52 @@ mod tests {
     fn the_nightly_channel_runs_the_installer_on_beta() {
         assert_eq!(installer_channel(UpdateChannel::Nightly), "beta");
         assert_eq!(installer_channel(UpdateChannel::Stable), "stable");
+    }
+
+    /// An explicit `--check` under `PI_SKIP_VERSION_CHECK` reports the skip
+    /// and exits 0 (a deliberate skip is not a manifest read failure). The
+    /// presence rule matches `latest_release`: even `=0` skips.
+    /// Restores `PI_SKIP_VERSION_CHECK` on drop so an assertion panic cannot
+    /// leak the skip var to the binary's later tests.
+    struct SkipVersionCheckEnv(Option<String>);
+
+    impl SkipVersionCheckEnv {
+        fn set(value: &str) -> Self {
+            let guard = Self(std::env::var("PI_SKIP_VERSION_CHECK").ok());
+            std::env::set_var("PI_SKIP_VERSION_CHECK", value);
+            guard
+        }
+
+        fn clear() -> Self {
+            let guard = Self(std::env::var("PI_SKIP_VERSION_CHECK").ok());
+            std::env::remove_var("PI_SKIP_VERSION_CHECK");
+            guard
+        }
+    }
+
+    impl Drop for SkipVersionCheckEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("PI_SKIP_VERSION_CHECK", value),
+                None => std::env::remove_var("PI_SKIP_VERSION_CHECK"),
+            }
+        }
+    }
+
+    #[test]
+    fn update_check_says_skipped_when_pi_skip_version_check_is_set() {
+        let _clean = SkipVersionCheckEnv::clear();
+        assert_eq!(version_check_skip_notice(), None);
+        let _set = SkipVersionCheckEnv::set("0");
+        assert_eq!(
+            version_check_skip_notice(),
+            Some("Version check skipped: PI_SKIP_VERSION_CHECK is set.")
+        );
+        let code = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(run_check(None));
+        assert_eq!(code, 0);
     }
 }

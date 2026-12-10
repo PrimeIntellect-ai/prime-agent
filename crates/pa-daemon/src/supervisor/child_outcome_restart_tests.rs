@@ -39,7 +39,7 @@ async fn settled_child_outcome_republishes_after_supervisor_restart_and_worker_r
         let _ = std::fs::remove_file(&socket_path);
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket_path = dir.path().join("daemon.sock");
     let child_file = dir.path().join("child-restart.jsonl");
     let child_plain_summary = json!({

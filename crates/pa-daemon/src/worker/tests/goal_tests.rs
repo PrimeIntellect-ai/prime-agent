@@ -5,6 +5,7 @@ use super::*;
 async fn goal_dispatch_worker(goal: serde_json::Value) -> std::sync::Arc<Worker> {
     let dir = std::env::temp_dir().join(format!("pa-worker-goal-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
@@ -190,6 +191,7 @@ async fn compact_with_paused_goal_never_continues() {
 async fn goal_turn_end_loop_runs_to_completion() {
     let dir = std::env::temp_dir().join(format!("pa-worker-goal-loop-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
@@ -318,6 +320,7 @@ async fn goal_turn_end_loop_runs_to_completion() {
 async fn goal_pause_withdraws_the_queued_continuation() {
     let dir = std::env::temp_dir().join(format!("pa-worker-goal-pause-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
@@ -434,6 +437,7 @@ async fn goal_dispatch_worker_with_store(
     let dir = std::env::temp_dir().join(format!("pa-worker-goal-{}", uuid::Uuid::new_v4()));
     let session_dir = dir.join("sessions");
     std::fs::create_dir_all(&session_dir).unwrap();
+    pa_core::platform::perms::restrict_dir(&dir).unwrap();
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),

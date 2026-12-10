@@ -521,9 +521,11 @@ impl Worker {
             }
             core.created = true;
             core.abort_requested = false;
+            core.abort_suspended_queue = false;
             core.turn_cancelled = false;
             core.turn_completed = false;
             core.last_turn_error = None;
+            core.last_user_refine_error = None;
             // A fresh session starts live: the previous close ends with
             // the new session.
             if let Some(agent_engine) = &self.agent_engine {

@@ -1,5 +1,16 @@
 //! Test-only shared state: one crate-wide lock for the process env.
 
+/// A fresh temp dir restricted to `0700`. Socket parents must not be
+/// group- or world-writable (`verify_socket_parent_dir`), and a
+/// permissive umask such as `0002` would otherwise leave the directory
+/// at `0775`, refusing every socket bind inside it.
+#[cfg(test)]
+pub(crate) fn restricted_temp_dir() -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().expect("create the temp dir");
+    pa_core::platform::perms::restrict_dir(dir.path()).expect("restrict the temp dir");
+    dir
+}
+
 /// Process-wide env reads and writes (the telemetry override vars, the
 /// live-kernel abort test's kernel vars) serialize through one lock across
 /// the crate's test modules: parallel test threads in the same binary
@@ -8,6 +19,40 @@
 /// `KernelEnvOverride` hold this lock through their restores.
 #[cfg(test)]
 pub(crate) static TELEMETRY_ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes tests that change the process-wide working directory and
+/// restores the previous directory on drop: every cwd-mutating test in this
+/// binary holds the same lock, so parallel tests can neither observe nor
+/// restore a foreign directory.
+#[cfg(all(test, unix))]
+pub(crate) struct CwdGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: std::path::PathBuf,
+}
+
+#[cfg(all(test, unix))]
+impl CwdGuard {
+    /// Capture the current directory under the shared cwd lock: no other
+    /// cwd-mutating test can switch it between capture and restore.
+    pub(crate) fn capture() -> Self {
+        static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = CWD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::env::current_dir().expect("current dir");
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+    }
+}
 
 /// Write a harness store holding one factory spec per id (plus a memory, which never counts as a
 /// spec) — the on-disk shape the kernel's harness writes.

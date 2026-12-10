@@ -371,7 +371,7 @@ fn delta_frame(worker_token: &str, summary: Value, removed: Vec<String>) -> Work
 /// is wire-visible.
 #[tokio::test]
 async fn worker_roster_delta_pushes_one_update_per_flip() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
     let mut events = supervisor.events.subscribe();
 
@@ -409,7 +409,7 @@ async fn worker_roster_delta_pushes_one_update_per_flip() {
 /// removals before the one `scheduleRosterPush` flush).
 #[tokio::test]
 async fn worker_roster_delta_batches_removals_into_the_same_push() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
     let mut events = supervisor.events.subscribe();
 
@@ -481,7 +481,7 @@ async fn worker_roster_delta_batches_removals_into_the_same_push() {
 async fn roster_delta_push_benchmark() {
     const FLIPS: usize = 2000;
     const WARMUP_FLIPS: usize = 50;
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
     let mut events = supervisor.events.subscribe();
 
@@ -544,7 +544,7 @@ async fn child_registry_settle_projects_outcome_onto_roster_summary() {
         classify_child_roster_state, ChildRosterOutcome, ChildRosterState,
     };
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
     let socket_path = dir.path().join("daemon.sock");
     let server = tokio::spawn({
@@ -708,7 +708,7 @@ async fn child_registry_settle_projects_outcome_onto_roster_summary() {
 async fn child_outcome_survives_passivation_post_passivation_update_and_revival() {
     use pa_types::daemon::agent_roster::ChildOutcomeSummary;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let supervisor = Arc::new(supervisor_with_registered_worker(dir.path()).await);
     let mut events = supervisor.events.subscribe();
     let child_file = dir.path().join("child-passivate.jsonl");
@@ -847,7 +847,7 @@ async fn child_outcome_survives_passivation_post_passivation_update_and_revival(
 
 #[tokio::test]
 async fn roster_delta_and_pull_stamp_descriptor_telemetry_disabled_only_when_true() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let supervisor = std::sync::Arc::new(supervisor_with_registered_worker(dir.path()).await);
     let off_resident = supervisor
         .registry
