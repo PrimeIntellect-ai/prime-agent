@@ -792,7 +792,9 @@ impl Supervisor {
                                     rejection.message.clone(),
                                     Some(rejection.error_info.clone()),
                                 ),
-                                None => (error.to_string(), None),
+                                // Render the full chain so an `open_for_spawn`/spawn io::Error
+                                // cause (e.g. "No space left on device") reaches the client.
+                                None => (format!("{error:#}"), None),
                             };
                         (
                             vec![response_line(&response_failure(

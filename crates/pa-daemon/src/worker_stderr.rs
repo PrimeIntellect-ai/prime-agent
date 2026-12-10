@@ -253,6 +253,25 @@ mod tests {
     }
 
     #[test]
+    fn spawn_open_failure_surfaces_the_underlying_os_error_cause() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        // A directory in place of the log file makes the spawn open fail with EISDIR.
+        let path = log_path(&agent_dir, "a");
+        std::fs::create_dir_all(&path).expect("create the log path as a directory");
+        let error = open_for_spawn(&path).expect_err("opening a directory as a log fails");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("open worker stderr log"),
+            "keeps the open context: {message}"
+        );
+        assert!(
+            message.contains("Is a directory"),
+            "surfaces the underlying OS error cause: {message}"
+        );
+    }
+
+    #[test]
     fn not_ready_error_carries_the_tail() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = write_log(
