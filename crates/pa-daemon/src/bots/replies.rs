@@ -306,12 +306,19 @@ async fn transcript_rows<G: GuestCommands>(
         .unwrap_or_default())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackreadOutcome {
+    Complete,
+    CapExceeded,
+    TimedOut,
+}
+
 async fn read_back_to<G: GuestCommands>(
     guest: &mut G,
     session: &str,
     rows: &mut Vec<Value>,
     last_delivered: Option<&str>,
-) -> Result<()> {
+) -> Result<BackreadOutcome> {
     read_back_to_bounded(
         guest,
         session,
@@ -330,13 +337,9 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
     last_delivered: Option<&str>,
     max_bytes: usize,
     wall_budget: Duration,
-) -> Result<()> {
-    // Without a delivered anchor there is nothing to read back to: the
-    // tail page is the whole window, and walking older pages would move
-    // its start toward row 0, where earlier outbox timestamps read the
-    // new answer as already replied.
+) -> Result<BackreadOutcome> {
     if last_delivered.is_none() {
-        return Ok(());
+        return Ok(BackreadOutcome::Complete);
     }
     let holds_last = |rows: &[Value]| {
         last_delivered.is_some_and(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
@@ -364,13 +367,7 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
         )
         .await
         else {
-            // An incomplete window must not advance the ledger to
-            // `uncertain`: a slow guest is retried instead of dropping
-            // the answer it cannot yet see whole.
-            bail!(
-                "the transcript back-read ran out of its {wall_budget:?} wall-clock budget \
-                 before the last delivered row"
-            );
+            return Ok(BackreadOutcome::TimedOut);
         };
         let mut older = page_res?;
         if older.is_empty() {
@@ -378,9 +375,6 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
         }
         let room = MAX_RUN_ROWS.saturating_sub(rows.len());
         let cap = usize::try_from(expected).unwrap_or(room).min(room);
-        // The cap keeps the newest `cap` rows, the ones adjacent to the
-        // window; a head truncate would leave a hole between the page
-        // and `rows`.
         if older.len() > cap {
             older.drain(..older.len() - cap);
         }
@@ -393,19 +387,17 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
         }
         let page_bytes: usize = older.iter().map(approx_value_bytes).sum();
         if total_bytes.saturating_add(page_bytes) > max_bytes {
-            // Same refusal as the deadline: an incomplete window is an
-            // error, not an answer to skip.
-            bail!(
-                "the transcript back-read passed its {max_bytes} byte cap before the last \
-                 delivered row"
-            );
+            return Ok(BackreadOutcome::CapExceeded);
         }
         total_bytes = total_bytes.saturating_add(page_bytes);
         older.append(rows);
         *rows = older;
         pages += 1;
     }
-    Ok(())
+    if !holds_last(rows) && total_bytes >= max_bytes {
+        return Ok(BackreadOutcome::CapExceeded);
+    }
+    Ok(BackreadOutcome::Complete)
 }
 
 /// The most outbox pages one sync reads.
@@ -458,7 +450,7 @@ where
             break rows;
         }
     };
-    read_back_to(guest, session, &mut rows, last_turn.as_deref()).await?;
+    let backread = read_back_to(guest, session, &mut rows, last_turn.as_deref()).await?;
     // The guest answers one page of outbox lines per read, so a backlog
     // never outgrows one link frame. One sync reads at most
     // [`MAX_OUTBOX_PAGES`] pages and [`MAX_OUTBOX_BYTES`] bytes, and
@@ -526,28 +518,39 @@ where
     // Both are the bot's own words — at most once each — and deferring
     // the turn instead would swallow a later turn's answer when one
     // settles before the backlog drains, so the answer delivers now.
-    match settled_answer(&rows, last_turn.as_deref()) {
-        // A run in which the bot messaged its owner already answered, like
-        // a local child that replied: its answer is recorded, not delivered.
-        // A run without answer text still moves the cursor to its last row.
-        Ok(Some(run)) => {
-            settled = 1;
-            let answer = if run.replied(&outbox_times) {
-                None
-            } else if run.answer.trim().is_empty() {
-                no_answer().map(|text| vec![text])
-            } else {
-                Some(answer_parts(&run.answer))
-            };
-            deliveries.push((Delivery::Turn(run.row_id), answer));
+    match backread {
+        BackreadOutcome::TimedOut => {}
+        BackreadOutcome::CapExceeded => {
+            if let Some(newest) = rows.iter().rev().find_map(|row| row["id"].as_str()) {
+                eprintln!(
+                    "pa-daemon: bots: the transcript back-read passed its {MAX_BACKREAD_BYTES}-byte cap before the last delivered row; skipping this run's answer"
+                );
+                ledger.mark_turn(newest, DeliveryState::Uncertain)?;
+            }
         }
-        Ok(None) => {}
-        Err(newest) => {
-            eprintln!(
-                "pa-daemon: bots: the last delivered answer is not in the last {MAX_RUN_ROWS}                  transcript rows; skipping this run's answer"
-            );
-            ledger.mark_turn(&newest, DeliveryState::Uncertain)?;
-        }
+        BackreadOutcome::Complete => match settled_answer(&rows, last_turn.as_deref()) {
+            // A run in which the bot messaged its owner already answered, like
+            // a local child that replied: its answer is recorded, not delivered.
+            // A run without answer text still moves the cursor to its last row.
+            Ok(Some(run)) => {
+                settled = 1;
+                let answer = if run.replied(&outbox_times) {
+                    None
+                } else if run.answer.trim().is_empty() {
+                    no_answer().map(|text| vec![text])
+                } else {
+                    Some(answer_parts(&run.answer))
+                };
+                deliveries.push((Delivery::Turn(run.row_id), answer));
+            }
+            Ok(None) => {}
+            Err(newest) => {
+                eprintln!(
+                    "pa-daemon: bots: the last delivered answer is not in the last {MAX_RUN_ROWS}                  transcript rows; skipping this run's answer"
+                );
+                ledger.mark_turn(&newest, DeliveryState::Uncertain)?;
+            }
+        },
     }
     deliveries.extend(messages.into_iter().map(|entry| {
         (
@@ -585,6 +588,9 @@ where
             DeliveryState::Uncertain
         })?;
         outcome?;
+    }
+    if backread == BackreadOutcome::TimedOut {
+        bail!("the transcript back-read timed out before finding the last delivered row");
     }
     Ok((settled, backlog))
 }
