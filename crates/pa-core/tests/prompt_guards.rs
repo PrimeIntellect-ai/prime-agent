@@ -689,13 +689,47 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
     );
     assert!(
         !USAGE_LAYER.contains("Sleeping and waiting inside a cell are allowed"),
-        "the usage layer must never grant a blanket sleep permission: it contradicts the no-op rule and drove sleep-polling regressions (T-0361)"
+        "the usage layer must never grant a blanket sleep permission (T-0361)"
     );
     assert!(
-        USAGE_LAYER
-            .contains("never call `time.sleep(...)` or `asyncio.sleep(...)` to poll background work"),
-        "the usage layer keeps long cells and awaited handles while banning sleep polling (the T-0361 contract)"
+        USAGE_LAYER.contains(
+            "never call `time.sleep(...)` or `asyncio.sleep(...)` to poll background work"
+        ),
+        "the usage layer must ban sleep polling (T-0361)"
     );
+    let skills = sorted_bundled_skills();
+    let resources = LoadedResources::default();
+    let inbox_on = default_settings();
+    let inbox_off_settings: pa_core::settings::Settings =
+        serde_json::from_value(serde_json::json!({ "agentInbox": { "enabled": false } }))
+            .expect("agentInbox settings");
+    let inbox_off = SettingsManager::in_memory(&inbox_off_settings);
+    for (label, settings, daemonless) in [
+        ("daemonless", &inbox_on, true),
+        ("daemon-inbox-on", &inbox_on, false),
+        ("daemon-inbox-off", &inbox_off, false),
+    ] {
+        let mut options = session_options(settings, &resources, &skills);
+        options.daemonless = daemonless;
+        options.cell_wait_budget = true;
+        let prompt = system_prompt_breakdown(&options).assembled;
+        assert!(
+            !prompt.contains("Waits inside a cell are fine with `await asyncio.sleep(...)`"),
+            "{label}: session role must not grant a blanket sleep permission"
+        );
+        assert!(
+            prompt.contains(
+                "Awaiting a handle or a long-running cell simply works and keeps the turn open; never call `time.sleep(...)` or `asyncio.sleep(...)` to poll background work."
+            ),
+            "{label}: session role must ban sleep polling"
+        );
+        assert!(
+            prompt.contains(
+                "Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded"
+            ),
+            "{label}: session role must tie kernel blocking only to blocking code"
+        );
+    }
 }
 
 #[test]
