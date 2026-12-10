@@ -375,8 +375,7 @@ impl AgentSessionEngine {
     /// delegation-effort layer.
     #[must_use]
     pub fn refine_child(&self) -> bool {
-        self.refine_child
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.refine_child.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The effective session thinking level: the create-config flag, then the
