@@ -1234,6 +1234,12 @@ pub(crate) async fn stop_session_work(
         rest: Map::default(),
     })
     .await?;
+    // A parked auto-backgrounded cell outlives the queue clear, and the
+    // prompt settlement's headless barrier holds for it: the scoped abort
+    // stops the cell so the cancelled prompt's turn settles with the stop
+    // instead of wedging on the cell's natural end. A peer without the
+    // capability keeps the old stop (its barrier never waits for cells).
+    run_background_cell_abort(daemon_session_id.to_string(), link).await;
     cancel_outstanding_rlm_children(link, daemon_session_id).await
 }
 
@@ -3650,6 +3656,16 @@ mod tests {
         _frames_tx: mpsc::UnboundedSender<ReadFrame>,
     }
 
+    fn fake_link_with_capabilities(capabilities: &[&str]) -> FakeLink {
+        let mut fake = fake_link();
+        let link = Arc::get_mut(&mut fake.link).expect("the test owns the link");
+        link.server_capabilities = capabilities
+            .iter()
+            .map(|capability| (*capability).to_string())
+            .collect();
+        fake
+    }
+
     fn fake_link() -> FakeLink {
         let (writer, commands) = mpsc::unbounded_channel::<String>();
         let (frames_tx, frames) = mpsc::unbounded_channel();
@@ -3705,6 +3721,92 @@ mod tests {
             error: None,
             error_info: None,
         }
+    }
+
+    /// The armed stop sequence reaches a parked auto-backgrounded cell:
+    /// after the queue clear, the stop sends the scoped `background_cell`
+    /// abort — the cancelled prompt's settlement holds on the headless
+    /// barrier, which waits the cell out, so only the scoped abort
+    /// releases it with the stop instead of the cell's natural end.
+    #[tokio::test]
+    async fn the_stop_sequence_aborts_a_parked_background_cell() {
+        let mut fake = fake_link_with_capabilities(&["background_cell_abort"]);
+        let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
+        let stop = CancelStop {
+            acp_session_id: "acp-1".to_string(),
+            daemon_session_id: "daemon-1".to_string(),
+            admission_id: Some("adm-1".to_string()),
+            done: tokio::sync::watch::channel(false).0,
+        };
+        let stop_run = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            async move { run_cancel_stop(stop, &link, &state).await }
+        });
+        let mut scoped_aborts = 0;
+        loop {
+            let command = fake
+                .expect(|command| match &command {
+                    DaemonCommand::AcquireSessionInputPause { .. } => Some(daemon_response(
+                        "acquire_session_input_pause",
+                        Some(json!({ "pauseId": "pause-1" })),
+                    )),
+                    DaemonCommand::Abort { scope, .. } => {
+                        assert_eq!(
+                            scope.as_deref(),
+                            Some("background_cell"),
+                            "the stop's abort is the scoped one: {command:?}"
+                        );
+                        Some(daemon_response(
+                            "abort",
+                            Some(json!({ "stoppedBackgroundCell": true })),
+                        ))
+                    }
+                    DaemonCommand::WaitForIdle { .. } => {
+                        Some(daemon_response("wait_for_idle", None))
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => Some(daemon_response(
+                        "get_rlm_children",
+                        Some(json!({ "children": [] })),
+                    )),
+                    DaemonCommand::ReleaseSessionInputPause { .. } => {
+                        Some(daemon_response("release_session_input_pause", None))
+                    }
+                    DaemonCommand::AbortAndClearQueue { .. } => {
+                        Some(daemon_response("abort_and_clear_queue", None))
+                    }
+                    DaemonCommand::CancelPromptAdmission { .. } => {
+                        Some(daemon_response("cancel_prompt_admission", None))
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                })
+                .await;
+            match command {
+                DaemonCommand::Abort {
+                    active_session_id, ..
+                } => {
+                    assert_eq!(active_session_id, "daemon-1");
+                    scoped_aborts += 1;
+                }
+                DaemonCommand::GetRlmChildren { .. } => break,
+                _ => {}
+            }
+        }
+        let release = fake
+            .expect(|_| Some(daemon_response("release_session_input_pause", None)))
+            .await;
+        assert!(matches!(
+            release,
+            DaemonCommand::ReleaseSessionInputPause { .. }
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), stop_run)
+            .await
+            .expect("the stop settles")
+            .unwrap();
+        assert_eq!(
+            scoped_aborts, 1,
+            "the stop sends exactly one scoped background-cell abort"
+        );
     }
 
     #[tokio::test]

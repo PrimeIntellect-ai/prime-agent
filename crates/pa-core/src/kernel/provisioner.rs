@@ -260,6 +260,14 @@ impl IpythonKernelProvisioner {
         self.inner.pending_detached_completions.count()
     }
 
+    /// Shared handle to the detached-completion residency counter and its release notifier.
+    #[must_use]
+    pub fn pending_detached_completions_handle(
+        &self,
+    ) -> Arc<crate::kernel::shared::PendingDetachedCompletions> {
+        Arc::clone(&self.inner.pending_detached_completions)
+    }
+
     /// Whether the kernel restarted because its predecessor was retired for
     /// an ignored stop interrupt, taking the note: exactly one foreground
     /// result names the restart.

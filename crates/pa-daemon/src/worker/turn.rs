@@ -244,6 +244,7 @@ impl TurnRunner {
             .collect();
         core.busy = true;
         core.abort_requested = false;
+        core.abort_suspended_queue = false;
         core.retry_abort_requested = false;
         core.run_cut_at_tool_boundary = false;
         core.running_tool_calls.clear();

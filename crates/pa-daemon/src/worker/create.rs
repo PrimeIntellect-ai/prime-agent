@@ -521,6 +521,7 @@ impl Worker {
             }
             core.created = true;
             core.abort_requested = false;
+            core.abort_suspended_queue = false;
             core.turn_cancelled = false;
             core.turn_completed = false;
             core.last_turn_error = None;

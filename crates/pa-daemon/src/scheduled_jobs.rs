@@ -170,6 +170,7 @@ impl QueueHooks {
             // (`resumeIfIdle: true`): a fire on a post-abort/post-compact
             // session is a resume site (the runner refuses suspended lanes).
             core.queued_input_suspended = false;
+            core.abort_suspended_queue = false;
             // A heartbeat rides its delivery-mode lane; the wake row keeps it.
             let lane = if matches!(live.delivery_mode, Some(DeliveryMode::FollowUp)) {
                 Lane::FollowUp
@@ -253,6 +254,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
             // TS cron fires resume the suspension before admission (`resumeIfIdle: true`): a
             // fire on a post-abort/post-compact session is a resume site.
             core.queued_input_suspended = false;
+            core.abort_suspended_queue = false;
             // The TS `heartbeat:<id>` queue key: a later fire replaces the queued one instead of
             // stacking.
             if let Some(key) = &queue_key {
