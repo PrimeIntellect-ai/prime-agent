@@ -2730,7 +2730,13 @@ mod tests {
             descriptor,
             dir.path().join("w-booting.descriptor.json"),
         );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
         supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
 
         let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
         let connection = {
@@ -2783,10 +2789,35 @@ mod tests {
             .expect("write batch");
         client_write.flush().await.expect("flush batch");
 
+        // Keep `p-blocked`'s `committed` ack unfulfilled so it still holds its
+        // per-session `enqueue_done` barrier; `cancel_prompt_admission` must still
+        // reach the worker immediately instead of waiting behind it.
+        let first = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("first worker request")
+            .expect("worker channel open");
+        let second = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("cancel_prompt_admission must bypass pending session_order")
+            .expect("worker channel open");
+        let cancel_req = if first.command_type == "cancel_prompt_admission" {
+            first
+        } else {
+            assert_eq!(second.command_type, "cancel_prompt_admission");
+            second
+        };
+        if let Some(reply) = resident.pending.lock().await.remove(&cancel_req.request_id) {
+            let _ = reply.send(crate::registry::WorkerReply::Typed(response_success(
+                None,
+                "cancel_prompt_admission",
+                Some(json!({ "status": "owned" })),
+            )));
+        }
+
         let mut reply_line = String::new();
         tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut reply_line))
             .await
-            .expect("cancel_prompt_admission must answer without blocking behind pending prompt")
+            .expect("cancel_prompt_admission reply before timeout")
             .expect("read cancel reply");
         let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
         assert_eq!(reply["id"], "c-now");
