@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -52,6 +53,77 @@ pub const SWARM_BOARD_MAX_PROPOSALS: usize = 1_000;
 /// Cap on distinct voters recorded for one proposal: a new voter past the
 /// cap is refused with an explicit error (never a silently dropped vote).
 pub const SWARM_BOARD_MAX_VOTERS_PER_PROPOSAL: usize = 256;
+
+/// UTF-8 byte cap on one board string field (`topic`, `key`, `message`,
+/// `note`, `rationale`, `choice`, `proposal_id`): a larger field is refused
+/// with an explicit error, never silently truncated.
+pub const SWARM_BOARD_MAX_FIELD_BYTES: usize = 16 * 1024;
+
+/// Byte cap on one post's serialized `metadata` JSON.
+pub const SWARM_BOARD_MAX_METADATA_BYTES: usize = 16 * 1024;
+
+/// Nesting-depth cap accepted in one post's `metadata` JSON: deeper input
+/// is refused before it is serialized or stored.
+pub const SWARM_BOARD_MAX_METADATA_DEPTH: usize = 32;
+
+/// Cap on simultaneously held (unexpired) claims: a new claim past the cap
+/// is refused with an explicit error.
+pub const SWARM_BOARD_MAX_CLAIMS: usize = 1_024;
+
+/// Host-side ceiling on one claim's TTL in milliseconds (30 days), matching
+/// the runtime's `board.py` client cap so a raw `rlm.host_request` cannot
+/// mint a longer lease than the documented API allows.
+pub const SWARM_BOARD_MAX_CLAIM_TTL_MS: i64 = 2_592_000_000;
+
+/// Cap on the whole board file's size, checked before reading (a metadata
+/// probe plus a bounded read, so a file that grows mid-read cannot exhaust
+/// memory) and before writing. The legitimate worst case (the post cap
+/// times the field caps) stays under it.
+pub const SWARM_BOARD_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Refuse a string field above the UTF-8 byte cap (Rust `str` lengths are
+/// bytes): the check rides every authoring operation, so no caller — the
+/// host request surface included — can store an oversized field.
+fn ensure_field_cap(request: &str, name: &str, value: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        value.len() <= SWARM_BOARD_MAX_FIELD_BYTES,
+        "{request} {name} exceeds {SWARM_BOARD_MAX_FIELD_BYTES} UTF-8 bytes"
+    );
+    Ok(())
+}
+
+/// The nesting depth of a JSON value (scalars are 0).
+fn json_depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(json_depth)
+            .max()
+            .map_or(0, |depth| depth + 1),
+        Value::Object(fields) => fields
+            .values()
+            .map(json_depth)
+            .max()
+            .map_or(0, |depth| depth + 1),
+        _ => 0,
+    }
+}
+
+/// Refuse `metadata` above the serialized-byte or nesting-depth caps.
+fn ensure_metadata_cap(metadata: &Value) -> anyhow::Result<()> {
+    let depth = json_depth(metadata);
+    anyhow::ensure!(
+        depth <= SWARM_BOARD_MAX_METADATA_DEPTH,
+        "rlm.board.post metadata exceeds the nesting depth cap of {SWARM_BOARD_MAX_METADATA_DEPTH}"
+    );
+    let serialized = serde_json::to_string(metadata)
+        .map_err(|error| anyhow::anyhow!("rlm.board.post metadata is not serializable: {error}"))?;
+    anyhow::ensure!(
+        serialized.len() <= SWARM_BOARD_MAX_METADATA_BYTES,
+        "rlm.board.post metadata exceeds {SWARM_BOARD_MAX_METADATA_BYTES} serialized bytes"
+    );
+    Ok(())
+}
 
 /// Epoch milliseconds now (a zero clock degrades to 0, never panics).
 fn now_ms() -> i64 {
@@ -391,15 +463,40 @@ fn board_lock_path(board: &Path) -> PathBuf {
 }
 
 /// Load the board under a held lock: a missing file is a fresh board; a
-/// malformed file is an explicit error, never a silent reset.
-fn load_board(board: &Path) -> anyhow::Result<BoardStore> {
-    match std::fs::read_to_string(board) {
-        Ok(content) if content.trim().is_empty() => Ok(BoardStore::default()),
-        Ok(content) => serde_json::from_str(&content)
-            .map_err(|error| anyhow::anyhow!("read swarm board {}: {error}", board.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BoardStore::default()),
+/// malformed file is an explicit error, never a silent reset. The read is
+/// bounded twice over — a metadata probe refuses an oversized file up
+/// front, and the read itself is capped so a file that grows between the
+/// two checks cannot exhaust memory.
+fn load_board_capped(board: &Path, max_file_bytes: u64) -> anyhow::Result<BoardStore> {
+    let file = match std::fs::File::open(board) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BoardStore::default());
+        }
         Err(error) => anyhow::bail!("read swarm board {}: {error}", board.display()),
+    };
+    let stat = file
+        .metadata()
+        .map_err(|error| anyhow::anyhow!("stat swarm board {}: {error}", board.display()))?;
+    anyhow::ensure!(
+        stat.len() <= max_file_bytes,
+        "swarm board {} exceeds the size cap of {max_file_bytes} bytes",
+        board.display()
+    );
+    let mut content = String::new();
+    file.take(max_file_bytes.saturating_add(1))
+        .read_to_string(&mut content)
+        .map_err(|error| anyhow::anyhow!("read swarm board {}: {error}", board.display()))?;
+    anyhow::ensure!(
+        content.len() as u64 <= max_file_bytes,
+        "swarm board {} exceeds the size cap of {max_file_bytes} bytes",
+        board.display()
+    );
+    if content.trim().is_empty() {
+        return Ok(BoardStore::default());
     }
+    serde_json::from_str(&content)
+        .map_err(|error| anyhow::anyhow!("read swarm board {}: {error}", board.display()))
 }
 
 /// Acquire the board's exclusive cross-process OS advisory lock. The
@@ -441,11 +538,24 @@ fn update_board<T>(
     board: &Path,
     operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    update_board_capped(board, SWARM_BOARD_MAX_FILE_BYTES, operation)
+}
+
+fn update_board_capped<T>(
+    board: &Path,
+    max_file_bytes: u64,
+    operation: impl FnOnce(&mut BoardStore, i64) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let _lock = lock_board(board)?;
     let now = now_ms();
-    let mut store = load_board(board)?;
+    let mut store = load_board_capped(board, max_file_bytes)?;
     let result = operation(&mut store, now)?;
     let content = serde_json::to_string(&store)?;
+    anyhow::ensure!(
+        content.len() as u64 <= max_file_bytes,
+        "swarm board {} would exceed the size cap of {max_file_bytes} bytes",
+        board.display()
+    );
     atomic_write_with(board, &content, AtomicWriteOptions::default())?;
     Ok(result)
 }
@@ -455,8 +565,16 @@ fn read_board<T>(
     board: &Path,
     operation: impl FnOnce(&BoardStore) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    read_board_capped(board, SWARM_BOARD_MAX_FILE_BYTES, operation)
+}
+
+fn read_board_capped<T>(
+    board: &Path,
+    max_file_bytes: u64,
+    operation: impl FnOnce(&BoardStore) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let _lock = lock_board(board)?;
-    let store = load_board(board)?;
+    let store = load_board_capped(board, max_file_bytes)?;
     operation(&store)
 }
 
@@ -488,6 +606,14 @@ pub fn board_post(
         !message.trim().is_empty(),
         "rlm.board message must not be empty"
     );
+    ensure_field_cap("rlm.board.post", "topic", topic)?;
+    ensure_field_cap("rlm.board.post", "message", message)?;
+    if let Some(key) = key {
+        ensure_field_cap("rlm.board.post", "key", key)?;
+    }
+    if let Some(metadata) = &metadata {
+        ensure_metadata_cap(metadata)?;
+    }
     update_board(board, move |store, now| {
         // The keyed upsert: the newest post with the same topic+key is
         // rewritten with a fresh seq and moved to the tail, so the log
@@ -561,6 +687,9 @@ pub fn board_read(
         (1..=SWARM_BOARD_READ_LIMIT_MAX).contains(&limit),
         "rlm.board.read limit must be between 1 and {SWARM_BOARD_READ_LIMIT_MAX}"
     );
+    if let Some(topic) = topic {
+        ensure_field_cap("rlm.board.read", "topic", topic)?;
+    }
     read_board(board, |store| {
         let posts: Vec<&BoardPost> = store
             .posts
@@ -621,8 +750,19 @@ pub fn board_claim(
         "rlm.board claim key must not be empty"
     );
     anyhow::ensure!(ttl_ms > 0, "rlm.board claim ttl must be positive");
+    anyhow::ensure!(
+        ttl_ms <= SWARM_BOARD_MAX_CLAIM_TTL_MS,
+        "rlm.board claim ttl must not exceed {SWARM_BOARD_MAX_CLAIM_TTL_MS} ms (30 days)"
+    );
+    ensure_field_cap("rlm.board.claim", "key", key)?;
+    ensure_field_cap("rlm.board.claim", "note", note)?;
     update_board(board, |store, now| {
         store.evict_expired_claims(now);
+        if !store.claims.contains_key(key) && store.claims.len() >= SWARM_BOARD_MAX_CLAIMS {
+            anyhow::bail!(
+                "rlm.board claim store is at its cap of {SWARM_BOARD_MAX_CLAIMS} live claims"
+            );
+        }
         let acquired = match store.claims.get(key) {
             Some(claim) if claim.owner_session_id != author.session_id => {
                 return Ok(json!({ "acquired": false, "claim": claim.clone() }));
@@ -653,6 +793,7 @@ pub fn board_release(board: &Path, owner_session_id: &str, key: &str) -> anyhow:
         !key.trim().is_empty(),
         "rlm.board release key must not be empty"
     );
+    ensure_field_cap("rlm.board.release", "key", key)?;
     update_board(board, |store, now| {
         store.evict_expired_claims(now);
         let released = matches!(
@@ -725,6 +866,9 @@ pub fn board_vote(
         !choice.trim().is_empty(),
         "rlm.board vote choice must not be empty"
     );
+    ensure_field_cap("rlm.board.vote", "proposal_id", proposal_id)?;
+    ensure_field_cap("rlm.board.vote", "choice", choice)?;
+    ensure_field_cap("rlm.board.vote", "rationale", rationale)?;
     update_board(board, |store, now| {
         if !store.votes.contains_key(proposal_id) {
             // A new proposal: evict past the cap first, so the insert
@@ -766,6 +910,7 @@ pub fn board_tally(
         !proposal_id.trim().is_empty(),
         "rlm.board tally proposal_id must not be empty"
     );
+    ensure_field_cap("rlm.board.tally", "proposal_id", proposal_id)?;
     read_board(board, |store| {
         Ok(board_tally_snapshot(store, proposal_id, quorum))
     })
@@ -1964,5 +2109,115 @@ mod tests {
             "the three valid authoring calls plus the two invalid authoring calls resolved \
              the author; read, tally, and release never did"
         );
+    }
+
+    #[test]
+    fn oversized_fields_are_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        let big = "x".repeat(SWARM_BOARD_MAX_FIELD_BYTES + 1);
+        let author = author("root");
+        assert!(board_post(&board, &author, &big, "m", None, None).is_err());
+        assert!(board_post(&board, &author, "t", &big, None, None).is_err());
+        assert!(board_post(&board, &author, "t", "m", Some(&big), None).is_err());
+        assert!(board_claim(&board, &author, &big, 1_000, "").is_err());
+        assert!(board_claim(&board, &author, "k", 1_000, &big).is_err());
+        assert!(board_vote(&board, &author, &big, "c", "").is_err());
+        assert!(board_vote(&board, &author, "p", &big, "").is_err());
+        assert!(board_vote(&board, &author, "p", "c", &big).is_err());
+        assert!(board_tally(&board, &big, None).is_err());
+        assert!(board_read(&board, Some(&big), 0, 10).is_err());
+        // A field at exactly the cap still lands.
+        let exact = "x".repeat(SWARM_BOARD_MAX_FIELD_BYTES);
+        assert!(board_post(&board, &author, "caps", &exact, None, None).is_ok());
+    }
+
+    /// Serialized metadata is capped in bytes and nesting depth.
+    #[test]
+    fn oversized_or_deep_metadata_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        let author = author("root");
+        let big = json!({ "blob": "x".repeat(SWARM_BOARD_MAX_METADATA_BYTES) });
+        assert!(board_post(&board, &author, "caps", "m", None, Some(big)).is_err());
+        let mut deep = json!({ "leaf": 1 });
+        for _ in 0..=SWARM_BOARD_MAX_METADATA_DEPTH {
+            deep = json!({ "wrap": deep });
+        }
+        assert!(
+            board_post(&board, &author, "caps", "m", None, Some(deep)).is_err(),
+            "deeply nested metadata must be refused"
+        );
+        let flat = json!({ "step": 1 });
+        assert!(board_post(&board, &author, "caps", "m", None, Some(flat)).is_ok());
+    }
+
+    /// The host-side claim TTL ceiling matches the runtime client's 30-day
+    /// cap, so a raw host request cannot mint a longer lease.
+    #[test]
+    fn claim_ttl_is_capped_at_thirty_days() {
+        assert_eq!(SWARM_BOARD_MAX_CLAIM_TTL_MS, 2_592_000_000);
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        let author = author("root");
+        assert!(
+            board_claim(&board, &author, "k", SWARM_BOARD_MAX_CLAIM_TTL_MS, "").is_ok(),
+            "the ceiling itself is acquirable"
+        );
+        assert!(board_claim(&board, &author, "k2", SWARM_BOARD_MAX_CLAIM_TTL_MS + 1, "").is_err());
+    }
+
+    /// The claim store refuses new keys past its live-claim cap; renewing an
+    /// owned key and replacing an expired lease still work at the cap.
+    #[test]
+    fn claims_are_capped_at_the_live_claim_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        let author = author("root");
+        for i in 0..SWARM_BOARD_MAX_CLAIMS {
+            board_claim(&board, &author, &format!("key-{i}"), 60_000, "").unwrap();
+        }
+        let refused = board_claim(&board, &author, "one-too-many", 60_000, "").unwrap_err();
+        assert!(
+            refused.to_string().contains("cap"),
+            "the refusal names the cap: {refused}"
+        );
+        // Renewal of an owned key is not a new claim.
+        assert!(board_claim(&board, &author, "key-0", 60_000, "").is_ok());
+    }
+
+    /// The board file itself is size-capped on read and write: an oversized
+    /// file is refused before its bytes are read, and a mutation whose
+    /// serialized result would exceed the cap is refused before the write.
+    #[test]
+    fn the_board_file_is_size_capped_on_read_and_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let board = board_file(dir.path());
+        let stat = std::fs::metadata(&board).unwrap();
+        let tiny_cap = stat.len();
+        assert!(load_board_capped(&board, tiny_cap).is_ok());
+        let refused = load_board_capped(&board, tiny_cap - 1).unwrap_err();
+        assert!(
+            refused.to_string().contains("size cap"),
+            "the read refusal names the cap: {refused}"
+        );
+        let big_message = "x".repeat(4_096);
+        let write = update_board_capped(&board, tiny_cap, |store, now| {
+            store.posts.push(BoardPost {
+                seq: store.next_seq,
+                topic: "caps".to_string(),
+                author: "root".to_string(),
+                author_session_id: "root".to_string(),
+                message: big_message,
+                key: None,
+                metadata: None,
+                created_at_ms: now,
+            });
+            store.next_seq = store.next_seq.saturating_add(1);
+            Ok(())
+        });
+        assert!(write.is_err(), "an over-cap write must be refused");
+        // The refused write never landed: the board still reads clean.
+        assert!(load_board_capped(&board, tiny_cap).is_ok());
     }
 }
