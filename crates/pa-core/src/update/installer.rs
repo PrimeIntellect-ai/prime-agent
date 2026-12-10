@@ -1148,6 +1148,52 @@ mod tests {
         }
     }
 
+    /// A missing prefix above the product's own directories is never
+    /// tightened: the walk records at most the agent state dir and its
+    /// `~/.prime`-shaped parent, so a deeper missing prefix keeps the
+    /// umask shape a plain `create_dir_all` gives it (the ancestor
+    /// verification refuses a loose one instead of chmod'ing it).
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_prefix_above_the_product_directories_is_never_tightened() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = private_scratch_dir();
+        // The control: what a plain create gives under this umask.
+        let control = dir.path().join("control");
+        std::fs::create_dir_all(&control).expect("create the control dir");
+        let control_mode = std::fs::symlink_metadata(&control)
+            .expect("stat the control")
+            .mode()
+            & 0o777;
+        // A missing prefix above the product's own two directories.
+        let agent = dir
+            .path()
+            .join("missing-prefix")
+            .join("prime")
+            .join("agent");
+        let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
+        let prime = dir.path().join("missing-prefix").join("prime");
+        // The product's own directories are owner-only...
+        for path in [&prime, &pinned] {
+            let mode = std::fs::symlink_metadata(path)
+                .expect("stat the created ancestor")
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "{} is owner-only", path.display());
+        }
+        // ...while the missing prefix above them keeps its umask shape
+        // (never tightened through the product's own directories).
+        let prefix_mode = std::fs::symlink_metadata(dir.path().join("missing-prefix"))
+            .expect("stat the missing prefix")
+            .mode()
+            & 0o777;
+        assert_eq!(
+            prefix_mode, control_mode,
+            "the missing prefix was tightened: {prefix_mode:o} vs {control_mode:o}"
+        );
+    }
+
     /// A symlinked agent dir is never restricted through: its target keeps
     /// its mode, and the child runs from the RESOLVED path (the canonical
     /// pin), so a later swap of the lexical symlink cannot retarget it.
