@@ -2749,63 +2749,59 @@ mod tests {
         let mut hello = String::new();
         client.read_line(&mut hello).await.expect("hello line");
 
-        let mut batch = String::new();
-        for frame in [
-            json!({
-                "type": "command",
-                "id": "p-blocked",
-                "protocol": {
-                    "name": "prime-agent.daemon",
-                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
-                },
-                "command": {
-                    "type": "prompt_and_wait",
-                    "activeSessionId": "w-booting",
-                    "message": "pending",
-                    "admissionId": "adm-cancel-me",
-                },
-            }),
-            json!({
-                "type": "command",
-                "id": "c-now",
-                "protocol": {
-                    "name": "prime-agent.daemon",
-                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
-                },
-                "command": {
-                    "type": "cancel_prompt_admission",
-                    "activeSessionId": "w-booting",
-                    "admissionId": "adm-cancel-me",
-                    "cancelOwned": true,
-                },
-            }),
-        ] {
-            batch.push_str(&frame.to_string());
-            batch.push('\n');
-        }
+        let prompt_frame = json!({
+            "type": "command",
+            "id": "p-blocked",
+            "protocol": {
+                "name": "prime-agent.daemon",
+                "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+            },
+            "command": {
+                "type": "prompt_and_wait",
+                "activeSessionId": "w-booting",
+                "message": "pending",
+                "admissionId": "adm-cancel-me",
+            },
+        });
         client_write
-            .write_all(batch.as_bytes())
+            .write_all(format!("{prompt_frame}\n").as_bytes())
             .await
-            .expect("write batch");
-        client_write.flush().await.expect("flush batch");
+            .expect("write prompt");
+        client_write.flush().await.expect("flush prompt");
 
-        // Keep `p-blocked`'s `committed` ack unfulfilled so it still holds its
-        // per-session `enqueue_done` barrier; `cancel_prompt_admission` must still
-        // reach the worker immediately instead of waiting behind it.
-        let first = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+        // Wait until `p-blocked` is bound and reaches `cmd_rx`, and keep its
+        // `committed` ack unfulfilled so it still holds `enqueue_done`.
+        let _held_prompt = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
             .await
-            .expect("first worker request")
+            .expect("prompt reaches worker channel")
             .expect("worker channel open");
-        let second = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+        assert_eq!(_held_prompt.command_type, "prompt_and_wait");
+
+        let cancel_frame = json!({
+            "type": "command",
+            "id": "c-now",
+            "protocol": {
+                "name": "prime-agent.daemon",
+                "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+            },
+            "command": {
+                "type": "cancel_prompt_admission",
+                "activeSessionId": "w-booting",
+                "admissionId": "adm-cancel-me",
+                "cancelOwned": true,
+            },
+        });
+        client_write
+            .write_all(format!("{cancel_frame}\n").as_bytes())
+            .await
+            .expect("write cancel");
+        client_write.flush().await.expect("flush cancel");
+
+        let cancel_req = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
             .await
             .expect("cancel_prompt_admission must bypass pending session_order")
             .expect("worker channel open");
-        let cancel_req = if first.command_type == "cancel_prompt_admission" {
-            first
-        } else {
-            assert_eq!(second.command_type, "cancel_prompt_admission");
-            second
-        };
+        assert_eq!(cancel_req.command_type, "cancel_prompt_admission");
         if let Some(reply) = resident.pending.lock().await.remove(&cancel_req.request_id) {
             let _ = reply.send(crate::registry::WorkerReply::Typed(response_success(
                 None,
