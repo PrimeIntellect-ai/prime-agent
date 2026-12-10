@@ -28,6 +28,12 @@ const OWNED_WORKER_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
 /// without limit.
 const MAX_CLIENT_LINE_BYTES: usize = 32 * 1024 * 1024;
 
+/// How long an over-limit connection keeps draining the rejected line's
+/// tail after answering: a well-behaved client finishes its write and
+/// reads the failure; a stream that never ends cannot hold the
+/// connection open past this bound.
+const OVERSIZED_LINE_DRAIN: Duration = Duration::from_secs(5);
+
 /// Read one newline-terminated command line into `line`, bounded: the
 /// buffer stops at `MAX_CLIENT_LINE_BYTES + 1` bytes, so a newline-free
 /// stream cannot grow memory without limit. The caller treats a line
@@ -58,6 +64,46 @@ async fn read_client_line<R: AsyncBufRead + Unpin>(
             return Ok(line.len());
         }
     }
+}
+
+/// Best-effort request id for an over-limit line: the read stopped at
+/// `MAX_CLIENT_LINE_BYTES + 1` bytes, so the document is truncated and a
+/// full parse fails — but every client envelope carries its `id` near the
+/// line's start, so a bounded prefix scan recovers it without parsing (or
+/// buffering) the whole oversized document.
+fn salvage_oversized_id(line: &[u8]) -> Option<String> {
+    let prefix = &line[..line.len().min(64 * 1024)];
+    let key = b"\"id\":";
+    let at = prefix.windows(key.len()).position(|window| window == key)?;
+    let rest = &prefix[(at + key.len()).min(prefix.len())..];
+    let rest = strip_leading_ascii_whitespace(rest);
+    if rest.first() != Some(&b'"') {
+        return None;
+    }
+    let mut value = Vec::new();
+    let mut escaped = false;
+    for &byte in &rest[1..] {
+        match (escaped, byte) {
+            (true, _) => {
+                escaped = false;
+                value.push(byte);
+            }
+            (false, b'\\') => escaped = true,
+            (false, b'"') => {
+                return String::from_utf8(value).ok();
+            }
+            (false, _) => value.push(byte),
+        }
+    }
+    None
+}
+
+fn strip_leading_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    &bytes[start..]
 }
 
 async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<usize> {
@@ -232,16 +278,38 @@ impl Supervisor {
                     // An over-limit line is a protocol violation: answer with
                     // an actionable failure, then close.
                     if line.len() > MAX_CLIENT_LINE_BYTES {
+                        // The salvaged id keeps the failure matchable: the
+                        // clients pair responses by request id, and an idless
+                        // failure would be ignored until the close.
+                        let id = salvage_oversized_id(&line);
                         let _ = write_line(
                             &mut writer,
                             &response_line(&response_failure(
-                                None,
+                                id.as_deref(),
                                 "parse",
                                 &format!(
                                     "command too large: the line exceeds {MAX_CLIENT_LINE_BYTES} bytes"
                                 ),
                                 None,
                             )),
+                        )
+                        .await;
+                        // DRAIN before closing: the writer is still sending
+                        // the line's tail, and a close with unread bytes
+                        // resets the connection — discarding the failure the
+                        // client has not read yet. A bounded wait: a stream
+                        // that never ends cannot hold the connection open.
+                        let _ = tokio::time::timeout(
+                            OVERSIZED_LINE_DRAIN,
+                            async {
+                                let mut discard = vec![0u8; 64 * 1024];
+                                loop {
+                                    match tokio::io::AsyncReadExt::read(&mut reader, &mut discard).await {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) => {}
+                                    }
+                                }
+                            },
                         )
                         .await;
                         break 'serve Ok(());
@@ -1428,9 +1496,15 @@ mod tests {
         let mut hello = String::new();
         reader.read_line(&mut hello).await.expect("read the hello");
         assert!(hello.contains("daemon_hello"), "the hello line: {hello}");
-        // Stream a newline-free flood past the cap; the supervisor stops
-        // reading at the bound and closes, so later writes fail harmlessly.
+        // Stream a newline-free flood past the cap, opened by a real
+        // envelope prefix so the salvaged id keeps the failure matchable
+        // (the clients pair responses by request id). The supervisor stops
+        // reading at the bound, answers, and drains the tail.
         let flood = tokio::spawn(async move {
+            let prefix = br#"{"type":"command","id":"oversize-1","command":"#;
+            if writer.write_all(prefix).await.is_err() {
+                return;
+            }
             let chunk = vec![b'x'; 1024 * 1024];
             let rounds = MAX_CLIENT_LINE_BYTES / chunk.len() + 2;
             for _ in 0..rounds {
@@ -1449,22 +1523,46 @@ mod tests {
             "the failure line: {response}"
         );
         assert!(
+            response.contains("\"id\":\"oversize-1\""),
+            "the failure line carries the salvaged request id: {response}"
+        );
+        assert!(
             response.contains("\"success\":false"),
             "the failure line: {response}"
         );
-        // The failure is the last line: the connection ends after it. The
-        // peer still holds unread flood bytes, so its close arrives as a
-        // reset, never as more data — the trailing read sees EOF or a
-        // connection error.
+        // The failure is the last line, and the drain delivers it: dropping
+        // the write half ends the client's line, the supervisor drains to
+        // EOF, and the close is a clean end of stream — not a reset that
+        // would discard the failure the client already read.
         flood.abort();
         let mut trailing = String::new();
-        match reader.read_line(&mut trailing).await {
-            Ok(0) => {}
-            Ok(_) => panic!("no further lines, got: {trailing}"),
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            Err(error) => panic!("the trailing read failed: {error}"),
-        }
+        let read = reader
+            .read_line(&mut trailing)
+            .await
+            .expect("read the close");
+        assert_eq!(read, 0, "a clean end of stream, got: {trailing}");
         served.await.expect("the serve loop exited cleanly");
+    }
+
+    /// The over-limit id salvage reads the envelope's id from a truncated
+    /// line's prefix and nothing else.
+    #[test]
+    fn the_oversized_id_salvage_reads_the_envelope_prefix() {
+        let line = br#"{"type":"command","id":"daemon_42","command":{"type":"p"#;
+        assert_eq!(
+            salvage_oversized_id(line).as_deref(),
+            Some("daemon_42"),
+            "the envelope id is recovered from the truncated prefix"
+        );
+        // Escapes and whitespace after the colon still parse.
+        let line = br#"{"a":1,"id": "esc\"aped", "x""#;
+        assert_eq!(salvage_oversized_id(line).as_deref(), Some("esc\"aped"));
+        // A flood with no envelope yields no id.
+        assert_eq!(salvage_oversized_id(&vec![b'x'; 128 * 1024]), None);
+        // The scan is bounded: an id past the prefix window is not found.
+        let mut far = vec![b' '; 64 * 1024];
+        far.extend_from_slice(br#""id":"far""#);
+        assert_eq!(salvage_oversized_id(&far), None);
     }
 
     /// A response-write failure can retire the serve loop while an accepted
