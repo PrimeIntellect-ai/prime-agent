@@ -2771,11 +2771,11 @@ mod tests {
 
         // Wait until `p-blocked` is bound and reaches `cmd_rx`, and keep its
         // `committed` ack unfulfilled so it still holds `enqueue_done`.
-        let _held_prompt = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+        let held_prompt = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
             .await
             .expect("prompt reaches worker channel")
             .expect("worker channel open");
-        assert_eq!(_held_prompt.command_type, "prompt_and_wait");
+        assert_eq!(held_prompt.command_type, "prompt_and_wait");
 
         let cancel_frame = json!({
             "type": "command",
@@ -2818,6 +2818,7 @@ mod tests {
         let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
         assert_eq!(reply["id"], "c-now");
         assert_eq!(reply["success"], true);
+        drop(held_prompt);
         connection.abort();
     }
 
