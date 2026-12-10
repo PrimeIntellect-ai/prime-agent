@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 mod collect_release;
+mod ephemeral_board;
 #[cfg(unix)]
 mod rebind;
 
