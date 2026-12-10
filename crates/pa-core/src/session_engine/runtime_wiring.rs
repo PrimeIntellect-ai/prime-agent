@@ -463,6 +463,10 @@ impl IpythonKernelProvisioner for KernelProvisioner {
     fn take_kernel_restart_note(&self) -> bool {
         self.take_kernel_restart_note()
     }
+
+    fn has_background_work(&self) -> bool {
+        self.background_work_count() > 0
+    }
 }
 
 /// Adapts the kernel manager to the ipython tool's executor contract.
@@ -598,10 +602,12 @@ pub(crate) fn convert_execute_result(
 pub fn ipython_tool_options(
     provisioner: Arc<KernelProvisioner>,
     on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    spin_detector: Option<crate::tools::busy_wait::BusyWaitSpinDetectorHandle>,
 ) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
         on_late_sent_agent_message,
+        spin_detector,
     }
 }
 

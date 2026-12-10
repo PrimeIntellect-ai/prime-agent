@@ -4393,3 +4393,98 @@ fn acp_session_rename_extension_updates_daemon_session_name() {
     );
     drop(client);
 }
+
+fn awaited_snapshot_lane(sleep_secs: u64, kernel_python: &std::path::Path) -> AcpChild {
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "python_repl", "id": "toolu_bash01",
+              "arguments": { "code":
+                format!("from rlm import bash\nsnapshot = await bash('sleep {sleep_secs}; echo AWAITED_JOB_DONE')\nprint('DEGRADED', snapshot.running)") } } ] },
+            { "text": "waiting for the build" },
+            { "text": "notice seen" },
+        ],
+    });
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    std::fs::write(
+        home.path().join(".prime/agent/settings.json"),
+        json!({ "bashAwaitTimeoutMs": 400 }).to_string(),
+    )
+    .unwrap();
+    let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+        .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
+        .env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            home.path().join(".prime/agent"),
+        )
+        .spawn()
+        .expect("binary present");
+    AcpChild::wrap(child, Some(home), socket)
+}
+
+#[test]
+fn acp_prompt_holds_open_for_an_awaited_bash_snapshot() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let mut client = awaited_snapshot_lane(3, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the build" }] }),
+    );
+    let started = Instant::now();
+    let (response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&response);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the prompt settled before the awaited bash command did ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        updates.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("notice seen"))
+        }),
+        "the awaited bash completion's continuation turn never drained inside the prompt: {updates:?}"
+    );
+}
+
+#[test]
+fn acp_cancel_while_an_awaited_bash_snapshot_holds_the_settle() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let mut client = awaited_snapshot_lane(30, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the build" }] }),
+    );
+    client.wait_frame(TIMEOUT, |frame| {
+        frame["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("waiting for the build"))
+    });
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let cancelled_at = Instant::now();
+    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        prompt_response["result"],
+        json!({ "stopReason": "cancelled" }),
+        "the cancel settles the prompt: {prompt_response}"
+    );
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(15),
+        "the cancelled prompt wedged on the awaited bash snapshot ({:?})",
+        cancelled_at.elapsed()
+    );
+}

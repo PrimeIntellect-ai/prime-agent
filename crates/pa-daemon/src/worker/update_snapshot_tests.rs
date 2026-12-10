@@ -633,6 +633,7 @@ async fn queued_inbox_notices_mark_their_own_rider() {
         1,
         true,
         false,
+        true,
         false,
         1_730_000_000_000,
     );
@@ -704,6 +705,7 @@ async fn an_idle_inbox_notice_rides_only_the_inbox_rider() {
         1,
         true,
         false,
+        true,
         false,
         1_730_000_000_000,
     );

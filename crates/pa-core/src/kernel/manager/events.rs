@@ -3,8 +3,8 @@
 
 use super::{
     append_truncated, lock, parse_attachment_display, parse_diff_display, parse_sent_agent_message,
-    Arc, Event, ExecBuffers, ExecuteStatus, Guarded, Inner, KernelBashCommands, KernelError,
-    StreamName, Value, AGENT_MESSAGE_DISPLAY_MIME, ATTACHMENT_DISPLAY_MIME,
+    Arc, Event, ExecBuffers, ExecuteStatus, Guarded, Inner, KernelBashActivity, KernelBashCommands,
+    KernelError, StreamName, Value, AGENT_MESSAGE_DISPLAY_MIME, ATTACHMENT_DISPLAY_MIME,
     BASH_ACTIVITY_DISPLAY_MIME, BASH_COMMAND_DISPLAY_MIME, DIFF_DISPLAY_MIME,
     INBOX_MESSAGE_DISPLAY_MIME, MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS,
     TRANSCRIPT_READ_DISPLAY_MIME,
@@ -21,10 +21,12 @@ impl Inner {
                     let activity_id = obj.get("id").and_then(Value::as_str).unwrap_or_default();
                     let pid = obj.get("pid").and_then(Value::as_i64).unwrap_or_default();
                     let active = obj.get("active").and_then(Value::as_bool);
+                    let awaited_snapshot = obj.get("awaitedSnapshot");
                     if activity_id.len() == 32
                         && activity_id.chars().all(|c| c.is_ascii_hexdigit())
                         && pid > 0
                         && matches!(active, Some(true | false))
+                        && matches!(awaited_snapshot, None | Some(Value::Bool(_)))
                     {
                         let mut settled = false;
                         {
@@ -32,9 +34,20 @@ impl Inner {
                             if active == Some(true) {
                                 g.background_bash_handles
                                     .entry(activity_id.to_string())
-                                    .or_insert(pid as i32);
-                            } else if g.background_bash_handles.get(activity_id)
-                                == Some(&(pid as i32))
+                                    .and_modify(|activity| {
+                                        if awaited_snapshot == Some(&Value::Bool(true)) {
+                                            activity.awaited_snapshot = true;
+                                        }
+                                    })
+                                    .or_insert(KernelBashActivity {
+                                        pid: pid as i32,
+                                        awaited_snapshot: awaited_snapshot
+                                            == Some(&Value::Bool(true)),
+                                    });
+                            } else if g
+                                .background_bash_handles
+                                .get(activity_id)
+                                .is_some_and(|activity| activity.pid == pid as i32)
                             {
                                 g.background_bash_handles.remove(activity_id);
                                 // The last live handle settled: the completion notice for it is
@@ -423,6 +436,58 @@ mod tests {
             });
         }
         assert_eq!(lock(&execution.buffers).inbox_messages, messages);
+    }
+
+    #[test]
+    fn an_awaited_snapshot_marks_its_handle_and_releases_with_the_activity() {
+        let manager = ReplKernelManager::new(KernelManagerOptions::default());
+        let id = "c".repeat(32);
+        deliver_activity(&manager, json!({ "id": id, "pid": 42, "active": true }));
+        assert_eq!(manager.background_bash_handle_count(), 1);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 0);
+        deliver_activity(
+            &manager,
+            json!({ "id": id, "pid": 42, "active": true, "awaitedSnapshot": true }),
+        );
+        assert_eq!(manager.background_bash_handle_count(), 1);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 1);
+        deliver_activity(
+            &manager,
+            json!({ "id": id, "pid": 42, "active": true, "awaitedSnapshot": true }),
+        );
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 1);
+        deliver_activity(
+            &manager,
+            json!({ "id": "d".repeat(32), "pid": 43, "active": true }),
+        );
+        assert_eq!(manager.background_bash_handle_count(), 2);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 1);
+        deliver_activity(&manager, json!({ "id": id, "pid": 42, "active": false }));
+        assert_eq!(manager.background_bash_handle_count(), 1);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 0);
+        deliver_activity(
+            &manager,
+            json!({ "id": "d".repeat(32), "pid": 43, "active": false }),
+        );
+        assert!(!manager.has_background_work());
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 0);
+    }
+
+    #[test]
+    fn a_malformed_awaited_snapshot_flag_is_ignored_like_other_bad_frames() {
+        let manager = ReplKernelManager::new(KernelManagerOptions::default());
+        let id = "e".repeat(32);
+        deliver_activity(
+            &manager,
+            json!({ "id": id, "pid": 42, "active": true, "awaitedSnapshot": "yes" }),
+        );
+        assert!(!manager.has_background_work());
+        deliver_activity(
+            &manager,
+            json!({ "id": "f".repeat(32), "pid": 43, "active": true, "awaitedSnapshot": true }),
+        );
+        assert_eq!(manager.background_bash_handle_count(), 1);
+        assert_eq!(manager.pending_awaited_bash_snapshots(), 1);
     }
 
     #[test]

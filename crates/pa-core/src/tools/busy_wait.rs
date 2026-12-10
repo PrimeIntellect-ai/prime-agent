@@ -1,0 +1,841 @@
+//! Busy-wait spin circuit-breaker.
+//!
+//! Eval transcripts showed runaway polling loops inside one assistant run:
+//! thousands of consecutive `print('idle-a')` / `print('idle-b')` no-op
+//! cells, hundreds of `rlm.inbox.read()` / `.done()` probe cells, and
+//! hundreds of byte-identical `bash('ls /proc/<pid> ...')` re-issues. Each
+//! cell burns a full model round trip while the real work runs on in the
+//! background, so the loop only stops when the task's budget does.
+//!
+//! [`BusyWaitSpinDetector`] watches consecutive `python_repl` cells of one
+//! run and acts on the streak, never on a single cell: a warning is
+//! appended to the tool output after [`WARN_STREAK`] consecutive polling
+//! cells, and the turn is force-ended through the same `terminate` path
+//! `rlm.end_turn()` uses after [`END_STREAK`]. Both actions are
+//! non-destructive — background cells and bash handles keep running and
+//! their completion notices still wake the session.
+
+/// Cells at or under this size are candidates for the polling classifier
+/// and the identical-skeleton streak rule.
+pub const MAX_POLLING_CELL_CHARS: usize = 240;
+
+/// Consecutive polling cells before the warning is appended to the tool
+/// output.
+pub const WARN_STREAK: u32 = 4;
+
+/// Consecutive polling cells before the turn is force-ended.
+pub const END_STREAK: u32 = 6;
+
+/// String literals at or under this length collapse in the normalized
+/// skeleton (`print('idle-a')` and `print('idle-n30')` both become
+/// `print(<str>)`). Longer literals stay verbatim so distinct real code
+/// keeps distinct skeletons.
+const SHORT_LITERAL_CHARS: usize = 32;
+
+/// The maximum number of lines a cell may span and still classify as a
+/// polling cell.
+const MAX_POLLING_CELL_LINES: usize = 8;
+
+/// The warning appended to the `python_repl` output at [`WARN_STREAK`].
+pub const SPIN_WARNING_MESSAGE: &str = "[harness warning] Detected 4 consecutive busy-wait polling cells. Stop polling and end your turn now with one short plain-text line; the harness will wake you automatically when background work finishes.";
+
+/// The notice appended to the `python_repl` output when the turn is
+/// force-ended at [`END_STREAK`].
+pub const SPIN_END_TURN_MESSAGE: &str = "[harness notice] Ended turn automatically after 6 consecutive busy-wait polling cells. Background work continues running and will wake you when finished.";
+
+/// The shared detector handle: the session engine keeps one for the
+/// per-run reset while the ipython tool feeds it cells.
+pub type BusyWaitSpinDetectorHandle = std::sync::Arc<std::sync::Mutex<BusyWaitSpinDetector>>;
+
+/// What the detector asks the caller to do after one observed cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpinAction {
+    /// The cell changed nothing; keep watching.
+    None,
+    /// Append [`SPIN_WARNING_MESSAGE`] to this cell's tool output.
+    Warn,
+    /// Append [`SPIN_END_TURN_MESSAGE`] and end the turn cleanly (the
+    /// `rlm.end_turn()` terminate path: background work is untouched).
+    EndTurn,
+}
+
+/// Counts consecutive busy-wait polling cells of one assistant run.
+///
+/// The detector is pure state: the caller resets it when a new run starts
+/// (every new user or notice turn) and feeds it each executed cell in
+/// order. A substantive cell — a distinct edit, test run, or inspection —
+/// resets the streak to zero immediately, so real coding never trips the
+/// breaker.
+#[derive(Debug, Default, Clone)]
+pub struct BusyWaitSpinDetector {
+    streak: u32,
+    warned: bool,
+    ended: bool,
+    last_skeleton: Option<String>,
+}
+
+impl BusyWaitSpinDetector {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reset the streak: called at the start of every new user/notice
+    /// turn, and internally on any substantive cell.
+    pub fn reset(&mut self) {
+        self.streak = 0;
+        self.warned = false;
+        self.ended = false;
+        self.last_skeleton = None;
+    }
+
+    /// Feed one executed cell; returns the action for its tool output.
+    pub fn observe(&mut self, code: &str, has_bg_work: bool) -> SpinAction {
+        let polling = is_polling_cell(code, has_bg_work);
+        let short = code.len() <= MAX_POLLING_CELL_CHARS;
+        let skeleton = normalize_for_spin(code);
+        let repeated_skeleton = short && self.last_skeleton.as_deref() == Some(skeleton.as_str());
+        // The identical-skeleton fallback only counts idle or probe cells:
+        // distinct substantive work that happens to share a skeleton
+        // (`await bash('cat a.py')` through `g.py`) must never read as
+        // spin, with or without background work outstanding.
+        let idle_or_probe = is_idle_or_probe_cell(code);
+        if polling || (repeated_skeleton && idle_or_probe) {
+            self.streak += 1;
+        } else {
+            // A substantive cell resets the streak AND the ended latch:
+            // the force-ended turn is over once real work runs again, so a
+            // follow-up turn the run is still driving can resume Python
+            // work without waiting for a brand-new run.
+            self.streak = 0;
+            self.warned = false;
+            self.ended = false;
+        }
+        self.last_skeleton = Some(skeleton);
+        if self.ended {
+            // The turn is already ending through this batch's earlier
+            // terminate; keep the remaining cells' notices consistent.
+            return SpinAction::EndTurn;
+        }
+        if self.streak >= END_STREAK {
+            self.ended = true;
+            return SpinAction::EndTurn;
+        }
+        if self.streak == WARN_STREAK && !self.warned {
+            self.warned = true;
+            return SpinAction::Warn;
+        }
+        SpinAction::None
+    }
+
+    /// The current consecutive polling-cell count.
+    #[must_use]
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+}
+
+/// Collapse a cell to a skeleton that survives cosmetic re-issues:
+/// whitespace runs become one space, short string literals become
+/// `<str>`, and alphanumeric runs containing a digit become `<n>`
+/// (`print('idle-a')`, `print('idle-b')`, and `print('idle-n30')` all
+/// normalize to `print(<str>)`; `task6.done()` and `task7.done()` both
+/// normalize to `<n>.done()`).
+#[must_use]
+pub fn normalize_for_spin(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                let quote = c;
+                let mut literal = String::new();
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
+                        literal.push('\\');
+                        if let Some(escaped) = chars.next() {
+                            literal.push(escaped);
+                        }
+                    } else if inner == quote {
+                        closed = true;
+                        break;
+                    } else {
+                        literal.push(inner);
+                    }
+                }
+                if closed && literal.chars().count() <= SHORT_LITERAL_CHARS {
+                    out.push_str("<str>");
+                } else {
+                    out.push(quote);
+                    out.push_str(&literal);
+                    if closed {
+                        out.push(quote);
+                    }
+                }
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                let mut word = String::new();
+                word.push(c);
+                while let Some(&next) = chars.peek() {
+                    if next.is_alphanumeric() || next == '_' {
+                        word.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if word.chars().any(|c| c.is_ascii_digit()) {
+                    out.push_str("<n>");
+                } else {
+                    out.push_str(&word);
+                }
+            }
+            c if c.is_whitespace() => {
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// True when a short cell, with background work outstanding, only does
+/// passive polling or a no-op: `pass` / `...`, bare literal `print(...)`,
+/// inbox/liveness probes (`rlm.inbox.read()`, `.done()`, `.running`,
+/// `.poll()`, `.tail(`), process peeks inside a real `bash(...)` call
+/// (`ls /proc`, the `ps` command, `pgrep`), or sleeps (`time.sleep`,
+/// `asyncio.sleep`). A cell doing real work — distinct code, edits, test
+/// runs — never classifies as polling, even when it mentions a marker in
+/// a string literal, a comment, or beside substantive statements.
+#[must_use]
+pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
+    if !has_bg_work {
+        return false;
+    }
+    is_idle_or_probe_cell(code)
+}
+
+/// The pure idle/probe classification shared by the polling classifier
+/// (background work outstanding) and the identical-skeleton streak: a
+/// short cell whose EVERY statement is a no-op (`pass`, `...`, bare
+/// literal `print(...)`) or a liveness probe. A marker inside a string
+/// literal or a comment is data, not a probe; a mixed cell — a probe
+/// beside substantive work — is real work.
+fn is_idle_or_probe_cell(code: &str) -> bool {
+    let trimmed = code.trim();
+    if trimmed.len() > MAX_POLLING_CELL_CHARS || trimmed.lines().count() > MAX_POLLING_CELL_LINES {
+        return false;
+    }
+    if trimmed.is_empty() {
+        return true;
+    }
+    statements(trimmed)
+        .iter()
+        .all(|statement| is_no_op_statement(statement) || is_probe_statement(statement))
+}
+
+/// Split a cell into top-level statements: semicolons and newlines at
+/// bracket depth zero (outside string literals and comments) end one
+/// statement; continuation lines inside brackets and multi-line literals
+/// stay with their statement. Comment text is dropped, so a comment-only
+/// line yields no statement.
+fn statements(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut depth: usize = 0;
+    let mut chars = code.chars().peekable();
+    let mut in_comment = false;
+    while let Some(c) = chars.next() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+                push_statement(&mut out, &mut current);
+            }
+            continue;
+        }
+        match c {
+            '#' => in_comment = true,
+            '\'' | '"' => {
+                current.push(c);
+                // Scan the whole literal (escape-aware, multi-line safe):
+                // its contents are data, never statement structure.
+                while let Some(inner) = chars.next() {
+                    current.push(inner);
+                    if inner == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            current.push(escaped);
+                        }
+                        continue;
+                    }
+                    if inner == c {
+                        break;
+                    }
+                }
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+            }
+            ';' if depth == 0 => push_statement(&mut out, &mut current),
+            '\n' => {
+                if depth == 0 {
+                    push_statement(&mut out, &mut current);
+                } else {
+                    current.push(' ');
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    push_statement(&mut out, &mut current);
+    out
+}
+
+fn push_statement(out: &mut Vec<String>, current: &mut String) {
+    let statement = current.trim();
+    if !statement.is_empty() {
+        out.push(statement.to_string());
+    }
+    current.clear();
+}
+
+/// One statement that only probes liveness or output: an inbox read, a
+/// `.done()` / `.running` / `.poll()` / `.tail(` check, an in-code sleep,
+/// or a `bash(...)` call whose command only peeks at processes. The
+/// Python-level markers must appear in executed code — never inside a
+/// string literal or comment — and the shell peeks only inside a real
+/// `bash(...)` call's command text, so `time.sleep(` in replacement text
+/// or `ps` in a path reads as the work it is.
+fn is_probe_statement(statement: &str) -> bool {
+    const CODE_MARKERS: [&str; 7] = [
+        "rlm.inbox.read(",
+        ".done()",
+        ".running",
+        ".poll()",
+        ".tail(",
+        "time.sleep(",
+        "asyncio.sleep(",
+    ];
+    let blanked = blank_literals_and_comments(statement);
+    if CODE_MARKERS.iter().any(|marker| blanked.contains(marker)) {
+        return true;
+    }
+    bash_command_literals(statement)
+        .iter()
+        .any(|command| contains_shell_peek(command))
+}
+
+/// The statement with string-literal contents and comments removed, so
+/// marker matching only sees executed code. Literal delimiters stay, so
+/// structure (`bash('...')`) remains visible.
+fn blank_literals_and_comments(statement: &str) -> String {
+    let mut out = String::with_capacity(statement.len());
+    let mut chars = statement.chars().peekable();
+    let mut in_comment = false;
+    while let Some(c) = chars.next() {
+        if in_comment {
+            if c == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        match c {
+            '#' => in_comment = true,
+            '\'' | '"' => {
+                out.push(c);
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            let _ = escaped;
+                        }
+                        continue;
+                    }
+                    if inner == c {
+                        out.push(c);
+                        break;
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The string-literal arguments of the `bash(...)` calls in one
+/// statement: the only place a shell peek (`ps`, `pgrep`, `ls /proc`)
+/// counts as polling, since that text IS the command the shell runs.
+fn bash_command_literals(statement: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let bytes = statement.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if statement.is_char_boundary(i)
+            && statement[i..].starts_with("bash")
+            && statement[i + 4..].starts_with('(')
+        {
+            // Only the call's own identifier: `xbash(` is not `bash(`.
+            let before_is_word = i > 0
+                && statement[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !before_is_word {
+                i = collect_bash_argument_literals(statement, i + 4, &mut commands);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    commands
+}
+
+/// Collect the string literals inside one `bash(...)` call starting at
+/// `open` (the index of `(`); returns the index just past the matching
+/// close paren.
+fn collect_bash_argument_literals(
+    statement: &str,
+    open: usize,
+    commands: &mut Vec<String>,
+) -> usize {
+    let mut depth = 0usize;
+    let mut i = open;
+    let bytes = statement.as_bytes();
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            '\'' | '"' => {
+                let mut literal = String::new();
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    let inner = bytes[j] as char;
+                    if inner == '\\' && j + 1 < bytes.len() {
+                        literal.push(inner);
+                        literal.push(bytes[j + 1] as char);
+                        j += 2;
+                        continue;
+                    }
+                    if inner == c {
+                        break;
+                    }
+                    literal.push(inner);
+                    j += 1;
+                }
+                commands.push(literal);
+                i = j;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// A shell command that only peeks at processes: `ls /proc`, `pgrep`, or
+/// the `ps` command as a whole word (so "steps" and paths never match).
+fn contains_shell_peek(command: &str) -> bool {
+    if command.contains("ls /proc") || command.contains("pgrep") {
+        return true;
+    }
+    command
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|token| token == "ps")
+}
+
+/// The whole statement is a no-op: `pass`, `...`, or a bare literal
+/// `print(...)` whose argument reads nothing.
+fn is_no_op_statement(statement: &str) -> bool {
+    if statement == "pass" || statement == "..." {
+        return true;
+    }
+    if let Some(argument) = print_call_argument(statement) {
+        return is_literal_print_argument(argument);
+    }
+    false
+}
+
+/// The argument text of a bare `print(...)` statement, or `None` when the
+/// statement is anything else.
+fn print_call_argument(statement: &str) -> Option<&str> {
+    statement.strip_prefix("print(")?.strip_suffix(')')
+}
+
+/// A `print` argument that reads nothing: short string literals
+/// (optionally f-prefixed) or numeric literals, possibly several
+/// separated by top-level commas. Identifiers read state — even
+/// digit-carrying ones like `result1` — so they are work.
+fn is_literal_print_argument(argument: &str) -> bool {
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return true;
+    }
+    split_top_level_commas(argument)
+        .iter()
+        .all(|part| is_literal_value(part.trim()))
+}
+
+/// Split on commas outside string literals, so a literal containing a
+/// comma stays one value.
+fn split_top_level_commas(argument: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut chars = argument.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                current.push(c);
+                while let Some(inner) = chars.next() {
+                    current.push(inner);
+                    if inner == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            current.push(escaped);
+                        }
+                        continue;
+                    }
+                    if inner == c {
+                        break;
+                    }
+                }
+            }
+            ',' => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// One `print` argument value that reads nothing: a short string literal
+/// (optionally f-prefixed, no unescaped matching quote inside) or a bare
+/// numeric literal.
+fn is_literal_value(value: &str) -> bool {
+    let body = value.strip_prefix('f').unwrap_or(value);
+    if let Some(quote) = body.chars().next() {
+        if (quote == '\'' || quote == '"') && body.ends_with(quote) && body.len() >= 2 {
+            let inner = &body[1..body.len() - 1];
+            return inner.chars().count() <= SHORT_LITERAL_CHARS
+                && !has_unescaped_quote(inner, quote);
+        }
+    }
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Whether the literal body contains the delimiter outside an escape.
+fn has_unescaped_quote(inner: &str, quote: char) -> bool {
+    let mut escaped = false;
+    for c in inner.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions_for(codes: &[&str], has_bg_work: bool) -> Vec<SpinAction> {
+        let mut detector = BusyWaitSpinDetector::new();
+        codes
+            .iter()
+            .map(|code| detector.observe(code, has_bg_work))
+            .collect()
+    }
+
+    #[test]
+    fn normalize_collapses_idle_print_suffixes_to_one_skeleton() {
+        assert_eq!(normalize_for_spin("print('idle-a')"), "print(<str>)");
+        assert_eq!(normalize_for_spin("print('idle-b')"), "print(<str>)");
+        assert_eq!(normalize_for_spin("print('idle-n30')"), "print(<str>)");
+        assert_eq!(normalize_for_spin("print(\"idle-a\")"), "print(<str>)");
+    }
+
+    #[test]
+    fn normalize_collapses_digit_suffixed_identifiers_and_numbers() {
+        assert_eq!(normalize_for_spin("task6.done()"), "<n>.done()");
+        assert_eq!(normalize_for_spin("task7.done()"), "<n>.done()");
+        assert_eq!(normalize_for_spin("x1 = compute(2)"), "<n> = compute(<n>)");
+        assert_eq!(normalize_for_spin("x2 = compute(3)"), "<n> = compute(<n>)");
+    }
+
+    #[test]
+    fn normalize_keeps_long_literals_verbatim_and_collapses_whitespace() {
+        let long = format!("print('{}')", "x".repeat(40));
+        assert_eq!(normalize_for_spin(&long), long);
+        assert_eq!(normalize_for_spin("print( 'a' )\n\n"), "print( <str> )");
+    }
+
+    #[test]
+    fn is_polling_cell_requires_background_work_and_a_short_cell() {
+        assert!(is_polling_cell("print('idle-a')", true));
+        assert!(!is_polling_cell("print('idle-a')", false));
+        assert!(is_polling_cell("pass", true));
+        assert!(is_polling_cell("...", true));
+        assert!(is_polling_cell("   ", true));
+        assert!(!is_polling_cell(&"x".repeat(241), true));
+    }
+
+    #[test]
+    fn is_polling_cell_classifies_the_probe_families() {
+        assert!(is_polling_cell(
+            "print(len(await rlm.inbox.read()), ... task6.done())",
+            true
+        ));
+        assert!(is_polling_cell("await asyncio.sleep(5)", true));
+        assert!(is_polling_cell("time.sleep(30)", true));
+        assert!(is_polling_cell("h.poll()", true));
+        assert!(is_polling_cell("print(h.running)", true));
+        assert!(is_polling_cell("h.tail(10)", true));
+        assert!(is_polling_cell("r = await bash('ps aux')", true));
+        assert!(is_polling_cell("r = await bash('pgrep cargo')", true));
+    }
+
+    #[test]
+    fn is_polling_cell_rejects_real_coding_cells() {
+        assert!(!is_polling_cell("print(results.summary)", true));
+        assert!(!is_polling_cell("df = load('data.csv')", true));
+        assert!(!is_polling_cell(
+            "await edit(path='a.py', old_str='x', new_str='y')",
+            true
+        ));
+        // "steps " contains "ps " as a substring but is not the ps command.
+        assert!(!is_polling_cell("steps = plan()", true));
+    }
+
+    #[test]
+    fn idle_print_streak_warns_at_four_and_ends_turn_at_six() {
+        let codes: Vec<String> = ["a", "b", "c", "d", "e", "n30", "g"]
+            .iter()
+            .map(|suffix| format!("print('idle-{suffix}')"))
+            .collect();
+        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+        let actions = actions_for(&refs, true);
+        assert_eq!(actions[0], SpinAction::None);
+        assert_eq!(actions[1], SpinAction::None);
+        assert_eq!(actions[2], SpinAction::None);
+        assert_eq!(actions[3], SpinAction::Warn);
+        assert_eq!(actions[4], SpinAction::None);
+        assert_eq!(actions[5], SpinAction::EndTurn);
+        // Latched: the turn is already ending.
+        assert_eq!(actions[6], SpinAction::EndTurn);
+    }
+
+    #[test]
+    fn inbox_probe_streak_warns_at_four_and_ends_turn_at_six() {
+        let probe = "print(len(await rlm.inbox.read()), ... task6.done())";
+        let actions = actions_for(&[probe; 7], true);
+        assert_eq!(actions[3], SpinAction::Warn);
+        assert_eq!(actions[5], SpinAction::EndTurn);
+        assert_eq!(actions[6], SpinAction::EndTurn);
+    }
+
+    #[test]
+    fn identical_command_streak_ends_turn_even_without_background_work() {
+        let command = "rr = await bash('ls /proc/8263/fd | wc -l')";
+        // The first issue has no previous skeleton to match, so the
+        // streak starts on the second cell.
+        let actions = actions_for(&[command; 8], false);
+        assert_eq!(actions[3], SpinAction::None);
+        assert_eq!(actions[4], SpinAction::Warn);
+        assert_eq!(actions[6], SpinAction::EndTurn);
+        assert_eq!(actions[7], SpinAction::EndTurn);
+    }
+
+    #[test]
+    fn differing_probe_names_still_count_through_the_skeleton() {
+        let codes: Vec<String> = ["6", "7", "8", "9", "10", "11"]
+            .iter()
+            .map(|id| format!("print(len(await rlm.inbox.read()), ... task{id}.done())"))
+            .collect();
+        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+        let actions = actions_for(&refs, true);
+        assert_eq!(actions[3], SpinAction::Warn);
+        assert_eq!(actions[5], SpinAction::EndTurn);
+    }
+
+    #[test]
+    fn ten_distinct_real_coding_cells_never_trip_the_breaker() {
+        let real_cells = [
+            "src = open('crates/pa-core/src/tools/ipython.rs').read()",
+            "lines = src.split('\\n')",
+            "print(len(lines))",
+            "old = lines[270:296]",
+            "counts = [len(line) for line in old]",
+            "await edit(path='a.py', old_str='x', new_str='y')",
+            "r = await bash('cargo build -p pa-core')",
+            "print(r.exit_code)",
+            "df = pd.read_csv('results.csv')",
+            "print(df.shape)",
+        ];
+        let mut detector = BusyWaitSpinDetector::new();
+        for code in real_cells {
+            assert_eq!(detector.observe(code, true), SpinAction::None);
+            assert_eq!(detector.streak(), 0);
+        }
+    }
+
+    #[test]
+    fn a_substantive_cell_resets_an_active_streak() {
+        let mut detector = BusyWaitSpinDetector::new();
+        assert_eq!(detector.observe("print('idle-a')", true), SpinAction::None);
+        assert_eq!(detector.observe("print('idle-b')", true), SpinAction::None);
+        assert_eq!(detector.observe("print('idle-c')", true), SpinAction::None);
+        // Substantive: distinct real code resets the streak and the warning.
+        assert_eq!(
+            detector.observe("df = pd.read_csv('results.csv')", true),
+            SpinAction::None
+        );
+        assert_eq!(detector.streak(), 0);
+        assert_eq!(detector.observe("print('idle-d')", true), SpinAction::None);
+        assert_eq!(detector.observe("print('idle-e')", true), SpinAction::None);
+        assert_eq!(detector.observe("print('idle-f')", true), SpinAction::None);
+        assert_eq!(detector.observe("print('idle-g')", true), SpinAction::Warn);
+    }
+
+    #[test]
+    fn reset_clears_the_streak_for_a_new_turn() {
+        let mut detector = BusyWaitSpinDetector::new();
+        for _ in 0..5 {
+            detector.observe("print('idle-a')", true);
+        }
+        detector.reset();
+        assert_eq!(detector.streak(), 0);
+        assert_eq!(detector.observe("print('idle-b')", true), SpinAction::None);
+    }
+
+    #[test]
+    fn an_over_long_cell_never_counts_even_when_byte_identical() {
+        let long_probe = format!("print('idle-{}')", "x".repeat(240));
+        let actions = actions_for(&[long_probe.as_str(); 6], true);
+        assert!(actions.iter().all(|action| *action == SpinAction::None));
+    }
+
+    #[test]
+    fn a_multi_line_no_op_print_cell_classifies_as_polling() {
+        assert!(is_polling_cell("print('idle-a')\nprint('idle-b')", true));
+        assert!(is_polling_cell("pass\npass", true));
+        assert!(is_polling_cell("print('a'); print(42)", true));
+        assert!(is_polling_cell("print(f'idle-{x}')", true));
+        assert!(!is_polling_cell("print(len(a))\nprint(len(b))", true));
+    }
+
+    #[test]
+    fn distinct_inspection_commands_never_count_as_identical_spin() {
+        // Seven consecutive substantive inspection commands share the
+        // `r = await bash(<str>)` skeleton but inspect distinct files:
+        // none is a no-op or probe cell, so the identical-skeleton
+        // fallback must not read them as spin — with or without
+        // background work outstanding.
+        let codes: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|name| format!("r = await bash('cat {name}.py')"))
+            .collect();
+        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
+        for has_bg_work in [false, true] {
+            let actions = actions_for(&refs, has_bg_work);
+            assert!(
+                actions.iter().all(|action| *action == SpinAction::None),
+                "has_bg_work={has_bg_work}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markers_inside_literals_comments_and_mixed_cells_are_work() {
+        // A marker inside replacement text, inside a path, or inside a
+        // comment is data; a probe beside substantive statements is a
+        // mixed cell. None of these classify as polling.
+        assert!(!is_polling_cell(
+            "await edit(path='a.py', old_str='time.sleep(1)', new_str='print(2)')",
+            true
+        ));
+        assert!(!is_polling_cell(
+            "src = open('scripts/ps_checker.py').read()",
+            true
+        ));
+        assert!(!is_polling_cell(
+            "# time.sleep(5), then check again\nresult = compute()",
+            true
+        ));
+        assert!(!is_polling_cell(
+            "time.sleep(5)\ndf = load('data.csv')",
+            true
+        ));
+        assert!(!is_polling_cell(
+            "df = load('data.csv'); time.sleep(5)",
+            true
+        ));
+        assert!(!is_polling_cell("ps = fetch_status()", true));
+        // The executed marker alone still classifies as a probe.
+        assert!(is_polling_cell("time.sleep(5)", true));
+        assert!(is_polling_cell("# just waiting\ntime.sleep(5)", true));
+    }
+
+    #[test]
+    fn digit_identifiers_are_not_literal_print_arguments() {
+        // `result1` and `item_2` are identifiers that read state, so
+        // printing them is work; only real literals are no-op prints.
+        assert!(!is_polling_cell("print(result1)", true));
+        assert!(!is_polling_cell("print(item_2)", true));
+        assert!(!is_polling_cell("print(result1, 'idle')", true));
+        assert!(is_polling_cell("print(42)", true));
+        assert!(is_polling_cell("print('idle-a')", true));
+        assert!(is_polling_cell("print('a', 'b')", true));
+        assert!(is_polling_cell("print('a,b')", true));
+        // An escaped quote inside the literal keeps it a literal.
+        assert!(is_polling_cell("print('it\\'s idle')", true));
+    }
+
+    #[test]
+    fn a_substantive_cell_clears_the_ended_latch() {
+        // After the force-end, a substantive cell lets the same run
+        // resume Python work instead of terminating every later cell
+        // until a brand-new run starts.
+        let mut detector = BusyWaitSpinDetector::new();
+        for _ in 0..5 {
+            detector.observe("print('idle-a')", true);
+        }
+        assert_eq!(
+            detector.observe("print('idle-b')", true),
+            SpinAction::EndTurn
+        );
+        assert_eq!(
+            detector.observe("print('idle-c')", true),
+            SpinAction::EndTurn
+        );
+        assert_eq!(
+            detector.observe("df = pd.read_csv('results.csv')", true),
+            SpinAction::None
+        );
+        assert_eq!(detector.observe("print('idle-d')", true), SpinAction::None);
+        assert_eq!(detector.streak(), 1);
+    }
+}
