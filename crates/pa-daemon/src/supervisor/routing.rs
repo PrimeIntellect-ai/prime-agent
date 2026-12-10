@@ -81,17 +81,38 @@ impl Supervisor {
         timeout_ms: u64,
         admission: RouteAdmission,
     ) -> Result<WorkerReply> {
+        self.route_command_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            &mut None,
+        )
+        .await
+    }
+
+    async fn route_command_ordered(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<WorkerReply> {
         let cmd_tx = {
             let guard = resident.cmd_tx.lock().await;
             guard.clone().ok_or_else(|| anyhow!(WORKER_NOT_CONNECTED))?
         };
-        self.route_command_on(
+        self.route_command_on_ordered(
             resident,
             cmd_tx,
             command_type,
             payload,
             timeout_ms,
             admission,
+            enqueue_done,
         )
         .await
     }
@@ -106,6 +127,29 @@ impl Supervisor {
         payload: Value,
         timeout_ms: u64,
         admission: RouteAdmission,
+    ) -> Result<WorkerReply> {
+        self.route_command_on_ordered(
+            resident,
+            cmd_tx,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            &mut None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_command_on_ordered(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        cmd_tx: mpsc::Sender<WorkerRequest>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: &mut Option<oneshot::Sender<()>>,
     ) -> Result<WorkerReply> {
         // Bounded admission: a client request answers the overload refusal when the bound is
         // full; internal traffic waits for a slot inside the budget.
@@ -185,6 +229,7 @@ impl Supervisor {
                 }
             }
         }
+        drop(enqueue_done.take());
         match tokio::time::timeout_at(deadline, reply_rx).await {
             // The writer pump resolves provably-unsent requests with the not-connected
             // failure: surface it as the retryable route error, not a worker response.
@@ -214,6 +259,26 @@ impl Supervisor {
         timeout_ms: u64,
         admission: RouteAdmission,
     ) -> Result<WorkerReply> {
+        self.route_command_ready_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            None,
+        )
+        .await
+    }
+
+    async fn route_command_ready_ordered(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        mut enqueue_done: Option<oneshot::Sender<()>>,
+    ) -> Result<WorkerReply> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             self.await_route_ready(resident, deadline).await?;
@@ -221,12 +286,13 @@ impl Supervisor {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .as_millis() as u64;
             match self
-                .route_command(
+                .route_command_ordered(
                     resident,
                     command_type,
                     payload.clone(),
                     remaining_ms,
                     admission,
+                    &mut enqueue_done,
                 )
                 .await
             {
@@ -296,6 +362,28 @@ impl Supervisor {
             .typed()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_command_ready_typed_ordered(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: Option<oneshot::Sender<()>>,
+    ) -> Result<DaemonResponse> {
+        self.route_command_ready_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            enqueue_done,
+        )
+        .await?
+        .typed()
+    }
+
     /// Wait until the resident is route-ready (a live connection whose session
     /// create completed), bailing fast on retired/stopping workers.
     async fn await_route_ready(
@@ -333,9 +421,24 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: String,
         type_name: String,
-        // The connection's raw outbound queue when the caller is the connection dispatch
-        // itself; `None` (supervisor-internal callers) forces the typed path.
         raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
+    ) -> (Vec<Value>, bool) {
+        self.route_client_command_ordered(
+            command, client_id, attached, command_id, type_name, raw_out, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_client_command_ordered(
+        self: &Arc<Self>,
+        command: &DaemonCommand,
+        client_id: &str,
+        attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        command_id: String,
+        type_name: String,
+        raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
+        enqueue_done: Option<oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         // Routing gate: the generic forward requires the `activeSessionId` field
         // (present-but-empty is an unknown session).
@@ -709,12 +812,13 @@ impl Supervisor {
                     Ok(scope) => self
                         .with_session_name_reservation(
                             &scope,
-                            self.route_command_ready(
+                            self.route_command_ready_ordered(
                                 &resident,
                                 worker_command,
                                 payload,
                                 timeout,
                                 admission,
+                                enqueue_done,
                             ),
                         )
                         .await
@@ -723,8 +827,15 @@ impl Supervisor {
                 }
             }
             _ => {
-                self.route_command_ready(&resident, worker_command, payload, timeout, admission)
-                    .await
+                self.route_command_ready_ordered(
+                    &resident,
+                    worker_command,
+                    payload,
+                    timeout,
+                    admission,
+                    enqueue_done,
+                )
+                .await
             }
         };
         // The byte relay: a routed response the supervisor neither edits nor

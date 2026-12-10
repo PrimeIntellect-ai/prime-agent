@@ -114,6 +114,25 @@ fn strip_leading_ascii_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
+fn parse_error_outbound(line: &str, error: &EnvelopeParseError) -> Outbound {
+    let id = salvage_id(line);
+    let salvaged_type = salvage_command_type(line);
+    let type_name = if matches!(
+        error,
+        EnvelopeParseError::UnknownCommand(_) | EnvelopeParseError::Invalid(_)
+    ) {
+        salvaged_type.as_deref().unwrap_or("parse")
+    } else {
+        "parse"
+    };
+    Outbound::Line(response_line(&response_failure(
+        id.as_deref(),
+        type_name,
+        &error.to_string(),
+        None,
+    )))
+}
+
 async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<usize> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
@@ -273,8 +292,10 @@ impl Supervisor {
         let dispatch_slots = Arc::new(tokio::sync::Semaphore::new(
             crate::backpressure::CLIENT_DISPATCH_CONCURRENCY,
         ));
-        // The loop yields the connection's result; a write failure parks the
-        // error and falls through the shared exit tail below.
+        let mut session_order: std::collections::HashMap<
+            String,
+            tokio::sync::oneshot::Receiver<()>,
+        > = std::collections::HashMap::new();
         let served: Result<()> = 'serve: loop {
             tokio::select! {
                 biased;
@@ -362,8 +383,55 @@ impl Supervisor {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    // The arm's guard proved a slot free (this loop is the only slot
-                    // acquirer), so the non-blocking take always succeeds.
+                    let parsed = match parse_supervisor_command_line(&trimmed) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            let failure = parse_error_outbound(&trimmed, &error);
+                            let _ = dispatch_tx.send((vec![failure], false)).await;
+                            continue;
+                        }
+                    };
+                    let request_client_id = parsed
+                        .client_id
+                        .clone()
+                        .unwrap_or_else(|| effective_client_id.lock().unwrap().clone());
+                    if let Some(client_id) = parsed.client_id.clone() {
+                        *effective_client_id.lock().unwrap() = client_id;
+                    }
+                    if let Some(admission_id) =
+                        crate::prompt_admission::input_admission_id(&parsed.command)
+                    {
+                        let active_session_id =
+                            crate::protocol::command_active_session_id(&parsed.command)
+                                .unwrap_or_default()
+                                .to_string();
+                        if let Err(error) = connection
+                            .prompt_admissions
+                            .register(&active_session_id, admission_id)
+                        {
+                            let failure = Outbound::Line(response_line(&response_failure(
+                                Some(&parsed.id),
+                                "parse",
+                                &error,
+                                None,
+                            )));
+                            let _ = dispatch_tx.send((vec![failure], false)).await;
+                            continue;
+                        }
+                    }
+                    let mut wait_for: Vec<tokio::sync::oneshot::Receiver<()>> = Vec::new();
+                    let mut enqueue_done: Option<tokio::sync::oneshot::Sender<()>> = None;
+                    if let Some(selector) =
+                        crate::protocol::command_active_session_id(&parsed.command)
+                    {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        if let Some(prev) = session_order.insert(selector.to_string(), rx) {
+                            wait_for.push(prev);
+                        }
+                        enqueue_done = Some(tx);
+                    } else if matches!(parsed.command, DaemonCommand::Detach { .. }) {
+                        wait_for.extend(session_order.drain().map(|(_, rx)| rx));
+                    }
                     let dispatch_slot = Arc::clone(&dispatch_slots)
                         .try_acquire_owned()
                         .expect("the read arm's guard held a dispatch slot");
@@ -373,30 +441,30 @@ impl Supervisor {
                     let roster_subscribed = Arc::clone(&roster_subscribed);
                     let connection = Arc::clone(&connection);
                     let dispatch_tx = dispatch_tx.clone();
-                    // A streaming command (list_saved_sessions) writes its progress frames
-                    // through the SAME channel the response later takes, so they stay ordered.
                     let stream_tx = dispatch_tx.clone();
                     let connection_id = connection_id.clone();
                     tokio::spawn(async move {
+                        for prev in wait_for {
+                            let _ = prev.await;
+                        }
                         let (lines, stop) = supervisor
-                            .dispatch_client(
-                                &trimmed,
+                            .dispatch_parsed_client(
+                                parsed,
+                                request_client_id,
                                 &effective_client_id,
                                 &attached,
                                 &roster_subscribed,
                                 &connection,
                                 &connection_id,
                                 &stream_tx,
+                                enqueue_done,
                             )
                             .await;
                         if dispatch_tx.send((lines, stop)).await.is_err() && stop {
-                            // Only a terminal shutdown owns the descriptor-deleting stop pass; an
-                            // update restart must leave its descriptors for the successor.
                             supervisor
                                 .start_shutdown_if_owner(&connection_id)
                                 .await;
                         }
-                        // The slot frees only once the bundle is in the queue.
                         drop(dispatch_slot);
                     });
                 }
@@ -639,6 +707,7 @@ impl Supervisor {
     /// whether this client connection should stop.
     // The per-connection stream sender rides the same context bundle (lint budget +1).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(test, unix))]
     async fn dispatch_client(
         self: &Arc<Self>,
         line: &str,
@@ -651,35 +720,8 @@ impl Supervisor {
     ) -> (Vec<Outbound>, bool) {
         let envelope = match parse_supervisor_command_line(line) {
             Ok(envelope) => envelope,
-            Err(error) => {
-                let id = salvage_id(line);
-                // TS has two failure spellings: envelope/protocol failures answer
-                // `command: "parse"`, while a known envelope holding an unknown or
-                // malformed command type echoes that type.
-                let salvaged_type = salvage_command_type(line);
-                let type_name = if matches!(
-                    error,
-                    EnvelopeParseError::UnknownCommand(_) | EnvelopeParseError::Invalid(_)
-                ) {
-                    salvaged_type.as_deref().unwrap_or("parse")
-                } else {
-                    "parse"
-                };
-                return (
-                    vec![Outbound::Line(response_line(&response_failure(
-                        id.as_deref(),
-                        type_name,
-                        &error.to_string(),
-                        None,
-                    )))],
-                    false,
-                );
-            }
+            Err(error) => return (vec![parse_error_outbound(line, &error)], false),
         };
-        let command_id = envelope.id.clone();
-        // THE REQUEST'S OWN CLIENT ID, captured at parse time: the shutdown
-        // attribution must name the client that SENT the shutdown, not whoever
-        // spoke next (an envelope without a clientId rides the sticky id).
         let request_client_id = envelope
             .client_id
             .clone()
@@ -687,8 +729,6 @@ impl Supervisor {
         if let Some(client_id) = envelope.client_id.clone() {
             *effective_client_id.lock().unwrap() = client_id;
         }
-        // A prompt carrying an admissionId reserves it before dispatch (TS parse-time);
-        // duplicates and empty ids answer the TS parse errors with `command: "parse"`.
         if let Some(admission_id) = crate::prompt_admission::input_admission_id(&envelope.command) {
             let active_session_id = crate::protocol::command_active_session_id(&envelope.command)
                 .unwrap_or_default()
@@ -699,7 +739,7 @@ impl Supervisor {
             {
                 return (
                     vec![Outbound::Line(response_line(&response_failure(
-                        Some(&command_id),
+                        Some(&envelope.id),
                         "parse",
                         &error,
                         None,
@@ -708,6 +748,34 @@ impl Supervisor {
                 );
             }
         }
+        self.dispatch_parsed_client(
+            envelope,
+            request_client_id,
+            effective_client_id,
+            attached,
+            roster_subscribed,
+            connection,
+            connection_id,
+            stream,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_parsed_client(
+        self: &Arc<Self>,
+        envelope: crate::protocol::DaemonCommandEnvelope,
+        request_client_id: String,
+        effective_client_id: &Arc<std::sync::Mutex<String>>,
+        attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        roster_subscribed: &Arc<std::sync::atomic::AtomicBool>,
+        connection: &Arc<crate::input_pause_lease::ClientConnectionState>,
+        connection_id: &str,
+        stream: &tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> (Vec<Outbound>, bool) {
+        let command_id = envelope.id.clone();
         let type_name = command_type_name(&envelope.command).to_string();
         // Terminal shutdown admission gate: once `shutting_down` has flipped, no later
         // client command may reach a worker (the stop pass may already be retiring it).
@@ -768,6 +836,7 @@ impl Supervisor {
                 command_id,
                 type_name,
                 stream,
+                enqueue_done,
             )
             .await;
         if mutating {
@@ -797,6 +866,7 @@ impl Supervisor {
         command_id: String,
         type_name: String,
         stream: &tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         match command {
             DaemonCommand::AckResult { .. } => (Vec::new(), false),
@@ -1125,6 +1195,7 @@ impl Supervisor {
                     command_id,
                     type_name,
                     active_session_id,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1422,13 +1493,14 @@ impl Supervisor {
             }
             command => {
                 let client_id = effective_client_id.lock().unwrap().clone();
-                self.route_client_command(
+                self.route_client_command_ordered(
                     command,
                     &client_id,
                     attached,
                     command_id,
                     type_name,
                     Some(stream),
+                    enqueue_done,
                 )
                 .await
             }
@@ -2318,5 +2390,143 @@ mod tests {
         })
         .await;
         assert!(stopped.is_ok(), "the owned worker was never stopped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipelined_client_commands_reach_worker_in_wire_order_without_blocking_abort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let descriptor: pa_types::daemon::DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-ordered",
+            "pid": 0,
+            "socketPath": "/tmp/none.sock",
+            "recoveryJournalPath": "/tmp/none.jsonl",
+            "supervisorSocketPath": "/tmp/none.sock",
+            "authenticationToken": "test",
+            "rootActiveSessionId": "w-ordered",
+            "createdAt": "2026-09-26T00:00:00Z",
+            "updatedAt": "2026-09-26T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = crate::registry::ResidentWorker::new(
+            "w-ordered".to_string(),
+            descriptor,
+            dir.path().join("w-ordered.descriptor.json"),
+        );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut client = BufReader::new(client_read);
+        let mut hello = String::new();
+        client.read_line(&mut hello).await.expect("hello line");
+
+        let mut batch = String::new();
+        for index in 0..20 {
+            let frame = json!({
+                "type": "command",
+                "id": format!("p-{index}"),
+                "protocol": {
+                    "name": "prime-agent.daemon",
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+                "command": {
+                    "type": "prompt",
+                    "activeSessionId": "w-ordered",
+                    "message": format!("msg-{index:02}"),
+                },
+            });
+            batch.push_str(&frame.to_string());
+            batch.push('\n');
+        }
+        for (id, command) in [
+            (
+                "wait-turn",
+                json!({
+                    "type": "prompt_and_wait",
+                    "activeSessionId": "w-ordered",
+                    "message": "slow-turn",
+                }),
+            ),
+            (
+                "abort-turn",
+                json!({
+                    "type": "abort",
+                    "activeSessionId": "w-ordered",
+                }),
+            ),
+        ] {
+            let frame = json!({
+                "type": "command",
+                "id": id,
+                "protocol": {
+                    "name": "prime-agent.daemon",
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+                "command": command,
+            });
+            batch.push_str(&frame.to_string());
+            batch.push('\n');
+        }
+        client_write
+            .write_all(batch.as_bytes())
+            .await
+            .expect("write pipelined batch");
+        client_write.flush().await.expect("flush batch");
+
+        let mut observed = Vec::new();
+        for _ in 0..22 {
+            let request = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
+                .await
+                .expect("worker request before timeout")
+                .expect("worker channel open");
+            observed.push((
+                request.command_type.clone(),
+                request
+                    .payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            ));
+        }
+
+        for (index, (cmd_type, message)) in observed.iter().take(20).enumerate() {
+            assert_eq!(cmd_type, "prompt");
+            assert_eq!(
+                message.as_deref(),
+                Some(format!("msg-{index:02}").as_str()),
+                "pipelined prompts must reach the worker in exact wire order: {observed:?}"
+            );
+        }
+        assert_eq!(observed[20].0, "prompt_and_wait");
+        assert_eq!(observed[20].1.as_deref(), Some("slow-turn"));
+        assert_eq!(
+            observed[21].0, "abort",
+            "abort must reach the worker strictly after prompt_and_wait without waiting for its reply"
+        );
+
+        connection.abort();
     }
 }
