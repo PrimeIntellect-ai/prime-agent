@@ -122,6 +122,34 @@ impl Drop for WatchBarrierRelease {
     }
 }
 
+/// Commands whose `active_session_id` targets a worker-routed session operation
+/// and therefore participate in per-client same-session wire ordering.
+/// Supervisor-only catalog/lookup/lifecycle commands and `cancel_prompt_admission`
+/// bypass the chain so a slow scan or lookup never delays a same-session `abort`.
+fn participates_in_session_order(command: &DaemonCommand) -> bool {
+    !matches!(
+        command,
+        DaemonCommand::CancelPromptAdmission { .. }
+            | DaemonCommand::ListSavedSessions { .. }
+            | DaemonCommand::GetDirectWorkerTransport { .. }
+            | DaemonCommand::RenameSavedSession { .. }
+            | DaemonCommand::DeleteSavedSession { .. }
+            | DaemonCommand::CronList { .. }
+            | DaemonCommand::HeartbeatsList { .. }
+            | DaemonCommand::CronCancel { .. }
+            | DaemonCommand::HeartbeatManage { .. }
+            | DaemonCommand::CronAdd { .. }
+            | DaemonCommand::HeartbeatSet { .. }
+            | DaemonCommand::CompleteOwnedSession { .. }
+            | DaemonCommand::PromoteOwnedSession { .. }
+            | DaemonCommand::RetryWorker { .. }
+            | DaemonCommand::WorkerRegister { .. }
+    ) && !matches!(
+        command,
+        DaemonCommand::FactoryActivity { action, .. } if action == "overview"
+    )
+}
+
 fn prune_completed_session_orders(
     session_order: &mut std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>>,
 ) {
@@ -459,12 +487,8 @@ impl Supervisor {
                     let mut enqueue_done: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let mut global_release: Option<WatchBarrierRelease> = None;
                     if let Some(selector) =
-                        crate::protocol::command_active_session_id(&parsed.command).filter(|_| {
-                            !matches!(
-                                &parsed.command,
-                                DaemonCommand::CancelPromptAdmission { .. }
-                            )
-                        })
+                        crate::protocol::command_active_session_id(&parsed.command)
+                            .filter(|_| participates_in_session_order(&parsed.command))
                     {
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         if let Some(prev) = session_order.insert(selector.to_string(), rx) {
@@ -1269,8 +1293,15 @@ impl Supervisor {
                 // The supervisor answers the abort itself: a wedged worker must not turn
                 // the abort into its own 30s route timeout and a loader that never clears.
                 let client_id = request_client_id.to_string();
-                self.handle_abort_compaction(command, &client_id, attached, &command_id, &type_name)
-                    .await
+                self.handle_abort_compaction(
+                    command,
+                    &client_id,
+                    attached,
+                    &command_id,
+                    &type_name,
+                    enqueue_done,
+                )
+                .await
             }
             DaemonCommand::AcquireSessionInputPause { .. } => {
                 // The supervisor-owned lease path: resolve, rewrite the lease key, forward, record.
@@ -1281,6 +1312,7 @@ impl Supervisor {
                     &client_id,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1290,6 +1322,7 @@ impl Supervisor {
                     command,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1306,13 +1339,14 @@ impl Supervisor {
                     &attached_ids,
                 );
                 let outcome = self
-                    .route_client_command(
+                    .route_client_command_ordered(
                         command,
                         &client_id,
                         attached,
                         command_id.clone(),
                         type_name.clone(),
                         Some(stream),
+                        enqueue_done,
                     )
                     .await;
                 // A selector that resolves to nothing detaches nothing and still answers success.
@@ -1365,13 +1399,14 @@ impl Supervisor {
                 }
                 Self::clear_detaching_after_reattach(connection, &cleared);
                 let client_id = request_client_id.to_string();
-                self.route_client_command(
+                self.route_client_command_ordered(
                     command,
                     &client_id,
                     attached,
                     command_id,
                     type_name,
                     Some(stream),
+                    enqueue_done,
                 )
                 .await
             }
@@ -2833,5 +2868,163 @@ mod tests {
         prune_completed_session_orders(&mut map);
         assert!(!map.contains_key("done-session"));
         assert!(map.contains_key("live-session"));
+    }
+
+    #[test]
+    fn supervisor_only_catalog_commands_do_not_enter_session_order() {
+        let parse = |cmd: Value| {
+            parse_supervisor_command_line(
+                &json!({
+                    "type": "command",
+                    "id": "t-1",
+                    "protocol": {
+                        "name": "prime-agent.daemon",
+                        "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                    },
+                    "command": cmd,
+                })
+                .to_string(),
+            )
+            .expect("valid command")
+            .command
+        };
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "list_saved_sessions",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "cancel_prompt_admission",
+            "activeSessionId": "sess-1",
+            "admissionId": "adm-1",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "get_direct_worker_transport",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "factory_activity",
+            "activeSessionId": "sess-1",
+            "action": "overview",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "attach",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "detach",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "acquire_session_input_pause",
+            "activeSessionId": "sess-1",
+            "leaseKey": "k",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "abort",
+            "activeSessionId": "sess-1",
+        }))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_releases_session_order_barrier_on_write_commit_before_worker_reply() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let descriptor: pa_types::daemon::DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-wedged",
+            "pid": 0,
+            "socketPath": "/tmp/none.sock",
+            "recoveryJournalPath": "/tmp/none.jsonl",
+            "supervisorSocketPath": "/tmp/none.sock",
+            "authenticationToken": "test",
+            "rootActiveSessionId": "w-wedged",
+            "createdAt": "2026-09-26T00:00:00Z",
+            "updatedAt": "2026-09-26T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = crate::registry::ResidentWorker::new(
+            "w-wedged".to_string(),
+            descriptor,
+            dir.path().join("w-wedged.descriptor.json"),
+        );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut client = BufReader::new(client_read);
+        let mut hello = String::new();
+        client.read_line(&mut hello).await.expect("hello line");
+
+        let send_cmd = |id: &str, cmd: Value| {
+            format!(
+                "{}\n",
+                json!({
+                    "type": "command",
+                    "id": id,
+                    "protocol": {
+                        "name": "prime-agent.daemon",
+                        "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                    },
+                    "command": cmd,
+                })
+            )
+        };
+        let batch = format!(
+            "{}{}",
+            send_cmd(
+                "a-1",
+                json!({ "type": "attach", "activeSessionId": "w-wedged" })
+            ),
+            send_cmd(
+                "ab-1",
+                json!({ "type": "abort", "activeSessionId": "w-wedged" })
+            ),
+        );
+        client_write
+            .write_all(batch.as_bytes())
+            .await
+            .expect("write");
+        client_write.flush().await.expect("flush");
+
+        // Worker receives `attach`, acknowledges wire commit (`committed`),
+        // and deliberately does NOT reply yet (simulating a wedged worker).
+        let attach_req = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("attach reaches worker")
+            .expect("channel open");
+        assert_eq!(attach_req.command_type, "attach");
+        if let Some(committed) = attach_req.committed {
+            let _ = committed.send(());
+        }
+
+        // `abort` must arrive immediately without waiting for `attach`'s reply.
+        let abort_req = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("abort must not block on attach reply")
+            .expect("channel open");
+        assert_eq!(abort_req.command_type, "abort");
+
+        connection.abort();
     }
 }

@@ -73,25 +73,6 @@ pub(crate) fn client_route_timeout(command: &DaemonCommand) -> u64 {
 }
 
 impl Supervisor {
-    pub(crate) async fn route_command(
-        &self,
-        resident: &Arc<ResidentWorker>,
-        command_type: &str,
-        payload: Value,
-        timeout_ms: u64,
-        admission: RouteAdmission,
-    ) -> Result<WorkerReply> {
-        self.route_command_ordered(
-            resident,
-            command_type,
-            payload,
-            timeout_ms,
-            admission,
-            &mut None,
-        )
-        .await
-    }
-
     async fn route_command_ordered(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -345,9 +326,36 @@ impl Supervisor {
         timeout_ms: u64,
         admission: RouteAdmission,
     ) -> Result<DaemonResponse> {
-        self.route_command(resident, command_type, payload, timeout_ms, admission)
-            .await?
-            .typed()
+        self.route_command_typed_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            &mut None,
+        )
+        .await
+    }
+
+    pub(crate) async fn route_command_typed_ordered(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<DaemonResponse> {
+        self.route_command_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            enqueue_done,
+        )
+        .await?
+        .typed()
     }
 
     /// The typed [`Self::route_command_on`]: the handshake's private-channel route.
