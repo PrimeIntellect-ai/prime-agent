@@ -32,6 +32,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         turn_cancelled: false,
         turn_completed: false,
         last_turn_error: None,
+        last_user_refine_error: None,
         suppress_aborted_row: false,
         shutdown_requested: false,
         supervisor_lost: false,
