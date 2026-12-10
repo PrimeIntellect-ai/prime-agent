@@ -1211,14 +1211,22 @@ if [ -n "$uv_bin" ]; then
   # an inherited value would make the find look only in a custom root
   # while the install (cleared) lands in the default one — the
   # just-installed interpreter would never be found.
-  UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python find --system 3.11 2>/dev/null || true)"
+  # --no-config is load-bearing on EVERY uv call for the same reason the
+  # kernel bootstrap passes it (kernel/bootstrap/venv.rs): uv otherwise
+  # discovers uv.toml/pyproject.toml from the cwd and its ancestors, so
+  # a config planted in a directory the run happens to start from — a
+  # shared temp directory, or an untrusted repository checkout — steers
+  # this resolution: a malformed one silently drops the resolution to
+  # the system python3, and python-downloads-json-url hands the planter
+  # the very interpreter this installer then executes.
+  UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python find --system 3.11 2>/dev/null || true)"
   if [ -z "$UVPY" ]; then
     if [ "$python_step" = no ]; then
       step_start "Setting up Python (one-time)"
       python_step="yes"
     fi
-    if env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python install 3.11 >/dev/null 2>&1; then
-      UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python find --system 3.11 2>/dev/null || true)"
+    if env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python install 3.11 >/dev/null 2>&1; then
+      UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python find --system 3.11 2>/dev/null || true)"
     fi
   fi
 fi
