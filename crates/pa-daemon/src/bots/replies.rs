@@ -97,19 +97,26 @@ pub(crate) fn settled_answer(
     let Some(row_id) = run.iter().rev().find_map(|row| row["id"].as_str()) else {
         return Ok(None);
     };
-    let answer = run
-        .iter()
-        .rev()
-        .map(|row| &row["message"])
-        .find(|message| message["role"] == "assistant")
-        .map(|message| {
-            if message["stopReason"] == "error" {
-                crate::types::failed_call_answer(message["errorMessage"].as_str())
-            } else {
-                crate::types::message_text(message)
-            }
-        })
-        .unwrap_or_default();
+    let mut answer = String::new();
+    for row in run.iter().rev() {
+        let message = &row["message"];
+        if message["role"] != "assistant" {
+            continue;
+        }
+        if message["stopReason"] == "error" {
+            // The final call failed: its error is the answer, never an
+            // older step's text.
+            answer = crate::types::failed_call_answer(message["errorMessage"].as_str());
+            break;
+        }
+        let text = crate::types::message_text(message);
+        if !text.trim().is_empty() {
+            answer = text;
+            break;
+        }
+        // An empty non-error final row keeps scanning: the answer is the
+        // newest assistant row that has text.
+    }
     Ok(Some(SettledAnswer {
         row_id: row_id.to_string(),
         answer,
@@ -324,6 +331,13 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
     max_bytes: usize,
     wall_budget: Duration,
 ) -> Result<()> {
+    // Without a delivered anchor there is nothing to read back to: the
+    // tail page is the whole window, and walking older pages would move
+    // its start toward row 0, where earlier outbox timestamps read the
+    // new answer as already replied.
+    if last_delivered.is_none() {
+        return Ok(());
+    }
     let holds_last = |rows: &[Value]| {
         last_delivered.is_some_and(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
     };
@@ -350,7 +364,13 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
         )
         .await
         else {
-            break;
+            // An incomplete window must not advance the ledger to
+            // `uncertain`: a slow guest is retried instead of dropping
+            // the answer it cannot yet see whole.
+            bail!(
+                "the transcript back-read ran out of its {wall_budget:?} wall-clock budget \
+                 before the last delivered row"
+            );
         };
         let mut older = page_res?;
         if older.is_empty() {
@@ -358,7 +378,12 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
         }
         let room = MAX_RUN_ROWS.saturating_sub(rows.len());
         let cap = usize::try_from(expected).unwrap_or(room).min(room);
-        older.truncate(cap);
+        // The cap keeps the newest `cap` rows, the ones adjacent to the
+        // window; a head truncate would leave a hole between the page
+        // and `rows`.
+        if older.len() > cap {
+            older.drain(..older.len() - cap);
+        }
         let older_first = older
             .first()
             .and_then(|row| row["index"].as_u64())
@@ -368,7 +393,12 @@ pub(super) async fn read_back_to_bounded<G: GuestCommands>(
         }
         let page_bytes: usize = older.iter().map(approx_value_bytes).sum();
         if total_bytes.saturating_add(page_bytes) > max_bytes {
-            break;
+            // Same refusal as the deadline: an incomplete window is an
+            // error, not an answer to skip.
+            bail!(
+                "the transcript back-read passed its {max_bytes} byte cap before the last \
+                 delivered row"
+            );
         }
         total_bytes = total_bytes.saturating_add(page_bytes);
         older.append(rows);
