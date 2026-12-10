@@ -485,7 +485,8 @@ fn a_minted_token_is_owner_only_and_leaves_with_the_server() {
             nix::sys::signal::Signal::SIGTERM,
         )
         .unwrap();
-        assert!(server.child.wait().unwrap().success());
+        let status = server.child.wait().unwrap();
+        assert!(status.success(), "server exited unsuccessfully: {status:?}");
         assert!(!path.exists(), "the token file leaves at exit");
     }
 }
