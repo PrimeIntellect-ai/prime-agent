@@ -4164,7 +4164,8 @@ async fn live_ask(
                 &ledger,
                 &bot.guest_session_id,
                 || Some(NO_ANSWER.to_string()),
-                |text| {
+                || async { anyhow::Ok(()) },
+                |(), text| {
                     reply = text;
                     async { anyhow::Ok(()) }
                 },
@@ -4640,7 +4641,8 @@ async fn live_ask_long(
                 &ledger,
                 &bot.guest_session_id,
                 || Some(NO_ANSWER.to_string()),
-                |text| {
+                || async { anyhow::Ok(()) },
+                |(), text| {
                     reply = text;
                     async { anyhow::Ok(()) }
                 },
@@ -6512,4 +6514,56 @@ async fn a_guest_child_row_with_a_control_bearing_name_is_dropped() {
     manager.merge_children(&parent_id, &[forged]).await.unwrap();
 
     assert!(manager.get(&child_id).is_none());
+}
+
+#[tokio::test]
+async fn has_active_child_holds_pause_while_a_child_bot_runs() {
+    let (_dir, _platform, manager) = setup();
+    let parent_id = format!("parent-{}", uuid::Uuid::new_v4().simple());
+    let child_id = format!("child-{}", uuid::Uuid::new_v4().simple());
+    let mut parent_spec = spec(&parent_id);
+    parent_spec.bots = true;
+    let parent = manager.spawn(&parent_spec).await.unwrap();
+    assert!(!super::replies::has_active_child(&manager, &parent_id));
+
+    let mut child_spec = spec(&child_id);
+    child_spec.name = "active-child".into();
+    let _child = manager
+        .spawn_brokered_child(&child_spec, &parent)
+        .await
+        .unwrap();
+    assert!(super::replies::has_active_child(&manager, &parent_id));
+
+    manager.pause(&child_id).await.unwrap();
+    assert!(!super::replies::has_active_child(&manager, &parent_id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let paused = manager.pause(&bot_id).await.unwrap();
+    let lost = paused.sandbox_id.unwrap();
+    platform.state().sandboxes.get_mut(&lost).unwrap().status = BotStatus::Stopped;
+    platform
+        .state()
+        .checkpoints
+        .insert(paused.checkpoint_id.unwrap(), "0.0.1".into());
+    platform.state().install_exit_code = version::NO_GUEST_EXIT_CODE;
+    manager
+        .ensure_running(&bot_id)
+        .await
+        .expect_err("the replacement's install fails");
+
+    platform.state().install_exit_code = 0;
+    let installs = platform.state().installs;
+    let woken = manager.ensure_running(&bot_id).await.unwrap();
+    let sandbox_id = woken.sandbox_id.unwrap();
+    assert_ne!(sandbox_id, lost);
+    assert_eq!(platform.state().installs, installs + 1);
+    assert_eq!(
+        platform.state().guest_versions[&sandbox_id],
+        version::local_version()
+    );
 }
