@@ -58,12 +58,11 @@ pub async fn run(socket_path: &Path) -> Result<i32> {
     if !wait_for_exit(&predecessor, budget.predecessor_exit_ms).await {
         anyhow::bail!("the old supervisor did not exit within its budget");
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     spawn_supervisor(
         &std::env::current_exe()?,
         &socket_path,
         Some(&roster_path),
-        &cwd,
+        &successor_spawn_cwd(),
     )?;
     wait_for_hello(&socket_path, budget.boot_ms)
         .await
@@ -81,6 +80,18 @@ pub async fn run(socket_path: &Path) -> Result<i32> {
         );
     }
     Ok(restore_exit_code(roster_sessions, counts))
+}
+
+/// The successor supervisor's spawn cwd: the user's home directory,
+/// never the inherited process cwd. This restart is the installer child's
+/// own invocation (`update --internal-update-restart-daemon`), so the
+/// inherited cwd is the installer's private `<agent-dir>/update-cwd` — a
+/// scratch dir one level below the session store, never a workspace. The
+/// successor's cwd becomes the default workspace for the sessions it
+/// creates, so it gets the stable directory a user-started daemon runs
+/// from.
+fn successor_spawn_cwd() -> PathBuf {
+    pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// 0 only when every roster session restored: `restore_report` answers zeroed counts when its
@@ -115,5 +126,23 @@ mod tests {
             restore_exit_code(2, UpdateStatusCounts::default()),
             RESTORE_FAILURES_EXIT_CODE
         );
+    }
+
+    /// The successor never boots from the installer's private cwd: the
+    /// restart runs as the installer child's own invocation, so the
+    /// inherited cwd would be `<agent-dir>/update-cwd` — a scratch dir,
+    /// never a workspace.
+    #[test]
+    fn the_successor_spawns_from_the_home_directory_not_the_inherited_cwd() {
+        let cwd = successor_spawn_cwd();
+        assert!(
+            !cwd.ends_with("update-cwd"),
+            "the successor spawn cwd is never the installer's private cwd: {}",
+            cwd.display()
+        );
+        match pa_types::platform::home_dir() {
+            Some(home) => assert_eq!(cwd, home),
+            None => assert_eq!(cwd, PathBuf::from("/")),
+        }
     }
 }

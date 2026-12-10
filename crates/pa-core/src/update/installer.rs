@@ -625,13 +625,15 @@ fn trusted_shell() -> std::result::Result<std::path::PathBuf, UpdateFailure> {
 /// aim it anywhere), never the home directory itself (commonly
 /// world-traversable, and a relative or absent `HOME` must not resolve
 /// against the caller's cwd), and never a directory this run deletes:
-/// the installer's daemon restart spawns its successor supervisor with
-/// the installer child's cwd (`update_flow/daemon_restart.rs`), so a
-/// swept per-run directory would leave every restarted daemon running
-/// from a deleted cwd. `<agent-dir>/update-cwd` satisfies all of it:
+/// the installer child spawns and waits on the restart CLI
+/// (`update_flow/daemon_restart.rs`) from this cwd, so a swept per-run
+/// directory would pull the ground out from under the still-running
+/// child (the successor supervisor deliberately does not inherit this
+/// cwd; it boots from the home directory). `<agent-dir>/update-cwd` satisfies all of it:
 /// created `0700` (best effort on existing directories), then verified —
-/// a real, absolute, owner-only directory owned by the current user —
-/// before any child runs from it, and never removed.
+/// a real, absolute, owner-only directory owned by the current user, with
+/// a symlinked or otherwise replaceable leaf or ancestor refused before
+/// any child runs from it — and never removed.
 fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf, UpdateFailure> {
     let failure = |message: String| UpdateFailure {
         message: format!("could not resolve a private installer working directory: {message}"),
@@ -648,12 +650,33 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
         )));
     }
     let cwd = agent_dir.join("update-cwd");
-    if let Err(error) = std::fs::create_dir_all(&cwd) {
-        return Err(failure(format!(
-            "could not create {}: {error}",
-            cwd.display()
-        )));
+    // Reject a non-directory leaf BEFORE creating or restricting
+    // anything: `create_dir_all` and `restrict_dir` both follow symlinks,
+    // so an `update-cwd` symlink standing in for a directory would have
+    // its TARGET chmod'd to 0700 (stripping other users' access) before
+    // the symlink check refused it.
+    match std::fs::symlink_metadata(&cwd) {
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(failure(format!(
+                "{} exists and is not a directory",
+                cwd.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(_) => {
+            if let Err(error) = std::fs::create_dir_all(&cwd) {
+                return Err(failure(format!(
+                    "could not create {}: {error}",
+                    cwd.display()
+                )));
+            }
+        }
     }
+    // The agent state dir may have been created by the same
+    // `create_dir_all` under the process umask (group-writable under
+    // umask 002): tighten it too — it is this product's own directory —
+    // before the ancestors are verified.
+    let _ = crate::platform::perms::restrict_dir(agent_dir);
     // Best effort on a directory an earlier run (or another tool) left
     // with looser bits, then verified: a directory this user does not
     // alone own is refused, never run from.
@@ -673,8 +696,53 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
                 cwd.display()
             )));
         }
+        // The leaf alone is not enough: a group- or world-writable
+        // ancestor (the agent state dir the umask-shaped create may have
+        // left loose) lets another local user replace `update-cwd` after
+        // these checks. Every ancestor of the resolved path must belong
+        // to this user or root and carry no group/world write bits.
+        verify_private_ancestors(&cwd, &failure)?;
     }
     Ok(cwd)
+}
+
+/// The ancestors of `path` (on the symlink-resolved path: the lexical
+/// ancestors of a symlinked path are not the directories the path
+/// resolves through) must each be a directory owned by the current user
+/// or root with no group/world write bits — the secure-path shape. A
+/// looser parent can replace the leaf after its own checks.
+#[cfg(unix)]
+fn verify_private_ancestors(
+    path: &Path,
+    failure: &dyn Fn(String) -> UpdateFailure,
+) -> std::result::Result<(), UpdateFailure> {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|error| failure(format!("could not resolve {}: {error}", path.display())))?;
+    let current = crate::platform::process::current_user_id();
+    for ancestor in resolved.ancestors().skip(1) {
+        let metadata = std::fs::symlink_metadata(ancestor)
+            .map_err(|error| failure(format!("could not stat {}: {error}", ancestor.display())))?;
+        if !metadata.is_dir() {
+            return Err(failure(format!(
+                "{} is not a directory",
+                ancestor.display()
+            )));
+        }
+        if metadata.uid() != current && metadata.uid() != 0 {
+            return Err(failure(format!(
+                "{} is owned by neither this user nor root",
+                ancestor.display()
+            )));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(failure(format!(
+                "{} is group- or world-writable",
+                ancestor.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Build the installer's child command: [`trusted_shell`]'s interpreter
@@ -870,12 +938,40 @@ mod tests {
     /// itself, or the shared temp directory. A missing or non-absolute
     /// agent dir, or one another user controls, is refused — never run
     /// from.
+    /// Environment mutations are process-global: the agent-dir override
+    /// tests take this lock and restore the previous value on exit.
+    static AGENT_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `body` with `PRIME_AGENT_CODING_AGENT_DIR` pinned to `dir`,
+    /// restoring the previous value afterwards.
+    fn with_agent_dir_env(dir: &Path, body: impl FnOnce()) {
+        let _guard = AGENT_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::env::var_os(pa_types::platform::dirs::ENV_AGENT_DIR);
+        std::env::set_var(pa_types::platform::dirs::ENV_AGENT_DIR, dir);
+        body();
+        match previous {
+            Some(value) => std::env::set_var(pa_types::platform::dirs::ENV_AGENT_DIR, value),
+            None => std::env::remove_var(pa_types::platform::dirs::ENV_AGENT_DIR),
+        }
+    }
+
+    /// A private scratch root for the resolver's tests: the shared temp
+    /// directory is world-writable, and the ancestor verification refuses
+    /// it exactly like any other replaceable parent.
+    #[cfg(unix)]
+    fn private_scratch_dir() -> tempfile::TempDir {
+        let home = pa_types::platform::home_dir().expect("the home directory resolves");
+        tempfile::TempDir::new_in(home).expect("a private scratch root under home")
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_installer_child_runs_from_a_private_stable_directory() {
         use std::os::unix::fs::MetadataExt;
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = private_scratch_dir();
         let agent = dir.path().join("agent");
         let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
         // The pin is deterministic and under the agent state dir — the same
@@ -885,18 +981,26 @@ mod tests {
             agent.join("update-cwd"),
             "the pinned cwd is the agent state dir's update-cwd subdirectory"
         );
-        // The built command pins exactly the resolver's directory (the
-        // env-resolved agent dir, whatever it is on this machine).
-        let command = installer_child(Path::new("/bin/sh"), Path::new("/opt/prime-agent"), None)
-            .expect("the installer child builds");
-        assert_eq!(
-            command
-                .as_std()
-                .get_current_dir()
-                .expect("the installer child pins a working directory"),
-            &installer_child_cwd(pa_types::platform::agent_dir().as_deref())
-                .expect("the env-resolved installer cwd")
-        );
+        // The built command pins exactly the resolver's directory. The
+        // env-resolved agent dir is ISOLATED — a scratch dir under the
+        // test's own home, never the machine's real state: the resolver
+        // creates and restricts `<agent-dir>/update-cwd`, and a test must
+        // not write into shared home state.
+        let isolated = private_scratch_dir();
+        let isolated_agent = isolated.path().join("agent");
+        with_agent_dir_env(&isolated_agent, || {
+            let command =
+                installer_child(Path::new("/bin/sh"), Path::new("/opt/prime-agent"), None)
+                    .expect("the installer child builds");
+            assert_eq!(
+                command
+                    .as_std()
+                    .get_current_dir()
+                    .expect("the installer child pins a working directory"),
+                &installer_child_cwd(pa_types::platform::agent_dir().as_deref())
+                    .expect("the env-resolved installer cwd")
+            );
+        });
         let metadata = std::fs::symlink_metadata(&pinned).expect("stat the pinned cwd");
         assert!(metadata.is_dir(), "the pinned cwd is a real directory");
         assert_eq!(
@@ -930,6 +1034,60 @@ mod tests {
         );
     }
 
+    /// An existing `update-cwd` symlink is refused BEFORE any permission
+    /// change: `create_dir_all` and `restrict_dir` both follow symlinks,
+    /// so chmod-first would strip the target directory's access for its
+    /// other users and only then refuse.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_cwd_symlink_is_refused_without_touching_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = private_scratch_dir();
+        let agent = dir.path().join("agent");
+        let target = dir.path().join("shared-target");
+        std::fs::create_dir_all(&target).expect("create the symlink target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("a shared, non-private mode");
+        std::fs::create_dir_all(&agent).expect("create the agent dir");
+        std::os::unix::fs::symlink(&target, agent.join("update-cwd"))
+            .expect("plant the update-cwd symlink");
+        let refused = installer_child_cwd(Some(&agent)).expect_err("a symlink is refused");
+        assert!(
+            refused.message.contains("is not a directory"),
+            "the refusal: {}",
+            refused.message
+        );
+        // The target keeps its shared mode: nothing chmod'd through the
+        // symlink before the refusal.
+        let mode = std::fs::symlink_metadata(&target)
+            .expect("stat the target")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "the symlink target was not restricted");
+    }
+
+    /// A group- or world-writable ancestor is refused: another local user
+    /// could replace `update-cwd` after the leaf's own checks.
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_ancestor_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = private_scratch_dir();
+        let loose = dir.path().join("loose");
+        std::fs::create_dir_all(loose.join("agent")).expect("create the agent dir");
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777))
+            .expect("a world-writable parent");
+        let refused = installer_child_cwd(Some(&loose.join("agent")))
+            .expect_err("a writable ancestor is refused");
+        assert!(
+            refused.message.contains("group- or world-writable"),
+            "the refusal: {}",
+            refused.message
+        );
+    }
+
     /// A module planted in the SHARED temp directory cannot reach a
     /// python running from the private installer cwd: the child's
     /// `sys.path` cwd entry resolves inside the owner-only directory,
@@ -952,7 +1110,7 @@ mod tests {
         std::fs::write(&planted, b"import sys; sys.exit(9)\n")
             .expect("plant the shadowing module in the shared temp root");
         let _guard = ProbeGuard(planted);
-        let agent = tempfile::TempDir::new().unwrap();
+        let agent = private_scratch_dir();
         let cwd = installer_child_cwd(Some(agent.path())).expect("resolve the installer cwd");
         let run = |current_dir: &Path| {
             std::process::Command::new("python3")
