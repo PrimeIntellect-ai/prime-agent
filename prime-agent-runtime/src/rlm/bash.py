@@ -1854,7 +1854,7 @@ def _signal_group(pid: int, sig: int) -> bool:
 
 def _system32(*parts: str) -> str:
     # Absolute paths for Windows helper binaries: PATH (and CWD on Windows
-    # CPython) lookup could resolve a planted taskkill.exe/powershell.exe.
+    # CPython) lookup could resolve a planted taskkill.exe.
     root = os.environ.get("SystemRoot", r"C:\Windows")
     return os.path.join(root, "System32", *parts)
 
@@ -2060,26 +2060,14 @@ def _taskkill_tree(pid: int) -> bool:
 
 def _process_start_id(pid: int) -> str | None:
     if os.name == "nt":
-        # Mirrors getWindowsProcessStartId in session-lease.ts byte-for-byte so
-        # the host's identity comparison matches the journaled string.
-        try:
-            out = subprocess.run(
-                [
-                    _system32("WindowsPowerShell", "v1.0", "powershell.exe"),
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"([System.Diagnostics.Process]::GetProcessById({pid})).StartTime.ToUniversalTime().Ticks",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=_helper_env(),
-            ).stdout.strip()
-            return f"win:{out}" if out.isdigit() else None
-        except (OSError, subprocess.SubprocessError):
-            return None
+        # Mirrors process_start_id in pa-types platform/process.rs: raw Win32
+        # FILETIME creation ticks (100ns units since 1601-01-01) read straight
+        # from kernel32, so the journaled "win:" identity matches the host's
+        # reaper byte-for-byte. The retired PowerShell probe read .NET
+        # DateTime.Ticks (epoch 0001-01-01, 504,911,232,000,000,000 ticks
+        # higher), which never compared equal to the host's FILETIME reading.
+        ticks = _winjob.process_creation_ticks(pid)
+        return None if ticks is None else f"win:{ticks}"
     try:
         with open(f"/proc/{pid}/stat", "r") as f:
             stat = f.read()

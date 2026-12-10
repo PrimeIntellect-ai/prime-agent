@@ -11,9 +11,108 @@ use super::{
     DAEMON_SCHEMA_REVISION, ROUTE_TIMEOUT_MS, UPDATE_PREPARING_MESSAGE,
 };
 
+use tokio::io::AsyncBufRead;
+
 /// TS `OWNED_WORKER_DISCONNECT_GRACE_MS`: how long a client-owned worker
 /// keeps running after its owner's last connection closes.
 const OWNED_WORKER_DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+
+/// The most bytes one client command line may hold, newline included,
+/// aligned with the kernel plane's protocol line cap
+/// (`MAX_PROTOCOL_LINE_BYTES`): the largest legitimate single line is a
+/// `prompt_and_wait` carrying base64 images (the CLI's file processor
+/// allows 4.5 MB of base64 per image, several per prompt) or an ACP
+/// prompt with image blocks, all serialized onto one JSONL line. A
+/// client that streams bytes without a newline (or one oversized line)
+/// is dropped at this bound instead of growing the connection's memory
+/// without limit.
+const MAX_CLIENT_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// How long an over-limit connection keeps draining the rejected line's
+/// tail after answering: a well-behaved client finishes its write and
+/// reads the failure; a stream that never ends cannot hold the
+/// connection open past this bound.
+const OVERSIZED_LINE_DRAIN: Duration = Duration::from_secs(5);
+
+/// Read one newline-terminated command line into `line`, bounded: the
+/// buffer stops at `MAX_CLIENT_LINE_BYTES + 1` bytes, so a newline-free
+/// stream cannot grow memory without limit. The caller treats a line
+/// longer than `MAX_CLIENT_LINE_BYTES` as a protocol violation, answers
+/// with a `command too large` failure, and resumes serving once the
+/// rejected line's tail is drained (closing when the tail never ends).
+async fn read_client_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let eof = available.is_empty();
+        let (newline, used) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (true, index + 1),
+            None => (false, available.len()),
+        };
+        let remaining = MAX_CLIENT_LINE_BYTES
+            .saturating_add(1)
+            .saturating_sub(line.len());
+        let used = used.min(remaining);
+        line.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if newline || eof || line.len() > MAX_CLIENT_LINE_BYTES {
+            return Ok(line.len());
+        }
+    }
+}
+
+/// Best-effort request id for an over-limit line: the read stopped at
+/// `MAX_CLIENT_LINE_BYTES + 1` bytes, so the document is truncated and a
+/// full parse fails — but every client envelope carries its `id` near the
+/// line's start, so a bounded prefix scan recovers it without parsing (or
+/// buffering) the whole oversized document.
+fn salvage_oversized_id(line: &[u8]) -> Option<String> {
+    let prefix = &line[..line.len().min(64 * 1024)];
+    let key = b"\"id\"";
+    let at = prefix.windows(key.len()).position(|window| window == key)?;
+    let mut rest = &prefix[(at + key.len()).min(prefix.len())..];
+    rest = strip_leading_ascii_whitespace(rest);
+    if rest.first() != Some(&b':') {
+        return None;
+    }
+    rest = strip_leading_ascii_whitespace(&rest[1..]);
+    if rest.first() != Some(&b'"') {
+        return None;
+    }
+    // The complete raw string token, opening quote through the closing
+    // quote no backslash escapes; serde then decodes the escapes
+    // (`\\u0062`, `\\\\`, `\\"`) — a hand scan would drop or mangle them.
+    let mut end = None;
+    let mut escaped = false;
+    for (index, &byte) in rest.iter().enumerate().skip(1) {
+        match (escaped, byte) {
+            (true, _) => escaped = false,
+            (false, b'\\') => escaped = true,
+            (false, b'"') => {
+                end = Some(index);
+                break;
+            }
+            (false, _) => {}
+        }
+    }
+    let end = end?;
+    let token = std::str::from_utf8(&rest[..=end]).ok()?;
+    serde_json::from_str(token).ok()
+}
+
+fn strip_leading_ascii_whitespace(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    &bytes[start..]
+}
 
 async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<usize> {
     let mut line = serde_json::to_string(value)?;
@@ -179,12 +278,81 @@ impl Supervisor {
         let served: Result<()> = 'serve: loop {
             tokio::select! {
                 biased;
-                read = reader.read_until(b'\n', &mut line), if dispatch_slots.available_permits() > 0 => {
+                read = read_client_line(&mut reader, &mut line), if dispatch_slots.available_permits() > 0 => {
                     let Ok(read) = read else { break 'serve Ok(()) };
                     // At end of stream, bytes a cancelled read took are still
                     // buffered: they are the client's last command, even
                     // without its newline. The next read finds `line` empty.
-                    if read == 0 && line.is_empty() {
+                    // An over-limit line is a protocol violation: answer with
+                    // an actionable failure, then drain the line's tail.
+                    if line.len() > MAX_CLIENT_LINE_BYTES {
+                        // The salvaged id keeps the failure matchable: the
+                        // clients pair responses by request id, and an idless
+                        // failure would be ignored until the close.
+                        let id = salvage_oversized_id(&line);
+                        let _ = write_line(
+                            &mut writer,
+                            &response_line(&response_failure(
+                                id.as_deref(),
+                                "parse",
+                                &format!(
+                                    "command too large: the line exceeds {MAX_CLIENT_LINE_BYTES} bytes"
+                                ),
+                                None,
+                            )),
+                        )
+                        .await;
+                        // The delimiter may have ridden in with the capped
+                        // read itself (a line of exactly the cap plus one
+                        // bytes): nothing to drain, and the next command
+                        // is already next in the buffer.
+                        if line.last() == Some(&b'\n') {
+                            line.clear();
+                            continue 'serve;
+                        }
+                        // DRAIN the rejected line's tail: the writer is
+                        // still sending it, and a close with unread bytes
+                        // resets the connection — discarding the failure
+                        // the client has not read yet. The drain stops at
+                        // the line's newline, so a persistent client's next
+                        // command (a retry of the oversized one) is served,
+                        // not discarded; the bounded deadline keeps a
+                        // never-ending flood from holding the connection.
+                        let drained_to_newline = tokio::time::timeout(
+                            OVERSIZED_LINE_DRAIN,
+                            async {
+                                loop {
+                                    let Ok(available) = reader.fill_buf().await else {
+                                        return false;
+                                    };
+                                    if available.is_empty() {
+                                        return false;
+                                    }
+                                    // Consume exactly through the newline:
+                                    // anything after it is the client's
+                                    // NEXT command, still served.
+                                    if let Some(index) =
+                                        available.iter().position(|&byte| byte == b'\n')
+                                    {
+                                        reader.consume(index + 1);
+                                        return true;
+                                    }
+                                    let len = available.len();
+                                    reader.consume(len);
+                                }
+                            },
+                        )
+                        .await
+                        .unwrap_or(false);
+                        if drained_to_newline {
+                            // The rejected line is fully consumed: keep
+                            // serving the connection.
+                            line.clear();
+                            continue 'serve;
+                        }
+                        break 'serve Ok(());
+                    }
+                    if read == 0 {
                         break 'serve Ok(());
                     }
                     let Ok(line) = String::from_utf8(std::mem::take(&mut line)) else {
@@ -1283,6 +1451,326 @@ mod tests {
     #[cfg(unix)]
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn client_line_reads_are_bounded_and_keep_their_newlines() {
+        let command = br#"{"type":"command","id":"a"}"#;
+        let mut reader = BufReader::new(&command[..]);
+        let mut line = Vec::new();
+        let read = read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read");
+        assert_eq!(read, command.len());
+        assert_eq!(line, command.to_vec());
+        line.clear();
+        let read = read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read at eof");
+        assert_eq!(read, 0, "a drained stream reads zero, not a hang");
+        let mut reader = BufReader::new(&b"{\"a\"}\nnext"[..]);
+        let mut line = Vec::new();
+        read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read");
+        assert_eq!(line, b"{\"a\"}\n".to_vec());
+        line.clear();
+        read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read of the torn tail");
+        assert_eq!(line, b"next".to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_newline_free_client_flood_is_capped_not_unbounded() {
+        let flood = vec![b'x'; MAX_CLIENT_LINE_BYTES + 64 * 1024];
+        let mut reader = BufReader::new(&flood[..]);
+        let mut line = Vec::new();
+        let read = read_client_line(&mut reader, &mut line)
+            .await
+            .expect("bounded read");
+        assert!(
+            read > MAX_CLIENT_LINE_BYTES,
+            "the capped read must report the over-limit line"
+        );
+        assert!(
+            line.len() <= MAX_CLIENT_LINE_BYTES + 1,
+            "the read must stop at MAX_CLIENT_LINE_BYTES + 1: {}",
+            line.len()
+        );
+        assert!(!line.contains(&b'\n'));
+    }
+
+    /// An over-limit line is answered with an actionable `command too large`
+    /// failure instead of a silent close, so the caller can report the
+    /// rejection (a legitimate image-bearing command sits far below the cap).
+    #[tokio::test]
+    async fn an_oversized_client_line_is_answered_with_a_failure() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let socket_path = dir.path().join("client.sock");
+        let listener = pa_types::platform::transport::bind_transport(&socket_path)
+            .await
+            .expect("bind the test client listener");
+        let served = {
+            let supervisor = Arc::clone(&supervisor);
+            tokio::spawn(async move {
+                let stream = listener.accept().await.expect("accept the test client");
+                supervisor.handle_client(stream).await.expect("serve");
+            })
+        };
+        let client = pa_types::platform::transport::connect_transport(&socket_path)
+            .await
+            .expect("connect the test client");
+        let (read_half, write_half) = client.split();
+        let mut reader = BufReader::new(read_half);
+        let mut writer = write_half;
+        // The hello line arrives first; consume it so the failure is the next line.
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("read the hello");
+        assert!(hello.contains("daemon_hello"), "the hello line: {hello}");
+        // Stream a newline-free flood past the cap, opened by a real
+        // envelope prefix so the salvaged id keeps the failure matchable
+        // (the clients pair responses by request id). The supervisor stops
+        // reading at the bound, answers, and drains the tail.
+        let flood = tokio::spawn(async move {
+            let prefix = br#"{"type":"command","id":"oversize-1","command":"#;
+            if writer.write_all(prefix).await.is_err() {
+                return;
+            }
+            let chunk = vec![b'x'; 1024 * 1024];
+            let rounds = MAX_CLIENT_LINE_BYTES / chunk.len() + 2;
+            for _ in 0..rounds {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut response = String::new();
+        reader
+            .read_line(&mut response)
+            .await
+            .expect("read the failure");
+        assert!(
+            response.contains("command too large"),
+            "the failure line: {response}"
+        );
+        assert!(
+            response.contains("\"id\":\"oversize-1\""),
+            "the failure line carries the salvaged request id: {response}"
+        );
+        assert!(
+            response.contains("\"success\":false"),
+            "the failure line: {response}"
+        );
+        // The failure is the last line, and the drain delivers it: dropping
+        // the write half ends the client's line, the supervisor drains to
+        // EOF, and the close is a clean end of stream — not a reset that
+        // would discard the failure the client already read.
+        flood.abort();
+        let mut trailing = String::new();
+        let read = reader
+            .read_line(&mut trailing)
+            .await
+            .expect("read the close");
+        assert_eq!(read, 0, "a clean end of stream, got: {trailing}");
+        served.await.expect("the serve loop exited cleanly");
+    }
+
+    /// A persistent client that finishes its oversized line with a newline
+    /// gets its next command served: the drain stops at the rejected
+    /// line's newline instead of stalling to EOF (or the 5-second
+    /// deadline), so a retry is answered, not discarded.
+    #[tokio::test]
+    async fn a_retry_after_an_oversized_line_is_still_served() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let socket_path = dir.path().join("client.sock");
+        let listener = pa_types::platform::transport::bind_transport(&socket_path)
+            .await
+            .expect("bind the test client listener");
+        let served = {
+            let supervisor = Arc::clone(&supervisor);
+            tokio::spawn(async move {
+                let stream = listener.accept().await.expect("accept the test client");
+                supervisor.handle_client(stream).await.expect("serve");
+            })
+        };
+        let client = pa_types::platform::transport::connect_transport(&socket_path)
+            .await
+            .expect("connect the test client");
+        let (read_half, write_half) = client.split();
+        let mut reader = BufReader::new(read_half);
+        let mut writer = write_half;
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("read the hello");
+        // One oversized line, properly newline-terminated, then a small
+        // retry command on the same (still open) connection.
+        let mut flood = Vec::with_capacity(MAX_CLIENT_LINE_BYTES + 1024);
+        flood.extend_from_slice(br#"{"type":"command","id":"oversize-2","command":"#);
+        flood.resize(MAX_CLIENT_LINE_BYTES + 1024, b'x');
+        flood.push(b'\n');
+        writer
+            .write_all(&flood)
+            .await
+            .expect("write the oversized line");
+        let retry =
+            br#"{"type":"command","id":"retry-2","protocol":{"name":"prime-agent.daemon","version":7},"command":{"type":"definitely_not_a_command"}}"#;
+        writer.write_all(retry).await.expect("write the retry");
+        writer.write_all(b"\n").await.expect("terminate the retry");
+        let mut response = String::new();
+        reader
+            .read_line(&mut response)
+            .await
+            .expect("read the failure");
+        assert!(
+            response.contains("command too large"),
+            "the failure line: {response}"
+        );
+        assert!(
+            response.contains("\"id\":\"oversize-2\""),
+            "the failure line carries the salvaged request id: {response}"
+        );
+        // The retry is served without waiting out the drain deadline.
+        let mut retry_response = String::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            reader.read_line(&mut retry_response),
+        )
+        .await
+        .expect("the retry is served without the drain deadline stalling it")
+        .expect("read the retry response");
+        assert!(read > 0, "a response line, got EOF");
+        assert!(
+            retry_response.contains("\"id\":\"retry-2\""),
+            "the retry response: {retry_response}"
+        );
+        assert!(
+            retry_response.contains("Unknown daemon command"),
+            "the retry response: {retry_response}"
+        );
+        drop(writer);
+        served.await.expect("the serve loop exited cleanly");
+    }
+
+    /// The delimiter can ride in with the capped read itself: a line of
+    /// exactly `MAX_CLIENT_LINE_BYTES + 1` bytes whose last byte is the
+    /// newline. The oversized answer still fires, nothing is drained
+    /// (the delimiter is already consumed), and the next command is
+    /// served immediately.
+    #[tokio::test]
+    async fn an_oversized_line_ending_in_its_newline_still_serves_the_next_command() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let socket_path = dir.path().join("client.sock");
+        let listener = pa_types::platform::transport::bind_transport(&socket_path)
+            .await
+            .expect("bind the test client listener");
+        let served = {
+            let supervisor = Arc::clone(&supervisor);
+            tokio::spawn(async move {
+                let stream = listener.accept().await.expect("accept the test client");
+                supervisor.handle_client(stream).await.expect("serve");
+            })
+        };
+        let client = pa_types::platform::transport::connect_transport(&socket_path)
+            .await
+            .expect("connect the test client");
+        let (read_half, write_half) = client.split();
+        let mut reader = BufReader::new(read_half);
+        let mut writer = write_half;
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("read the hello");
+        // Exactly cap + 1 bytes, newline-terminated: the capped read
+        // consumes the delimiter with the line.
+        let mut boundary = Vec::with_capacity(MAX_CLIENT_LINE_BYTES + 1);
+        boundary.extend_from_slice(br#"{"type":"command","id":"boundary-1","command":"#);
+        boundary.resize(MAX_CLIENT_LINE_BYTES + 1, b'x');
+        if let Some(last) = boundary.last_mut() {
+            *last = b'\n';
+        }
+        writer
+            .write_all(&boundary)
+            .await
+            .expect("write the boundary-sized line");
+        let retry = br#"{"type":"command","id":"retry-3","protocol":{"name":"prime-agent.daemon","version":7},"command":{"type":"definitely_not_a_command"}}"#;
+        writer.write_all(retry).await.expect("write the retry");
+        writer.write_all(b"\n").await.expect("terminate the retry");
+        let mut response = String::new();
+        reader
+            .read_line(&mut response)
+            .await
+            .expect("read the failure");
+        assert!(
+            response.contains("command too large"),
+            "the failure line: {response}"
+        );
+        assert!(
+            response.contains("\"id\":\"boundary-1\""),
+            "the failure line carries the salvaged request id: {response}"
+        );
+        let mut retry_response = String::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            reader.read_line(&mut retry_response),
+        )
+        .await
+        .expect("the retry is served without a drain stall")
+        .expect("read the retry response");
+        assert!(read > 0, "a response line, got EOF");
+        assert!(
+            retry_response.contains("\"id\":\"retry-3\""),
+            "the retry response: {retry_response}"
+        );
+        drop(writer);
+        served.await.expect("the serve loop exited cleanly");
+    }
+
+    /// The over-limit id salvage reads the envelope's id from a truncated
+    /// line's prefix and nothing else.
+    #[test]
+    fn the_oversized_id_salvage_reads_the_envelope_prefix() {
+        let line = br#"{"type":"command","id":"daemon_42","command":{"type":"p"#;
+        assert_eq!(
+            salvage_oversized_id(line).as_deref(),
+            Some("daemon_42"),
+            "the envelope id is recovered from the truncated prefix"
+        );
+        // Whitespace around the colon, and escapes the JSON parser decodes.
+        let line = br#"{"a":1,"id": "esc\"aped", "x""#;
+        assert_eq!(salvage_oversized_id(line).as_deref(), Some("esc\"aped"));
+        let line = br#"{"a":1,"id"  :  "spaced", "x""#;
+        assert_eq!(salvage_oversized_id(line).as_deref(), Some("spaced"));
+        // `\\u0062` decodes to `b`; a hand scan would mangle it.
+        let line = br#"{"a":1,"id":"unico\u0064e", "x""#;
+        assert_eq!(salvage_oversized_id(line).as_deref(), Some("unicode"));
+        // `\\` decodes to a single backslash instead of vanishing.
+        let line = br#"{"a":1,"id":"back\\slash", "x""#;
+        assert_eq!(salvage_oversized_id(line).as_deref(), Some("back\\slash"));
+        // A flood with no envelope yields no id.
+        assert_eq!(salvage_oversized_id(&vec![b'x'; 128 * 1024]), None);
+        // The scan is bounded: an id past the prefix window is not found.
+        let mut far = vec![b' '; 64 * 1024];
+        far.extend_from_slice(br#""id":"far""#);
+        assert_eq!(salvage_oversized_id(&far), None);
+    }
 
     /// A response-write failure can retire the serve loop while an accepted
     /// shutdown task has not claimed its owner yet. Keep the receiver alive

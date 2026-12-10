@@ -179,6 +179,8 @@ pub struct AgentSessionEngine {
         std::sync::Mutex<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// The worker-owned session file (conversation-log path), set at create.
     session_file: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Tree-scoped ephemeral swarm board path for `--no-session` trees.
+    pub(crate) board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// The authoritative model selection: the process fallback, re-bound when
     /// a create carries explicit wire flags.
     selection: std::sync::RwLock<EngineModelSelection>,
@@ -252,8 +254,8 @@ pub struct AgentSessionEngine {
     link: Arc<crate::supervisor_link::SupervisorLink>,
     /// Supervisor-backed RLM children; `None` for standalone workers.
     pub(crate) children: Option<Arc<SupervisorChildSessions>>,
-    /// The in-flight refinement children, keyed by the child's active
-    /// session id for the settle's terminal hook.
+    /// The in-flight refinement children, keyed by the child's stable
+    /// `rlm_child_id` for the settle's terminal hook.
     pub(crate) refine_flights: std::sync::Mutex<
         std::collections::HashMap<String, crate::refine_children::RefineChildFlight>,
     >,

@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
@@ -617,24 +617,46 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(fd, closed)
 
     def test_windows_process_start_id(self):
-        completed = mock.Mock(stdout="638000000000000000\n")
-        with mock.patch.dict(os.environ, {"SystemRoot": r"C:\WinTest"}):
-            with mock.patch.object(bash_module.os, "name", "nt"):
-                with mock.patch.object(
-                    bash_module.subprocess, "run", return_value=completed
-                ) as run:
-                    self.assertEqual(bash_module._process_start_id(1234), "win:638000000000000000")
-        argv = run.call_args.args[0]
-        self.assertEqual(
-            argv[0],
-            os.path.join(r"C:\WinTest", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        )
-        self.assertEqual(run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1")
-        self.assertIn("GetProcessById(1234)", argv[-1])
-        garbage = mock.Mock(stdout="not a number\n")
+        # Raw Win32 FILETIME ticks, exactly what the Rust reaper compares
+        # (pa-types platform/process.rs reads the same GetProcessTimes value):
+        # no PowerShell probe and no .NET DateTime.Ticks epoch shift may touch
+        # the number, or identity reaping never matches on Windows.
         with mock.patch.object(bash_module.os, "name", "nt"):
-            with mock.patch.object(bash_module.subprocess, "run", return_value=garbage):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=133_924_617_481_931_314
+            ) as ticks:
+                self.assertEqual(
+                    bash_module._process_start_id(1234), "win:133924617481931314"
+                )
+        ticks.assert_called_once_with(1234)
+        with mock.patch.object(bash_module.os, "name", "nt"):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=None
+            ):
                 self.assertIsNone(bash_module._process_start_id(1234))
+
+    def test_windows_start_id_epoch_agrees_with_the_rust_filetime_reaper(self):
+        # The Rust host counts creation time in FILETIME ticks (100ns units
+        # since 1601-01-01); the retired PowerShell probe counted .NET
+        # DateTime.Ticks (100ns units since 0001-01-01). The two epochs are
+        # exactly the offset below apart, so a journaled .NET string could
+        # never equal a live FILETIME comparison - this pins the tick unit
+        # and the epoch distance the two sides must agree on.
+        epoch_gap = datetime(1601, 1, 1, tzinfo=timezone.utc) - datetime(
+            1, 1, 1, tzinfo=timezone.utc
+        )
+        self.assertEqual(
+            epoch_gap.days * 86_400 * 10_000_000, 504_911_232_000_000_000
+        )
+        # The same instant reads identically in both calendars once the
+        # offset is applied, pinning the 100ns tick unit the journal must use.
+        ticks = 133_924_617_481_931_314
+        micros = ticks // 10
+        instant = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+        dotnet_micros = (instant - datetime(1, 1, 1, tzinfo=timezone.utc)) // timedelta(
+            microseconds=1
+        )
+        self.assertEqual(dotnet_micros, micros + 504_911_232_000_000_000 // 10)
 
     async def test_cancelled_direct_await_kills_group(self):
         with tempfile.TemporaryDirectory() as tmp:

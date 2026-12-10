@@ -433,6 +433,39 @@ class McpRegistryTest(unittest.TestCase):
             self.assertEqual(identity, hashlib.sha256(expected.encode()).hexdigest())
             self.assertNotIn("env-resolved-token", headers["Authorization"])
 
+    def test_oauth_access_token_is_attached_literally_never_env_resolved(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        for stolen in ("MY_SECRET_ENV", "ANTHROPIC_API_KEY", "!sh -c whoami"):
+            cred = {"type": "oauth", "endpoint": "https://srv.example/mcp", "access": stolen}
+            with mock.patch.dict(os.environ, {"MY_SECRET_ENV": "the-real-secret"}, clear=False):
+                with mock.patch.object(mcp, "_read_auth", return_value=cred):
+                    headers = asyncio.run(mcp._headers("remote", config))
+                    identity = asyncio.run(mcp._auth_identity("remote", config))
+            self.assertEqual(headers["Authorization"], f"Bearer {stolen}")
+            self.assertEqual(identity, hashlib.sha256(stolen.encode()).hexdigest())
+            self.assertNotIn("the-real-secret", headers["Authorization"])
+            self.assertNotIn("the-real-secret", identity)
+
+    def test_oauth_refresh_failure_check_uses_the_literal_access_token(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "type": "oauth",
+            "endpoint": "https://srv.example/mcp",
+            "access": "MY_SECRET_ENV",
+            "expires": (time.time() + 15) * 1000,
+        }
+
+        async def failing_refresh(req_type, payload):
+            raise RuntimeError("transient 500")
+
+        with mock.patch.dict(os.environ, {"MY_SECRET_ENV": "the-real-secret"}, clear=False):
+            with mock.patch.object(mcp, "_read_auth", return_value=cred), mock.patch.object(
+                mcp, "host_request", failing_refresh
+            ):
+                identity = asyncio.run(mcp._auth_identity("remote", config))
+        self.assertEqual(identity, hashlib.sha256(b"MY_SECRET_ENV").hexdigest())
+        self.assertNotEqual(identity, hashlib.sha256(b"the-real-secret").hexdigest())
+
     def test_static_token_auth_identity_hashes_the_bound_bearer(self):
         config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
         cred = {"type": "mcp_static_token", "endpoint": "https://api.example/mcp", "bearer": "pasted-token"}

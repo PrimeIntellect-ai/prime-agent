@@ -26,6 +26,8 @@ pub use stream::stream_openai_completions;
 pub const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 
 const REASONING_DETAILS_SIGNATURE_TYPE: &str = "openai-completions.reasoning_details.v1";
+const TOOL_CALL_EXTRA_CONTENT_SIGNATURE_TYPE: &str =
+    "openai-completions.tool_call_extra_content.v1";
 pub(crate) const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
 
 /// Tool selection passed to the API.
@@ -322,6 +324,30 @@ pub(crate) fn decode_reasoning_details(signature: Option<&str>) -> Option<Vec<Va
         }
     }
     Some(details.clone())
+}
+
+pub(crate) fn encode_tool_call_extra_content(extra_content: &Value) -> String {
+    json!({
+        "type": TOOL_CALL_EXTRA_CONTENT_SIGNATURE_TYPE,
+        "extra_content": extra_content,
+    })
+    .to_string()
+}
+
+pub(crate) fn decode_tool_call_extra_content(signature: Option<&str>) -> Option<Value> {
+    let signature = signature?;
+    if !signature.starts_with('{') {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(signature).ok()?;
+    if parsed.get("type")?.as_str()? != TOOL_CALL_EXTRA_CONTENT_SIGNATURE_TYPE {
+        return None;
+    }
+    let extra_content = parsed.get("extra_content")?;
+    if !extra_content.is_object() {
+        return None;
+    }
+    Some(extra_content.clone())
 }
 
 pub fn stream_simple_openai_completions(

@@ -1,0 +1,1 @@
+- Included `lastUserRefineError` in `WaitForHeadlessCompletion` and drained queued events in daemon-backed print mode so user `/refine` failures always report their reason and exit with code 1 even when the RPC response beats the async `refine_failed` broadcast.

@@ -433,7 +433,12 @@ impl Supervisor {
         // at the same path survives this supervisor's exit.
         *self.bound_socket_identity.lock().unwrap() =
             socket::socket_identity(&self.options.socket_path);
-        socket::restrict_socket_path(&self.options.socket_path);
+        if let Err(error) = socket::restrict_socket_path(&self.options.socket_path) {
+            drop(listener);
+            let identity = self.bound_socket_identity.lock().unwrap().clone();
+            socket::cleanup_socket_path_after_close(&self.options.socket_path, identity);
+            return Err(error);
+        }
         match crate::compaction_supervision::TerminalCompactionJournal::open(
             &self.descriptor_dir.join("compaction-supervision.jsonl"),
         ) {

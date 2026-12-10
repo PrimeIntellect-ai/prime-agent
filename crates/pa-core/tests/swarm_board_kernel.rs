@@ -288,21 +288,41 @@ async fn unflushed_child_wires_the_trees_board() {
     assert_eq!(read["posts"][0]["message"], "from the unflushed child");
 }
 
-/// A session without a durable file (an unpersisted print root) answers the
-/// instructive refusal instead of writing a board elsewhere.
+/// A `--no-session` tree (no durable session file) uses a lazy ephemeral
+/// temp-dir board file shared across the root and any descendants given the
+/// root's ephemeral board path.
 #[tokio::test]
-async fn unpersisted_session_refuses_board_requests() {
-    let wiring = wired(Session {
-        manager: SessionManager::in_memory(std::path::Path::new("/tmp")),
+async fn unpersisted_session_uses_ephemeral_board_and_shares_across_tree() {
+    let root_manager = SessionManager::in_memory(std::path::Path::new("/tmp"));
+    let root_id = root_manager.get_session_id().to_string();
+    let expected_board = pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(&root_id);
+    let expected_dir = expected_board.parent().unwrap().to_path_buf();
+
+    let mut child_manager = SessionManager::in_memory(std::path::Path::new("/tmp"));
+    child_manager.set_ephemeral_board_path(expected_board.clone());
+
+    let root = wired(Session {
+        manager: root_manager,
         log_path: None,
     });
-    let handler = wiring
-        .handlers
-        .get("rlm.board.read")
-        .expect("the board handlers register regardless")
-        .clone();
-    let error = handler(HostRequestPayload { data: json!({}) })
-        .await
-        .expect_err("no durable session tree");
-    assert!(error.to_string().contains("no durable session file"));
+    let child = wired(Session {
+        manager: child_manager,
+        log_path: None,
+    });
+
+    let empty = call(&root, "rlm.board.read", json!({})).await;
+    assert_eq!(empty["posts"], json!([]));
+    assert_eq!(empty["latest_seq"], 0);
+
+    call(
+        &root,
+        "rlm.board.post",
+        json!({ "topic": "eval", "message": "from no-session root" }),
+    )
+    .await;
+    let read = call(&child, "rlm.board.read", json!({ "topic": "eval" })).await;
+    assert_eq!(read["posts"][0]["message"], "from no-session root");
+    assert!(expected_board.is_file());
+
+    let _ = std::fs::remove_dir_all(&expected_dir);
 }
