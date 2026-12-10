@@ -766,7 +766,7 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            let _ = engine.push_to_live_inbox(&inbox, fields, now);
+                            let _ = engine.push_to_live_inbox_unbounded(&inbox, fields, now);
                         }
                         return;
                     }

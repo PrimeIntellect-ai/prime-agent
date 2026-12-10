@@ -3524,5 +3524,10 @@ async fn orphaned_worker_with_full_inbox_does_not_queue_runnable_turn() {
         "orphaned worker must not queue a follow-up turn when inbox quota rejects"
     );
     drop(core);
+    assert_eq!(
+        inbox.count().0,
+        pa_core::session_engine::inbox::MAX_INBOX_ITEMS + 1,
+        "orphaned worker must durably preserve its local kernel notice even past external quota"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1358,9 +1358,7 @@ async fn the_post_hook_fires_only_for_successful_posts() {
         let handler = handlers.get(request_type).unwrap().clone();
         let payload = crate::kernel::shared::HostRequestPayload { data };
         Box::pin(async move { handler(payload).await })
-            as std::pin::Pin<
-                Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>,
-            >
+            as std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>>
     };
 
     call(
@@ -1423,8 +1421,7 @@ fn board_snapshot_serves_reads_and_tallies_consistently() {
     }
     let snapshot = load_board_snapshot(&board).unwrap();
     let read =
-        board_read_from_snapshot(&snapshot, Some("status"), 0, SWARM_BOARD_READ_LIMIT_MAX)
-            .unwrap();
+        board_read_from_snapshot(&snapshot, Some("status"), 0, SWARM_BOARD_READ_LIMIT_MAX).unwrap();
     assert_eq!(read["posts"].as_array().unwrap().len(), 100);
     let tally = board_tally_from_snapshot(&snapshot, "the-proposal", Some(100)).unwrap();
     assert_eq!(tally["total_voters"], 100);
