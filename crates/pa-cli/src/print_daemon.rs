@@ -380,15 +380,8 @@ pub(crate) fn live_session_refusal(
     ))
 }
 
-/// Await one request while relaying the session's streamed events: json
-/// mode prints each one (TS writes every `session_event`), text mode
-/// drops them but reports a failed refinement. A `/refine` command's
-/// `refine_failed` (source `user`) sets `refine_failed`, which fails the run
-/// like the daemonless run; a model-requested or compaction-triggered
-/// refinement's failure is only reported. The worker flushes a turn's
-/// events before its response, and the RLM quiescence barrier holds for
-/// the refinement child, so every event the request produced is relayed
-/// when it returns.
+/// A user refinement failure the headless completion reported but whose
+/// `refine_failed` event has not been relayed yet.
 fn unreported_user_refine_error(
     already_reported: bool,
     last_user_refine_error: Option<&str>,
@@ -441,6 +434,14 @@ fn drain_queued_events(
     }
 }
 
+/// Await one request while relaying the session's streamed events: json
+/// mode prints each one (TS writes every `session_event`), text mode
+/// drops them but reports a failed refinement. A `/refine` command's
+/// `refine_failed` (source `user`) sets `refine_failed`, which fails the run
+/// like the daemonless run; a model-requested or compaction-triggered
+/// refinement's failure is only reported. Events travel separately from the
+/// response, so a `refine_failed` can arrive after it returns; the caller
+/// reconciles that from the completion's `lastUserRefineError`.
 async fn relay_events_until<T>(
     request: impl std::future::Future<Output = T>,
     events: &mut UnboundedReceiver<DaemonClientEvent>,
