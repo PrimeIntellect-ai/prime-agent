@@ -163,23 +163,23 @@ pub fn wire_session_runtime(
     // root of this session's tree, shared by every descendant session —
     // daemon workers and inline children alike. A pathless manager (the
     // daemon worker's) reads the board root off the wiring's log path.
+    let explicit_board_path = session.ephemeral_board_path().map(std::path::PathBuf::from);
     let board_session_file = rlm
         .board_log_path
         .clone()
         .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
-    let board_path = board_session_file.as_deref().and_then(|file| {
-        // A freshly created child wires its kernel before its first
-        // flush: seed the walk with the manager's in-memory header (a
-        // fallback only — the file's own header stays authoritative) so
-        // the board resolves the tree's root, not a child-local board.
-        super::swarm_board::swarm_board_path_with_header(file, session.get_header().cloned())
-    });
     // The board's author identity resolves per request off the live
     // session state (the durable session file's name row first, the
     // manager's in-memory rows otherwise), so `rlm.rename` mid-session is
     // reflected on later board posts instead of the name captured at
     // wiring time.
     let board_session_id = session.get_session_id().to_string();
+    let board_path = super::swarm_board::resolve_board_path_with_fallback(
+        explicit_board_path,
+        board_session_file.as_deref(),
+        session.get_header().cloned(),
+        (!board_session_id.is_empty()).then_some(board_session_id.as_str()),
+    );
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);

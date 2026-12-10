@@ -151,6 +151,7 @@ impl AgentSessionEngine {
             queue_modes,
             registered_jobs_probe: std::sync::Mutex::new(None),
             session_file,
+            board_path: std::sync::Mutex::new(None),
             selection: std::sync::RwLock::new(selection.clone()),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
@@ -1073,6 +1074,14 @@ impl AgentSessionEngine {
                 id: Some(header.id),
                 ..Default::default()
             });
+        }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            session_manager.set_ephemeral_board_path(board_path);
         }
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));

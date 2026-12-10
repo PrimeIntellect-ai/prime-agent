@@ -271,6 +271,16 @@ impl SessionEngine for AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
     }
 
+    fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        self.board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&path);
+        if let Some(children) = &self.children {
+            children.set_board_path(path);
+        }
+    }
+
     fn set_prompt_context_boundary(&self, leaf_id: Option<String>) {
         let boundary = match leaf_id {
             Some(leaf) => PromptContextBoundary::Leaf(leaf),

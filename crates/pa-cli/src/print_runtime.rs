@@ -532,7 +532,7 @@ async fn print_mode_main(
     crate::telemetry_notice::print_if_due(&options.config);
     let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
     *lease = opened_lease;
-    let session_manager = session_manager.unwrap_or_else(|| {
+    let mut session_manager = session_manager.unwrap_or_else(|| {
         pa_core::session::manager::SessionManager::in_memory(&options.config.cwd)
     });
     // The print root's inline-subagent node: the quiescence drive, the
@@ -540,6 +540,9 @@ async fn print_mode_main(
     // script (when scripted) rides the recipe down to every child.
     let faux = faux_script_env()?;
     let root_node = crate::print_rlm::root_node(options, &session_manager, faux.clone());
+    if let Some(board_path) = &root_node.board_path {
+        session_manager.set_ephemeral_board_path(board_path.clone());
+    }
     let headless = build_engine(
         options,
         faux.as_ref(),

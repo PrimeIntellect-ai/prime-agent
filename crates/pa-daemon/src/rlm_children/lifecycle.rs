@@ -112,6 +112,14 @@ impl SupervisorChildSessionsInner {
         if let Some(parent_file) = &identity.session_file {
             config["parentSessionPath"] = json!(parent_file);
         }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            config["boardPath"] = json!(board_path.to_string_lossy());
+        }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
         }
