@@ -832,9 +832,13 @@ impl Worker {
             KillCloseReason::Shutdown => crate::rlm_children::ChildCloseReason::Shutdown,
             KillCloseReason::Replaced => crate::rlm_children::ChildCloseReason::Replaced,
         };
-        if let Err(error) = self.close_rlm_children(child_reason).await {
-            eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
-        }
+        let children_closed = match self.close_rlm_children(child_reason).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
+                false
+            }
+        };
         // The `archived` entry lands before the turn's aborted row (the abort flag
         // below gates the aborted row), so the file order stays the TS one.
         // The guard rides a block, not an explicit drop: a `drop(core)` does not
@@ -882,7 +886,9 @@ impl Worker {
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
         }
-        self.remove_minted_board();
+        if children_closed {
+            self.remove_minted_board();
+        }
         let active_session_id = self.core.lock().unwrap().active_session_id.clone();
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());
         let _ = self.record_recovery(false, reason.recovery_operation());
