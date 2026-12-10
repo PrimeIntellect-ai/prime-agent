@@ -1062,10 +1062,23 @@ fn responses_error_stream_failure(event: &Value) -> StreamFailureError {
     } else if !extras.is_empty() {
         let _ = write!(message, " ({})", extras.join(", "));
     }
+    // A numeric code is a gateway echoing an HTTP status: feed it to the status arms so
+    // rate-limit and server failures classify. The code classifies first and a nested error
+    // type is the fallback, so a gateway `type` is not ignored whenever a code is present.
+    let status = details
+        .code
+        .as_deref()
+        .and_then(|code| code.parse::<u16>().ok());
+    let kind = match classify_stream_failure(details.code.as_deref(), status) {
+        StreamFailureKind::Unknown => {
+            classify_stream_failure(details.error_type.as_deref(), status)
+        }
+        kind => kind,
+    };
     StreamFailureError {
         message,
         info: StreamFailureInfo {
-            kind: classify_stream_failure(provider_error_type.as_deref(), None),
+            kind,
             provider_error_type,
             raw: if details.code.is_none() && details.message.is_none() {
                 raw_snippet
@@ -1211,6 +1224,37 @@ mod tests {
             failure.message
         );
         assert!(failure.info.raw.is_some());
+    }
+
+    #[test]
+    fn error_event_with_a_numeric_code_classifies_via_the_status_arm() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": 429,
+            "message": "Too many requests"
+        }));
+        assert_eq!(failure.info.kind, StreamFailureKind::RateLimit);
+        assert_eq!(failure.info.provider_error_type.as_deref(), Some("429"));
+
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": 500,
+            "message": "Internal server error"
+        }));
+        assert_eq!(failure.info.kind, StreamFailureKind::ServerError);
+    }
+
+    #[test]
+    fn error_event_classifies_from_a_nested_type_when_the_code_does_not() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "error": {"code": "upstream_error", "message": "slow down", "type": "rate_limit_error"}
+        }));
+        assert_eq!(
+            failure.message,
+            "Error Code upstream_error: slow down (type rate_limit_error)"
+        );
+        assert_eq!(failure.info.kind, StreamFailureKind::RateLimit);
     }
 
     #[test]
