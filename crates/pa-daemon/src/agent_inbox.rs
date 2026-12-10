@@ -232,7 +232,7 @@ impl InboxRouter {
     ) -> Option<R> {
         let engine = self.routing_engine()?;
         let allow_inline = record_arrival_allow_inline(&engine);
-        self.admit(engine, |core, inbox, closed| {
+        self.admit(&engine, |core, inbox, closed| {
             f(core, inbox, closed, allow_inline)
         })
     }
@@ -264,12 +264,12 @@ impl InboxRouter {
         &self,
         f: impl FnOnce(&mut SessionCore, &SessionInbox, bool) -> (R, bool),
     ) -> Option<R> {
-        self.admit(self.routing_engine()?, f)
+        self.admit(&self.routing_engine()?, f)
     }
 
     fn admit<R>(
         &self,
-        engine: Arc<AgentSessionEngine>,
+        engine: &AgentSessionEngine,
         f: impl FnOnce(&mut SessionCore, &SessionInbox, bool) -> (R, bool),
     ) -> Option<R> {
         let (result, admitted, closed) = {
