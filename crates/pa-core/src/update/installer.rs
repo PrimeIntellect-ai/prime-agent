@@ -661,20 +661,21 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
         )));
     }
     let cwd = agent_dir.join("update-cwd");
-    // The ancestors this call is about to create (a contiguous missing
-    // tail: the agent state dir and, on a first run, its `~/.prime`
-    // parent). They are this product's own directories, so they are
-    // tightened after creation — a `create_dir_all` under umask 002
-    // leaves them group-writable, which the ancestor verification below
-    // refuses.
+    // The product's own directories this call may create: the agent state
+    // dir and, on a first run, its `~/.prime`-shaped parent — never a
+    // missing prefix above them (those belong to the user or the system;
+    // the ancestor verification refuses the run instead of tightening
+    // them). Both are tightened after creation, because a
+    // `create_dir_all` under umask 002 leaves them group-writable, which
+    // that verification refuses.
     let mut created: Vec<PathBuf> = Vec::new();
-    let mut missing = cwd.parent().map(Path::to_path_buf);
-    while let Some(path) = missing {
-        if std::fs::symlink_metadata(&path).is_ok() {
-            break;
+    if let Some(agent_parent) = agent_dir.parent() {
+        for candidate in [Some(agent_dir), Some(agent_parent)] {
+            let Some(candidate) = candidate else { continue };
+            if std::fs::symlink_metadata(candidate).is_err() {
+                created.push(candidate.to_path_buf());
+            }
         }
-        created.push(path.clone());
-        missing = path.parent().map(Path::to_path_buf);
     }
     // Reject a non-directory leaf BEFORE creating or restricting
     // anything: `create_dir_all` and `restrict_dir` both follow symlinks,
@@ -699,7 +700,12 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
         }
     }
     for path in &created {
-        let _ = crate::platform::perms::restrict_dir(path);
+        // Only a real directory is tightened: `restrict_dir` follows
+        // symlinks, and nothing but the directory this call just created
+        // may be chmod'd.
+        if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            let _ = crate::platform::perms::restrict_dir(path);
+        }
     }
     // A pre-existing agent state dir left loose by an earlier run is
     // tightened too — but only when it is a real directory: a symlinked
@@ -738,6 +744,8 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
         // cannot retarget it.
         return verify_private_ancestors(&cwd, &failure);
     }
+    // The unix arm above always returns; non-unix builds (ACLs govern
+    // access there) fall through to the plain pin.
     #[allow(unreachable_code)]
     Ok(cwd)
 }
