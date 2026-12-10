@@ -600,7 +600,7 @@ async fn read_back_to_stops_at_the_aggregate_byte_cap() {
         "index": 9,
         "message": { "role": "assistant", "content": [{ "type": "text", "text": big }] }
     })];
-    let err = super::read_back_to_bounded(
+    let outcome = super::read_back_to_bounded(
         &mut guest,
         "guest-session",
         &mut rows,
@@ -609,13 +609,30 @@ async fn read_back_to_stops_at_the_aggregate_byte_cap() {
         std::time::Duration::from_secs(5),
     )
     .await
-    .unwrap_err();
-    assert!(err.to_string().contains("byte cap"), "{err}");
+    .unwrap();
+    assert_eq!(outcome, super::BackreadOutcome::CapExceeded);
     assert_eq!(
         rows.len(),
         1,
         "oversized back-read page must not be retained"
     );
+
+    let mut exact = vec![json!({
+        "id": "b9",
+        "index": 9,
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": big }] }
+    })];
+    let outcome = super::read_back_to_bounded(
+        &mut guest,
+        "guest-session",
+        &mut exact,
+        Some("never-found"),
+        4_000,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, super::BackreadOutcome::CapExceeded);
 }
 
 #[tokio::test(start_paused = true)]
@@ -633,7 +650,7 @@ async fn read_back_to_stops_when_the_wall_clock_budget_expires() {
         "index": 500,
         "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }
     })];
-    let err = super::read_back_to_bounded(
+    let outcome = super::read_back_to_bounded(
         &mut guest,
         "guest-session",
         &mut rows,
@@ -642,8 +659,8 @@ async fn read_back_to_stops_when_the_wall_clock_budget_expires() {
         std::time::Duration::from_secs(5),
     )
     .await
-    .unwrap_err();
-    assert!(err.to_string().contains("wall-clock"), "{err}");
+    .unwrap();
+    assert_eq!(outcome, super::BackreadOutcome::TimedOut);
     assert_eq!(rows.len(), 1);
 }
 
@@ -709,4 +726,77 @@ fn settled_answer_falls_back_past_an_empty_non_error_final_assistant_row() {
     let answer = super::settled_answer(&rows, None).unwrap().unwrap();
     assert_eq!(answer.row_id, "r2");
     assert_eq!(answer.answer, "Error: overloaded");
+}
+
+#[tokio::test(start_paused = true)]
+async fn outbox_messages_deliver_even_when_backread_times_out() {
+    struct SlowHistoryGuest {
+        outbox_served: bool,
+    }
+    impl GuestCommands for SlowHistoryGuest {
+        async fn command(&mut self, command: &DaemonCommand) -> Result<Value> {
+            match command {
+                DaemonCommand::GetSessionMessages { start, .. } if *start < 0 => Ok(json!({
+                    "messages": [{
+                        "id": "r500",
+                        "index": 500,
+                        "message": { "role": "assistant", "content": [{ "type": "text", "text": "late" }] }
+                    }]
+                })),
+                DaemonCommand::GetSessionMessages { .. } => {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    Ok(json!({ "messages": [] }))
+                }
+                DaemonCommand::ReadRemoteParent { after_seq, .. } => {
+                    if *after_seq == 0 && !self.outbox_served {
+                        self.outbox_served = true;
+                        Ok(json!({
+                            "entries": [{
+                                "seq": 1,
+                                "id": "m1",
+                                "message": "urgent outbox update",
+                                "atMs": 1_000
+                            }]
+                        }))
+                    } else {
+                        Ok(json!({ "entries": [] }))
+                    }
+                }
+                _ => Ok(json!({})),
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = BotLedger::new(dir.path(), "bot-timeout-outbox");
+    ledger.mark_turn("r0", DeliveryState::Sent).unwrap();
+    let mut guest = SlowHistoryGuest {
+        outbox_served: false,
+    };
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let err = sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || async { Ok(()) },
+        |(), text| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                delivered.lock().unwrap().push(text);
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec!["urgent outbox update".to_string()]
+    );
+    assert_eq!(
+        ledger.delivery_marks().unwrap().delivered_turn.unwrap().key,
+        "r0",
+        "turn anchor stays intact for retry after timeout"
+    );
 }
