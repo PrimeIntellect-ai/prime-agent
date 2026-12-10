@@ -1,0 +1,6 @@
+- Bots: deliver answers for runs longer than 400 transcript rows by reading back to the last delivered row (up to 10,000 rows, bounded to 25 pages with strict index progress).
+- Bots: hold idle pause while a child bot is active, and resolve the owner session before marking a reply delivered.
+- Bots: fail closed in `read_login` and `secrets::plan_for` when `auth.json` cannot be read instead of treating a torn read as logged-out or empty rules.
+- Bots: serialize rules refresh retries under `SECRETS_CHANGE`, and set `record.version` only after an install or probe confirms it.
+- Bots: deliver the final model error (`Error: <errorMessage>`) when a bot run ends on `stopReason: "error"` instead of returning an older mid-run step.
+- Bots: enforce an 8 MiB aggregate byte cap and 30s wall-clock deadline on transcript back-reads and avoid cloning the message array.

@@ -1008,7 +1008,7 @@ impl BotManager {
             status: BotStatus::Creating,
             checkpoint_id: None,
             older_checkpoint_ids: Vec::new(),
-            version: version::local_version().to_string(),
+            version: String::new(),
             model: spec.model.clone(),
             thinking: spec.thinking.clone(),
             created_at: now,
@@ -4163,6 +4163,7 @@ fn lose_sandbox(record: &mut BotRecord) {
         return;
     }
     record.sandbox_id = None;
+    record.version.clear();
     record.status = BotStatus::Stopped;
     record.generation += 1;
 }
