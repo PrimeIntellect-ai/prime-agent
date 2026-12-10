@@ -3355,3 +3355,95 @@ async fn burst_pull_routing_survives_success_hold_after_burst_window_expires() {
         "both burst bash completions remain unread in inbox"
     );
 }
+
+/// A 100-worker fan-in spills into the pull-mode inbox once the inline
+/// pending limit fills, and filling the pull inbox up to `MAX_INBOX_ITEMS`
+/// rejects further overflow deliveries cleanly.
+#[tokio::test]
+async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
+    let (worker, inbox, dir) =
+        faux_worker_with_inbox_settings(Some(json!({ "agentInbox": { "enabled": false } })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    for index in 0..DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION {
+        worker.core.lock().unwrap().steering.push_back(QueuedItem {
+            priority: QueuePriority::Background,
+            preview: None,
+            message: format!("queued row {index}"),
+            custom_message: None,
+            agent_message: None,
+            queue_key: None,
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: true,
+            policy: TurnPolicy::Queued,
+            forced_batch: false,
+        });
+    }
+    let before = inbox.count().0;
+    for index in 0..100 {
+        let response = worker
+            .dispatch(
+                "worker_deliver_message",
+                &json!({
+                    "targetActiveSessionId": "target-session",
+                    "message": format!("reply {index} from worker-{index}"),
+                    "sender": {
+                        "activeSessionId": format!("worker-{index}"),
+                        "sessionName": format!("worker-{index}"),
+                        "runtimeKind": "subagent",
+                        "parentActiveSessionId": "target-session",
+                    },
+                }),
+            )
+            .await;
+        assert!(response.success, "reply {index} was rejected: {response:?}");
+    }
+    let after = inbox.count().0;
+    assert_eq!(
+        after - before,
+        100,
+        "every reply landed in the pull inbox: {before} -> {after}"
+    );
+    let inline = worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .filter(|item| item.queue_key.is_none())
+        .count();
+    assert_eq!(
+        inline, DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
+        "the spill added no inline rows"
+    );
+    let drained = inbox.drain_matching(&pa_core::session_engine::inbox::InboxReadFilter {
+        class: Some(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE.to_string()),
+        ..Default::default()
+    });
+    assert_eq!(drained.len(), 100);
+
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        let reply = worker.handle_worker_deliver_message(&json!({
+            "message": format!("quota-fill-{index}"),
+            "sender": { "sessionName": "flood-bot" },
+        }));
+        assert!(reply.success, "within inbox quota at {index}: {reply:?}");
+    }
+    let rejected = worker.handle_worker_deliver_message(&json!({
+        "message": "quota-overflow",
+        "sender": { "sessionName": "flood-bot" },
+    }));
+    assert!(
+        !rejected.success,
+        "delivery past MAX_INBOX_ITEMS must reject cleanly: {rejected:?}"
+    );
+    assert!(
+        rejected
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Session inbox is full")),
+        "unexpected rejection error: {rejected:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

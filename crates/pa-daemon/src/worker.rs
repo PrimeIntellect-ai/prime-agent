@@ -766,7 +766,7 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            if engine.push_to_live_inbox(&inbox, fields, now).is_some() {
+                            if engine.push_to_live_inbox(&inbox, fields, now).is_ok() {
                                 return;
                             }
                         }

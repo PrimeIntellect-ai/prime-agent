@@ -143,6 +143,7 @@ pub(crate) async fn build_faux_engine_with(
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message,
+            board_post_hook: None,
             cron_store: None,
             // Faux verification harness: no product telemetry.
             semantic_edges: None,

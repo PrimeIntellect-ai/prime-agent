@@ -178,6 +178,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
+        board_post_hook: None,
         semantic_edges: None,
         cron_store: None,
         queued_steering_probe: None,

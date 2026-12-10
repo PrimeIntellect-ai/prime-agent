@@ -795,11 +795,8 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
     // against a store the replacement cannot read.
     let now = pa_core::autonomous::now_millis();
     let message = match engine {
-        Some(engine) => match engine.push_to_live_inbox(inbox, notice, now) {
-            Some(message) => message,
-            None => return Err("Target session is closed".to_string()),
-        },
-        None => inbox.push(notice, now),
+        Some(engine) => engine.push_to_live_inbox(inbox, notice, now)?,
+        None => inbox.try_push(notice, now)?,
     };
     // The admission's own busy sample: the receipt's `deliveryStatus`
     // follows THIS read (one critical section), never an earlier sample

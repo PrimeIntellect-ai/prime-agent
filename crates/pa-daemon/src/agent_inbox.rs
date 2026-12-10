@@ -118,7 +118,7 @@ impl AgentSessionEngine {
         inbox: &Arc<SessionInbox>,
         notice: pa_core::session_engine::inbox::InboxNotice,
         at_ms: u64,
-    ) -> Option<pa_core::session_engine::inbox::InboxMessage> {
+    ) -> Result<pa_core::session_engine::inbox::InboxMessage, String> {
         let slot = self
             .inbox
             .lock()
@@ -127,9 +127,9 @@ impl AgentSessionEngine {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, inbox))
         {
-            return None;
+            return Err("Target session is closed".to_string());
         }
-        Some(inbox.push(notice, at_ms))
+        inbox.try_push(notice, at_ms)
     }
 
     /// The identity-checked withdrawal of a heartbeat job's waiting

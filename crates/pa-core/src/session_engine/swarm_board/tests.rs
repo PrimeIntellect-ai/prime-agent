@@ -1279,3 +1279,156 @@ fn the_board_file_is_size_capped_on_read_and_write() {
     // The refused write never landed: the board still reads clean.
     assert!(load_board_capped(&board, tiny_cap).is_ok());
 }
+
+#[test]
+fn mention_parsing_matches_names_and_ignores_emails() {
+    assert_eq!(
+        parse_board_mentions("hey @verifier-1 please check"),
+        vec!["verifier-1".to_string()]
+    );
+    assert_eq!(
+        parse_board_mentions("@alpha and @beta agree"),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+    assert!(parse_board_mentions("mail me at user@example.com").is_empty());
+    assert!(parse_board_mentions("a@b is not a mention").is_empty());
+    assert!(parse_board_mentions("@@alpha").is_empty());
+    assert_eq!(
+        parse_board_mentions("ping @worker_2! now"),
+        vec!["worker_2".to_string()]
+    );
+    assert_eq!(
+        parse_board_mentions("(@lead) said @lead twice"),
+        vec!["lead".to_string()]
+    );
+    assert!(parse_board_mentions("@ @").is_empty());
+    assert!(parse_board_mentions("no mentions here").is_empty());
+}
+
+#[test]
+fn mention_parsing_dedupes_and_caps_per_post() {
+    let message: Vec<String> = (0..(SWARM_BOARD_MAX_MENTIONS_PER_POST + 10))
+        .map(|index| format!("@worker-{index} "))
+        .collect();
+    let mentions = parse_board_mentions(&message.join(""));
+    assert_eq!(mentions.len(), SWARM_BOARD_MAX_MENTIONS_PER_POST);
+    assert_eq!(mentions[0], "worker-0");
+    assert_eq!(
+        mentions.last().unwrap(),
+        &format!("worker-{}", SWARM_BOARD_MAX_MENTIONS_PER_POST - 1)
+    );
+    assert_eq!(
+        parse_board_mentions("@same @same @same"),
+        vec!["same".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn the_post_hook_fires_only_for_successful_posts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let board = dir.path().join(SWARM_BOARD_FILE_NAME);
+    let mut handlers = HostRequestHandlers::default();
+    let events: std::sync::Arc<std::sync::Mutex<Vec<BoardPostEvent>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook: BoardPostHook = {
+        let events = std::sync::Arc::clone(&events);
+        Arc::new(move |event| {
+            let events = std::sync::Arc::clone(&events);
+            Box::pin(async move {
+                events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+            })
+        })
+    };
+    let counted = BoardAuthor {
+        name: Some("root-session".to_string()),
+        session_id: "sess-root".to_string(),
+    }
+    .fixed_resolver();
+    register_board_host_handlers_with_hook(
+        Some(&board),
+        "sess-root",
+        &counted,
+        Some(&hook),
+        &mut handlers,
+    );
+    let call = |request_type: &str, data: Value| {
+        let handler = handlers.get(request_type).unwrap().clone();
+        let payload = crate::kernel::shared::HostRequestPayload { data };
+        Box::pin(async move { handler(payload).await })
+            as std::pin::Pin<
+                Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>,
+            >
+    };
+
+    call(
+        "rlm.board.post",
+        json!({ "topic": "ops", "message": "ping @worker-1" }),
+    )
+    .await
+    .unwrap();
+    call("rlm.board.read", json!({ "topic": "ops" }))
+        .await
+        .unwrap();
+    call("rlm.board.claim", json!({ "key": "lane" }))
+        .await
+        .unwrap();
+    let _ = call("rlm.board.post", json!({ "topic": " ", "message": "x" })).await;
+
+    let events = events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(events.len(), 1, "only the successful post fired the hook");
+    assert_eq!(events[0].topic, "ops");
+    assert_eq!(events[0].message, "ping @worker-1");
+    assert_eq!(events[0].author, "root-session");
+    assert_eq!(events[0].author_session_id, "sess-root");
+    assert_eq!(events[0].seq, 1);
+}
+
+#[test]
+fn board_snapshot_serves_reads_and_tallies_consistently() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let board = board_file(dir.path());
+    for index in 0..100 {
+        let claimed = board_claim(
+            &board,
+            &author(&format!("worker-{index}")),
+            &format!("lane-{index}"),
+            60_000,
+            "",
+        )
+        .unwrap();
+        assert_eq!(claimed["acquired"], true, "claim {index}");
+        let voted = board_vote(
+            &board,
+            &author(&format!("worker-{index}")),
+            "the-proposal",
+            if index % 2 == 0 { "yes" } else { "no" },
+            "",
+        )
+        .unwrap();
+        assert_eq!(voted["vote"]["voter_session_id"], format!("worker-{index}"));
+        board_post(
+            &board,
+            &author(&format!("worker-{index}")),
+            "status",
+            &format!("status report {index}"),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let snapshot = load_board_snapshot(&board).unwrap();
+    let read =
+        board_read_from_snapshot(&snapshot, Some("status"), 0, SWARM_BOARD_READ_LIMIT_MAX)
+            .unwrap();
+    assert_eq!(read["posts"].as_array().unwrap().len(), 100);
+    let tally = board_tally_from_snapshot(&snapshot, "the-proposal", Some(100)).unwrap();
+    assert_eq!(tally["total_voters"], 100);
+    assert_eq!(tally["quorum_met"], true);
+    assert_eq!(tally["counts"], json!({ "no": 50, "yes": 50 }));
+    assert_eq!(tally["leader"], Value::Null);
+}
