@@ -687,6 +687,15 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         !USAGE_LAYER.contains("await commands before ending the turn"),
         "every session kind has completion notifications: the await-before-turn-end rule is stale"
     );
+    assert!(
+        !USAGE_LAYER.contains("Sleeping and waiting inside a cell are allowed"),
+        "the usage layer must never grant a blanket sleep permission: it contradicts the no-op rule and drove sleep-polling regressions (T-0361)"
+    );
+    assert!(
+        USAGE_LAYER
+            .contains("never call `time.sleep(...)` or `asyncio.sleep(...)` to poll background work"),
+        "the usage layer keeps long cells and awaited handles while banning sleep polling (the T-0361 contract)"
+    );
 }
 
 #[test]

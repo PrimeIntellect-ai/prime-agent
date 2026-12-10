@@ -1,0 +1,1 @@
+- Removed the contradictory sleep permission from the session-role wait lines and added an explicit sleep-polling ban to the usage guidance and `python_repl` tool description while keeping long-running cells and awaited handles intact.
