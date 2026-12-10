@@ -260,6 +260,7 @@ async fn run_agents_view_flow(
     let mut selected_row_identity: Option<String> = None;
     let mut selected_key: Option<pa_tui::agents_view::AgentsViewSelectionKey> = None;
     let mut status_message: Option<String> = notice;
+    let mut origin_active_session_id: Option<String> = None;
     let mut handoff = entry;
     loop {
         // The session runs chained by handoffs, each with the options it ran
@@ -281,6 +282,8 @@ async fn run_agents_view_flow(
                 }
                 return Ok(());
             }
+            origin_active_session_id =
+                (!outcome.active_session_id.is_empty()).then(|| outcome.active_session_id.clone());
             if let Some(scope) = outcome.agents_view_scope {
                 // Push a frame with the session as the return chat and clear the
                 // query — a filter typed to find the session would hide the subtree.
@@ -339,6 +342,7 @@ async fn run_agents_view_flow(
             theme_resolution,
             version: base.version.clone(),
             anchor_session_id: anchor.clone(),
+            origin_active_session_id: origin_active_session_id.clone(),
             scope: frames.last().map(|(scope, _)| scope.clone()),
             query: query.clone(),
             expanded_ancestors: expanded_ancestors.clone(),

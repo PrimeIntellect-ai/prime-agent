@@ -81,6 +81,7 @@ fn kitty_child_mode() {
                 theme_resolution: None,
                 version: options.version.clone(),
                 anchor_session_id: anchor,
+                origin_active_session_id: None,
                 scope: None,
                 query: None,
                 expanded_ancestors: Vec::new(),

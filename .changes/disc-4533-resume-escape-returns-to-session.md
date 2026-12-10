@@ -1,0 +1,1 @@
+- Escape now closes `/resume` and returns to the chat that opened it instead of exiting Prime Agent; a picker with no originating chat (the startup `--resume` view) still exits to the shell, and Ctrl+D keeps exiting from anywhere.

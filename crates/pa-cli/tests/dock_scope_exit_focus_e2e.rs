@@ -215,6 +215,7 @@ async fn run_scoped_view(
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: Some(scope),
         query: None,
         expanded_ancestors: Vec::new(),

@@ -696,7 +696,7 @@ impl AgentsViewMode {
             } else if self.scope_active {
                 self.open_scope_root(false);
             } else {
-                self.running = false;
+                self.open_origin_session();
             }
             return;
         }
