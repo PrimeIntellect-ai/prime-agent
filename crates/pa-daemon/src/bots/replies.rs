@@ -42,6 +42,10 @@ const SYNC_RETRY: Duration = Duration::from_secs(10);
 const SETTLE_POLL: Duration = Duration::from_secs(2);
 /// The transcript rows one sync reads from the end of the bot session.
 const TAIL_ROWS: u64 = 400;
+const MAX_RUN_ROWS: usize = 10_000;
+const MAX_BACKREAD_PAGES: usize = 25;
+const MAX_BACKREAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BACKREAD_WALL: Duration = Duration::from_secs(30);
 
 /// One settled run after the last delivered row: the id of its last row
 /// (the next run starts after it), the text of its last assistant row with
@@ -96,9 +100,15 @@ pub(crate) fn settled_answer(
     let answer = run
         .iter()
         .rev()
-        .filter(|row| row["message"]["role"] == "assistant")
-        .map(|row| crate::types::message_text(&row["message"]))
-        .find(|answer| !answer.trim().is_empty())
+        .map(|row| &row["message"])
+        .find(|message| message["role"] == "assistant")
+        .map(|message| {
+            if message["stopReason"] == "error" {
+                crate::types::failed_call_answer(message["errorMessage"].as_str())
+            } else {
+                crate::types::message_text(message)
+            }
+        })
         .unwrap_or_default();
     Ok(Some(SettledAnswer {
         row_id: row_id.to_string(),
@@ -252,6 +262,122 @@ enum Delivery {
     OutboxLine(u64, u64),
 }
 
+fn approx_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(approx_value_bytes).sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, val)| key.len().saturating_add(approx_value_bytes(val)))
+            .sum(),
+    }
+}
+
+async fn transcript_rows<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    start: i64,
+    limit: u64,
+) -> Result<Vec<Value>> {
+    let mut page = guest
+        .command(&DaemonCommand::GetSessionMessages {
+            id: None,
+            active_session_id: session.to_string(),
+            start,
+            limit,
+            roles: ["user", "assistant", "custom"].map(str::to_string).to_vec(),
+            session_file: None,
+            rest: Map::default(),
+        })
+        .await?;
+    Ok(page
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default())
+}
+
+async fn read_back_to<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    rows: &mut Vec<Value>,
+    last_delivered: Option<&str>,
+) -> Result<()> {
+    read_back_to_bounded(
+        guest,
+        session,
+        rows,
+        last_delivered,
+        MAX_BACKREAD_BYTES,
+        MAX_BACKREAD_WALL,
+    )
+    .await
+}
+
+pub(super) async fn read_back_to_bounded<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    rows: &mut Vec<Value>,
+    last_delivered: Option<&str>,
+    max_bytes: usize,
+    wall_budget: Duration,
+) -> Result<()> {
+    let holds_last = |rows: &[Value]| {
+        last_delivered.is_some_and(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
+    };
+    let deadline = tokio::time::Instant::now() + wall_budget;
+    let mut total_bytes: usize = rows.iter().map(approx_value_bytes).sum();
+    let mut pages = 0_usize;
+    while rows.len() < MAX_RUN_ROWS
+        && pages < MAX_BACKREAD_PAGES
+        && total_bytes < max_bytes
+        && !holds_last(rows)
+    {
+        let first = rows
+            .first()
+            .and_then(|row| row["index"].as_u64())
+            .unwrap_or(0);
+        if first == 0 {
+            break;
+        }
+        let start = first.saturating_sub(TAIL_ROWS);
+        let expected = first - start;
+        let Ok(page_res) = tokio::time::timeout_at(
+            deadline,
+            transcript_rows(guest, session, i64::try_from(start)?, expected),
+        )
+        .await
+        else {
+            break;
+        };
+        let mut older = page_res?;
+        if older.is_empty() {
+            break;
+        }
+        let room = MAX_RUN_ROWS.saturating_sub(rows.len());
+        let cap = usize::try_from(expected).unwrap_or(room).min(room);
+        older.truncate(cap);
+        let older_first = older
+            .first()
+            .and_then(|row| row["index"].as_u64())
+            .unwrap_or(first);
+        if older_first >= first {
+            break;
+        }
+        let page_bytes: usize = older.iter().map(approx_value_bytes).sum();
+        if total_bytes.saturating_add(page_bytes) > max_bytes {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(page_bytes);
+        older.append(rows);
+        *rows = older;
+        pages += 1;
+    }
+    Ok(())
+}
+
 /// The most outbox pages one sync reads.
 pub(crate) const MAX_OUTBOX_PAGES: usize = 4;
 /// The most outbox bytes one sync delivers; the rest arrives on the next
@@ -269,16 +395,20 @@ pub(crate) const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 /// settled (the error of an expired owner login). Returns the number of
 /// settled runs with an answer (0 or 1) and whether outbox lines remain
 /// past the read caps, so the caller syncs again before pausing.
-pub(crate) async fn sync_deliveries<G, D, F>(
+pub(crate) async fn sync_deliveries<G, P, PF, T, D, F>(
     guest: &mut G,
     ledger: &BotLedger,
     session: &str,
     no_answer: impl FnOnce() -> Option<String> + Send,
+    mut prepare: P,
     mut deliver: D,
 ) -> Result<(usize, bool)>
 where
     G: GuestCommands,
-    D: FnMut(String) -> F + Send,
+    P: FnMut() -> PF + Send,
+    PF: std::future::Future<Output = Result<T>> + Send,
+    T: Send,
+    D: FnMut(&T, String) -> F + Send,
     F: std::future::Future<Output = Result<()>> + Send,
 {
     let marks = ledger.delivery_marks()?;
@@ -288,27 +418,17 @@ where
     // Follow the bot session until it settles, like a local child's watcher.
     // A page read while a new run started is read again once that run
     // settles, so a mid-run step is never taken for an answer.
-    let page = loop {
+    let mut rows = loop {
         if guest_turn_busy(guest, session).await? {
             tokio::time::sleep(SETTLE_POLL).await;
             continue;
         }
-        let page = guest
-            .command(&DaemonCommand::GetSessionMessages {
-                id: None,
-                active_session_id: session.to_string(),
-                start: -i64::try_from(TAIL_ROWS)?,
-                limit: TAIL_ROWS,
-                roles: ["user", "assistant", "custom"].map(str::to_string).to_vec(),
-                session_file: None,
-                rest: Map::default(),
-            })
-            .await?;
+        let rows = transcript_rows(guest, session, -i64::try_from(TAIL_ROWS)?, TAIL_ROWS).await?;
         if !guest_turn_busy(guest, session).await? {
-            break page;
+            break rows;
         }
     };
-    let rows = page["messages"].as_array().cloned().unwrap_or_default();
+    read_back_to(guest, session, &mut rows, last_turn.as_deref()).await?;
     // The guest answers one page of outbox lines per read, so a backlog
     // never outgrows one link frame. One sync reads at most
     // [`MAX_OUTBOX_PAGES`] pages and [`MAX_OUTBOX_BYTES`] bytes, and
@@ -393,7 +513,9 @@ where
         }
         Ok(None) => {}
         Err(newest) => {
-            eprintln!("pa-daemon: bots: the last delivered answer left the transcript window; skipping it");
+            eprintln!(
+                "pa-daemon: bots: the last delivered answer is not in the last {MAX_RUN_ROWS}                  transcript rows; skipping this run's answer"
+            );
             ledger.mark_turn(&newest, DeliveryState::Uncertain)?;
         }
     }
@@ -412,6 +534,9 @@ where
             mark(DeliveryState::Replied)?;
             continue;
         };
+        // Resolve the owner target before moving any delivery mark: a failed
+        // owner wake sends nothing, so the answer stays ready for the next sync.
+        let target = prepare().await?;
         match &delivery {
             Delivery::OutboxLine(seq, at_ms) => ledger.begin_remote_parent(*seq, *at_ms)?,
             Delivery::Turn(_) => mark(DeliveryState::Sending)?,
@@ -419,7 +544,7 @@ where
         // A part that fails leaves the turn `uncertain`: no part is resent.
         let mut outcome = Ok(());
         for part in parts {
-            outcome = deliver(part).await;
+            outcome = deliver(&target, part).await;
             if outcome.is_err() {
                 break;
             }
@@ -518,6 +643,13 @@ async fn wait_grace(bot_id: &str, grace: Duration) -> bool {
 /// parent still runs and prune the checkpoint its parent still points at.
 fn boot_follows(manager: &BotManager, record: &BotRecord) -> bool {
     record.status == BotStatus::Running && manager.manages(record)
+}
+
+pub(super) fn has_active_child(manager: &super::manager::BotManager, bot_id: &str) -> bool {
+    manager.list().iter().any(|child| {
+        child.parent_bot_id.as_deref() == Some(bot_id)
+            && matches!(child.status, BotStatus::Running | BotStatus::Creating)
+    })
 }
 
 impl Supervisor {
@@ -732,7 +864,11 @@ impl Supervisor {
             &ledger,
             &record.guest_session_id,
             || manager.login_expired(record),
-            |text| async move { self.deliver_to_owner(record, &text).await },
+            || async move { self.resolve_owner(record).await },
+            |target, text| {
+                let target = target.clone();
+                async move { self.deliver_to_resolved(record, &target, &text).await }
+            },
         )
         .await?;
         if settled > 0 {
@@ -807,18 +943,35 @@ impl Supervisor {
         manager.merge_children(&record.bot_id, &rows).await
     }
 
-    /// Route one bot message into the owner session, waking it by its
-    /// durable id when no worker holds it.
-    async fn deliver_to_owner(self: &Arc<Self>, record: &BotRecord, text: &str) -> Result<()> {
+    async fn resolve_owner(
+        self: &Arc<Self>,
+        record: &BotRecord,
+    ) -> Result<Arc<crate::registry::ResidentWorker>> {
         let owner = record.owner_session_id.as_str();
-        let target = match self.registry.resolve(owner).await {
-            Ok(resident) => resident,
+        match self.registry.resolve(owner).await {
+            Ok(resident) => Ok(resident),
             Err(error) => match self.wake_saved_target(&error, owner, None, None).await {
-                WakeOutcome::Woken(resident) => resident,
+                WakeOutcome::Woken(resident) => Ok(resident),
                 WakeOutcome::Unknown => bail!("the owner session {owner} no longer exists"),
                 WakeOutcome::Failed(error) => bail!(error),
             },
-        };
+        }
+    }
+
+    /// Route one bot message into the owner session, waking it by its
+    /// durable id when no worker holds it.
+    async fn deliver_to_owner(self: &Arc<Self>, record: &BotRecord, text: &str) -> Result<()> {
+        let target = self.resolve_owner(record).await?;
+        self.deliver_to_resolved(record, &target, text).await
+    }
+
+    async fn deliver_to_resolved(
+        self: &Arc<Self>,
+        record: &BotRecord,
+        target: &Arc<crate::registry::ResidentWorker>,
+        text: &str,
+    ) -> Result<()> {
+        let owner = record.owner_session_id.as_str();
         let delivery = DaemonWorkerCommand::WorkerDeliverMessage {
             id: None,
             target_active_session_id: target.worker_id.clone(),
@@ -836,7 +989,7 @@ impl Supervisor {
         };
         let response = self
             .route_command_typed(
-                &target,
+                target,
                 "worker_deliver_message",
                 serde_json::to_value(&delivery)?,
                 WORKER_REQUEST_TIMEOUT_MS,
@@ -867,7 +1020,7 @@ impl Supervisor {
         if !running || sent {
             return Ok(false);
         }
-        if manager.attached(bot_id) {
+        if manager.attached(bot_id) || has_active_child(&manager, bot_id) {
             return Ok(true);
         }
         manager.pause(bot_id).await?;
@@ -892,7 +1045,10 @@ impl Supervisor {
         if record.status != BotStatus::Running {
             return Ok(false);
         }
-        if manager.attached(bot_id) {
+        if manager.attached(bot_id) || has_active_child(&manager, bot_id) {
+            if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
+                follow.held = true;
+            }
             return Ok(true);
         }
         // A failed catch-up does not keep an idle bot running: what it did
@@ -909,6 +1065,12 @@ impl Supervisor {
                 eprintln!("pa-daemon: bots: {bot_id}: catch-up before the pause failed: {error:#}");
             }
         }
+        if has_active_child(&manager, bot_id) {
+            if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
+                follow.held = true;
+            }
+            return Ok(true);
+        }
         let mut client = GuestClient::connect(&manager, &record).await?;
         let quiet = || {
             !follows()
@@ -917,6 +1079,7 @@ impl Supervisor {
                 .get(bot_id)
                 .is_some_and(|follow| follow.again)
                 && !manager.attached(bot_id)
+                && !has_active_child(&manager, bot_id)
         };
         let verdict = pause_verdict(&mut client, &record.guest_session_id, quiet).await?;
         if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {

@@ -71,7 +71,25 @@ impl GuestCommands for FakeGuest {
         command: &DaemonCommand,
     ) -> impl std::future::Future<Output = Result<Value>> + Send {
         std::future::ready(Ok(match command {
-            DaemonCommand::GetSessionMessages { .. } => json!({ "messages": self.rows }),
+            DaemonCommand::GetSessionMessages { start, limit, .. } => {
+                let total = self.rows.len();
+                let start = if *start < 0 {
+                    total.saturating_sub(usize::try_from(start.unsigned_abs()).unwrap())
+                } else {
+                    usize::try_from(*start).unwrap().min(total)
+                };
+                let messages: Vec<Value> = self.rows[start..]
+                    .iter()
+                    .take(usize::try_from(*limit).unwrap())
+                    .enumerate()
+                    .map(|(offset, row)| {
+                        let mut row = row.clone();
+                        row["index"] = json!(start + offset);
+                        row
+                    })
+                    .collect();
+                json!({ "messages": messages, "total": total })
+            }
             DaemonCommand::ReadRemoteParent { after_seq, .. } => {
                 self.outbox_reads += 1;
                 assert!(self.outbox_reads < 50, "the owner keeps reading the outbox");
@@ -108,7 +126,8 @@ async fn sync_with_backlog(
         &ledger,
         "guest-session",
         || None,
-        |text| {
+        || async { Ok(()) },
+        |(), text| {
             let delivered = Arc::clone(&delivered);
             async move {
                 delivered.lock().unwrap().push(text);
@@ -490,4 +509,138 @@ async fn the_boot_follower_waits_the_full_pause_grace() {
     // The follow task never polls (the test never awaits after arming
     // it), so the map row is the only state left: take it back out.
     assert!(follows().lock().unwrap().remove(bot_id.as_str()).is_some());
+}
+
+#[tokio::test]
+async fn a_run_longer_than_one_page_delivers_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "first answer");
+    assert_eq!(sync(dir.path(), &mut guest).await, ["first answer"]);
+    for step in 0..600 {
+        guest.turn(&format!("s{step}"), "a step");
+    }
+    guest.turn("a2", "long run answer");
+    assert_eq!(sync(dir.path(), &mut guest).await, ["long run answer"]);
+}
+
+#[tokio::test]
+async fn a_failed_owner_resolve_keeps_the_answer_for_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = BotLedger::new(dir.path(), "bot-resolve");
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "must survive failed wake");
+
+    let err = sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || async { Err::<(), _>(anyhow::anyhow!("owner wake failed")) },
+        |(), _text| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("owner wake failed"));
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || async { Ok(()) },
+        |(), text| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                delivered.lock().unwrap().push(text);
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec!["must survive failed wake".to_string()]
+    );
+}
+
+#[test]
+fn settled_answer_reports_a_failed_final_call_instead_of_an_older_step() {
+    let rows = vec![
+        json!({
+            "id": "r1",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "older step" }] }
+        }),
+        json!({
+            "id": "r2",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "rate limit exceeded",
+                "content": []
+            }
+        }),
+    ];
+    let answer = super::settled_answer(&rows, None).unwrap().unwrap();
+    assert_eq!(answer.row_id, "r2");
+    assert_eq!(answer.answer, "Error: rate limit exceeded");
+}
+
+#[tokio::test]
+async fn read_back_to_stops_at_the_aggregate_byte_cap() {
+    let mut guest = FakeGuest::default();
+    let big = "x".repeat(4_096);
+    for step in 0..10 {
+        guest.turn(&format!("b{step}"), &big);
+    }
+    let mut rows = vec![json!({
+        "id": "b9",
+        "index": 9,
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": big }] }
+    })];
+    super::read_back_to_bounded(
+        &mut guest,
+        "guest-session",
+        &mut rows,
+        Some("never-found"),
+        6_000,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "oversized back-read page must not be retained"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_back_to_stops_when_the_wall_clock_budget_expires() {
+    struct SlowGuest;
+    impl GuestCommands for SlowGuest {
+        async fn command(&mut self, _command: &DaemonCommand) -> Result<Value> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(json!({ "messages": [] }))
+        }
+    }
+    let mut guest = SlowGuest;
+    let mut rows = vec![json!({
+        "id": "r500",
+        "index": 500,
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }
+    })];
+    super::read_back_to_bounded(
+        &mut guest,
+        "guest-session",
+        &mut rows,
+        Some("never-found"),
+        1024 * 1024,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
 }
