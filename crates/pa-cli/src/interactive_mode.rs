@@ -282,8 +282,9 @@ async fn run_agents_view_flow(
                 }
                 return Ok(());
             }
-            origin_active_session_id =
-                (!outcome.active_session_id.is_empty()).then(|| outcome.active_session_id.clone());
+            if !outcome.active_session_id.is_empty() {
+                origin_active_session_id = Some(outcome.active_session_id.clone());
+            }
             if let Some(scope) = outcome.agents_view_scope {
                 // Push a frame with the session as the return chat and clear the
                 // query — a filter typed to find the session would hide the subtree.

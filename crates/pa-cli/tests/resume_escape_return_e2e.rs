@@ -1,11 +1,6 @@
-#![allow(
-    clippy::large_futures,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+// large_futures: interactive headless runs hold stack futures by design.
+// too_many_lines: E2E transcript setup stays inline for readability.
+#![allow(clippy::large_futures, clippy::too_many_lines)]
 #![cfg(unix)]
 
 #[path = "../../pa-daemon/tests/support/daemon_socket.rs"]

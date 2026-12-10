@@ -687,8 +687,6 @@ impl AgentsViewMode {
             }
             return;
         }
-        // `app.input.clear` (default escape): clear the search; scoped, reopen the last-opened
-        // session (the scope root in this flow) without touching the scope frame; otherwise exit.
         if self.keybindings.matches(key, "app.input.clear") {
             if !self.query.is_empty() {
                 self.query.clear();
