@@ -132,14 +132,6 @@ fn participates_in_session_order(command: &DaemonCommand) -> bool {
         DaemonCommand::CancelPromptAdmission { .. }
             | DaemonCommand::ListSavedSessions { .. }
             | DaemonCommand::GetDirectWorkerTransport { .. }
-            | DaemonCommand::RenameSavedSession { .. }
-            | DaemonCommand::DeleteSavedSession { .. }
-            | DaemonCommand::CronList { .. }
-            | DaemonCommand::HeartbeatsList { .. }
-            | DaemonCommand::CronCancel { .. }
-            | DaemonCommand::HeartbeatManage { .. }
-            | DaemonCommand::CronAdd { .. }
-            | DaemonCommand::HeartbeatSet { .. }
             | DaemonCommand::CompleteOwnedSession { .. }
             | DaemonCommand::PromoteOwnedSession { .. }
             | DaemonCommand::RetryWorker { .. }
@@ -1438,6 +1430,7 @@ impl Supervisor {
                     attached,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1484,6 +1477,7 @@ impl Supervisor {
                     attached,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1491,8 +1485,15 @@ impl Supervisor {
                 // `cron_add`: the routed add plus the ownership promotion the command may
                 // ask for.
                 let client_id = request_client_id.to_string();
-                self.handle_cron_add_catalog(command, &client_id, attached, &command_id, &type_name)
-                    .await
+                self.handle_cron_add_catalog(
+                    command,
+                    &client_id,
+                    attached,
+                    &command_id,
+                    &type_name,
+                    enqueue_done,
+                )
+                .await
             }
             DaemonCommand::HeartbeatSet { .. } => {
                 // `heartbeat_set`: the same forward-and-promote path as `cron_add`.
@@ -1503,6 +1504,7 @@ impl Supervisor {
                     attached,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -2923,6 +2925,21 @@ mod tests {
             "type": "abort",
             "activeSessionId": "sess-1",
         }))));
+        for worker_routed in [
+            json!({ "type": "cron_add", "activeSessionId": "sess-1", "prompt": "hi", "schedule": "every 5m" }),
+            json!({ "type": "heartbeat_set", "activeSessionId": "sess-1", "prompt": "hi", "schedule": "every 5m" }),
+            json!({ "type": "heartbeat_manage", "activeSessionId": "sess-1", "jobId": "j1", "action": "pause" }),
+            json!({ "type": "rename_saved_session", "activeSessionId": "sess-1", "sessionPath": "/tmp/s.jsonl", "name": "n" }),
+            json!({ "type": "delete_saved_session", "activeSessionId": "sess-1", "sessionPath": "/tmp/s.jsonl" }),
+            json!({ "type": "cron_list", "activeSessionId": "sess-1" }),
+            json!({ "type": "heartbeats_list", "activeSessionId": "sess-1" }),
+            json!({ "type": "cron_cancel", "activeSessionId": "sess-1", "jobId": "j1" }),
+        ] {
+            assert!(
+                participates_in_session_order(&parse(worker_routed.clone())),
+                "session-scoped worker route must stay ordered: {worker_routed}"
+            );
+        }
     }
 
     #[cfg(unix)]

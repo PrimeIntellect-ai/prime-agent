@@ -446,6 +446,7 @@ impl Supervisor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn route_client_command(
         self: &Arc<Self>,
         command: &DaemonCommand,
