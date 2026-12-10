@@ -688,14 +688,31 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         "every session kind has completion notifications: the await-before-turn-end rule is stale"
     );
     assert!(
-        !USAGE_LAYER.contains("Sleeping and waiting inside a cell are allowed"),
-        "the usage layer must never grant a blanket sleep permission (T-0361)"
+        USAGE_LAYER.contains(
+            "deliberate waits (such as `await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open"
+        ),
+        "the usage layer must allow deliberate waits (T-0361)"
     );
     assert!(
         USAGE_LAYER.contains(
-            "never call `time.sleep(...)` or `asyncio.sleep(...)` to poll background work"
+            "Do not use `time.sleep(...)` or `asyncio.sleep(...)` to poll background jobs or subagents"
         ),
-        "the usage layer must ban sleep polling (T-0361)"
+        "the usage layer must disallow sleep polling of background work (T-0361)"
+    );
+    let tool_desc = pa_core::ipython_tool_description();
+    assert!(
+        tool_desc.contains(
+            "deliberate waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open"
+        ),
+        "ipython_tool_description must allow deliberate waits (T-0361)"
+    );
+    assert!(
+        tool_desc.contains("prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`"),
+        "ipython_tool_description must prefer asyncio.sleep over blocking time.sleep (T-0361)"
+    );
+    assert!(
+        tool_desc.contains("do not use sleep loops to poll background work"),
+        "ipython_tool_description must disallow sleep-polling loops (T-0361)"
     );
     let skills = sorted_bundled_skills();
     let resources = LoadedResources::default();
@@ -714,20 +731,16 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         options.cell_wait_budget = true;
         let prompt = system_prompt_breakdown(&options).assembled;
         assert!(
-            !prompt.contains("Waits inside a cell are fine with `await asyncio.sleep(...)`"),
-            "{label}: session role must not grant a blanket sleep permission"
+            prompt.contains(
+                "Long-running cells, awaiting a handle, and deliberate waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open; do not use sleep loops to poll background work."
+            ),
+            "{label}: session role must allow deliberate waits and disallow sleep-polling loops"
         );
         assert!(
             prompt.contains(
-                "Awaiting a handle or a long-running cell simply works and keeps the turn open; never call `time.sleep(...)` or `asyncio.sleep(...)` to poll background work."
+                "Prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run."
             ),
-            "{label}: session role must ban sleep polling"
-        );
-        assert!(
-            prompt.contains(
-                "Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded"
-            ),
-            "{label}: session role must tie kernel blocking only to blocking code"
+            "{label}: session role must explain why await asyncio.sleep is preferred over blocking time.sleep"
         );
     }
 }

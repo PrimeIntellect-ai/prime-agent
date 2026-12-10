@@ -1,1 +1,1 @@
-- Removed the contradictory sleep permission from the session-role wait lines and added an explicit sleep-polling ban to the usage guidance and `python_repl` tool description while keeping long-running cells and awaited handles intact.
+- Aligned sleep guidance across `usage.md`, `session_role_section`, and `ipython_tool_description`: deliberate waits (`await asyncio.sleep(...)` or `time.sleep(...)`) stay allowed with `await asyncio.sleep(...)` preferred over blocking `time.sleep(...)`, while sleep-polling loops over background jobs or subagents are disallowed.
