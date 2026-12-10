@@ -766,10 +766,9 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            if engine.push_to_live_inbox(&inbox, fields, now).is_ok() {
-                                return;
-                            }
+                            let _ = engine.push_to_live_inbox(&inbox, fields, now);
                         }
+                        return;
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.

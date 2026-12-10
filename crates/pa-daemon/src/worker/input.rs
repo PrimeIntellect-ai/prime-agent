@@ -453,17 +453,19 @@ impl Worker {
                 None,
             );
         }
-        if inbox_route.is_some() {
-            if let Some(response) = self.deliver_agent_message_via_inbox(
-                message,
-                sender_name.clone(),
-                &sender,
-                &prompt,
-                from_relationship,
-                lane,
-            ) {
-                return response;
-            }
+        if let Some((engine, inbox)) = inbox_route {
+            return self.deliver_agent_message_via_inbox(
+                &engine,
+                &inbox,
+                InboxAgentDelivery {
+                    message,
+                    sender_name,
+                    sender: &sender,
+                    prompt: &prompt,
+                    from_relationship,
+                    lane,
+                },
+            );
         }
         let (id, queued, snapshot, target) = {
             let (mut core, inputs) = self.summary_inputs();
@@ -478,15 +480,23 @@ impl Worker {
                 // Spill overflow deliveries past the inline pending cap into
                 // the session's pull-mode inbox so large fan-in bursts drain
                 // through `rlm.inbox.read()` instead of failing at 20 pending.
-                if let Some(response) = self.deliver_agent_message_via_inbox(
-                    message,
-                    sender_name,
-                    &sender,
-                    &prompt,
-                    from_relationship,
-                    lane,
-                ) {
-                    return response;
+                if let Some((engine, inbox)) = self.agent_engine.as_ref().and_then(|engine| {
+                    engine
+                        .inbox()
+                        .map(|inbox| (std::sync::Arc::clone(engine), inbox))
+                }) {
+                    return self.deliver_agent_message_via_inbox(
+                        &engine,
+                        &inbox,
+                        InboxAgentDelivery {
+                            message,
+                            sender_name,
+                            sender: &sender,
+                            prompt: &prompt,
+                            from_relationship,
+                            lane,
+                        },
+                    );
                 }
                 return response_failure(None, "worker_deliver_message", &error.to_string(), None);
             }
@@ -564,17 +574,20 @@ impl Worker {
         response_success(None, "worker_deliver_message", Some(receipt))
     }
 
-    fn deliver_agent_message_via_inbox(
+    pub(crate) fn deliver_agent_message_via_inbox(
         &self,
-        message: &str,
-        sender_name: String,
-        sender: &Value,
-        prompt: &str,
-        from_relationship: Option<AgentFamilyRelationship>,
-        lane: Lane,
-    ) -> Option<DaemonResponse> {
-        let engine = self.agent_engine.as_ref()?;
-        let inbox = engine.inbox()?;
+        engine: &std::sync::Arc<crate::agent_engine::AgentSessionEngine>,
+        inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+        delivery: InboxAgentDelivery<'_>,
+    ) -> DaemonResponse {
+        let InboxAgentDelivery {
+            message,
+            sender_name,
+            sender,
+            prompt,
+            from_relationship,
+            lane,
+        } = delivery;
         let (id, target) = {
             let (core, inputs) = self.summary_inputs();
             let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
@@ -607,7 +620,7 @@ impl Worker {
             &self.recovery,
             &self.core,
             &self.work_notify,
-            &inbox,
+            inbox,
             &self.inbox_arrivals,
             notice,
             lane,
@@ -616,22 +629,22 @@ impl Worker {
         ) {
             Ok(queued) => queued,
             Err(error) => {
-                return Some(response_failure(
-                    None,
-                    "worker_deliver_message",
-                    &error,
-                    None,
-                ));
+                return response_failure(None, "worker_deliver_message", &error, None);
             }
         };
         let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
         let receipt = agent_message_receipt(&id, &target, message, lane, queued, sender);
-        Some(response_success(
-            None,
-            "worker_deliver_message",
-            Some(receipt),
-        ))
+        response_success(None, "worker_deliver_message", Some(receipt))
     }
+}
+
+pub(crate) struct InboxAgentDelivery<'a> {
+    pub(crate) message: &'a str,
+    pub(crate) sender_name: String,
+    pub(crate) sender: &'a Value,
+    pub(crate) prompt: &'a str,
+    pub(crate) from_relationship: Option<AgentFamilyRelationship>,
+    pub(crate) lane: Lane,
 }
 
 /// The `worker_deliver_message` receipt for one accepted delivery (the

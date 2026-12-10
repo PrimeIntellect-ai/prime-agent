@@ -3447,3 +3447,82 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn retired_inbox_delivery_fails_without_falling_back_to_direct_lane() {
+    let (worker, inbox, dir) = faux_worker_with_inbox();
+    worker.dispatch("clear_queue", &json!({})).await;
+    let engine = std::sync::Arc::clone(worker.agent_engine.as_ref().expect("faux engine"));
+    // Simulate session replacement retiring the captured inbox before admission.
+    engine.clear_inbox();
+    let sender = json!({ "activeSessionId": "peer-1", "sessionName": "peer-1" });
+    let response = worker.deliver_agent_message_via_inbox(
+        &engine,
+        &inbox,
+        super::input::InboxAgentDelivery {
+            message: "lost-race",
+            sender_name: "peer-1".to_string(),
+            sender: &sender,
+            prompt: "lost-race",
+            from_relationship: None,
+            lane: Lane::Steering,
+        },
+    );
+    assert!(
+        !response.success,
+        "retired inbox must refuse delivery instead of falling back: {response:?}"
+    );
+    assert_eq!(response.error.as_deref(), Some("Target session is closed"));
+    let core = worker.core.lock().unwrap();
+    assert!(
+        core.steering.is_empty(),
+        "must not enqueue direct steering row"
+    );
+    assert!(
+        core.follow_up.is_empty(),
+        "must not enqueue direct follow-up row"
+    );
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orphaned_worker_with_full_inbox_does_not_queue_runnable_turn() {
+    let (worker, inbox, dir) = faux_worker_with_inbox();
+    worker.dispatch("clear_queue", &json!({})).await;
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        inbox
+            .try_push(
+                pa_core::session_engine::inbox::InboxNotice {
+                    class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                    sender: Some("peer".to_string()),
+                    text: format!("fill-{index}"),
+                    meta: json!({}),
+                },
+                index as u64,
+            )
+            .expect("fill within quota");
+    }
+    worker.core.lock().unwrap().supervisor_lost = true;
+    let sink = worker
+        .agent_engine
+        .as_ref()
+        .expect("faux engine")
+        .kernel_notice_sink
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("kernel notice sink");
+    sink(pa_core::session_engine::bash_notices::KernelNotice::bash_completion(4242, "echo hi", 0));
+    let core = worker.core.lock().unwrap();
+    assert!(
+        core.steering.is_empty(),
+        "orphaned worker must not queue a runnable steering turn when inbox quota rejects"
+    );
+    assert!(
+        core.follow_up.is_empty(),
+        "orphaned worker must not queue a follow-up turn when inbox quota rejects"
+    );
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
