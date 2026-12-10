@@ -1,0 +1,1 @@
+- Switched Linux GNU release builds in `continuous.yml` and `release.yml` to SHA-256-pinned `zig 0.13.0` + `cargo-zigbuild v0.24.1` targeting `GLIBC_2.17` with `-C link-arg=-Wl,--build-id=sha1`, bumped the rust-cache key to `-glibc217`, and lowered the GLIBC baseline gates to `GLIBC_2.17`.
