@@ -600,7 +600,7 @@ async fn read_back_to_stops_at_the_aggregate_byte_cap() {
         "index": 9,
         "message": { "role": "assistant", "content": [{ "type": "text", "text": big }] }
     })];
-    super::read_back_to_bounded(
+    let err = super::read_back_to_bounded(
         &mut guest,
         "guest-session",
         &mut rows,
@@ -609,7 +609,8 @@ async fn read_back_to_stops_at_the_aggregate_byte_cap() {
         std::time::Duration::from_secs(5),
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert!(err.to_string().contains("byte cap"), "{err}");
     assert_eq!(
         rows.len(),
         1,
@@ -632,7 +633,7 @@ async fn read_back_to_stops_when_the_wall_clock_budget_expires() {
         "index": 500,
         "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }
     })];
-    super::read_back_to_bounded(
+    let err = super::read_back_to_bounded(
         &mut guest,
         "guest-session",
         &mut rows,
@@ -641,6 +642,71 @@ async fn read_back_to_stops_when_the_wall_clock_budget_expires() {
         std::time::Duration::from_secs(5),
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert!(err.to_string().contains("wall-clock"), "{err}");
     assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn read_back_to_skips_older_pages_without_a_last_delivered_anchor() {
+    let mut guest = FakeGuest::default();
+    for step in 0..10 {
+        guest.turn(&format!("a{step}"), "a step");
+    }
+    let mut rows = vec![json!({
+        "id": "u-a9",
+        "index": 19,
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }
+    })];
+    super::read_back_to_bounded(
+        &mut guest,
+        "guest-session",
+        &mut rows,
+        None,
+        1024 * 1024,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "no anchor means no older page is read: the tail page is the window"
+    );
+}
+
+#[test]
+fn settled_answer_falls_back_past_an_empty_non_error_final_assistant_row() {
+    let rows = vec![
+        json!({
+            "id": "r1",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "earlier answer" }] }
+        }),
+        json!({
+            "id": "r2",
+            "message": { "role": "assistant", "content": [] }
+        }),
+    ];
+    let answer = super::settled_answer(&rows, None).unwrap().unwrap();
+    assert_eq!(answer.row_id, "r2");
+    assert_eq!(answer.answer, "earlier answer");
+
+    let rows = vec![
+        json!({
+            "id": "r1",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "earlier answer" }] }
+        }),
+        json!({
+            "id": "r2",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "overloaded",
+                "content": []
+            }
+        }),
+    ];
+    let answer = super::settled_answer(&rows, None).unwrap().unwrap();
+    assert_eq!(answer.row_id, "r2");
+    assert_eq!(answer.answer, "Error: overloaded");
 }
