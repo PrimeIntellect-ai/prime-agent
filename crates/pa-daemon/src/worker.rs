@@ -335,6 +335,7 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,

@@ -21,6 +21,7 @@ pub(super) enum LedgerRecord {
         factory: Option<super::RlmFactoryTag>,
         decision_child: bool,
         refine_child: bool,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
     },
     Rename {
         child_id: String,
@@ -113,6 +114,12 @@ pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<Ledge
                 .and_then(|factory| serde_json::from_value(factory.clone()).ok());
             let decision_child = record.get("decisionChild") == Some(&json!(true));
             let refine_child = record.get("refineChild") == Some(&json!(true));
+            // The optional delegation effort: an unknown value reads as
+            // unset, so the edge itself survives (the factory-tag posture).
+            let subagent_effort = record
+                .get("subagentEffort")
+                .and_then(Value::as_str)
+                .and_then(pa_types::ai::subagent_effort_from_str);
             Ok(Some(LedgerRecord::Spawn {
                 child_id,
                 parent,
@@ -122,6 +129,7 @@ pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<Ledge
                 factory,
                 decision_child,
                 refine_child,
+                subagent_effort,
             }))
         }
         "rename" => {

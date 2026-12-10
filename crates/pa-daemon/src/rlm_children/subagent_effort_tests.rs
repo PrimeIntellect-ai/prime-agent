@@ -13,9 +13,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 /// A fake supervisor that echoes every `create` command it receives.
-async fn recording_supervisor(socket: std::path::PathBuf, seen_tx: mpsc::UnboundedSender<Value>) {
+/// The restricted dir guard moves into the accept task, keeping the
+/// socket's directory alive (and 0700) for the connection's lifetime.
+async fn recording_supervisor(
+    dir: tempfile::TempDir,
+    socket: std::path::PathBuf,
+    seen_tx: mpsc::UnboundedSender<Value>,
+) {
     let listener = bind_transport(&socket).await.unwrap();
     tokio::spawn(async move {
+        let _dir = dir;
         loop {
             let Ok(stream) = listener.accept().await else {
                 return;
@@ -82,11 +89,10 @@ async fn sessions_recording_creates(
     seen_tx: mpsc::UnboundedSender<Value>,
     subagent_effort: Option<SubagentEffort>,
 ) -> SupervisorChildSessions {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-effort-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
-    recording_supervisor(socket.clone(), seen_tx).await;
+    // A restricted dir: the transport refuses world-writable socket dirs.
+    let dir = crate::test_support::restricted_temp_dir();
+    let socket = dir.path().join("supervisor.sock");
+    recording_supervisor(dir, socket.clone(), seen_tx).await;
     let link = Arc::new(crate::supervisor_link::SupervisorLink::new(socket));
     let sessions = SupervisorChildSessions::new(
         link,
@@ -161,4 +167,26 @@ async fn an_explicit_spawn_override_wins_over_the_step_down() {
 async fn a_parent_without_the_effort_sends_no_key() {
     let config = spawned_create_config(None, None).await;
     assert!(config.get("subagentEffort").is_none());
+}
+
+/// A refinement child never inherits the effort: its engine refuses every
+/// spawn, so the inherited layer's fan-out instructions would only
+/// mislead it (`refine_children.rs` spawns with no override, so the
+/// inheritance alone would pin `medium` under a `high` parent).
+#[tokio::test]
+async fn a_refine_child_never_inherits_the_effort() {
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let sessions = sessions_recording_creates(seen_tx, Some(SubagentEffort::High)).await;
+    let mut request = spawn_request("refine-child", None);
+    request.kind = RlmSpawnKind::Refine;
+    sessions.spawn(request).await.expect("spawn admission");
+    let config = seen_rx
+        .recv()
+        .await
+        .expect("the create must reach the recording supervisor")["config"]
+        .clone();
+    assert!(
+        config.get("subagentEffort").is_none(),
+        "the refine child carries no effort layer: {config}"
+    );
 }

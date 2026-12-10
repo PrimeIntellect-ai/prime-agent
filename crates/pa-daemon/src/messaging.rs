@@ -357,6 +357,33 @@ impl Supervisor {
         }
     }
 
+    /// The ledger-child wake's create config: the child's durable identity
+    /// replays — the decision-child flag, the delegation effort the spawn
+    /// recorded on the edge (a dropped key would revive the child at the
+    /// settings default instead of its configured layer), and the parent
+    /// edge a revived decision child's replies route by.
+    fn ledger_child_wake_config(
+        edge: &crate::rlm_ledger::RlmLedgerEdge,
+        cwd: &str,
+        depth: u32,
+        parent_file: &str,
+    ) -> Value {
+        let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
+        if edge.decision_child {
+            config["decisionChild"] = json!(true);
+        }
+        if let Some(effort) = edge.subagent_effort {
+            config["subagentEffort"] = json!(effort.wire_name());
+        }
+        if !parent_file.is_empty() {
+            // The spawn's config carries the parent path into the durable
+            // create command's rest (the replay-key list reads it there);
+            // the wake keeps that shape so a respawn replays it too.
+            config["parentSessionPath"] = json!(parent_file);
+        }
+        config
+    }
+
     /// Spawn one worker over a ledger child's session file, with the same
     /// concurrent-wake protections as the saved-session wake.
     ///
@@ -375,7 +402,6 @@ impl Supervisor {
         let session_file = edge.child.as_str();
         let parent_file = edge.parent.as_str();
         let child_id = edge.child_id.as_str();
-        let decision_child = edge.decision_child;
         let (cwd, depth) =
             crate::session_store::read_session_info(std::path::Path::new(session_file))
                 .map_or_else(
@@ -390,16 +416,7 @@ impl Supervisor {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
-        if decision_child {
-            config["decisionChild"] = json!(true);
-        }
-        if !parent_file.is_empty() {
-            // The spawn's config carries the parent path into the durable
-            // create command's rest (the replay-key list reads it there);
-            // the wake keeps that shape so a respawn replays it too.
-            config["parentSessionPath"] = json!(parent_file);
-        }
+        let config = Self::ledger_child_wake_config(edge, &cwd, depth, parent_file);
         let mut runtime_metadata = json!({ "kind": "subagent", "rlmChildId": child_id });
         if !parent_session_id.is_empty() {
             runtime_metadata["parentSessionId"] = json!(parent_session_id);
@@ -536,6 +553,42 @@ mod tests {
     use pa_types::daemon::{
         DaemonWorkerDescriptor, DaemonWorkerLifecycle, DurableDaemonCreateCommand,
     };
+
+    /// The ledger-child wake replays the spawn's delegation effort from the
+    /// edge: a revived child keeps its prompt layer instead of falling
+    /// back to the settings default (the pre-fix exposure).
+    #[test]
+    fn the_ledger_child_wake_config_replays_the_effort() {
+        let edge = |effort| crate::rlm_ledger::RlmLedgerEdge {
+            child_id: "sub-1".to_string(),
+            parent: "/agent/sessions/parent.jsonl".to_string(),
+            child: "/agent/sessions/child.jsonl".to_string(),
+            depth: 1,
+            name: "child".to_string(),
+            deleted: None,
+            deleted_usage: None,
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+            subagent_effort: effort,
+        };
+        let config = Supervisor::ledger_child_wake_config(
+            &edge(Some(pa_types::ai::SubagentEffort::Low)),
+            "/c",
+            1,
+            "/agent/sessions/parent.jsonl",
+        );
+        assert_eq!(config["subagentEffort"], json!("low"));
+        assert_eq!(
+            config["parentSessionPath"],
+            json!("/agent/sessions/parent.jsonl")
+        );
+        // An edge without the recorded effort (a pre-field record) sends no
+        // key: the revived child resolves the current settings default.
+        let config = Supervisor::ledger_child_wake_config(&edge(None), "/c", 1, "");
+        assert!(config.get("subagentEffort").is_none());
+        assert!(config.get("parentSessionPath").is_none());
+    }
 
     #[test]
     fn sender_endpoint_carries_the_durable_parent_edge() {
@@ -708,6 +761,7 @@ mod tests {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         };
         for selector in ["kid", "sub-kid1", "sess-kid"] {
             assert!(ledger_edge_matches(&edge, selector), "{selector}");

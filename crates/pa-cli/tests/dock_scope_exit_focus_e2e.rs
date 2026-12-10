@@ -275,6 +275,7 @@ async fn scope_exit_keeps_the_subagents_item(exit_key: &'static str) {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .expect("append spawn edge");
 

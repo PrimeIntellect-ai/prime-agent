@@ -238,11 +238,17 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
                 let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
                 // The child's effort: the spawn override, else the parent's
-                // resolved effort stepped down one rung.
-                let subagent_effort = pa_types::ai::inherited_subagent_effort(
-                    request.subagent_effort,
-                    identity.subagent_effort,
-                );
+                // resolved effort stepped down one rung. Subagent spawns
+                // only — a refine child never spawns (its engine refuses),
+                // so the layer's fan-out instructions would only mislead it.
+                let subagent_effort = (request.kind == RlmSpawnKind::Subagent)
+                    .then(|| {
+                        pa_types::ai::inherited_subagent_effort(
+                            request.subagent_effort,
+                            identity.subagent_effort,
+                        )
+                    })
+                    .flatten();
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
                 // Every spawned child — a decision child included —
                 // presents the subagent runtime identity; the decision

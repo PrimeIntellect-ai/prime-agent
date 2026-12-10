@@ -578,6 +578,10 @@ impl Worker {
                 "top-level".to_string()
             };
             core.rlm_child_id = rlm_child_id;
+            // The explicit effort rides the core so the summary keeps it
+            // for the saved-session wake (absent stays absent: the wake
+            // lets the current settings default resolve).
+            core.subagent_effort = subagent_effort;
             core.parent_active_session_id = parent_active_session_id;
             core.parent_session_id = parent_session_id;
             core.child_script.clone_from(&child_script);

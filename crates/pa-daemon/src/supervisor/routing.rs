@@ -28,6 +28,35 @@ pub(crate) const WORKER_READ_TIMED_OUT: &str = "Session worker timed out";
 /// TS daemon-worker-client.ts:98 reports this when the worker socket closes.
 pub(crate) const WORKER_SOCKET_CLOSED: &str = "Daemon worker socket closed";
 
+/// The saved-session wake's create config: the session's durable identity
+/// replays — the decision-child flag, the delegation effort the roster row
+/// carries (a dropped key would revive the child at the settings default
+/// instead of its configured layer), and the parent edge a child's replies
+/// route by (children only).
+fn saved_session_wake_config(
+    cwd: &str,
+    depth: u64,
+    decision_child: bool,
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    is_child: bool,
+    parent_session_path: &str,
+) -> Value {
+    let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
+    if decision_child {
+        config["decisionChild"] = json!(true);
+    }
+    if let Some(effort) = subagent_effort {
+        config["subagentEffort"] = json!(effort.wire_name());
+    }
+    if is_child && !parent_session_path.is_empty() {
+        // The spawn's config carries the parent path into the durable
+        // create command's rest; the wake keeps that shape so a respawn
+        // replays it too.
+        config["parentSessionPath"] = json!(parent_session_path);
+    }
+    config
+}
+
 /// Resolve a pending request whose frame provably never reached the worker with the
 /// retryable not-connected failure, never an ambiguous timeout.
 pub(super) async fn fail_unsent_request(resident: &Arc<ResidentWorker>, request_id: &str) {
@@ -1064,10 +1093,26 @@ impl Supervisor {
         // the parent path restores the parent edge a revived decision
         // child's replies route by, and the decision flag must replay or the
         // revived decision child boots the agent engine.
-        let (depth, child_id, parent_session_id, parent_session_path, is_child, decision_child) = {
+        let (
+            depth,
+            child_id,
+            parent_session_id,
+            parent_session_path,
+            is_child,
+            decision_child,
+            subagent_effort,
+        ) = {
             let roster = self.roster.lock().unwrap();
             roster.by_active_session_id(selector).map_or(
-                (0, String::new(), String::new(), String::new(), false, false),
+                (
+                    0,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    None,
+                ),
                 |row| {
                     let parent_session_path = row
                         .summary
@@ -1096,6 +1141,10 @@ impl Supervisor {
                             .and_then(Value::as_str)
                             .is_some_and(|kind| kind == "subagent"),
                         row.summary.get("decisionChild").and_then(Value::as_bool) == Some(true),
+                        row.summary
+                            .get("subagentEffort")
+                            .and_then(Value::as_str)
+                            .and_then(pa_types::ai::subagent_effort_from_str),
                     )
                 },
             )
@@ -1104,21 +1153,19 @@ impl Supervisor {
             .map_or_else(|| "/".to_string(), |info| info.cwd);
         // The identity rides `config.rlmDepth` + `runtime_metadata.rlmChildId` —
         // the keys launch_worker copies into the DURABLE create command's rest.
-        let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
-        if decision_child {
-            config["decisionChild"] = json!(true);
-        }
+        let config = saved_session_wake_config(
+            &cwd,
+            depth,
+            decision_child,
+            subagent_effort,
+            is_child,
+            &parent_session_path,
+        );
         let mut runtime_metadata = json!({ "rlmChildId": child_id });
         if is_child {
             runtime_metadata["kind"] = json!("subagent");
             if !parent_session_id.is_empty() {
                 runtime_metadata["parentSessionId"] = json!(parent_session_id);
-            }
-            if !parent_session_path.is_empty() {
-                // The spawn's config carries the parent path into the
-                // durable create command's rest; the wake keeps that shape
-                // so a respawn replays it too.
-                config["parentSessionPath"] = json!(parent_session_path);
             }
         }
         let create = DaemonCommand::Create {
@@ -1344,4 +1391,38 @@ pub(crate) fn spliced_client_line(command_id: &str, worker_payload: &[u8]) -> Ve
     }
     line.push(b'\n');
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The saved-session wake replays the row's delegation effort: a
+    /// revived child keeps its prompt layer instead of falling back to
+    /// the settings default (the pre-fix exposure).
+    #[test]
+    fn the_saved_session_wake_config_replays_the_effort() {
+        let config = saved_session_wake_config(
+            "/c",
+            1,
+            false,
+            Some(pa_types::ai::SubagentEffort::Low),
+            true,
+            "/agent/sessions/parent.jsonl",
+        );
+        assert_eq!(config["subagentEffort"], json!("low"));
+        assert_eq!(
+            config["parentSessionPath"],
+            json!("/agent/sessions/parent.jsonl")
+        );
+        // A row without the effort (a session that never pinned one) sends
+        // no key: the revived child resolves the current settings default.
+        let config = saved_session_wake_config("/c", 0, false, None, false, "");
+        assert!(config.get("subagentEffort").is_none());
+        assert!(config.get("parentSessionPath").is_none());
+        // The parent edge stays child-gated.
+        let config =
+            saved_session_wake_config("/c", 0, false, None, false, "/agent/sessions/parent.jsonl");
+        assert!(config.get("parentSessionPath").is_none());
+    }
 }
