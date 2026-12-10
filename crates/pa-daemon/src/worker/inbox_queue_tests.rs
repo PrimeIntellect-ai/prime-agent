@@ -1731,8 +1731,8 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     assert!(!covers_cell_done, "no cell completion is covered");
     assert_eq!(
         worker.outstanding_background_jobs(),
-        0,
-        "a bash-only inbox arrival is the bash lane's own count, not a cell delivery"
+        1,
+        "a bash-only inbox arrival counts as one pending bash completion delivery"
     );
     // The full-row lane: one queued `[cell-done]` row counts.
     let mut core = worker.core.lock().unwrap();
@@ -1766,8 +1766,8 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     drop(core);
     assert_eq!(
         worker.outstanding_background_jobs(),
-        1,
-        "the full cell-done row counts as one pending delivery"
+        2,
+        "the full cell-done row adds one pending delivery alongside the bash-only inbox arrival"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
