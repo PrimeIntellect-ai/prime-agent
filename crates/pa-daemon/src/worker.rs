@@ -35,12 +35,12 @@ pub(crate) use queue::{
     consume_shown_inbox_items_locked, continues_session_work,
     deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
     inbox_wake_delivers_agent_message, parse_custom_message, parse_prompt_images, queue_lanes,
-    queued_bash_completion_deliveries, queued_cell_completion_deliveries,
-    refresh_inbox_wake_rows_locked, restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell,
-    steering_cuts_run, withdraw_bash_completion_notice, withdraw_drained_inbox_notice,
-    QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR,
-    INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY,
-    QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
+    queued_completion_delivery_rows, refresh_inbox_wake_rows_locked, restore_queue_snapshot,
+    restored_turn_policy, row_wakes_a_cell, steering_cuts_run, withdraw_bash_completion_notice,
+    withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle,
+    ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY,
+    PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED,
+    SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 // The turn-stop rule's unit test reads the kernel-notice marker directly.
 #[cfg(test)]

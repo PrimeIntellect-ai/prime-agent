@@ -1,10 +1,9 @@
 //! Session lifecycle on the worker: shutdown, replacement handoff,
 //! resume, compaction triggers, and the wait-for-settled arms.
 use super::{
-    json, queue_lanes, queued_bash_completion_deliveries, queued_cell_completion_deliveries,
-    response_failure, response_success, session_snapshot, AgentSessionEngine, DaemonResponse,
-    QueueCheckpoint, QueuePriority, QueuedItem, SessionCore, SessionFile, TurnPolicy, Value,
-    Worker, SIDE_QUESTION_SETTLE_TIMEOUT,
+    json, queue_lanes, queued_completion_delivery_rows, response_failure, response_success,
+    session_snapshot, AgentSessionEngine, DaemonResponse, QueueCheckpoint, QueuePriority,
+    QueuedItem, SessionCore, SessionFile, TurnPolicy, Value, Worker, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 
 /// How long the shutdown waits for the connections' fan-outs to flush.
@@ -1026,9 +1025,10 @@ pub(super) fn active_lifecycle(runtime_kind: &str, messageless: bool, busy: bool
 /// The completion notices still queued for delivery: `[bash-done]` rows,
 /// pending cell deliveries (a full `[cell-done]` row or the coalesced inbox
 /// arrival that covers one), and the coalesced inbox arrival rows that
-/// cover a bash completion.
+/// cover a bash completion — a coalesced row covering both a cell and a
+/// bash completion is one pending delivery, so it counts once.
 fn queued_completion_deliveries(core: &SessionCore) -> usize {
-    queued_bash_completion_deliveries(core) + queued_cell_completion_deliveries(core)
+    queued_completion_delivery_rows(core)
 }
 
 #[cfg(test)]
@@ -1502,6 +1502,39 @@ mod tests {
             !worker.headless_background_hold(),
             "an arrival row without a bash completion must not hold the barrier"
         );
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
+    }
+
+    /// A coalesced inbox arrival that covers both a cell and a bash
+    /// completion is one pending delivery row: the outstanding-background
+    /// counts must not double it (the headless hold and the status keys
+    /// read the union of rows, one count per row).
+    #[tokio::test]
+    async fn a_coalesced_row_covering_cell_and_bash_counts_once() {
+        let worker = hold_predicate_worker("coalesced-once");
+        let covering = queued_row(pa_core::session_engine::inbox::create_inbox_notice_row(
+            "[inbox 12:00 UTC] 2 new messages (cell-done, bash-done)",
+            pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+            2,
+            true,
+            true,
+            true,
+            false,
+            1_730_000_000_000,
+        ));
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.push_back(covering);
+        }
+        let core = worker.core.lock().unwrap();
+        assert_eq!(
+            queued_completion_deliveries(&core),
+            1,
+            "one coalesced row covering both a cell and a bash completion is one delivery"
+        );
+        assert_eq!(worker.outstanding_background_jobs_locked(&core), 1);
+        drop(core);
         let mut core = worker.core.lock().unwrap();
         core.steering.clear();
     }

@@ -1509,21 +1509,6 @@ pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     true
 }
 
-/// The `[bash-done]` notices still queued for delivery across the
-/// steering and follow-up lanes: completed bash work the bash lane will
-/// still wake the session for.
-pub(crate) fn queued_bash_completion_notices(core: &SessionCore) -> usize {
-    core.steering
-        .iter()
-        .chain(core.follow_up.iter())
-        .filter(|item| {
-            item.custom_message
-                .as_ref()
-                .is_some_and(is_bash_completion_row)
-        })
-        .count()
-}
-
 /// Whether one queued row is a cell completion still pending delivery:
 /// a full `[cell-done]` row, or the coalesced inbox arrival row whose
 /// covered batch contains a cell completion (the stored
@@ -1563,38 +1548,24 @@ fn is_inbox_bash_delivery_row(row: &Value) -> bool {
             .unwrap_or(true)
 }
 
-/// The bash completions still queued for delivery across the steering and
-/// follow-up lanes: the full `[bash-done]` rows plus the coalesced inbox
-/// arrival rows that cover one. The headless hold reads it, so an awaited
-/// command's completion reports as outstanding work until its row
-/// actually delivers — inbox-routed or not.
-pub(crate) fn queued_bash_completion_deliveries(core: &SessionCore) -> usize {
-    queued_bash_completion_notices(core)
-        + core
-            .steering
-            .iter()
-            .chain(core.follow_up.iter())
-            .filter(|item| {
-                item.custom_message
-                    .as_ref()
-                    .is_some_and(is_inbox_bash_delivery_row)
-            })
-            .count()
-}
-
-/// The cell completions still queued for delivery across the steering and
-/// follow-up lanes: one count per pending row, never per historical
-/// unread inbox entry. The quiescence observation reads it, so a
-/// backgrounded cell's terminal notice reports as outstanding work until
+/// The completion delivery rows still queued across the steering and
+/// follow-up lanes: full `[bash-done]` notices, full `[cell-done]` rows,
+/// and the coalesced inbox arrival rows covering either — one count per
+/// pending row, never per historical unread inbox entry. A coalesced row
+/// covering both a cell and a bash completion is a single pending
+/// delivery, so it counts once. The headless hold and the
+/// outstanding-background counts read it, so awaited work reports until
 /// its row actually delivers.
-pub(crate) fn queued_cell_completion_deliveries(core: &SessionCore) -> usize {
+pub(crate) fn queued_completion_delivery_rows(core: &SessionCore) -> usize {
     core.steering
         .iter()
         .chain(core.follow_up.iter())
         .filter(|item| {
-            item.custom_message
-                .as_ref()
-                .is_some_and(is_cell_delivery_row)
+            item.custom_message.as_ref().is_some_and(|row| {
+                is_bash_completion_row(row)
+                    || is_cell_delivery_row(row)
+                    || is_inbox_bash_delivery_row(row)
+            })
         })
         .count()
 }

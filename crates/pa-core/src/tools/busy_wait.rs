@@ -529,10 +529,13 @@ fn split_top_level_commas(argument: &str) -> Vec<String> {
 }
 
 /// One `print` argument value that reads nothing: a short string literal
-/// (optionally f-prefixed, no unescaped matching quote inside) or a bare
-/// numeric literal.
+/// (an f-string is rejected wholesale: its replacement fields are runtime
+/// expressions that read state) or a bare numeric literal.
 fn is_literal_value(value: &str) -> bool {
-    let body = value.strip_prefix('f').unwrap_or(value);
+    if value.starts_with('f') || value.starts_with('F') {
+        return false;
+    }
+    let body = value;
     if let Some(quote) = body.chars().next() {
         if (quote == '\'' || quote == '"') && body.ends_with(quote) && body.len() >= 2 {
             let inner = &body[1..body.len() - 1];
@@ -743,7 +746,8 @@ mod tests {
         assert!(is_polling_cell("print('idle-a')\nprint('idle-b')", true));
         assert!(is_polling_cell("pass\npass", true));
         assert!(is_polling_cell("print('a'); print(42)", true));
-        assert!(is_polling_cell("print(f'idle-{x}')", true));
+        // An f-string print is a runtime expression, never a no-op.
+        assert!(!is_polling_cell("print(f'idle-{x}')", true));
         assert!(!is_polling_cell("print(len(a))\nprint(len(b))", true));
     }
 
@@ -812,6 +816,19 @@ mod tests {
         assert!(is_polling_cell("print('a,b')", true));
         // An escaped quote inside the literal keeps it a literal.
         assert!(is_polling_cell("print('it\\'s idle')", true));
+    }
+
+    #[test]
+    fn fstring_print_arguments_are_runtime_expressions() {
+        // A replacement field reads state, so an f-string print is work
+        // even when the rest of the literal is constant: repeated state
+        // inspections must not advance the spin detector.
+        assert!(!is_polling_cell("print(f'{results.summary}')", true));
+        assert!(!is_polling_cell("print(F'{results.summary}')", true));
+        // A constant-output f-string is also treated as work (the
+        // conservative direction: only unprefixed literals are no-ops).
+        assert!(!is_polling_cell("print(f'idle-a')", true));
+        assert!(is_polling_cell("print('idle-a')", true));
     }
 
     #[test]
