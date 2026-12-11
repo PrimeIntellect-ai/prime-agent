@@ -35,6 +35,14 @@ pub const API_ANTHROPIC_MESSAGES: &str = "anthropic-messages";
 const CLAUDE_CODE_VERSION: &str = "2.1.281";
 const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+pub(crate) const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// Behavior for replayed `thinking` blocks whose preceding conversation prefix changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThinkingBlockBinding {
+    Default,
+    DropOnPrefixMismatch,
+}
 
 const CLAUDE_CODE_TOOLS: [&str; 17] = [
     "Read",
@@ -158,8 +166,20 @@ pub struct ResolvedAnthropicCompat {
 }
 
 /// Whether `model` is a Claude model, whichever provider routes it.
-fn is_claude_model(model: &Model) -> bool {
-    model.provider == "anthropic" || model.id.to_ascii_lowercase().contains("claude")
+pub(crate) fn is_claude_model(model: &Model) -> bool {
+    let id = model.id.to_ascii_lowercase();
+    model.provider == "anthropic"
+        || id.contains("claude")
+        || id.contains("fable-5")
+        || id.contains("mythos-5")
+        || id.contains("mythos-preview")
+}
+
+/// Whether `model` is known to support (and enforce prefix binding requiring)
+/// `thinking.block_binding.prefix_mismatch_behavior` and `thinking-binding-controls-2026-08-01`.
+pub(crate) fn supports_thinking_block_binding_controls(model: &Model) -> bool {
+    let id = model.id.to_ascii_lowercase();
+    is_claude_model(model) && (id.contains("fable-5.2") || id.contains("fable-5-2"))
 }
 
 pub fn get_anthropic_compat(model: &Model) -> ResolvedAnthropicCompat {
@@ -350,6 +370,7 @@ pub(crate) fn build_request_headers(
     api_key: &str,
     interleaved_thinking: bool,
     use_fine_grained_tool_streaming_beta: bool,
+    block_binding: ThinkingBlockBinding,
     options_headers: Option<&std::collections::HashMap<String, String>>,
     session_id: Option<&str>,
 ) -> (Vec<(String, String)>, bool) {
@@ -361,6 +382,9 @@ pub(crate) fn build_request_headers(
     }
     if needs_interleaved_beta {
         beta_features.push(INTERLEAVED_THINKING_BETA);
+    }
+    if block_binding == ThinkingBlockBinding::DropOnPrefixMismatch {
+        beta_features.push(THINKING_BINDING_CONTROLS_BETA);
     }
     let beta_header = if beta_features.is_empty() {
         None
@@ -638,8 +662,15 @@ mod subscription_identity_tests {
 
     #[test]
     fn oauth_requests_claim_the_claude_code_identity() {
-        let (headers, is_oauth) =
-            build_request_headers(&test_model(), "sk-ant-oat-test", false, false, None, None);
+        let (headers, is_oauth) = build_request_headers(
+            &test_model(),
+            "sk-ant-oat-test",
+            false,
+            false,
+            super::ThinkingBlockBinding::Default,
+            None,
+            None,
+        );
         assert!(is_oauth);
         let header = |name: &str| {
             headers
