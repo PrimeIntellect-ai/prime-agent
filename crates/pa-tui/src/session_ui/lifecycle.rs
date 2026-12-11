@@ -65,6 +65,7 @@ impl SessionUi {
             session_name: None,
             cwd: options.cwd.clone(),
             session_cwd: options.cwd.clone(),
+            resume_changed: false,
             session_dir: options.session_dir.clone(),
             script_path: options.script_path.clone(),
             model_selection: options.model_selection.clone(),
@@ -452,7 +453,8 @@ impl SessionUi {
         self.session_name.clone_from(&reconstructed.session_name);
         self.service_tier.clone_from(&reconstructed.service_tier);
         self.pending_model_fallback_message = reconstructed.model_fallback_message;
-        self.sync_session_identity_from_state(attach.snapshot.get("state"));
+        self.sync_resume_target(state);
+        self.resume_changed = true;
         // The subagent summary follows the fresh session's family; the focus
         // returns to the editor.
         self.roster.clear();
@@ -801,42 +803,21 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    pub(super) fn sync_session_identity_from_state(&mut self, state: Option<&Value>) {
-        if let Some(id) = state
-            .and_then(|state| state.get("sessionId"))
+    pub(super) fn sync_resume_target(&mut self, state: Option<&Value>) {
+        let file = state
+            .and_then(|s| s.get("sessionFile"))
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            self.session_id = id.to_string();
+            .filter(|s| !s.is_empty());
+        let cwd = state
+            .and_then(|s| s.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or(self.cwd.as_path(), std::path::Path::new);
+        if file != self.session_file.as_deref() || cwd != self.session_cwd {
+            self.session_file = file.map(str::to_owned);
+            self.session_cwd = cwd.to_owned();
+            self.resume_changed = true;
         }
-        self.session_file = state
-            .and_then(|state| state.get("sessionFile"))
-            .and_then(Value::as_str)
-            .filter(|file| !file.is_empty())
-            .map(str::to_string);
-        self.session_cwd = state
-            .and_then(|state| state.get("cwd"))
-            .and_then(Value::as_str)
-            .filter(|cwd| !cwd.is_empty())
-            .map_or_else(|| self.cwd.clone(), std::path::PathBuf::from);
-    }
-
-    /// Refresh durable session identity after an in-worker session replacement.
-    pub(super) async fn refresh_session_identity(&mut self) {
-        let Ok(state) = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetConnectionState {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
-            )
-            .await
-        else {
-            return;
-        };
-        self.sync_session_identity_from_state(Some(&state));
     }
 
     /// Refresh context usage from `get_session_stats`: tokens, context window,
@@ -1521,6 +1502,34 @@ mod backfill_tests {
         })
         .await
         .expect("mock session open completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn resume_follows_replacements_in_the_attached_worker_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("resume.sock");
+        let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+        assert!(session.resume_changed);
+        assert!(session.session_file.is_none());
+        session.resume_changed = false;
+        let update = |id, file| {
+            json!({"agentId":id, "summary":{
+                "activeSessionId": id, "cwd": "/work", "sessionFile":file
+            }})
+        };
+        session.apply_roster_update(vec![update("other", "/other.jsonl")], vec![], false);
+        assert!(!session.resume_changed);
+        let id = session.active_session_id.clone();
+        for file in ["/original.jsonl", "/fork.jsonl"] {
+            let row = update(&id, file);
+            session.apply_roster_update(vec![row.clone()], vec![], false);
+            assert!(std::mem::take(&mut session.resume_changed));
+            assert_eq!(session.session_file.as_deref(), Some(file));
+            assert_eq!(session.session_cwd, std::path::Path::new("/work"));
+            session.apply_roster_update(vec![row], vec![], false);
+            assert!(!session.resume_changed);
+        }
+        server.abort();
     }
 
     /// Every successful attach clears an expired re-attach window's failure: the flag is

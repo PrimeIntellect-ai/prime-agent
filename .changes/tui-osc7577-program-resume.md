@@ -1,1 +1,1 @@
-- Added OSC 7577 Program Resume Protocol support in `pa-tui` when `OSC7577_TOKEN` is set so supporting terminals can automatically restore Prime Agent sessions across terminal restarts and reboots.
+- Let Rex restore the active saved chat or agents view after a terminal restart. Quitting Prime Agent intentionally clears the restore command.

@@ -261,8 +261,10 @@ impl SessionUi {
         if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
             return Ok(());
         }
+        // The replacement's roster delta supplies its new saved file.
+        self.session_file = None;
+        self.resume_changed = true;
         self.rebuild_transcript(view).await;
-        self.refresh_session_identity().await;
         let selected_text = data.get("selectedText").and_then(Value::as_str);
         match selected_text {
             Some(text) => view.editor.set_text(text),

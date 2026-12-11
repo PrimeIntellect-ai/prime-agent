@@ -510,7 +510,7 @@ async fn run_interactive_surface(
                                 {
                                     exit_guard.arm_for_exit();
                                     if renderer.is_terminal() {
-                                        crate::program_resume::clear();
+                                        crate::program_resume::Target::Clear.report();
                                     }
                                     renderer.finish(&mut view, false);
                                     return Ok(InteractiveOutcome {
@@ -799,7 +799,7 @@ async fn run_interactive_surface(
             exit_guard.arm_for_exit();
             session.detach_for_exit().await;
             if renderer.is_terminal() {
-                crate::program_resume::clear();
+                crate::program_resume::Target::Clear.report();
             }
             // The user quit at the onboarding screen: still hand the terminal back.
             renderer.finish(&mut view, false);
@@ -1953,12 +1953,9 @@ async fn run_interactive_surface(
     // Agents-back and `/resume` hand the pane to the agents view; the alternate screen stays in
     // place for it (TS `stop({ preserveAltScreen: true })`).
     let preserve_alt_screen = session.open_agents_view;
-    let intentional_exit = matches!(
-        session.exit_reason(),
-        "ctrl_d" | "ctrl_c_twice" | "session_request"
-    );
+    let intentional_exit = matches!(exit_reason, "ctrl_d" | "ctrl_c_twice" | "session_request");
     if renderer.is_terminal() && !handing_off && intentional_exit {
-        crate::program_resume::clear();
+        crate::program_resume::Target::Clear.report();
     }
     let outcome = InteractiveOutcome {
         active_session_id: session.active_session_id.clone(),

@@ -864,7 +864,7 @@ async fn run_agents_view_surface(
     // saved-catalog fetch applies as an input when it lands instead of holding the frame.
     renderer.draw(&mut mode);
     if matches!(renderer, Renderer::Terminal { .. }) {
-        crate::program_resume::report_agents_view(&mode.options.cwd);
+        crate::program_resume::Target::Agents(&mode.options.cwd).report();
     }
     // The saved catalog feeds the Inactive section (cwd + sessionDir scope); the scan runs while
     // the view is already interactive, so a large catalog never delays the first frame. The re-arm
@@ -932,8 +932,8 @@ async fn run_agents_view_surface(
     // arming (the condition scans only post-arming frames).
     let mut wait_render_deadline: Option<tokio::time::Instant> = None;
     let mut wait_render_baseline: usize = 0;
-    let mut daemon_closed = false;
 
+    let mut daemon_closed = false;
     while mode.running {
         let mut redraw = false;
         // `WaitRender` holds the queued plan batch until a post-arming frame contains the needle;
@@ -1206,166 +1206,165 @@ async fn run_agents_view_surface(
             let content_search_at = mode.content_search.deadline();
             let status_at = mode.status_expiry(std::time::Instant::now());
             tokio::select! {
-                maybe_event = events.recv() => {
-                    match maybe_event {
-                        Some(DaemonClientEvent::RosterUpdate { changed, removed, resync }) => {
-                            mode.apply_roster_update(changed, removed, resync);
-                            redraw = true;
-                        }
-                        // The scan streams its rows: one rebuild per batch window, so
-                        // the Inactive section appears progressively instead of after
-                        // the whole scan.
-                        Some(DaemonClientEvent::SessionListItem { session, request_id }) => {
-                            if catalog_request.as_deref() == Some(request_id.as_str()) {
-                                mode.buffer_saved_stream_item(session);
-                                if saved_flush.is_none() {
-                                    saved_flush = Some(
-                                        tokio::time::Instant::now()
-                                            + Duration::from_millis(
-                                                SAVED_CATALOG_RECONCILE_INTERVAL_MS,
-                                            ),
-                                    );
+                    maybe_event = events.recv() => {
+                        match maybe_event {
+                            Some(DaemonClientEvent::RosterUpdate { changed, removed, resync }) => {
+                                mode.apply_roster_update(changed, removed, resync);
+                                redraw = true;
+                            }
+                            // The scan streams its rows: one rebuild per batch window, so
+                            // the Inactive section appears progressively instead of after
+                            // the whole scan.
+                            Some(DaemonClientEvent::SessionListItem { session, request_id }) => {
+                                if catalog_request.as_deref() == Some(request_id.as_str()) {
+                                    mode.buffer_saved_stream_item(session);
+                                    if saved_flush.is_none() {
+                                        saved_flush = Some(
+                                            tokio::time::Instant::now()
+                                                + Duration::from_millis(
+                                                    SAVED_CATALOG_RECONCILE_INTERVAL_MS,
+                                                ),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        // TS `heartbeats_changed` → `refreshHeartbeats`:
-                        // the daemon-global broadcast re-reads the
-                        // catalog; the landed answer redraws, not this.
-                        Some(DaemonClientEvent::HeartbeatsChanged) => {
-                            heartbeat_generation += 1;
-                            heartbeats::spawn_heartbeat_catalog_fetch(
-                                &client,
-                                ui_tx.clone(),
-                                heartbeat_generation,
-                            );
-                        }
-                        Some(_) => {}
-                        None => {
-                            mode.set_status_tone(
-                                "the daemon connection closed",
-                                StatusTone::Error,
-                            );
-                            daemon_closed = true;
-                            mode.running = false;
-                            redraw = true;
+                            // TS `heartbeats_changed` → `refreshHeartbeats`:
+                            // the daemon-global broadcast re-reads the
+                            // catalog; the landed answer redraws, not this.
+                            Some(DaemonClientEvent::HeartbeatsChanged) => {
+                                heartbeat_generation += 1;
+                                heartbeats::spawn_heartbeat_catalog_fetch(
+                                    &client,
+                                    ui_tx.clone(),
+                                    heartbeat_generation,
+                                );
+                            }
+                            Some(_) => {}
+                            None => {
+                                mode.set_status_tone("the daemon connection closed",
+                                    StatusTone::Error
+            );
+                                daemon_closed = true;
+                                mode.running = false;
+                                redraw = true;
+                            }
                         }
                     }
-                }
-                maybe_input = ui_rx.recv() => {
-                    if let Some(input) = maybe_input {
-                        pending.push(input);
+                    maybe_input = ui_rx.recv() => {
+                        if let Some(input) = maybe_input {
+                            pending.push(input);
+                            continue;
+                        }
+                    }
+                    maybe_theme = async {
+                        match theme_resolution.as_mut() {
+                            Some(receiver) => receiver.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match maybe_theme {
+                            Some(loaded) => {
+                                // The background resolve landed: swap the
+                                // painted `prime` placeholder for the resolved
+                                // theme (or keep the fallback and surface its
+                                // warning).
+                                mode.theme = loaded.theme;
+                                if mode.status.is_none() {
+                                    if let Some(warning) = loaded.warning {
+                                        mode.set_status_tone(&warning, StatusTone::Warning);
+                                    }
+                                }
+                                redraw = true;
+                            }
+                            None => theme_resolution = None,
+                        }
+                    }
+                    result = async {
+                        match activity_fetch.as_mut() {
+                            Some(fetch) => fetch.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        activity_fetch = None;
+                        if let Ok(reads) = result {
+                            pending.push(UiInput::SessionActivityLoaded(reads));
+                        } else {
+                            activity_fetch_at = Some(
+                                tokio::time::Instant::now() + crate::interactive::ACTIVITY_POLL_INTERVAL,
+                            );
+                        }
                         continue;
                     }
-                }
-                maybe_theme = async {
-                    match theme_resolution.as_mut() {
-                        Some(receiver) => receiver.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match maybe_theme {
-                        Some(loaded) => {
-                            // The background resolve landed: swap the
-                            // painted `prime` placeholder for the resolved
-                            // theme (or keep the fallback and surface its
-                            // warning).
-                            mode.theme = loaded.theme;
-                            if mode.status.is_none() {
-                                if let Some(warning) = loaded.warning {
-                                    mode.set_status_tone(&warning, StatusTone::Warning);
-                                }
-                            }
+                    // Only a running row needs a periodic frame. The timer
+                    // stays tied to the last pulse across unrelated inputs.
+                    () = tokio::time::sleep_until(last_pulse + Duration::from_millis(PULSE_INTERVAL_MS)),
+                        if mode.rows.iter().any(|row| row.section == Section::Running) => {}
+                    // The streamed-catalog batch window: the buffered rows flush as one rebuild; a
+                    // closed window pends forever.
+                    () = async {
+                        match flush_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if mode.flush_saved_stream() {
                             redraw = true;
                         }
-                        None => theme_resolution = None,
+                        saved_flush = None;
                     }
+                    () = async {
+                        match shells_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        shells_fetch_at = None;
+                        persistent_shells::spawn_list_fetch(&client, ui_tx.clone());
+                    }
+                    () = async {
+                        match activity_fetch_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        activity_fetch_at = None;
+                        activity_fetch = Some(session_activity::spawn_session_activity_fetch(
+                            &client,
+                            mode.live_session_ids(),
+                        ));
+                    }
+                    // The debounced message-text scan: the paused query goes to the daemon.
+                    () = async {
+                        match content_search_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(query) = mode.content_search.take_due() {
+                            content_search::spawn_fetch(&client, ui_tx.clone(), session_dir.clone(), query);
+                        }
+                    }
+                    // The incident-notice poll's wake-up: the drain below the select
+                    // does the refresh, so the arm only ends the wait.
+                    () = tokio::time::sleep_until(incident_poll_at) => {}
+                    // The render barrier's deadline: an armed hold whose needle never lands
+                    // still pops here, so a quiet daemon cannot wedge the loop.
+                    () = async {
+                        match wait_render_deadline {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                    // The status line's expiry wake: the line clears at its deadline
+                    // even on a quiet view, and the expiry check below repaints it
+                    // away.
+                    () = async {
+                        match status_at.map(tokio::time::Instant::from_std) {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                 }
-                result = async {
-                    match activity_fetch.as_mut() {
-                        Some(fetch) => fetch.await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    activity_fetch = None;
-                    if let Ok(reads) = result {
-                        pending.push(UiInput::SessionActivityLoaded(reads));
-                    } else {
-                        activity_fetch_at = Some(
-                            tokio::time::Instant::now() + crate::interactive::ACTIVITY_POLL_INTERVAL,
-                        );
-                    }
-                    continue;
-                }
-                // Only a running row needs a periodic frame. The timer
-                // stays tied to the last pulse across unrelated inputs.
-                () = tokio::time::sleep_until(last_pulse + Duration::from_millis(PULSE_INTERVAL_MS)),
-                    if mode.rows.iter().any(|row| row.section == Section::Running) => {}
-                // The streamed-catalog batch window: the buffered rows flush as one rebuild; a
-                // closed window pends forever.
-                () = async {
-                    match flush_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if mode.flush_saved_stream() {
-                        redraw = true;
-                    }
-                    saved_flush = None;
-                }
-                () = async {
-                    match shells_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    shells_fetch_at = None;
-                    persistent_shells::spawn_list_fetch(&client, ui_tx.clone());
-                }
-                () = async {
-                    match activity_fetch_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    activity_fetch_at = None;
-                    activity_fetch = Some(session_activity::spawn_session_activity_fetch(
-                        &client,
-                        mode.live_session_ids(),
-                    ));
-                }
-                // The debounced message-text scan: the paused query goes to the daemon.
-                () = async {
-                    match content_search_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if let Some(query) = mode.content_search.take_due() {
-                        content_search::spawn_fetch(&client, ui_tx.clone(), session_dir.clone(), query);
-                    }
-                }
-                // The incident-notice poll's wake-up: the drain below the select
-                // does the refresh, so the arm only ends the wait.
-                () = tokio::time::sleep_until(incident_poll_at) => {}
-                // The render barrier's deadline: an armed hold whose needle never lands
-                // still pops here, so a quiet daemon cannot wedge the loop.
-                () = async {
-                    match wait_render_deadline {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
-                // The status line's expiry wake: the line clears at its deadline
-                // even on a quiet view, and the expiry check below repaints it
-                // away.
-                () = async {
-                    match status_at.map(tokio::time::Instant::from_std) {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
-            }
         }
         // The status line's timer: an expired line clears here after every arm, so
         // a status that aged out mid-batch never survives the redraw that follows.
@@ -1378,10 +1377,9 @@ async fn run_agents_view_surface(
                 + Duration::from_millis(crate::incident_notices::INCIDENT_NOTICE_POLL_INTERVAL_MS);
             redraw |= mode.refresh_incident_notices();
         }
-        // OSC 7501 program status and OSC 7577 program resume: the picker waits on the user's choice.
+        // OSC 7501 program status: the picker waits on the user's choice.
         if matches!(renderer, Renderer::Terminal { .. }) {
             crate::program_status::report(crate::program_status::Status::Idle);
-            crate::program_resume::report_agents_view(&mode.options.cwd);
         }
         // A failed saved-catalog fetch re-arms on the next query change or deferred shell open
         // (a key, a paste, or a click): one honest retry behind a terminal failure.
@@ -1426,7 +1424,7 @@ async fn run_agents_view_surface(
     let handing_off = mode.opened.is_some();
     let terminal_exit = matches!(renderer, Renderer::Terminal { .. }) && !handing_off;
     if terminal_exit && !daemon_closed {
-        crate::program_resume::clear();
+        crate::program_resume::Target::Clear.report();
     }
     // A selection hands the pane to the chat it opened (TS `result.type !== "exit"`);
     // exiting releases the alternate screen.
