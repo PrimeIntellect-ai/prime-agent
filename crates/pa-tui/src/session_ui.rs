@@ -885,13 +885,16 @@ mod program_status_tests {
             Some(Status::Blocked(BlockedKind::Question))
         );
 
-        v.overlay = Some(Overlay::Onboarding(
+        for screen in [
+            crate::onboarding::OnboardingScreen::welcome(),
             crate::onboarding::OnboardingScreen::new(),
-        ));
-        assert_eq!(
-            overlay_program_status(&v),
-            Some(Status::Blocked(BlockedKind::Question))
-        );
+        ] {
+            v.overlay = Some(Overlay::Onboarding(screen));
+            assert_eq!(
+                overlay_program_status(&v),
+                Some(Status::Blocked(BlockedKind::Question))
+            );
+        }
     }
 }
 

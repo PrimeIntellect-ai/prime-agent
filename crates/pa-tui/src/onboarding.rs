@@ -164,6 +164,9 @@ impl OnboardingScreen {
 
     pub(crate) fn blocked_kind(&self) -> Option<crate::program_status::BlockedKind> {
         use crate::program_status::BlockedKind;
+        if !self.flow_started {
+            return Some(BlockedKind::Question);
+        }
         match self.panel.as_ref()? {
             OnboardingPanel::Auth { panel, .. } => panel.needs_input().then_some(BlockedKind::Auth),
             OnboardingPanel::Question(_)
