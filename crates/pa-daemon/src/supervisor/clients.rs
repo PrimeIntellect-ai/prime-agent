@@ -114,6 +114,64 @@ fn strip_leading_ascii_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
+struct WatchBarrierRelease(tokio::sync::watch::Sender<bool>);
+
+impl Drop for WatchBarrierRelease {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+/// Commands whose `active_session_id` targets a worker-routed session operation
+/// and therefore participate in per-client same-session wire ordering.
+/// Supervisor-only catalog/lookup/lifecycle commands and `cancel_prompt_admission`
+/// bypass the chain so a slow scan or lookup never delays a same-session `abort`.
+fn participates_in_session_order(command: &DaemonCommand) -> bool {
+    !matches!(
+        command,
+        DaemonCommand::CancelPromptAdmission { .. }
+            | DaemonCommand::ListSavedSessions { .. }
+            | DaemonCommand::GetDirectWorkerTransport { .. }
+            | DaemonCommand::CompleteOwnedSession { .. }
+            | DaemonCommand::PromoteOwnedSession { .. }
+            | DaemonCommand::RetryWorker { .. }
+            | DaemonCommand::WorkerRegister { .. }
+    ) && !matches!(
+        command,
+        DaemonCommand::FactoryActivity { action, .. } if action == "overview"
+    )
+}
+
+fn prune_completed_session_orders(
+    session_order: &mut std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>>,
+) {
+    session_order.retain(|_, rx| {
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        )
+    });
+}
+
+fn parse_error_outbound(line: &str, error: &EnvelopeParseError) -> Outbound {
+    let id = salvage_id(line);
+    let salvaged_type = salvage_command_type(line);
+    let type_name = if matches!(
+        error,
+        EnvelopeParseError::UnknownCommand(_) | EnvelopeParseError::Invalid(_)
+    ) {
+        salvaged_type.as_deref().unwrap_or("parse")
+    } else {
+        "parse"
+    };
+    Outbound::Line(response_line(&response_failure(
+        id.as_deref(),
+        type_name,
+        &error.to_string(),
+        None,
+    )))
+}
+
 async fn write_line<W: AsyncWriteExt + Unpin>(writer: &mut W, value: &Value) -> Result<usize> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
@@ -273,8 +331,11 @@ impl Supervisor {
         let dispatch_slots = Arc::new(tokio::sync::Semaphore::new(
             crate::backpressure::CLIENT_DISPATCH_CONCURRENCY,
         ));
-        // The loop yields the connection's result; a write failure parks the
-        // error and falls through the shared exit tail below.
+        let mut session_order: std::collections::HashMap<
+            String,
+            tokio::sync::oneshot::Receiver<()>,
+        > = std::collections::HashMap::new();
+        let mut global_barrier: Option<tokio::sync::watch::Receiver<bool>> = None;
         let served: Result<()> = 'serve: loop {
             tokio::select! {
                 biased;
@@ -362,41 +423,113 @@ impl Supervisor {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    // The arm's guard proved a slot free (this loop is the only slot
-                    // acquirer), so the non-blocking take always succeeds.
+                    prune_completed_session_orders(&mut session_order);
+                    if global_barrier.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        global_barrier = None;
+                    }
                     let dispatch_slot = Arc::clone(&dispatch_slots)
                         .try_acquire_owned()
                         .expect("the read arm's guard held a dispatch slot");
+                    let parsed = match parse_supervisor_command_line(&trimmed) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            let failure = parse_error_outbound(&trimmed, &error);
+                            let dispatch_tx = dispatch_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = dispatch_tx.send((vec![failure], false)).await;
+                                drop(dispatch_slot);
+                            });
+                            continue;
+                        }
+                    };
+                    let request_client_id = parsed
+                        .client_id
+                        .clone()
+                        .unwrap_or_else(|| effective_client_id.lock().unwrap().clone());
+                    if let Some(client_id) = parsed.client_id.clone() {
+                        *effective_client_id.lock().unwrap() = client_id;
+                    }
+                    if let Some(admission_id) =
+                        crate::prompt_admission::input_admission_id(&parsed.command)
+                    {
+                        let active_session_id =
+                            crate::protocol::command_active_session_id(&parsed.command)
+                                .unwrap_or_default()
+                                .to_string();
+                        if let Err(error) = connection
+                            .prompt_admissions
+                            .register(&active_session_id, admission_id)
+                        {
+                            let failure = Outbound::Line(response_line(&response_failure(
+                                Some(&parsed.id),
+                                "parse",
+                                &error,
+                                None,
+                            )));
+                            let dispatch_tx = dispatch_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = dispatch_tx.send((vec![failure], false)).await;
+                                drop(dispatch_slot);
+                            });
+                            continue;
+                        }
+                    }
+                    let mut wait_for: Vec<tokio::sync::oneshot::Receiver<()>> = Vec::new();
+                    let mut wait_global = global_barrier.clone();
+                    let mut enqueue_done: Option<tokio::sync::oneshot::Sender<()>> = None;
+                    let mut global_release: Option<WatchBarrierRelease> = None;
+                    if let Some(selector) =
+                        crate::protocol::command_active_session_id(&parsed.command)
+                            .filter(|_| participates_in_session_order(&parsed.command))
+                    {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        if let Some(prev) = session_order.insert(selector.to_string(), rx) {
+                            wait_for.push(prev);
+                        }
+                        enqueue_done = Some(tx);
+                    } else if matches!(parsed.command, DaemonCommand::Detach { .. }) {
+                        wait_for.extend(session_order.drain().map(|(_, rx)| rx));
+                        let (tx, rx) = tokio::sync::watch::channel(false);
+                        global_barrier = Some(rx);
+                        global_release = Some(WatchBarrierRelease(tx));
+                    } else if matches!(
+                        &parsed.command,
+                        DaemonCommand::CancelPromptAdmission { .. }
+                    ) {
+                        wait_global = None;
+                    }
                     let supervisor = Arc::clone(&self);
-                    let effective_client_id = Arc::clone(&effective_client_id);
                     let attached = Arc::clone(&attached);
                     let roster_subscribed = Arc::clone(&roster_subscribed);
                     let connection = Arc::clone(&connection);
                     let dispatch_tx = dispatch_tx.clone();
-                    // A streaming command (list_saved_sessions) writes its progress frames
-                    // through the SAME channel the response later takes, so they stay ordered.
                     let stream_tx = dispatch_tx.clone();
                     let connection_id = connection_id.clone();
                     tokio::spawn(async move {
+                        let _global_release = global_release;
+                        if let Some(mut barrier) = wait_global {
+                            let _ = barrier.wait_for(|done| *done).await;
+                        }
+                        for prev in wait_for {
+                            let _ = prev.await;
+                        }
                         let (lines, stop) = supervisor
-                            .dispatch_client(
-                                &trimmed,
-                                &effective_client_id,
+                            .dispatch_parsed_client(
+                                parsed,
+                                request_client_id,
                                 &attached,
                                 &roster_subscribed,
                                 &connection,
                                 &connection_id,
                                 &stream_tx,
+                                enqueue_done,
                             )
                             .await;
                         if dispatch_tx.send((lines, stop)).await.is_err() && stop {
-                            // Only a terminal shutdown owns the descriptor-deleting stop pass; an
-                            // update restart must leave its descriptors for the successor.
                             supervisor
                                 .start_shutdown_if_owner(&connection_id)
                                 .await;
                         }
-                        // The slot frees only once the bundle is in the queue.
                         drop(dispatch_slot);
                     });
                 }
@@ -639,6 +772,7 @@ impl Supervisor {
     /// whether this client connection should stop.
     // The per-connection stream sender rides the same context bundle (lint budget +1).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(test, unix))]
     async fn dispatch_client(
         self: &Arc<Self>,
         line: &str,
@@ -651,35 +785,8 @@ impl Supervisor {
     ) -> (Vec<Outbound>, bool) {
         let envelope = match parse_supervisor_command_line(line) {
             Ok(envelope) => envelope,
-            Err(error) => {
-                let id = salvage_id(line);
-                // TS has two failure spellings: envelope/protocol failures answer
-                // `command: "parse"`, while a known envelope holding an unknown or
-                // malformed command type echoes that type.
-                let salvaged_type = salvage_command_type(line);
-                let type_name = if matches!(
-                    error,
-                    EnvelopeParseError::UnknownCommand(_) | EnvelopeParseError::Invalid(_)
-                ) {
-                    salvaged_type.as_deref().unwrap_or("parse")
-                } else {
-                    "parse"
-                };
-                return (
-                    vec![Outbound::Line(response_line(&response_failure(
-                        id.as_deref(),
-                        type_name,
-                        &error.to_string(),
-                        None,
-                    )))],
-                    false,
-                );
-            }
+            Err(error) => return (vec![parse_error_outbound(line, &error)], false),
         };
-        let command_id = envelope.id.clone();
-        // THE REQUEST'S OWN CLIENT ID, captured at parse time: the shutdown
-        // attribution must name the client that SENT the shutdown, not whoever
-        // spoke next (an envelope without a clientId rides the sticky id).
         let request_client_id = envelope
             .client_id
             .clone()
@@ -687,8 +794,6 @@ impl Supervisor {
         if let Some(client_id) = envelope.client_id.clone() {
             *effective_client_id.lock().unwrap() = client_id;
         }
-        // A prompt carrying an admissionId reserves it before dispatch (TS parse-time);
-        // duplicates and empty ids answer the TS parse errors with `command: "parse"`.
         if let Some(admission_id) = crate::prompt_admission::input_admission_id(&envelope.command) {
             let active_session_id = crate::protocol::command_active_session_id(&envelope.command)
                 .unwrap_or_default()
@@ -699,7 +804,7 @@ impl Supervisor {
             {
                 return (
                     vec![Outbound::Line(response_line(&response_failure(
-                        Some(&command_id),
+                        Some(&envelope.id),
                         "parse",
                         &error,
                         None,
@@ -708,6 +813,32 @@ impl Supervisor {
                 );
             }
         }
+        self.dispatch_parsed_client(
+            envelope,
+            request_client_id,
+            attached,
+            roster_subscribed,
+            connection,
+            connection_id,
+            stream,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_parsed_client(
+        self: &Arc<Self>,
+        envelope: crate::protocol::DaemonCommandEnvelope,
+        request_client_id: String,
+        attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        roster_subscribed: &Arc<std::sync::atomic::AtomicBool>,
+        connection: &Arc<crate::input_pause_lease::ClientConnectionState>,
+        connection_id: &str,
+        stream: &tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> (Vec<Outbound>, bool) {
+        let command_id = envelope.id.clone();
         let type_name = command_type_name(&envelope.command).to_string();
         // Terminal shutdown admission gate: once `shutting_down` has flipped, no later
         // client command may reach a worker (the stop pass may already be retiring it).
@@ -759,7 +890,6 @@ impl Supervisor {
         let outcome = self
             .execute_parsed_command(
                 &envelope.command,
-                effective_client_id,
                 &request_client_id,
                 attached,
                 roster_subscribed,
@@ -768,6 +898,7 @@ impl Supervisor {
                 command_id,
                 type_name,
                 stream,
+                enqueue_done,
             )
             .await;
         if mutating {
@@ -788,7 +919,6 @@ impl Supervisor {
     async fn execute_parsed_command(
         self: &Arc<Self>,
         command: &DaemonCommand,
-        effective_client_id: &Arc<std::sync::Mutex<String>>,
         request_client_id: &str,
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         roster_subscribed: &Arc<std::sync::atomic::AtomicBool>,
@@ -797,6 +927,7 @@ impl Supervisor {
         command_id: String,
         type_name: String,
         stream: &tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         match command {
             DaemonCommand::AckResult { .. } => (Vec::new(), false),
@@ -942,7 +1073,7 @@ impl Supervisor {
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::Create { .. } => {
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 match self.handle_create(command, client_id).await {
                     Ok(summary) => (
                         vec![response_line(&response_success(
@@ -985,7 +1116,7 @@ impl Supervisor {
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::SendMessage { .. } => {
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 let response = self
                     .handle_send_message(&command_id, &client_id, command)
                     .await;
@@ -1116,7 +1247,7 @@ impl Supervisor {
             } if input_admission_id(command).is_some_and(|id| !id.is_empty()) => {
                 // An admitted prompt: the cancellation checks, the admission-id rewrite,
                 // and the owned commit around the routed prompt.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.route_prompt_with_admission(
                     connection,
                     command,
@@ -1125,6 +1256,7 @@ impl Supervisor {
                     command_id,
                     type_name,
                     active_session_id,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1134,37 +1266,45 @@ impl Supervisor {
                     .await
             }
             DaemonCommand::CompleteOwnedSession { .. } => {
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_complete_owned_session(command, &client_id, &command_id, &type_name)
                     .await
             }
             DaemonCommand::PromoteOwnedSession { .. } => {
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_promote_owned_session(command, &client_id, &command_id, &type_name)
                     .await
             }
             DaemonCommand::RetryWorker { .. } => {
                 // The recovery is a supervisor arm — the worker never sees the command.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_retry_worker(command, &client_id, &command_id, &type_name)
                     .await
             }
             DaemonCommand::AbortCompaction { .. } => {
                 // The supervisor answers the abort itself: a wedged worker must not turn
                 // the abort into its own 30s route timeout and a loader that never clears.
-                let client_id = effective_client_id.lock().unwrap().clone();
-                self.handle_abort_compaction(command, &client_id, attached, &command_id, &type_name)
-                    .await
+                let client_id = request_client_id.to_string();
+                self.handle_abort_compaction(
+                    command,
+                    &client_id,
+                    attached,
+                    &command_id,
+                    &type_name,
+                    enqueue_done,
+                )
+                .await
             }
             DaemonCommand::AcquireSessionInputPause { .. } => {
                 // The supervisor-owned lease path: resolve, rewrite the lease key, forward, record.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_acquire_session_input_pause(
                     connection,
                     command,
                     &client_id,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1174,6 +1314,7 @@ impl Supervisor {
                     command,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1182,7 +1323,7 @@ impl Supervisor {
             } => {
                 // Detach carries the pause-lease bookkeeping: mark the detaching sessions and
                 // bump the epoch BEFORE the routed detach, then release the client's leases.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 let attached_ids = attached.session_ids();
                 let marked = Self::begin_detach_pause_bookkeeping(
                     connection,
@@ -1190,13 +1331,14 @@ impl Supervisor {
                     &attached_ids,
                 );
                 let outcome = self
-                    .route_client_command(
+                    .route_client_command_ordered(
                         command,
                         &client_id,
                         attached,
                         command_id.clone(),
                         type_name.clone(),
                         Some(stream),
+                        enqueue_done,
                     )
                     .await;
                 // A selector that resolves to nothing detaches nothing and still answers success.
@@ -1248,14 +1390,15 @@ impl Supervisor {
                     cleared.push(resident.worker_id.clone());
                 }
                 Self::clear_detaching_after_reattach(connection, &cleared);
-                let client_id = effective_client_id.lock().unwrap().clone();
-                self.route_client_command(
+                let client_id = request_client_id.to_string();
+                self.route_client_command_ordered(
                     command,
                     &client_id,
                     attached,
                     command_id,
                     type_name,
                     Some(stream),
+                    enqueue_done,
                 )
                 .await
             }
@@ -1264,7 +1407,7 @@ impl Supervisor {
             } if active_session_id.is_none() => {
                 // Selector-less `agent_messages_status`: the first live worker answers,
                 // else the TS empty-status object.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_agent_messages_status_broadcast(
                     command,
                     &client_id,
@@ -1280,13 +1423,14 @@ impl Supervisor {
             }
             DaemonCommand::RenameSavedSession { .. } => {
                 // `rename_saved_session`: reservation ladder, then catalog rename or worker route.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_rename_saved_session(
                     command,
                     &client_id,
                     attached,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1294,7 +1438,7 @@ impl Supervisor {
                 active_session_id, ..
             } if active_session_id.is_none() => {
                 // Selector-less `delete_saved_session`: the supervisor's catalog delete.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_delete_saved_session(command, &client_id, &command_id, &type_name)
                     .await
             }
@@ -1302,7 +1446,7 @@ impl Supervisor {
                 active_session_id, ..
             } if active_session_id.is_none() => {
                 // Selector-less `cron_list`: merge the live workers' jobs with the passive ones.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_cron_list_catalog(command, &client_id, &command_id, &type_name)
                     .await
             }
@@ -1310,7 +1454,7 @@ impl Supervisor {
                 active_session_id, ..
             } if active_session_id.is_none() => {
                 // Selector-less `heartbeats_list`: the merged heartbeat catalog.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_heartbeats_list_catalog(command, &client_id, &command_id, &type_name)
                     .await
             }
@@ -1319,39 +1463,48 @@ impl Supervisor {
             } if active_session_id.is_none() => {
                 // Selector-less `cron_cancel`: the owner-worker search, then the passive
                 // store, then the TS error.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_cron_cancel_catalog(command, &client_id, &command_id, &type_name)
                     .await
             }
             DaemonCommand::HeartbeatManage { .. } => {
                 // `heartbeat_manage`: passive jobs are managed against their durable store,
                 // live ones route to their worker.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_heartbeat_manage_catalog(
                     command,
                     &client_id,
                     attached,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
             DaemonCommand::CronAdd { .. } => {
                 // `cron_add`: the routed add plus the ownership promotion the command may
                 // ask for.
-                let client_id = effective_client_id.lock().unwrap().clone();
-                self.handle_cron_add_catalog(command, &client_id, attached, &command_id, &type_name)
-                    .await
+                let client_id = request_client_id.to_string();
+                self.handle_cron_add_catalog(
+                    command,
+                    &client_id,
+                    attached,
+                    &command_id,
+                    &type_name,
+                    enqueue_done,
+                )
+                .await
             }
             DaemonCommand::HeartbeatSet { .. } => {
                 // `heartbeat_set`: the same forward-and-promote path as `cron_add`.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_heartbeat_set_catalog(
                     command,
                     &client_id,
                     attached,
                     &command_id,
                     &type_name,
+                    enqueue_done,
                 )
                 .await
             }
@@ -1362,7 +1515,7 @@ impl Supervisor {
                 active_session_id, ..
             } if active_session_id.is_none() => {
                 // Selector-less pause/resume: the broadcast to every live worker.
-                let client_id = effective_client_id.lock().unwrap().clone();
+                let client_id = request_client_id.to_string();
                 self.handle_agent_messages_pause_resume_broadcast(
                     command,
                     &client_id,
@@ -1421,14 +1574,15 @@ impl Supervisor {
                 (vec![response_line(&response)], false)
             }
             command => {
-                let client_id = effective_client_id.lock().unwrap().clone();
-                self.route_client_command(
+                let client_id = request_client_id.to_string();
+                self.route_client_command_ordered(
                     command,
                     &client_id,
                     attached,
                     command_id,
                     type_name,
                     Some(stream),
+                    enqueue_done,
                 )
                 .await
             }
@@ -2318,5 +2472,576 @@ mod tests {
         })
         .await;
         assert!(stopped.is_ok(), "the owned worker was never stopped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipelined_client_commands_reach_worker_in_wire_order_without_blocking_abort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let descriptor: pa_types::daemon::DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-ordered",
+            "pid": 0,
+            "socketPath": "/tmp/none.sock",
+            "recoveryJournalPath": "/tmp/none.jsonl",
+            "supervisorSocketPath": "/tmp/none.sock",
+            "authenticationToken": "test",
+            "rootActiveSessionId": "w-ordered",
+            "createdAt": "2026-09-26T00:00:00Z",
+            "updatedAt": "2026-09-26T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = crate::registry::ResidentWorker::new(
+            "w-ordered".to_string(),
+            descriptor,
+            dir.path().join("w-ordered.descriptor.json"),
+        );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut client = BufReader::new(client_read);
+        let mut hello = String::new();
+        client.read_line(&mut hello).await.expect("hello line");
+
+        let mut batch = String::new();
+        for index in 0..20 {
+            let frame = json!({
+                "type": "command",
+                "id": format!("p-{index}"),
+                "protocol": {
+                    "name": "prime-agent.daemon",
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+                "command": {
+                    "type": "prompt",
+                    "activeSessionId": "w-ordered",
+                    "message": format!("msg-{index:02}"),
+                },
+            });
+            batch.push_str(&frame.to_string());
+            batch.push('\n');
+        }
+        for (id, command) in [
+            (
+                "wait-turn",
+                json!({
+                    "type": "prompt_and_wait",
+                    "activeSessionId": "w-ordered",
+                    "message": "slow-turn",
+                }),
+            ),
+            (
+                "abort-turn",
+                json!({
+                    "type": "abort",
+                    "activeSessionId": "w-ordered",
+                }),
+            ),
+        ] {
+            let frame = json!({
+                "type": "command",
+                "id": id,
+                "protocol": {
+                    "name": "prime-agent.daemon",
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+                "command": command,
+            });
+            batch.push_str(&frame.to_string());
+            batch.push('\n');
+        }
+        client_write
+            .write_all(batch.as_bytes())
+            .await
+            .expect("write pipelined batch");
+        client_write.flush().await.expect("flush batch");
+
+        let mut observed = Vec::new();
+        for _ in 0..22 {
+            let request = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
+                .await
+                .expect("worker request before timeout")
+                .expect("worker channel open");
+            observed.push((
+                request.command_type.clone(),
+                request
+                    .payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            ));
+            if let Some(committed) = request.committed {
+                let _ = committed.send(());
+            }
+        }
+
+        for (index, (cmd_type, message)) in observed.iter().take(20).enumerate() {
+            assert_eq!(cmd_type, "prompt");
+            assert_eq!(
+                message.as_deref(),
+                Some(format!("msg-{index:02}").as_str()),
+                "pipelined prompts must reach the worker in exact wire order: {observed:?}"
+            );
+        }
+        assert_eq!(observed[20].0, "prompt_and_wait");
+        assert_eq!(observed[20].1.as_deref(), Some("slow-turn"));
+        assert_eq!(
+            observed[21].0, "abort",
+            "abort must reach the worker strictly after prompt_and_wait without waiting for its reply"
+        );
+
+        connection.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pipelined_client_ids_and_parse_errors_stay_attributed_and_non_stalling() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let descriptor: pa_types::daemon::DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-attr",
+            "pid": 0,
+            "socketPath": "/tmp/none.sock",
+            "recoveryJournalPath": "/tmp/none.jsonl",
+            "supervisorSocketPath": "/tmp/none.sock",
+            "authenticationToken": "test",
+            "rootActiveSessionId": "w-attr",
+            "createdAt": "2026-09-26T00:00:00Z",
+            "updatedAt": "2026-09-26T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = crate::registry::ResidentWorker::new(
+            "w-attr".to_string(),
+            descriptor,
+            dir.path().join("w-attr.descriptor.json"),
+        );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut client = BufReader::new(client_read);
+        let mut hello = String::new();
+        client.read_line(&mut hello).await.expect("hello line");
+
+        let mut batch = String::new();
+        batch.push_str("{not valid json\n");
+        for (id, client_id, msg) in [
+            ("c-a", Some("client-A"), "from-A"),
+            ("c-b", Some("client-B"), "from-B"),
+            ("c-inherit", None, "from-B-inherited"),
+        ] {
+            let mut frame = json!({
+                "type": "command",
+                "id": id,
+                "protocol": {
+                    "name": "prime-agent.daemon",
+                    "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                },
+                "command": {
+                    "type": "prompt",
+                    "activeSessionId": "w-attr",
+                    "message": msg,
+                },
+            });
+            if let Some(cid) = client_id {
+                frame["clientId"] = json!(cid);
+            }
+            batch.push_str(&frame.to_string());
+            batch.push('\n');
+        }
+        client_write
+            .write_all(batch.as_bytes())
+            .await
+            .expect("write batch");
+        client_write.flush().await.expect("flush batch");
+
+        let mut err_line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut err_line))
+            .await
+            .expect("parse error reply before timeout")
+            .expect("read parse error");
+        let err_val: Value = serde_json::from_str(&err_line).expect("json error reply");
+        assert_eq!(err_val["success"], false);
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let req = tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv())
+                .await
+                .expect("worker req before timeout")
+                .expect("worker channel open");
+            seen.push((
+                req.payload["clientId"].as_str().map(str::to_string),
+                req.payload["message"].as_str().map(str::to_string),
+            ));
+            if let Some(committed) = req.committed {
+                let _ = committed.send(());
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (Some("client-A".to_string()), Some("from-A".to_string())),
+                (Some("client-B".to_string()), Some("from-B".to_string())),
+                (
+                    Some("client-B".to_string()),
+                    Some("from-B-inherited".to_string())
+                ),
+            ],
+            "pipelined commands must preserve each envelope's resolved clientId"
+        );
+        connection.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_prompt_admission_is_not_blocked_by_pending_session_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let descriptor: pa_types::daemon::DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-booting",
+            "pid": 0,
+            "socketPath": "/tmp/none.sock",
+            "recoveryJournalPath": "/tmp/none.jsonl",
+            "supervisorSocketPath": "/tmp/none.sock",
+            "authenticationToken": "test",
+            "rootActiveSessionId": "w-booting",
+            "createdAt": "2026-09-26T00:00:00Z",
+            "updatedAt": "2026-09-26T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = crate::registry::ResidentWorker::new(
+            "w-booting".to_string(),
+            descriptor,
+            dir.path().join("w-booting.descriptor.json"),
+        );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut client = BufReader::new(client_read);
+        let mut hello = String::new();
+        client.read_line(&mut hello).await.expect("hello line");
+
+        let prompt_frame = json!({
+            "type": "command",
+            "id": "p-blocked",
+            "protocol": {
+                "name": "prime-agent.daemon",
+                "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+            },
+            "command": {
+                "type": "prompt_and_wait",
+                "activeSessionId": "w-booting",
+                "message": "pending",
+                "admissionId": "adm-cancel-me",
+            },
+        });
+        client_write
+            .write_all(format!("{prompt_frame}\n").as_bytes())
+            .await
+            .expect("write prompt");
+        client_write.flush().await.expect("flush prompt");
+
+        // Wait until `p-blocked` is bound and reaches `cmd_rx`, and keep its
+        // `committed` ack unfulfilled so it still holds `enqueue_done`.
+        let held_prompt = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("prompt reaches worker channel")
+            .expect("worker channel open");
+        assert_eq!(held_prompt.command_type, "prompt_and_wait");
+
+        let cancel_frame = json!({
+            "type": "command",
+            "id": "c-now",
+            "protocol": {
+                "name": "prime-agent.daemon",
+                "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+            },
+            "command": {
+                "type": "cancel_prompt_admission",
+                "activeSessionId": "w-booting",
+                "admissionId": "adm-cancel-me",
+                "cancelOwned": true,
+            },
+        });
+        client_write
+            .write_all(format!("{cancel_frame}\n").as_bytes())
+            .await
+            .expect("write cancel");
+        client_write.flush().await.expect("flush cancel");
+
+        let cancel_req = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("cancel_prompt_admission must bypass pending session_order")
+            .expect("worker channel open");
+        assert_eq!(cancel_req.command_type, "cancel_prompt_admission");
+        if let Some(reply) = resident.pending.lock().await.remove(&cancel_req.request_id) {
+            let _ = reply.send(crate::registry::WorkerReply::Typed(response_success(
+                None,
+                "cancel_prompt_admission",
+                Some(json!({ "status": "owned" })),
+            )));
+        }
+
+        let mut reply_line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut reply_line))
+            .await
+            .expect("cancel_prompt_admission reply before timeout")
+            .expect("read cancel reply");
+        let reply: Value = serde_json::from_str(&reply_line).expect("json reply");
+        assert_eq!(reply["id"], "c-now");
+        assert_eq!(reply["success"], true);
+        drop(held_prompt);
+        connection.abort();
+    }
+
+    #[test]
+    fn session_order_prunes_completed_entries_and_keeps_pending_tails() {
+        let mut map = std::collections::HashMap::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        drop(done_tx);
+        let (_pending_tx, pending_rx) = tokio::sync::oneshot::channel::<()>();
+        map.insert("done-session".to_string(), done_rx);
+        map.insert("live-session".to_string(), pending_rx);
+        prune_completed_session_orders(&mut map);
+        assert!(!map.contains_key("done-session"));
+        assert!(map.contains_key("live-session"));
+    }
+
+    #[test]
+    fn supervisor_only_catalog_commands_do_not_enter_session_order() {
+        let parse = |cmd: Value| {
+            parse_supervisor_command_line(
+                &json!({
+                    "type": "command",
+                    "id": "t-1",
+                    "protocol": {
+                        "name": "prime-agent.daemon",
+                        "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                    },
+                    "command": cmd,
+                })
+                .to_string(),
+            )
+            .expect("valid command")
+            .command
+        };
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "list_saved_sessions",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "cancel_prompt_admission",
+            "activeSessionId": "sess-1",
+            "admissionId": "adm-1",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "get_direct_worker_transport",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "factory_activity",
+            "activeSessionId": "sess-1",
+            "action": "overview",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "attach",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "detach",
+            "activeSessionId": "sess-1",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "acquire_session_input_pause",
+            "activeSessionId": "sess-1",
+            "leaseKey": "k",
+        }))));
+        assert!(participates_in_session_order(&parse(json!({
+            "type": "abort",
+            "activeSessionId": "sess-1",
+        }))));
+        for worker_routed in [
+            json!({ "type": "cron_add", "activeSessionId": "sess-1", "prompt": "hi", "schedule": "every 5m" }),
+            json!({ "type": "heartbeat_set", "activeSessionId": "sess-1", "prompt": "hi", "schedule": "every 5m" }),
+            json!({ "type": "heartbeat_manage", "activeSessionId": "sess-1", "jobId": "j1", "action": "pause" }),
+            json!({ "type": "rename_saved_session", "activeSessionId": "sess-1", "sessionPath": "/tmp/s.jsonl", "name": "n" }),
+            json!({ "type": "delete_saved_session", "activeSessionId": "sess-1", "sessionPath": "/tmp/s.jsonl" }),
+            json!({ "type": "cron_list", "activeSessionId": "sess-1" }),
+            json!({ "type": "heartbeats_list", "activeSessionId": "sess-1" }),
+            json!({ "type": "cron_cancel", "activeSessionId": "sess-1", "jobId": "j1" }),
+        ] {
+            assert!(
+                participates_in_session_order(&parse(worker_routed.clone())),
+                "session-scoped worker route must stay ordered: {worker_routed}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_releases_session_order_barrier_on_write_commit_before_worker_reply() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let descriptor: pa_types::daemon::DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-wedged",
+            "pid": 0,
+            "socketPath": "/tmp/none.sock",
+            "recoveryJournalPath": "/tmp/none.jsonl",
+            "supervisorSocketPath": "/tmp/none.sock",
+            "authenticationToken": "test",
+            "rootActiveSessionId": "w-wedged",
+            "createdAt": "2026-09-26T00:00:00Z",
+            "updatedAt": "2026-09-26T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = crate::registry::ResidentWorker::new(
+            "w-wedged".to_string(),
+            descriptor,
+            dir.path().join("w-wedged.descriptor.json"),
+        );
+        let (cmd_tx, mut cmd_rx) =
+            tokio::sync::mpsc::channel(crate::backpressure::WORKER_INFLIGHT_CAPACITY);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut client = BufReader::new(client_read);
+        let mut hello = String::new();
+        client.read_line(&mut hello).await.expect("hello line");
+
+        let send_cmd = |id: &str, cmd: Value| {
+            format!(
+                "{}\n",
+                json!({
+                    "type": "command",
+                    "id": id,
+                    "protocol": {
+                        "name": "prime-agent.daemon",
+                        "version": pa_types::daemon::DAEMON_PROTOCOL_VERSION,
+                    },
+                    "command": cmd,
+                })
+            )
+        };
+        let batch = format!(
+            "{}{}",
+            send_cmd(
+                "a-1",
+                json!({ "type": "attach", "activeSessionId": "w-wedged" })
+            ),
+            send_cmd(
+                "ab-1",
+                json!({ "type": "abort", "activeSessionId": "w-wedged" })
+            ),
+        );
+        client_write
+            .write_all(batch.as_bytes())
+            .await
+            .expect("write");
+        client_write.flush().await.expect("flush");
+
+        // Worker receives `attach`, acknowledges wire commit (`committed`),
+        // and deliberately does NOT reply yet (simulating a wedged worker).
+        let attach_req = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("attach reaches worker")
+            .expect("channel open");
+        assert_eq!(attach_req.command_type, "attach");
+        if let Some(committed) = attach_req.committed {
+            let _ = committed.send(());
+        }
+
+        // `abort` must arrive immediately without waiting for `attach`'s reply.
+        let abort_req = tokio::time::timeout(Duration::from_secs(3), cmd_rx.recv())
+            .await
+            .expect("abort must not block on attach reply")
+            .expect("channel open");
+        assert_eq!(abort_req.command_type, "abort");
+
+        connection.abort();
     }
 }
