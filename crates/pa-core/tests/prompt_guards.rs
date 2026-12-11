@@ -687,33 +687,51 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         !USAGE_LAYER.contains("await commands before ending the turn"),
         "every session kind has completion notifications: the await-before-turn-end rule is stale"
     );
+    let neon_async_layer: &str = include_str!("../src/prompts/layers/neon-async-v2.md");
     assert!(
         USAGE_LAYER.contains(
-            "deliberate waits (such as `await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open"
+            "Long-running cells, awaiting a handle, and waits (such as `await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open."
         ),
-        "the usage layer must allow deliberate waits (T-0361)"
+        "the usage layer must keep waits allowed consistently"
     );
     assert!(
         USAGE_LAYER.contains(
-            "Do not use `time.sleep(...)` or `asyncio.sleep(...)` to poll background jobs or subagents"
+            "Prefer awaiting a handle or waiting for the completion notice for background jobs and subagents, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`"
         ),
-        "the usage layer must disallow sleep polling of background work (T-0361)"
+        "the usage layer must express preference without banning sleep or sleep polling"
+    );
+    assert!(
+        neon_async_layer.contains(
+            "Prefer awaiting handles or waiting for completion notices for background work"
+        ),
+        "neon-async-v2 must align on preference without banning sleep or sleep polling"
     );
     let tool_desc = pa_core::ipython_tool_description();
     assert!(
         tool_desc.contains(
-            "deliberate waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open"
+            "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open; prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)` and prefer awaiting handles or completion notices for background work."
         ),
-        "ipython_tool_description must allow deliberate waits (T-0361)"
+        "ipython_tool_description must match the consistent sleep/wait guidance"
     );
-    assert!(
-        tool_desc.contains("prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`"),
-        "ipython_tool_description must prefer asyncio.sleep over blocking time.sleep (T-0361)"
-    );
-    assert!(
-        tool_desc.contains("do not use sleep loops to poll background work"),
-        "ipython_tool_description must disallow sleep-polling loops (T-0361)"
-    );
+    for (name, text) in [
+        ("usage.md", USAGE_LAYER),
+        ("neon-async-v2.md", neon_async_layer),
+        ("ipython_tool_description", tool_desc),
+    ] {
+        for forbidden in [
+            "Never call `asyncio.sleep",
+            "Never call `time.sleep",
+            "never call `time.sleep",
+            "Do not use `time.sleep",
+            "do not use sleep loops",
+            "do not sleep, poll",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{name} must not ban sleeping or sleep polling (found {forbidden:?})"
+            );
+        }
+    }
     let skills = sorted_bundled_skills();
     let resources = LoadedResources::default();
     let inbox_on = default_settings();
@@ -732,16 +750,23 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         let prompt = system_prompt_breakdown(&options).assembled;
         assert!(
             prompt.contains(
-                "Long-running cells, awaiting a handle, and deliberate waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open; do not use sleep loops to poll background work."
+                "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run."
             ),
-            "{label}: session role must allow deliberate waits and disallow sleep-polling loops"
+            "{label}: session role must match the consistent sleep/wait guidance"
         );
-        assert!(
-            prompt.contains(
-                "Prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run."
-            ),
-            "{label}: session role must explain why await asyncio.sleep is preferred over blocking time.sleep"
-        );
+        for forbidden in [
+            "Never call `asyncio.sleep",
+            "Never call `time.sleep",
+            "never call `time.sleep",
+            "Do not use `time.sleep",
+            "do not use sleep loops",
+            "do not sleep, poll",
+        ] {
+            assert!(
+                !prompt.contains(forbidden),
+                "{label}: assembled prompt must not ban sleeping or sleep polling (found {forbidden:?})"
+            );
+        }
     }
 }
 
