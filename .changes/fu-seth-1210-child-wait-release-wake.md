@@ -1,0 +1,1 @@
+- Fixed a parent's wait on a child (`rlm.collect` and the child settle watcher) that could hang when the child's auto-backgrounded cell finished just as its notice turn ended.

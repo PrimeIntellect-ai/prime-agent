@@ -77,8 +77,9 @@ pub const SWARM_BOARD_MAX_CLAIM_TTL_MS: i64 = 2_592_000_000;
 
 /// Cap on the whole board file's size, checked before reading (a metadata
 /// probe plus a bounded read, so a file that grows mid-read cannot exhaust
-/// memory) and before writing. The legitimate worst case (the post cap
-/// times the field caps) stays under it.
+/// memory) and before writing. This is the hard bound on the board: the
+/// post, vote, and field caps alone allow a larger file, so a full board
+/// refuses writes that would grow it.
 pub const SWARM_BOARD_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Refuse a string field above the UTF-8 byte cap (Rust `str` lengths are

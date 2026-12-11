@@ -758,7 +758,7 @@ mod tests {
     fn admission_caps_live_tasks_and_releases_on_settle() {
         let mut tasks = Tasks::with_limits(TaskLimits {
             live_tasks: 2,
-            ..small_limits()
+            ..TaskLimits::default()
         });
         tasks.admit("t1", "alice", message("c")).unwrap();
         tasks.admit("t2", "bob", message("c")).unwrap();
@@ -785,7 +785,7 @@ mod tests {
     fn admission_caps_queued_tasks_per_context() {
         let mut tasks = Tasks::with_limits(TaskLimits {
             queued_tasks_per_context: 2,
-            ..small_limits()
+            ..TaskLimits::default()
         });
         tasks.admit("q1", "alice", message("ctx-1")).unwrap();
         tasks.admit("q2", "alice", message("ctx-1")).unwrap();
@@ -807,7 +807,7 @@ mod tests {
     fn admission_caps_retained_request_bytes() {
         let mut tasks = Tasks::with_limits(TaskLimits {
             retained_task_bytes: 256,
-            ..small_limits()
+            ..TaskLimits::default()
         });
         let mut big = message("c");
         big.parts = vec![Part::text("x".repeat(512))];
@@ -835,7 +835,7 @@ mod tests {
         let mut tasks = Tasks::with_limits(TaskLimits {
             // Room for exactly one such task, never two.
             retained_task_bytes: per_task,
-            ..small_limits()
+            ..TaskLimits::default()
         });
         tasks.admit("b1", "alice", big.clone()).unwrap();
         assert_eq!(tasks.retained_request_bytes, per_task);
@@ -863,7 +863,7 @@ mod tests {
             // The count window is the binding bound: the byte cap fits
             // far more than RETAINED_TERMINAL_TASKS small messages.
             retained_task_bytes: per_task * (RETAINED_TERMINAL_TASKS + 64),
-            ..small_limits()
+            ..TaskLimits::default()
         });
         for i in 0..(RETAINED_TERMINAL_TASKS + 8) {
             let id = format!("e{i}");
@@ -895,7 +895,7 @@ mod tests {
         let mut tasks = Tasks::with_limits(TaskLimits {
             // Room for exactly three retained payloads, never four.
             retained_task_bytes: per_task * 3,
-            ..small_limits()
+            ..TaskLimits::default()
         });
         for i in 0..6 {
             let id = format!("p{i}");
@@ -911,14 +911,5 @@ mod tests {
         // And the live budget stayed free for new work throughout.
         assert_eq!(tasks.retained_request_bytes, 0);
         tasks.admit("p-late", "alice", message("c")).unwrap();
-    }
-
-    /// Bounds small enough to exercise every refusal without flooding.
-    fn small_limits() -> TaskLimits {
-        TaskLimits {
-            live_tasks: MAX_LIVE_TASKS,
-            queued_tasks_per_context: MAX_QUEUED_TASKS_PER_CONTEXT,
-            retained_task_bytes: MAX_RETAINED_TASK_BYTES,
-        }
     }
 }

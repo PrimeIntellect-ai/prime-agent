@@ -431,14 +431,9 @@ impl Supervisor {
         // `restrictDaemonSocketPath`): the exit cleanup below compares
         // against THIS value, never a fresh read, so a successor's file
         // at the same path survives this supervisor's exit.
+        // `bind_transport` already restricted the socket to 0600.
         *self.bound_socket_identity.lock().unwrap() =
             socket::socket_identity(&self.options.socket_path);
-        if let Err(error) = socket::restrict_socket_path(&self.options.socket_path) {
-            drop(listener);
-            let identity = self.bound_socket_identity.lock().unwrap().clone();
-            socket::cleanup_socket_path_after_close(&self.options.socket_path, identity);
-            return Err(error);
-        }
         match crate::compaction_supervision::TerminalCompactionJournal::open(
             &self.descriptor_dir.join("compaction-supervision.jsonl"),
         ) {
