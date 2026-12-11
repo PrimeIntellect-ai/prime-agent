@@ -20,6 +20,7 @@ const OPENAI_COMPLETIONS_KEYS: &[&str] = &[
     "thinkingFormat",
     "cacheControlFormat",
     "openRouterRouting",
+    "providerBody",
     "vercelGatewayRouting",
     "supportsStrictMode",
     "supportsLongCacheRetention",
@@ -84,6 +85,7 @@ fn field_valid(api: &str, key: &str, value: &Value) -> bool {
         "thinkingFormat" => THINKING_FORMATS.contains(&value.as_str().unwrap_or_default()),
         "cacheControlFormat" => value.as_str() == Some("anthropic"),
         "openRouterRouting" => open_router_routing_valid(value),
+        "providerBody" => value.is_object(),
         "vercelGatewayRouting" => vercel_gateway_routing_valid(value),
         _ => value.is_boolean(),
     }
@@ -203,6 +205,18 @@ mod tests {
         assert!(is_model_compat(
             "openai-completions",
             Some(&compat(json!({"maxTokensField": "max_completion_tokens"})))
+        ));
+        assert!(is_model_compat(
+            "openai-completions",
+            Some(&compat(json!({
+                "providerBody": {
+                    "routing": { "type": "priority", "primary_factor": "price" }
+                }
+            })))
+        ));
+        assert!(!is_model_compat(
+            "openai-completions",
+            Some(&compat(json!({"providerBody": "price"})))
         ));
     }
 
