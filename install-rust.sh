@@ -1211,14 +1211,22 @@ if [ -n "$uv_bin" ]; then
   # an inherited value would make the find look only in a custom root
   # while the install (cleared) lands in the default one — the
   # just-installed interpreter would never be found.
-  UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python find --system 3.11 2>/dev/null || true)"
+  # --no-config is load-bearing on EVERY uv call for the same reason the
+  # kernel bootstrap passes it (kernel/bootstrap/venv.rs): uv otherwise
+  # discovers uv.toml/pyproject.toml from the cwd and its ancestors, so
+  # a config planted in a directory the run happens to start from — a
+  # shared temp directory, or an untrusted repository checkout — steers
+  # this resolution: a malformed one silently drops the resolution to
+  # the system python3, and python-downloads-json-url hands the planter
+  # the very interpreter this installer then executes.
+  UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python find --system 3.11 2>/dev/null || true)"
   if [ -z "$UVPY" ]; then
     if [ "$python_step" = no ]; then
       step_start "Setting up Python (one-time)"
       python_step="yes"
     fi
-    if env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python install 3.11 >/dev/null 2>&1; then
-      UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python find --system 3.11 2>/dev/null || true)"
+    if env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python install 3.11 >/dev/null 2>&1; then
+      UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python find --system 3.11 2>/dev/null || true)"
     fi
   fi
 fi
@@ -1257,7 +1265,7 @@ fi
 if [ "$WINDOWS" = "yes" ]; then
   PRESERVED_STORE="$(physical_path "${HOME}/.prime/agent")"
 else
-  PRESERVED_STORE="$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.prime/agent")"
+  PRESERVED_STORE="$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.prime/agent")"
 fi
 guard_preserved() {
   for guarded_path in "$@"; do
@@ -1316,7 +1324,7 @@ esac
 if [ "$WINDOWS" = "yes" ]; then
   PREFIX="$(physical_path "$PREFIX")X"
 else
-  PREFIX="$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]) + "X")' "$PREFIX")"
+  PREFIX="$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]) + "X")' "$PREFIX")"
 fi
 PREFIX="${PREFIX%X}"
 # The rollback's generations record is newline-delimited (one path per
@@ -1345,7 +1353,7 @@ for install_root in "${PREFIX}/share" "${PREFIX}/bin"; do
   if [ "$WINDOWS" = "yes" ]; then
     guard_preserved "$(physical_path "$install_root")"
   else
-    guard_preserved "$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$install_root")"
+    guard_preserved "$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$install_root")"
   fi
 done
 
@@ -1497,8 +1505,8 @@ for row in rows:
 else:
     sys.exit(f"no artifact row for platform {platform} in the channel manifest")
 ROW_PY
-  row_json="$("$UVPY" "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM")" \
-    || { manifest_err="$("$UVPY" "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM" 2>&1 | head -n 1)"
+  row_json="$("$UVPY" -I "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM")" \
+    || { manifest_err="$("$UVPY" -I "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM" 2>&1 | head -n 1)"
          manifest_attempt=$((manifest_attempt + 1))
          if [ "$manifest_attempt" -le 2 ] && printf '%s' "$manifest_err" | grep -q '!= channel version'; then
            # THE CONSISTENCY-WINDOW RETRY: the manifest flipped before the
@@ -1511,8 +1519,8 @@ ROW_PY
            continue
          fi
          die "the ${CHANNEL} channel manifest is not usable: ${BASE_URL}/${CHANNEL_MANIFEST} (${manifest_err})"; }
-  asset_name="$(printf '%s' "$row_json" | "$UVPY" -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
-  manifest_sha="$(printf '%s' "$row_json" | "$UVPY" -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
+  asset_name="$(printf '%s' "$row_json" | "$UVPY" -I -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
+  manifest_sha="$(printf '%s' "$row_json" | "$UVPY" -I -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
   case "$manifest_sha" in
     ""|?|??|*[!0-9a-f]*) die "the channel manifest's sha256 for ${asset_name} is malformed" ;;
   esac
@@ -2185,7 +2193,7 @@ stop_daemon_candidate() {
     step_start "Checking for a running daemon"
     probe_ui_file=""
     if [ -n "$ui_pid" ]; then probe_ui_file="$ui_active"; fi
-    verdict="$(PRIME_AGENT_INSTALL_UI_FILE="$probe_ui_file" "$UVPY" "$probe_py" "--kind=${candidate_kind}" "--force=${FORCE}" "--restart-with=${install_probe_launcher}" "$socket_path" 4>&2 2>/dev/null)" || verdict="probe-error"
+    verdict="$(PRIME_AGENT_INSTALL_UI_FILE="$probe_ui_file" "$UVPY" -I "$probe_py" "--kind=${candidate_kind}" "--force=${FORCE}" "--restart-with=${install_probe_launcher}" "$socket_path" 4>&2 2>/dev/null)" || verdict="probe-error"
   else
     verdict="absent"
   fi
@@ -3063,7 +3071,7 @@ fi
 # list (the same whitespace ruling).
 rust_leftover="no"
 verify_stopped_socket() {
-  if [ "$("$UVPY" "$probe_py" --listening "$1" 2>/dev/null)" = "up" ]; then
+  if [ "$("$UVPY" -I "$probe_py" --listening "$1" 2>/dev/null)" = "up" ]; then
     if [ "$2" = "yes" ]; then
       rust_leftover="yes"
     fi
@@ -3095,7 +3103,7 @@ fi
 if [ "$WINDOWS" != "yes" ] && [ "${PRIME_AGENT_PRESERVE_NPM_BRIDGE:-0}" != 1 ] && command -v npm >/dev/null 2>&1; then
   npm_root="$(npm root -g 2>/dev/null || true)"
   if [ -n "$npm_root" ] && [ -f "${npm_root}/prime-agent/package.json" ]; then
-    ts_version="$("$UVPY" -c 'import json, sys
+    ts_version="$("$UVPY" -I -c 'import json, sys
 try:
     package = json.load(open(sys.argv[1]))
     if package.get("name") == "prime-agent" and package.get("primeAgentRustBridge") is not True:

@@ -755,8 +755,16 @@ fn an_installer_run_restarts_the_running_daemon() {
     command.arg("update").arg("--archive").arg(&archive);
     installer_env(&mut command, &sandbox);
     let output = command.output().expect("run the installed build");
-    let new_pid = supervisor_pid_after(&socket, Some(old_pid));
-    // The installer always takes the old daemon down: restarted or stopped.
+    let new_pid = if output.status.success() {
+        supervisor_pid_after(&socket, Some(old_pid))
+    } else {
+        // A failure after the restart step can still leave a detached successor
+        // listening on the socket; probe briefly so teardown always kills it.
+        supervisor_pid_after_timeout(&socket, Some(old_pid), std::time::Duration::from_secs(2))
+    };
+    if new_pid.is_none() {
+        let _ = old_daemon.kill();
+    }
     let _ = old_daemon.wait();
     if let Some(pid) = new_pid {
         let _ = Command::new("kill").arg(pid.to_string()).status();
@@ -772,8 +780,16 @@ fn an_installer_run_restarts_the_running_daemon() {
 
 /// The `supervisorPid` the daemon on `socket` greets with, once it differs from `previous`.
 fn supervisor_pid_after(socket: &Path, previous: Option<u64>) -> Option<u64> {
+    supervisor_pid_after_timeout(socket, previous, std::time::Duration::from_secs(60))
+}
+
+fn supervisor_pid_after_timeout(
+    socket: &Path,
+    previous: Option<u64>,
+    timeout: std::time::Duration,
+) -> Option<u64> {
     use std::io::BufRead as _;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
