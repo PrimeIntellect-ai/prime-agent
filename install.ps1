@@ -64,6 +64,8 @@ $ErrorActionPreference = 'Stop'
 # installs out of the box too.
 $DownloadBaseUrlDefault = 'https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev'
 $ReleaseChannelDefault = 'stable'
+$GitHubReleaseVersionDefault = ''
+$GitHubReleaseBaseUrl = 'https://github.com/PrimeIntellect-ai/prime-agent'
 
 # The installer-owned bookkeeping, initialized BEFORE any Fail can run
 # (under `irm | iex` the script scope is the caller's session: ambient
@@ -204,6 +206,10 @@ if ($baseUrl -notmatch '^https://') {
 }
 $baseUrl = $baseUrl.TrimEnd('/')
 if (@('stable', 'beta') -notcontains $channel) { Fail "unknown release channel: $channel (stable or beta)" }
+$githubRelease = $baseUrl -ceq $GitHubReleaseBaseUrl
+if ($githubRelease -and $channel -ne 'stable') {
+    Fail 'the GitHub installer serves stable releases. Use the Prime Agent nightly installer for beta builds.'
+}
 # The prefix does not need to exist (a fresh Windows profile has no
 # $HOME\.local; the share/bin creation below makes it), but it must name
 # a directory path, not an existing FILE.
@@ -321,11 +327,28 @@ $manifest = $null
 $row = $null
 if ($versionPin) {
     $version = $versionPin.Trim().TrimStart('v')
-    Write-Host "installing prime-agent $version (pinned) from the $channel channel ($platform)"
+} elseif ($githubRelease) {
+    # The published installer carries its own tag. All requests stay on
+    # that release even if the latest alias moves during installation.
+    $version = $GitHubReleaseVersionDefault.TrimStart('v')
 } else {
     $pair = Read-ChannelPair $channel
     $version = $pair.Version
     $manifest = $pair.Manifest
+}
+if ($githubRelease -and $version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    Fail 'use the published GitHub installer or set PRIME_AGENT_VERSION to a stable version such as v0.10.5'
+}
+$releasePrefix = if ($githubRelease) { "releases/download/v$version" } else { "releases/v$version" }
+if ($versionPin) {
+    Write-Host "installing prime-agent $version (pinned) from the $channel channel ($platform)"
+} else {
+    if ($githubRelease) {
+        $manifest = Invoke-RestMethod -Uri "$baseUrl/$releasePrefix/latest.json" -UseBasicParsing
+        if ([string]$manifest.version -notin @($version, "v$version")) {
+            Fail "the GitHub manifest at $baseUrl/$releasePrefix/latest.json does not match v$version"
+        }
+    }
     $row = Find-PlatformRow $manifest $version
     if (-not $row) {
         Fail "no artifact row for platform $platform in the $channel manifest; the installer will not switch release channels automatically"
@@ -341,7 +364,6 @@ if ($versionPin) {
 }
 
 # --- the tarball + SHA256SUMS from the versioned release prefix ----------------
-$releasePrefix = "releases/v$version"
 $download = Join-Path ([IO.Path]::GetTempPath()) ("prime-agent-download-{0}" -f [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $download | Out-Null
 $script:primeAgentInstallScratch = $download
@@ -406,16 +428,6 @@ $payloadExe = Join-Path $stage 'prime-agent.exe'
 if (-not (Test-Path $payloadExe -PathType Leaf)) { Fail "the tarball did not contain a prime-agent.exe payload" }
 Step-Ok 'extracted' $expectedFile
 
-# The ownership marker (install-rust.sh's exact write shape — the update
-# funnel's channel-stickiness read keys on it).
-$channelLine = "install-rust.sh channel $channel"
-$marker = "$channelLine`nversion $version"
-# -Encoding Ascii keeps the marker byte-exact: Set-Content's default
-# encoding follows $PSDefaultParameterValues['*:Encoding'] (UTF-16 or a
-# BOM), and the update funnel's channel-stickiness read + the rollback's
-# marker validation grep the raw ASCII line.
-Set-Content -LiteralPath (Join-Path $stage '.prime-agent-install') -Value $marker -Encoding Ascii -NoNewline
-
 # The launcher paths (the section below the publish writes both).
 $launcher = Join-Path $bin 'prime-agent.cmd'
 $shLauncher = Join-Path $bin 'prime-agent'
@@ -445,6 +457,16 @@ try {
 # The lock rides every exit path from here: Fail releases it, and the
 # publish's finally releases + clears it.
 $script:primeAgentInstallLock = $lockDir
+
+# Use the live marker under the lock so nightly keeps the last selected
+# stable source. ASCII is also readable by the shell installer's rollback.
+$marker = "install-rust.sh channel $channel`nversion $version"
+$liveMarker = Join-Path $share '.prime-agent-install'
+if ($githubRelease -or ($channel -eq 'beta' -and (Test-Path -LiteralPath $liveMarker -PathType Leaf) -and
+        ((Get-Content -LiteralPath $liveMarker) -ccontains 'stable source github'))) {
+    $marker += "`nstable source github"
+}
+Set-Content -LiteralPath (Join-Path $stage '.prime-agent-install') -Value $marker -Encoding Ascii -NoNewline
 
 $published = $false
 $rollback = $null

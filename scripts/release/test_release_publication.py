@@ -153,6 +153,37 @@ class PublicationTests(unittest.TestCase):
     def refresh(self, **env):
         return self.run_step('Refresh the rolling nightly release', **env)
 
+    def test_stable_github_aliases_match_each_platform_and_installers_pin_the_tag(self):
+        version = 'v1.2.3'
+        platforms = ('darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64', 'win32-x64')
+        (self.root / 'verification-source').symlink_to(REPO, target_is_directory=True)
+        for platform in platforms:
+            (self.out / f'prime-agent-{version[1:]}-{platform}.tar.gz').write_text(platform)
+
+        result = self.run_step('Prepare stable GitHub download aliases and installers',
+                               RELEASE_VERSION=version)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        assets = self.root / 'github-release-assets'
+        sums = {}
+        for platform in platforms:
+            name = f'prime-agent-{platform}.tar.gz'
+            self.assertEqual((assets / name).read_text(), platform)
+            sums[name] = hashlib.sha256(platform.encode()).hexdigest()
+        self.assertEqual(
+            dict((name, sha) for sha, name in
+                 (line.split() for line in (assets / 'SHA256SUMS-unversioned').read_text().splitlines())),
+            sums,
+        )
+        repo = 'https://github.com/owner/repo'
+        shell = (assets / 'install.sh').read_text()
+        self.assertIn(f'DOWNLOAD_BASE_URL_DEFAULT="{repo}"', shell)
+        self.assertIn(f'GITHUB_RELEASE_BASE_URL="{repo}"', shell)
+        self.assertIn(f'GITHUB_RELEASE_VERSION_DEFAULT="{version}"', shell)
+        powershell = (assets / 'install.ps1').read_text()
+        self.assertIn(f"$DownloadBaseUrlDefault = '{repo}'", powershell)
+        self.assertIn(f"$GitHubReleaseBaseUrl = '{repo}'", powershell)
+        self.assertIn(f"$GitHubReleaseVersionDefault = '{version}'", powershell)
+
     def test_existing_release_preserves_complete_payload_and_checksums(self):
         result = self.refresh()
         self.assertEqual(result.returncode, 0, result.stderr)

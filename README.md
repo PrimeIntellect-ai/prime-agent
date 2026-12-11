@@ -54,6 +54,40 @@ irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex
 
 The Windows installer downloads the latest stable Windows x64 build and verifies its checksum before installation.
 
+### Install from GitHub Releases
+
+On macOS and Linux, or in Git Bash on Windows:
+
+```sh
+curl -fsSL https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/install.sh | sh
+```
+
+In Windows PowerShell:
+
+```powershell
+irm https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/install.ps1 | iex
+```
+
+Set `PRIME_AGENT_VERSION` for the installer process to install an older stable release that publishes a binary for your platform:
+
+```sh
+curl -fsSL https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/install.sh | PRIME_AGENT_VERSION=v0.10.5 sh
+```
+
+Each tagged release that includes an installer also has its own URL, `/releases/download/vX.Y.Z/install.sh` (or `install.ps1`), which installs that tag by default. The pin applies to the install itself. Future stable updates and update checks from a GitHub install use GitHub Releases on builds that support this installer source. Nightly builds use the Prime Agent download service.
+
+For a direct archive, use one of the stable download links below or choose a versioned archive and its `SHA256SUMS` from [the release for that tag](https://github.com/PrimeIntellect-ai/prime-agent/releases). For example, `/releases/download/v0.10.5/prime-agent-0.10.5-linux-x64.tar.gz` downloads Linux x64 for v0.10.5.
+
+| Platform | Latest stable archive |
+| --- | --- |
+| macOS Apple Silicon | [darwin-arm64](https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/prime-agent-darwin-arm64.tar.gz) |
+| macOS Intel | [darwin-x64](https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/prime-agent-darwin-x64.tar.gz) |
+| Linux ARM64 | [linux-arm64](https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/prime-agent-linux-arm64.tar.gz) |
+| Linux x64 | [linux-x64](https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/prime-agent-linux-x64.tar.gz) |
+| Windows x64 | [win32-x64](https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/prime-agent-win32-x64.tar.gz) |
+
+The stable archive names are listed in [SHA256SUMS-unversioned](https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/SHA256SUMS-unversioned). When verifying a download, get the archive and checksum from the same tag.
+
 ## Why Prime Agent
 
 Prime Agent combines a persistent Python control environment with durable harness state, so useful working context and reusable operating patterns can outlive a single chat window.

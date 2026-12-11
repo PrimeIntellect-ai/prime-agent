@@ -1,8 +1,7 @@
 //! The `prime-agent update` body: the TS->Rust migration path. One step —
-//! the update fetches the update channel's installer (stable: the official
-//! domain's `https://app.primeintellect.ai/prime-agent/install.sh`;
-//! nightly: the download base's `install-beta.sh`; never a GitHub raw or
-//! workflow URL) and runs it; the script uninstalls the
+//! the update fetches the channel's installer and runs it. Stable uses
+//! the Prime domain or GitHub Releases, according to the install source.
+//! Nightly uses the download base's `install-beta.sh`. The script uninstalls the
 //! TypeScript version, installs the latest Rust build of the update
 //! channel, and never touches `~/.prime/agent` (the sessions and
 //! configuration). The TUI's `/update` runs the same core out-of-band
@@ -270,14 +269,15 @@ async fn run_check(flag: Option<UpdateChannel>) -> i32 {
     };
     let running = crate::config::version();
     let channel = update_channel(flag);
-    let base = installer::download_base_url();
+    let base = installer::download_base_url(installer_channel(channel));
+    let base = base.trim_end_matches('/');
     println!("Platform: {target}");
     println!("Running:  {running}");
     println!("Channel:  {}", channel.wire_name());
     let latest = pa_core::update::release::latest_release(
         running,
         Some(channel),
-        &base,
+        base,
         std::time::Duration::from_secs(10),
     )
     .await;
