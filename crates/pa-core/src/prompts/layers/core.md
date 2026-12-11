@@ -194,6 +194,7 @@ prime-agent can publish a local file or directory as a private static Hugging Fa
 - `artifact.list(*, namespace: str | None = None, limit: int = 20) -> dict`: list static artifact Spaces under the namespace
 - `artifact.delete(repo_id: str) -> dict`: delete an artifact Space by `namespace/slug`
 - `artifact.whoami() -> dict`: inspect the signed-in Hugging Face user, organizations, and default artifact namespace
+
 ## MCP
 
 prime-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.
