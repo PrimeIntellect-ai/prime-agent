@@ -239,6 +239,10 @@ fn keyboard_capability(env: &TerminalEnvironment<'_>) -> KeyboardCapability {
     if env.kitty_window_id.is_some()
         || env.ghostty_resources_dir.is_some()
         || matches!(env.term_program, Some("kitty" | "ghostty"))
+        || env
+            .term_program
+            .is_some_and(|program| program.eq_ignore_ascii_case("rex"))
+        || term.eq_ignore_ascii_case("xterm-rex")
     {
         return KeyboardCapability::Supported;
     }
@@ -802,6 +806,70 @@ mod tests {
             KeyboardCapability::Unsupported
         };
         assert_eq!(keyboard_capability(&env), expected);
+    }
+
+    #[test]
+    fn rex_terminal_markers_skip_kitty_probe_unless_gated() {
+        let expected_supported = if cfg!(unix) {
+            KeyboardCapability::Supported
+        } else {
+            KeyboardCapability::Unsupported
+        };
+        let expected_unknown = if cfg!(unix) {
+            KeyboardCapability::Unknown
+        } else {
+            KeyboardCapability::Unsupported
+        };
+        for env in [
+            TerminalEnvironment {
+                term_program: Some("rex"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term_program: Some("Rex"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term: Some("xterm-rex"),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(keyboard_capability(&env), expected_supported);
+        }
+        for env in [
+            TerminalEnvironment {
+                term_program: Some("rex"),
+                tmux: Some("/tmp/tmux-1000/default"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term: Some("xterm-rex"),
+                tmux: Some("/tmp/tmux-1000/default"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term_program: Some("rex"),
+                term: Some("tmux-256color"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term_program: Some("rex"),
+                term: Some("screen-256color"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term_program: Some("rex"),
+                ssh_connection: Some("1.2.3.4 1234 5.6.7.8 22"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term: Some("xterm-rex"),
+                ssh_tty: Some("/dev/pts/0"),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(keyboard_capability(&env), expected_unknown);
+        }
     }
 
     #[test]
