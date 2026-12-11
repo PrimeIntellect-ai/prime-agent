@@ -918,6 +918,7 @@ pub(crate) fn attach_data(id: &str, compacting: bool) -> Value {
                     "activeSessionId": "s1",
                     "cwd": "/tmp",
                     "sessionId": "sess-1",
+                    "sessionFile": "/tmp/sess-1.jsonl",
                     "sessionName": "terminal state differential",
                     "model": null,
                     "isStreaming": false,

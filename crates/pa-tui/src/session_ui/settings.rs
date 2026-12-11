@@ -182,8 +182,9 @@ impl SessionUi {
             self.note("Import cancelled", view);
             return Ok(());
         }
-        // The replacement's fresh branch renders from scratch, then the status row
-        // lands.
+        // The replacement's roster delta supplies its new saved file.
+        self.session_file = None;
+        self.resume_changed = true;
         self.rebuild_transcript(view).await;
         self.refresh_stats().await;
         // The transcript rebuild ran before the refresh, so the refreshed context usage rides the

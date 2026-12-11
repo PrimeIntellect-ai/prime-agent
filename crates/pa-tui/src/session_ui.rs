@@ -167,6 +167,8 @@ pub(crate) struct SessionUi {
     pub(crate) attach_cursor_present: bool,
     session_name: Option<String>,
     cwd: PathBuf,
+    session_cwd: PathBuf,
+    resume_changed: bool,
     session_dir: Option<PathBuf>,
     script_path: Option<PathBuf>,
     model_selection: ModelSelection,
@@ -538,6 +540,21 @@ impl SessionUi {
             crate::program_status::Status::Working
         } else {
             self.settled.unwrap_or(crate::program_status::Status::Idle)
+        }
+    }
+
+    /// Report the attached session via OSC 7577, or clear on ephemeral sessions.
+    pub(crate) fn report_program_resume(&mut self) {
+        use crate::program_resume::Target;
+        if std::mem::take(&mut self.resume_changed) {
+            match self.session_file.as_deref() {
+                Some(file) => Target::Chat {
+                    file: std::path::Path::new(file),
+                    cwd: &self.session_cwd,
+                },
+                None => Target::Clear,
+            }
+            .report();
         }
     }
 

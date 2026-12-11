@@ -90,6 +90,9 @@ fn diff_chat_child_mode() {
     let Some(socket) = std::env::var(CHILD_SOCKET_ENV).ok() else {
         return;
     };
+    if let Ok(token) = std::env::var("TEST_RESUME_TOKEN") {
+        pa_tui::program_resume::set_token(token);
+    }
     let options = child_options(PathBuf::from(socket));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -259,6 +262,26 @@ fn exit_without_status_clear(mut harness: DifferentialHarness, what: &str) -> Ve
     stream
 }
 
+#[test]
+fn resume_registers_once_and_clears_on_explicit_exit() {
+    let _lock = harness_lock();
+    let spec = ChildSpec::new("chat").env("TEST_RESUME_TOKEN", "dummy-token-replace-me");
+    let harness = program_status_harness(&spec);
+    let stream = exit_without_status_clear(harness, "OSC 7577 explicit exit");
+    let text = String::from_utf8_lossy(&stream);
+    let reports: Vec<_> = text
+        .split("\x1b]7577;")
+        .skip(1)
+        .map(|s| s.split_once("\x1b\\").unwrap().0)
+        .collect();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].contains(
+        ":argv=cHJpbWUtYWdlbnQ=,LS1yZXN1bWU=,L3RtcC9zZXNzLTEuanNvbmw=:cwd=L3RtcA==:mac="
+    ));
+    assert!(reports[1].contains(":clear=1:mac="));
+    assert!(!text.contains("dummy-token-replace-me"));
+}
+
 /// OSC 7501 (program status): working for the whole multi-step run, idle
 /// after an interrupt (Esc, then Ctrl+C), done at a run's normal end; the
 /// exact report sequence proves no idle between steps and no stale done.
@@ -302,6 +325,7 @@ fn program_status_stays_silent_without_a_detection_reply() {
     harness.wait_from(mark, b"status-retry-sentinel", "the run went on");
     let stream = exit_without_status_clear(harness, "the unsupported program-status route");
     assert!(status_reports(&stream).is_empty());
+    assert!(find_subsequence(&stream, b"\x1b]7577;").is_none());
 }
 
 /// Each way a run fails or is cancelled reports exactly one settle: error

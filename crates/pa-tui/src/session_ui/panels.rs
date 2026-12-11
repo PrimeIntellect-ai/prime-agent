@@ -55,6 +55,13 @@ impl SessionUi {
             let Some(agent_id) = entry.get("agentId").and_then(Value::as_str) else {
                 continue;
             };
+            // A fork or import replaces the saved session in the same live worker.
+            if let Some(summary) = entry.get("summary").filter(|s| {
+                s.get("activeSessionId").and_then(Value::as_str)
+                    == Some(self.active_session_id.as_str())
+            }) {
+                self.sync_resume_target(Some(summary));
+            }
             if let Some(existing) = self
                 .roster
                 .iter_mut()
