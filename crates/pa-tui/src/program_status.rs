@@ -9,7 +9,9 @@
 //! terminal drops `working` itself and keeps `done`/`error` for the user
 //! (the protocol's "Lifetime").
 
-use std::io::Write;
+use base64::Engine as _;
+use std::fmt::Write as _;
+use std::io::Write as _;
 
 /// The app key every report repeats (each report replaces its record).
 const APP: &str = "prime-agent";
@@ -18,22 +20,34 @@ const APP: &str = "prime-agent";
 /// protocol's "Feature detection").
 const BASE_STATES: [&str; 5] = ["idle", "working", "done", "blocked", "error"];
 
-/// The statuses the TUI reports.
+/// The blocked kinds a detection reply without `kinds=` accepts (fixed by the
+/// protocol's "Feature detection").
+const BASE_KINDS: [&str; 3] = ["permission", "question", "auth"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     Working,
     Idle,
     Done,
     Error,
+    Blocked(BlockedKind),
 }
 
 impl Status {
     fn word(self) -> &'static str {
         match self {
-            Status::Working => "working",
-            Status::Idle => "idle",
-            Status::Done => "done",
-            Status::Error => "error",
+            Self::Working => "working",
+            Self::Idle => "idle",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Blocked(_) => "blocked",
         }
     }
 }
@@ -43,8 +57,11 @@ impl Status {
 enum Support {
     Pending,
     Unsupported,
-    /// The states the terminal accepts.
-    Supported(Vec<String>),
+    /// The states and blocked kinds the terminal accepts.
+    Supported {
+        states: Vec<String>,
+        kinds: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -52,36 +69,50 @@ struct Reporter {
     support: Support,
     /// The status the surface currently reports.
     current: Option<Status>,
-    /// The state word the terminal last received.
-    written: Option<&'static str>,
+    written: Option<Status>,
 }
 
 impl Reporter {
-    /// The state word owed to the terminal: the current status, or `idle`
-    /// when the terminal does not accept it (the protocol's fallback to a
-    /// listed state), unless the terminal already has it.
-    fn owed(&self) -> Option<&'static str> {
-        let Support::Supported(states) = &self.support else {
+    fn owed(&self) -> Option<Status> {
+        let Support::Supported { states, .. } = &self.support else {
             return None;
         };
-        let accepted = |word: &&str| states.iter().any(|state| state == word);
-        let word = [self.current?.word(), Status::Idle.word()]
+        [self.current?, Status::Idle]
             .into_iter()
-            .find(accepted)?;
-        (self.written != Some(word)).then_some(word)
+            .find(|status| states.iter().any(|state| state == status.word()))
+            .filter(|status| Some(*status) != self.written)
+    }
+
+    fn payload(&self, status: Status) -> String {
+        let mut body = format!("\x1b]7501;state={}:app={APP}", status.word());
+        if let (Status::Blocked(kind), Support::Supported { kinds, .. }) = (status, &self.support) {
+            // Notifications can leave the terminal. Never include prompt text, URLs or credentials.
+            let (kind, message) = match kind {
+                BlockedKind::Auth => ("auth", "Sign in required"),
+                BlockedKind::Permission => ("permission", "Confirmation required"),
+                BlockedKind::Question => ("question", "Waiting for your choice"),
+            };
+            if kinds.iter().any(|accepted| accepted == kind) {
+                let _ = write!(body, ":kind={kind}");
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(message);
+            let _ = write!(body, ":msg={encoded}");
+        }
+        body.push_str("\x1b\\");
+        body
     }
 
     fn flush(&mut self) {
-        let Some(word) = self.owed() else {
+        let Some(status) = self.owed() else {
             return;
         };
         let mut out = std::io::stdout();
         if out
-            .write_all(format!("\x1b]7501;state={word}:app={APP}\x1b\\").as_bytes())
+            .write_all(self.payload(status).as_bytes())
             .and_then(|()| out.flush())
             .is_ok()
         {
-            self.written = Some(word);
+            self.written = Some(status);
         }
     }
 }
@@ -110,11 +141,14 @@ pub(crate) fn report(status: Status) {
 pub(crate) fn detected(reply: Option<crossterm::terminal::ProgramStatusSupport>) {
     let mut reporter = reporter();
     reporter.support = match reply {
-        Some(reply) => Support::Supported(
-            reply
+        Some(reply) => Support::Supported {
+            states: reply
                 .states
                 .unwrap_or_else(|| BASE_STATES.map(str::to_string).to_vec()),
-        ),
+            kinds: reply
+                .kinds
+                .unwrap_or_else(|| BASE_KINDS.map(str::to_string).to_vec()),
+        },
         None => Support::Unsupported,
     };
     reporter.flush();
@@ -139,25 +173,50 @@ mod tests {
         }
     }
 
-    fn supported(states: &[&str]) -> Support {
-        Support::Supported(states.iter().map(ToString::to_string).collect())
+    fn supported(states: &[&str], kinds: &[&str]) -> Support {
+        Support::Supported {
+            states: states.iter().map(ToString::to_string).collect(),
+            kinds: kinds.iter().map(ToString::to_string).collect(),
+        }
     }
 
     #[test]
-    fn only_a_supporting_terminal_is_owed_a_report() {
+    fn only_supported_changes_are_reported() {
         assert_eq!(reporter(Support::Pending, Status::Working).owed(), None);
         assert_eq!(reporter(Support::Unsupported, Status::Working).owed(), None);
-        let mut supporting = reporter(supported(&BASE_STATES), Status::Working);
-        assert_eq!(supporting.owed(), Some("working"));
-        supporting.written = Some("working");
-        assert_eq!(supporting.owed(), None, "an unchanged status is not resent");
+        let mut r = reporter(supported(&BASE_STATES, &BASE_KINDS), Status::Working);
+        assert_eq!(r.owed(), Some(Status::Working));
+        r.written = r.owed();
+        assert_eq!(r.owed(), None);
+        for kind in [
+            BlockedKind::Auth,
+            BlockedKind::Question,
+            BlockedKind::Permission,
+        ] {
+            r.current = Some(Status::Blocked(kind));
+            assert_eq!(r.owed(), r.current);
+            r.written = r.owed();
+            assert_eq!(r.owed(), None);
+        }
     }
 
     #[test]
-    fn an_unaccepted_state_falls_back_to_idle_or_nothing() {
-        let without_done = supported(&["idle", "working", "blocked", "error"]);
-        assert_eq!(reporter(without_done, Status::Done).owed(), Some("idle"));
-        assert_eq!(reporter(supported(&["working"]), Status::Done).owed(), None);
+    fn blocked_respects_advertised_states_and_kinds() {
+        let blocked = Status::Blocked(BlockedKind::Auth);
+        let mut r = reporter(supported(&BASE_STATES, &BASE_KINDS), blocked);
+        assert_eq!(
+            r.payload(blocked),
+            "\x1b]7501;state=blocked:app=prime-agent:kind=auth:msg=U2lnbiBpbiByZXF1aXJlZA==\x1b\\"
+        );
+        r.support = supported(&BASE_STATES, &["question"]);
+        assert_eq!(
+            r.payload(blocked),
+            "\x1b]7501;state=blocked:app=prime-agent:msg=U2lnbiBpbiByZXF1aXJlZA==\x1b\\"
+        );
+        r.support = supported(&["working", "idle"], &[]);
+        assert_eq!(r.owed(), Some(Status::Idle));
+        r.support = supported(&["working"], &[]);
+        assert_eq!(r.owed(), None);
     }
 
     #[test]
