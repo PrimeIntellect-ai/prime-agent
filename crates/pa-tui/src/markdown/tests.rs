@@ -2055,3 +2055,170 @@ fn screen_clearing_sequences_in_message_text_never_reach_the_terminal() {
     }
     assert_eq!(visible.trim_end(), "keeponetwocthreefour");
 }
+
+#[test]
+fn inline_math_renders_latex_symbols_scripts_and_structures() {
+    let style = MarkdownStyle::default();
+    let cases = [
+        (r"$\leftrightarrow$", "↔"),
+        (r"$\to$", "→"),
+        (r"$\rightarrow$ and $\leftarrow$", "→ and ←"),
+        (r"$\Rightarrow$ and $\Leftrightarrow$", "⇒ and ⇔"),
+        (r"$x \le 8$", "x ≤ 8"),
+        (r"$y \ge 0$ and $a \neq b$", "y ≥ 0 and a ≠ b"),
+        (r"$x \approx 3.14$", "x ≈ 3.14"),
+        (
+            r"$2 \times 3 = 6$ and $a \cdot b \pm 1$",
+            "2 × 3 = 6 and a · b ± 1",
+        ),
+        (
+            r"$\infty$, $\sum_{i=1}^{n} x_i$, $\prod_{k=1}^{n} a_k$",
+            "∞, ∑ᵢ₌₁ⁿ xᵢ, ∏ₖ₌₁ⁿ aₖ",
+        ),
+        (
+            r"$\alpha + \beta = \Delta$, $\Sigma$, $\omega$",
+            "α + β = Δ, Σ, ω",
+        ),
+        (
+            r"$\forall x \in \mathbb{R}, \{a, b\} \subseteq S$",
+            "∀ x ∈ ℝ, {a, b} ⊆ S",
+        ),
+        (r"$x^2 + y^{10} + x^{-1}$", "x² + y¹⁰ + x⁻¹"),
+        (
+            r"$a_i + b_{i+1}$ and $e^{x + 1}$",
+            "aᵢ + bᵢ₊₁ and e^(x + 1)",
+        ),
+        (r"$f^\prime(x)$", "f′(x)"),
+        (r"$\frac{1}{2}$ and $\frac{a + b}{c}$", "1/2 and (a + b)/c"),
+        (
+            r"$\sqrt{2}$, $\sqrt{x + 1}$, $\sqrt[3]{8}$",
+            "√2, √(x + 1), ³√8",
+        ),
+        (r"$O(n \log n)$ in $5\text{ ms}$", "O(n log n) in 5 ms"),
+        (r"$\left(x + y\right)$", "(x + y)"),
+        (
+            r"parent$\leftrightarrow$child and A$\to$B",
+            "parent↔child and A→B",
+        ),
+        (r"$\unknowncmd + 1$", r"\unknowncmd + 1"),
+        (r"$\$5$", "$5"),
+        (r"$a * b * c$", "a * b * c"),
+    ];
+    for (input, expected) in cases {
+        let spans = render_inline(input, &style);
+        let text: String = spans.iter().map(|s| s.content.as_str()).collect();
+        assert_eq!(text, expected, "input: {input}");
+        assert!(
+            spans.iter().all(|s| s.style.add_modifier.is_empty()),
+            "math should not trigger emphasis modifiers for {input}: {spans:?}"
+        );
+    }
+}
+
+#[test]
+fn inline_math_preserves_currency_shell_vars_escapes_and_code() {
+    let style = MarkdownStyle::default();
+    let unchanged = [
+        "$50",
+        "$100",
+        "Costs $10 and $20.",
+        "Range $50-$100 or $50/$100",
+        "Prices $50, $100, and $200",
+        "echo $HOME",
+        "$PATH and ${FOO}",
+        "$HOME/$PATH and $FOO:$BAR",
+        "${FOO}/${BAR} and $(foo)/$(bar)",
+        "echo $$",
+        "for i in $(ls /a/b); do echo processing $i; done",
+        "$ x $ and $ x$ and $x $",
+        r"$$x \le 8$$",
+    ];
+    for input in unchanged {
+        let spans = render_inline(input, &style);
+        let text: String = spans.iter().map(|s| s.content.as_str()).collect();
+        assert_eq!(text, input, "ordinary `$` text was altered: {input}");
+    }
+
+    for (input, expected) in [
+        (
+            r"Between $10 and $20, $x \le 8$ holds",
+            "Between $10 and $20, x ≤ 8 holds",
+        ),
+        (r"$100 ($x \le 5$)", "$100 (x ≤ 5)"),
+        (r"$100 ($\le 5$)", "$100 (≤ 5)"),
+        (r"\$\to\$ and \$10", r"$\to$ and $10"),
+    ] {
+        let spans = render_inline(input, &style);
+        let text: String = spans.iter().map(|s| s.content.as_str()).collect();
+        assert_eq!(text, expected, "input: {input}");
+    }
+
+    // Inline code spans keep LaTeX math literal with code styling.
+    let code_spans = render_inline(r"`$\leftrightarrow$` and `$\to$`", &style);
+    let code_text: String = code_spans.iter().map(|s| s.content.as_str()).collect();
+    assert_eq!(code_text, r"$\leftrightarrow$ and $\to$");
+    assert_eq!(code_spans[0].style, style.code);
+    assert_eq!(code_spans[2].style, style.code);
+}
+
+#[test]
+fn inline_math_preserves_formatting_and_geometry_parity() {
+    let style = MarkdownStyle::default();
+    let bold_spans = render_inline(r"**$x \le 8$**", &style);
+    assert_eq!(
+        bold_spans
+            .iter()
+            .map(|s| s.content.as_str())
+            .collect::<String>(),
+        "x ≤ 8"
+    );
+    assert!(bold_spans[0].style.add_modifier.contains(Modifier::BOLD));
+
+    let doc = "\
+# Section $\\alpha$
+
+Compare $x \\le 8$ with $a \\leftrightarrow b$ and `$\\to$` and $10 to $20.
+
+- Item $2^n \\ge 1$
+- Shell $HOME/$PATH
+
+> Quoted $\\Delta \\to \\infty$
+
+| Expr | Bound |
+| --- | --- |
+| $x^2$ | $x \\le 8$ |
+
+```tex
+$\\leftrightarrow$
+```";
+    for width in [12, 24, 40, 80] {
+        let rows = render_markdown(doc, width, &style);
+        assert_eq!(
+            markdown_row_count(doc, width, &style),
+            rows.len(),
+            "row count diverged at width {width}"
+        );
+    }
+    let wide = render_markdown(doc, 80, &style);
+    let rendered: Vec<String> = wide
+        .iter()
+        .map(|row| row.iter().map(|s| s.content.as_str()).collect())
+        .collect();
+    let joined = rendered.join("\n");
+    assert!(joined.contains("Section α"), "{joined}");
+    assert!(
+        joined.contains("Compare x ≤ 8 with a ↔ b and $\\to$ and $10 to $20."),
+        "{joined}"
+    );
+    assert!(joined.contains("2ⁿ ≥ 1"), "{joined}");
+    assert!(joined.contains("$HOME/$PATH"), "{joined}");
+    assert!(joined.contains("Quoted Δ → ∞"), "{joined}");
+    assert!(joined.contains("x²"), "{joined}");
+    // Fenced code stays literal.
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains(r"$\leftrightarrow$")),
+        "{joined}"
+    );
+}

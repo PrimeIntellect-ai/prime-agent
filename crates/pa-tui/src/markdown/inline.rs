@@ -94,6 +94,21 @@ fn render_inline_ctx(
                 continue;
             }
         }
+        // inline LaTeX math: $...$
+        if c == '$' {
+            if bytes.get(i + 1) == Some(&'$') {
+                while i < bytes.len() && bytes[i] == '$' {
+                    buf.push('$');
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some((rendered, next)) = super::math::inline_math_at(&bytes, i) {
+                buf.push_str(&rendered);
+                i = next;
+                continue;
+            }
+        }
         // links: [text](url)
         if c == '[' {
             let mut j = i + 1;
