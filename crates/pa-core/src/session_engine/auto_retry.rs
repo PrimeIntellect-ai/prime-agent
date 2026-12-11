@@ -62,7 +62,8 @@ pub type AuthRecoveryFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = AuthRecovery> + Send>>;
 
 /// Consulted before a credential rejection's one retry.
-pub type AuthRecoveryCallback<'a> = &'a mut dyn FnMut(&AssistantMessage) -> AuthRecoveryFuture;
+pub type AuthRecoveryCallback<'a> =
+    &'a mut (dyn FnMut(&AssistantMessage) -> AuthRecoveryFuture + Send);
 
 /// The failed turn carrying the recovery's error, when the recovery ends it.
 pub(super) async fn end_turn_on_auth_rejection(

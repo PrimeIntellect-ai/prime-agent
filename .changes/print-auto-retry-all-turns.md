@@ -1,0 +1,1 @@
+- Headless `-p` runs now retry transient provider failures (HTTP 429/5xx) on every turn: `/goal` turns, the follow-up turns that drain child replies and background notices, and inline subagent turns, not only the CLI prompts.

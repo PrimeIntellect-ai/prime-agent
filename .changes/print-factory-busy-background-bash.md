@@ -1,0 +1,1 @@
+- Headless `-p` factory children that leave a background `bash()` running now report their task work as busy until the command ends, matching daemon-run factories.

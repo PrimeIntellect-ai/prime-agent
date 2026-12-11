@@ -1,0 +1,1 @@
+- `rlm.factory.help()` now documents that a foreach state's `json` output binds a per-instance list in item order (`[]` for zero items), that every instance must carry the port, and that capture-failure retries target only the instances that missed it.
