@@ -294,6 +294,9 @@ impl Supervisor {
             "spawnedByRequestId",
             "systemPrompt",
             "appendSystemPrompt",
+            // The session's explicit delegation effort: a dropped key
+            // respawns the child without its prompt layer.
+            "subagentEffort",
             "skills",
             "promptTemplates",
             "autonomous",

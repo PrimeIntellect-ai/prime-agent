@@ -491,6 +491,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         Home {

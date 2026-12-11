@@ -47,6 +47,7 @@ async fn scripted_engine(
         mcp_manager: None,
         model: Some(scripted_model()),
         thinking_level: None,
+        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: vec![],
         custom_system_prompt: None,

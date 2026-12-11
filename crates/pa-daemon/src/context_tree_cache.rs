@@ -692,6 +692,7 @@ mod tests {
                     factory: Some(tag.clone()),
                     decision_child: false,
                     refine_child: false,
+                    subagent_effort: None,
                 })
                 .unwrap();
         }
@@ -712,6 +713,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         record_spend(&agent_dir, &live_file);
@@ -784,6 +786,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         record_spend(agent_dir, &child);
@@ -863,6 +866,7 @@ mod tests {
                     factory: None,
                     decision_child: false,
                     refine_child: false,
+                    subagent_effort: None,
                 })
                 .unwrap();
             ledger

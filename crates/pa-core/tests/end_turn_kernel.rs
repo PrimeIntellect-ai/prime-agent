@@ -184,6 +184,7 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         agent_dir,
         model: Some(model),
         thinking_level: None,
+        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,

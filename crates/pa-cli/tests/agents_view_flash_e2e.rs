@@ -398,6 +398,7 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .expect("append spawn edge");
     }

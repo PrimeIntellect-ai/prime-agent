@@ -7,6 +7,10 @@ use serde_json::Value;
 /// `THINKING_LEVELS`; the values live in `pa-types`.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/// Subagent-effort levels the RLM surface accepts (the `subagentEffort`
+/// spawn kwarg); the values live in `pa-types`.
+pub const SUBAGENT_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
 const RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH: usize = 64;
 pub const DEFAULT_RLM_MODEL_SEARCH_LIMIT: usize = 8;
 pub const MAX_RLM_MODEL_SEARCH_LIMIT: usize = 20;
@@ -86,6 +90,31 @@ pub fn normalize_requested_rlm_subagent_thinking_level(
     Ok(Some(matched))
 }
 
+/// Validate the requested subagent effort. `None` when absent.
+///
+/// # Errors
+///
+/// Returns an error, prefixed with `operation`, when the effort is unknown.
+pub fn normalize_requested_rlm_subagent_effort(
+    value: Option<&str>,
+    operation: &str,
+) -> anyhow::Result<Option<&'static str>> {
+    let Some(value) = value else { return Ok(None) };
+    let effort = value.trim().to_lowercase();
+    let Some(matched) = SUBAGENT_EFFORT_LEVELS
+        .iter()
+        .find(|candidate| **candidate == effort)
+    else {
+        return Err(error(
+            operation,
+            &format!(
+                "subagentEffort must be one of: {}",
+                SUBAGENT_EFFORT_LEVELS.join(", ")
+            ),
+        ));
+    };
+    Ok(Some(matched))
+}
 /// Validate the requested model override. `None` when absent.
 ///
 /// # Errors
@@ -369,6 +398,28 @@ pub fn kwargs_from_payload(payload: &Value) -> serde_json::Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_subagent_effort() {
+        assert_eq!(
+            normalize_requested_rlm_subagent_effort(None, "rlm.spawn").unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_requested_rlm_subagent_effort(Some(" High "), "rlm.spawn").unwrap(),
+            Some("high")
+        );
+        assert!(
+            normalize_requested_rlm_subagent_effort(Some("xhigh"), "rlm.spawn").is_err(),
+            "an unknown effort is rejected instead of defaulting"
+        );
+        assert_eq!(
+            normalize_requested_rlm_subagent_effort(Some("turbo"), "rlm.spawn")
+                .unwrap_err()
+                .to_string(),
+            "rlm.spawn subagentEffort must be one of: off, low, medium, high"
+        );
+    }
 
     #[test]
     fn normalizes_session_name() {
