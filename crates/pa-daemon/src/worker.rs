@@ -763,12 +763,17 @@ impl Worker {
                         }
                         return;
                     }
-                    // A quota refusal steers the full row like the inbox-off
-                    // lane: the notice never vanishes.
+                    // The notice is about this session's own work: a session
+                    // that closed since the check above is refused under the
+                    // core lock (its published store may be the successor's),
+                    // and the direct admission below drops it. A quota refusal
+                    // steers the full row like the inbox-off lane.
                     if let Some(fields) =
                         pa_core::session_engine::inbox::inbox_notice_fields(&notice)
                     {
-                        if let Some(Ok(_)) = notice_router.route(fields, Lane::Steering) {
+                        if let Some(Ok(_)) =
+                            notice_router.route_unless_closed(fields, Lane::Steering)
+                        {
                             return;
                         }
                     }
