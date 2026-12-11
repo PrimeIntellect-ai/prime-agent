@@ -1087,3 +1087,24 @@ fn interactive_resume_restores_saved_cwd_and_project_settings_unless_overridden(
         assert_eq!(tui.code_block_indent, if explicit { "  " } else { "    " });
     }
 }
+
+#[test]
+fn a_failed_attach_to_the_origin_clears_the_escape_target() {
+    let origin = Some("origin-live".to_string());
+    let attach = |id: &str| SessionSelection::Attach(id.to_string());
+    assert_eq!(
+        next_origin_active_session_id(origin.clone(), &attach("origin-live"), ""),
+        None,
+        "the origin stopped while the picker was open: Escape exits"
+    );
+    assert_eq!(
+        next_origin_active_session_id(origin.clone(), &attach("other-live"), ""),
+        origin,
+        "a failed attach to another session keeps the origin"
+    );
+    assert_eq!(
+        next_origin_active_session_id(origin, &attach("other-live"), "other-live"),
+        Some("other-live".to_string()),
+        "a live run becomes the new origin"
+    );
+}

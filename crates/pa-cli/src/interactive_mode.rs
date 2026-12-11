@@ -282,9 +282,11 @@ async fn run_agents_view_flow(
                 }
                 return Ok(());
             }
-            if !outcome.active_session_id.is_empty() {
-                origin_active_session_id = Some(outcome.active_session_id.clone());
-            }
+            origin_active_session_id = next_origin_active_session_id(
+                origin_active_session_id,
+                &ran_with.session,
+                &outcome.active_session_id,
+            );
             if let Some(scope) = outcome.agents_view_scope {
                 // Push a frame with the session as the return chat and clear the
                 // query — a filter typed to find the session would hide the subtree.
@@ -422,6 +424,24 @@ async fn run_agents_view_flow(
         base.initial_message = None;
         session_options.initial_message = None;
         handoff = Some((session_options, outcome));
+    }
+}
+
+/// The chat that Escape in the picker returns to after a handoff: the run's
+/// live session. A failed attach returns no live session; when it targeted
+/// the origin (stopped or deleted while the picker was open), the origin is
+/// gone, so Escape exits the picker instead of retrying the dead session.
+fn next_origin_active_session_id(
+    origin: Option<String>,
+    ran_with: &SessionSelection,
+    active_session_id: &str,
+) -> Option<String> {
+    if !active_session_id.is_empty() {
+        return Some(active_session_id.to_string());
+    }
+    match ran_with {
+        SessionSelection::Attach(target) if origin.as_deref() == Some(target.as_str()) => None,
+        _ => origin,
     }
 }
 
