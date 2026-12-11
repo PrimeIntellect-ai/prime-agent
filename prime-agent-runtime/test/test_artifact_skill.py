@@ -759,7 +759,7 @@ class ArtifactSkillTest(unittest.TestCase):
         bundle.mkdir()
         self._write("parent-with-tmp/index.html", "<p>hi</p>")
         fake = self._fake_hf()
-        with mock.patch.dict(os.environ, {"TMPDIR": str(bundle)}):
+        with mock.patch.object(tempfile, "tempdir", str(bundle)):
             result = asyncio.run(self.module.publish(str(bundle)))
         self.assertTrue(result["ok"])
         self.assertEqual(fake.staged["index.html"], b"<p>hi</p>")
