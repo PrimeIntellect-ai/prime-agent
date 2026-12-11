@@ -23,10 +23,9 @@ use serde_json::{json, Map, Value};
 pub use crate::kernel::rlm_runtime::RlmSpawnTarget;
 use crate::kernel::rlm_runtime::{
     find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_spawn_target,
-    normalize_requested_rlm_subagent_effort,
-    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
-    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
-    MAX_RLM_MODEL_SEARCH_LIMIT,
+    normalize_requested_rlm_subagent_effort, normalize_requested_rlm_subagent_model,
+    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
+    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;

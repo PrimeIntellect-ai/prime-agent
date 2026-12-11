@@ -1996,6 +1996,7 @@ async fn a_bot_of_a_spawn_ledger_child_is_adopted() {
             depth: 1,
             name: "worker".to_string(),
             factory: None,
+            subagent_effort: None,
             decision_child: false,
             refine_child: false,
         })
