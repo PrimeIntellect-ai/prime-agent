@@ -811,27 +811,12 @@ pub fn board_post(
 /// post's `seq` until the remaining pages are drained, then poll for new
 /// posts with `latest_seq` as the next `since_seq`.
 ///
-/// One consistent in-memory snapshot of the swarm board for reuse across
-/// batched read and tally operations without re-locking or re-parsing.
-#[derive(Debug, Clone)]
-pub struct BoardSnapshot(BoardStore);
-
-/// Load one consistent snapshot of the swarm board.
-///
 /// # Errors
 ///
-/// Errors when the board file lock or JSON parse fails.
-pub fn load_board_snapshot(board: &Path) -> anyhow::Result<BoardSnapshot> {
-    read_board(board, |store| Ok(BoardSnapshot(store.clone())))
-}
-
-/// Serve `rlm.board.read` from an already-loaded [`BoardSnapshot`].
-///
-/// # Errors
-///
-/// Errors when `limit` is out of bounds.
-pub fn board_read_from_snapshot(
-    snapshot: &BoardSnapshot,
+/// Errors when the lock or the board file fails or the limit is out of
+/// bounds.
+pub fn board_read(
+    board: &Path,
     topic: Option<&str>,
     since_seq: u64,
     limit: usize,
@@ -843,32 +828,19 @@ pub fn board_read_from_snapshot(
     if let Some(topic) = topic {
         ensure_field_cap("rlm.board.read", "topic", topic)?;
     }
-    let store = &snapshot.0;
-    let posts: Vec<&BoardPost> = store
-        .posts
-        .iter()
-        .filter(|post| post.seq > since_seq)
-        .filter(|post| topic.is_none_or(|topic| post.topic == topic))
-        .take(limit)
-        .collect();
-    Ok(json!({
-        "posts": posts,
-        "latest_seq": store.latest_seq(),
-    }))
-}
-
-/// # Errors
-///
-/// Errors when the lock or the board file fails or the limit is out of
-/// bounds.
-pub fn board_read(
-    board: &Path,
-    topic: Option<&str>,
-    since_seq: u64,
-    limit: usize,
-) -> anyhow::Result<Value> {
-    let snapshot = load_board_snapshot(board)?;
-    board_read_from_snapshot(&snapshot, topic, since_seq, limit)
+    read_board(board, |store| {
+        let posts: Vec<&BoardPost> = store
+            .posts
+            .iter()
+            .filter(|post| post.seq > since_seq)
+            .filter(|post| topic.is_none_or(|topic| post.topic == topic))
+            .take(limit)
+            .collect();
+        Ok(json!({
+            "posts": posts,
+            "latest_seq": store.latest_seq(),
+        }))
+    })
 }
 
 /// Each authoring session's contribution count (its posts plus its votes)
@@ -1063,24 +1035,6 @@ pub fn board_vote(
 
 /// Answer one proposal's tally with an optional quorum.
 ///
-/// Serve `rlm.board.tally` from an already-loaded [`BoardSnapshot`].
-///
-/// # Errors
-///
-/// Errors when `proposal_id` is empty.
-pub fn board_tally_from_snapshot(
-    snapshot: &BoardSnapshot,
-    proposal_id: &str,
-    quorum: Option<usize>,
-) -> anyhow::Result<Value> {
-    anyhow::ensure!(
-        !proposal_id.trim().is_empty(),
-        "rlm.board tally proposal_id must not be empty"
-    );
-    ensure_field_cap("rlm.board.tally", "proposal_id", proposal_id)?;
-    Ok(board_tally_snapshot(&snapshot.0, proposal_id, quorum))
-}
-
 /// # Errors
 ///
 /// Errors when the lock or the board file fails or the proposal id is
@@ -1090,22 +1044,18 @@ pub fn board_tally(
     proposal_id: &str,
     quorum: Option<usize>,
 ) -> anyhow::Result<Value> {
-    let snapshot = load_board_snapshot(board)?;
-    board_tally_from_snapshot(&snapshot, proposal_id, quorum)
+    anyhow::ensure!(
+        !proposal_id.trim().is_empty(),
+        "rlm.board tally proposal_id must not be empty"
+    );
+    ensure_field_cap("rlm.board.tally", "proposal_id", proposal_id)?;
+    read_board(board, |store| {
+        Ok(board_tally_snapshot(store, proposal_id, quorum))
+    })
 }
 
 // The host surface
 
-/// Register the `rlm.board.*` host requests over one session tree's board.
-/// `board` is the resolved shared path; when it is `None` (an unpersisted
-/// session) every request answers the instructive refusal instead of
-/// silently writing elsewhere. `resolve_author` supplies the acting
-/// session's identity per request, so a rename mid-session is recorded —
-/// but only the authoring requests (`post`, `claim`, `vote`) resolve it:
-/// `read`, `tally`, and `release` never use the display name (release
-/// binds the caller by `session_id` alone), so a polling reader never
-/// re-resolves the author at all. The synchronous file I/O runs on the
-/// blocking executor.
 /// One committed board post handed to the host's post hook so it can wake
 /// `@mentioned` workers (see [`parse_board_mentions`]).
 #[derive(Debug, Clone)]
@@ -1121,6 +1071,16 @@ pub struct BoardPostEvent {
 pub type BoardPostHook =
     Arc<dyn Fn(BoardPostEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Register the `rlm.board.*` host requests over one session tree's board.
+/// `board` is the resolved shared path; when it is `None` (an unpersisted
+/// session) every request answers the instructive refusal instead of
+/// silently writing elsewhere. `resolve_author` supplies the acting
+/// session's identity per request, so a rename mid-session is recorded —
+/// but only the authoring requests (`post`, `claim`, `vote`) resolve it:
+/// `read`, `tally`, and `release` never use the display name (release
+/// binds the caller by `session_id` alone), so a polling reader never
+/// re-resolves the author at all. The synchronous file I/O runs on the
+/// blocking executor.
 pub fn register_board_host_handlers(
     board: Option<&Path>,
     session_id: &str,
@@ -1130,6 +1090,8 @@ pub fn register_board_host_handlers(
     register_board_host_handlers_with_hook(board, session_id, resolve_author, None, handlers);
 }
 
+/// [`register_board_host_handlers`] plus a `post_hook` run after every
+/// successful `rlm.board.post`.
 pub fn register_board_host_handlers_with_hook(
     board: Option<&Path>,
     session_id: &str,

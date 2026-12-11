@@ -104,11 +104,11 @@ impl AgentSessionEngine {
     /// `create` replacement that installs the next session's store — either
     /// waits for this append (the replacement's build can only open the
     /// journal after the clear, with the record already on disk) or lands
-    /// first and this call answers `None` (the sender retries into the
-    /// replacement store). A retired store never takes an append that could
-    /// race the next build's reopen and compaction of the same journal, and
-    /// a delivery can never succeed against a store the replacement cannot
-    /// read.
+    /// first and this call refuses with "Target session is closed". A
+    /// retired store never takes an append that could race the next build's
+    /// reopen and compaction of the same journal, and a delivery can never
+    /// succeed against a store the replacement cannot read. A live store
+    /// over its quota refuses too ([`SessionInbox::try_push`]).
     ///
     /// # Panics
     ///
@@ -196,7 +196,8 @@ impl AgentSessionEngine {
 }
 
 /// `agentInbox.enabled` (default on): the kill switch that restores
-/// direct notice-row steering.
+/// direct notice-row steering. Deliveries past the direct route's pending
+/// cap still spill into the inbox.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_agent_inbox_enabled()
 }
