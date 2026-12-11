@@ -220,6 +220,11 @@ fn children_host(
 
 fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
     RlmSpawnRequest {
+        cpu: None,
+        memory_gb: None,
+        target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+        github: None,
+        bots: false,
         prompt: prompt.to_string(),
         name: Some(name.to_string()),
         model: None,

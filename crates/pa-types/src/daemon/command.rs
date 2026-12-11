@@ -271,6 +271,15 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// `attach_bot`: resume the bot when needed, open its link, check the guest version, and
+    /// answer a single-use local endpoint that pipes the guest daemon connection.
+    AttachBot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        bot_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     Create {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -618,6 +627,28 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// A bot guest's messages to its owner after `after_seq` (the
+    /// `remote-parent.jsonl` outbox). Rust-native extension.
+    ReadRemoteParent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        after_seq: u64,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    ReadNestedRequests {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    WriteNestedResponses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        responses: Vec<serde_json::Value>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// The saved sessions whose user or assistant message text contains `query`
     /// (case-insensitive). Rust-native extension, advertised by the `session_content_search`
     /// capability.
@@ -642,6 +673,152 @@ pub enum DaemonCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         shell_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Start a bot (a hosted sandbox child) for an owner session and hand
+    /// it its first prompt. Supervisor-owned: workers send it over their
+    /// supervisor link for `rlm.spawn(target="sandbox")`.
+    SpawnBot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        /// The owner's durable session id.
+        owner_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+        prompt: String,
+        /// The RLM depth the bot's own subtree may use: the owner's max
+        /// depth minus the bot's depth.
+        rlm_max_depth: u64,
+        /// The bot's GitHub access; `None` follows the `bots.github` setting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        github: Option<bool>,
+        /// The bot may spawn its own bots (the nested-spawn flag).
+        #[serde(default)]
+        bots: bool,
+        /// The bot sandbox's vCPU count; `None` keeps the small default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu: Option<u32>,
+        /// The bot sandbox's memory in GB; `None` keeps the small default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_gb: Option<u32>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `allow_bot_spawns`: give one running bot the ability to spawn bots
+    /// (the `prime-agent bots allow-spawns` path; the daemon owns the
+    /// registry, so the grant cannot race a daemon write).
+    AllowBotSpawns {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// The bot's id, or its name when only one bot carries it.
+        bot: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Delete one bot the owner session owns.
+    DeleteBot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        bot_id: String,
+        owner_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Copy one file or directory out of a bot the owner session owns into
+    /// `dest`, an absolute directory on this machine.
+    PullBotFiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        bot_id: String,
+        owner_session_id: String,
+        path: String,
+        dest: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `pause_bot`: pause a running bot that no TUI is attached to.
+    PauseBot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        bot_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `resume_bot`: make a paused bot run; it pauses again after the idle grace.
+    ResumeBot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        bot_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The bots the daemon manages, optionally only one owner's.
+    ListBots {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_session_id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `refresh_bots`: bring every bot that runs to the daemon's own
+    /// prime-agent version, in place. Bots that do not run are left alone;
+    /// they install the version on their next wake.
+    RefreshBots {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The `/secrets` view: every secret bots can get, with its status
+    /// and hosts. The mutating commands answer with the same list.
+    ListBotSecrets {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Turn one secret on or off for bots (`bots.inject.<name>`).
+    SetBotSecretInject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        inject: bool,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Add or replace a custom bot secret. The daemon keeps `value` in the
+    /// auth storage and never sends it back.
+    AddBotSecret {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        host: String,
+        header: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheme: Option<String>,
+        value: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Remove a custom bot secret and its platform secrets.
+    RemoveBotSecret {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        name: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Send every running and paused bot its current header rules: the
+    /// same pass a `/secrets` change runs, for a caller that changed a
+    /// credential outside the view (a provider logout, an MCP disconnect).
+    RefreshBotRules {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },

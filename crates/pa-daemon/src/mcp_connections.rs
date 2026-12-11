@@ -147,7 +147,9 @@ impl Worker {
     }
 
     /// `remove_mcp_connection`: remove one connection's credential and
-    /// record (the durable endpoint pin) in one step.
+    /// record (the durable endpoint pin) in one step. The login's platform
+    /// secret goes too, so a disconnected server's token stops reaching
+    /// bots, and the supervisor refreshes their header rules.
     pub(crate) async fn handle_remove_mcp_connection(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("remove_mcp_connection") {
             return response;
@@ -172,13 +174,58 @@ impl Worker {
             let manager = manager.lock().unwrap();
             manager.connection_handles()
         };
+        // The credential is read before the removal drops it: its shape
+        // names the platform secret the login wrote.
+        let provider = format!("mcp:{server}");
+        let credential = handles.credential(&provider).await;
         match pa_core::mcp::remove_mcp_connection(&handles, server).await {
-            Ok(removed) => response_success(
-                None,
-                "remove_mcp_connection",
-                Some(json!({ "server": server, "removed": removed })),
-            ),
+            Ok(removed) => {
+                self.revoke_mcp_login(&provider, credential.as_ref()).await;
+                response_success(
+                    None,
+                    "remove_mcp_connection",
+                    Some(json!({ "server": server, "removed": removed })),
+                )
+            }
             Err(message) => response_failure(None, "remove_mcp_connection", &message, None),
+        }
+    }
+
+    /// Delete `provider`'s platform secret and ask the supervisor to send
+    /// the bots their current rules. Best effort: a failed delete or a
+    /// supervisor without bots never fails the disconnect, and the next
+    /// wake or `/secrets` change retries the cleanup.
+    async fn revoke_mcp_login(
+        &self,
+        provider: &str,
+        credential: Option<&pa_core::auth::AuthCredential>,
+    ) {
+        let (agent_dir, provider) = (self.config.agent_dir.clone(), provider.to_string());
+        let client =
+            tokio::task::spawn_blocking(move || crate::bots::prime_client(&agent_dir).ok())
+                .await
+                .ok()
+                .flatten();
+        if let Some((client, owner)) = client {
+            if let Err(error) =
+                crate::bots::logins::revoke_login_secrets(&client, &provider, &owner, credential)
+                    .await
+            {
+                eprintln!(
+                    "pa-daemon: bots: {provider}: the removed login's platform secret could not \
+                     be deleted: {error:#}"
+                );
+            }
+        }
+        let refresh = serde_json::json!({ "type": "refresh_bot_rules" });
+        if let Err(error) = self
+            .roster_link
+            .request(refresh, std::time::Duration::from_secs(30))
+            .await
+        {
+            eprintln!(
+                "pa-daemon: bots: the rules refresh after {provider}'s removal failed: {error:#}"
+            );
         }
     }
 }

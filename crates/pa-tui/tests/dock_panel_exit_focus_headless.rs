@@ -260,6 +260,8 @@ fn goal_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
         HeadlessStep::WaitMs(150),
         key(KeyCode::Down),
         HeadlessStep::WaitMs(150),
+        // The third Down steps onto the goal row (the bots group stays
+        // off the dock while `bots.enabled` is off).
         key(KeyCode::Enter),
         wait_render("land the dock exit focus"),
         key(exit),

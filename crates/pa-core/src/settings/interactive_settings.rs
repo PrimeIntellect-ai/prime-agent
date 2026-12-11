@@ -415,4 +415,247 @@ impl SettingsManager {
             .enabled = Some(enabled);
         self.save_global_scope(&["factory.enabled"])
     }
+
+    /// `bots.enabled` (the hosted-sandbox spawn opt-in): a strict
+    /// raw-global read — the document must carry `bots` as an object
+    /// with an `enabled` boolean, so unset, malformed, and non-boolean
+    /// shapes (an array like `{"bots":[true]}`) all read as the
+    /// disabled default. The daemon's sandbox-admission gate and
+    /// `/bots status` ride this one global read, so a project-scope
+    /// document can never flip the gate under either of them.
+    #[must_use]
+    pub fn get_bots_enabled(&self) -> bool {
+        self.global_raw().is_some_and(|document| {
+            document
+                .get("bots")
+                .and_then(|bots| bots.get("enabled"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        })
+    }
+
+    /// `bots.github`: new bots get GitHub access unless the global
+    /// settings set it to `false`.
+    #[must_use]
+    pub fn get_bots_github(&self) -> bool {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("github")?.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// `bots.maxBots` (default 10): the owner's bot list size cap, children
+    /// included. Unset, malformed, and non-positive values read as the
+    /// default.
+    #[must_use]
+    pub fn get_bots_max_bots(&self) -> u64 {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("maxBots")?.as_u64())
+            .filter(|max| *max >= 1)
+            .unwrap_or(crate::settings::types::DEFAULT_BOTS_MAX_BOTS as u64)
+    }
+
+    /// `bots.maxCpu` (default 16): the largest vCPU count a bot sandbox
+    /// may request. Unset, malformed, and non-positive values read as
+    /// the default.
+    #[must_use]
+    pub fn get_bots_max_cpu(&self) -> u32 {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("maxCpu")?.as_u64())
+            .and_then(|max| u32::try_from(max).ok())
+            .filter(|max| *max >= 1)
+            .unwrap_or(crate::settings::types::DEFAULT_BOTS_MAX_CPU)
+    }
+
+    /// `bots.maxMemoryGb` (default 32): the largest memory in GB a bot
+    /// sandbox may request. Unset, malformed, and non-positive values
+    /// read as the default.
+    #[must_use]
+    pub fn get_bots_max_memory_gb(&self) -> u32 {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("maxMemoryGb")?.as_u64())
+            .and_then(|max| u32::try_from(max).ok())
+            .filter(|max| *max >= 1)
+            .unwrap_or(crate::settings::types::DEFAULT_BOTS_MAX_MEMORY_GB)
+    }
+
+    /// `bots.gitIdentity`: the git author the bots commit as, when the
+    /// global settings name both a name and an email.
+    #[must_use]
+    pub fn get_bots_git_identity(&self) -> Option<crate::settings::BotGitIdentity> {
+        let identity = self.global_raw()?.get("bots")?.get("gitIdentity")?.clone();
+        serde_json::from_value::<crate::settings::BotGitIdentity>(identity)
+            .ok()
+            .filter(|identity| !identity.name.is_empty() && !identity.email.is_empty())
+    }
+
+    /// `bots.inject.<name>`: whether bots get the credential `name` (an
+    /// auth storage id). On unless the global settings set it to `false`.
+    #[must_use]
+    pub fn get_bots_inject(&self, name: &str) -> bool {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("inject")?.get(name)?.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// `bots.inject.<name>` setter, in the global scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the global settings scope cannot be saved.
+    pub fn set_bots_inject(&mut self, name: &str, inject: bool) -> Result<()> {
+        self.global_mut()
+            .bots
+            .get_or_insert_with(Default::default)
+            .inject
+            .get_or_insert_with(Default::default)
+            .insert(name.to_string(), inject);
+        self.save_global_scope(&["bots.inject"])?;
+        if let Some(message) = self.global_load_error() {
+            return Err(anyhow!(
+                "bots.inject not saved: the global settings file could not be read: {message}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `bots.secrets`: the custom bot secrets that parse.
+    #[must_use]
+    pub fn get_bots_secrets(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::settings::BotSecretDef> {
+        self.global_raw()
+            .and_then(|document| document.get("bots")?.get("secrets")?.as_object().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(name, def)| Some((name, serde_json::from_value(def).ok()?)))
+            .collect()
+    }
+
+    /// Add, replace, or (with `None`) remove the custom bot secret `name`
+    /// in `bots.secrets`, and drop its `bots.inject` entry on removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the global settings scope cannot be saved.
+    pub fn set_bots_secret(
+        &mut self,
+        name: &str,
+        def: Option<&crate::settings::BotSecretDef>,
+    ) -> Result<()> {
+        let bots = self.global_mut().bots.get_or_insert_with(Default::default);
+        let mut map = match bots.secrets.take() {
+            Some(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        let mut fields = vec!["bots.secrets"];
+        if let Some(def) = def {
+            map.insert(name.to_string(), serde_json::to_value(def)?);
+        } else {
+            map.remove(name);
+            if bots
+                .inject
+                .as_mut()
+                .is_some_and(|inject| inject.remove(name).is_some())
+            {
+                fields.push("bots.inject");
+            }
+        }
+        bots.secrets = (!map.is_empty()).then_some(serde_json::Value::Object(map));
+        self.save_global_scope(&fields)?;
+        if let Some(message) = self.global_load_error() {
+            return Err(anyhow!(
+                "bots.secrets not saved: the global settings file could not be read: {message}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `bots.selfPauseMinutes`: how long a bot's guest daemon stays idle
+    /// before it asks the relay to pause its sandbox (see
+    /// [`crate::settings::BotsSettings`]). Unset is the default; `0`
+    /// disables the timer.
+    #[must_use]
+    pub fn get_bots_self_pause_minutes(&self) -> Option<u64> {
+        self.global_raw()?
+            .get("bots")?
+            .get("selfPauseMinutes")?
+            .as_u64()
+    }
+
+    /// `bots.relay.url`: the always-on relay that pauses a bot's sandbox
+    /// on the guest's request; unset turns the guest-side self-pause off.
+    /// The value is trimmed. `https` is required — the owner's daemon sends
+    /// its relay token and every bot's pause token to this URL, so a plain
+    /// `http` URL would send them in clear text — except for a loopback
+    /// host (a local relay). Userinfo, a query, or a fragment is refused,
+    /// and so is a URL without a host.
+    #[must_use]
+    pub fn get_bots_relay_url(&self) -> Option<String> {
+        let url = self
+            .global_raw()?
+            .get("bots")?
+            .get("relay")?
+            .get("url")?
+            .as_str()?
+            .trim()
+            .to_string();
+        let parsed = url::Url::parse(&url).ok()?;
+        let loopback = matches!(
+            parsed.host(),
+            Some(url::Host::Ipv4(address)) if address.is_loopback()
+        ) || matches!(
+            parsed.host(),
+            Some(url::Host::Ipv6(address)) if address.is_loopback()
+        ) || matches!(
+            parsed.host(),
+            Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case("localhost")
+        );
+        let accepted = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+        let clean = parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && !parsed.host_str().unwrap_or_default().is_empty();
+        (accepted && clean).then_some(url)
+    }
+
+    /// `bots.relay.token`: the relay-issued credential the daemon presents
+    /// when it registers a bot's pause token with the relay.
+    #[must_use]
+    pub fn get_bots_relay_token(&self) -> Option<String> {
+        let token = self
+            .global_raw()?
+            .get("bots")?
+            .get("relay")?
+            .get("token")?
+            .as_str()?
+            .trim()
+            .to_string();
+        (!token.is_empty()).then_some(token)
+    }
+
+    /// `bots.enabled` setter: persists the opt-in gate to the global
+    /// scope (the same shared settings key the daemon's
+    /// sandbox-admission gate reads).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the global settings scope cannot be
+    /// saved, including the skipped save on a global file that could
+    /// not be read: the manager never rewrites a scope it failed to
+    /// load, so the setter reports that refusal instead of a write
+    /// that never landed.
+    pub fn set_bots_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.global_mut()
+            .bots
+            .get_or_insert_with(Default::default)
+            .enabled = Some(enabled);
+        self.save_global_scope(&["bots.enabled"])?;
+        if let Some(message) = self.global_load_error() {
+            return Err(anyhow!(
+                "bots.enabled not saved: the global settings file could not be read: {message}"
+            ));
+        }
+        Ok(())
+    }
 }

@@ -136,8 +136,8 @@ fn saved_aliases(saved: &Value) -> Vec<String> {
 }
 
 /// The SESSION column's width cap (TS `Math.min(28, ...)` originally; widened for the agents
-/// view's machine rows, whose chip-prefixed names — `⚙` machine children — cut off at 28
-/// cells): the widest the name column ever renders.
+/// view's machine and bot rows, whose chip-prefixed names — `⚙` machine children, `◈ bot ☁
+/// remote` — cut off at 28 cells): the widest the name column ever renders.
 const SESSION_NAME_COLUMN_MAX_CELLS: usize = 40;
 
 /// The widest title the SESSION column renders: the column cap minus the two cells every agent
@@ -594,9 +594,14 @@ pub(crate) fn timestamp_ms(value: Option<&str>) -> i64 {
 
 /// Relative age (`s`/`m`/`h`/`d`, TS `formatAgentsViewRelativeTime`).
 pub fn relative_age(value: Option<&str>, now_ms: u64) -> String {
-    let Some(ms) = value.and_then(iso_to_unix_ms) else {
-        return String::new();
-    };
+    value
+        .and_then(iso_to_unix_ms)
+        .map_or_else(String::new, |ms| relative_age_ms(ms, now_ms))
+}
+
+/// [`relative_age`] of a Unix-milliseconds stamp.
+#[must_use]
+pub fn relative_age_ms(ms: i64, now_ms: u64) -> String {
     let seconds = ((now_ms as i64 - ms) / 1000).max(0) as u64;
     if seconds < 60 {
         return format!("{seconds}s");
@@ -665,12 +670,11 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         .iter()
         .filter(|row| row.kind != crate::agents_view_forest::RowKind::Code)
         .collect();
-    let cost = |row: &crate::agents_view_forest::AgentsViewRow| {
-        if row.kind == crate::agents_view_forest::RowKind::PersistentShell {
-            "-".to_string()
-        } else {
-            format!("${:.2}", row.cost)
-        }
+    let cost = |row: &crate::agents_view_forest::AgentsViewRow| match row.kind {
+        crate::agents_view_forest::RowKind::PersistentShell => "-".to_string(),
+        // A bot's cost is its sandbox time at Prime's published rates.
+        crate::agents_view_forest::RowKind::Bot => format!("${:.2} est.", row.cost),
+        _ => format!("${:.2}", row.cost),
     };
     let cost_width = rows
         .iter()

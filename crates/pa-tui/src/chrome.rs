@@ -95,6 +95,11 @@ pub enum ActivityGroup {
     Subagents,
     Heartbeats,
     Bash,
+    /// The sandbox bots this daemon owns (the `/bots` page's roster). The
+    /// group renders exactly while `bots.enabled` is on (the bot-spawn
+    /// opt-in; a disabled gate mounts no bots row anywhere) and opens
+    /// the full bots page.
+    Bots,
     /// The machines page: live factory runs. Its group renders exactly
     /// while the daemon advertises the `factory_activity` lane (the
     /// opt-in gate; an advertised empty one reads its zero count) and
@@ -147,6 +152,23 @@ pub struct ActivityDock {
     pub shells: Vec<String>,
     /// How many of the running shells are persistent.
     pub shells_persistent: usize,
+    /// The sandbox bots actively running right now (the collapsed
+    /// count's number; the running subset of the page's rows).
+    pub bots_running: usize,
+    /// The alive-but-not-running bots (the expanded row's breakdown).
+    pub bots_alive: usize,
+    /// Each bot as one `<name> <state>` item (the expanded row).
+    pub bots_items: Vec<String>,
+    /// Whether the bots group renders at all: the `bots.enabled`
+    /// opt-in gate (off by default — the operator's directive: the
+    /// bots lane stays invisible until the user turns it on).
+    /// A disabled gate mounts no bots group anywhere: no row, no
+    /// traversal, no click, no page — the factory group's opt-in
+    /// pattern, one lane over.
+    pub bots_group: bool,
+    /// The current session's stored factory specs (the expanded factory
+    /// row's breakdown; the collapsed segment counts live runs only).
+    pub factory_specs: usize,
     /// The live factory runs, paused first, each `<name> <state>` (a live
     /// state — running, stopping, or paused — or a terminal run whose
     /// children are still in flight; the current session's kernel registry
@@ -177,9 +199,10 @@ impl ActivityDock {
     /// The groups this dock renders — left to right collapsed, top to
     /// bottom expanded — and the Up/Down traversal order. The subagents,
     /// heartbeats, and shells groups always render (an empty one reads its
-    /// zero count or its dimmed row and stays traversable); the factory
-    /// group renders exactly while the daemon advertises the
-    /// `factory_activity` lane (the opt-in gate), and the goal group
+    /// zero count or its dimmed row and stays traversable); the bots
+    /// group renders exactly while `bots.enabled` is on (the opt-in
+    /// gate), the factory group exactly while the daemon advertises the
+    /// `factory_activity` lane (its own opt-in gate), and the goal group
     /// exactly while a live goal keeps its row mounted.
     #[must_use]
     pub fn groups(&self) -> Vec<ActivityGroup> {
@@ -188,6 +211,9 @@ impl ActivityDock {
             ActivityGroup::Heartbeats,
             ActivityGroup::Bash,
         ];
+        if self.bots_group {
+            groups.push(ActivityGroup::Bots);
+        }
         if self.factory_group {
             groups.push(ActivityGroup::Factory);
         }
@@ -808,6 +834,19 @@ pub fn render_activity_dock_segments(
                     ));
                 }
             }
+            // The bots indicator counts the running bots (the page's running subset); the
+            // active bots only — the dead rows stay a /bots-page concern, not a status-bar
+            // cluster.
+            ActivityGroup::Bots => {
+                line.push(theme.fg_span(
+                    activity_color(dock.bots_running),
+                    format!(
+                        "\u{25c8} {} bot{}",
+                        dock.bots_running,
+                        if dock.bots_running == 1 { "" } else { "s" }
+                    ),
+                ));
+            }
             // The machines indicator shows ONE number — the running
             // count, pluralized (the operator's dock-count directive):
             // the bar never carries a paused count, and the paused,
@@ -925,6 +964,23 @@ fn render_expanded_dock_row(
             });
             let items: Vec<String> = breakdown.into_iter().chain(dock.shells.clone()).collect();
             expanded_group_row(theme, width, ("▸", "shells"), dock.shells.len(), &items)
+        }
+        // The bots group: the running count with the active
+        // breakdown, then each bot's item (the page's rows).
+        ActivityGroup::Bots => {
+            let breakdown = (dock.bots_running + dock.bots_alive > 0)
+                .then(|| format!("{} running · {} alive", dock.bots_running, dock.bots_alive));
+            let items: Vec<String> = breakdown
+                .into_iter()
+                .chain(dock.bots_items.clone())
+                .collect();
+            expanded_group_row(
+                theme,
+                width,
+                ("\u{25c8}", "bots"),
+                dock.bots_running,
+                &items,
+            )
         }
         // The breakdown item shows ONE number — the running count,
         // pluralized — and only while runs run (a fully quiet group

@@ -5,6 +5,7 @@
 
 mod accept_loop;
 mod adoption;
+mod bot_attach;
 pub(crate) mod clients;
 mod factory_overview;
 mod known_sessions;
@@ -475,6 +476,11 @@ impl Supervisor {
         // wedged predecessor supervisor dies with them; workers on OTHER sockets are never touched.
         crate::boot_reap::reap_predecessors(&self).await;
 
+        // A bot guest daemon arms its idle self-pause (the bootstrap sets
+        // the env naming its configuration file); on any other host this
+        // is a no-op.
+        self.spawn_self_pause();
+
         // Update boot (spec §6): consume the roster from the spawn env BEFORE the sweep deletes
         // the file it points at, then run the restore + re-arm pass concurrently with serving —
         // reconnecting clients must see the resume contract (§10.3).
@@ -536,10 +542,21 @@ impl Supervisor {
         // pre-warmup cold-read behavior, never a colder one).
         {
             let supervisor = Arc::clone(&self);
-            let mut adopted = adoption_signal;
+            let mut adopted = adoption_signal.clone();
             tokio::spawn(async move {
                 Supervisor::wait_for_adoption_signal(&mut adopted).await;
                 supervisor.spawn_passive_catalog_warmup();
+            });
+        }
+
+        // Bots: after adoption (deliveries resolve the owner sessions), catch
+        // up every running bot and pause the idle ones.
+        {
+            let supervisor = Arc::clone(&self);
+            let mut adopted = adoption_signal;
+            tokio::spawn(async move {
+                Supervisor::wait_for_adoption_signal(&mut adopted).await;
+                supervisor.reconcile_bots_on_boot().await;
             });
         }
 

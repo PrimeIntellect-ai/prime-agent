@@ -146,6 +146,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
+            if request.target == pa_core::kernel::rlm_runtime::RlmSpawnTarget::Sandbox {
+                return spawn_bot(&this, request).await;
+            }
             let identity = this.identity.lock().expect("identity lock").clone();
             // A refinement child spawns nothing: its children would be
             // ordinary sessions that can write the harness, and only the
@@ -189,6 +192,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let admission = async {
                 this.assert_name_available(&name, identity.rlm_depth + 1)
                     .await?;
+                assert_no_bot_named(&this, &identity, &name).await?;
                 // The child's eventual working directory: the create
                 // below runs it there, so the decision model resolves from
                 // the same project-scoped settings the child's engine
@@ -489,6 +493,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 name,
                 session_dir: created.session_dir,
                 model,
+                notice: None,
             })
         })
     }
@@ -620,6 +625,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 let record = record.lock().await;
                 entries.push(SupervisorChildSessions::entry(&record));
             }
+            let identity = this.identity.lock().expect("identity lock").clone();
+            entries.extend(owned_bots(&this, &identity).await.iter().map(bot_entry));
             Ok(entries)
         })
     }
@@ -632,6 +639,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let record = match this.resolve_record(&target, "subagent").await {
                 Ok(record) => record,
                 Err(miss) => {
+                    match owned_bot(&this, &target).await {
+                        Ok(Some(bot)) => return delete_bot(&this, &bot).await,
+                        Err(error) => return Err(error),
+                        Ok(None) => {}
+                    }
                     // Retirement is idempotent (the M5 class): a selector
                     // whose delete receipt already returned answers from
                     // the tombstone instead of erroring, so a re-delete of
@@ -773,10 +785,24 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // immediately to its settled cancelled envelope; unknown
             // selectors keep erroring (a respawned freed name wins first).
             let mut deleted_results: Vec<RlmChildResult> = Vec::new();
+            let identity = this.identity.lock().expect("identity lock").clone();
+            let mut bots: Vec<Value> = if targets.is_empty() {
+                owned_bots(&this, &identity).await
+            } else {
+                Vec::new()
+            };
             for target in &targets {
                 let record = match this.resolve_record(target, "child").await {
                     Ok(record) => record,
                     Err(miss) => {
+                        match owned_bot(&this, target).await {
+                            Ok(Some(bot)) => {
+                                bots.push(bot);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                            Ok(None) => {}
+                        }
                         let matches = this
                             .deleted_children
                             .lock()
@@ -819,7 +845,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // empty selection answers its empty snapshot at once
                 // instead of parking on the settle barrier for the whole
                 // timeout.
-                if records.is_empty() && deleted_results.is_empty() {
+                if records.is_empty() && deleted_results.is_empty() && bots.is_empty() {
                     return Ok(Vec::new());
                 }
                 // The first settlement wins: every admitted child already
@@ -834,7 +860,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // cached snapshot; a later collect re-reads the answer
                 // (the wait-for-all path refreshes every record).
                 let settle_deadline = tokio::time::Instant::from_std(deadline);
-                while !any_selected_settled(&records, deleted_results.len()).await {
+                // Only local children settle through the barrier; a
+                // bots-only selection polls its bots below instead.
+                while !records.is_empty()
+                    && !any_selected_settled(&records, deleted_results.len()).await
+                {
                     let notified = this.settle_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
@@ -895,8 +925,47 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     results.push(result);
                 }
             }
-            // Live entries first, the deleted generations' envelopes after.
+            // A bot has no completion event: re-read the selected bots after
+            // the local waits, and poll the running ones inside the budget.
+            if timeout_ms > 0 && !bots.is_empty() {
+                let mut poll = BOT_COLLECT_POLL_MIN;
+                loop {
+                    refresh_bots(&this, &identity, &mut bots).await;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero()
+                        || bots.iter().all(|bot| bot_result(bot).settled)
+                        // In wait_any mode the first settlement wins: a
+                        // settled bot answers at once, and a settled local
+                        // child (the barrier above already fired) ends the
+                        // bot polling too.
+                        || (wait_any
+                            && (bots.iter().any(|bot| bot_result(bot).settled)
+                                || !records.is_empty()))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(remaining.min(poll)).await;
+                    poll = (poll * 2).min(BOT_COLLECT_POLL_MAX);
+                }
+            }
+            // Live entries first, the deleted generations' envelopes after,
+            // the bots' snapshots last.
             results.extend(deleted_results);
+            let deleted_children = this
+                .deleted_children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            results.extend(bots.iter().map(|bot| {
+                let bot_id = bot.get("botId").and_then(Value::as_str).unwrap_or_default();
+                match deleted_children
+                    .values()
+                    .find(|deleted| deleted.matches(bot_id))
+                {
+                    Some(deleted) => SupervisorChildSessions::deleted_collect_result(deleted),
+                    None => bot_result(bot),
+                }
+            }));
+            drop(deleted_children);
             Ok(results)
         })
     }
@@ -1024,6 +1093,15 @@ impl RlmSubagentHost for SupervisorChildSessions {
             this.command(&command, STATE_TIMEOUT_MS).await
         })
     }
+    fn pull_bot_files(
+        &self,
+        bot: String,
+        path: String,
+        dest: String,
+    ) -> RlmHostFuture<Vec<String>> {
+        let this = Arc::clone(&self.inner);
+        Box::pin(async move { pull_bot_files(&this, &bot, &path, &dest).await })
+    }
 }
 
 /// Whether the child's durable session file already carries the spawn
@@ -1065,6 +1143,401 @@ async fn any_selected_settled(records: &[Arc<Mutex<ChildRecord>>], deleted: usiz
     false
 }
 
+/// A waiting `rlm.collect` re-reads a running bot after this, doubling up
+/// to [`BOT_COLLECT_POLL_MAX`].
+const BOT_COLLECT_POLL_MIN: Duration = Duration::from_secs(1);
+const BOT_COLLECT_POLL_MAX: Duration = Duration::from_secs(10);
+/// Budget for `spawn_bot` and `delete_bot`, past the supervisor's own
+/// deadline, so the worker never gives up first.
+const BOT_COMMAND_TIMEOUT: Duration = Duration::from_mins(15);
+
+/// `rlm.spawn(target="sandbox")`: a bot. The worker checks the name and
+/// the model; the supervisor gates on `bots.enabled`, provisions, and
+/// hands the bot its prompt. A bot is never run locally instead.
+async fn spawn_bot(
+    this: &Arc<SupervisorChildSessionsInner>,
+    request: RlmSpawnRequest,
+) -> Result<RlmSpawnHandle> {
+    let identity = this.identity.lock().expect("identity lock").clone();
+    if identity.rlm_depth >= identity.rlm_max_depth {
+        bail!(rlm_depth_limit_error(
+            identity.rlm_depth,
+            identity.rlm_max_depth
+        ));
+    }
+    if request.cwd.is_some() {
+        bail!("rlm.spawn cwd is not supported for a sandbox target: a bot has no local directory");
+    }
+    if request.factory.is_some() {
+        bail!("a factory state cannot spawn a sandbox target: the factory ledger tracks local children only");
+    }
+    let Some(owner_session_id) = identity.session_id.clone() else {
+        bail!("rlm.spawn target \"sandbox\" needs a saved parent session");
+    };
+    let bot_id_hint = format!("bot-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let name = request
+        .name
+        .clone()
+        .unwrap_or_else(|| create_default_rlm_subagent_session_name(&request.prompt, &bot_id_hint));
+    if !this.reserve_spawn_name(&name) {
+        return Err(spawn_name_unavailable_error(&name, identity.rlm_depth + 1));
+    }
+    let _reservation = SpawnNameReservationGuard {
+        inner: Arc::clone(this),
+        name: name.clone(),
+    };
+    this.assert_name_available(&name, identity.rlm_depth + 1)
+        .await?;
+    let mut model =
+        resolve_child_model_allowlisted(this, request.model.as_deref(), "spawn", "subagent")
+            .await?;
+    let mut notice = None;
+    if request.model.is_none() {
+        let provider = model
+            .split_once('/')
+            .map_or("", |(provider, _)| provider)
+            .to_string();
+        let agent_dir = this.agent_dir.clone();
+        let fall_back = tokio::task::spawn_blocking(move || {
+            let login_injected = crate::bots::logins::LOGIN_PROVIDERS.contains(&provider.as_str())
+                && pa_core::settings::SettingsManager::create(&agent_dir, &agent_dir)
+                    .get_bots_inject(&provider);
+            crate::bots::credentials::use_prime_inference_instead(
+                &mut pa_core::auth::AuthStorage::create(&agent_dir),
+                &provider,
+                login_injected,
+            )
+        })
+        .await
+        .context("the auth read task join failed")?;
+        if fall_back {
+            let selector = format!(
+                "{}/{}",
+                pa_core::auth::PRIME_INFERENCE_PROVIDER_ID,
+                pa_core::models::PRIME_INFERENCE_DEFAULT_MODEL_ID
+            );
+            if let Ok(fallback) =
+                resolve_child_model_allowlisted(this, Some(&selector), "spawn", "subagent").await
+            {
+                notice = Some(format!(
+                    "The bot runs on {fallback}: the inherited {model} uses a login that \
+                     bots.inject turns off. Pass model= to choose another model."
+                ));
+                model = fallback;
+            }
+        }
+    }
+    assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
+    let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
+    let bot = this
+        .link
+        .request_success(
+            json!({
+                "type": "spawn_bot",
+                "name": name,
+                "ownerSessionId": owner_session_id,
+                "model": model,
+                "thinking": thinking,
+                "prompt": request.prompt,
+                "github": request.github,
+                "bots": request.bots,
+                "cpu": request.cpu,
+                "memoryGb": request.memory_gb,
+                // The bot is a root in its own daemon: its subtree gets
+                // only the depth left below it.
+                "rlmMaxDepth": identity.rlm_max_depth.saturating_sub(identity.rlm_depth + 1),
+            }),
+            BOT_COMMAND_TIMEOUT,
+        )
+        .await?;
+    let bot_id = bot
+        .get("botId")
+        .and_then(Value::as_str)
+        .context("spawn_bot returned no bot id")?
+        .to_string();
+    Ok(RlmSpawnHandle {
+        session_dir: bot_session_dir(&bot_id),
+        rlm_child_id: bot_id,
+        name,
+        model,
+        notice,
+    })
+}
+
+/// A bot's `session_dir`: it has no local session directory.
+fn bot_session_dir(bot_id: &str) -> String {
+    format!("bot://{bot_id}")
+}
+
+/// The bots this session owns, as `list_bots` rows. A session with no
+/// saved id owns none, and an unavailable bot list reads as empty: bots
+/// never block the local child surface.
+async fn owned_bots(
+    this: &SupervisorChildSessionsInner,
+    identity: &super::ParentIdentity,
+) -> Vec<Value> {
+    crate::agent_messaging::owned_bot_rows(&this.link, identity.session_id.as_deref()).await
+}
+
+/// The owned bot `selector` names: its id first, else its name when
+/// exactly one bot carries it. A name two bots share is an error, not a
+/// silent pick of whichever row listed first.
+async fn owned_bot(
+    this: &SupervisorChildSessionsInner,
+    selector: &str,
+) -> anyhow::Result<Option<Value>> {
+    let identity = this.identity.lock().expect("identity lock").clone();
+    let bots = owned_bots(this, &identity).await;
+    if let Some(bot) = bots
+        .iter()
+        .find(|bot| bot.get("botId").and_then(Value::as_str) == Some(selector))
+    {
+        return Ok(Some(bot.clone()));
+    }
+    let named: Vec<&Value> = bots
+        .iter()
+        .filter(|bot| bot.get("name").and_then(Value::as_str) == Some(selector))
+        .collect();
+    match named.as_slice() {
+        [only] => Ok(Some((*only).clone())),
+        [] => Ok(None),
+        _ => anyhow::bail!(
+            "{ } bots are named \"{selector}\"; use the bot id",
+            named.len()
+        ),
+    }
+}
+
+/// Refresh the selected bot rows against the live bot list; a failed read
+/// keeps the last snapshots, and a bot gone from a successful read was
+/// deleted — here, or by the TUI, the CLI, or another session. A read
+/// from no registry (`registry: false`) keeps them too: its empty list
+/// is a lost registry, not the children's absence.
+async fn refresh_bots(
+    this: &Arc<SupervisorChildSessionsInner>,
+    identity: &super::ParentIdentity,
+    bots: &mut [Value],
+) {
+    // A failed read keeps the last snapshots.
+    let Ok(fresh) =
+        crate::agent_messaging::read_owned_bot_list(&this.link, identity.session_id.as_deref())
+            .await
+    else {
+        return;
+    };
+    // No registry answered: the children are not known to be gone, so
+    // the empty list settles nothing.
+    if !fresh.registry {
+        return;
+    }
+    for bot in bots.iter_mut() {
+        match fresh
+            .bots
+            .iter()
+            .find(|row| row.get("botId") == bot.get("botId"))
+        {
+            Some(row) => bot.clone_from(row),
+            // A bot gone from a successful read was deleted: here, or
+            // by the TUI, the CLI, or another session.
+            None => bot["status"] = json!("deleted"),
+        }
+    }
+}
+
+/// A local spawn may not take a bot's name: both answer to it.
+async fn assert_no_bot_named(
+    this: &SupervisorChildSessionsInner,
+    identity: &super::ParentIdentity,
+    name: &str,
+) -> Result<()> {
+    if owned_bots(this, identity)
+        .await
+        .iter()
+        .any(|bot| bot.get("name").and_then(Value::as_str) == Some(name))
+    {
+        return Err(spawn_name_unavailable_error(name, identity.rlm_depth + 1));
+    }
+    Ok(())
+}
+
+async fn delete_bot(
+    this: &SupervisorChildSessionsInner,
+    bot: &Value,
+) -> Result<RlmDeleteSubagentResult> {
+    let identity = this.identity.lock().expect("identity lock").clone();
+    let deleted = this
+        .link
+        .request_success(
+            json!({
+                "type": "delete_bot",
+                "botId": bot.get("botId").and_then(Value::as_str).unwrap_or_default(),
+                "ownerSessionId": identity.session_id.unwrap_or_default(),
+            }),
+            BOT_COMMAND_TIMEOUT,
+        )
+        .await?;
+    let mut subagent = bot_entry(&deleted);
+    subagent.status = "cancelled";
+    // The supervisor forgets the bot: a repeated delete or collect
+    // answers from this tombstone, like a deleted local child.
+    let deleted = super::DeletedChild {
+        rlm_child_id: subagent.rlm_child_id.clone(),
+        active_session_id: subagent.rlm_child_id.clone(),
+        session_id: subagent.session_id.clone(),
+        session_name: subagent.session_name.clone(),
+        session_dir: subagent.session_dir.clone(),
+        started_at_ms: deleted
+            .get("createdAt")
+            .and_then(Value::as_u64)
+            .unwrap_or_default(),
+        status: subagent.status,
+        factory: false,
+        answer_preview: None,
+        error: "Deleted by parent orchestrator".to_string(),
+    };
+    this.deleted_children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(deleted.rlm_child_id.clone(), deleted);
+    Ok(RlmDeleteSubagentResult {
+        subagent,
+        outcome: Some("deleted"),
+    })
+}
+
+/// `rlm.pull_bot_files`: the supervisor copies `path` out of the owned bot
+/// into `dest`, which resolves against this session's directory and must
+/// stay inside it.
+async fn pull_bot_files(
+    this: &SupervisorChildSessionsInner,
+    selector: &str,
+    path: &str,
+    dest: &str,
+) -> Result<Vec<String>> {
+    let identity = this.identity.lock().expect("identity lock").clone();
+    let Some(bot) = owned_bot(this, selector).await? else {
+        bail!("No bot matches \"{selector}\" in the current parent session");
+    };
+    let cwd = identity
+        .cwd
+        .as_deref()
+        .context("rlm.pull_bot_files needs a session directory")?;
+    let dest = pull_destination(Path::new(cwd), dest)?;
+    let reply = this
+        .link
+        .request_success(
+            json!({
+                "type": "pull_bot_files",
+                "botId": bot_str(&bot, "botId"),
+                "ownerSessionId": identity.session_id.unwrap_or_default(),
+                "path": path,
+                "dest": dest.to_string_lossy(),
+            }),
+            BOT_COMMAND_TIMEOUT,
+        )
+        .await?;
+    Ok(reply["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect())
+}
+
+/// `dest` against `cwd`, with `.` and `..` folded; refused outside `cwd`,
+/// also through a symlink in an existing part of it.
+fn pull_destination(cwd: &Path, dest: &str) -> Result<std::path::PathBuf> {
+    let mut resolved = std::path::PathBuf::new();
+    for component in cwd.join(dest).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    let existing = resolved
+        .ancestors()
+        .find(|path| path.exists())
+        .unwrap_or(cwd);
+    let inside =
+        resolved.starts_with(cwd) && existing.canonicalize()?.starts_with(cwd.canonicalize()?);
+    if !inside {
+        bail!(
+            "the pull destination {dest} is outside the session directory {}",
+            cwd.display()
+        );
+    }
+    Ok(resolved)
+}
+
+fn bot_str(bot: &Value, field: &str) -> String {
+    bot.get(field)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A bot's roster row. A paused or stopped bot has no turn running.
+fn bot_entry(bot: &Value) -> RlmSubagentEntry {
+    let bot_id = bot_str(bot, "botId");
+    RlmSubagentEntry {
+        rlm_child_id: bot_id.clone(),
+        active_session_id: Some(bot_id.clone()),
+        session_id: Some(bot_id.clone()),
+        session_name: bot_str(bot, "name"),
+        session_dir: bot_session_dir(&bot_id),
+        status: match bot.get("status").and_then(Value::as_str) {
+            Some("creating" | "running") => "running",
+            Some("paused") => "paused",
+            Some("error") => "error",
+            // Like a deleted local child's tombstone.
+            Some("deleted") => "cancelled",
+            _ => "completed",
+        },
+        activity: None,
+        tool_use_count: None,
+        duration_ms: None,
+        answer_preview: None,
+        replied_since_task: None,
+        progress_note: None,
+        label: bot.get("model").and_then(Value::as_str).map(str::to_string),
+        last_activity_at: bot.get("lastTurnAt").and_then(Value::as_u64),
+        activity_stale_ms: None,
+    }
+}
+
+/// A bot's `rlm.collect` snapshot. Its answers arrive as agent messages.
+fn bot_result(bot: &Value) -> RlmChildResult {
+    let entry = bot_entry(bot);
+    let (status, settled) = match entry.status {
+        "running" => ("running", false),
+        "error" => ("error", true),
+        "cancelled" => ("cancelled", true),
+        _ => ("done", true),
+    };
+    RlmChildResult {
+        rlm_child_id: entry.rlm_child_id,
+        session_name: Some(entry.session_name),
+        session_dir: Some(entry.session_dir),
+        status,
+        settled,
+        factory_task_busy: None,
+        answer_preview: None,
+        answer_text: None,
+        error: None,
+        duration_ms: None,
+        tool_uses: None,
+        replied_since_task: None,
+        input_tokens: None,
+        output_tokens: None,
+        cost_usd: None,
+        board_posts: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::create_session_launch_env;
@@ -1084,5 +1557,30 @@ mod tests {
             create_session_launch_env("custom/custom", |key| parent.get(key).cloned()),
             expected
         );
+    }
+
+    /// A pull destination through a symlink in the existing part of the
+    /// path is refused: the confinement check canonicalizes the deepest
+    /// existing ancestor, so `cwd/link/x` with `link` pointing outside
+    /// the session directory never resolves.
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_destination_through_a_symlink_is_refused() {
+        use super::*;
+        let cwd = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), cwd.path().join("link")).unwrap();
+        let error = pull_destination(cwd.path(), "link/x.txt").unwrap_err();
+        assert!(
+            error.to_string().contains("outside the session directory"),
+            "{error:#}"
+        );
+        assert!(!outside.path().join("x.txt").exists());
+
+        // A destination without a symlink still resolves inside `cwd`.
+        let plain = pull_destination(cwd.path(), "out/x.txt").unwrap();
+        assert_eq!(plain, cwd.path().join("out/x.txt"));
+        let nested = pull_destination(cwd.path(), "./out/../out/x.txt").unwrap();
+        assert_eq!(nested, cwd.path().join("out/x.txt"));
     }
 }

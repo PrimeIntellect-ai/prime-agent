@@ -304,6 +304,10 @@ impl Supervisor {
             crate::supervisor::ClientRouting::Broadcast,
             std::sync::Arc::new(json!({ "type": "heartbeats_changed" })),
         ));
+        // A bot guest's relay mirror re-reads its schedule set right after
+        // a daemon-owned change, not at its next poll. Outside a bot this
+        // is a no-op (no self-pause config file names a request file).
+        crate::bots::wakeup_sync::notify();
     }
 
     /// Forward one command to a resident with the catalog timeout.

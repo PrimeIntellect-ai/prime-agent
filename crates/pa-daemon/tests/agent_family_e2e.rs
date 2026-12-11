@@ -435,6 +435,11 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
     });
     let handle = children
         .spawn(RlmSpawnRequest {
+            cpu: None,
+            memory_gb: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
             prompt: "work on the lane".to_string(),
             name: Some("kid".to_string()),
             model: None,
@@ -771,6 +776,11 @@ async fn family_edges_never_cross_families_end_to_end() {
         });
         let handle = children
             .spawn(RlmSpawnRequest {
+                cpu: None,
+                memory_gb: None,
+                target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+                github: None,
+                bots: false,
                 prompt: "work on the lane".to_string(),
                 name: Some(kid_name.to_string()),
                 model: None,
@@ -917,6 +927,11 @@ async fn family_edges_never_cross_families_end_to_end() {
     });
     let grandkid_handle = kid_children
         .spawn(RlmSpawnRequest {
+            cpu: None,
+            memory_gb: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
             prompt: "grandkid work".to_string(),
             name: Some("grandkid".to_string()),
             model: None,
@@ -1241,6 +1256,11 @@ async fn parent_renames_a_child_end_to_end() {
     });
     let handle = children
         .spawn(RlmSpawnRequest {
+            cpu: None,
+            memory_gb: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
             prompt: "work on the lane".to_string(),
             name: Some("kid".to_string()),
             model: None,
@@ -1640,6 +1660,11 @@ async fn passivated_child_recent_messages_reads_its_file_end_to_end() {
     });
     children
         .spawn(RlmSpawnRequest {
+            cpu: None,
+            memory_gb: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
             prompt: "kid-a work".to_string(),
             name: Some("kid-a".to_string()),
             model: None,
@@ -1815,6 +1840,11 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
         for kid in kids {
             let handle = children
                 .spawn(RlmSpawnRequest {
+                    cpu: None,
+                    memory_gb: None,
+                    target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+                    github: None,
+                    bots: false,
                     prompt: format!("{kid} work"),
                     name: Some((*kid).to_string()),
                     model: None,
@@ -2099,6 +2129,11 @@ async fn swarm_board_is_shared_between_parent_and_child_workers() {
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
             factory: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
+            cpu: None,
+            memory_gb: None,
         })
         .await
         .expect("spawn the child");

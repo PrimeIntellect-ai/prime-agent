@@ -16,6 +16,7 @@
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/pa-cli/README.md).
 pub(crate) mod args;
+pub(crate) mod bots_command;
 pub(crate) mod client_settings;
 pub(crate) mod client_traces;
 pub(crate) mod client_update;
@@ -110,6 +111,16 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
     if args.len() == 1 && args[0] == "--prime-agent-bootstrap" {
         crate::config::require_agent_dir()?;
         return run_runtime_bootstrap();
+    }
+
+    // The hidden in-sandbox end of a bot link: pumps the exec channel to the
+    // guest daemon socket until either side closes.
+    // `relay --probe` only proves this build has the guest side.
+    if args.first().map(String::as_str) == Some("relay") {
+        if args.get(1).map(String::as_str) == Some("--probe") {
+            return Ok(0);
+        }
+        return run_relay_mode();
     }
 
     // Public command routing: help requests, removed commands, management
@@ -337,6 +348,19 @@ fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String
         Ok(exit_code) => Ok(exit_code),
         Err(missing) => Err(missing.error_message()),
     }
+}
+
+/// Run the bot relay. tokio reads stdin on a blocking thread that cannot be
+/// cancelled, and the exec channel never closes stdin: dropping the runtime
+/// would wait on that read forever and keep the finished relay alive.
+fn run_relay_mode() -> Result<i32, String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let relayed = runtime.block_on(pa_daemon::bots::relay::run_guest_relay());
+    runtime.shutdown_background();
+    relayed.map(|()| 0).map_err(|error| format!("{error:#}"))
 }
 
 /// Prepare the kernel runtime at install time: resolve or bootstrap the kernel

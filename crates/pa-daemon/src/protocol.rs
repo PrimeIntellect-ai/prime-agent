@@ -53,6 +53,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_direct_worker_transport",
     "roster_subscribe",
     "roster_unsubscribe",
+    "attach_bot",
     "list_saved_sessions",
     "create",
     "attach",
@@ -169,10 +170,25 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "remove_mcp_connection",
     "mark_anthropic_warning_shown",
     "list_persistent_shells",
+    "read_remote_parent",
+    "read_nested_requests",
+    "write_nested_responses",
     "tail_persistent_shell",
     "kill_persistent_shell",
     "get_session_messages",
     "search_session_content",
+    "spawn_bot",
+    "delete_bot",
+    "pull_bot_files",
+    "pause_bot",
+    "resume_bot",
+    "list_bots",
+    "refresh_bots",
+    "list_bot_secrets",
+    "set_bot_secret_inject",
+    "add_bot_secret",
+    "remove_bot_secret",
+    "refresh_bot_rules",
 ];
 
 /// Parsed client command envelope.
@@ -939,13 +955,30 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::WorkerUsage { .. }
         | DaemonCommand::WorkerChildOutcome { .. }
         | DaemonCommand::RosterUnsubscribe { .. }
+        | DaemonCommand::AttachBot { .. }
         | DaemonCommand::Create { .. }
         | DaemonCommand::SendMessage { .. }
+        | DaemonCommand::SpawnBot { .. }
+        | DaemonCommand::AllowBotSpawns { .. }
+        | DaemonCommand::DeleteBot { .. }
+        | DaemonCommand::PullBotFiles { .. }
+        | DaemonCommand::PauseBot { .. }
+        | DaemonCommand::ResumeBot { .. }
+        | DaemonCommand::ListBots { .. }
+        | DaemonCommand::RefreshBots { .. }
+        | DaemonCommand::ListBotSecrets { .. }
+        | DaemonCommand::SetBotSecretInject { .. }
+        | DaemonCommand::AddBotSecret { .. }
+        | DaemonCommand::RemoveBotSecret { .. }
+        | DaemonCommand::RefreshBotRules { .. }
         | DaemonCommand::AckResult { .. }
         | DaemonCommand::PrepareUpdateRestart { .. }
         | DaemonCommand::CommitUpdateRestart { .. }
         | DaemonCommand::UpdateRestoreStatus { .. }
         | DaemonCommand::ListPersistentShells { .. }
+        | DaemonCommand::ReadRemoteParent { .. }
+        | DaemonCommand::ReadNestedRequests { .. }
+        | DaemonCommand::WriteNestedResponses { .. }
         | DaemonCommand::SearchSessionContent { .. }
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
@@ -968,6 +1001,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::WorkerUsage { .. } => "worker_usage",
         DaemonCommand::WorkerChildOutcome { .. } => "worker_child_outcome",
         DaemonCommand::RosterUnsubscribe { .. } => "roster_unsubscribe",
+        DaemonCommand::AttachBot { .. } => "attach_bot",
         DaemonCommand::Create { .. } => "create",
         DaemonCommand::Attach { .. } => "attach",
         DaemonCommand::Reattach { .. } => "reattach",
@@ -1000,11 +1034,27 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::TailKernelBash { .. } => "tail_kernel_bash",
         DaemonCommand::KillKernelBash { .. } => "kill_kernel_bash",
         DaemonCommand::ListPersistentShells { .. } => "list_persistent_shells",
+        DaemonCommand::ReadRemoteParent { .. } => "read_remote_parent",
+        DaemonCommand::ReadNestedRequests { .. } => "read_nested_requests",
+        DaemonCommand::WriteNestedResponses { .. } => "write_nested_responses",
         DaemonCommand::SearchSessionContent { .. } => "search_session_content",
         DaemonCommand::TailPersistentShell { .. } => "tail_persistent_shell",
         DaemonCommand::KillPersistentShell { .. } => "kill_persistent_shell",
         DaemonCommand::CancelRlmChild { .. } => "cancel_rlm_child",
         DaemonCommand::FactoryActivity { .. } => "factory_activity",
+        DaemonCommand::SpawnBot { .. } => "spawn_bot",
+        DaemonCommand::AllowBotSpawns { .. } => "allow_bot_spawns",
+        DaemonCommand::DeleteBot { .. } => "delete_bot",
+        DaemonCommand::PullBotFiles { .. } => "pull_bot_files",
+        DaemonCommand::PauseBot { .. } => "pause_bot",
+        DaemonCommand::ResumeBot { .. } => "resume_bot",
+        DaemonCommand::ListBots { .. } => "list_bots",
+        DaemonCommand::RefreshBots { .. } => "refresh_bots",
+        DaemonCommand::ListBotSecrets { .. } => "list_bot_secrets",
+        DaemonCommand::SetBotSecretInject { .. } => "set_bot_secret_inject",
+        DaemonCommand::AddBotSecret { .. } => "add_bot_secret",
+        DaemonCommand::RemoveBotSecret { .. } => "remove_bot_secret",
+        DaemonCommand::RefreshBotRules { .. } => "refresh_bot_rules",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
         DaemonCommand::WaitForIdle { .. } => "wait_for_idle",
         DaemonCommand::WaitForHeadlessCompletion { .. } => "wait_for_headless_completion",

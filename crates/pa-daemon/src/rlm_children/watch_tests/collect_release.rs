@@ -93,6 +93,8 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
     sessions.notify_turn_started();
     let first = sessions
         .spawn(RlmSpawnRequest {
+            cpu: None,
+            memory_gb: None,
             prompt: "first task".to_string(),
             name: Some("batch-first".to_string()),
             model: None,
@@ -102,11 +104,16 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             cwd: None,
             spawned_by_request_id: None,
             factory: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
         })
         .await
         .expect("spawn first child");
     let second = sessions
         .spawn(RlmSpawnRequest {
+            cpu: None,
+            memory_gb: None,
             prompt: "second task".to_string(),
             name: Some("batch-second".to_string()),
             model: None,
@@ -116,6 +123,9 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             cwd: None,
             spawned_by_request_id: None,
             factory: None,
+            target: pa_core::session_engine::rlm_host::RlmSpawnTarget::default(),
+            github: None,
+            bots: false,
         })
         .await
         .expect("spawn second child");

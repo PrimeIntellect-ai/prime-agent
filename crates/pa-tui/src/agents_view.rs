@@ -41,6 +41,7 @@ mod render;
 use render::cell;
 use render::Renderer;
 
+mod bots;
 mod child_state;
 mod content_search;
 mod delete;
@@ -319,6 +320,10 @@ enum UiInput {
         query: String,
         outcome: Result<Vec<String>, String>,
     },
+    /// The `list_bots` fetch landed: the bot rows merge into their sections.
+    BotsLoaded(Result<crate::bots_view::BotsCatalog, String>),
+    /// The selected bot's `attach_bot` landed: the endpoint its session view connects through.
+    BotAttached(Result<crate::interactive::BotAttach, String>),
 }
 
 /// The flow's roster connection: one daemon connection alive across the flow's view runs, so a
@@ -500,6 +505,12 @@ struct AgentsViewMode {
     heartbeats: Vec<crate::heartbeats_picker::HeartbeatEntry>,
     /// The latest `list_persistent_shells` data: every persistent shell machine-wide.
     persistent_shells: Value,
+    /// The sandbox bots from `list_bots` (the bot rows' source).
+    bots: Vec<crate::bots_view::BotRow>,
+    /// The bot row whose attach the run loop dispatches next.
+    pending_bot_attach: Option<AgentsViewRow>,
+    /// The bot row whose attach is in flight; its outcome opens the bot's session view.
+    attaching_bot: Option<AgentsViewRow>,
     /// The bash view an orphan's open mounts over the list.
     shell_view: Option<crate::bash_view::BashView>,
     /// The open bash view's action the run loop dispatches (output fetch or kill).
@@ -623,6 +634,9 @@ impl AgentsViewMode {
             actions: Vec::new(),
             heartbeats: Vec::new(),
             persistent_shells: Value::Null,
+            bots: Vec::new(),
+            pending_bot_attach: None,
+            attaching_bot: None,
             shell_view: None,
             pending_shell_action: None,
             pending_shell_open: None,
@@ -896,6 +910,9 @@ async fn run_agents_view_surface(
         persistent_shells::spawn_list_fetch(&client, ui_tx.clone());
     }
     let mut shells_fetch_at: Option<tokio::time::Instant> = None;
+    // The bot rows' poll: one fetch in flight, the next armed when it lands.
+    bots::spawn_bots_fetch(&client, ui_tx.clone());
+    let mut bots_fetch_at: Option<tokio::time::Instant> = None;
     // The activity lines' counts: one cycle in flight at a time, the next armed when it lands.
     if activity_fetch.is_none() {
         activity_fetch = Some(session_activity::spawn_session_activity_fetch(
@@ -1072,6 +1089,13 @@ async fn run_agents_view_surface(
                 UiInput::KillResult { key, outcome } => {
                     mode.kill_result(&key, outcome);
                 }
+                UiInput::BotsLoaded(result) => {
+                    mode.apply_bots_loaded(result);
+                    bots_fetch_at = Some(
+                        tokio::time::Instant::now() + crate::interactive::ACTIVITY_POLL_INTERVAL,
+                    );
+                }
+                UiInput::BotAttached(result) => mode.bot_attached(result),
                 // The saved-catalog scan landed: the Inactive section builds now.
                 UiInput::SavedLoaded {
                     sessions,
@@ -1187,6 +1211,10 @@ async fn run_agents_view_surface(
                     action,
                 ));
             }
+            // Enter (or a click) on a bot row queues its attach.
+            if let Some(row) = mode.pending_bot_attach.take() {
+                bots::spawn_bot_attach(&client, ui_tx.clone(), &row);
+            }
             // An exit decision skips sync terminal I/O: a wedged pty must
             // not prevent the reader-armed force-quit deadline from firing.
             if !mode.running {
@@ -1199,6 +1227,7 @@ async fn run_agents_view_surface(
             // precondition passes, so the arms below must never unwrap an Option.
             let flush_at = saved_flush;
             let shells_at = shells_fetch_at;
+            let bots_at = bots_fetch_at;
             let content_search_at = mode.content_search.deadline();
             let status_at = mode.status_expiry(std::time::Instant::now());
             tokio::select! {
@@ -1315,6 +1344,15 @@ async fn run_agents_view_surface(
                     } => {
                         shells_fetch_at = None;
                         persistent_shells::spawn_list_fetch(&client, ui_tx.clone());
+                    }
+                    () = async {
+                        match bots_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        bots_fetch_at = None;
+                        bots::spawn_bots_fetch(&client, ui_tx.clone());
                     }
                     () = async {
                         match activity_fetch_at {
@@ -1582,6 +1620,8 @@ fn is_daemon_answer(input: &UiInput) -> bool {
             | UiInput::PersistentShellKilled { .. }
             | UiInput::SessionActivityLoaded(_)
             | UiInput::ContentSearchLoaded { .. }
+            | UiInput::BotsLoaded(_)
+            | UiInput::BotAttached(_)
     )
 }
 

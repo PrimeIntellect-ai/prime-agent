@@ -37,6 +37,7 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    notice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,9 +65,9 @@ class RLMSubagentActivity:
 
 @dataclass(frozen=True)
 class RLMSubagent:
-    """One direct child row: `status` is `running` | `completed` | `error` |
-    `cancelled` (a cancelled child keeps its status verbatim in the
-    registry row, the TS-era semantics)."""
+    """One direct child row: `status` is `running` | `paused` (a bot) |
+    `completed` | `error` | `cancelled` (a cancelled child keeps its status
+    verbatim in the registry row, the TS-era semantics)."""
 
     rlm_child_id: str
     active_session_id: str | None
@@ -187,6 +188,7 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
         name=name,
         session_dir=Path(session_dir),
         model=model,
+        notice=payload.get("notice"),
     )
 
 
@@ -282,6 +284,11 @@ async def spawn(
     subagent_effort: str | None = None,
     cwd: str | None = None,
     kind: str | None = None,
+    target: str | None = None,
+    github: bool | None = None,
+    bots: bool | None = None,
+    cpu: int | None = None,
+    memory_gb: int | None = None,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -296,6 +303,24 @@ async def spawn(
     to the session cwd.
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
+    ``target`` sets the child placement: 'local' (the default when omitted) or
+    'sandbox'. A sandbox target starts a bot: a child in its own Prime sandbox,
+    managed by the daemon. It requires the global ``bots.enabled`` opt-in
+    (default off): while the setting is off, the daemon refuses the spawn
+    before provisioning and tells you to ask the user to run ``/bots on`` or
+    set ``bots.enabled`` in the daemon settings.json. Do not change this
+    setting yourself. The kwarg is forwarded only when passed, so an omitted
+    ``target`` sends the byte-identical wire payload.
+    ``github`` (sandbox targets only) turns the bot's GitHub access on or off;
+    when omitted, the ``bots.github`` setting decides (default on).
+    ``bots`` (sandbox targets only, default false) lets the bot spawn its own
+    bots; the owner's daemon injects its sandbox API key through a platform
+    header rule, and the bots nest two levels deep.
+    ``cpu`` and ``memory_gb`` (sandbox targets only) size the bot's sandbox:
+    the vCPU count and the memory in GB. Omitted sizes keep the small safe
+    defaults (2 vCPU, 4 GB). The daemon refuses a size above the owner's
+    ``bots.maxCpu`` (default 16) or ``bots.maxMemoryGb`` (default 32) caps,
+    and a restored bot keeps its recorded size.
     """
     return await _spawn(
         prompt,
@@ -305,6 +330,11 @@ async def spawn(
         subagent_effort=subagent_effort,
         cwd=cwd,
         kind=kind,
+        target=target,
+        github=github,
+        bots=bots,
+        cpu=cpu,
+        memory_gb=memory_gb,
     )
 
 
@@ -316,9 +346,14 @@ async def _spawn(
     thinking: str | None = None,
     subagent_effort: str | None = None,
     cwd: str | None = None,
+    target: str | None = None,
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
     kind: str | None = None,
+    github: bool | None = None,
+    bots: bool | None = None,
+    cpu: int | None = None,
+    memory_gb: int | None = None,
 ) -> RLMSpawnHandle:
     """``spawn`` plus the factory executor's run tag (``{runId, specId,
     stateId}``), which the host records on the child's ledger spawn edge,
@@ -326,6 +361,15 @@ async def _spawn(
     checks against."""
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
+    if target is not None and not isinstance(target, str):
+        raise TypeError(f"target must be str, got {type(target).__name__}")
+    if github is not None and not isinstance(github, bool):
+        raise TypeError(f"github must be bool, got {type(github).__name__}")
+    if bots is not None and not isinstance(bots, bool):
+        raise TypeError(f"bots must be bool, got {type(bots).__name__}")
+    for kwarg, value in (("cpu", cpu), ("memory_gb", memory_gb)):
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+            raise TypeError(f"{kwarg} must be int, got {type(value).__name__}")
     kwargs: dict[str, Any] = {"name": name}
     if model is not None:
         kwargs["model"] = model
@@ -335,15 +379,28 @@ async def _spawn(
         kwargs["subagentEffort"] = subagent_effort
     if cwd is not None:
         kwargs["cwd"] = cwd
+    if target is not None:
+        kwargs["target"] = target
     if factory is not None:
         kwargs["factory"] = factory
     if factory_contract is not None:
         kwargs["factoryContract"] = factory_contract
     if kind is not None:
         kwargs["kind"] = kind
+    if github is not None:
+        kwargs["github"] = github
+    if bots is not None:
+        kwargs["bots"] = bots
+    if cpu is not None:
+        kwargs["cpu"] = cpu
+    if memory_gb is not None:
+        kwargs["memoryGb"] = memory_gb
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
-    return _spawn_handle_from_payload(payload)
+    handle = _spawn_handle_from_payload(payload)
+    if handle.notice:
+        print(f"rlm.spawn: {handle.notice}")
+    return handle
 
 
 # The spawn kwargs `spawn_many` specs accept (everything `spawn` takes).
@@ -571,7 +628,7 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
         raise RuntimeError(f"{operation} entry is missing session_name")
     if not isinstance(session_dir, str) or not session_dir:
         raise RuntimeError(f"{operation} entry is missing session_dir")
-    if status not in {"running", "completed", "error", "cancelled"}:
+    if status not in {"running", "paused", "completed", "error", "cancelled"}:
         raise RuntimeError(f"{operation} entry has invalid status")
     return RLMSubagent(
         rlm_child_id=child_id,
@@ -897,6 +954,21 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
     return _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
 
 
+async def pull_bot_files(
+    bot: str | RLMSubagent | RLMSpawnHandle, path: str, dest: str = "."
+) -> list[str]:
+    """Copy one file or directory out of a bot into ``dest``.
+
+    ``path`` is in the bot (relative paths start in its home directory).
+    ``dest`` is a directory inside this session's working directory. Returns
+    the written file paths. A path over 256 MiB fails; it is never cut.
+    """
+    if isinstance(bot, (RLMSpawnHandle, RLMSubagent)):
+        bot = bot.rlm_child_id
+    payload = await host_request("rlm.pull_bot_files", {"bot": bot, "path": path, "dest": dest})
+    return list(payload.get("files") or [])
+
+
 async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagent | None = None) -> str:
     """Rename this session or one of its direct children.
 
@@ -1175,8 +1247,25 @@ class _RLMNamespace:
         thinking: str | None = None,
         cwd: str | None = None,
         kind: str | None = None,
+        target: str | None = None,
+        github: bool | None = None,
+        bots: bool | None = None,
+        cpu: int | None = None,
+        memory_gb: int | None = None,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+        return await spawn(
+            prompt,
+            name=name,
+            model=model,
+            thinking=thinking,
+            cwd=cwd,
+            kind=kind,
+            target=target,
+            github=github,
+            bots=bots,
+            cpu=cpu,
+            memory_gb=memory_gb,
+        )
 
     async def create_session(
         self,
@@ -1199,6 +1288,11 @@ class _RLMNamespace:
 
     async def delete_subagent(self, target: str | RLMSubagent | RLMSpawnHandle) -> RLMSubagent:
         return await delete_subagent(target)
+
+    async def pull_bot_files(
+        self, bot: str | RLMSubagent | RLMSpawnHandle, path: str, dest: str = "."
+    ) -> list[str]:
+        return await pull_bot_files(bot, path, dest)
 
     async def rename(
         self,
@@ -1281,6 +1375,7 @@ __all__ = [
     "list_subagents",
     "persistent_shells",
     "progress_note",
+    "pull_bot_files",
     "rename",
     "rlm",
     "spawn",
