@@ -385,7 +385,7 @@ class ArtifactSkillTest(unittest.TestCase):
         asyncio.run(self.module.publish(str(bundle)))
 
         self.assertEqual(fake.staged["real/asset.txt"], b"content")
-        self.assertEqual(fake.staged["a-link/asset.txt"], b"content")
+        self.assertNotIn("a-link/asset.txt", fake.staged)
 
         cyclic = self.tmp / "cyclic"
         cyclic.mkdir()
@@ -441,10 +441,14 @@ class ArtifactSkillTest(unittest.TestCase):
         asyncio.run(
             self.module.publish(str(page), slug="My Report", update=True, private=False)
         )
-        self.assertIn(
-            ["repos", "settings", "tester/my-report", "--type", "space", "--public"],
-            fake.calls,
+        pub_settings = [
+            "repos", "settings", "tester/my-report", "--type", "space", "--public"
+        ]
+        self.assertIn(pub_settings, fake.calls)
+        pub_upload_index = next(
+            i for i, call in enumerate(fake.calls) if call[0] == "upload"
         )
+        self.assertGreater(fake.calls.index(pub_settings), pub_upload_index)
 
         # Fresh publishes can also reuse an existing Space through
         # --exist-ok, so they enforce visibility too.
@@ -732,6 +736,34 @@ class ArtifactSkillTest(unittest.TestCase):
         fake = self._fake_hf()
         asyncio.run(self.module.publish(str(bundle2)))
         self.assertIn(b"sdk: static", fake.staged["README.md"])
+
+
+    def test_publish_refuses_excluded_directory_root(self) -> None:
+        secrets_dir = self.tmp / ".secrets"
+        secrets_dir.mkdir()
+        self._write(".secrets/token.txt", "secret")
+        self._fake_hf()
+        with self.assertRaises(self.module.ArtifactError):
+            asyncio.run(self.module.publish(str(secrets_dir)))
+
+        git_dir = self.tmp / ".git"
+        git_dir.mkdir()
+        self._write(".git/config", "[core]")
+        alias = self.tmp / "repo-link"
+        self._symlink(git_dir, alias)
+        with self.assertRaises(self.module.ArtifactError):
+            asyncio.run(self.module.publish(str(alias)))
+
+    def test_publish_skips_staging_directory_when_inside_source(self) -> None:
+        bundle = self.tmp / "parent-with-tmp"
+        bundle.mkdir()
+        self._write("parent-with-tmp/index.html", "<p>hi</p>")
+        fake = self._fake_hf()
+        with mock.patch.dict(os.environ, {"TMPDIR": str(bundle)}):
+            result = asyncio.run(self.module.publish(str(bundle)))
+        self.assertTrue(result["ok"])
+        self.assertEqual(fake.staged["index.html"], b"<p>hi</p>")
+        self.assertFalse(any("prime-artifact-" in k for k in fake.staged))
 
     def test_publish_missing_path_and_unsupported_type(self) -> None:
         with self.assertRaises(FileNotFoundError):

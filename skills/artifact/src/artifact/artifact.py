@@ -290,21 +290,23 @@ def _copy_tree(
     root: Path,
     limit: int,
     total: int,
-    ancestors: frozenset[Path],
+    seen_dirs: set[Path],
+    staging_root: Path,
 ) -> int:
     """Copy an artifact directory, refusing symlinks that escape `root`.
 
-    `total` is the staging byte count so far; it threads through every
-    recursive call so nested subdirectories share one size cap. `ancestors`
-    holds the directories resolved on the current recursion path; a symlink
-    resolving back into them is a cycle and is skipped, while sibling
-    directories (including the target of a symlinked alias) are still
-    copied, only paying for the duplicated bytes against the cap.
+    `total` threads through every recursive call so nested subdirectories share
+    one size cap. Real directories are visited before symlinks and tracked in
+    `seen_dirs`, preventing both symlink cycles and directory-alias expansion
+    bombs without ever dropping a real directory behind an earlier symlink.
+    `staging_root` is skipped when publishing a parent of the temp directory.
     """
-    for entry in sorted(source.iterdir(), key=lambda item: item.name):
+    for entry in sorted(source.iterdir(), key=lambda item: (item.is_symlink(), item.name)):
         if _is_excluded(entry.name):
             continue
         resolved = entry.resolve()
+        if resolved == staging_root:
+            continue
         if entry.is_symlink():
             if not _is_within(resolved, root):
                 raise ArtifactError(
@@ -314,14 +316,12 @@ def _copy_tree(
                 continue
         target = destination / entry.name
         if entry.is_dir():
-            # A symlink loop inside the artifact root resolves to a
-            # directory on the current recursion path; skip it instead of
-            # recursing forever.
-            if resolved in ancestors:
+            if resolved in seen_dirs:
                 continue
+            seen_dirs.add(resolved)
             target.mkdir()
             total = _copy_tree(
-                entry, target, root, limit, total, ancestors | {resolved}
+                entry, target, root, limit, total, seen_dirs, staging_root
             )
         elif entry.is_file():
             total = _charge(total, entry, limit)
@@ -507,7 +507,10 @@ def _stage_artifact(source: Path, staging: Path, title: str, limit: int) -> None
     """Stage the artifact: copy, generate viewers, write Space metadata."""
     if source.is_dir():
         root = source.resolve()
-        _copy_tree(source, staging, root, limit, 0, frozenset({root}))
+        if _is_excluded(source.name) or _is_excluded(root.name):
+            raise ArtifactError(f"refusing to publish excluded directory {source.name}")
+        staging_root = staging.resolve()
+        _copy_tree(source, staging, root, limit, 0, {root}, staging_root)
         index = staging / "index.html"
         if not index.exists():
             index.write_text(_directory_viewer(staging, title), encoding="utf-8")
@@ -597,20 +600,15 @@ async def publish(
                 "--exist-ok",
             ]
         )
-        # `repos create --exist-ok` reuses an existing Space and then
-        # ignores --private/--public (as does `hf upload --private`), so a
-        # previously public Space would silently stay public. Enforce the
-        # requested visibility before a single file is uploaded.
-        await _hf_output(
-            [
-                "repos",
-                "settings",
-                repo_id,
-                "--type",
-                "space",
-                "--private" if private else "--public",
-            ]
-        )
+        # `repos create --exist-ok` ignores --private/--public when reusing an
+        # existing Space. Make the Space private BEFORE upload when private=True
+        # (so private bytes never touch a public Space), and switch to public
+        # ONLY AFTER upload succeeds when private=False (so a failed upload
+        # never exposes prior private content).
+        if private:
+            await _hf_output(
+                ["repos", "settings", repo_id, "--type", "space", "--private"]
+            )
         upload_args = [
             "upload",
             repo_id,
@@ -626,6 +624,10 @@ async def publish(
         if update:
             upload_args += ["--delete", "*"]
         await _hf_output(upload_args)
+        if not private:
+            await _hf_output(
+                ["repos", "settings", repo_id, "--type", "space", "--public"]
+            )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
