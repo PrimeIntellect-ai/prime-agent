@@ -1,0 +1,1 @@
+- Opened links and sign-in URLs with the configured `BROWSER`, including `rex open`, with the system opener as a fallback when no configured browser resolves.

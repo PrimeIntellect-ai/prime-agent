@@ -1,7 +1,7 @@
-//! Browser launch for clicked hyperlinks: darwin `open`, Windows
+//! Browser launch for clicked hyperlinks: `BROWSER`, then darwin `open`, Windows
 //! `rundll32 url.dll,FileProtocolHandler`, otherwise `xdg-open` — the TUI opens them itself because
 //! terminals gate native link handling while mouse reporting is active. The opener always resolves
-//! to an absolute path: a bare name would search the inherited `PATH`.
+//! to an absolute path.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -49,7 +49,9 @@ fn opener(url: &str) -> Option<(PathBuf, Vec<String>)> {
 /// The child is reaped on a parked thread — an unwaited spawn would leak one zombie per click in
 /// the long-running TUI.
 pub(crate) fn open_in_browser(url: &str) {
-    let Some((program, args)) = opener(url) else {
+    let Some((program, args)) =
+        pa_types::platform::browser::configured_opener(url).or_else(|| opener(url))
+    else {
         return;
     };
     let Ok(mut child) = Command::new(program)
