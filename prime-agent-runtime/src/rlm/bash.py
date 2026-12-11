@@ -192,7 +192,10 @@ async def _effective_yield_after_seconds(exclude: "BashHandle | None" = None) ->
 # and the snapshot repr so both tell the same story.
 _DEGRADE_DIRECTIVE = (
     "The command continues running in the background: do not await it again this turn; "
-    "end the turn and wait for the harness completion notice."
+    "end the turn and wait for the harness completion notice. "
+    "End your turn now with one short plain-text line — the harness keeps the session "
+    "open and will automatically wake you when it finishes. Do NOT emit print(...), "
+    "pass, ls /proc, .done(), or rlm.inbox.read() polling cells."
 )
 
 
@@ -1428,6 +1431,7 @@ class BashHandle:
             self._end_await()
         if degraded:
             snapshot = self._degrade_snapshot()
+            self._mark_awaited_snapshot()
             # Only the calling cell's own await gets the note, while that cell
             # runs (beside a newer cell too): a background task's note would
             # land in a later, unrelated cell's output.
@@ -1436,6 +1440,32 @@ class BashHandle:
                 _note_degrade(snapshot)
             return snapshot
         return cast("BashResult", result)
+
+    def _mark_awaited_snapshot(self) -> None:
+        """Flag this handle's degraded await to the host.
+
+        The marker rides the bash-activity lifecycle: the host pairs it
+        with the handle's eventual `active: false`, so only handles that
+        publish activity may mark (persistent shells never do — their
+        completion path emits no activity frames, so a marker would strand
+        a pending await the host can never release).
+        """
+        if self._creating_cell_finished is None:
+            return
+        from . import repl
+
+        if not repl.is_active():
+            return
+        repl.emit(
+            {
+                "application/vnd.prime-agent.bash-activity+json": {
+                    "id": self._activity_id,
+                    "pid": self._pid,
+                    "active": True,
+                    "awaitedSnapshot": True,
+                }
+            }
+        )
 
     def _degrade_snapshot(self) -> BashSnapshot:
         """Read the internal buffer directly: the public readers count as a
@@ -1646,6 +1676,13 @@ class PersistentBashHandle(BashHandle):
         except RuntimeError:
             return
         loop.create_task(self._notify_completion()).add_done_callback(_consume_notice_task)
+
+    def _mark_awaited_snapshot(self) -> None:
+        # A persistent shell keeps no bash-activity residency (its
+        # completion path emits no `active: false`), so the awaited-
+        # snapshot marker would strand a handle the host can never
+        # release: headless completion would wait on it forever.
+        return None
 
     async def _notify_completion(self) -> None:
         from . import repl

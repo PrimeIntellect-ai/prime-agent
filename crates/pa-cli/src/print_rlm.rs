@@ -377,7 +377,9 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
         .get()
         .and_then(Weak::upgrade)
         .is_some_and(|engine| {
-            engine.session.agent().has_queued_messages() || engine.has_background_cells()
+            engine.session.agent().has_queued_messages()
+                || engine.has_background_cells()
+                || engine.has_awaited_bash_snapshots()
         })
 }
 

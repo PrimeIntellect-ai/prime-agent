@@ -57,6 +57,12 @@ const MAX_HANDLED_HOST_REQUEST_IDS: usize = 1024;
 
 pub type KernelBootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelBashActivity {
+    pub pid: i32,
+    pub awaited_snapshot: bool,
+}
+
 #[derive(Default)]
 pub struct KernelStartOptions {
     pub signal: Option<AbortSignal>,
@@ -420,7 +426,7 @@ struct Guarded {
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
     kernel_stderr: String,
-    background_bash_handles: HashMap<String, i32>,
+    background_bash_handles: HashMap<String, KernelBashActivity>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
     /// Late agent-message handlers keyed by request id, insertion-ordered with eviction.
     late_handlers: VecDeque<(String, LateSentAgentMessageCallback)>,
@@ -724,6 +730,35 @@ impl ReplKernelManager {
     #[must_use]
     pub fn background_bash_handle_count(&self) -> usize {
         lock(&self.inner.guarded).background_bash_handles.len()
+    }
+
+    #[must_use]
+    pub fn pending_awaited_bash_snapshots(&self) -> usize {
+        lock(&self.inner.guarded)
+            .background_bash_handles
+            .values()
+            .filter(|activity| activity.awaited_snapshot)
+            .count()
+    }
+
+    pub async fn kill_awaited_bash_snapshots(&self) -> usize {
+        let activity_ids: Vec<String> = lock(&self.inner.guarded)
+            .background_bash_handles
+            .iter()
+            .filter(|(_, activity)| activity.awaited_snapshot)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut killed = 0;
+        for activity_id in activity_ids {
+            if self
+                .bash_activity("kill", Some(&activity_id), 0)
+                .await
+                .is_ok()
+            {
+                killed += 1;
+            }
+        }
+        killed
     }
 
     /// Process id of the spawned kernel child, when present. Used by tests and

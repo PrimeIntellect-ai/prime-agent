@@ -1545,6 +1545,37 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.exit_code, 0)
 
     @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_a_degraded_await_marks_the_activity_as_awaited(self):
+        self._wire_notices()
+        from rlm import repl
+
+        mime = "application/vnd.prime-agent.bash-activity+json"
+        bare = bash("sleep 0.6")
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await bare, bash_module.BashSnapshot)
+        emit.assert_not_called()
+        await bare
+
+        handle = bash("sleep 2.0")
+        handle._creating_cell_finished = asyncio.Event()
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+        frames = [call.args[0][mime] for call in emit.call_args_list]
+        marked = [frame for frame in frames if frame.get("awaitedSnapshot")]
+        self.assertEqual(len(marked), 2, frames)
+        for frame in marked:
+            self.assertEqual(frame["id"], handle._activity_id)
+            self.assertEqual(frame["pid"], handle.pid)
+            self.assertTrue(frame["active"])
+        handle.kill()
+        await handle
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
     async def test_snapshot_liveness_delegates_to_the_live_handle(self):
         # T-0328: a degraded await's snapshot used to freeze `running` at
         # True and `exit_code` at None forever, so a polling loop spun past
@@ -2298,6 +2329,41 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handle.running)
         os.kill(handle.pid, 0)
         self.assertEqual([record["pid"] for record in self.records()], [handle.pid])
+        handle.kill()
+        await asyncio.wait_for(handle, 5)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_a_degraded_persistent_await_never_marks_the_activity_as_awaited(self):
+        # A persistent shell keeps no bash-activity residency (its
+        # completion path emits no `active: false`), so a degraded await
+        # must not emit the awaitedSnapshot marker either: the host could
+        # never release it and headless completion would loop forever.
+        bash_module._set_completion_notices_wired(True)
+        self.addCleanup(bash_module._set_completion_notices_wired, False)
+        from rlm import repl
+
+        mime = "application/vnd.prime-agent.bash-activity+json"
+        with mock.patch.object(
+            bash_module.PersistentBashHandle, "_schedule_background_completion_notice"
+        ):
+            handle = bash("sleep 2.0", persistent=True)
+        self.pgids.append(handle.pid)
+        handle._creating_cell_finished = asyncio.Event()
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+        frames = [
+            call.args[0][mime]
+            for call in emit.call_args_list
+            if mime in call.args[0]
+        ]
+        self.assertEqual(
+            [frame for frame in frames if frame.get("awaitedSnapshot")],
+            [],
+            f"persistent handles must never mark awaited snapshots: {frames}",
+        )
         handle.kill()
         await asyncio.wait_for(handle, 5)
 

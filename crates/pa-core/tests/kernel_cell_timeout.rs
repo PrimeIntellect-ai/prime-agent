@@ -588,6 +588,7 @@ async fn detached_cell_media_reaches_the_provider_boundary() {
         pa_core::IpythonToolOptions {
             provisioner: std::sync::Arc::new(provisioner),
             on_late_sent_agent_message: None,
+            spin_detector: None,
         },
     );
     let code = format!(
@@ -669,6 +670,7 @@ async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
         pa_core::IpythonToolOptions {
             provisioner: std::sync::Arc::new(provisioner),
             on_late_sent_agent_message: None,
+            spin_detector: None,
         },
     );
 

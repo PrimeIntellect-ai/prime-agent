@@ -388,13 +388,27 @@ impl Worker {
             }
             Some("background_cell") => {
                 let stopped = self.engine.abort_background_cell();
-                // The report: the idle cancel says whether it stopped a
-                // parked cell, so the frontend can note the outcome
-                // instead of answering success either way.
                 response_success(
                     None,
                     "abort",
                     Some(json!({ "stoppedBackgroundCell": stopped })),
+                )
+            }
+            Some("awaited_bash") => {
+                let stopped = self
+                    .agent_engine
+                    .as_ref()
+                    .map_or(0, |engine| engine.pending_awaited_bash_snapshots());
+                if let Some(engine) = self.agent_engine.as_ref() {
+                    let engine = std::sync::Arc::clone(engine);
+                    tokio::spawn(async move {
+                        engine.abort_awaited_bash_snapshots().await;
+                    });
+                }
+                response_success(
+                    None,
+                    "abort",
+                    Some(json!({ "stoppedAwaitedBash": stopped })),
                 )
             }
             Some(unknown) => response_failure(
@@ -749,7 +763,6 @@ impl Worker {
         core.abort_suspended_queue = true;
         drop(core);
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
-        // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
         self.idle_notify.notify_waiters();
         response_success(None, "abort_and_clear_queue", cleared.data)

@@ -274,6 +274,18 @@ impl AgentSessionEngine {
     /// Stop the session's current USER kernel execution out-of-band
     /// (attached or detached): the session abort path's kernel arm. No
     /// kernel (daemonless, unbuilt) is a no-op.
+    pub(crate) fn pending_awaited_bash_snapshots(&self) -> usize {
+        self.kernel_manager()
+            .map_or(0, |manager| manager.pending_awaited_bash_snapshots())
+    }
+
+    pub(crate) async fn abort_awaited_bash_snapshots(&self) -> usize {
+        match self.kernel_manager() {
+            Some(manager) => manager.kill_awaited_bash_snapshots().await,
+            None => 0,
+        }
+    }
+
     pub(crate) fn abort_kernel_user_execution(&self) {
         if let Some(manager) = self.kernel_manager() {
             // The bool (a live execution was found) is the scoped cancel's
