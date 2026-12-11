@@ -360,6 +360,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Captured before `settings` moves into the resource loader: the
     // compaction budget and the auto-refine gates.
     let compaction_settings = settings.settings().compaction.clone().unwrap_or_default();
+    let repack_intervals = settings
+        .settings()
+        .observation_pack_repack_intervals
+        .clone()
+        .unwrap_or_default();
     let compaction_threshold_percent = settings.get_compaction_threshold_percent();
     let auto_refine_gates =
         super::refine::AutoRefineGates::from_settings(settings.settings().auto_refine.as_ref());
@@ -383,7 +388,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(built_manager)));
     let mut extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
     extra_builtin_skill_overrides.extend(mcp_skill_overrides);
-    let resources = load_resources(ResourceLoaderOptions {
+    let mut resources = load_resources(ResourceLoaderOptions {
         cwd: cwd.clone(),
         agent_dir: config.agent_dir.clone(),
         settings: Some(settings),
@@ -490,6 +495,15 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         });
     let local_harness_dir =
         crate::refinement::get_local_harness_state_dir(session_artifact_dir.as_deref());
+    // SoL mechanisms (`sol-prime.json`/`sol-pi.json`): their archives live
+    // under the same artifact dir, so in-memory sessions archive nothing.
+    let sol = std::sync::Arc::new(crate::sol::SolSession::new(
+        &crate::sol::config::SolConfig::load(&config.agent_dir)?,
+        session_artifact_dir.as_deref(),
+        &config.agent_dir,
+        None,
+        repack_intervals,
+    ));
     // The only sessions whose `refine.*` host requests register and the
     // compact-trigger auto-refine may run for.
     let auto_refine_allowed = config.rlm_depth.unwrap_or(0) == 0 && local_harness_dir.is_some();
@@ -683,6 +697,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         });
     }
 
+    if let Some(addendum) = sol.system_prompt_addendum() {
+        resources.append_system_prompt.push(addendum.to_string());
+    }
     let system_prompt_inputs = SystemPromptInputs {
         settings: refinement_settings.reopen(),
         resources: crate::resources::LoadedResources {
@@ -871,11 +888,14 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::refinement_gate::convert_to_llm(refinement_settings.reopen()),
         )),
         // The Rust engine wires no transform, so the instrumented seam
-        // wraps a pass-through that marks the turn's dispatch moment.
+        // wraps the SoL Observation Pack projection (a pass-through when
+        // disabled) and still marks the turn's dispatch moment.
         transform_context: Some(super::request_timing::instrument_transform_context(
             std::sync::Arc::clone(&request_timing_wiring),
-            super::request_timing::pass_through_transform(),
+            sol.wrap_transform_context(super::request_timing::pass_through_transform()),
         )),
+        // SoL Evidence-Preserving Reducer + Action Fusion counting.
+        after_tool_call: sol.after_tool_call(),
         should_stop_after_turn: {
             let steering = config.queued_steering_probe.take();
             let boundary = config.should_stop_after_turn.take();
