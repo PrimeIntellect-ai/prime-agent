@@ -227,6 +227,7 @@ pub(crate) fn routing_config(
 /// under explicit `Pull`, swarms `>= swarmAgentThreshold`, or bursts).
 pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
     let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    *engine.inbox_routing.lock().unwrap() = config;
     let now_ms = pa_core::autonomous::now_millis();
     engine
         .inbox_router
@@ -238,9 +239,9 @@ pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
 
 /// Read-only check at wake-row delivery: whether the delivered wake row may
 /// inline 1-2 items and auto-mark them read, or must stay summary-only for
-/// `rlm.inbox.read()`.
+/// `rlm.inbox.read()`. Uses the routing settings the latest arrival read.
 pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
-    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let config = *engine.inbox_routing.lock().unwrap();
     let now_ms = pa_core::autonomous::now_millis();
     engine
         .inbox_router

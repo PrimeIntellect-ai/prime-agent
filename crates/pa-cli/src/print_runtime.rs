@@ -858,8 +858,7 @@ pub(crate) async fn build_headless_engine_with(
     } else {
         // While an episode is armed the stream serves THIS target, so a concurrent
         // `set_model` picker write cannot redirect an in-flight routed turn.
-        let armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target: ProviderTargetSlot = std::sync::Arc::new(std::sync::RwLock::new(None));
         let stream_fn = route_authoritative_stream_fn(
             std::sync::Arc::clone(&provider_target),
             std::sync::Arc::clone(&armed_target),
@@ -1044,12 +1043,12 @@ pub(crate) async fn build_headless_engine_with(
 /// `set_model` picker write to the slot lands only when the settle clears it.
 fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
-    armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>>,
+    armed_target: ProviderTargetSlot,
 ) -> StreamFn {
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target
-                .lock()
+                .read()
                 .expect("armed image target lock")
                 .clone();
             let used_armed = armed.is_some();
@@ -1067,26 +1066,12 @@ fn route_authoritative_stream_fn(
                 service_tier,
                 headers,
             } = target;
-            let on_image_downgrade = if used_armed {
-                let armed_slot = std::sync::Arc::clone(&armed_target);
-                let downgrade_provider = model.provider.clone();
-                let downgrade_model_id = model.id.clone();
-                Some(std::sync::Arc::new(move || {
-                    if let Ok(mut slot) = armed_slot.lock() {
-                        if let Some(current) = slot.as_mut() {
-                            if current.model.provider == downgrade_provider
-                                && current.model.id == downgrade_model_id
-                            {
-                                current.model.input.retain(|mode| {
-                                    !matches!(mode, pa_types::ai::ModelInput::Image)
-                                });
-                            }
-                        }
-                    }
-                }) as std::sync::Arc<dyn Fn() + Send + Sync>)
+            let served_slot = if used_armed {
+                &armed_target
             } else {
-                Some(image_downgrade_hook(&provider_target, &model))
+                &provider_target
             };
+            let on_image_downgrade = Some(image_downgrade_hook(served_slot, &model));
             Box::pin(async move {
                 stream_once_with_image_downgrade_hook(
                     &model,
@@ -1108,9 +1093,7 @@ fn headless_image_model_router(
     provider_target: &std::sync::Arc<
         std::sync::RwLock<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
     >,
-    armed_target: std::sync::Arc<
-        std::sync::Mutex<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
-    >,
+    armed_target: ProviderTargetSlot,
     cwd: std::path::PathBuf,
     agent_dir: std::path::PathBuf,
     session_model: pa_types::ai::Model,
@@ -1208,13 +1191,13 @@ fn headless_image_model_router(
                     model: resolved.model.clone(),
                     service_tier: resolved.service_tier,
                 };
-                *armed_to.lock().expect("armed-to lock") = Some(target.clone());
+                *armed_to.write().expect("armed-to lock") = Some(target.clone());
                 *provider_target.write().expect("provider target lock") = Some(target);
             } else {
                 // Restore the captured session target ONLY when the slot still holds the routed
                 // target the arm wrote.
                 let captured = armed_from.lock().expect("armed-from lock").take();
-                let routed = armed_to.lock().expect("armed-to lock").take();
+                let routed = armed_to.write().expect("armed-to lock").take();
                 let current = provider_target
                     .read()
                     .expect("provider target lock")
@@ -2186,9 +2169,8 @@ mod tests {
         let session_model = fixture_model("session-model");
         let provider_target =
             std::sync::Arc::new(std::sync::RwLock::new(Some(target(session_model.clone()))));
-        let armed_target: std::sync::Arc<
-            std::sync::Mutex<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target: super::ProviderTargetSlot =
+            std::sync::Arc::new(std::sync::RwLock::new(None));
         let router = super::headless_image_model_router(
             &provider_target,
             std::sync::Arc::clone(&armed_target),

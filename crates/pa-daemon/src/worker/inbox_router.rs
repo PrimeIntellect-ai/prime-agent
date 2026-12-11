@@ -221,10 +221,9 @@ fn one_line_item(message: &InboxMessage) -> String {
     }
 }
 
-/// One item in full: the message text plus its capped output tail (omitted if
-/// the text already embeds that tail). Inner `<harness_notice>` items are
-/// unwrapped into `<inbox_item>` blocks so the outer `<harness_notice kind="inbox">`
-/// tag is never closed early.
+/// One item in full: the message text plus its capped output tail. Inner
+/// `<harness_notice>` items are unwrapped into `<inbox_item>` blocks so the
+/// outer `<harness_notice kind="inbox">` tag is never closed early.
 fn full_item(message: &InboxMessage) -> String {
     let tail = message
         .meta
@@ -233,20 +232,13 @@ fn full_item(message: &InboxMessage) -> String {
         .filter(|tail| !tail.is_empty())
         .map(capped_tail);
     if let Some((attrs, inner)) = unwrap_harness_notice(&message.text) {
-        let escaped_inner = escape_inbox_item_body(inner);
-        let body = match tail {
-            Some(tail) => {
-                let escaped_tail = escape_inbox_item_body(tail);
-                if escaped_inner.contains(&escaped_tail) {
-                    escaped_inner
-                } else if escaped_inner.is_empty() {
-                    escaped_tail
-                } else {
-                    format!("{escaped_inner}\n{escaped_tail}")
-                }
+        let mut body = escape_inbox_item_body(inner);
+        if let Some(tail) = tail {
+            if !body.is_empty() {
+                body.push('\n');
             }
-            None => escaped_inner,
-        };
+            body.push_str(&escape_inbox_item_body(tail));
+        }
         if body.is_empty() {
             format!("<inbox_item {attrs}></inbox_item>")
         } else {
@@ -255,14 +247,7 @@ fn full_item(message: &InboxMessage) -> String {
     } else {
         let escaped_text = escape_harness_notice_body(&message.text);
         match tail {
-            Some(tail) => {
-                let escaped_tail = escape_harness_notice_body(tail);
-                if escaped_text.contains(&escaped_tail) {
-                    escaped_text
-                } else {
-                    format!("{escaped_text}\n{escaped_tail}")
-                }
-            }
+            Some(tail) => format!("{escaped_text}\n{}", escape_harness_notice_body(tail)),
             None => escaped_text,
         }
     }

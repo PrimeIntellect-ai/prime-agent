@@ -447,17 +447,13 @@ async fn get_state_and_connection_state_expose_queued_input_suspended_and_clear_
     let initial_state = worker.dispatch("get_state", &json!({})).await;
     assert!(initial_state.success);
     let data = initial_state.data.as_ref().unwrap();
-    assert!(data.get("queuedInputSuspended").is_none(), "{data}");
     assert!(
         data["sessionActions"].get("queuedInputSuspended").is_none(),
         "{data}"
     );
     let initial_conn = worker.dispatch("get_connection_state", &json!({})).await;
     assert!(initial_conn.success);
-    assert!(initial_conn
-        .data
-        .as_ref()
-        .unwrap()
+    assert!(initial_conn.data.as_ref().unwrap()["sessionActions"]
         .get("queuedInputSuspended")
         .is_none());
 
@@ -465,14 +461,12 @@ async fn get_state_and_connection_state_expose_queued_input_suspended_and_clear_
     assert!(aborted.success);
     let suspended_state = worker.dispatch("get_state", &json!({})).await;
     let s_data = suspended_state.data.as_ref().unwrap();
-    assert_eq!(s_data["queuedInputSuspended"], true, "{s_data}");
     assert_eq!(
         s_data["sessionActions"]["queuedInputSuspended"], true,
         "{s_data}"
     );
     let suspended_conn = worker.dispatch("get_connection_state", &json!({})).await;
     let c_data = suspended_conn.data.as_ref().unwrap();
-    assert_eq!(c_data["queuedInputSuspended"], true, "{c_data}");
     assert_eq!(
         c_data["sessionActions"]["queuedInputSuspended"], true,
         "{c_data}"
@@ -492,7 +486,6 @@ async fn get_state_and_connection_state_expose_queued_input_suspended_and_clear_
     assert!(resumed.success, "{resumed:?}");
     let after_state = worker.dispatch("get_state", &json!({})).await;
     let a_data = after_state.data.as_ref().unwrap();
-    assert!(a_data.get("queuedInputSuspended").is_none(), "{a_data}");
     assert!(
         a_data["sessionActions"]
             .get("queuedInputSuspended")
@@ -515,10 +508,6 @@ async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_o
     let busy_state = worker.dispatch("get_state", &json!({})).await;
     let b_data = busy_state.data.as_ref().unwrap();
     assert!(
-        b_data.get("queuedInputSuspended").is_none(),
-        "must not expose suspension while turn is still busy: {b_data}"
-    );
-    assert!(
         b_data["sessionActions"]
             .get("queuedInputSuspended")
             .is_none(),
@@ -530,7 +519,7 @@ async fn suspended_state_waits_for_idle_during_busy_abort_and_broadcasts_clear_o
     let _ = crate::worker::summary::emit_action_update_fresh(&worker.core, &worker.events);
     let idle_state = worker.dispatch("get_state", &json!({})).await;
     assert_eq!(
-        idle_state.data.as_ref().unwrap()["queuedInputSuspended"],
+        idle_state.data.as_ref().unwrap()["sessionActions"]["queuedInputSuspended"],
         true
     );
 
