@@ -1,10 +1,9 @@
-//! Browser launch for OAuth login URLs: `$BROWSER` when it resolves to an
-//! executable (explicit absolute path or bare program name in an absolute
-//! `PATH` directory), otherwise the platform opener (darwin `open`, Windows
+//! Browser launch for OAuth login URLs: `$BROWSER` accepts an
+//! absolute path, bare name, or Rex's `rex open` command. Fall back to the platform opener (darwin `open`, Windows
 //! `rundll32 url.dll,FileProtocolHandler`, otherwise `xdg-open`).
 
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// True when `path` exists, is a regular file, and is executable on Unix.
@@ -26,52 +25,49 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Resolve `$BROWSER` as a platform path-list to the first valid executable
-/// absolute path. Relative paths with separators and relative `PATH`
-/// directories are rejected so an untrusted working directory cannot hijack
-/// browser launches.
-fn resolve_browser_env(browser_env: Option<&OsStr>, path_env: Option<&OsStr>) -> Option<PathBuf> {
-    let browser_env = browser_env.filter(|value| !value.is_empty())?;
-    let path_dirs: Vec<PathBuf> = path_env
-        .map(|value| {
-            std::env::split_paths(value)
+/// Accept executable paths and Rex's documented two-word command. Never
+/// interpret shell syntax or search the current directory for an opener.
+fn resolve_browser_env(
+    browser: Option<&OsStr>,
+    path: Option<&OsStr>,
+    url: &str,
+) -> Option<(PathBuf, Vec<String>)> {
+    std::env::split_paths(browser?).find_map(|candidate| {
+        if candidate.to_string_lossy().chars().any(char::is_control) {
+            return None;
+        }
+        let rex_open = candidate.as_os_str() == "rex open";
+        let program = if rex_open {
+            Path::new("rex")
+        } else {
+            &candidate
+        };
+        if !program.is_absolute() && program.file_name()? != program.as_os_str() {
+            return None;
+        }
+        #[cfg(windows)]
+        let program = &if program.extension().is_none() {
+            program.with_extension("exe")
+        } else if program.extension()?.eq_ignore_ascii_case("exe") {
+            program.to_path_buf()
+        } else {
+            return None;
+        };
+        let resolved = if program.is_absolute() {
+            is_executable_file(program).then(|| program.to_path_buf())?
+        } else {
+            std::env::split_paths(path?)
                 .filter(|dir| dir.is_absolute())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for candidate in std::env::split_paths(browser_env) {
-        if candidate.as_os_str().is_empty()
-            || candidate.to_string_lossy().chars().any(char::is_control)
-        {
-            continue;
-        }
-        if candidate.is_absolute() {
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-            continue;
-        }
-        let has_separator = candidate
-            .to_string_lossy()
-            .chars()
-            .any(std::path::is_separator);
-        let mut components = candidate.components();
-        let is_bare = !has_separator
-            && matches!(
-                (components.next(), components.next()),
-                (Some(Component::Normal(_)), None)
-            );
-        if is_bare {
-            for dir in &path_dirs {
-                let resolved = dir.join(&candidate);
-                if is_executable_file(&resolved) {
-                    return Some(resolved);
-                }
-            }
-        }
-    }
-    None
+                .map(|dir| dir.join(program))
+                .find(|file| is_executable_file(file))?
+        };
+        let args = if rex_open {
+            vec!["open".to_owned(), url.to_owned()]
+        } else {
+            vec![url.to_owned()]
+        };
+        Some((resolved, args))
+    })
 }
 
 fn opener_with_env(
@@ -79,8 +75,8 @@ fn opener_with_env(
     browser_env: Option<&OsStr>,
     path_env: Option<&OsStr>,
 ) -> (PathBuf, Vec<String>) {
-    if let Some(program) = resolve_browser_env(browser_env, path_env) {
-        return (program, vec![url.to_string()]);
+    if let Some(command) = resolve_browser_env(browser_env, path_env, url) {
+        return command;
     }
     #[cfg(target_os = "macos")]
     {
@@ -118,12 +114,17 @@ fn opener(url: &str) -> (PathBuf, Vec<String>) {
 /// the login.
 pub fn open_in_browser(url: &str) {
     let (program, args) = opener(url);
-    let _ = Command::new(program)
+    if let Ok(mut child) = Command::new(program)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 #[cfg(test)]
@@ -132,7 +133,7 @@ mod tests {
     use std::ffi::OsString;
 
     fn make_executable(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
+        let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&path, b"#!/bin/sh\n").expect("write test executable");
         #[cfg(unix)]
         {
@@ -163,6 +164,16 @@ mod tests {
     }
 
     #[test]
+    fn rex_open_passes_the_url_as_one_literal_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let rex = make_executable(dir.path(), "rex");
+        let url = "https://example.com/login?a=1&b=$HOME;next";
+        let browser = std::env::join_paths(["./ignored", "rex open"]).unwrap();
+        let opener = opener_with_env(url, Some(&browser), Some(dir.path().as_os_str()));
+        assert_eq!(opener, (rex, vec!["open".to_owned(), url.to_owned()]));
+    }
+
+    #[test]
     fn bare_browser_env_resolves_only_via_absolute_path_entries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rex_open = make_executable(dir.path(), "rex-open");
@@ -183,7 +194,7 @@ mod tests {
             std::env::join_paths([Path::new(""), Path::new("."), Path::new("rel/bin")])
                 .expect("join relative PATH");
         assert_eq!(
-            resolve_browser_env(Some(OsStr::new("rex-open")), Some(&relative_only_path)),
+            resolve_browser_env(Some(OsStr::new("rex-open")), Some(&relative_only_path), url),
             None
         );
     }
@@ -193,7 +204,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let subdir = dir.path().join("browser-dir");
         std::fs::create_dir_all(&subdir).expect("mkdir");
+        #[cfg(unix)]
         let non_exec = dir.path().join("not-executable");
+        #[cfg(unix)]
         std::fs::write(&non_exec, b"plain text").expect("write non-exec");
         let valid = make_executable(dir.path(), "valid-browser");
         let missing = dir.path().join("missing-browser");
@@ -226,9 +239,17 @@ mod tests {
     fn relative_browser_paths_are_rejected_and_fall_back() {
         let dir = tempfile::tempdir().expect("tempdir");
         let _ = make_executable(dir.path(), "rex-open");
+        let _ = make_executable(dir.path(), "rex");
         let url = "https://example.com/login";
         let default = opener_with_env(url, None, None);
-        for relative in ["./rex-open", "../rex-open", "sub/rex-open", ".", ".."] {
+        for relative in [
+            "./rex-open",
+            "../rex-open",
+            "sub/rex-open",
+            "rex open/",
+            ".",
+            "..",
+        ] {
             assert_eq!(
                 opener_with_env(
                     url,

@@ -1,1 +1,1 @@
-- Respected the `$BROWSER` environment variable (including colon/semicolon-separated fallback lists and bare executable names resolved from absolute `PATH` directories) when opening clicked hyperlinks and OAuth login URLs, while rejecting relative paths and falling back to the platform opener (`open` / `xdg-open` / `rundll32`) when unset or invalid.
+- Opened links and sign-in URLs with the configured `BROWSER`, including `rex open`, with the system opener as a fallback when no configured browser resolves.
