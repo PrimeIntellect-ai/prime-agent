@@ -1089,21 +1089,38 @@ fn interactive_resume_restores_saved_cwd_and_project_settings_unless_overridden(
 }
 
 #[test]
-fn a_failed_attach_to_the_origin_clears_the_escape_target() {
+fn only_a_gone_origin_clears_the_escape_target() {
     let origin = Some("origin-live".to_string());
     let attach = |id: &str| SessionSelection::Attach(id.to_string());
+    let gone = pa_tui::interactive::InteractiveOutcome {
+        attach_target_gone: true,
+        ..Default::default()
+    };
     assert_eq!(
-        next_origin_active_session_id(origin.clone(), &attach("origin-live"), ""),
+        next_origin_active_session_id(origin.clone(), &attach("origin-live"), &gone),
         None,
         "the origin stopped while the picker was open: Escape exits"
     );
     assert_eq!(
-        next_origin_active_session_id(origin.clone(), &attach("other-live"), ""),
+        next_origin_active_session_id(origin.clone(), &attach("other-live"), &gone),
         origin,
-        "a failed attach to another session keeps the origin"
+        "another session being gone keeps the origin"
     );
     assert_eq!(
-        next_origin_active_session_id(origin, &attach("other-live"), "other-live"),
+        next_origin_active_session_id(
+            origin.clone(),
+            &attach("origin-live"),
+            &pa_tui::interactive::InteractiveOutcome::default()
+        ),
+        origin,
+        "a transient attach failure keeps the origin"
+    );
+    let live = pa_tui::interactive::InteractiveOutcome {
+        active_session_id: "other-live".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        next_origin_active_session_id(origin, &attach("other-live"), &live),
         Some("other-live".to_string()),
         "a live run becomes the new origin"
     );

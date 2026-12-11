@@ -285,7 +285,7 @@ async fn run_agents_view_flow(
             origin_active_session_id = next_origin_active_session_id(
                 origin_active_session_id,
                 &ran_with.session,
-                &outcome.active_session_id,
+                &outcome,
             );
             if let Some(scope) = outcome.agents_view_scope {
                 // Push a frame with the session as the return chat and clear the
@@ -428,19 +428,23 @@ async fn run_agents_view_flow(
 }
 
 /// The chat that Escape in the picker returns to after a handoff: the run's
-/// live session. A failed attach returns no live session; when it targeted
-/// the origin (stopped or deleted while the picker was open), the origin is
-/// gone, so Escape exits the picker instead of retrying the dead session.
+/// live session. When an attach to the origin found it gone (stopped or
+/// deleted while the picker was open), Escape exits the picker instead of
+/// retrying the dead session; a transient failure keeps the origin.
 fn next_origin_active_session_id(
     origin: Option<String>,
     ran_with: &SessionSelection,
-    active_session_id: &str,
+    outcome: &pa_tui::interactive::InteractiveOutcome,
 ) -> Option<String> {
-    if !active_session_id.is_empty() {
-        return Some(active_session_id.to_string());
+    if !outcome.active_session_id.is_empty() {
+        return Some(outcome.active_session_id.clone());
     }
     match ran_with {
-        SessionSelection::Attach(target) if origin.as_deref() == Some(target.as_str()) => None,
+        SessionSelection::Attach(target)
+            if outcome.attach_target_gone && origin.as_deref() == Some(target.as_str()) =>
+        {
+            None
+        }
         _ => origin,
     }
 }
