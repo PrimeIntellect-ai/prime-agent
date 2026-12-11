@@ -491,6 +491,24 @@ fn text_block(text: String) -> UserContentBlock {
     })
 }
 
+/// Whether a `CustomMessage` `custom_type` is UI/session bookkeeping that
+/// `convert_to_llm` drops instead of sending to the model.
+#[must_use]
+pub(crate) fn is_bookkeeping_custom_type(custom_type: &str) -> bool {
+    matches!(
+        custom_type,
+        SESSION_SLASH_COMMAND_CUSTOM_TYPE
+            | SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE
+            | COMPACTION_OUTCOME_CUSTOM_TYPE
+            | MCP_CONNECTION_OUTCOME_CUSTOM_TYPE
+            | REFINEMENT_OUTCOME_CUSTOM_TYPE
+            | PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
+            | crate::prompts::model_prompts::MODEL_PROMPT_ERROR_CUSTOM_TYPE
+            | super::skill_problems_notice::SKILL_PROBLEMS_CUSTOM_TYPE
+            | super::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE
+    )
+}
+
 /// The LLM message view of session messages: session-only roles become user
 /// text turns; bookkeeping custom types drop out entirely.
 #[must_use]
@@ -509,18 +527,7 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<AgentMessage> {
                 })
             }
             AgentMessage::Custom(custom) => {
-                if matches!(
-                    custom.custom_type.as_str(),
-                    SESSION_SLASH_COMMAND_CUSTOM_TYPE
-                        | SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE
-                        | COMPACTION_OUTCOME_CUSTOM_TYPE
-                        | MCP_CONNECTION_OUTCOME_CUSTOM_TYPE
-                        | REFINEMENT_OUTCOME_CUSTOM_TYPE
-                        | PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
-                        | crate::prompts::model_prompts::MODEL_PROMPT_ERROR_CUSTOM_TYPE
-                        | super::skill_problems_notice::SKILL_PROBLEMS_CUSTOM_TYPE
-                        | super::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE
-                ) {
+                if is_bookkeeping_custom_type(custom.custom_type.as_str()) {
                     continue;
                 }
                 // TS wraps a string content into a text-part array and

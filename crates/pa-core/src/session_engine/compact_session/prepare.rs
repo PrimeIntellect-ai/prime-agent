@@ -1,6 +1,7 @@
 //! Compact-session preparation: the skip guards, the prior-compaction
 //! boundary and previous-summary anchors, the cut resolution, and the
 //! session-cut test seam.
+use super::super::compaction::{cut_point_result, estimate_retained_tokens, find_valid_cut_points};
 use super::recent_state_anchor::extract_recent_state_anchor;
 use super::{
     context_tokens, find_cut_point, message_from_entry, AgentMessage, CutPointResult, FileEntry,
@@ -72,35 +73,81 @@ pub fn prepare_compaction(
     let prev_compaction_index = entries
         .iter()
         .rposition(|entry| matches!(entry, FileEntry::Compaction { .. }));
-    let (boundary_start, previous_summary) = match prev_compaction_index {
-        Some(index) => {
-            let FileEntry::Compaction { payload, .. } = &entries[index] else {
-                unreachable!("rposition matched a compaction entry")
-            };
-            let first_kept_index = entries
-                .iter()
-                .position(|entry| entry.id() == Some(payload.first_kept_entry_id.as_str()));
-            let boundary_start = first_kept_index.unwrap_or(index + 1);
-            let stripped = super::compaction_utils::strip_file_list_blocks(&payload.summary);
-            let previous_summary = (!stripped.is_empty()).then_some(stripped);
-            (boundary_start, previous_summary)
+    let (boundary_start, previous_summary, boundary_matches_prev_first_kept) =
+        match prev_compaction_index {
+            Some(index) => {
+                let FileEntry::Compaction { payload, .. } = &entries[index] else {
+                    unreachable!("rposition matched a compaction entry")
+                };
+                let first_kept_index = entries
+                    .iter()
+                    .position(|entry| entry.id() == Some(payload.first_kept_entry_id.as_str()));
+                let boundary_start = first_kept_index.unwrap_or(index + 1);
+                let stripped = super::compaction_utils::strip_file_list_blocks(&payload.summary);
+                let previous_summary = (!stripped.is_empty()).then_some(stripped);
+                (boundary_start, previous_summary, first_kept_index.is_some())
+            }
+            None => (start, None, false),
+        };
+    let history_end_for = |cut: CutPointResult| {
+        if cut.is_split_turn {
+            cut.turn_start_index.unwrap_or(cut.first_kept_entry_index)
+        } else {
+            cut.first_kept_entry_index
         }
-        None => (start, None),
     };
-    let cut = find_cut_point(entries, boundary_start, entries.len(), keep_recent_tokens);
-    let history_end = if cut.is_split_turn {
-        cut.turn_start_index.unwrap_or(cut.first_kept_entry_index)
-    } else {
-        cut.first_kept_entry_index
-    };
-    let messages: Vec<AgentMessage> = entries[boundary_start..history_end]
+    let mut cut = find_cut_point(entries, boundary_start, entries.len(), keep_recent_tokens);
+    let mut history_end = history_end_for(cut);
+    let mut messages: Vec<AgentMessage> = entries[boundary_start..history_end]
         .iter()
         .filter_map(message_from_entry)
         .collect();
-    let turn_prefix_messages: Vec<AgentMessage> = entries[history_end..cut.first_kept_entry_index]
+    let mut turn_prefix_messages: Vec<AgentMessage> = entries
+        [history_end..cut.first_kept_entry_index]
         .iter()
         .filter_map(message_from_entry)
         .collect();
+
+    // Prevent a stuck `firstKeptEntryId` loop: when a prior compaction kept
+    // `entries[boundary_start]` and new summarizable entries arrived since
+    // that compaction, yet `keep_recent_tokens` dropped nothing (e.g. chars/4
+    // underestimated real token usage), advance the cut past `boundary_start`
+    // so compaction strictly shrinks the retained window.
+    if messages.is_empty()
+        && turn_prefix_messages.is_empty()
+        && boundary_matches_prev_first_kept
+        && prev_compaction_index.is_some_and(|prev_idx| {
+            entries[prev_idx + 1..]
+                .iter()
+                .any(|entry| message_from_entry(entry).is_some())
+        })
+    {
+        let cut_points = find_valid_cut_points(entries, boundary_start, entries.len());
+        let next_progress_cut = cut_points.iter().copied().find(|&c| {
+            c > boundary_start
+                && entries[boundary_start..c]
+                    .iter()
+                    .any(|entry| message_from_entry(entry).is_some())
+        });
+        if let Some(next_cut_index) = next_progress_cut {
+            let reduced_keep = estimate_retained_tokens(entries, boundary_start, entries.len()) / 2;
+            let retry_cut = find_cut_point(entries, boundary_start, entries.len(), reduced_keep);
+            cut = if retry_cut.first_kept_entry_index >= next_cut_index {
+                retry_cut
+            } else {
+                cut_point_result(entries, next_cut_index, boundary_start)
+            };
+            history_end = history_end_for(cut);
+            messages = entries[boundary_start..history_end]
+                .iter()
+                .filter_map(message_from_entry)
+                .collect();
+            turn_prefix_messages = entries[history_end..cut.first_kept_entry_index]
+                .iter()
+                .filter_map(message_from_entry)
+                .collect();
+        }
+    }
     // The summarizer sees only pre-cut messages, so the newest retained
     // assistant text anchors the summary to the kept tail.
     let recent_state_anchor =
