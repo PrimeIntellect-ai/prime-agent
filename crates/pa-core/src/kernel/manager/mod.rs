@@ -396,6 +396,10 @@ struct Guarded {
     /// A restore attempt failed or revived only part of the saved namespace;
     /// only a fully-successful restore clears it.
     restore_incomplete: bool,
+    /// The host-side failure of the last restore attempt (an authentication
+    /// refusal, a staging deferral, or a runtime load failure): `None` while
+    /// the saved namespace is intact or was never attempted.
+    restore_failure: Option<String>,
     /// The restore settle's execution count: the debounced auto-snapshot stays suppressed
     /// until a third execution settles, so a near-zero debounce cannot fire before the skip arm.
     restore_boot_hold: Option<u64>,
@@ -407,6 +411,14 @@ struct Guarded {
     restored_namespace_skip: Option<RestoredNamespaceSkip>,
     /// The recurring freshness memo every capture entry consults (see `CaptureFreshness`).
     capture_freshness: Option<CaptureFreshness>,
+    /// The payload identity the kernel's last completed capture recorded:
+    /// `None` = no completed capture ever recorded one, `Some(None)` = the
+    /// capture's identity stat failed (stalled artifacts filesystem), and
+    /// `Some(Some(_))` = the exact file the capture left. Every MAC commit
+    /// — including the dispose flush's owed retry — signs only a recorded
+    /// identity (see `snapshot_mac::MacAnchor`).
+    #[allow(clippy::option_option)] // the tri-state IS the semantics
+    captured_payload_identity: Option<Option<crate::kernel::snapshot_mac::PinnedPayloadStat>>,
     /// Bumped by every memo invalidation, so an invalidation landing
     /// mid-capture can never be re-described by that capture's post-await arm.
     freshness_epoch: u64,
@@ -478,6 +490,13 @@ pub(crate) struct Inner {
     rebootstrap_memo: Mutex<Option<Arc<MemoSlot>>>,
     flush_memo: Mutex<Option<Arc<MemoSlot>>>,
     snapshot_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes snapshot MAC sidecar writes (read payload + write sidecar
+    /// under one lock) so two overlapping captures can never leave a sidecar
+    /// describing bytes a later commit already replaced.
+    snapshot_mac_lock: std::sync::Mutex<()>,
+    /// Single-flight claim for the capture-side anchor stat (see
+    /// `snapshot.rs`): a stalled stat keeps exactly one pool thread.
+    anchor_stat_probe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A capture that failed stays owed (the usual cause is a detached
     /// cell holding the kernel): the cell's settle (any status, kernel
     /// alive) retries it, so the last settled namespace cannot stay
@@ -615,10 +634,12 @@ impl ReplKernelManager {
                 completed_executions: 0,
                 user_executions: 0,
                 restore_incomplete: false,
+                restore_failure: None,
                 restore_boot_hold: None,
                 restored_manifest_stat: None,
                 restored_namespace_skip: None,
                 capture_freshness: None,
+                captured_payload_identity: None,
                 freshness_epoch: 0,
                 capture_sequence: 0,
                 pending_background_output: String::new(),
@@ -644,6 +665,8 @@ impl ReplKernelManager {
             rebootstrap_memo: Mutex::new(None),
             flush_memo: Mutex::new(None),
             snapshot_timer: Mutex::new(None),
+            snapshot_mac_lock: std::sync::Mutex::new(()),
+            anchor_stat_probe: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             snapshot_owed: std::sync::atomic::AtomicBool::new(false),
             stderr_closed: Notify::new(),
             stderr_closed_flag: AtomicBool::new(false),
@@ -1069,6 +1092,14 @@ impl ReplKernelManager {
     /// call after the bootstrap succeeds. No-op when no non-repair restore was attempted.
     pub fn mark_restored_namespace_fresh(&self) {
         self.inner.mark_restored_namespace_fresh();
+    }
+
+    /// The host-side failure of the last restore attempt (an authentication
+    /// refusal, a staging deferral, or a runtime load failure), if one
+    /// happened: `None` while the saved namespace is intact.
+    #[must_use]
+    pub fn restore_failure(&self) -> Option<String> {
+        self.inner.restore_failure()
     }
 
     /// Live user-defined top-level names, or `None` if the kernel isn\'t running.

@@ -36,6 +36,7 @@ sha2 = "0.11"
 hex = "0.4"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 url = "2"
+hmac = "0.13"
 globset = "0.4"
 toml.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }

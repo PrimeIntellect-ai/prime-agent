@@ -37,6 +37,8 @@ pub struct RestoreResult {
     pub restored: Vec<String>,
     /// Names present in the snapshot that failed to revive, with a short reason.
     pub failed: Vec<SnapshotSkip>,
+    /// The host-side refusal or runtime load failure, when one happened.
+    pub load_error: Option<String>,
     pub path: PathBuf,
 }
 

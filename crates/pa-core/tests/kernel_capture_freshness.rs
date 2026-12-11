@@ -39,6 +39,15 @@ fn kernel_python() -> Option<PathBuf> {
     None
 }
 
+/// The MAC key path for a test's artifact dir: a sibling file, never inside
+/// the artifact dir (the production layout keeps it in the agent dir).
+fn mac_key_for(dir: &Path) -> PathBuf {
+    dir.with_file_name(format!(
+        "{}.snapshot-mac.key",
+        dir.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
 /// Options with a snapshot dir; `None` (skip) when no kernel interpreter is available.
 fn test_options(snapshot_dir: Option<&Path>) -> Option<KernelManagerOptions> {
     let python = kernel_python()?;
@@ -56,6 +65,7 @@ fn test_options(snapshot_dir: Option<&Path>) -> Option<KernelManagerOptions> {
             max_variable_bytes: None,
             debounce_ms: None,
         }),
+        snapshot_mac_key: snapshot_dir.map(mac_key_for),
         bootstrap_code: Some(build_rlm_bootstrap_code(&[], false)),
         stderr_log_path: None,
         on_background_work_settled: None,

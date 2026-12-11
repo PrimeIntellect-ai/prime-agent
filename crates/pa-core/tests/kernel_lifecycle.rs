@@ -73,6 +73,13 @@ fn test_options(snapshot_dir: Option<&std::path::Path>) -> Option<KernelManagerO
             max_variable_bytes: None,
             debounce_ms: None,
         }),
+        snapshot_mac_key: snapshot_dir.map(|dir| {
+            dir.with_file_name(format!(
+                "{}.snapshot-mac.key",
+                dir.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        }),
+
         // The TS provisioner always runs the RLM bootstrap after start; tests match that contract.
         bootstrap_code: Some(build_rlm_bootstrap_code(&[], false)),
         stderr_log_path: None,
