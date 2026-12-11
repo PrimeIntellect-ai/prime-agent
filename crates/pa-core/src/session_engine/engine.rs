@@ -133,6 +133,8 @@ pub struct SessionEngineConfig {
     /// request ids on the wire).
     pub semantic_edges: Option<super::semantic_edges::SemanticEdgeIdentity>,
     pub on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    /// Invoked after every successful local `rlm.board.post` to wake `@mentioned` resident children.
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 pub struct SessionEngine {
@@ -337,6 +339,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             progress_note_emit: config.progress_note_emit.clone(),
             inbox: config.inbox.clone(),
             board_log_path: config.conversation_log_path.clone(),
+            board_post_hook: config.board_post_hook.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),

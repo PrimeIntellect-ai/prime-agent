@@ -32,6 +32,7 @@ async fn scripted_engine(
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
+        board_post_hook: None,
         semantic_edges: None,
         cron_store: None,
         queued_steering_probe: None,

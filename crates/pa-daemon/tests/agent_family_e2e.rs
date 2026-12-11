@@ -1294,6 +1294,7 @@ async fn parent_renames_a_child_end_to_end() {
             progress_note_emit: None,
             inbox: None,
             board_log_path: None,
+            board_post_hook: None,
         },
         None,
         None,

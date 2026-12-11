@@ -145,6 +145,7 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
+        board_post_hook: None,
         semantic_edges: None,
         cron_store: None,
         steering_mode: None,

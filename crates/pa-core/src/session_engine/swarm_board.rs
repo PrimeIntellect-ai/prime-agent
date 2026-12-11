@@ -125,6 +125,50 @@ fn ensure_metadata_cap(metadata: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The most distinct `@mentions` one post may wake, bounding per-post wake fan-out.
+pub const SWARM_BOARD_MAX_MENTIONS_PER_POST: usize = 16;
+
+/// Extract `@mention` names from one board message in first-seen order,
+/// deduplicated and capped at [`SWARM_BOARD_MAX_MENTIONS_PER_POST`].
+///
+/// A mention is an `@` at a word boundary (the preceding byte is neither an
+/// ASCII word byte nor another `@`) followed by one or more of `[A-Za-z0-9_-]`.
+/// Emails such as `foo@bar.com` never match.
+#[must_use]
+pub fn parse_board_mentions(message: &str) -> Vec<String> {
+    let bytes = message.as_bytes();
+    let mut mentions: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'@' {
+            index += 1;
+            continue;
+        }
+        let boundary = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || bytes[index - 1] == b'_'
+                || bytes[index - 1] == b'@');
+        let start = index + 1;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+        {
+            end += 1;
+        }
+        if boundary && end > start {
+            let name = message[start..end].to_string();
+            if !mentions.contains(&name) {
+                if mentions.len() == SWARM_BOARD_MAX_MENTIONS_PER_POST {
+                    return mentions;
+                }
+                mentions.push(name);
+            }
+        }
+        index = end.max(index + 1);
+    }
+    mentions
+}
+
 /// Epoch milliseconds now (a zero clock degrades to 0, never panics).
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -767,12 +811,27 @@ pub fn board_post(
 /// post's `seq` until the remaining pages are drained, then poll for new
 /// posts with `latest_seq` as the next `since_seq`.
 ///
+/// One consistent in-memory snapshot of the swarm board for reuse across
+/// batched read and tally operations without re-locking or re-parsing.
+#[derive(Debug, Clone)]
+pub struct BoardSnapshot(BoardStore);
+
+/// Load one consistent snapshot of the swarm board.
+///
 /// # Errors
 ///
-/// Errors when the lock or the board file fails or the limit is out of
-/// bounds.
-pub fn board_read(
-    board: &Path,
+/// Errors when the board file lock or JSON parse fails.
+pub fn load_board_snapshot(board: &Path) -> anyhow::Result<BoardSnapshot> {
+    read_board(board, |store| Ok(BoardSnapshot(store.clone())))
+}
+
+/// Serve `rlm.board.read` from an already-loaded [`BoardSnapshot`].
+///
+/// # Errors
+///
+/// Errors when `limit` is out of bounds.
+pub fn board_read_from_snapshot(
+    snapshot: &BoardSnapshot,
     topic: Option<&str>,
     since_seq: u64,
     limit: usize,
@@ -784,19 +843,32 @@ pub fn board_read(
     if let Some(topic) = topic {
         ensure_field_cap("rlm.board.read", "topic", topic)?;
     }
-    read_board(board, |store| {
-        let posts: Vec<&BoardPost> = store
-            .posts
-            .iter()
-            .filter(|post| post.seq > since_seq)
-            .filter(|post| topic.is_none_or(|topic| post.topic == topic))
-            .take(limit)
-            .collect();
-        Ok(json!({
-            "posts": posts,
-            "latest_seq": store.latest_seq(),
-        }))
-    })
+    let store = &snapshot.0;
+    let posts: Vec<&BoardPost> = store
+        .posts
+        .iter()
+        .filter(|post| post.seq > since_seq)
+        .filter(|post| topic.is_none_or(|topic| post.topic == topic))
+        .take(limit)
+        .collect();
+    Ok(json!({
+        "posts": posts,
+        "latest_seq": store.latest_seq(),
+    }))
+}
+
+/// # Errors
+///
+/// Errors when the lock or the board file fails or the limit is out of
+/// bounds.
+pub fn board_read(
+    board: &Path,
+    topic: Option<&str>,
+    since_seq: u64,
+    limit: usize,
+) -> anyhow::Result<Value> {
+    let snapshot = load_board_snapshot(board)?;
+    board_read_from_snapshot(&snapshot, topic, since_seq, limit)
 }
 
 /// Each authoring session's contribution count (its posts plus its votes)
@@ -991,6 +1063,24 @@ pub fn board_vote(
 
 /// Answer one proposal's tally with an optional quorum.
 ///
+/// Serve `rlm.board.tally` from an already-loaded [`BoardSnapshot`].
+///
+/// # Errors
+///
+/// Errors when `proposal_id` is empty.
+pub fn board_tally_from_snapshot(
+    snapshot: &BoardSnapshot,
+    proposal_id: &str,
+    quorum: Option<usize>,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        !proposal_id.trim().is_empty(),
+        "rlm.board tally proposal_id must not be empty"
+    );
+    ensure_field_cap("rlm.board.tally", "proposal_id", proposal_id)?;
+    Ok(board_tally_snapshot(&snapshot.0, proposal_id, quorum))
+}
+
 /// # Errors
 ///
 /// Errors when the lock or the board file fails or the proposal id is
@@ -1000,14 +1090,8 @@ pub fn board_tally(
     proposal_id: &str,
     quorum: Option<usize>,
 ) -> anyhow::Result<Value> {
-    anyhow::ensure!(
-        !proposal_id.trim().is_empty(),
-        "rlm.board tally proposal_id must not be empty"
-    );
-    ensure_field_cap("rlm.board.tally", "proposal_id", proposal_id)?;
-    read_board(board, |store| {
-        Ok(board_tally_snapshot(store, proposal_id, quorum))
-    })
+    let snapshot = load_board_snapshot(board)?;
+    board_tally_from_snapshot(&snapshot, proposal_id, quorum)
 }
 
 // The host surface
@@ -1022,10 +1106,35 @@ pub fn board_tally(
 /// binds the caller by `session_id` alone), so a polling reader never
 /// re-resolves the author at all. The synchronous file I/O runs on the
 /// blocking executor.
+/// One committed board post handed to the host's post hook so it can wake
+/// `@mentioned` workers (see [`parse_board_mentions`]).
+#[derive(Debug, Clone)]
+pub struct BoardPostEvent {
+    pub topic: String,
+    pub author: String,
+    pub author_session_id: String,
+    pub message: String,
+    pub seq: u64,
+}
+
+/// Post-commit hook invoked once per successful `rlm.board.post`.
+pub type BoardPostHook =
+    Arc<dyn Fn(BoardPostEvent) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 pub fn register_board_host_handlers(
     board: Option<&Path>,
     session_id: &str,
     resolve_author: &BoardAuthorResolver,
+    handlers: &mut HostRequestHandlers,
+) {
+    register_board_host_handlers_with_hook(board, session_id, resolve_author, None, handlers);
+}
+
+pub fn register_board_host_handlers_with_hook(
+    board: Option<&Path>,
+    session_id: &str,
+    resolve_author: &BoardAuthorResolver,
+    post_hook: Option<&BoardPostHook>,
     handlers: &mut HostRequestHandlers,
 ) {
     for request_type in [
@@ -1039,12 +1148,14 @@ pub fn register_board_host_handlers(
         let board = board.map(Path::to_path_buf);
         let resolve_author = Arc::clone(resolve_author);
         let session_id = session_id.to_string();
+        let post_hook = post_hook.cloned();
         handlers.register(
             request_type,
             host_handler(move |payload| {
                 let board = board.clone();
                 let resolve_author = Arc::clone(&resolve_author);
                 let session_id = session_id.clone();
+                let post_hook = post_hook.clone();
                 let data = payload.data;
                 Box::pin(async move {
                     let author = if matches!(
@@ -1055,7 +1166,7 @@ pub fn register_board_host_handlers(
                     } else {
                         None
                     };
-                    tokio::task::spawn_blocking(move || {
+                    let outcome = tokio::task::spawn_blocking(move || {
                         handle_board_host_request(
                             request_type,
                             &data,
@@ -1065,11 +1176,31 @@ pub fn register_board_host_handlers(
                         )
                     })
                     .await
-                    .map_err(|error| anyhow::anyhow!("Swarm board request failed: {error}"))?
+                    .map_err(|error| anyhow::anyhow!("Swarm board request failed: {error}"))??;
+                    if request_type == "rlm.board.post" {
+                        if let Some(hook) = post_hook {
+                            if let Some(event) = board_post_event(&outcome) {
+                                hook(event).await;
+                            }
+                        }
+                    }
+                    Ok(outcome)
                 })
             }),
         );
     }
+}
+
+#[must_use]
+fn board_post_event(outcome: &Value) -> Option<BoardPostEvent> {
+    let post = outcome.get("post")?;
+    Some(BoardPostEvent {
+        topic: post.get("topic")?.as_str()?.to_string(),
+        author: post.get("author")?.as_str()?.to_string(),
+        author_session_id: post.get("author_session_id")?.as_str()?.to_string(),
+        message: post.get("message")?.as_str()?.to_string(),
+        seq: post.get("seq")?.as_u64()?,
+    })
 }
 
 /// One `rlm.board.*` request: payload validation (the Python side validates
