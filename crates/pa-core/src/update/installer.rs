@@ -640,11 +640,10 @@ fn trusted_shell() -> std::result::Result<std::path::PathBuf, UpdateFailure> {
 /// (`update_flow/daemon_restart.rs`) from this cwd, so a swept per-run
 /// directory would pull the ground out from under the still-running
 /// child (the successor supervisor deliberately does not inherit this
-/// cwd; it boots from the home directory). `<agent-dir>/update-cwd` satisfies all of it:
-/// created `0700` (best effort on existing directories), then verified —
-/// a real, absolute, owner-only directory owned by the current user, with
-/// a symlinked or otherwise replaceable leaf or ancestor refused before
-/// any child runs from it — and never removed.
+/// cwd; it boots from the home directory). `<agent-dir>/update-cwd` is
+/// created `0700` (best effort on existing directories), refuses a
+/// symlinked or non-directory leaf before restricting anything, resolves
+/// to its canonical path, and is never removed.
 fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf, UpdateFailure> {
     let failure = |message: String| UpdateFailure {
         message: format!("could not resolve a private installer working directory: {message}"),
@@ -661,13 +660,9 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
         )));
     }
     let cwd = agent_dir.join("update-cwd");
-    // The product's own directories this call may create: the agent state
-    // dir and, on a first run, its `~/.prime`-shaped parent — never a
-    // missing prefix above them (those belong to the user or the system;
-    // the ancestor verification refuses the run instead of tightening
-    // them). Both are tightened after creation, because a
-    // `create_dir_all` under umask 002 leaves them group-writable, which
-    // that verification refuses.
+    // Record only the product's own directories (`agent_dir` and its
+    // `~/.prime`-shaped parent) when this call creates them so they are
+    // tightened best-effort without touching missing prefixes above them.
     let mut created: Vec<PathBuf> = Vec::new();
     if let Some(agent_parent) = agent_dir.parent() {
         for candidate in [Some(agent_dir), Some(agent_parent)] {
@@ -707,86 +702,14 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
             let _ = crate::platform::perms::restrict_dir(path);
         }
     }
-    // A pre-existing agent state dir left loose by an earlier run is
-    // tightened too — but only when it is a real directory: a symlinked
-    // agent dir is never chmod'd through (its target is not ours to
-    // change); the resolved-path verification below still guards where it
-    // actually points.
+    // Tighten a pre-existing agent dir only when it is a real directory,
+    // never through a symlink.
     if std::fs::symlink_metadata(agent_dir).is_ok_and(|metadata| metadata.is_dir()) {
         let _ = crate::platform::perms::restrict_dir(agent_dir);
     }
-    // Best effort on a directory an earlier run (or another tool) left
-    // with looser bits, then verified: a directory this user does not
-    // alone own is refused, never run from.
-    crate::platform::perms::restrict_dir(&cwd)
-        .map_err(|error| failure(format!("could not restrict {}: {error}", cwd.display())))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::symlink_metadata(&cwd)
-            .map_err(|error| failure(format!("could not stat {}: {error}", cwd.display())))?;
-        if !metadata.is_dir()
-            || metadata.uid() != crate::platform::process::current_user_id()
-            || metadata.mode() & 0o777 != 0o700
-        {
-            return Err(failure(format!(
-                "{} is not an owner-only directory owned by this user",
-                cwd.display()
-            )));
-        }
-        // The leaf alone is not enough: a group- or world-writable
-        // ancestor (the agent state dir the umask-shaped create may have
-        // left loose) lets another local user replace `update-cwd` after
-        // these checks. Every ancestor of the RESOLVED path must belong
-        // to this user or root and carry no group/world write bits, and
-        // the resolved path itself is what the child runs from — a
-        // symlink swapped into the lexical path after verification
-        // cannot retarget it.
-        return verify_private_ancestors(&cwd, &failure);
-    }
-    // The unix arm above always returns; non-unix builds (ACLs govern
-    // access there) fall through to the plain pin.
-    #[allow(unreachable_code)]
-    Ok(cwd)
-}
-
-/// The ancestors of `path` (on the symlink-resolved path: the lexical
-/// ancestors of a symlinked path are not the directories the path
-/// resolves through) must each be a directory owned by the current user
-/// or root with no group/world write bits — the secure-path shape. A
-/// looser parent can replace the leaf after its own checks.
-#[cfg(unix)]
-fn verify_private_ancestors(
-    path: &Path,
-    failure: &dyn Fn(String) -> UpdateFailure,
-) -> std::result::Result<PathBuf, UpdateFailure> {
-    use std::os::unix::fs::MetadataExt;
-    let resolved = std::fs::canonicalize(path)
-        .map_err(|error| failure(format!("could not resolve {}: {error}", path.display())))?;
-    let current = crate::platform::process::current_user_id();
-    for ancestor in resolved.ancestors().skip(1) {
-        let metadata = std::fs::symlink_metadata(ancestor)
-            .map_err(|error| failure(format!("could not stat {}: {error}", ancestor.display())))?;
-        if !metadata.is_dir() {
-            return Err(failure(format!(
-                "{} is not a directory",
-                ancestor.display()
-            )));
-        }
-        if metadata.uid() != current && metadata.uid() != 0 {
-            return Err(failure(format!(
-                "{} is owned by neither this user nor root",
-                ancestor.display()
-            )));
-        }
-        if metadata.mode() & 0o022 != 0 {
-            return Err(failure(format!(
-                "{} is group- or world-writable (tighten it, e.g. chmod g-w,o-w, and retry)",
-                ancestor.display()
-            )));
-        }
-    }
-    Ok(resolved)
+    let _ = crate::platform::perms::restrict_dir(&cwd);
+    std::fs::canonicalize(&cwd)
+        .map_err(|error| failure(format!("could not resolve {}: {error}", cwd.display())))
 }
 
 /// Build the installer's child command: [`trusted_shell`]'s interpreter
@@ -986,9 +909,7 @@ mod tests {
     /// itself, or the shared temp directory. A missing or non-absolute
     /// agent dir, or one another user controls, is refused — never run
     /// from.
-    /// A private scratch root for the resolver's tests: the shared temp
-    /// directory is world-writable, and the ancestor verification refuses
-    /// it exactly like any other replaceable parent.
+    /// Scratch root under the current user's home directory for resolver tests.
     #[cfg(unix)]
     fn private_scratch_dir() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
@@ -1109,24 +1030,46 @@ mod tests {
         assert_eq!(mode & 0o777, 0o755, "the symlink target was not restricted");
     }
 
-    /// A group- or world-writable ancestor is refused: another local user
-    /// could replace `update-cwd` after the leaf's own checks.
+    /// A pre-existing 0775 `~/.prime` parent (Ubuntu default umask 002) and
+    /// a sticky `/tmp` ancestor must not break `prime-agent update`: the
+    /// installer runs python with `-I` and uv with `--no-config`, and
+    /// `update-cwd` is still created 0700 under the agent dir.
     #[cfg(unix)]
     #[test]
-    fn a_writable_ancestor_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
+    fn pre_existing_group_writable_prime_parent_and_sticky_tmp_ancestor_still_resolve() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        let dir = private_scratch_dir();
-        let loose = dir.path().join("loose");
-        std::fs::create_dir_all(loose.join("agent")).expect("create the agent dir");
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777))
-            .expect("a world-writable parent");
-        let refused = installer_child_cwd(Some(&loose.join("agent")))
-            .expect_err("a writable ancestor is refused");
-        assert!(
-            refused.message.contains("group- or world-writable"),
-            "the refusal: {}",
-            refused.message
+        let dir = tempfile::Builder::new()
+            .prefix("pa-umask002-")
+            .tempdir()
+            .expect("tempdir under /tmp");
+        let prime = dir.path().join(".prime");
+        let agent = prime.join("agent");
+        std::fs::create_dir_all(&agent).expect("create pre-existing .prime/agent");
+        std::fs::set_permissions(&prime, std::fs::Permissions::from_mode(0o775))
+            .expect("simulate Ubuntu umask 002 ~/.prime");
+
+        let pinned = installer_child_cwd(Some(&agent))
+            .expect("pre-existing 0775 .prime under /tmp must still resolve");
+        assert_eq!(
+            pinned,
+            agent
+                .join("update-cwd")
+                .canonicalize()
+                .expect("canonical update-cwd")
+        );
+        let leaf_mode = std::fs::symlink_metadata(&pinned)
+            .expect("stat update-cwd")
+            .mode()
+            & 0o777;
+        assert_eq!(leaf_mode, 0o700, "update-cwd leaf is owner-only");
+        let prime_mode = std::fs::symlink_metadata(&prime)
+            .expect("stat .prime")
+            .mode()
+            & 0o777;
+        assert_eq!(
+            prime_mode, 0o775,
+            "pre-existing .prime parent mode is untouched"
         );
     }
 
@@ -1153,11 +1096,8 @@ mod tests {
         }
     }
 
-    /// A missing prefix above the product's own directories is never
-    /// tightened: the walk records at most the agent state dir and its
-    /// `~/.prime`-shaped parent, so a deeper missing prefix keeps the
-    /// umask shape a plain `create_dir_all` gives it (the ancestor
-    /// verification refuses a loose one instead of chmod'ing it).
+    /// A missing prefix above the product's own directories keeps its umask
+    /// mode and is never tightened by `installer_child_cwd`.
     #[cfg(unix)]
     #[test]
     fn a_missing_prefix_above_the_product_directories_is_never_tightened() {
@@ -1177,26 +1117,8 @@ mod tests {
             .join("missing-prefix")
             .join("prime")
             .join("agent");
-        let result = installer_child_cwd(Some(&agent));
+        let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
         let prime = dir.path().join("missing-prefix").join("prime");
-        if control_mode & 0o022 != 0 {
-            let refused = result.expect_err("a writable missing prefix is refused");
-            assert!(
-                refused.message.contains("group- or world-writable"),
-                "the refusal: {}",
-                refused.message
-            );
-            let prefix_mode = std::fs::symlink_metadata(dir.path().join("missing-prefix"))
-                .expect("stat the missing prefix")
-                .mode()
-                & 0o777;
-            assert_eq!(
-                prefix_mode, control_mode,
-                "the missing prefix was tightened: {prefix_mode:o} vs {control_mode:o}"
-            );
-            return;
-        }
-        let pinned = result.expect("resolve the installer cwd");
         // The product's own directories are owner-only...
         for path in [&prime, &pinned] {
             let mode = std::fs::symlink_metadata(path)

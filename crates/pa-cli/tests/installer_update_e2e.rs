@@ -98,31 +98,16 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        // Place the sandbox under the current user's home directory rather than
-        // shared world-writable `/tmp`, and tighten the sandbox's own home/state
-        // ancestors to 0700 so `installer_child_cwd`'s ancestor verification
-        // succeeds under any ambient umask (e.g. Ubuntu's default umask 002).
-        let host_home = pa_types::platform::home_dir().expect("home directory resolves");
         let dir = tempfile::Builder::new()
-            .prefix(".pa-update-e2e-")
-            .tempdir_in(&host_home)
+            .prefix("pa-update-e2e-")
+            .tempdir()
             .expect("sandbox root");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("tighten sandbox root");
+        // The installer reports resolved paths; macOS's temp dir sits behind
+        // the /var -> /private/var symlink.
         let root = dir.path().canonicalize().expect("canonical sandbox root");
         let home = root.join("home");
         let session_file = home.join(".prime/agent/sessions/session.jsonl");
         std::fs::create_dir_all(session_file.parent().expect("session dir")).expect("session dir");
-        for private in [
-            home.as_path(),
-            home.join(".prime").as_path(),
-            home.join(".prime/agent").as_path(),
-        ] {
-            std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700))
-                .expect("tighten sandbox home ancestor");
-        }
         let session_bytes =
             b"{\"type\":\"user_message\",\"content\":\"the session the update must preserve\"}\n"
                 .to_vec();
