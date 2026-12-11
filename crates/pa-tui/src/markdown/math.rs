@@ -64,11 +64,17 @@ pub(super) fn inline_math_at(bytes: &[char], start: usize) -> Option<(String, us
     }
 
     let mut rendered = String::with_capacity(inner.len());
-    render_math_slice(inner, &mut rendered);
+    render_math_slice(inner, &mut rendered, 0);
     Some((rendered, close + 1))
 }
 
-fn render_math_slice(chars: &[char], out: &mut String) {
+const MAX_MATH_DEPTH: usize = 32;
+
+fn render_math_slice(chars: &[char], out: &mut String, depth: usize) {
+    if depth >= MAX_MATH_DEPTH {
+        out.extend(chars.iter().copied());
+        return;
+    }
     let mut i = 0usize;
     while i < chars.len() {
         match chars[i] {
@@ -88,7 +94,7 @@ fn render_math_slice(chars: &[char], out: &mut String) {
                     continue;
                 };
                 let mut rendered = String::new();
-                render_math_slice(arg, &mut rendered);
+                render_math_slice(arg, &mut rendered, depth + 1);
                 if rendered.is_empty() {
                     continue;
                 }
@@ -138,8 +144,8 @@ fn render_math_slice(chars: &[char], out: &mut String) {
                         {
                             let mut num = String::new();
                             let mut den = String::new();
-                            render_math_slice(num_arg, &mut num);
-                            render_math_slice(den_arg, &mut den);
+                            render_math_slice(num_arg, &mut num, depth + 1);
+                            render_math_slice(den_arg, &mut den, depth + 1);
                             push_grouped(out, &num);
                             out.push('/');
                             push_grouped(out, &den);
@@ -160,15 +166,17 @@ fn render_math_slice(chars: &[char], out: &mut String) {
                             .flatten()
                         {
                             let mut degree = String::new();
-                            render_math_slice(&chars[i + 1..end], &mut degree);
+                            render_math_slice(&chars[i + 1..end], &mut degree, depth + 1);
                             if let Some(sup) = map_script(ScriptKind::Super, &degree) {
                                 root_prefix = sup;
+                            } else if !degree.is_empty() {
+                                root_prefix = format!("^({degree})");
                             }
                             i = end + 1;
                         }
                         if let Some(arg) = read_math_arg(chars, &mut i) {
                             let mut inner = String::new();
-                            render_math_slice(arg, &mut inner);
+                            render_math_slice(arg, &mut inner, depth + 1);
                             out.push_str(&root_prefix);
                             out.push('√');
                             push_grouped(out, &inner);
@@ -196,7 +204,7 @@ fn render_math_slice(chars: &[char], out: &mut String) {
                                     continue;
                                 }
                             }
-                            render_math_slice(arg, out);
+                            render_math_slice(arg, out, depth + 1);
                         }
                     }
                     "text" | "textrm" | "textit" | "textbf" | "texttt" => {
@@ -221,7 +229,7 @@ fn render_math_slice(chars: &[char], out: &mut String) {
                     "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal"
                     | "mathfrak" | "operatorname" | "boldsymbol" | "bm" => {
                         if let Some(arg) = read_math_arg(chars, &mut i) {
-                            render_math_slice(arg, out);
+                            render_math_slice(arg, out, depth + 1);
                         }
                     }
                     "left" | "right" => {
@@ -584,5 +592,37 @@ fn push_grouped(out: &mut String, text: &str) {
         out.push('(');
         out.push_str(text);
         out.push(')');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inline_math_at;
+
+    #[test]
+    fn sqrt_preserves_unmappable_root_degree() {
+        let chars: Vec<char> = r"$\sqrt[k]{x}$".chars().collect();
+        let (rendered, _) = inline_math_at(&chars, 0).expect("should parse");
+        assert_eq!(rendered, "^(k)√x");
+
+        let chars_alpha: Vec<char> = r"$\sqrt[\alpha]{x}$".chars().collect();
+        let (rendered_alpha, _) = inline_math_at(&chars_alpha, 0).expect("should parse");
+        assert_eq!(rendered_alpha, "^(α)√x");
+    }
+
+    #[test]
+    fn deeply_nested_mathrm_does_not_overflow_stack() {
+        let mut s = String::from("$");
+        for _ in 0..512 {
+            s.push_str(r"\mathrm{");
+        }
+        s.push('x');
+        for _ in 0..512 {
+            s.push('}');
+        }
+        s.push('$');
+        let chars: Vec<char> = s.chars().collect();
+        let (rendered, _) = inline_math_at(&chars, 0).expect("should parse without overflow");
+        assert!(rendered.contains('x'));
     }
 }
