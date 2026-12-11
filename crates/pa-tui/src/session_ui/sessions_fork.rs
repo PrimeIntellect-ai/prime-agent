@@ -262,6 +262,7 @@ impl SessionUi {
             return Ok(());
         }
         self.rebuild_transcript(view).await;
+        self.refresh_session_identity().await;
         let selected_text = data.get("selectedText").and_then(Value::as_str);
         match selected_text {
             Some(text) => view.editor.set_text(text),

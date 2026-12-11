@@ -64,6 +64,7 @@ impl SessionUi {
             attach_cursor_present: false,
             session_name: None,
             cwd: options.cwd.clone(),
+            session_cwd: options.cwd.clone(),
             session_dir: options.session_dir.clone(),
             script_path: options.script_path.clone(),
             model_selection: options.model_selection.clone(),
@@ -451,13 +452,7 @@ impl SessionUi {
         self.session_name.clone_from(&reconstructed.session_name);
         self.service_tier.clone_from(&reconstructed.service_tier);
         self.pending_model_fallback_message = reconstructed.model_fallback_message;
-        self.session_file = attach
-            .snapshot
-            .get("state")
-            .and_then(|state| state.get("sessionFile"))
-            .and_then(Value::as_str)
-            .filter(|file| !file.is_empty())
-            .map(str::to_string);
+        self.sync_session_identity_from_state(attach.snapshot.get("state"));
         // The subagent summary follows the fresh session's family; the focus
         // returns to the editor.
         self.roster.clear();
@@ -804,6 +799,44 @@ impl SessionUi {
         // suppresses it, every rebuild into an empty chat keeps it.
         view.splash_suppressed = !view.chat.is_empty();
         self.dirty = true;
+    }
+
+    pub(super) fn sync_session_identity_from_state(&mut self, state: Option<&Value>) {
+        if let Some(id) = state
+            .and_then(|state| state.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.session_id = id.to_string();
+        }
+        self.session_file = state
+            .and_then(|state| state.get("sessionFile"))
+            .and_then(Value::as_str)
+            .filter(|file| !file.is_empty())
+            .map(str::to_string);
+        self.session_cwd = state
+            .and_then(|state| state.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.is_empty())
+            .map_or_else(|| self.cwd.clone(), std::path::PathBuf::from);
+    }
+
+    /// Refresh durable session identity after an in-worker session replacement.
+    pub(super) async fn refresh_session_identity(&mut self) {
+        let Ok(state) = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::GetConnectionState {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    rest: Map::default(),
+                },
+            )
+            .await
+        else {
+            return;
+        };
+        self.sync_session_identity_from_state(Some(&state));
     }
 
     /// Refresh context usage from `get_session_stats`: tokens, context window,

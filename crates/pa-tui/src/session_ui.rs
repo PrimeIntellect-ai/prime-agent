@@ -167,6 +167,7 @@ pub(crate) struct SessionUi {
     pub(crate) attach_cursor_present: bool,
     session_name: Option<String>,
     cwd: PathBuf,
+    session_cwd: PathBuf,
     session_dir: Option<PathBuf>,
     script_path: Option<PathBuf>,
     model_selection: ModelSelection,
@@ -539,6 +540,15 @@ impl SessionUi {
         } else {
             self.settled.unwrap_or(crate::program_status::Status::Idle)
         }
+    }
+
+    /// Report the attached session via OSC 7577, or clear on ephemeral sessions.
+    pub(crate) fn report_program_resume(&self) {
+        crate::program_resume::report_session(
+            &self.session_id,
+            &self.session_cwd,
+            self.session_file.is_some(),
+        );
     }
 
     /// Hand the keyboard focus to the dock on its selected group (operator ruling
