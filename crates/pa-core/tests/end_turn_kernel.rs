@@ -193,6 +193,8 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         conversation_log_path: None,
         additional_skill_paths: Vec::new(),
         additional_prompt_paths: Vec::new(),
+        no_skills: false,
+        no_context_files: false,
         extra_builtin_skill_overrides: Vec::new(),
         rlm_subagent_host: None,
         usage_store: None,
