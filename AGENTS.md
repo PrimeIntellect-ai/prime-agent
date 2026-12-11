@@ -104,6 +104,7 @@ One owned area per crate; `pa-types` is the only shared vocabulary crate. Depend
 | `pa-factory` | Factory machine directory format: loader, type checker, validator, compiler | none |
 | `pa-ai` | Providers, model registry, streaming | `pa-types` |
 | `pa-models` | Live model catalog and transport | `pa-ai`, `pa-types` |
+| `pa-sandbox` | Prime Sandboxes REST client (shares the `pa-ai` TLS client builder) | `pa-ai` |
 | `pa-core` | Session engine, tools, skills, kernel, settings | `pa-types`, `pa-ai`, `pa-models`, `pa-agent`, `pa-telemetry`, `pa-factory` |
 | `pa-daemon` | Supervisor, workers, wire protocol | `pa-types`, `pa-core`, `pa-agent`, `pa-ai`, `pa-telemetry`, `pa-models` |
 | `pa-tui` | Terminal UI, daemon-wire client | `pa-types` |

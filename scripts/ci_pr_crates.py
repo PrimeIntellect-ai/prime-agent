@@ -83,6 +83,7 @@ WORKSPACE_DEPS = {
                "pa-agent", "pa-core", "pa-daemon", "pa-tui", "pa-factory"},
     "pa-perf": {"pa-types", "pa-core", "pa-daemon"},
     "pa-factory": set(),
+    "pa-sandbox": {"pa-ai"},
 }
 
 
