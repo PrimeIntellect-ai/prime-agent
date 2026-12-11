@@ -652,7 +652,11 @@ impl SessionInbox {
         Self::push_locked(&mut self.lock(), notice, arrived_at_ms)
     }
 
-    fn push_locked(state: &mut InboxState, notice: InboxNotice, arrived_at_ms: u64) -> InboxMessage {
+    fn push_locked(
+        state: &mut InboxState,
+        notice: InboxNotice,
+        arrived_at_ms: u64,
+    ) -> InboxMessage {
         state.next_id += 1;
         let message = InboxMessage {
             id: format!("inbox-{}", state.next_id),
