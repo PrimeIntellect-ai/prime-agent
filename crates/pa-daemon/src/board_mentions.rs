@@ -330,14 +330,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_mentioned_child_gets_a_minimal_host_notice_without_guest_text() {
-        let controller = controller_with(
-            vec![
-                member(AgentFamilyRelationship::Child, "child-1", "verifier-1"),
-                member(AgentFamilyRelationship::Child, "child-2", "worker-2"),
-                member(AgentFamilyRelationship::Sibling, "sib-1", "sibling-1"),
-                member(AgentFamilyRelationship::Parent, "par-1", "root-session"),
-            ],
-        );
+        let controller = controller_with(vec![
+            member(AgentFamilyRelationship::Child, "child-1", "verifier-1"),
+            member(AgentFamilyRelationship::Child, "child-2", "worker-2"),
+            member(AgentFamilyRelationship::Sibling, "sib-1", "sibling-1"),
+            member(AgentFamilyRelationship::Parent, "par-1", "root-session"),
+        ]);
         post(
             &controller,
             Some(json!({ "sessionName": "root-session", "sessionId": "sess-root" })),
@@ -360,13 +358,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_self_mention_never_wakes_the_poster() {
-        let controller = controller_with(
-            vec![member(
-                AgentFamilyRelationship::Child,
-                "child-1",
-                "root-session",
-            )],
-        );
+        let controller = controller_with(vec![member(
+            AgentFamilyRelationship::Child,
+            "child-1",
+            "root-session",
+        )]);
         post(
             &controller,
             Some(json!({ "sessionName": "root-session", "sessionId": "sess-root" })),
@@ -378,13 +374,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_top_level_poster_wakes_only_children_but_a_nested_one_may_wake_siblings() {
-        let controller = controller_with(
-            vec![member(
-                AgentFamilyRelationship::Sibling,
-                "sib-1",
-                "sibling-1",
-            )],
-        );
+        let controller = controller_with(vec![member(
+            AgentFamilyRelationship::Sibling,
+            "sib-1",
+            "sibling-1",
+        )]);
         post(
             &controller,
             Some(json!({ "sessionName": "root", "rlmDepth": 0 })),
@@ -393,13 +387,11 @@ mod tests {
         .await;
         assert!(controller.sent.lock().unwrap().is_empty());
 
-        let controller = controller_with(
-            vec![member(
-                AgentFamilyRelationship::Sibling,
-                "sib-1",
-                "sibling-1",
-            )],
-        );
+        let controller = controller_with(vec![member(
+            AgentFamilyRelationship::Sibling,
+            "sib-1",
+            "sibling-1",
+        )]);
         post(
             &controller,
             Some(json!({ "sessionName": "child-a", "rlmDepth": 1 })),
@@ -484,12 +476,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_mention_by_live_active_session_id_wakes_named_child_and_sibling() {
-        let controller = controller_with(
-            vec![
-                member(AgentFamilyRelationship::Child, "child-live-1", "verifier-1"),
-                member(AgentFamilyRelationship::Sibling, "sib-live-2", "peer-2"),
-            ],
-        );
+        let controller = controller_with(vec![
+            member(AgentFamilyRelationship::Child, "child-live-1", "verifier-1"),
+            member(AgentFamilyRelationship::Sibling, "sib-live-2", "peer-2"),
+        ]);
         post(
             &controller,
             Some(json!({ "sessionName": "worker-a", "rlmDepth": 1 })),

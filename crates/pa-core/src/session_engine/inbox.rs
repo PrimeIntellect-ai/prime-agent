@@ -2443,9 +2443,6 @@ mod tests {
                 5,
             )
             .expect_err("byte quota must reject");
-        assert!(
-            byte_overflow.contains("byte limit"),
-            "{byte_overflow}"
-        );
+        assert!(byte_overflow.contains("byte limit"), "{byte_overflow}");
     }
 }
