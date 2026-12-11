@@ -1,0 +1,1 @@
+- Added a hard agent-side write gate in `rlm.file_guard` and `edit.run` that blocks mutating billable and infrastructure settings keys (`bots`, `factory`, `allowedModels`, `shellPath`, `shellCommandPrefix`, `mcpServers`, `mcpCatalogSources`) in global and project `settings.json`, while keeping user `/bots`, `/factory`, and `/settings` commands unaffected.

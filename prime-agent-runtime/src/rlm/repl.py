@@ -2020,7 +2020,7 @@ def main() -> None:
     if hasattr(signal, "pthread_sigmask"):
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
     signal.signal(signal.SIGINT, _sigint_handler)
-    file_guard.install()
+    file_guard.install(lock_settings_gate=True)
     threading.Thread(target=_read_requests, args=(stdin_fd, queue), daemon=True).start()
 
     _send({"event": "ready", "protocol": PROTOCOL_VERSION, "python": platform.python_version()})
