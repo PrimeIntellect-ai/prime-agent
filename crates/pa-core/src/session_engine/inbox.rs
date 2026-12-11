@@ -437,13 +437,13 @@ impl SessionInbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.messages.len() >= MAX_INBOX_ITEMS {
             return Err(format!(
-                "Session inbox is full ({MAX_INBOX_ITEMS} pending items); drain with rlm.inbox.read() before sending more"
+                "Target session's inbox is full ({MAX_INBOX_ITEMS} unread items); retry after it reads its inbox"
             ));
         }
         let current_bytes: usize = state.messages.iter().map(Self::stored_message_bytes).sum();
         if current_bytes.saturating_add(incoming_bytes) > MAX_INBOX_BYTES {
             return Err(format!(
-                "Session inbox byte quota exceeded ({MAX_INBOX_BYTES} bytes); drain with rlm.inbox.read() before sending more"
+                "Target session's inbox is full ({MAX_INBOX_BYTES}-byte limit); retry after it reads its inbox"
             ));
         }
         state.next_id += 1;
@@ -2413,7 +2413,7 @@ mod tests {
                 999,
             )
             .expect_err("item quota must reject");
-        assert!(overflow.contains("Session inbox is full"), "{overflow}");
+        assert!(overflow.contains("unread items"), "{overflow}");
 
         let drained = inbox.drain();
         assert_eq!(drained.len(), MAX_INBOX_ITEMS);
@@ -2443,9 +2443,6 @@ mod tests {
                 5,
             )
             .expect_err("byte quota must reject");
-        assert!(
-            byte_overflow.contains("Session inbox byte quota exceeded"),
-            "{byte_overflow}"
-        );
+        assert!(byte_overflow.contains("byte limit"), "{byte_overflow}");
     }
 }

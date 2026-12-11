@@ -421,7 +421,8 @@ impl Worker {
         // in the session's durable inbox, and ONE short coalesced notice
         // wakes on the delivery's lane instead of steering the full
         // `[agent-message from ...]` row. `agentInbox.enabled: false`
-        // restores the direct row below.
+        // restores the direct row below; deliveries past its pending cap
+        // still spill into the inbox.
         let inbox_on = self.agent_engine.as_ref().is_some_and(|engine| {
             crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir)
         });

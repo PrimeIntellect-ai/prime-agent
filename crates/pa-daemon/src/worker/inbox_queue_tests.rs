@@ -3442,7 +3442,7 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
         rejected
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("Session inbox is full")),
+            .is_some_and(|error| error.contains("inbox is full")),
         "unexpected rejection error: {rejected:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);

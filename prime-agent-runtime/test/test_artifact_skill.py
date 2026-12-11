@@ -157,7 +157,7 @@ class ArtifactSkillTest(unittest.TestCase):
         self.assertEqual(create[2], result["repo_id"])
         self.assertIn("--type", create)
         self.assertEqual(create[create.index("--type") + 1], "space")
-        self.assertEqual(create[create.index("--sdk") + 1], "static")
+        self.assertEqual(create[create.index("--space-sdk") + 1], "static")
         self.assertIn("--private", create)
         self.assertIn("--exist-ok", create)
 
@@ -386,6 +386,18 @@ class ArtifactSkillTest(unittest.TestCase):
 
         self.assertEqual(fake.staged["real/asset.txt"], b"content")
         self.assertNotIn("a-link/asset.txt", fake.staged)
+
+        nested = self.tmp / "nested"
+        self._write("nested/z/real/asset.txt", "nested")
+        # `a/alias` is visited before the sibling subtree holding `z/real`.
+        self._write("nested/a/keep.txt", "keep")
+        self._symlink(nested / "z" / "real", nested / "a" / "alias")
+        fake = self._fake_hf()
+
+        asyncio.run(self.module.publish(str(nested)))
+
+        self.assertEqual(fake.staged["z/real/asset.txt"], b"nested")
+        self.assertNotIn("a/alias/asset.txt", fake.staged)
 
         cyclic = self.tmp / "cyclic"
         cyclic.mkdir()
