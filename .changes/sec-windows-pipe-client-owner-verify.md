@@ -1,0 +1,1 @@
+- Windows clients now refuse non-local named pipes and any daemon pipe not owned by the current user, so another local user can no longer squat on the fixed `\\.\pipe\prime-agent-daemon` name.

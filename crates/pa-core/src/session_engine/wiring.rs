@@ -21,6 +21,20 @@ impl AgentSession {
         images: &[pa_agent::types::ImageContent],
         batch: &[PromptBatchRow],
     ) -> anyhow::Result<()> {
+        let carries_images = !images.is_empty() || batch.iter().any(|row| !row.images.is_empty());
+        self.rearm_image_model_routing(carries_images).await
+    }
+
+    /// Arm (or clear) the session's image-model route for a turn. Called at
+    /// prompt admission and before a retry `continue_run()` so an `AgentEnd`
+    /// after a failed attempt does not drop an image-routed prompt back onto
+    /// the session's original text-only model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the image-model router refuses the route or the
+    /// resolved model fails conversion across the agent loop boundary.
+    pub async fn rearm_image_model_routing(&self, carries_images: bool) -> anyhow::Result<()> {
         let Some(router) = self.image_model_router.as_ref() else {
             return Ok(());
         };
@@ -31,7 +45,6 @@ impl AgentSession {
             (router.swap_target)(None);
             self.agent.set_model_override(None);
         }
-        let carries_images = !images.is_empty() || batch.iter().any(|row| !row.images.is_empty());
         // The live thinking level (the agent state's, matching `request_output_budget`'s
         // read) rides the decision: a mid-run `/effort` or model switch must not
         // route with the build-time level.

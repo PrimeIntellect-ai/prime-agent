@@ -308,8 +308,11 @@ fn view_options(socket: &Path, session_dir: &Path) -> AgentsViewOptions {
         cwd: PathBuf::from("/tmp"),
         session_dir: Some(session_dir.to_path_buf()),
         theme: "prime".to_string(),
+        theme_context: pa_tui::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -396,6 +399,7 @@ async fn the_first_agents_view_render_is_clean_behind_hundreds_of_dead_subagents
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .expect("append spawn edge");
     }

@@ -13,7 +13,7 @@ use crate::models::clamp_thinking_level;
 use crate::providers::openai_codex_responses::errors::{
     append_transport_failure_diagnostic, apply_codex_service_tier_pricing,
     is_stale_codex_continuation_error, map_codex_event, parse_error_response,
-    resolve_codex_service_tier, CodexProtocolError, CodexStreamError,
+    resolve_codex_service_tier, CodexProtocolError, CodexStreamError, MappedCodexEvent,
 };
 use crate::providers::openai_codex_responses::request::{
     build_sse_headers, build_websocket_headers, create_codex_request_id, extract_account_id,
@@ -464,7 +464,7 @@ async fn run_websocket_attempt(
                                 partial: start_partial.clone(),
                             });
                         }
-                        let mapped = map_codex_event(event)?;
+                        let mapped = map_codex_event_retaining_usage(event, &mut processor)?;
                         processor.handle_event(&mapped.event)?;
                         if mapped.done {
                             break;
@@ -579,7 +579,8 @@ async fn run_sse_stream(
                 })
                 .into_provider_error()
             })?;
-            let mapped = map_codex_event(event).map_err(CodexStreamError::into_provider_error)?;
+            let mapped = map_codex_event_retaining_usage(event, &mut processor)
+                .map_err(CodexStreamError::into_provider_error)?;
             processor.handle_event(&mapped.event)?;
         }
         processor.finish()?;
@@ -590,6 +591,17 @@ async fn run_sse_stream(
         processor.settle_partial_tool_calls();
     }
     stream_result
+}
+
+/// Map one Codex stream event, first retaining a `response.failed` event's reported usage on
+/// the output message: the mapper turns that event into the stream error, so without this the
+/// failed turn's billed usage would be dropped with it (#4501).
+fn map_codex_event_retaining_usage(
+    event: Value,
+    processor: &mut ResponsesStreamProcessor<'_>,
+) -> Result<MappedCodexEvent, CodexStreamError> {
+    processor.record_failed_response_usage(&event);
+    map_codex_event(event)
 }
 
 fn process_sse_chunk(
@@ -609,7 +621,8 @@ fn process_sse_chunk(
             })
             .into_provider_error()
         })?;
-        let mapped = map_codex_event(event).map_err(CodexStreamError::into_provider_error)?;
+        let mapped = map_codex_event_retaining_usage(event, processor)
+            .map_err(CodexStreamError::into_provider_error)?;
         processor.handle_event(&mapped.event)?;
         if mapped.done {
             return Ok(());
@@ -1876,5 +1889,123 @@ mod tests {
                 "{model_id} at {base_url:?} should preserve mapped none effort"
             );
         }
+    }
+
+    /// A wire model priced at the discussion #4501 fixture rates.
+    fn codex_rated_wire_model() -> Model {
+        Model {
+            cost: crate::types::ModelCost {
+                input: 2.0.into(),
+                output: 10.0.into(),
+                cache_read: 0.1.into(),
+                cache_write: 2.5.into(),
+            },
+            ..codex_wire_model()
+        }
+    }
+
+    /// The discussion #4501 failed-response fixture: a `response.failed` event whose response
+    /// still reports billed usage.
+    fn codex_failed_response_events() -> Vec<Value> {
+        vec![
+            json!({ "type": "response.created", "response": { "id": "resp_fixture" } }),
+            json!({
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": {
+                    "id": "resp_fixture",
+                    "status": "failed",
+                    "error": {"code": "server_error", "message": "fixture failure"},
+                    "usage": {
+                        "input_tokens": 1000,
+                        "input_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 100},
+                        "output_tokens": 50,
+                        "output_tokens_details": {"reasoning_tokens": 0},
+                        "total_tokens": 1050
+                    }
+                }
+            }),
+        ]
+    }
+
+    fn assert_failed_usage_retained(message: &AssistantMessage) {
+        // 700 ordinary input, 200 cache reads, 100 cache writes, 50 output (#4451 split).
+        assert_eq!(
+            (
+                message.usage.input,
+                message.usage.cache_read,
+                message.usage.cache_write,
+                message.usage.output
+            ),
+            (700, 200, 100, 50),
+            "the failed turn keeps its reported usage"
+        );
+        assert_eq!(message.usage.total_tokens, 1050);
+        // $2/M input + $10/M output + $0.10/M reads + $2.50/M writes = $0.00217.
+        assert!(
+            (message.usage.cost.total.as_f64() - 0.00217).abs() < 1e-12,
+            "cost: {}",
+            message.usage.cost.total.as_f64()
+        );
+    }
+
+    /// Discussion #4501 over SSE: the mapper still surfaces the Codex API error unchanged
+    /// while the failed response's reported usage stays on the message.
+    #[test]
+    fn codex_sse_failed_response_retains_reported_usage() {
+        let model = codex_rated_wire_model();
+        let mut output = AssistantMessage {
+            content: Vec::new(),
+            api: "openai-codex-responses".into(),
+            provider: "openai-codex".into(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        };
+        let (writer, _stream) = AssistantMessageEventStream::new();
+        let mut processor = ResponsesStreamProcessor::new(
+            &model,
+            &mut output,
+            &writer,
+            ResponsesStreamHooks::default(),
+        );
+        let mut decoder = SseDecoder::new();
+        let events = codex_failed_response_events();
+        let body = serde_json::to_string(&events.last().cloned().unwrap()).unwrap();
+        let chunk = format!("event: response.failed\ndata: {body}\n\n");
+        let result = process_sse_chunk(&chunk, &mut decoder, &model, &mut processor);
+        let Err(ProviderError::Http(http)) = &result else {
+            panic!("expected the codex api error, got {result:?}");
+        };
+        assert_eq!(http.message, "fixture failure");
+        assert_eq!(http.provider_error_type.as_deref(), Some("server_error"));
+        assert_failed_usage_retained(&output);
+    }
+
+    /// Discussion #4501 over WebSocket (the transport the cached session path uses): the
+    /// failed turn's error message keeps the provider-reported usage and its cost.
+    #[tokio::test]
+    async fn codex_websocket_failed_response_retains_reported_usage() {
+        let server = spawn_scripted_codex_server(vec![vec![codex_failed_response_events()]]).await;
+        let model = Model {
+            base_url: format!("http://127.0.0.1:{}", server.port),
+            ..codex_rated_wire_model()
+        };
+        let session_id = format!("session-failed-usage-{}", std::process::id());
+        let options = codex_test_options(&server, &session_id);
+        let result =
+            stream_openai_codex_responses(&model, &codex_test_context("Say hello"), Some(&options))
+                .result()
+                .await;
+        assert_eq!(result.stop_reason, StopReason::Error);
+        assert_eq!(result.error_message.as_deref(), Some("fixture failure"));
+        assert_failed_usage_retained(&result);
     }
 }

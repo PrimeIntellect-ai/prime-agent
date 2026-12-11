@@ -232,6 +232,7 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path, depth: u32) -> Super
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -257,6 +258,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
@@ -299,6 +301,7 @@ async fn rlm_spawn_cwd_starts_the_child_in_that_directory() {
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -650,6 +653,7 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
         // the parent is in-memory and its session file is empty.
         session_file: Some(String::new()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -863,6 +867,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
             session_id: Some(parent.session_id.clone()),
             session_file: Some(parent.session_file.clone()),
             thinking: None,
+            subagent_effort: None,
             child_script: None,
             refine_child: false,
         });
@@ -873,6 +878,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         name: Some("system-1".to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
         spawned_by_request_id: None,
@@ -1122,6 +1128,7 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
             session_id: Some(parent.session_id.clone()),
             session_file: Some(parent.session_file.clone()),
             thinking: None,
+            subagent_effort: None,
             child_script: None,
             refine_child: false,
         });
@@ -1132,6 +1139,7 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
         name: Some("system-1".to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
         spawned_by_request_id: None,

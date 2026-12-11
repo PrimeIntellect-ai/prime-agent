@@ -282,6 +282,7 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .expect("append spawn edge");
 
@@ -346,8 +347,11 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
         cwd: PathBuf::from("/tmp"),
         session_dir: Some(session_dir.clone()),
         theme: "prime".to_string(),
+        theme_context: pa_tui::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: Some(scope),
         query: None,
         expanded_ancestors: Vec::new(),
@@ -480,6 +484,7 @@ async fn the_title_bills_a_passive_subagents_spend() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .expect("append spawn edge");
 
@@ -572,6 +577,7 @@ async fn the_title_bills_a_deleted_subagents_spend() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .expect("append spawn edge");
     ledger

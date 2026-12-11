@@ -248,6 +248,7 @@ mod tests {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 command_type: "get_state".to_string(),
                 payload: serde_json::json!({}),
+                committed: None,
             });
         }
         let refused = supervisor

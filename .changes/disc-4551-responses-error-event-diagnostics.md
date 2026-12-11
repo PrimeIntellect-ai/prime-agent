@@ -1,0 +1,1 @@
+- Fixed OpenAI Responses `error` stream events rendering as a blank `Error Code : ` when the code or message was numeric, nested under an `error` object, or missing: valid string code/message diagnostics are preserved, and an unrecognized shape now reports the error `type`/`param` plus a bounded compact-JSON snippet of the raw event instead of nothing.

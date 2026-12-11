@@ -30,6 +30,8 @@ pub const INBOX_READ_REQUEST_TYPE: &str = "rlm.inbox.read";
 pub const INBOX_COUNT_REQUEST_TYPE: &str = "rlm.inbox.count";
 /// The journal file one session's inbox appends under its session dir.
 pub const INBOX_JOURNAL_FILE: &str = "inbox.jsonl";
+pub const MAX_INBOX_ITEMS: usize = 512;
+pub const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
 /// The notice clause while the journal's last write failed: the inbox
 /// stays memory-only until a write succeeds again (nano-rlm's
 /// `inbox_error` visibility — the notice names the degradation).
@@ -599,10 +601,58 @@ impl SessionInbox {
         }
     }
 
+    fn stored_message_bytes(message: &InboxMessage) -> usize {
+        message.text.len()
+            + message.sender.as_deref().map_or(0, str::len)
+            + serde_json::to_vec(&message.meta).map_or(0, |bytes| bytes.len())
+    }
+
+    fn notice_bytes(notice: &InboxNotice) -> usize {
+        notice.text.len()
+            + notice.sender.as_deref().map_or(0, str::len)
+            + serde_json::to_vec(&notice.meta).map_or(0, |bytes| bytes.len())
+    }
+
+    /// Admit one notice into the inbox while enforcing hard per-session item
+    /// and aggregate byte quotas.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection error when the inbox already holds
+    /// [`MAX_INBOX_ITEMS`] unread items or admitting this notice would exceed
+    /// [`MAX_INBOX_BYTES`].
+    pub fn try_push(
+        &self,
+        notice: InboxNotice,
+        arrived_at_ms: u64,
+    ) -> Result<InboxMessage, String> {
+        let incoming_bytes = Self::notice_bytes(&notice);
+        let mut state = self.lock();
+        if state.messages.len() >= MAX_INBOX_ITEMS {
+            return Err(format!(
+                "Session inbox is full ({MAX_INBOX_ITEMS} pending items); drain with rlm.inbox.read() before sending more"
+            ));
+        }
+        let current_bytes: usize = state
+            .messages
+            .values()
+            .map(Self::stored_message_bytes)
+            .sum();
+        if current_bytes.saturating_add(incoming_bytes) > MAX_INBOX_BYTES {
+            return Err(format!(
+                "Session inbox byte quota exceeded ({MAX_INBOX_BYTES} bytes); drain with rlm.inbox.read() before sending more"
+            ));
+        }
+        Ok(Self::push_locked(&mut state, notice, arrived_at_ms))
+    }
+
     /// Append one message: durable journal first, then the store. The
     /// id is a fresh monotonic `inbox-<n>`.
     pub fn push(&self, notice: InboxNotice, arrived_at_ms: u64) -> InboxMessage {
-        let mut state = self.lock();
+        Self::push_locked(&mut self.lock(), notice, arrived_at_ms)
+    }
+
+    fn push_locked(state: &mut InboxState, notice: InboxNotice, arrived_at_ms: u64) -> InboxMessage {
         state.next_id += 1;
         let message = InboxMessage {
             id: format!("inbox-{}", state.next_id),
@@ -2392,5 +2442,68 @@ mod tests {
             .contains("kind=\"bash_completed\" pid=\"999\" exit_code=\"1\" stopped=\"true\""));
         assert_eq!(fields.meta["outputTail"], json!("TAIL_MARKER"));
         assert_eq!(fields.meta["stopped"], json!(true));
+    }
+
+    #[test]
+    fn try_push_enforces_item_and_byte_quotas_and_recovers_after_drain() {
+        let inbox = SessionInbox::open(None);
+        for index in 0..MAX_INBOX_ITEMS {
+            inbox
+                .try_push(
+                    InboxNotice {
+                        class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                        sender: Some("worker".to_string()),
+                        text: format!("reply-{index}"),
+                        meta: Map::new(),
+                    },
+                    index as u64,
+                )
+                .expect("within item quota");
+        }
+        let overflow = inbox
+            .try_push(
+                InboxNotice {
+                    class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                    sender: Some("worker".to_string()),
+                    text: "one-too-many".to_string(),
+                    meta: Map::new(),
+                },
+                999,
+            )
+            .expect_err("item quota must reject");
+        assert!(overflow.contains("Session inbox is full"), "{overflow}");
+
+        let drained = drain(&inbox);
+        assert_eq!(drained.len(), MAX_INBOX_ITEMS);
+
+        let chunk = "a".repeat(1024 * 1024 - 64);
+        for index in 0..4 {
+            inbox
+                .try_push(
+                    InboxNotice {
+                        class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                        sender: Some("worker".to_string()),
+                        text: chunk.clone(),
+                        meta: Map::new(),
+                    },
+                    index,
+                )
+                .expect("within byte quota");
+        }
+        let byte_overflow = inbox
+            .try_push(
+                InboxNotice {
+                    class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                    sender: Some("worker".to_string()),
+                    text: chunk,
+                    meta: Map::new(),
+                },
+                5,
+            )
+            .expect_err("byte quota must reject");
+        assert!(
+            byte_overflow.contains("Session inbox byte quota exceeded"),
+            "{byte_overflow}"
+        );
     }
 }

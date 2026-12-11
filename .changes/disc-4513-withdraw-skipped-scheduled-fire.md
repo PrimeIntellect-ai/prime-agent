@@ -1,0 +1,1 @@
+- Fixed a scheduled prompt that was still parked in the queue when the 15-minute settle wait expired: it is now withdrawn from the queue before the job is recorded as skipped, and a fire already dequeued into a running turn is recorded as ran instead of skipped.

@@ -318,6 +318,11 @@ impl SeededRosterEntry {
         if edge.decision_child {
             summary["decisionChild"] = json!(true);
         }
+        // The spawn's delegation effort, so the saved-session wake replays
+        // it into the revived child's create config.
+        if let Some(effort) = edge.subagent_effort {
+            summary["subagentEffort"] = json!(effort.wire_name());
+        }
         Self {
             agent_id: roster_agent_id_for_summary(&summary),
             child_file: canonical_session_path(child).to_string_lossy().to_string(),
@@ -410,6 +415,7 @@ pub(crate) mod tests {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         }
     }
 
@@ -535,6 +541,31 @@ pub(crate) mod tests {
         assert_eq!(missing.summary["sessionId"], "sub-x");
         assert!(missing.summary.get("model").is_none());
         assert!(missing.summary.get("thinkingLevel").is_none());
+
+        // The spawn's delegation effort seeds onto the row (the
+        // saved-session wake replays it into the revived create config);
+        // an edge without one seeds no key, so the wake resolves the
+        // current settings default.
+        let mut effort_edge = edge(
+            "sub-effort",
+            "/live/root.jsonl",
+            "/artifacts/gone/sub-effort.jsonl",
+            1,
+            "w",
+        );
+        effort_edge.subagent_effort = Some(pa_types::ai::SubagentEffort::Low);
+        let seeded = SeededRosterEntry::edge_only(&effort_edge);
+        assert_eq!(seeded.summary["subagentEffort"], json!("low"));
+        assert!(SeededRosterEntry::edge_only(&edge(
+            "sub-plain",
+            "/live/root.jsonl",
+            "/artifacts/gone/sub-plain.jsonl",
+            1,
+            "w",
+        ))
+        .summary
+        .get("subagentEffort")
+        .is_none());
     }
 
     /// A temp supervisor home: agent dir, sessions dir, a root
@@ -591,6 +622,7 @@ pub(crate) mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .expect("append spawn");
     }
@@ -898,6 +930,7 @@ pub(crate) mod tests {
                     factory: None,
                     decision_child: false,
                     refine_child: false,
+                    subagent_effort: None,
                 },
             );
             roster.write_seeded(candidate.summary, candidate.seeded_cwd)

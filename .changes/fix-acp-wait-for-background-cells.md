@@ -1,0 +1,1 @@
+- Fixed `--mode acp` returning `end_turn` immediately over an auto-backgrounded Python cell: the settle now holds the prompt open until the cell and its completion-notice turn finish, and `session/cancel` stops the parked cell cleanly.

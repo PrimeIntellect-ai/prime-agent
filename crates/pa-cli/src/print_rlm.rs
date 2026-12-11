@@ -53,6 +53,8 @@ pub(crate) struct InlineSessionNode {
     /// The durable session id (family addressing, the artifacts tree).
     pub(crate) session_id: String,
     pub(crate) session_file: Option<String>,
+    /// Shared ephemeral swarm board path for `--no-session` inline trees.
+    pub(crate) board_path: Option<std::path::PathBuf>,
     /// The session's directory (the spawn handle and roster rows carry it).
     pub(crate) session_dir: String,
     /// The recorded session name (children: the spawn name).
@@ -68,6 +70,8 @@ pub(crate) struct InlineSessionNode {
     model_selector: std::sync::Mutex<Option<String>>,
     /// The session's effective thinking level, inherited by children.
     thinking: std::sync::Mutex<Option<pa_types::ai::ModelThinkingLevel>>,
+    /// The session's delegation effort; children inherit it stepped down.
+    subagent_effort: std::sync::Mutex<Option<pa_types::ai::SubagentEffort>>,
     pub(crate) parent: Option<Weak<InlineSessionNode>>,
     pub(crate) children: Mutex<Vec<Arc<InlineChild>>>,
     /// The session's engine, set right after the build (the host is
@@ -189,11 +193,17 @@ pub(crate) fn root_node(
         &options.config.cwd,
         &options.config.agent_dir,
     );
+    let session_id = session_manager.get_session_id().to_string();
+    let session_file = session_manager
+        .get_session_file()
+        .map(|path| path.display().to_string());
+    let board_path = session_file
+        .is_none()
+        .then(|| pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(&session_id));
     Arc::new(InlineSessionNode {
-        session_id: session_manager.get_session_id().to_string(),
-        session_file: session_manager
-            .get_session_file()
-            .map(|path| path.display().to_string()),
+        session_id,
+        session_file,
+        board_path,
         session_dir: session_manager.get_session_dir().display().to_string(),
         session_name: std::sync::Mutex::new(None),
         spawn_gate: tokio::sync::Mutex::new(()),
@@ -202,6 +212,9 @@ pub(crate) fn root_node(
         max_depth: u32::try_from(max_depth).unwrap_or(u32::MAX),
         model_selector: std::sync::Mutex::new(None),
         thinking: std::sync::Mutex::new(None),
+        subagent_effort: std::sync::Mutex::new(crate::print_runtime::resolve_subagent_effort(
+            &options.config,
+        )),
         parent: None,
         children: Mutex::new(Vec::new()),
         engine: OnceLock::new(),
@@ -306,9 +319,12 @@ async fn record_late_sent_receipt(
 
 /// Whether one child has live work (TS `child.isSessionActive`): not
 /// settled, or a delivered row waiting in its lane, or a turn
-/// streaming. (Live background bash is a child's own-drive hold, via
-/// [`has_unsettled_rlm_work`]'s engine arm — a child never settles with
-/// a live background command, so it needs no arm here.)
+/// streaming. (Live backgrounded cells are a child's own-drive hold,
+/// via [`has_unsettled_rlm_work`]'s engine arm — a child never settles
+/// while one of its cells is still running in the background, so it
+/// needs no arm here. A lingering background `bash()` handle is not
+/// live work: neither the root nor a child stays open for a detached
+/// process the model left behind.)
 /// The quiescence predicate, the collect wait, and the roster rows all
 /// read this one fact — never a second bookkeeping writer — so a
 /// follow-up delivered to a settled child reads unsettled until its
@@ -334,7 +350,13 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
 /// Whether inline subagent work is unsettled (TS
 /// `_hasUnsettledRlmQuiescenceWork`): a running child, a delivered row
 /// waiting in a child's lane, or a row queued on the root's own agent,
-/// plus live background bash on either (TS `isSessionActive`).
+/// plus live backgrounded cells on either (a detached cell's terminal
+/// notice must still drain). Live background `bash()` handles do NOT
+/// hold the run: the daemon lane's headless barrier never waits for
+/// them (TS `--print` exits before the background command), so a
+/// lingering daemon the model left behind must not keep `-p` open —
+/// its completion still steers a row while other unsettled work holds
+/// the run, and the exit teardown reaps the process group.
 /// The goal/autonomous continuation gates and the drive's return read
 /// this one predicate: the live session state — not a bookkeeping flag
 /// alone — is the fact (TS `child.isSessionActive`).
@@ -355,7 +377,7 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
         .get()
         .and_then(Weak::upgrade)
         .is_some_and(|engine| {
-            engine.session.agent().has_queued_messages() || engine.has_background_bash()
+            engine.session.agent().has_queued_messages() || engine.has_background_cells()
         })
 }
 
@@ -685,6 +707,12 @@ impl RlmSubagentHost for InlineHost {
                 .and_then(pa_ai::models::thinking_level_from_str)
                 .or(*node.thinking.lock().unwrap())
                 .unwrap_or(pa_types::ai::ModelThinkingLevel::Medium);
+            // The child's effort: the spawn override, else the parent's
+            // effort stepped down one rung.
+            let subagent_effort = pa_types::ai::inherited_subagent_effort(
+                request.subagent_effort,
+                *node.subagent_effort.lock().unwrap(),
+            );
             // The model lane: a scripted child runs its own faux queue under
             // `children.<spawn name>`; a real-provider child resolves against
             // the catalog, inheriting the parent's selector.
@@ -782,6 +810,9 @@ impl RlmSubagentHost for InlineHost {
                     &child_dir,
                 )
             };
+            if let Some(board_path) = &node.board_path {
+                child_manager.set_ephemeral_board_path(board_path.clone());
+            }
             child_manager
                 .append_session_info(&name)
                 .map_err(anyhow::Error::from)?;
@@ -790,6 +821,7 @@ impl RlmSubagentHost for InlineHost {
                 session_file: child_manager
                     .get_session_file()
                     .map(|path| path.display().to_string()),
+                board_path: node.board_path.clone(),
                 session_dir: child_dir.display().to_string(),
                 session_name: std::sync::Mutex::new(Some(name.clone())),
                 spawn_gate: tokio::sync::Mutex::new(()),
@@ -798,6 +830,7 @@ impl RlmSubagentHost for InlineHost {
                 max_depth: node.max_depth,
                 model_selector: std::sync::Mutex::new(Some(selector.clone())),
                 thinking: std::sync::Mutex::new(Some(thinking)),
+                subagent_effort: std::sync::Mutex::new(subagent_effort),
                 parent: Some(Arc::downgrade(&node)),
                 children: Mutex::new(Vec::new()),
                 engine: OnceLock::new(),
@@ -811,6 +844,7 @@ impl RlmSubagentHost for InlineHost {
                 node: Arc::clone(&child_node),
                 lane,
                 thinking,
+                subagent_effort,
                 semantic_parent_session_id: Some(node.session_id.clone()),
                 spawned_by_request_id: request.spawned_by_request_id.clone(),
                 factory_child: request.factory.is_some(),
@@ -998,7 +1032,11 @@ impl RlmSubagentHost for InlineHost {
                                 .unwrap_or_else(crate::util_time::now_ms)
                                 .saturating_sub(state.started_at_ms),
                         ),
-                        tool_use_count: None,
+                        tool_uses: None,
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        board_posts: None,
                         replied_since_task: Some(state.replied_since_task),
                     });
                 }
@@ -1325,6 +1363,7 @@ mod tests {
             name: Some("late".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -1624,6 +1663,31 @@ mod tests {
         assert!(
             !queued,
             "rejected delivery must not enqueue an unread message"
+        );
+    }
+
+    #[test]
+    fn no_session_root_node_assigns_ephemeral_board_path_and_persisted_root_leaves_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = run_options(dir.path());
+        let in_mem = pa_core::session::manager::SessionManager::in_memory(dir.path());
+        let ephemeral_root = root_node(&options, &in_mem, None);
+        let board = ephemeral_root
+            .board_path
+            .as_ref()
+            .expect("--no-session root must have an ephemeral board path");
+        assert!(board.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            board.file_name().and_then(std::ffi::OsStr::to_str),
+            Some(pa_core::session_engine::swarm_board::SWARM_BOARD_FILE_NAME)
+        );
+
+        let persisted =
+            pa_core::session::manager::SessionManager::persisted(dir.path(), &dir.path().join("s"));
+        let persisted_root = root_node(&options, &persisted, None);
+        assert!(
+            persisted_root.board_path.is_none(),
+            "persisted root must use the durable session-artifacts board walk"
         );
     }
 }

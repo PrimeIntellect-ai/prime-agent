@@ -72,6 +72,8 @@ impl Worker {
                     );
                 }
                 core.queued_input_suspended = false;
+                core.abort_suspended_queue = false;
+                core.abort_requested = false;
             }
         }
         // The prompt-admission bookkeeping (wave b9): a prompt carrying an
@@ -374,12 +376,17 @@ impl Worker {
         let sender = payload.get("sender").cloned().unwrap_or(Value::Null);
         // A delivery from one of this session's RLM children counts as the
         // child's reply: the settle watcher withholds the no-reply notice.
-        if let Some(child) = sender
+        let sender_active_id = sender
             .get("activeSessionId")
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        {
-            self.engine.mark_child_reply(child);
+            .filter(|id| !id.is_empty());
+        let sender_session_id = sender
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        if sender_active_id.is_some() || sender_session_id.is_some() {
+            self.engine
+                .mark_child_reply(sender_active_id.unwrap_or_default(), sender_session_id);
         }
         // Sender label precedence (TS `createAgentSessionMessagePrompt`):
         // session name, session id, active session id, client id.
@@ -447,69 +454,18 @@ impl Worker {
             );
         }
         if let Some((engine, inbox)) = inbox_route {
-            let (id, target) = {
-                let (core, inputs) = self.summary_inputs();
-                let id =
-                    pa_core::session_engine::agent_messaging::create_agent_session_message_id();
-                let summary = self.summary_locked(&core, inputs);
-                // The receiving session's endpoint for the receipt's `target`.
-                let mut target = json!({
-                    "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
-                    "sessionId": summary.session_id,
-                    "runtimeKind": summary
-                        .runtime_kind
-                        .clone()
-                        .unwrap_or_else(|| "top-level".to_string()),
-                });
-                if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
-                    target["sessionName"] = json!(name);
-                }
-                (id, target)
-            };
-            // The provenance the targeted reads filter on: the sender
-            // name, the message id, and the family relationship.
-            let mut meta = serde_json::Map::new();
-            meta.insert("id".to_string(), json!(&id));
-            meta.insert("from".to_string(), sender.clone());
-            if let Some(relationship) = from_relationship {
-                meta.insert("relationship".to_string(), json!(relationship.as_str()));
-            }
-            let notice = pa_core::session_engine::inbox::InboxNotice {
-                class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
-                sender: Some(sender_name),
-                text: prompt,
-                meta,
-            };
-            let closed_engine = std::sync::Arc::clone(&engine);
-            // The admission answers whether ITS busy sample parked the
-            // notice: the receipt's `deliveryStatus` follows that sample,
-            // never the earlier one taken outside the lock.
-            let queued = match admit_inbox_notice(
-                &self.recovery,
-                &self.core,
-                &self.work_notify,
+            return self.deliver_agent_message_via_inbox(
+                &engine,
                 &inbox,
-                &self.inbox_arrivals,
-                notice,
-                lane,
-                move || closed_engine.session_is_closed(),
-                Some(engine.as_ref()),
-            ) {
-                Ok(queued) => queued,
-                Err(error) => {
-                    return response_failure(None, "worker_deliver_message", &error, None);
-                }
-            };
-            // The direct route's strip refresh: the queued notice row
-            // must reach the clients like any other lane change. The
-            // projection recomputes under the emission lock, so a
-            // concurrent read hook's newer strip is never overwritten by
-            // a stale copy.
-            let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
-            // The notice is admitted live work — a restart must revive
-            // the worker to deliver it (no client reopens the session).
-            let receipt = agent_message_receipt(&id, &target, message, lane, queued, &sender);
-            return response_success(None, "worker_deliver_message", Some(receipt));
+                InboxAgentDelivery {
+                    message,
+                    sender_name,
+                    sender: &sender,
+                    prompt: &prompt,
+                    from_relationship,
+                    lane,
+                },
+            );
         }
         let (id, queued, snapshot, target) = {
             let (mut core, inputs) = self.summary_inputs();
@@ -521,6 +477,27 @@ impl Worker {
                 )
             {
                 drop(core);
+                // Spill overflow deliveries past the inline pending cap into
+                // the session's pull-mode inbox so large fan-in bursts drain
+                // through `rlm.inbox.read()` instead of failing at 20 pending.
+                if let Some((engine, inbox)) = self.agent_engine.as_ref().and_then(|engine| {
+                    engine
+                        .inbox()
+                        .map(|inbox| (std::sync::Arc::clone(engine), inbox))
+                }) {
+                    return self.deliver_agent_message_via_inbox(
+                        &engine,
+                        &inbox,
+                        InboxAgentDelivery {
+                            message,
+                            sender_name,
+                            sender: &sender,
+                            prompt: &prompt,
+                            from_relationship,
+                            lane,
+                        },
+                    );
+                }
                 return response_failure(None, "worker_deliver_message", &error.to_string(), None);
             }
             let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
@@ -596,6 +573,82 @@ impl Worker {
         let receipt = agent_message_receipt(&id, &target, message, lane, queued, &sender);
         response_success(None, "worker_deliver_message", Some(receipt))
     }
+
+    pub(crate) fn deliver_agent_message_via_inbox(
+        &self,
+        engine: &std::sync::Arc<crate::agent_engine::AgentSessionEngine>,
+        inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
+        delivery: InboxAgentDelivery<'_>,
+    ) -> DaemonResponse {
+        let InboxAgentDelivery {
+            message,
+            sender_name,
+            sender,
+            prompt,
+            from_relationship,
+            lane,
+        } = delivery;
+        let (id, target) = {
+            let (core, inputs) = self.summary_inputs();
+            let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
+            let summary = self.summary_locked(&core, inputs);
+            let mut target = json!({
+                "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
+                "sessionId": summary.session_id,
+                "runtimeKind": summary
+                    .runtime_kind
+                    .clone()
+                    .unwrap_or_else(|| "top-level".to_string()),
+            });
+            if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
+                target["sessionName"] = json!(name);
+            }
+            (id, target)
+        };
+        // The provenance the targeted reads filter on: the sender
+        // name, the message id, and the family relationship.
+        let mut meta = serde_json::Map::new();
+        meta.insert("id".to_string(), json!(&id));
+        meta.insert("from".to_string(), sender.clone());
+        if let Some(relationship) = from_relationship {
+            meta.insert("relationship".to_string(), json!(relationship.as_str()));
+        }
+        let notice = pa_core::session_engine::inbox::InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            sender: Some(sender_name),
+            text: prompt.to_string(),
+            meta,
+        };
+        let closed_engine = std::sync::Arc::clone(engine);
+        let queued = match admit_inbox_notice(
+            &self.recovery,
+            &self.core,
+            &self.work_notify,
+            inbox,
+            &self.inbox_arrivals,
+            notice,
+            lane,
+            move || closed_engine.session_is_closed(),
+            Some(engine.as_ref()),
+        ) {
+            Ok(queued) => queued,
+            Err(error) => {
+                return response_failure(None, "worker_deliver_message", &error, None);
+            }
+        };
+        let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
+        let receipt = agent_message_receipt(&id, &target, message, lane, queued, sender);
+        response_success(None, "worker_deliver_message", Some(receipt))
+    }
+}
+
+pub(crate) struct InboxAgentDelivery<'a> {
+    pub(crate) message: &'a str,
+    pub(crate) sender_name: String,
+    pub(crate) sender: &'a Value,
+    pub(crate) prompt: &'a str,
+    pub(crate) from_relationship: Option<AgentFamilyRelationship>,
+    pub(crate) lane: Lane,
 }
 
 /// The `worker_deliver_message` receipt for one accepted delivery (the

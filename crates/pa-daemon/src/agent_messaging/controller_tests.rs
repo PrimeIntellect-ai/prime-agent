@@ -220,7 +220,7 @@ fn input() -> AgentMessageSendInput {
 
 #[tokio::test]
 async fn family_reads_siblings_from_the_supervisor_roster() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -244,7 +244,7 @@ async fn family_reads_siblings_from_the_supervisor_roster() {
 
 #[tokio::test]
 async fn family_labels_children_and_parent_from_the_registry() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -304,7 +304,7 @@ async fn family_labels_children_and_parent_from_the_registry() {
 
 #[tokio::test]
 async fn family_resolves_the_parent_by_session_id() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -333,7 +333,7 @@ async fn family_resolves_the_parent_by_session_id() {
 /// selector), the spawn-time live id kept as an alias.
 #[tokio::test]
 async fn family_keeps_off_roster_children_addressable() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -364,7 +364,7 @@ async fn family_keeps_off_roster_children_addressable() {
 
 #[tokio::test]
 async fn refused_ticket_falls_back_to_the_supervisor_route() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({ "sessions": [] }), None).await;
     let controller = controller(socket, own_summary());
@@ -407,7 +407,7 @@ async fn self_target_is_refused() {
 /// sender identity block, and the receipt maps onto the kernel shape.
 #[tokio::test]
 async fn direct_ticket_delivers_to_the_target_worker_socket() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let worker_socket = dir.path().join("worker.sock");
     let listener = bind_transport(&worker_socket).await.unwrap();
     let received = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
@@ -903,7 +903,7 @@ fn summaries_label_root_siblings_and_never_foreign_children() {
 
 #[tokio::test]
 async fn family_resolves_a_moved_parent_by_the_peers_roster_alias() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -931,7 +931,7 @@ async fn family_resolves_a_moved_parent_by_the_peers_roster_alias() {
 
 #[tokio::test]
 async fn family_joins_a_replaced_child_by_its_durable_ids() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -967,7 +967,7 @@ async fn family_joins_a_replaced_child_by_its_durable_ids() {
 
 #[tokio::test]
 async fn family_resolves_a_moved_parent_by_the_session_file_alias() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -997,7 +997,7 @@ async fn family_resolves_a_moved_parent_by_the_session_file_alias() {
 /// caller's own row into `current` and keeps the family in `agents`.
 #[tokio::test]
 async fn list_agents_returns_current_and_family_without_self() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -1043,7 +1043,7 @@ async fn list_agents_returns_current_and_family_without_self() {
 /// window with its clamped bounds.
 #[tokio::test]
 async fn recent_messages_resolves_by_name_and_reports_the_envelope() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -1100,7 +1100,7 @@ async fn recent_messages_preserves_custom_transcript_timestamps() {
         .iter()
         .map(|row| row["message"].clone())
         .collect();
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({
         "sessions": [
@@ -1141,7 +1141,7 @@ async fn recent_messages_preserves_custom_transcript_timestamps() {
 
 #[tokio::test]
 async fn recent_messages_reads_a_degraded_live_sibling_but_not_a_foreign_stub() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(
         socket.clone(),
@@ -1235,7 +1235,7 @@ fn summaries_carry_the_supervisor_row_facts() {
 /// nuclear family to the correct worker transcript (the pre-PR registry contract).
 #[tokio::test]
 async fn observe_recent_suffixes_read_the_selected_family_transcript() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({
         "sessions": [
@@ -1260,7 +1260,7 @@ async fn observe_recent_suffixes_read_the_selected_family_transcript() {
 /// never authorizes whichever transcript happened to arrive first in the roster.
 #[tokio::test]
 async fn observe_recent_rejects_duplicate_family_names() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({ "sessions": [
         { "activeSessionId": "aaa111", "sessionId": "sess-a", "sessionName": "reviewer" },
@@ -1281,7 +1281,7 @@ async fn observe_recent_rejects_duplicate_family_names() {
 /// matching the registry's direct lookup before its suffix/name search.
 #[tokio::test]
 async fn observe_recent_exact_active_id_outranks_a_name_collision() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({
         "sessions": [
@@ -1307,7 +1307,7 @@ async fn observe_recent_exact_active_id_outranks_a_name_collision() {
 /// worker with a matching suffix never becomes readable.
 #[tokio::test]
 async fn observe_recent_suffix_does_not_read_a_foreign_transcript() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     spawn_fake_supervisor(socket.clone(), json!({
         "sessions": [

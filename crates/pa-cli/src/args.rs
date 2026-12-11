@@ -3,10 +3,23 @@
 //! next token and diagnostics carry their own formatting, none of which a
 //! stock derive-based parser can express.
 
-use pa_types::ai::ModelThinkingLevel;
+use pa_types::ai::{ModelThinkingLevel, SubagentEffort};
 
 /// Supported reasoning-effort levels.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Supported subagent-effort levels (`--subagent-effort`).
+pub const SUBAGENT_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
+pub fn parse_subagent_effort(value: &str) -> Option<SubagentEffort> {
+    match value {
+        "off" => Some(SubagentEffort::Off),
+        "low" => Some(SubagentEffort::Low),
+        "medium" => Some(SubagentEffort::Medium),
+        "high" => Some(SubagentEffort::High),
+        _ => None,
+    }
+}
 
 pub fn parse_thinking_level(value: &str) -> Option<ModelThinkingLevel> {
     match value {
@@ -153,6 +166,7 @@ pub struct Args {
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
+    pub subagent_effort: Option<SubagentEffort>,
     pub continue_: bool,
     /// `true` when `--resume` was given without a selector.
     pub resume_bare: bool,
@@ -334,6 +348,17 @@ pub fn parse_args(args: &[String]) -> Args {
                     result.diagnostics.push(Diagnostic::error(format!(
                         "Invalid thinking level \"{level}\". Valid values: {}",
                         THINKING_LEVELS.join(", ")
+                    )));
+                }
+            }
+            "--subagent-effort" => {
+                let effort = require_value!(arg);
+                if let Some(effort) = parse_subagent_effort(&effort) {
+                    result.subagent_effort = Some(effort);
+                } else {
+                    result.diagnostics.push(Diagnostic::error(format!(
+                        "Invalid subagent effort \"{effort}\". Valid values: {}",
+                        SUBAGENT_EFFORT_LEVELS.join(", ")
                     )));
                 }
             }
@@ -555,6 +580,32 @@ mod tests {
         assert_eq!(last_error(&parsed), "Unknown option: --bogus-flag");
         let parsed = parse(&["--bogus-flag", "value"]);
         assert_eq!(last_error(&parsed), "Unknown option: --bogus-flag");
+    }
+
+    #[test]
+    fn subagent_effort_flag_parses_every_level() {
+        for (value, expected) in [
+            ("off", SubagentEffort::Off),
+            ("low", SubagentEffort::Low),
+            ("medium", SubagentEffort::Medium),
+            ("high", SubagentEffort::High),
+        ] {
+            let parsed = parse(&["--subagent-effort", value]);
+            assert_eq!(parsed.subagent_effort, Some(expected));
+            assert!(parsed.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn subagent_effort_flag_rejects_unknown_values() {
+        let parsed = parse(&["--subagent-effort", "turbo"]);
+        assert_eq!(parsed.subagent_effort, None);
+        assert_eq!(
+            last_error(&parsed),
+            "Invalid subagent effort \"turbo\". Valid values: off, low, medium, high"
+        );
+        let parsed = parse(&["--subagent-effort"]);
+        assert_eq!(last_error(&parsed), "--subagent-effort requires a value");
     }
 
     #[test]

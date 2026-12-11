@@ -771,58 +771,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 if let Some(id) = response.get("id").and_then(|value| value.as_str()) {
                     self.output.response_id = Some(id.to_string());
                 }
-                if let Some(usage) = response.get("usage") {
-                    let input_details = usage.get("input_tokens_details");
-                    let cached_tokens = input_details
-                        .and_then(|details| details.get("cached_tokens"))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let cache_write_tokens = input_details
-                        .and_then(|details| details.get("cache_write_tokens"))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let input_tokens = usage
-                        .get("input_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    // OpenAI includes cached and cache-written tokens in input_tokens; subtract
-                    // both so each bucket is priced at its own rate (#4451).
-                    self.output.usage = Usage {
-                        input: input_tokens
-                            .saturating_sub(cached_tokens)
-                            .saturating_sub(cache_write_tokens),
-                        output: usage
-                            .get("output_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0),
-                        cache_read: cached_tokens,
-                        cache_write: cache_write_tokens,
-                        total_tokens: usage
-                            .get("total_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0),
-                        cost: UsageCost::default(),
-                    };
-                }
-                calculate_cost(self.model, &mut self.output.usage, None);
-                if let Some(apply) = &self.hooks.apply_service_tier_pricing {
-                    let response_tier = response
-                        .get("service_tier")
-                        .and_then(|value| value.as_str())
-                        .map(std::string::ToString::to_string);
-                    let request_tier = self.hooks.request_service_tier.map(|tier| {
-                        serde_json::to_value(tier)
-                            .unwrap_or_default()
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string()
-                    });
-                    let service_tier = match &self.hooks.resolve_service_tier {
-                        Some(resolve) => resolve(response_tier, request_tier),
-                        None => response_tier.or(request_tier),
-                    };
-                    apply(&mut self.output.usage, service_tier);
-                }
+                self.record_response_usage(&response);
                 let status = response.get("status").and_then(|value| value.as_str());
                 self.output.stop_reason = map_responses_stop_reason(status);
                 let has_tool_call = self
@@ -840,22 +789,15 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 }
             }
             "error" => {
-                let code = event.get("code").and_then(|value| value.as_str());
-                let message = event
-                    .get("message")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("");
-                return Err(ProviderError::StreamFailure(StreamFailureError {
-                    message: format!("Error Code {}: {}", code.unwrap_or_default(), message),
-                    info: StreamFailureInfo {
-                        kind: classify_stream_failure(code, None),
-                        provider_error_type: code.map(std::string::ToString::to_string),
-                        ..StreamFailureInfo::unknown()
-                    },
-                }));
+                return Err(ProviderError::StreamFailure(
+                    responses_error_stream_failure(event),
+                ));
             }
             "response.failed" => {
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
+                // A failed response can still bill tokens; keep its reported usage on the
+                // error message before the stream error discards the turn (#4501).
+                self.record_failed_response_usage(event);
                 let error = response.get("error");
                 let details = response.get("incomplete_details");
                 let provider_error_type = error
@@ -900,6 +842,85 @@ impl<'a> ResponsesStreamProcessor<'a> {
         }
 
         Ok(())
+    }
+
+    /// Record a terminal response's reported usage on the output message: split the token
+    /// buckets (#4451), price them at the model's configured rates, then apply the
+    /// service-tier hook.
+    fn record_response_usage(&mut self, response: &Value) {
+        if let Some(usage) = response.get("usage") {
+            let input_details = usage.get("input_tokens_details");
+            let cached_tokens = input_details
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let cache_write_tokens = input_details
+                .and_then(|details| details.get("cache_write_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let input_tokens = usage
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            // OpenAI includes cached and cache-written tokens in input_tokens; subtract
+            // both so each bucket is priced at its own rate (#4451).
+            self.output.usage = Usage {
+                input: input_tokens
+                    .saturating_sub(cached_tokens)
+                    .saturating_sub(cache_write_tokens),
+                output: usage
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                cache_read: cached_tokens,
+                cache_write: cache_write_tokens,
+                total_tokens: usage
+                    .get("total_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                cost: UsageCost::default(),
+            };
+        }
+        calculate_cost(self.model, &mut self.output.usage, None);
+        if let Some(apply) = &self.hooks.apply_service_tier_pricing {
+            let response_tier = response
+                .get("service_tier")
+                .and_then(|value| value.as_str())
+                .map(std::string::ToString::to_string);
+            let request_tier = self.hooks.request_service_tier.map(|tier| {
+                serde_json::to_value(tier)
+                    .unwrap_or_default()
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            });
+            let service_tier = match &self.hooks.resolve_service_tier {
+                Some(resolve) => resolve(response_tier, request_tier),
+                None => response_tier.or(request_tier),
+            };
+            apply(&mut self.output.usage, service_tier);
+        }
+    }
+
+    /// Retain a `response.failed` event's reported usage on the output message (#4501): the
+    /// stream error still surfaces, but the billed tokens and cost are not dropped with it.
+    /// A failed event without a usage object invents none. Codex's mapper converts the event
+    /// to its own error before the shared processor sees it, so its transport loops call this
+    /// directly.
+    pub(crate) fn record_failed_response_usage(&mut self, event: &Value) {
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("response.failed") {
+            return;
+        }
+        let Some(response) = event.get("response") else {
+            return;
+        };
+        if !response
+            .get("usage")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            return;
+        }
+        self.record_response_usage(response);
     }
 
     /// Terminal stop reason of the message under construction (read through the processor so
@@ -952,6 +973,123 @@ fn map_responses_stop_reason(status: Option<&str>) -> StopReason {
     }
 }
 
+/// Largest compact-JSON form of an unrecognized error event kept in a diagnostic, in bytes.
+const RESPONSES_ERROR_RAW_SNIPPET_BYTES: usize = 512;
+
+struct ResponsesErrorDetails {
+    code: Option<String>,
+    message: Option<String>,
+    error_type: Option<String>,
+    param: Option<String>,
+}
+
+/// Read one error detail from an error event object, accepting string or numeric values and
+/// skipping blank strings and nulls.
+fn responses_error_field(object: Option<&Value>, key: &str) -> Option<String> {
+    let field = object?.get(key)?;
+    match field {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Collect the diagnostic fields of an `error` SSE event. The `openai` API puts `code`,
+/// `message`, and `param` at the top level; gateways often nest them under an `error` object
+/// instead. The
+/// top-level `type` is the SSE event discriminator, so a nested error type wins there and the
+/// bare `error` discriminator is never reported as a provider type.
+fn responses_error_details(event: &Value) -> ResponsesErrorDetails {
+    let nested = event.get("error").filter(|error| error.is_object());
+    ResponsesErrorDetails {
+        code: responses_error_field(Some(event), "code")
+            .or_else(|| responses_error_field(nested, "code")),
+        message: responses_error_field(Some(event), "message")
+            .or_else(|| responses_error_field(nested, "message")),
+        error_type: responses_error_field(nested, "type")
+            .or_else(|| responses_error_field(Some(event), "type"))
+            .filter(|error_type| error_type != "error"),
+        param: responses_error_field(Some(event), "param")
+            .or_else(|| responses_error_field(nested, "param")),
+    }
+}
+
+/// Compact JSON form of the raw error event, bounded to
+/// [`RESPONSES_ERROR_RAW_SNIPPET_BYTES`] so an unrecognized shape still leaves a diagnosable
+/// trace without unbounded payload capture.
+fn responses_error_raw_snippet(event: &Value) -> Option<String> {
+    let compact = serde_json::to_string(event).ok()?;
+    if compact.len() <= RESPONSES_ERROR_RAW_SNIPPET_BYTES {
+        return Some(compact);
+    }
+    let mut end = RESPONSES_ERROR_RAW_SNIPPET_BYTES;
+    while end > 0 && !compact.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}\u{2026}", &compact[..end]))
+}
+
+/// Build the stream failure for an `error` SSE event, preserving valid provider code/message
+/// values and never rendering a blank diagnostic: an event with no recognizable code, message,
+/// or type falls back to a bounded snippet of the raw event.
+fn responses_error_stream_failure(event: &Value) -> StreamFailureError {
+    use std::fmt::Write as _;
+    let details = responses_error_details(event);
+    let raw_snippet = responses_error_raw_snippet(event);
+    let provider_error_type = details.code.clone().or_else(|| details.error_type.clone());
+    let mut message = match (&details.code, &details.message) {
+        (Some(code), Some(text)) => format!("Error Code {code}: {text}"),
+        (Some(code), None) => format!("Error Code {code}"),
+        (None, Some(text)) => format!("Error: {text}"),
+        (None, None) => String::new(),
+    };
+    let mut extras: Vec<String> = Vec::new();
+    if let Some(error_type) = &details.error_type {
+        if message.is_empty() {
+            message = format!("Error type {error_type}");
+        } else {
+            extras.push(format!("type {error_type}"));
+        }
+    }
+    if let Some(param) = &details.param {
+        extras.push(format!("param {param}"));
+    }
+    if message.is_empty() {
+        message = format!(
+            "Error event with no code or message: {}",
+            raw_snippet.as_deref().unwrap_or("{}")
+        );
+    } else if !extras.is_empty() {
+        let _ = write!(message, " ({})", extras.join(", "));
+    }
+    // A numeric code is a gateway echoing an HTTP status: feed it to the status arms so
+    // rate-limit and server failures classify. The code classifies first and a nested error
+    // type is the fallback, so a gateway `type` is not ignored whenever a code is present.
+    let status = details
+        .code
+        .as_deref()
+        .and_then(|code| code.parse::<u16>().ok());
+    let kind = match classify_stream_failure(details.code.as_deref(), status) {
+        StreamFailureKind::Unknown => {
+            classify_stream_failure(details.error_type.as_deref(), status)
+        }
+        kind => kind,
+    };
+    StreamFailureError {
+        message,
+        info: StreamFailureInfo {
+            kind,
+            provider_error_type,
+            raw: if details.code.is_none() && details.message.is_none() {
+                raw_snippet
+            } else {
+                None
+            },
+            ..StreamFailureInfo::unknown()
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,6 +1098,183 @@ mod tests {
         convert_responses_messages, ConvertResponsesMessagesOptions, OPENAI_TOOL_CALL_PROVIDERS,
     };
     use crate::types::{Context, Message};
+
+    fn error_event_stream_failure(event: &Value) -> StreamFailureError {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": true, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut processor = ResponsesStreamProcessor::new(
+            &model,
+            &mut output,
+            &writer,
+            ResponsesStreamHooks::default(),
+        );
+        match processor.handle_event(event) {
+            Err(ProviderError::StreamFailure(failure)) => failure,
+            other => panic!("expected a stream failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn error_event_with_string_code_and_message_keeps_the_diagnostic() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": "server_error",
+            "message": "The server had an error while processing your request."
+        }));
+        assert_eq!(
+            failure.message,
+            "Error Code server_error: The server had an error while processing your request."
+        );
+        assert_eq!(
+            failure.info.provider_error_type.as_deref(),
+            Some("server_error")
+        );
+        assert_eq!(failure.info.kind, StreamFailureKind::ServerError);
+        assert_eq!(failure.info.raw, None);
+    }
+
+    #[test]
+    fn error_event_with_nested_error_fields_preserves_code_and_message() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "error": {"code": 429, "message": "Rate limit exceeded", "type": "rate_limit_error"}
+        }));
+        assert_eq!(
+            failure.message,
+            "Error Code 429: Rate limit exceeded (type rate_limit_error)"
+        );
+        assert_eq!(failure.info.provider_error_type.as_deref(), Some("429"));
+        assert_eq!(failure.info.raw, None);
+    }
+
+    #[test]
+    fn error_event_with_a_numeric_code_is_not_blank() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": 429,
+            "message": "Too many requests"
+        }));
+        assert_eq!(failure.message, "Error Code 429: Too many requests");
+        assert_eq!(failure.info.provider_error_type.as_deref(), Some("429"));
+    }
+
+    #[test]
+    fn error_event_with_only_a_nested_type_reports_it() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "error": {"type": "insufficient_quota"}
+        }));
+        assert_eq!(failure.message, "Error type insufficient_quota");
+        assert_eq!(
+            failure.info.provider_error_type.as_deref(),
+            Some("insufficient_quota")
+        );
+    }
+
+    #[test]
+    fn error_event_with_param_appends_it() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": "invalid_request_error",
+            "message": "Invalid value for messages",
+            "param": "messages"
+        }));
+        assert_eq!(
+            failure.message,
+            "Error Code invalid_request_error: Invalid value for messages (param messages)"
+        );
+    }
+
+    #[test]
+    fn error_event_with_no_code_or_message_falls_back_to_the_raw_event() {
+        let failure = error_event_stream_failure(&json!({"type": "error"}));
+        assert_eq!(
+            failure.message,
+            "Error event with no code or message: {\"type\":\"error\"}"
+        );
+        assert_eq!(failure.info.raw.as_deref(), Some("{\"type\":\"error\"}"));
+        assert_eq!(failure.info.provider_error_type, None);
+    }
+
+    #[test]
+    fn error_event_with_blank_and_nested_empty_fields_falls_back_to_the_raw_event() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": null,
+            "message": null,
+            "error": {}
+        }));
+        assert!(
+            failure
+                .message
+                .starts_with("Error event with no code or message: "),
+            "the diagnostic is never blank: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("\"error\":{}"),
+            "{}",
+            failure.message
+        );
+        assert!(failure.info.raw.is_some());
+    }
+
+    #[test]
+    fn error_event_with_a_numeric_code_classifies_via_the_status_arm() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": 429,
+            "message": "Too many requests"
+        }));
+        assert_eq!(failure.info.kind, StreamFailureKind::RateLimit);
+        assert_eq!(failure.info.provider_error_type.as_deref(), Some("429"));
+
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": 500,
+            "message": "Internal server error"
+        }));
+        assert_eq!(failure.info.kind, StreamFailureKind::ServerError);
+    }
+
+    #[test]
+    fn error_event_classifies_from_a_nested_type_when_the_code_does_not() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "error": {"code": "upstream_error", "message": "slow down", "type": "rate_limit_error"}
+        }));
+        assert_eq!(
+            failure.message,
+            "Error Code upstream_error: slow down (type rate_limit_error)"
+        );
+        assert_eq!(failure.info.kind, StreamFailureKind::RateLimit);
+    }
+
+    #[test]
+    fn error_event_raw_fallback_is_bounded_to_512_bytes() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "detail": "x".repeat(4096)
+        }));
+        let snippet = failure
+            .info
+            .raw
+            .as_deref()
+            .expect("the raw fallback is retained");
+        assert!(
+            snippet.len() <= RESPONSES_ERROR_RAW_SNIPPET_BYTES + '\u{2026}'.len_utf8(),
+            "the snippet stays bounded: {} bytes",
+            snippet.len()
+        );
+        assert!(snippet.ends_with('\u{2026}'), "{snippet}");
+    }
 
     #[test]
     fn completed_reasoning_is_preserved_for_replay() {
@@ -1188,5 +1503,97 @@ mod tests {
         assert!((output.usage.cost.cache_read.as_f64() - 0.000_4).abs() < 1e-12);
         assert!((output.usage.cost.cache_write.as_f64() - 0.017_5).abs() < 1e-12);
         assert!((output.usage.cost.total.as_f64() - 0.019_9).abs() < 1e-12);
+    }
+
+    /// Discussion #4501: a `response.failed` event can still carry billed usage; the stream
+    /// error surfaces unchanged while the message keeps the reported buckets and their
+    /// configured-rate cost.
+    #[test]
+    fn failed_response_retains_reported_usage_on_stream_error() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            let result = processor.handle_event(&json!({
+                "type": "response.failed",
+                "sequence_number": 1,
+                "response": {
+                    "id": "resp_fixture",
+                    "status": "failed",
+                    "error": {"code": "server_error", "message": "fixture failure"},
+                    "usage": {
+                        "input_tokens": 1000,
+                        "input_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 100},
+                        "output_tokens": 50,
+                        "output_tokens_details": {"reasoning_tokens": 0},
+                        "total_tokens": 1050
+                    }
+                }
+            }));
+            let Err(ProviderError::StreamFailure(failure)) = result else {
+                panic!("expected a stream failure");
+            };
+            assert_eq!(failure.message, "server_error: fixture failure");
+        }
+        // 700 ordinary input, 200 cache reads, 100 cache writes, 50 output (#4451 split).
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.cache_read,
+                output.usage.cache_write,
+                output.usage.output
+            ),
+            (700, 200, 100, 50)
+        );
+        assert_eq!(output.usage.total_tokens, 1050);
+        // $2/M input + $10/M output + $0.10/M reads + $2.50/M writes = $0.00217.
+        assert!((output.usage.cost.total.as_f64() - 0.00217).abs() < 1e-12);
+    }
+
+    /// Discussion #4501: a failed event without a usage object invents none.
+    #[test]
+    fn failed_response_without_usage_invents_nothing() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": false, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5}
+        }))
+        .unwrap();
+        for response in [
+            json!({"id": "resp_a", "status": "failed",
+                   "error": {"code": "server_error", "message": "fixture failure"}}),
+            json!({"id": "resp_b", "status": "failed", "usage": null,
+                   "error": {"code": "server_error", "message": "fixture failure"}}),
+        ] {
+            let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+            let (writer, _stream) = create_assistant_message_event_stream();
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            let result = processor.handle_event(&json!({
+                "type": "response.failed", "response": response
+            }));
+            assert!(
+                matches!(result, Err(ProviderError::StreamFailure(_))),
+                "the stream error still surfaces"
+            );
+            assert_eq!(output.usage, Usage::default(), "no usage must be invented");
+        }
     }
 }

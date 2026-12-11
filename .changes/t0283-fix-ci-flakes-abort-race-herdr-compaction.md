@@ -1,1 +1,0 @@
-- Closed a turn-admission abort race in `AgentSessionEngine::run_turn_once` where aborts arriving before `AgentStart` could be dropped during long provider holds, and fixed deterministic test isolation in `herdr` sequence tests and mid-run compaction failure tests.

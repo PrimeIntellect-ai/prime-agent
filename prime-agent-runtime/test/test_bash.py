@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
@@ -617,24 +617,46 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(fd, closed)
 
     def test_windows_process_start_id(self):
-        completed = mock.Mock(stdout="638000000000000000\n")
-        with mock.patch.dict(os.environ, {"SystemRoot": r"C:\WinTest"}):
-            with mock.patch.object(bash_module.os, "name", "nt"):
-                with mock.patch.object(
-                    bash_module.subprocess, "run", return_value=completed
-                ) as run:
-                    self.assertEqual(bash_module._process_start_id(1234), "win:638000000000000000")
-        argv = run.call_args.args[0]
-        self.assertEqual(
-            argv[0],
-            os.path.join(r"C:\WinTest", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        )
-        self.assertEqual(run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1")
-        self.assertIn("GetProcessById(1234)", argv[-1])
-        garbage = mock.Mock(stdout="not a number\n")
+        # Raw Win32 FILETIME ticks, exactly what the Rust reaper compares
+        # (pa-types platform/process.rs reads the same GetProcessTimes value):
+        # no PowerShell probe and no .NET DateTime.Ticks epoch shift may touch
+        # the number, or identity reaping never matches on Windows.
         with mock.patch.object(bash_module.os, "name", "nt"):
-            with mock.patch.object(bash_module.subprocess, "run", return_value=garbage):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=133_924_617_481_931_314
+            ) as ticks:
+                self.assertEqual(
+                    bash_module._process_start_id(1234), "win:133924617481931314"
+                )
+        ticks.assert_called_once_with(1234)
+        with mock.patch.object(bash_module.os, "name", "nt"):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=None
+            ):
                 self.assertIsNone(bash_module._process_start_id(1234))
+
+    def test_windows_start_id_epoch_agrees_with_the_rust_filetime_reaper(self):
+        # The Rust host counts creation time in FILETIME ticks (100ns units
+        # since 1601-01-01); the retired PowerShell probe counted .NET
+        # DateTime.Ticks (100ns units since 0001-01-01). The two epochs are
+        # exactly the offset below apart, so a journaled .NET string could
+        # never equal a live FILETIME comparison - this pins the tick unit
+        # and the epoch distance the two sides must agree on.
+        epoch_gap = datetime(1601, 1, 1, tzinfo=timezone.utc) - datetime(
+            1, 1, 1, tzinfo=timezone.utc
+        )
+        self.assertEqual(
+            epoch_gap.days * 86_400 * 10_000_000, 504_911_232_000_000_000
+        )
+        # The same instant reads identically in both calendars once the
+        # offset is applied, pinning the 100ns tick unit the journal must use.
+        ticks = 133_924_617_481_931_314
+        micros = ticks // 10
+        instant = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+        dotnet_micros = (instant - datetime(1, 1, 1, tzinfo=timezone.utc)) // timedelta(
+            microseconds=1
+        )
+        self.assertEqual(dotnet_micros, micros + 504_911_232_000_000_000 // 10)
 
     async def test_cancelled_direct_await_kills_group(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1521,6 +1543,83 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         # final result once the command finishes inside the window.
         result = await returned.handle
         self.assertEqual(result.exit_code, 0)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_liveness_delegates_to_the_live_handle(self):
+        # T-0328: a degraded await's snapshot used to freeze `running` at
+        # True and `exit_code` at None forever, so a polling loop spun past
+        # the command's own death. Both now read through the live handle.
+        self._wire_notices()
+        handle = bash("sleep 0.6; printf live")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertTrue(snapshot.running)
+        self.assertIsNone(snapshot.exit_code)
+        # The polling loop the Terminal-Bench run spun forever: it must
+        # terminate once the group is reaped.
+        while snapshot.running:
+            await asyncio.sleep(0.05)
+        self.assertEqual(snapshot.exit_code, 0)
+        # The live readers populate from the finished command while the
+        # frozen `output` field keeps the snapshot-time text (empty here:
+        # the command printed only after the degrade).
+        self.assertIs(type(snapshot.output), str)
+        self.assertEqual(snapshot.output, "")
+        self.assertIn("live", snapshot.handle.output())
+        self.assertIn("live", snapshot.tail(1))
+        # Awaiting the snapshot awaits the handle: the finished result.
+        result = await snapshot
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("live", result.output)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_output_is_plain_str_and_dill_serializable(self):
+        import dill
+
+        self._wire_notices()
+        handle = bash("printf snapshot-text; sleep 0.6")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertIs(type(snapshot.output), str)
+        text = snapshot.output
+        self.assertEqual(dill.loads(dill.dumps(text)), text)
+        await handle
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_kill_delegates_to_the_live_handle(self):
+        self._wire_notices()
+        handle = bash("sleep 5")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        snapshot.kill(grace=0.1)
+        await asyncio.wait_for(handle._wait_reaped(), timeout=5)
+        self.assertFalse(snapshot.running)
+
+    async def test_snapshot_without_a_handle_falls_back_to_its_stored_liveness(self):
+        # Unit-test construction without a handle: the snapshot-time value
+        # answers, and the delegated readers stay inert instead of raising.
+        frozen = bash_module.BashSnapshot(
+            output="partial",
+            duration=1.5,
+            result_time=datetime.now(timezone.utc),
+        )
+        self.assertTrue(frozen.running)
+        self.assertIsNone(frozen.exit_code)
+        self.assertIsNone(frozen.poll())
+        self.assertIs(type(frozen.output), str)
+        self.assertEqual(frozen.output, "partial")
+        self.assertEqual(frozen.tail(1), "partial")
+        self.assertIn("pid=None", repr(frozen))
+        self.assertIn("pid unknown", frozen.directive())
+        with self.assertRaises(RuntimeError):
+            frozen.__await__()
+        finished = bash_module.BashSnapshot(
+            output="partial",
+            duration=1.5,
+            result_time=datetime.now(timezone.utc),
+            _running=False,
+        )
+        self.assertFalse(finished.running)
 
     async def test_bounded_await_returns_the_result_within_the_window(self):
         self._wire_notices()

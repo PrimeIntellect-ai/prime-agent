@@ -211,8 +211,11 @@ async fn run_scoped_view(
         cwd: PathBuf::from("/tmp"),
         session_dir: Some(session_dir.to_path_buf()),
         theme: "prime".to_string(),
+        theme_context: pa_tui::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: Some(scope),
         query: None,
         expanded_ancestors: Vec::new(),
@@ -273,6 +276,7 @@ async fn scope_exit_keeps_the_subagents_item(exit_key: &'static str) {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .expect("append spawn edge");
 

@@ -179,6 +179,8 @@ pub struct AgentSessionEngine {
         std::sync::Mutex<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// The worker-owned session file (conversation-log path), set at create.
     session_file: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Tree-scoped ephemeral swarm board path for `--no-session` trees.
+    pub(crate) board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// The authoritative model selection: the process fallback, re-bound when
     /// a create carries explicit wire flags.
     selection: std::sync::RwLock<EngineModelSelection>,
@@ -197,6 +199,10 @@ pub struct AgentSessionEngine {
     /// The resolved effective thinking level, computed once at create so
     /// summary/state polls during a live turn stay side-effect-free.
     effective_thinking: std::sync::RwLock<Option<pa_types::ai::ModelThinkingLevel>>,
+    /// The session's resolved delegation effort (the create flag or the
+    /// settings default): the prompt layer's input and the spawn
+    /// step-down seed. `None` is a session without the knob.
+    subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
     pub(crate) service_tier: std::sync::RwLock<Option<pa_types::ai::ServiceTier>>,
     /// The `transport` setting, read by the built session's stream on every
     /// request that did not pin a transport: seeded from settings at build,
@@ -252,8 +258,8 @@ pub struct AgentSessionEngine {
     link: Arc<crate::supervisor_link::SupervisorLink>,
     /// Supervisor-backed RLM children; `None` for standalone workers.
     pub(crate) children: Option<Arc<SupervisorChildSessions>>,
-    /// The in-flight refinement children, keyed by the child's active
-    /// session id for the settle's terminal hook.
+    /// The in-flight refinement children, keyed by the child's stable
+    /// `rlm_child_id` for the settle's terminal hook.
     pub(crate) refine_flights: std::sync::Mutex<
         std::collections::HashMap<String, crate::refine_children::RefineChildFlight>,
     >,

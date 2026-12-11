@@ -151,12 +151,14 @@ impl AgentSessionEngine {
             queue_modes,
             registered_jobs_probe: std::sync::Mutex::new(None),
             session_file,
+            board_path: std::sync::Mutex::new(None),
             selection: std::sync::RwLock::new(selection.clone()),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
             startup_is_continuing: std::sync::atomic::AtomicBool::new(false),
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
+            subagent_effort: std::sync::RwLock::new(None),
             service_tier: std::sync::RwLock::new(None),
             transport: std::sync::Arc::new(std::sync::RwLock::new(
                 pa_core::settings::TransportSetting::Auto,
@@ -899,6 +901,22 @@ impl AgentSessionEngine {
         self.selection.read().expect("model selection lock").clone()
     }
 
+    fn board_post_hook(&self) -> Option<pa_core::session_engine::swarm_board::BoardPostHook> {
+        let config = self.config.supervisor_link.as_ref()?;
+        let controller = Arc::new(LinkAgentMessageController::new(
+            Arc::clone(&self.link),
+            config.active_session_id.clone(),
+            config.worker_token.clone(),
+            Arc::clone(&self.own_summary),
+            self.children.clone(),
+        ));
+        Some(crate::board_mentions::worker_board_post_hook(
+            controller,
+            Arc::clone(&self.own_summary),
+            config.active_session_id.clone(),
+        ))
+    }
+
     /// Kernel host-request handlers for messaging and observation,
     /// routed through the supervisor link. `None` outside a daemon worker.
     fn extra_host_handlers(&self) -> Option<HostRequestHandlers> {
@@ -1094,6 +1112,14 @@ impl AgentSessionEngine {
                 ..Default::default()
             });
         }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            session_manager.set_ephemeral_board_path(board_path);
+        }
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
         }
@@ -1165,6 +1191,7 @@ impl AgentSessionEngine {
             .lock()
             .expect("factory contract lock")
             .clone();
+        let subagent_effort = *self.subagent_effort.read().expect("subagent effort lock");
         pa_core::session_engine::engine::create_session(SessionEngineConfig {
             cell_wake: Some(std::sync::Arc::clone(&self.cell_wake)),
             on_background_cell: {
@@ -1194,6 +1221,7 @@ impl AgentSessionEngine {
             mcp_manager: Some(std::sync::Arc::clone(&self.mcp)),
             model: Some(agent_model),
             thinking_level: Some(map_thinking_level(self.effective_thinking())),
+            subagent_effort,
             stream_fn: Some(stream_fn),
             // Model tools: `python_repl` only; the engine adds the kernel-backed `python_repl` tool itself.
             tools: vec![],
@@ -1211,6 +1239,7 @@ impl AgentSessionEngine {
             inbox: Some(inbox),
             usage_store,
             progress_note_emit,
+            board_post_hook: self.board_post_hook(),
             rlm_depth: Some(self.rlm_depth.load(std::sync::atomic::Ordering::Relaxed)),
             factory_child: self
                 .factory_child

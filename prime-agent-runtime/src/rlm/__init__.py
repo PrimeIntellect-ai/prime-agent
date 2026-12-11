@@ -115,6 +115,11 @@ class RLMChildResult:
     lane, host-bounded); `answer_preview` is the compact roster preview.
     `factory_task_busy` reports factory-only background work separately from
     turn settlement: `None` means the activity was not observed.
+
+    The telemetry fields (`tool_uses`, `duration_ms`, `input_tokens`,
+    `output_tokens`, `cost_usd`, `board_posts`) are per-child usage and
+    contribution signals for credit assignment and idle-worker pruning;
+    each is `None` until the host observed it.
     """
 
     rlm_child_id: str
@@ -126,7 +131,11 @@ class RLMChildResult:
     answer_text: str | None = None
     error: str | None = None
     duration_ms: int | None = None
-    tool_use_count: int | None = None
+    tool_uses: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cost_usd: float | None = None
+    board_posts: int | None = None
     replied_since_task: bool | None = None
     factory_task_busy: bool | None = None
 
@@ -273,6 +282,7 @@ async def spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    subagent_effort: str | None = None,
     cwd: str | None = None,
     kind: str | None = None,
 ) -> RLMSpawnHandle:
@@ -282,12 +292,23 @@ async def spawn(
     ``model`` selects a child with an exact ``provider/model`` selector.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
+    ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
+    effort; when omitted the child inherits the parent's effort stepped down one rung
+    (high -> medium -> low -> off).
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
     """
-    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+    return await _spawn(
+        prompt,
+        name=name,
+        model=model,
+        thinking=thinking,
+        subagent_effort=subagent_effort,
+        cwd=cwd,
+        kind=kind,
+    )
 
 
 async def _spawn(
@@ -296,6 +317,7 @@ async def _spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    subagent_effort: str | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
@@ -312,6 +334,8 @@ async def _spawn(
         kwargs["model"] = model
     if thinking is not None:
         kwargs["thinking"] = thinking
+    if subagent_effort is not None:
+        kwargs["subagentEffort"] = subagent_effort
     if cwd is not None:
         kwargs["cwd"] = cwd
     if factory is not None:
@@ -332,6 +356,7 @@ _SPAWN_MANY_KWARGS = frozenset(
         "name",
         "model",
         "thinking",
+        "subagent_effort",
         "cwd",
         "kind",
     }
@@ -346,7 +371,7 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
     child's model, and anything needing the daemon surface from
     ``spawn`` itself.
     """
-    for kwarg in ("model", "thinking", "cwd", "kind"):
+    for kwarg in ("model", "thinking", "subagent_effort", "cwd", "kind"):
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")
@@ -621,6 +646,14 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
             raise RuntimeError(f"rlm.collect entry has invalid {field}")
         return value
 
+    def _optional_float(field: str) -> float | None:
+        value = payload.get(field)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError(f"rlm.collect entry has invalid {field}")
+        return float(value)
+
     session_dir = _optional_str("session_dir")
     replied = payload.get("replied_since_task")
     if replied is not None and not isinstance(replied, bool):
@@ -628,6 +661,11 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
     factory_task_busy = payload.get("factory_task_busy")
     if factory_task_busy is not None and not isinstance(factory_task_busy, bool):
         raise RuntimeError("rlm.collect entry has invalid factory_task_busy")
+    # `tool_uses` renamed the collect envelope's older `tool_use_count`
+    # key: a payload from an older host still parses through it.
+    tool_uses = _optional_int("tool_uses")
+    if tool_uses is None and "tool_uses" not in payload:
+        tool_uses = _optional_int("tool_use_count")
     return RLMChildResult(
         rlm_child_id=child_id,
         session_name=_optional_str("session_name"),
@@ -638,7 +676,11 @@ def _child_result_from_payload(payload: Any) -> RLMChildResult:
         answer_text=_optional_str("answer_text"),
         error=_optional_str("error"),
         duration_ms=_optional_int("duration_ms"),
-        tool_use_count=_optional_int("tool_use_count"),
+        tool_uses=tool_uses,
+        input_tokens=_optional_int("input_tokens"),
+        output_tokens=_optional_int("output_tokens"),
+        cost_usd=_optional_float("cost_usd"),
+        board_posts=_optional_int("board_posts"),
         replied_since_task=replied,
         factory_task_busy=factory_task_busy,
     )

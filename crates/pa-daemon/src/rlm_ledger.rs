@@ -105,6 +105,12 @@ pub struct RlmLedgerEdge {
     /// The Decision API child (`rlm.spawn kind="decision"`): the seeded
     /// roster row and the wakes replay it from the edge.
     pub decision_child: bool,
+    /// The session's explicit delegation effort at spawn time: the wakes
+    /// replay it into the revived child's create config, so a passivated
+    /// child keeps its prompt layer instead of falling back to the
+    /// settings default (records written before the field existed read
+    /// `None`).
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The one-shot refinement child: only the usage fold reads its edge;
     /// every edge listing skips it, so it never reseeds, revives, or lists.
     pub refine_child: bool,
@@ -192,6 +198,7 @@ pub struct RlmSpawnInput {
     pub factory: Option<RlmFactoryTag>,
     pub decision_child: bool,
     pub refine_child: bool,
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
 }
 
 /// The per-sessions-dir spawn ledger. Reads are guarded by a file stat snapshot; a missing ledger
@@ -257,6 +264,7 @@ fn fold_records(records: Vec<LedgerRecord>, keep: impl Fn(&str) -> bool) -> Repl
                 factory,
                 decision_child,
                 refine_child,
+                subagent_effort,
             } if keep(&child_id) => {
                 let key = edge_key(&child_id, &child);
                 let edge = RlmLedgerEdge {
@@ -270,6 +278,7 @@ fn fold_records(records: Vec<LedgerRecord>, keep: impl Fn(&str) -> bool) -> Repl
                     factory,
                     decision_child,
                     refine_child,
+                    subagent_effort,
                 };
                 if let Some(at) = state.index.get(&key).copied() {
                     state.edges[at] = edge;
@@ -414,6 +423,9 @@ impl RlmSpawnLedger {
         }
         if input.refine_child {
             record["refineChild"] = json!(true);
+        }
+        if let Some(effort) = &input.subagent_effort {
+            record["subagentEffort"] = json!(effort.wire_name());
         }
         self.append_record(&record)
     }

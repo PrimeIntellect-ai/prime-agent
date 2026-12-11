@@ -58,6 +58,8 @@ pub struct NewSessionOptions {
 pub struct SessionManager {
     session_id: String,
     session_file: Option<PathBuf>,
+    /// Explicit tree-scoped ephemeral board path for `--no-session` trees.
+    ephemeral_board_path: Option<PathBuf>,
     session_dir: PathBuf,
     cwd: PathBuf,
     persist: bool,

@@ -182,10 +182,14 @@ impl HeadlessAutonomous {
         let Some(message) = engine.latest_settled_assistant().await else {
             return Ok(true);
         };
+        if boundary.retry_cancel().is_cancelled() {
+            return Ok(false);
+        }
         if let Some(text) = self.follow_up_text(&message).await {
-            boundary
+            let continued = boundary
                 .admit_continuation(engine, model, api_key, &text)
                 .await?;
+            return Ok(continued);
         }
         Ok(true)
     }
@@ -202,10 +206,16 @@ impl HeadlessAutonomous {
         api_key: Option<String>,
     ) -> Result<bool, String> {
         let mut ran = false;
-        while let Some(text) = self.held.lock().await.take() {
-            boundary
+        while !boundary.retry_cancel().is_cancelled() {
+            let Some(text) = self.held.lock().await.take() else {
+                break;
+            };
+            if !boundary
                 .admit_continuation(engine, model, api_key.clone(), &text)
-                .await?;
+                .await?
+            {
+                break;
+            }
             ran = true;
         }
         Ok(ran)

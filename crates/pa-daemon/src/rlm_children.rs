@@ -96,6 +96,9 @@ pub struct ParentIdentity {
     pub session_id: Option<String>,
     pub session_file: Option<String>,
     pub thinking: Option<String>,
+    /// The parent session's resolved delegation effort; spawned children
+    /// inherit it stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Verification seam: create children with a scripted engine file.
     pub child_script: Option<String>,
     /// This session is a refinement child: it spawns no children (they
@@ -183,6 +186,12 @@ struct ChildRecord {
     /// The child's tool-call count as last observed live; `None` until a
     /// read saw one (the wire omits a zero count, TS parity).
     tool_use_count: Option<u64>,
+    /// The child's own token usage as last observed live (the session
+    /// summary's usage fold); `None` until a read saw one (the summary
+    /// omits the object before any billable work).
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_usd: Option<f64>,
     /// Freshness of the last live summary, shared by roster and direct reads.
     live_observation: Option<ChildObservation>,
     /// Direct reads establish process generations in capture order.
@@ -374,8 +383,8 @@ pub(crate) enum RefineChildOutcome {
     Failed(Option<String>),
 }
 
-/// The parent engine's refinement-child terminal hook: the child's active
-/// session id and how its run ended.
+/// The parent engine's refinement-child terminal hook: the child's stable
+/// `rlm_child_id` and how its run ended.
 pub(crate) type RefineTerminalHook = std::sync::Arc<dyn Fn(&str, RefineChildOutcome) + Send + Sync>;
 
 /// The parent worker's turn state as the detached child prompt tasks read it.
@@ -401,6 +410,8 @@ struct SupervisorChildSessionsInner {
     // Std mutex: the identity lock is only a data swap, never held across
     // an await, so sync engine paths can set it without a runtime `block_on`.
     identity: std::sync::Mutex<ParentIdentity>,
+    /// Shared ephemeral swarm board path inherited by children of `--no-session` trees.
+    board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
     /// Monotonic worker-registration epoch: incremented whenever the parent
     /// worker (re-)registers with the supervisor so a restarted supervisor's
@@ -647,6 +658,7 @@ impl SupervisorChildSessions {
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
+                board_path: std::sync::Mutex::new(None),
                 children,
                 outcome_epoch,
                 outcome_queue,
@@ -830,6 +842,16 @@ impl SupervisorChildSessions {
         *self.inner.identity.lock().expect("identity lock") = identity;
     }
 
+    /// Set the tree-scoped ephemeral swarm board path inherited by spawned
+    /// descendants of a `--no-session` session.
+    pub fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        *self
+            .inner
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
     /// Replace the parent session's live name (the worker's summary — the
     /// `sessionName` of the spawn kickoff's `from` endpoint); `None` when
     /// the summary carries none.
@@ -969,12 +991,29 @@ impl SupervisorChildSessions {
     /// Record that this child replied since its task was admitted; the
     /// settle watcher reads the flag before a no-reply notice.
     pub async fn mark_replied(&self, child_active_session_id: &str) {
+        self.mark_replied_with_session(child_active_session_id, None)
+            .await;
+    }
+
+    /// Record a child reply matched by `activeSessionId` or durable `sessionId`.
+    /// Only updates `replied_since_task`: `observe_live_state` remains the sole
+    /// writer of `record.active_session_id`.
+    pub async fn mark_replied_with_session(
+        &self,
+        child_active_session_id: &str,
+        child_session_id: Option<&str>,
+    ) {
+        let durable_id = child_session_id.filter(|id| !id.is_empty());
         let matched = {
             let children = self.inner.children.lock().await;
             let mut found = None;
             for record in children.iter() {
                 let mut guard = record.lock().await;
-                if guard.active_session_id == child_active_session_id {
+                let matches_active = !child_active_session_id.is_empty()
+                    && guard.active_session_id == child_active_session_id;
+                let matches_durable =
+                    durable_id.is_some_and(|sid| guard.session_id.as_deref() == Some(sid));
+                if matches_active || matches_durable {
                     guard.replied_since_task = true;
                     found = Some(Arc::clone(record));
                     break;
@@ -1094,6 +1133,9 @@ impl SupervisorChildSessions {
                 replied_since_task: false,
                 progress_note: None,
                 tool_use_count: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
                 live_observation: None,
                 direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
@@ -1175,7 +1217,11 @@ impl SupervisorChildSessions {
         }
     }
 
-    fn collect_result(record: &ChildRecord) -> RlmChildResult {
+    /// The collect envelope of one live record. `board_posts` is the
+    /// child's contribution count on the tree's swarm board, read once
+    /// per collect call by the caller (the inner registry's
+    /// `board_contributions`).
+    fn collect_result(record: &ChildRecord, board_posts: Option<u64>) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: record.rlm_child_id.clone(),
             session_name: Some(record.session_name.clone()),
@@ -1199,7 +1245,11 @@ impl SupervisorChildSessions {
                     .unwrap_or_else(now_ms)
                     .saturating_sub(record.started_at_ms),
             ),
-            tool_use_count: record.tool_use_count,
+            tool_uses: record.tool_use_count,
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
+            cost_usd: record.cost_usd,
+            board_posts,
             replied_since_task: Some(record.replied_since_task),
         }
     }
@@ -1218,9 +1268,41 @@ impl SupervisorChildSessions {
             answer_text: None,
             error: Some(deleted.error.clone()),
             duration_ms: Some(now_ms().saturating_sub(deleted.started_at_ms)),
-            tool_use_count: None,
+            tool_uses: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            board_posts: None,
             replied_since_task: None,
         }
+    }
+}
+
+/// Update `record.active_session_id` when a live worker summary (returned via
+/// `get_state` or the session roster after a worker replacement) reports a new
+/// active session ID for the same durable session.
+fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) {
+    let Some(live_id) = summary
+        .get("activeSessionId")
+        .or_else(|| summary.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if let (Some(expected_session_id), Some(observed_session_id)) = (
+        record.session_id.as_deref(),
+        summary
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()),
+    ) {
+        if expected_session_id != observed_session_id {
+            return;
+        }
+    }
+    if record.active_session_id != live_id {
+        record.active_session_id = live_id.to_string();
     }
 }
 
@@ -1312,6 +1394,43 @@ impl SupervisorChildSessionsInner {
         )
     }
 
+    /// The tree's swarm-board contribution counts for one `rlm.collect`:
+    /// the board file read once off-thread, each authoring session's
+    /// posts-plus-votes total keyed by durable session id, so the
+    /// per-child lookup stays O(1). `None` when the parent session file
+    /// resolves no board (no durable file, or the tree never wrote one).
+    pub(super) async fn board_contributions(
+        &self,
+    ) -> Option<std::collections::HashMap<String, u64>> {
+        let explicit_board = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let session_file = self
+            .identity
+            .lock()
+            .expect("identity lock")
+            .session_file
+            .clone();
+        if explicit_board.is_none() && session_file.is_none() {
+            return None;
+        }
+        tokio::task::spawn_blocking(move || {
+            let board = explicit_board.or_else(|| {
+                session_file.as_deref().and_then(|file| {
+                    pa_core::session_engine::swarm_board::swarm_board_path(Some(
+                        std::path::Path::new(file),
+                    ))
+                })
+            })?;
+            pa_core::session_engine::swarm_board::board_contribution_counts(&board)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Merge both read paths by the worker's captured counter, not response
     /// arrival. Request order breaks ties within one process generation.
     pub(super) async fn observe_live_state(
@@ -1364,13 +1483,30 @@ impl SupervisorChildSessionsInner {
             if observation.worker_instance_id != previous.worker_instance_id {
                 record.progress_note = None;
                 record.tool_use_count = None;
+                record.input_tokens = None;
+                record.output_tokens = None;
+                record.cost_usd = None;
             }
         }
+        reconcile_child_active_session_id(&mut record, summary);
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());
         }
         // An omitted count is zero, including after a session replacement.
         record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
+        // The summary's own-usage fold (`inputTokens`/`outputTokens`/`cost`)
+        // is the per-child token telemetry the collect envelope serves; an
+        // omitted object means no billable work was observed yet.
+        let usage = summary.get("usage").filter(|usage| !usage.is_null());
+        record.input_tokens = usage
+            .and_then(|usage| usage.get("inputTokens"))
+            .and_then(Value::as_u64);
+        record.output_tokens = usage
+            .and_then(|usage| usage.get("outputTokens"))
+            .and_then(Value::as_u64);
+        record.cost_usd = usage
+            .and_then(|usage| usage.get("cost"))
+            .and_then(Value::as_f64);
         record.live_observation = Some(observation);
     }
 
@@ -1480,3 +1616,6 @@ mod watch_tests;
 /// so the reservation's lifecycle is observable.
 #[cfg(test)]
 mod spawn_name_reservation_tests;
+
+#[cfg(test)]
+mod subagent_effort_tests;

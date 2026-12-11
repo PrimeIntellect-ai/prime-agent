@@ -277,7 +277,7 @@ fn write_file_atomic_at(path: &Path, content: &str, sync: TempSync) -> Result<()
     pa_core::platform::rename_onto(&temp, path)
         .with_context(|| format!("persist {}", path.display()))?;
     #[cfg(test)]
-    atomic_write_probe::record(path, sync);
+    atomic_write_probe::record(path, sync, content);
     Ok(())
 }
 
@@ -291,14 +291,20 @@ pub(crate) mod atomic_write_probe {
     use super::{PathBuf, TempSync};
     use std::sync::Mutex;
 
-    static RECORDED: Mutex<Vec<(PathBuf, TempSync)>> = Mutex::new(Vec::new());
+    /// One recorded write: the path, the durability class, and the written
+    /// bytes (a failed launch deletes its descriptor, so the content is
+    /// only observable here).
+    type RecordedWrite = (PathBuf, TempSync, String);
 
-    /// Record one successful atomic write's path and durability class.
-    pub(crate) fn record(path: &std::path::Path, sync: TempSync) {
-        RECORDED
-            .lock()
-            .expect("atomic write probe")
-            .push((path.to_path_buf(), sync));
+    static RECORDED: Mutex<Vec<RecordedWrite>> = Mutex::new(Vec::new());
+
+    /// Record one successful atomic write's path, durability class, and content.
+    pub(crate) fn record(path: &std::path::Path, sync: TempSync, content: &str) {
+        RECORDED.lock().expect("atomic write probe").push((
+            path.to_path_buf(),
+            sync,
+            content.to_string(),
+        ));
     }
 
     /// Drain the recorded writes under one root (an oracle's descriptor
@@ -306,11 +312,11 @@ pub(crate) mod atomic_write_probe {
     /// cargo runs tests in parallel, so a process-wide drain would
     /// steal a parallel oracle's records and fail its durability
     /// assertions.
-    pub(crate) fn take_under(root: &std::path::Path) -> Vec<(PathBuf, TempSync)> {
+    pub(crate) fn take_under(root: &std::path::Path) -> Vec<RecordedWrite> {
         let mut recorded = RECORDED.lock().expect("atomic write probe");
         let (under, rest): (Vec<_>, Vec<_>) = recorded
             .drain(..)
-            .partition(|(path, _)| path.starts_with(root));
+            .partition(|(path, _, _)| path.starts_with(root));
         *recorded = rest;
         under
     }
