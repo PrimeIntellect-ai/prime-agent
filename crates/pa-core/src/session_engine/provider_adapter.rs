@@ -341,7 +341,7 @@ pub fn stream_once_with_image_downgrade_hook(
             // session's Codex socket and its continuation) carries it through.
             transport: options.transport.as_ref().and_then(json_round_trip),
             service_tier,
-            cache_retention: None,
+            cache_retention: options.cache_retention.as_ref().and_then(json_round_trip),
             session_id: options.session_id.clone(),
             // The loop-level request hooks cross the crate boundary here: the payload
             // hook may replace the wire payload, the response hook observes headers.

@@ -387,6 +387,8 @@ pub struct Settings {
     pub auto_refine: Option<AutoRefineSettings>,
     /// Master switch for harness creation and context loading; unset preserves enabled behavior.
     pub harness_refinements: Option<bool>,
+    /// Rust-only `promptCacheKeepalive`: an idle session's one 1h-retention cache ping; unset is on.
+    pub prompt_cache_keepalive: Option<bool>,
     pub agent_traces: Option<AgentTracesSettings>,
     pub factory: Option<FactorySettings>,
     pub agent_inbox: Option<AgentInboxSettings>,
