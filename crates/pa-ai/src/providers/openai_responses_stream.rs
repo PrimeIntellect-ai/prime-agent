@@ -1062,13 +1062,15 @@ fn responses_error_stream_failure(event: &Value) -> StreamFailureError {
     } else if !extras.is_empty() {
         let _ = write!(message, " ({})", extras.join(", "));
     }
-    // A numeric code is a gateway echoing an HTTP status: feed it to the status arms so
-    // rate-limit and server failures classify. The code classifies first and a nested error
+    // A numeric code in the HTTP status range is a gateway echoing that status: feed it to the
+    // status arms so rate-limit and server failures classify. Other numeric codes (e.g. `1001`)
+    // are gateway-specific and stay unclassified. The code classifies first and a nested error
     // type is the fallback, so a gateway `type` is not ignored whenever a code is present.
     let status = details
         .code
         .as_deref()
-        .and_then(|code| code.parse::<u16>().ok());
+        .and_then(|code| code.parse::<u16>().ok())
+        .filter(|status| (100..=599).contains(status));
     let kind = match classify_stream_failure(details.code.as_deref(), status) {
         StreamFailureKind::Unknown => {
             classify_stream_failure(details.error_type.as_deref(), status)
@@ -1080,6 +1082,7 @@ fn responses_error_stream_failure(event: &Value) -> StreamFailureError {
         info: StreamFailureInfo {
             kind,
             provider_error_type,
+            status,
             raw: if details.code.is_none() && details.message.is_none() {
                 raw_snippet
             } else {
@@ -1235,6 +1238,7 @@ mod tests {
         }));
         assert_eq!(failure.info.kind, StreamFailureKind::RateLimit);
         assert_eq!(failure.info.provider_error_type.as_deref(), Some("429"));
+        assert_eq!(failure.info.status, Some(429));
 
         let failure = error_event_stream_failure(&json!({
             "type": "error",
@@ -1242,6 +1246,19 @@ mod tests {
             "message": "Internal server error"
         }));
         assert_eq!(failure.info.kind, StreamFailureKind::ServerError);
+        assert_eq!(failure.info.status, Some(500));
+    }
+
+    #[test]
+    fn error_event_with_a_non_http_numeric_code_stays_unclassified() {
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "code": 1001,
+            "message": "gateway session expired"
+        }));
+        assert_eq!(failure.info.kind, StreamFailureKind::Unknown);
+        assert_eq!(failure.info.status, None);
+        assert_eq!(failure.info.provider_error_type.as_deref(), Some("1001"));
     }
 
     #[test]
