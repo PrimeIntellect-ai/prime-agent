@@ -333,6 +333,7 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,
@@ -758,14 +759,15 @@ impl Worker {
                         if let Some(fields) =
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice)
                         {
-                            if notice_router.store_unannounced(fields) {
-                                return;
-                            }
+                            notice_router.store_unannounced(fields);
                         }
-                    } else if let Some(fields) =
-                        pa_core::session_engine::inbox::inbox_notice_fields(&notice)
+                        return;
+                    }
+                    // A quota refusal steers the full row like the inbox-off
+                    // lane: the notice never vanishes.
+                    if let Some(fields) = pa_core::session_engine::inbox::inbox_notice_fields(&notice)
                     {
-                        if notice_router.route(fields, Lane::Steering).is_some() {
+                        if let Some(Ok(_)) = notice_router.route(fields, Lane::Steering) {
                             return;
                         }
                     }

@@ -141,7 +141,12 @@ impl QueueHooks {
             };
             // A fired heartbeat is a scheduled turn: `wake_delay` lets it wake at once.
             let wake_delay = crate::worker::wake_delay(&fields, None);
-            store_and_announce(core, inbox, closed, fields, lane, wake_delay, allow_inline);
+            // A full inbox hands the fire to the direct lane row.
+            if store_and_announce(core, inbox, closed, fields, lane, wake_delay, allow_inline)
+                .is_err()
+            {
+                return (None, false);
+            }
             (Some(RoutedFire::Ran), true)
         })?
     }

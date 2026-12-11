@@ -79,7 +79,8 @@ fn admit_on(worker: &Worker, inbox: &SessionInbox, notice: InboxNotice, lane: La
         lane,
         wake_delay,
         true,
-    );
+    )
+    .unwrap();
 }
 
 fn hold(worker: &Worker) -> Option<tokio::time::Instant> {

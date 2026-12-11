@@ -117,6 +117,7 @@ impl Supervisor {
         effective_client_id: &str,
         command_id: &str,
         type_name: &str,
+        mut enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let pa_types::daemon::DaemonCommand::AcquireSessionInputPause {
             active_session_id,
@@ -182,12 +183,13 @@ impl Supervisor {
             "clientId": owner_connection,
         });
         let mut response = match self
-            .route_command_typed(
+            .route_command_typed_ordered(
                 &resident,
                 "acquire_session_input_pause",
                 payload,
                 ROUTE_TIMEOUT_MS,
                 RouteAdmission::ClientRequest,
+                &mut enqueue_done,
             )
             .await
         {
@@ -246,6 +248,7 @@ impl Supervisor {
         command: &pa_types::daemon::DaemonCommand,
         command_id: &str,
         type_name: &str,
+        mut enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let pa_types::daemon::DaemonCommand::ReleaseSessionInputPause {
             active_session_id,
@@ -291,12 +294,13 @@ impl Supervisor {
             "clientId": entry.owner_connection_id,
         });
         let response = self
-            .route_command_typed(
+            .route_command_typed_ordered(
                 &resident,
                 "release_session_input_pause",
                 payload,
                 ROUTE_TIMEOUT_MS,
                 RouteAdmission::ClientRequest,
+                &mut enqueue_done,
             )
             .await;
         let mut response = match response {

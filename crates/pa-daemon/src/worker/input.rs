@@ -292,7 +292,8 @@ impl Worker {
     /// Route one minted reserved child-status row into the session inbox
     /// (the agent-lifecycle notification class) instead of parking its
     /// full row. Answers whether the row routed; `false` (not a reserved
-    /// row, or `agentInbox.enabled: false`) parks the direct lane row.
+    /// row, `agentInbox.enabled: false`, or a full inbox) parks the direct
+    /// lane row.
     fn route_child_status_notice(&self, row: &Value, lane: Lane) -> bool {
         let (Some(router), Some(fields)) = (
             self.inbox_router.as_ref(),
@@ -300,7 +301,7 @@ impl Worker {
         ) else {
             return false;
         };
-        router.route_unless_closed(fields, lane).is_some()
+        matches!(router.route_unless_closed(fields, lane), Some(Ok(_)))
     }
 
     /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue
@@ -388,24 +389,34 @@ impl Worker {
         // in the session's durable inbox, and ONE short coalesced notice
         // wakes on the delivery's lane instead of steering the full
         // `[agent-message from ...]` row. `agentInbox.enabled: false`
-        // restores the direct row below.
-        if let Some(router) = &self.inbox_router {
-            // The provenance the targeted reads filter on: the sender
-            // name, the message id, and the family relationship.
+        // restores the direct row below. The notice's meta is the
+        // provenance the targeted reads filter on: the sender name, the
+        // message id, and the family relationship.
+        let inbox_notice = || {
             let mut meta = json!({ "id": &id, "from": &sender });
             if let Some(relationship) = from_relationship {
                 meta["relationship"] = json!(relationship.as_str());
             }
-            let notice = pa_core::session_engine::inbox::InboxNotice {
+            pa_core::session_engine::inbox::InboxNotice {
                 class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
-                sender: Some(sender_name),
+                sender: Some(sender_name.clone()),
                 text: prompt.clone(),
                 meta,
-            };
-            if let Some(queued) = router.route(notice, lane) {
-                let receipt = agent_message_receipt(&id, &target, message, lane, queued, &sender);
-                return response_success(None, "worker_deliver_message", Some(receipt));
             }
+        };
+        let routed_response = |routed: Result<bool, String>| match routed {
+            Ok(queued) => {
+                let receipt = agent_message_receipt(&id, &target, message, lane, queued, &sender);
+                response_success(None, "worker_deliver_message", Some(receipt))
+            }
+            Err(error) => response_failure(None, "worker_deliver_message", &error, None),
+        };
+        if let Some(routed) = self
+            .inbox_router
+            .as_ref()
+            .and_then(|router| router.route(inbox_notice(), lane))
+        {
+            return routed_response(routed);
         }
         let (queued, snapshot) = {
             let mut core = self.core.lock().unwrap();
@@ -417,6 +428,16 @@ impl Worker {
                 )
             {
                 drop(core);
+                // Past the inline pending cap the delivery spills into the
+                // session's inbox, so large fan-in bursts drain through
+                // `rlm.inbox.read()` instead of failing at the cap.
+                if let Some(routed) = self
+                    .inbox_router
+                    .as_ref()
+                    .and_then(|router| router.spill(inbox_notice(), lane))
+                {
+                    return routed_response(routed);
+                }
                 return response_failure(None, "worker_deliver_message", &error.to_string(), None);
             }
             let queued = core.busy;

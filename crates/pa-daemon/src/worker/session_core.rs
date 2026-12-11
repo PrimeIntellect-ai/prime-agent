@@ -68,6 +68,11 @@ pub(crate) struct SessionCore {
     /// env): summary `decisionChild`, so the agents view hides System 1
     /// children from the user while costs still roll up.
     pub(crate) decision_child: bool,
+    /// The session's EXPLICIT delegation effort (create `subagentEffort`):
+    /// summary `subagentEffort`, so a passivated child's row keeps what the
+    /// saved-session wake replays into the revived create (absent = the
+    /// settings default resolves at wake, never a pinned stale one).
+    pub(crate) subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The subagent runtime identity (create `runtimeMetadata`): the child id
     /// and the parent's ids, so the roster keys children `parentPath#childId`.
     pub(crate) rlm_child_id: Option<String>,
@@ -194,6 +199,7 @@ impl SessionCore {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,

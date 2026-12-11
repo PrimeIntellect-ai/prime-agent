@@ -1825,6 +1825,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .expect("append ledger spawn");
         // The child is outside the default sessions catalog; the custom
@@ -2312,6 +2313,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .expect("append ledger spawn");
         drop(ledger);

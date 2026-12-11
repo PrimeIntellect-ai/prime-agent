@@ -184,39 +184,58 @@ impl InboxRouter {
     /// Route one notice into the inbox: it is stored, and the queued
     /// arrival row announces it (a closing session only stores it; the
     /// next session open announces it). Returns whether the announcement
-    /// waits behind a running turn, or `None` when the caller delivers
-    /// the notice directly (`agentInbox.enabled` is off).
-    pub(crate) fn route(&self, notice: InboxNotice, lane: Lane) -> Option<bool> {
-        self.route_notice(notice, lane, true)
+    /// waits behind a running turn, the inbox quota's refusal, or `None`
+    /// when the caller delivers the notice directly (`agentInbox.enabled`
+    /// is off).
+    pub(crate) fn route(&self, notice: InboxNotice, lane: Lane) -> Option<Result<bool, String>> {
+        let engine = self.routing_engine()?;
+        self.route_notice(&engine, notice, lane, true)
     }
 
     /// [`Self::route`], except a closing session refuses the notice
     /// (`None`): during a replacement the published store is already the
     /// successor's, and the caller's direct lane row keeps the notice with
     /// the outgoing session.
-    pub(crate) fn route_unless_closed(&self, notice: InboxNotice, lane: Lane) -> Option<bool> {
-        self.route_notice(notice, lane, false)
+    pub(crate) fn route_unless_closed(
+        &self,
+        notice: InboxNotice,
+        lane: Lane,
+    ) -> Option<Result<bool, String>> {
+        let engine = self.routing_engine()?;
+        self.route_notice(&engine, notice, lane, false)
     }
 
-    fn route_notice(&self, notice: InboxNotice, lane: Lane, closed_stores: bool) -> Option<bool> {
+    /// [`Self::route`] whatever `agentInbox.enabled` says: an agent
+    /// message past the direct lanes' pending cap spills into the inbox.
+    pub(crate) fn spill(&self, notice: InboxNotice, lane: Lane) -> Option<Result<bool, String>> {
+        let engine = self.engine.upgrade()?;
+        self.route_notice(&engine, notice, lane, true)
+    }
+
+    fn route_notice(
+        &self,
+        engine: &AgentSessionEngine,
+        notice: InboxNotice,
+        lane: Lane,
+        closed_stores: bool,
+    ) -> Option<Result<bool, String>> {
         // Read before the lock: the settings lookup touches the disk.
-        let wake_delay = wake_delay(&notice, self.engine.upgrade().as_deref());
-        self.arrival_admission(|core, inbox, closed, allow_inline| {
+        let wake_delay = wake_delay(&notice, Some(engine));
+        self.admit_arrival(engine, |core, inbox, closed, allow_inline| {
             if closed && !closed_stores {
                 return (None, false);
             }
-            (
-                Some(store_and_announce(
-                    core,
-                    inbox,
-                    closed,
-                    notice,
-                    lane,
-                    wake_delay,
-                    allow_inline,
-                )),
-                true,
-            )
+            let routed = store_and_announce(
+                core,
+                inbox,
+                closed,
+                notice,
+                lane,
+                wake_delay,
+                allow_inline,
+            );
+            let admitted = routed.is_ok();
+            (Some(routed), admitted)
         })
         .flatten()
     }
@@ -231,8 +250,16 @@ impl InboxRouter {
         f: impl FnOnce(&mut SessionCore, &SessionInbox, bool, bool) -> (R, bool),
     ) -> Option<R> {
         let engine = self.routing_engine()?;
-        let allow_inline = record_arrival_allow_inline(&engine);
-        self.admit(&engine, |core, inbox, closed| {
+        self.admit_arrival(&engine, f)
+    }
+
+    fn admit_arrival<R>(
+        &self,
+        engine: &AgentSessionEngine,
+        f: impl FnOnce(&mut SessionCore, &SessionInbox, bool, bool) -> (R, bool),
+    ) -> Option<R> {
+        let allow_inline = record_arrival_allow_inline(engine);
+        self.admit(engine, |core, inbox, closed| {
             f(core, inbox, closed, allow_inline)
         })
     }
@@ -240,18 +267,17 @@ impl InboxRouter {
     /// Store one notice in the session's inbox without announcing it: an
     /// orphaned worker (its supervisor is lost) starts no turn, and the
     /// session's next open announces what waits. Runs whatever
-    /// `agentInbox.enabled` says, so the notice is never dropped. Returns
-    /// whether the notice was stored.
-    pub(crate) fn store_unannounced(&self, notice: InboxNotice) -> bool {
+    /// `agentInbox.enabled` says and past the inbox quota (the notice is
+    /// the worker's own kernel work, never external fan-in), so it is
+    /// never dropped.
+    pub(crate) fn store_unannounced(&self, notice: InboxNotice) {
         let Some(engine) = self.engine.upgrade() else {
-            return false;
+            return;
         };
         let _core = self.core.lock().unwrap();
-        let Some(inbox) = engine.inbox() else {
-            return false;
-        };
-        inbox.push(notice, pa_core::autonomous::now_millis());
-        true
+        if let Some(inbox) = engine.inbox() {
+            inbox.push(notice, pa_core::autonomous::now_millis());
+        }
     }
 
     /// Run one inbox admission: `f` gets the locked core, the session's

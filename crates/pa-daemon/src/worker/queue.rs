@@ -810,7 +810,8 @@ fn covered_ids(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> Value 
 /// (`agent_inbox::record_arrival_allow_inline`): `false` keeps the row's
 /// batch summary-only. A closing session only stores it: the next session
 /// open announces it ([`announce_waiting_inbox`]). Returns whether the
-/// announcement waits behind a running turn (the receipt's `queued`).
+/// announcement waits behind a running turn (the receipt's `queued`), or
+/// the inbox quota's refusal (`SessionInbox::try_push`).
 pub(crate) fn store_and_announce(
     core: &mut SessionCore,
     inbox: &pa_core::session_engine::inbox::SessionInbox,
@@ -819,19 +820,19 @@ pub(crate) fn store_and_announce(
     lane: Lane,
     wake_delay: Duration,
     allow_inline: bool,
-) -> bool {
-    let message = inbox.push(notice, pa_core::autonomous::now_millis());
+) -> Result<bool, String> {
+    let message = inbox.try_push(notice, pa_core::autonomous::now_millis())?;
     if session_is_closed {
-        return true;
+        return Ok(true);
     }
-    announce_inbox_arrivals(
+    Ok(announce_inbox_arrivals(
         core,
         inbox,
         vec![message.id],
         lane,
         wake_delay,
         allow_inline,
-    )
+    ))
 }
 
 /// Queue one arrival row for the waiting messages no queued arrival row

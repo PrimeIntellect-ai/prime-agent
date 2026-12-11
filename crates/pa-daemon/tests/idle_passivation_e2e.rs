@@ -294,6 +294,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
         session_id: Some(parent_session_id.to_string()),
         session_file: Some(parent_session_file),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -303,6 +304,7 @@ async fn a_settled_child_passivates_stays_listable_and_revives_by_agent_message(
             name: Some("parked-kid".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
@@ -615,6 +617,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
         session_id: Some(parent_session_id.to_string()),
         session_file: Some(parent_session_file),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(child_script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -624,6 +627,7 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
             name: Some("parked-kid".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,

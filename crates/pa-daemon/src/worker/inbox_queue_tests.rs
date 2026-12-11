@@ -34,6 +34,7 @@ impl Fixture {
         self.router()
             .route(notice, lane)
             .expect("the inbox is enabled")
+            .expect("within the inbox quota")
     }
 }
 
@@ -584,7 +585,10 @@ async fn a_new_session_takes_only_the_waiting_agent_messages() {
     let (worker, old) = worker_on_session_file(&dir).await;
     assert!(deliver_agent_message(&worker, "carry on").await.success);
     let router = worker.inbox_router.as_ref().unwrap();
-    router.route(bash_done(7, "make"), Lane::Steering).unwrap();
+    router
+        .route(bash_done(7, "make"), Lane::Steering)
+        .unwrap()
+        .unwrap();
     // Park the runner: the announced row stays queued for the check.
     worker.core.lock().unwrap().queued_input_suspended = true;
     let replaced = worker.dispatch("new_session", &json!({})).await;
@@ -621,6 +625,7 @@ async fn a_new_session_takes_the_waiting_heartbeat_fire_with_its_job() {
             },
             Lane::Steering,
         )
+        .unwrap()
         .unwrap();
     let replaced = worker.dispatch("new_session", &json!({})).await;
     assert!(replaced.success, "{replaced:?}");
@@ -1273,5 +1278,139 @@ async fn a_pulled_batch_stays_summary_only_through_the_success_hold() {
         fresh.message.contains("third ok output"),
         "a fresh batch inlines again: {}",
         fresh.message
+    );
+}
+
+/// A 100-worker fan-in spills into the inbox once the direct lanes'
+/// pending cap fills (here with `agentInbox.enabled: false`), and filling
+/// the inbox up to `MAX_INBOX_ITEMS` refuses further deliveries cleanly.
+#[tokio::test]
+async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
+    let fx = fixture();
+    write_inbox_settings(&fx.worker.config.agent_dir, &json!({ "enabled": false }));
+    for index in 0..DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION {
+        fx.worker.core.lock().unwrap().steering.push_back(QueuedItem {
+            priority: QueuePriority::Background,
+            preview: None,
+            message: format!("queued row {index}"),
+            custom_message: None,
+            agent_message: None,
+            queue_key: None,
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: true,
+            policy: TurnPolicy::Queued,
+            forced_batch: false,
+        });
+    }
+    for index in 0..100 {
+        let response = fx
+            .worker
+            .dispatch(
+                "worker_deliver_message",
+                &json!({
+                    "targetActiveSessionId": "target-session",
+                    "message": format!("reply {index} from worker-{index}"),
+                    "sender": {
+                        "activeSessionId": format!("worker-{index}"),
+                        "sessionName": format!("worker-{index}"),
+                        "runtimeKind": "subagent",
+                        "parentActiveSessionId": "target-session",
+                    },
+                }),
+            )
+            .await;
+        assert!(response.success, "reply {index} was rejected: {response:?}");
+    }
+    assert_eq!(fx.inbox.count().0, 100, "every reply landed in the inbox");
+    let inline = fx
+        .worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .filter(|item| item.queue_key.is_none())
+        .count();
+    assert_eq!(
+        inline, DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
+        "the spill added no direct rows"
+    );
+    assert_eq!(fx.inbox.drain().len(), 100);
+
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        let reply = fx.worker.handle_worker_deliver_message(&json!({
+            "message": format!("quota-fill-{index}"),
+            "sender": { "sessionName": "flood-bot" },
+        }));
+        assert!(reply.success, "within inbox quota at {index}: {reply:?}");
+    }
+    let rejected = fx.worker.handle_worker_deliver_message(&json!({
+        "message": "quota-overflow",
+        "sender": { "sessionName": "flood-bot" },
+    }));
+    assert!(
+        rejected
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Session inbox is full")),
+        "delivery past MAX_INBOX_ITEMS must refuse cleanly: {rejected:?}"
+    );
+}
+
+/// A full inbox refuses a routed agent message: the sender sees the quota
+/// error, and no direct lane row takes the message instead.
+#[tokio::test]
+async fn a_full_inbox_refuses_delivery_without_falling_back_to_the_direct_lane() {
+    let fx = fixture();
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        fx.inbox
+            .try_push(
+                notice(INBOX_CLASS_AGENT_MESSAGE, &format!("fill-{index}")),
+                index as u64,
+            )
+            .expect("fill within quota");
+    }
+    let response = deliver_agent_message(&fx.worker, "one-too-many").await;
+    assert!(
+        response
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Session inbox is full")),
+        "{response:?}"
+    );
+    assert!(rows(&fx.worker).is_empty(), "no direct row takes the message");
+}
+
+/// An orphaned worker keeps its own kernel notice past the inbox quota
+/// (it is not external fan-in) and queues no runnable turn for it.
+#[tokio::test]
+async fn orphaned_worker_with_full_inbox_does_not_queue_runnable_turn() {
+    let fx = fixture();
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        fx.inbox
+            .try_push(
+                notice(INBOX_CLASS_AGENT_MESSAGE, &format!("fill-{index}")),
+                index as u64,
+            )
+            .expect("fill within quota");
+    }
+    fx.worker.core.lock().unwrap().supervisor_lost = true;
+    let sink = fx
+        .engine()
+        .kernel_notice_sink
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the worker's notice sink");
+    sink(crate::engine::KernelNotice::bash_completion(
+        4242, "echo hi", 0,
+    ));
+    assert!(rows(&fx.worker).is_empty(), "no runnable turn");
+    assert_eq!(
+        fx.inbox.count().0,
+        pa_core::session_engine::inbox::MAX_INBOX_ITEMS + 1,
+        "the kernel notice waits past the quota"
     );
 }

@@ -1,0 +1,1 @@
+- Responses `error` stream events now classify retry semantics correctly: a numeric `code` (e.g. 429 or 500) feeds the HTTP-status classification arms, and a nested error `type` classifies the failure when the code alone does not, so rate-limit and server failures stop recording as `unknown`.

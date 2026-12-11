@@ -95,7 +95,8 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                     Lane::Steering,
                     Duration::ZERO,
                     true,
-                );
+                )
+                .unwrap();
                 assert_eq!(
                     inbox.drain().len(),
                     1,

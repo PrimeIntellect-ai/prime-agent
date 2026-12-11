@@ -507,6 +507,7 @@ async fn a_stale_epoch_never_overwrites_the_installed_channel() {
             request_id: "r1".to_string(),
             command_type: "get_state".to_string(),
             payload: json!({}),
+            committed: None,
         })
         .await
         .expect("the newer channel routes");
