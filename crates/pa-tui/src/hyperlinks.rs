@@ -94,66 +94,40 @@ pub(crate) fn sanitize_control_bytes(target: String) -> String {
     String::from_utf8(out).expect("utf-8 survives ASCII percent-encoding")
 }
 
-#[derive(Default)]
-struct HyperlinkEnvironment<'a> {
-    term: Option<&'a str>,
-    term_program: Option<&'a str>,
-    tmux: Option<&'a str>,
-    kitty_window_id: Option<&'a str>,
-    ghostty_resources_dir: Option<&'a str>,
-    wezterm_pane: Option<&'a str>,
-    iterm_session_id: Option<&'a str>,
-}
-
-fn hyperlinks_enabled_for_env(env: &HyperlinkEnvironment<'_>) -> bool {
-    let term_program = env.term_program.unwrap_or_default().to_ascii_lowercase();
-    let term = env.term.unwrap_or_default().to_ascii_lowercase();
-    let in_tmux_or_screen =
-        env.tmux.is_some() || term.starts_with("tmux") || term.starts_with("screen");
-    if in_tmux_or_screen {
-        return false;
-    }
-    if env.kitty_window_id.is_some() || term_program == "kitty" {
-        return true;
-    }
-    if term_program == "ghostty" || term.contains("ghostty") || env.ghostty_resources_dir.is_some()
-    {
-        return true;
-    }
-    if term_program == "rex" || term == "xterm-rex" {
-        return true;
-    }
-    if env.wezterm_pane.is_some() || term_program == "wezterm" {
-        return true;
-    }
-    if env.iterm_session_id.is_some() || term_program == "iterm.app" {
-        return true;
-    }
-    matches!(term_program.as_str(), "vscode" | "alacritty")
-}
-
-/// The env-based hyperlink-capability gate (TS `detectCapabilities`):
-/// enabled only in terminals positively known to implement OSC 8, forced
-/// off under tmux/screen, and off in unknown terminals (a swallowed OSC 8
-/// hides the URL).
+/// Unknown terminals keep URLs visible in the rendered text.
 #[must_use]
 pub fn hyperlinks_enabled() -> bool {
     if let Some(overridden) = OVERRIDE.with(|c| *c.borrow()) {
         return overridden;
     }
-    let term = std::env::var("TERM").ok();
-    let term_program = std::env::var("TERM_PROGRAM").ok();
-    hyperlinks_enabled_for_env(&HyperlinkEnvironment {
-        term: term.as_deref(),
-        term_program: term_program.as_deref(),
-        tmux: std::env::var_os("TMUX").is_some().then_some(""),
-        kitty_window_id: std::env::var_os("KITTY_WINDOW_ID").is_some().then_some(""),
-        ghostty_resources_dir: std::env::var_os("GHOSTTY_RESOURCES_DIR")
-            .is_some()
-            .then_some(""),
-        wezterm_pane: std::env::var_os("WEZTERM_PANE").is_some().then_some(""),
-        iterm_session_id: std::env::var_os("ITERM_SESSION_ID").is_some().then_some(""),
-    })
+    hyperlinks_enabled_for_env(|name| std::env::var_os(name))
+}
+
+fn hyperlinks_enabled_for_env(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let term = get("TERM").unwrap_or_default().to_ascii_lowercase();
+    let term = term.to_string_lossy();
+    if matches!(term.as_ref(), "dumb" | "linux")
+        || term.starts_with("tmux")
+        || term.starts_with("screen")
+        || get("TMUX").is_some()
+        || get("STY").is_some()
+    {
+        return false;
+    }
+    let program = get("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+    matches!(
+        program.to_str(),
+        Some("kitty" | "ghostty" | "rex" | "wezterm" | "iterm.app" | "vscode" | "alacritty")
+    ) || term == "xterm-rex"
+        || term.contains("ghostty")
+        || [
+            "KITTY_WINDOW_ID",
+            "GHOSTTY_RESOURCES_DIR",
+            "WEZTERM_PANE",
+            "ITERM_SESSION_ID",
+        ]
+        .iter()
+        .any(|key| get(key).is_some())
 }
 
 thread_local! {
@@ -870,52 +844,27 @@ mod tests {
     }
 
     #[test]
-    fn rex_enables_hyperlinks_unless_in_tmux_or_screen() {
-        for env in [
-            HyperlinkEnvironment {
-                term_program: Some("rex"),
-                ..Default::default()
-            },
-            HyperlinkEnvironment {
-                term_program: Some("Rex"),
-                ..Default::default()
-            },
-            HyperlinkEnvironment {
-                term: Some("xterm-rex"),
-                ..Default::default()
-            },
+    fn rex_enables_hyperlinks_only_for_capable_terminals() {
+        let enabled = |env: &[(&str, &str)]| {
+            hyperlinks_enabled_for_env(|key| {
+                env.iter().find(|(k, _)| *k == key).map(|(_, v)| v.into())
+            })
+        };
+        assert!(enabled(&[
+            ("TERM_PROGRAM", "Rex"),
+            ("TERM", "xterm-256color")
+        ]));
+        assert!(enabled(&[("TERM", "xterm-rex")]));
+        assert!(!enabled(&[("TERM", "xterm-256color")]));
+        for marker in [
+            ("TERM", "dumb"),
+            ("TERM", "linux"),
+            ("TERM", "tmux-256color"),
+            ("TERM", "screen-256color"),
+            ("TMUX", "1"),
+            ("STY", "1"),
         ] {
-            assert!(hyperlinks_enabled_for_env(&env));
-        }
-
-        for env in [
-            HyperlinkEnvironment::default(),
-            HyperlinkEnvironment {
-                term: Some("xterm-256color"),
-                ..Default::default()
-            },
-            HyperlinkEnvironment {
-                term_program: Some("rex"),
-                tmux: Some("/tmp/tmux-1000/default"),
-                ..Default::default()
-            },
-            HyperlinkEnvironment {
-                term: Some("xterm-rex"),
-                tmux: Some("/tmp/tmux-1000/default"),
-                ..Default::default()
-            },
-            HyperlinkEnvironment {
-                term_program: Some("rex"),
-                term: Some("tmux-256color"),
-                ..Default::default()
-            },
-            HyperlinkEnvironment {
-                term_program: Some("rex"),
-                term: Some("screen-256color"),
-                ..Default::default()
-            },
-        ] {
-            assert!(!hyperlinks_enabled_for_env(&env));
+            assert!(!enabled(&[("TERM_PROGRAM", "rex"), marker]), "{marker:?}");
         }
     }
 }
