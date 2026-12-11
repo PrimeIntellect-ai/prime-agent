@@ -765,7 +765,8 @@ impl Worker {
                     }
                     // A quota refusal steers the full row like the inbox-off
                     // lane: the notice never vanishes.
-                    if let Some(fields) = pa_core::session_engine::inbox::inbox_notice_fields(&notice)
+                    if let Some(fields) =
+                        pa_core::session_engine::inbox::inbox_notice_fields(&notice)
                     {
                         if let Some(Ok(_)) = notice_router.route(fields, Lane::Steering) {
                             return;

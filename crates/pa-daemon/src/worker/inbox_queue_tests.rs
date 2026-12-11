@@ -1245,7 +1245,8 @@ async fn a_pulled_batch_stays_summary_only_through_the_success_hold() {
         Lane::Steering,
         hold,
         true,
-    );
+    )
+    .unwrap();
     store_and_announce(
         &mut core,
         &fx.inbox,
@@ -1254,7 +1255,8 @@ async fn a_pulled_batch_stays_summary_only_through_the_success_hold() {
         Lane::Steering,
         hold,
         false,
-    );
+    )
+    .unwrap();
     let mut row = core.steering.pop_front().expect("the arrival row");
     deliver_inbox_arrival_row_locked(&mut core, &mut row, &fx.inbox, true);
     assert!(
@@ -1272,7 +1274,8 @@ async fn a_pulled_batch_stays_summary_only_through_the_success_hold() {
         Lane::Steering,
         hold,
         true,
-    );
+    )
+    .unwrap();
     let fresh = core.steering.front().expect("a fresh arrival row");
     assert!(
         fresh.message.contains("third ok output"),
@@ -1289,20 +1292,25 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
     let fx = fixture();
     write_inbox_settings(&fx.worker.config.agent_dir, &json!({ "enabled": false }));
     for index in 0..DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION {
-        fx.worker.core.lock().unwrap().steering.push_back(QueuedItem {
-            priority: QueuePriority::Background,
-            preview: None,
-            message: format!("queued row {index}"),
-            custom_message: None,
-            agent_message: None,
-            queue_key: None,
-            admission_id: None,
-            images: Vec::new(),
-            done: None,
-            queue_visible: true,
-            policy: TurnPolicy::Queued,
-            forced_batch: false,
-        });
+        fx.worker
+            .core
+            .lock()
+            .unwrap()
+            .steering
+            .push_back(QueuedItem {
+                priority: QueuePriority::Background,
+                preview: None,
+                message: format!("queued row {index}"),
+                custom_message: None,
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images: Vec::new(),
+                done: None,
+                queue_visible: true,
+                policy: TurnPolicy::Queued,
+                forced_batch: false,
+            });
     }
     for index in 0..100 {
         let response = fx
@@ -1380,7 +1388,10 @@ async fn a_full_inbox_refuses_delivery_without_falling_back_to_the_direct_lane()
             .is_some_and(|error| error.contains("Session inbox is full")),
         "{response:?}"
     );
-    assert!(rows(&fx.worker).is_empty(), "no direct row takes the message");
+    assert!(
+        rows(&fx.worker).is_empty(),
+        "no direct row takes the message"
+    );
 }
 
 /// An orphaned worker keeps its own kernel notice past the inbox quota

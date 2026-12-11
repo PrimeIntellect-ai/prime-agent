@@ -225,15 +225,8 @@ impl InboxRouter {
             if closed && !closed_stores {
                 return (None, false);
             }
-            let routed = store_and_announce(
-                core,
-                inbox,
-                closed,
-                notice,
-                lane,
-                wake_delay,
-                allow_inline,
-            );
+            let routed =
+                store_and_announce(core, inbox, closed, notice, lane, wake_delay, allow_inline);
             let admitted = routed.is_ok();
             (Some(routed), admitted)
         })
