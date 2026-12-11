@@ -681,9 +681,9 @@ impl SessionUi {
                     self.settled = None;
                     if !aborted {
                         if view.compaction.is_some() {
-                            self.outcome_after_compaction = Some(self.run_outcome);
+                            self.outcome_after_compaction = Some(self.run_outcome.clone());
                         } else if !retry_pending {
-                            self.settled = Some(self.run_outcome);
+                            self.settled = Some(self.run_outcome.clone());
                         }
                     }
                 }

@@ -443,6 +443,12 @@ impl AuthPanel {
         self.flow_cancel = Some(cancel);
     }
 
+    /// The panel's current title.
+    #[must_use]
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
     /// Whether the team picker owns the panel: its Esc answers the picker and keeps the dialog
     /// mounted (a session cancel unmounts every other state only).
     #[must_use]

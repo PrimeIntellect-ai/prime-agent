@@ -44,6 +44,12 @@ impl ConfirmPanel {
         }
     }
 
+    /// The confirm panel's title.
+    #[must_use]
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
     /// One key id: up/down move, confirm selects, escape and ctrl+c
     /// cancel.
     pub fn handle_key(&mut self, kb: &KeybindingsManager, id: &str) -> ConfirmAction {

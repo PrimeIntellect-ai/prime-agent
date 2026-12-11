@@ -1744,4 +1744,64 @@ mod backfill_tests {
         .await
         .expect("failed set_theme test completes within ten seconds");
     }
+
+    #[tokio::test]
+    async fn program_status_preserves_run_states_and_reports_blocking_overlays() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("status.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Idle
+            );
+
+            session.turn_active = true;
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Working
+            );
+
+            view.overlay = Some(Overlay::AuthPanel(crate::auth_panel::AuthPanel::new(
+                "Login to Anthropic",
+            )));
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::blocked(
+                    crate::program_status::BlockedKind::Auth,
+                    "Login to Anthropic",
+                )
+            );
+
+            view.overlay = None;
+            session.turn_active = false;
+            session.settled = Some(crate::program_status::Status::Done);
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Done
+            );
+
+            view.overlay = Some(Overlay::Confirm {
+                panel: crate::confirm::ConfirmPanel::yes_no("Import session", "Replace current?"),
+                pending: crate::session_ui::PendingConfirm::Update,
+            });
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::blocked(
+                    crate::program_status::BlockedKind::Permission,
+                    "Import session",
+                )
+            );
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("program_status test completes within ten seconds");
+    }
 }
