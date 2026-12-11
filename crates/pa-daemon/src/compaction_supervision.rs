@@ -331,6 +331,7 @@ impl crate::supervisor::Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<serde_json::Value>, bool) {
         let selector = match crate::protocol::command_active_session_id(command) {
             Some(selector) => selector.to_string(),
@@ -375,6 +376,7 @@ impl crate::supervisor::Supervisor {
         };
         // The supervisor-visible token takes the abort even when the worker cannot answer.
         let watch_epoch = resident.compaction.request_abort();
+        drop(enqueue_done);
         let forward = self.forward_abort_compaction(&resident, command, client_id);
         let supervisor = Arc::clone(self);
         let resident = Arc::clone(&resident);

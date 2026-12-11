@@ -160,6 +160,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,

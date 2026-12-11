@@ -96,6 +96,9 @@ pub struct ParentIdentity {
     pub session_id: Option<String>,
     pub session_file: Option<String>,
     pub thinking: Option<String>,
+    /// The parent session's resolved delegation effort; spawned children
+    /// inherit it stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Verification seam: create children with a scripted engine file.
     pub child_script: Option<String>,
     /// This session is a refinement child: it spawns no children (they
@@ -1613,3 +1616,6 @@ mod watch_tests;
 /// so the reservation's lifecycle is observable.
 #[cfg(test)]
 mod spawn_name_reservation_tests;
+
+#[cfg(test)]
+mod subagent_effort_tests;

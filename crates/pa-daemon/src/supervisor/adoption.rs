@@ -808,6 +808,11 @@ impl Supervisor {
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         refine_child,
+                        subagent_effort: config
+                            .as_ref()
+                            .and_then(|config| config.get("subagentEffort"))
+                            .and_then(Value::as_str)
+                            .and_then(pa_types::ai::subagent_effort_from_str),
                     })
                     .inspect_err(|error| {
                         self.log_line(&format!("failed to append RLM ledger spawn: {error:#}"));

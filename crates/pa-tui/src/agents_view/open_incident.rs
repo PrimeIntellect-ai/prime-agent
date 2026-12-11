@@ -249,6 +249,54 @@ impl AgentsViewMode {
         self.running = false;
     }
 
+    /// Hand the terminal back to the chat that opened the picker: Escape with an empty query
+    /// cancels `/resume` by reopening that session; with no origin the view exits as before.
+    pub(super) fn open_origin_session(&mut self) {
+        let Some(active) = self
+            .options
+            .origin_active_session_id
+            .clone()
+            .filter(|id| !id.is_empty())
+        else {
+            self.running = false;
+            return;
+        };
+        let summary = self
+            .records()
+            .iter()
+            .map(crate::agents_view_state::summary_for_record)
+            .find(|summary| {
+                summary.get("activeSessionId").and_then(Value::as_str) == Some(active.as_str())
+            })
+            .unwrap_or_default();
+        let key = crate::agents_view_forest::selection_key(&summary);
+        let scope = super::AgentsViewScope {
+            session_id: key.session_id.clone(),
+            active_session_id: key.active_session_id.clone(),
+            session_name: None,
+        };
+        let has_children = has_session_children(&self.records(), &key);
+        self.opened = Some(OpenedRow {
+            selection: SessionSelection::Attach(active),
+            expanded_ancestors: scope_ancestors(&self.records(), &scope),
+            selected_row_identity: self.selected_identity.clone().unwrap_or_default(),
+            selected_key: self.selected_key.clone().unwrap_or_default(),
+            rlm_depth: summary
+                .get("rlmDepth")
+                .and_then(Value::as_u64)
+                .map(|depth| depth as u32),
+            has_children,
+            status_message: None,
+            cwd: summary
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|cwd| !cwd.is_empty())
+                .map(str::to_string),
+            panel: None,
+        });
+        self.running = false;
+    }
+
     /// Hand the terminal back to the scope root's session. With `pop`, the flow pops the scope
     /// frame; Escape reopens the same session without popping it.
     pub(super) fn open_scope_root(&mut self, pop: bool) {

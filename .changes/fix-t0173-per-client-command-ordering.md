@@ -1,0 +1,1 @@
+- Preserved per-client wire order for connection state updates and same-session worker enqueues in `pa-daemon` supervisor without blocking subsequent commands like `abort` behind long-running `prompt_and_wait` replies.

@@ -221,6 +221,7 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path) -> SupervisorChildSe
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -233,6 +234,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,

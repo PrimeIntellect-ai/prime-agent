@@ -70,6 +70,7 @@ fn session_options<'a>(
         daemonless: false,
         cell_wait_budget: false,
         can_spawn: false,
+        subagent_effort: None,
     }
 }
 

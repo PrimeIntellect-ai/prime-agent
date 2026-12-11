@@ -72,6 +72,11 @@ pub(crate) struct SessionCore {
     /// inherited `boardPath` is never recorded here): the session's close
     /// removes its directory.
     pub(crate) minted_board_path: Option<std::path::PathBuf>,
+    /// The session's EXPLICIT delegation effort (create `subagentEffort`):
+    /// summary `subagentEffort`, so a passivated child's row keeps what the
+    /// saved-session wake replays into the revived create (absent = the
+    /// settings default resolves at wake, never a pinned stale one).
+    pub(crate) subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The subagent runtime identity (create `runtimeMetadata`): the child id
     /// and the parent's ids, so the roster keys children `parentPath#childId`.
     pub(crate) rlm_child_id: Option<String>,
@@ -204,6 +209,7 @@ impl SessionCore {
             runtime_kind: "top-level".to_string(),
             decision_child: false,
             minted_board_path: None,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,

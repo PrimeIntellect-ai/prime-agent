@@ -28,6 +28,35 @@ pub(crate) const WORKER_READ_TIMED_OUT: &str = "Session worker timed out";
 /// TS daemon-worker-client.ts:98 reports this when the worker socket closes.
 pub(crate) const WORKER_SOCKET_CLOSED: &str = "Daemon worker socket closed";
 
+/// The saved-session wake's create config: the session's durable identity
+/// replays — the decision-child flag, the delegation effort the roster row
+/// carries (a dropped key would revive the child at the settings default
+/// instead of its configured layer), and the parent edge a child's replies
+/// route by (children only).
+fn saved_session_wake_config(
+    cwd: &str,
+    depth: u64,
+    decision_child: bool,
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    is_child: bool,
+    parent_session_path: &str,
+) -> Value {
+    let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
+    if decision_child {
+        config["decisionChild"] = json!(true);
+    }
+    if let Some(effort) = subagent_effort {
+        config["subagentEffort"] = json!(effort.wire_name());
+    }
+    if is_child && !parent_session_path.is_empty() {
+        // The spawn's config carries the parent path into the durable
+        // create command's rest; the wake keeps that shape so a respawn
+        // replays it too.
+        config["parentSessionPath"] = json!(parent_session_path);
+    }
+    config
+}
+
 /// Resolve a pending request whose frame provably never reached the worker with the
 /// retryable not-connected failure, never an ambiguous timeout.
 pub(super) async fn fail_unsent_request(resident: &Arc<ResidentWorker>, request_id: &str) {
@@ -73,25 +102,27 @@ pub(crate) fn client_route_timeout(command: &DaemonCommand) -> u64 {
 }
 
 impl Supervisor {
-    pub(crate) async fn route_command(
+    async fn route_command_ordered(
         &self,
         resident: &Arc<ResidentWorker>,
         command_type: &str,
         payload: Value,
         timeout_ms: u64,
         admission: RouteAdmission,
+        enqueue_done: &mut Option<oneshot::Sender<()>>,
     ) -> Result<WorkerReply> {
         let cmd_tx = {
             let guard = resident.cmd_tx.lock().await;
             guard.clone().ok_or_else(|| anyhow!(WORKER_NOT_CONNECTED))?
         };
-        self.route_command_on(
+        self.route_command_on_ordered(
             resident,
             cmd_tx,
             command_type,
             payload,
             timeout_ms,
             admission,
+            enqueue_done,
         )
         .await
     }
@@ -106,6 +137,29 @@ impl Supervisor {
         payload: Value,
         timeout_ms: u64,
         admission: RouteAdmission,
+    ) -> Result<WorkerReply> {
+        self.route_command_on_ordered(
+            resident,
+            cmd_tx,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            &mut None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_command_on_ordered(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        cmd_tx: mpsc::Sender<WorkerRequest>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: &mut Option<oneshot::Sender<()>>,
     ) -> Result<WorkerReply> {
         // Bounded admission: a client request answers the overload refusal when the bound is
         // full; internal traffic waits for a slot inside the budget.
@@ -139,7 +193,7 @@ impl Supervisor {
         if matches!(admission, RouteAdmission::ClientRequest) && resident.route_state().retired() {
             return Err(anyhow!(WORKER_NOT_CONNECTED));
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, mut reply_rx) = oneshot::channel();
         let request_id = uuid::Uuid::new_v4().to_string();
         resident
             .pending
@@ -148,10 +202,17 @@ impl Supervisor {
             .insert(request_id.clone(), reply_tx);
         // A full channel means the writer pump is wedged: client commands answer the same
         // overload refusal (a cancelled send enqueues nothing, so a retry cannot duplicate).
+        let (committed_tx, mut committed_rx) = if enqueue_done.is_some() {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let request = WorkerRequest {
             request_id: request_id.clone(),
             command_type: command_type.to_string(),
             payload,
+            committed: committed_tx,
         };
         let unsent = match cmd_tx.try_send(request) {
             Ok(()) => None,
@@ -185,7 +246,25 @@ impl Supervisor {
                 }
             }
         }
-        match tokio::time::timeout_at(deadline, reply_rx).await {
+        let reply_outcome = loop {
+            if let Some(rx) = committed_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    committed = rx => {
+                        committed_rx = None;
+                        if committed.is_ok() {
+                            drop(enqueue_done.take());
+                        }
+                    }
+                    outcome = tokio::time::timeout_at(deadline, &mut reply_rx) => {
+                        break outcome;
+                    }
+                }
+            } else {
+                break tokio::time::timeout_at(deadline, &mut reply_rx).await;
+            }
+        };
+        match reply_outcome {
             // The writer pump resolves provably-unsent requests with the not-connected
             // failure: surface it as the retryable route error, not a worker response.
             Ok(Ok(WorkerReply::Typed(response)))
@@ -214,6 +293,26 @@ impl Supervisor {
         timeout_ms: u64,
         admission: RouteAdmission,
     ) -> Result<WorkerReply> {
+        self.route_command_ready_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            None,
+        )
+        .await
+    }
+
+    async fn route_command_ready_ordered(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        mut enqueue_done: Option<oneshot::Sender<()>>,
+    ) -> Result<WorkerReply> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             self.await_route_ready(resident, deadline).await?;
@@ -221,12 +320,13 @@ impl Supervisor {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .as_millis() as u64;
             match self
-                .route_command(
+                .route_command_ordered(
                     resident,
                     command_type,
                     payload.clone(),
                     remaining_ms,
                     admission,
+                    &mut enqueue_done,
                 )
                 .await
             {
@@ -255,9 +355,36 @@ impl Supervisor {
         timeout_ms: u64,
         admission: RouteAdmission,
     ) -> Result<DaemonResponse> {
-        self.route_command(resident, command_type, payload, timeout_ms, admission)
-            .await?
-            .typed()
+        self.route_command_typed_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            &mut None,
+        )
+        .await
+    }
+
+    pub(crate) async fn route_command_typed_ordered(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<DaemonResponse> {
+        self.route_command_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            enqueue_done,
+        )
+        .await?
+        .typed()
     }
 
     /// The typed [`Self::route_command_on`]: the handshake's private-channel route.
@@ -296,6 +423,28 @@ impl Supervisor {
             .typed()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_command_ready_typed_ordered(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+        admission: RouteAdmission,
+        enqueue_done: Option<oneshot::Sender<()>>,
+    ) -> Result<DaemonResponse> {
+        self.route_command_ready_ordered(
+            resident,
+            command_type,
+            payload,
+            timeout_ms,
+            admission,
+            enqueue_done,
+        )
+        .await?
+        .typed()
+    }
+
     /// Wait until the resident is route-ready (a live connection whose session
     /// create completed), bailing fast on retired/stopping workers.
     async fn await_route_ready(
@@ -326,6 +475,7 @@ impl Supervisor {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn route_client_command(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -333,9 +483,24 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: String,
         type_name: String,
-        // The connection's raw outbound queue when the caller is the connection dispatch
-        // itself; `None` (supervisor-internal callers) forces the typed path.
         raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
+    ) -> (Vec<Value>, bool) {
+        self.route_client_command_ordered(
+            command, client_id, attached, command_id, type_name, raw_out, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_client_command_ordered(
+        self: &Arc<Self>,
+        command: &DaemonCommand,
+        client_id: &str,
+        attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        command_id: String,
+        type_name: String,
+        raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
+        enqueue_done: Option<oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         // Routing gate: the generic forward requires the `activeSessionId` field
         // (present-but-empty is an unknown session).
@@ -709,12 +874,13 @@ impl Supervisor {
                     Ok(scope) => self
                         .with_session_name_reservation(
                             &scope,
-                            self.route_command_ready(
+                            self.route_command_ready_ordered(
                                 &resident,
                                 worker_command,
                                 payload,
                                 timeout,
                                 admission,
+                                enqueue_done,
                             ),
                         )
                         .await
@@ -723,8 +889,15 @@ impl Supervisor {
                 }
             }
             _ => {
-                self.route_command_ready(&resident, worker_command, payload, timeout, admission)
-                    .await
+                self.route_command_ready_ordered(
+                    &resident,
+                    worker_command,
+                    payload,
+                    timeout,
+                    admission,
+                    enqueue_done,
+                )
+                .await
             }
         };
         // The byte relay: a routed response the supervisor neither edits nor
@@ -1064,10 +1237,26 @@ impl Supervisor {
         // the parent path restores the parent edge a revived decision
         // child's replies route by, and the decision flag must replay or the
         // revived decision child boots the agent engine.
-        let (depth, child_id, parent_session_id, parent_session_path, is_child, decision_child) = {
+        let (
+            depth,
+            child_id,
+            parent_session_id,
+            parent_session_path,
+            is_child,
+            decision_child,
+            subagent_effort,
+        ) = {
             let roster = self.roster.lock().unwrap();
             roster.by_active_session_id(selector).map_or(
-                (0, String::new(), String::new(), String::new(), false, false),
+                (
+                    0,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    None,
+                ),
                 |row| {
                     let parent_session_path = row
                         .summary
@@ -1096,6 +1285,10 @@ impl Supervisor {
                             .and_then(Value::as_str)
                             .is_some_and(|kind| kind == "subagent"),
                         row.summary.get("decisionChild").and_then(Value::as_bool) == Some(true),
+                        row.summary
+                            .get("subagentEffort")
+                            .and_then(Value::as_str)
+                            .and_then(pa_types::ai::subagent_effort_from_str),
                     )
                 },
             )
@@ -1104,10 +1297,14 @@ impl Supervisor {
             .map_or_else(|| "/".to_string(), |info| info.cwd);
         // The identity rides `config.rlmDepth` + `runtime_metadata.rlmChildId` —
         // the keys launch_worker copies into the DURABLE create command's rest.
-        let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
-        if decision_child {
-            config["decisionChild"] = json!(true);
-        }
+        let mut config = saved_session_wake_config(
+            &cwd,
+            depth,
+            decision_child,
+            subagent_effort,
+            is_child,
+            &parent_session_path,
+        );
         let mut runtime_metadata = json!({ "rlmChildId": child_id });
         if is_child {
             runtime_metadata["kind"] = json!("subagent");
@@ -1115,10 +1312,6 @@ impl Supervisor {
                 runtime_metadata["parentSessionId"] = json!(parent_session_id);
             }
             if !parent_session_path.is_empty() {
-                // The spawn's config carries the parent path into the
-                // durable create command's rest; the wake keeps that shape
-                // so a respawn replays it too.
-                config["parentSessionPath"] = json!(parent_session_path);
                 if let Some(board_path) = self.parent_board_path(&parent_session_path).await {
                     config["boardPath"] = board_path;
                 }
@@ -1347,4 +1540,38 @@ pub(crate) fn spliced_client_line(command_id: &str, worker_payload: &[u8]) -> Ve
     }
     line.push(b'\n');
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The saved-session wake replays the row's delegation effort: a
+    /// revived child keeps its prompt layer instead of falling back to
+    /// the settings default (the pre-fix exposure).
+    #[test]
+    fn the_saved_session_wake_config_replays_the_effort() {
+        let config = saved_session_wake_config(
+            "/c",
+            1,
+            false,
+            Some(pa_types::ai::SubagentEffort::Low),
+            true,
+            "/agent/sessions/parent.jsonl",
+        );
+        assert_eq!(config["subagentEffort"], json!("low"));
+        assert_eq!(
+            config["parentSessionPath"],
+            json!("/agent/sessions/parent.jsonl")
+        );
+        // A row without the effort (a session that never pinned one) sends
+        // no key: the revived child resolves the current settings default.
+        let config = saved_session_wake_config("/c", 0, false, None, false, "");
+        assert!(config.get("subagentEffort").is_none());
+        assert!(config.get("parentSessionPath").is_none());
+        // The parent edge stays child-gated.
+        let config =
+            saved_session_wake_config("/c", 0, false, None, false, "/agent/sessions/parent.jsonl");
+        assert!(config.get("parentSessionPath").is_none());
+    }
 }

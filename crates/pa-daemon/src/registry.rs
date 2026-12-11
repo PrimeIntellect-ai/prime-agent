@@ -19,6 +19,7 @@ pub(crate) struct WorkerRequest {
     pub(crate) request_id: String,
     pub(crate) command_type: String,
     pub(crate) payload: Value,
+    pub(crate) committed: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// The worker's reply to one routed request: the typed response tree, or

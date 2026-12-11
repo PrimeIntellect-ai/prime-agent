@@ -46,6 +46,7 @@ pub struct RlmWiring {
     /// durable file): the tree-scoped `rlm.board.*` host requests resolve
     /// the shared board from this file when the manager names none.
     pub board_log_path: Option<std::path::PathBuf>,
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -183,7 +184,7 @@ pub fn wire_session_runtime(
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
-    super::swarm_board::register_board_host_handlers(
+    super::swarm_board::register_board_host_handlers_with_hook(
         board_path.as_deref(),
         &board_session_id,
         &super::swarm_board::live_board_author(
@@ -191,6 +192,7 @@ pub fn wire_session_runtime(
             board_session_file,
             board_session_id.clone(),
         ),
+        rlm.board_post_hook.as_ref(),
         &mut handlers,
     );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {
