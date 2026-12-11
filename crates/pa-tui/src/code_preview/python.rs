@@ -29,9 +29,18 @@ fn python_call_pattern(inner: &str) -> bool {
 
 fn python_low_signal_call_pattern(inner: &str) -> bool {
     re_once!(format!(
-        r"^{S}*(?:await{S}+)?(?:print|len|str|repr|int|float|list|dict|set|tuple){S}*\("
+        r"^{S}*(?:await{S}+)?(?:print|len|str|repr|int|float|list|dict|set|tuple|asyncio\.sleep|time\.sleep){S}*\("
     ))
     .is_match(inner)
+}
+
+fn python_bash_skill_call(line: &str) -> bool {
+    let triple_double = "\"\"\"";
+    let triple_single = concat!("''", "'");
+    re_once!(format!(
+        r#"^{S}*(?:[A-Za-z_][A-Za-z0-9_]*(?:{S}*:\s*[^=]+)?{S}*={S}*)?(?:await{S}+)?bash{S}*\({S}*[fFrR]{{0,2}}(?:{triple_double}|{triple_single}|"|')"#
+    ))
+    .is_match(line)
 }
 
 fn python_print_inner_call(line: &str) -> Option<String> {
@@ -182,7 +191,7 @@ fn python_line_score(
     if python_file_operation(&line, paths).is_some() {
         return 95;
     }
-    if python_subprocess_command(&line).is_some() {
+    if python_subprocess_command(&line).is_some() || python_bash_skill_call(&line) {
         return 90;
     }
     if re_once!(format!(
@@ -398,20 +407,17 @@ fn extract_bash_skill_command(code: &str) -> Option<String> {
     let triple_double = "\"\"\"";
     let triple_single = concat!("''", "'");
     let m = re_once!(format!(
-        r#"{S}*(?:[A-Za-z_][A-Za-z0-9_]*{S}*={S}*)?(?:await{S}+)?bash{S}*\({S}*[rR]?({triple_double}|{triple_single}|"|')"#
+        r#"^{S}*(?:[A-Za-z_][A-Za-z0-9_]*(?:{S}*:\s*[^=]+)?{S}*={S}*)?(?:await{S}+)?bash{S}*\({S}*[fFrR]{{0,2}}({triple_double}|{triple_single}|"|')"#
     ))
     .captures(code)?;
     let quote = m.get(1)?.as_str();
     let start = m.get(0)?.end();
-    // The character before the quote (r/R) marks a raw literal.
-    let head: Vec<char> = code[..start].chars().collect();
-    let quote_chars = quote.chars().count();
-    let prefix_char = if head.len() > quote_chars {
-        head[head.len() - quote_chars - 1]
-    } else {
-        ' '
-    };
-    let raw = matches!(prefix_char, 'r' | 'R');
+    // A leading r/R (including rf/fr) marks a raw string literal.
+    let raw = code[..start - quote.len()]
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, 'r' | 'R' | 'f' | 'F'))
+        .any(|c| matches!(c, 'r' | 'R'));
     let scan = scan_python_string_literal(code, start, quote, raw);
     if !scan.closed || scan.unsupported_escape {
         return None;

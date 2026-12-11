@@ -324,7 +324,12 @@ fn collapsed_line(
     marker.push(Span::raw(" "));
     marker.push(Span::styled(language_label, muted));
     parts.push(marker);
-    if let Some(bash) = dominant {
+    let bash_summary = dominant.or_else(|| {
+        (preview.language == CodePreviewLanguage::Bash)
+            .then_some(details.bash_commands.as_ref())
+            .flatten()
+    });
+    if let Some(bash) = bash_summary {
         let preview = preview_bash_command(&bash.first);
         if !preview.text.is_empty() {
             preview_index = Some(parts.len());
