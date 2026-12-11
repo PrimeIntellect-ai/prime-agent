@@ -1297,7 +1297,7 @@ impl Supervisor {
             .map_or_else(|| "/".to_string(), |info| info.cwd);
         // The identity rides `config.rlmDepth` + `runtime_metadata.rlmChildId` —
         // the keys launch_worker copies into the DURABLE create command's rest.
-        let config = saved_session_wake_config(
+        let mut config = saved_session_wake_config(
             &cwd,
             depth,
             decision_child,
@@ -1310,6 +1310,11 @@ impl Supervisor {
             runtime_metadata["kind"] = json!("subagent");
             if !parent_session_id.is_empty() {
                 runtime_metadata["parentSessionId"] = json!(parent_session_id);
+            }
+            if !parent_session_path.is_empty() {
+                if let Some(board_path) = self.parent_board_path(&parent_session_path).await {
+                    config["boardPath"] = board_path;
+                }
             }
         }
         let create = DaemonCommand::Create {
