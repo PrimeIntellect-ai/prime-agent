@@ -1767,17 +1767,13 @@ mod backfill_tests {
                 crate::program_status::Status::Working
             );
 
-            view.overlay = Some(Overlay::AuthPanel(crate::auth_panel::AuthPanel::new(
-                "Login to Anthropic",
-            )));
+            let mut panel = crate::auth_panel::AuthPanel::new("Login");
+            panel.show_auth_url("https://example.com/".into(), None);
+            view.overlay = Some(Overlay::AuthPanel(panel));
             assert_eq!(
                 session.program_status(&view),
-                crate::program_status::Status::blocked(
-                    crate::program_status::BlockedKind::Auth,
-                    "Login to Anthropic",
-                )
+                crate::program_status::Status::Blocked(crate::program_status::BlockedKind::Auth)
             );
-
             view.overlay = None;
             session.turn_active = false;
             session.settled = Some(crate::program_status::Status::Done);
@@ -1792,10 +1788,14 @@ mod backfill_tests {
             });
             assert_eq!(
                 session.program_status(&view),
-                crate::program_status::Status::blocked(
-                    crate::program_status::BlockedKind::Permission,
-                    "Import session",
+                crate::program_status::Status::Blocked(
+                    crate::program_status::BlockedKind::Permission
                 )
+            );
+            view.overlay = None;
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Done
             );
 
             drop(session);

@@ -228,15 +228,6 @@ impl ProviderAuthSelector {
         }
     }
 
-    /// Concise status message for terminal program-status reporting.
-    pub(crate) fn status_message(&self) -> String {
-        match &self.mode {
-            Mode::Prompt { provider, .. } => format!("Login to {}", provider.name),
-            Mode::List if self.is_logout() => "Saved Credentials".to_string(),
-            Mode::List => "Sign in required".to_string(),
-        }
-    }
-
     fn subtitle(&self) -> String {
         if self.is_logout() && matches!(self.mode, Mode::List) {
             return "Choose a credential to remove.".to_string();
@@ -389,6 +380,14 @@ impl ProviderAuthSelector {
                 }
                 AuthSelectorAction::None
             }
+        }
+    }
+
+    pub(crate) fn blocked_kind(&self) -> crate::program_status::BlockedKind {
+        use crate::program_status::BlockedKind;
+        match self.mode {
+            Mode::List => BlockedKind::Question,
+            Mode::Prompt { .. } => BlockedKind::Auth,
         }
     }
 

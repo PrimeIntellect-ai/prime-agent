@@ -443,17 +443,15 @@ impl AuthPanel {
         self.flow_cancel = Some(cancel);
     }
 
-    /// The panel's current title.
-    #[must_use]
-    pub(crate) fn title(&self) -> &str {
-        &self.title
-    }
-
     /// Whether the team picker owns the panel: its Esc answers the picker and keeps the dialog
     /// mounted (a session cancel unmounts every other state only).
     #[must_use]
     pub fn team_picker_mounted(&self) -> bool {
         matches!(self.input, PanelInput::Teams { .. })
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.auth_url.is_some() || !matches!(self.input, PanelInput::Working)
     }
 
     /// The first line lands under the section title (rendered only while the panel was empty).
@@ -474,10 +472,7 @@ impl AuthPanel {
     /// Whether any content block has landed: the leading blank row renders once content ever
     /// ran, and the section title renders only before it.
     fn content_open(&self) -> bool {
-        self.progress_open
-            || self.waiting.is_some()
-            || self.auth_url.is_some()
-            || !matches!(self.input, PanelInput::Working)
+        self.progress_open || self.waiting.is_some() || self.needs_input()
     }
 
     /// The URL block replaces the content (the progress lines and paste field unmount with it)

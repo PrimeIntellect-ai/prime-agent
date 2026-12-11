@@ -162,19 +162,14 @@ impl OnboardingScreen {
         self.panel = Some(panel);
     }
 
-    /// The active auth panel's title while onboarding mounts a login dialog.
-    #[must_use]
-    pub(crate) fn auth_status_title(&self) -> Option<&str> {
-        let OnboardingPanel::Auth { panel, heading } = self.panel.as_ref()? else {
-            return None;
-        };
-        Some(
-            heading
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| panel.title()),
-        )
+    pub(crate) fn blocked_kind(&self) -> Option<crate::program_status::BlockedKind> {
+        use crate::program_status::BlockedKind;
+        match self.panel.as_ref()? {
+            OnboardingPanel::Auth { panel, .. } => panel.needs_input().then_some(BlockedKind::Auth),
+            OnboardingPanel::Question(_)
+            | OnboardingPanel::TeamQuestion { .. }
+            | OnboardingPanel::Providers(_) => Some(BlockedKind::Question),
+        }
     }
 
     pub fn tick(&mut self) {

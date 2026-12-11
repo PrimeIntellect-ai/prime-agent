@@ -541,9 +541,7 @@ impl SessionUi {
         if self.turn_active || self.run_open || view.retry.is_some() || view.compaction.is_some() {
             crate::program_status::Status::Working
         } else {
-            self.settled
-                .clone()
-                .unwrap_or(crate::program_status::Status::Idle)
+            self.settled.unwrap_or(crate::program_status::Status::Idle)
         }
     }
 
@@ -817,37 +815,15 @@ impl SessionUi {
     }
 }
 
-fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        fallback
-    } else {
-        trimmed
-    }
-}
-
-/// The OSC 7501 blocked status owed while a modal auth or confirmation overlay
-/// waits on user action.
 pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_status::Status> {
     use crate::program_status::{BlockedKind, Status};
-
-    let overlay = view.overlay.as_ref()?;
-    match overlay {
-        Overlay::AuthPanel(panel) => Some(Status::blocked(
-            BlockedKind::Auth,
-            non_empty_or(panel.title(), "Sign in required"),
-        )),
-        Overlay::ProviderAuth(selector) => Some(Status::blocked(
-            BlockedKind::Auth,
-            selector.status_message(),
-        )),
-        Overlay::Confirm { panel, .. } => Some(Status::blocked(
-            BlockedKind::Permission,
-            non_empty_or(panel.title(), "Confirmation required"),
-        )),
-        Overlay::Onboarding(screen) => screen.auth_status_title().map(|title| {
-            Status::blocked(BlockedKind::Auth, non_empty_or(title, "Sign in required"))
-        }),
+    match view.overlay.as_ref()? {
+        Overlay::AuthPanel(panel) => panel
+            .needs_input()
+            .then_some(Status::Blocked(BlockedKind::Auth)),
+        Overlay::ProviderAuth(selector) => Some(Status::Blocked(selector.blocked_kind())),
+        Overlay::Confirm { .. } => Some(Status::Blocked(BlockedKind::Permission)),
+        Overlay::Onboarding(screen) => screen.blocked_kind().map(Status::Blocked),
         Overlay::ModelPicker(_)
         | Overlay::ChoicePicker(_)
         | Overlay::Mcp(_)
@@ -879,6 +855,7 @@ mod program_status_tests {
 
     #[test]
     fn blocking_overlays_map_to_expected_osc7501_statuses() {
+        use crate::provider_auth::{AuthSelectorKind, ProviderAuthSelector};
         let mut v = view();
         assert_eq!(overlay_program_status(&v), None);
 
@@ -887,61 +864,34 @@ mod program_status_tests {
         )));
         assert_eq!(
             overlay_program_status(&v),
-            Some(Status::blocked(
-                BlockedKind::Auth,
-                "Login to Prime Inference"
-            ))
+            None,
+            "a new login flow has no user input yet"
         );
-
-        v.overlay = Some(Overlay::AuthPanel(crate::auth_panel::AuthPanel::new("  ")));
+        let Some(Overlay::AuthPanel(panel)) = &mut v.overlay else {
+            unreachable!()
+        };
+        panel.show_auth_url("https://example.com/login".into(), None);
         assert_eq!(
             overlay_program_status(&v),
-            Some(Status::blocked(BlockedKind::Auth, "Sign in required"))
+            Some(Status::Blocked(BlockedKind::Auth))
         );
 
-        v.overlay = Some(Overlay::ProviderAuth(
-            crate::provider_auth::ProviderAuthSelector::new(
-                crate::provider_auth::AuthSelectorKind::Login,
-                Vec::new(),
-            ),
+        v.overlay = Some(Overlay::ProviderAuth(ProviderAuthSelector::new(
+            AuthSelectorKind::Logout,
+            vec![],
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Question))
+        );
+
+        v.overlay = Some(Overlay::Onboarding(
+            crate::onboarding::OnboardingScreen::new(),
         ));
         assert_eq!(
             overlay_program_status(&v),
-            Some(Status::blocked(BlockedKind::Auth, "Sign in required"))
+            Some(Status::Blocked(BlockedKind::Question))
         );
-
-        v.overlay = Some(Overlay::Confirm {
-            panel: crate::confirm::ConfirmPanel::yes_no("Update Prime Agent", "Install latest?"),
-            pending: PendingConfirm::Update,
-        });
-        assert_eq!(
-            overlay_program_status(&v),
-            Some(Status::blocked(
-                BlockedKind::Permission,
-                "Update Prime Agent"
-            ))
-        );
-
-        let mut onboarding = crate::onboarding::OnboardingScreen::new();
-        v.overlay = Some(Overlay::Onboarding(onboarding));
-        assert_eq!(overlay_program_status(&v), None);
-
-        onboarding = crate::onboarding::OnboardingScreen::welcome();
-        onboarding.mount_panel(crate::onboarding_flow::OnboardingPanel::Auth {
-            panel: Box::new(crate::auth_panel::AuthPanel::onboarding("Login to Prime")),
-            heading: Some("Login with Prime Intellect".to_string()),
-        });
-        v.overlay = Some(Overlay::Onboarding(onboarding));
-        assert_eq!(
-            overlay_program_status(&v),
-            Some(Status::blocked(
-                BlockedKind::Auth,
-                "Login with Prime Intellect"
-            ))
-        );
-
-        v.overlay = Some(Overlay::Reload("Reloading...".to_string()));
-        assert_eq!(overlay_program_status(&v), None);
     }
 }
 

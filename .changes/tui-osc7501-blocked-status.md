@@ -1,1 +1,1 @@
-- Enriched OSC 7501 terminal program status reporting with `blocked` states (`auth` and `permission` kinds plus sanitized base64 `msg`) when auth or confirmation overlays await user action, falling back cleanly when terminals omit `blocked` or specific kinds.
+- Showed a needs-attention indicator in compatible terminals for sign-in prompts, onboarding choices and confirmations without sharing their contents.
