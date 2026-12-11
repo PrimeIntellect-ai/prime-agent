@@ -200,6 +200,18 @@ class ArtifactSkillTest(unittest.TestCase):
                 else:
                     self.assertIn("&quot;a&quot;: 1", viewer)
 
+    def test_image_viewer_url_encodes_special_characters(self) -> None:
+        viewer = self.module._image_viewer("Report", "chart #1?50%.png")
+        self.assertIn('<img src="chart%20%231%3F50%25.png"', viewer)
+        self.assertNotIn('src="chart #1', viewer)
+
+        picture = self._write("pic #1?50%.png", b"\x89PNG fake bytes")
+        fake = self._fake_hf()
+        asyncio.run(self.module.publish(str(picture)))
+        page = fake.staged["index.html"].decode("utf-8")
+        self.assertIn('src="pic%20%231%3F50%25.png"', page)
+        self.assertIn("pic #1?50%.png", fake.staged)
+
     def test_publish_directory_bundle_keeps_user_index(self) -> None:
         bundle = self.tmp / "dashboard"
         bundle.mkdir()
@@ -282,6 +294,59 @@ class ArtifactSkillTest(unittest.TestCase):
                 ):
                     asyncio.run(self.module.publish(str(secret)))
 
+    def test_publish_excludes_symlinks_to_secret_and_vcs_targets(self) -> None:
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+        self._write("bundle/index.html", "<p>ok</p>")
+        self._write("bundle/.env", "TOKEN=1")
+        self._write("bundle/.git/HEAD", "ref: refs/heads/main")
+        self._symlink(bundle / ".env", bundle / "config.txt")
+        self._symlink(bundle / ".git", bundle / "data")
+        fake = self._fake_hf()
+
+        asyncio.run(self.module.publish(str(bundle)))
+
+        staged_names = set(fake.staged)
+        self.assertNotIn("config.txt", staged_names)
+        self.assertFalse(any(name.startswith("data/") for name in staged_names))
+        self.assertEqual(fake.staged["index.html"], b"<p>ok</p>")
+
+        self._symlink(bundle / ".env", self.tmp / "leaked.txt")
+        with self.assertRaisesRegex(
+            self.module.ArtifactError, "secret/VCS exclusion list"
+        ):
+            asyncio.run(self.module.publish(str(self.tmp / "leaked.txt")))
+
+    def test_secret_exclusion_is_case_insensitive(self) -> None:
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+        self._write("bundle/index.html", "<p>ok</p>")
+        for name in (".ENV", ".Env.Local", "Cert.PEM", "ID.KEY", ".SECRETS"):
+            self._write(f"bundle/{name}", "secret")
+        self._write("bundle/.GIT/config", "[core]")
+        self._write("bundle/__PYCACHE__/main.pyc", "bytecode")
+        fake = self._fake_hf()
+
+        asyncio.run(self.module.publish(str(bundle)))
+
+        staged_names = set(fake.staged)
+        for name in (
+            ".ENV",
+            ".Env.Local",
+            "Cert.PEM",
+            "ID.KEY",
+            ".SECRETS",
+            ".GIT/config",
+            "__PYCACHE__/main.pyc",
+        ):
+            self.assertNotIn(name, staged_names)
+        self.assertEqual(staged_names, {"index.html", "README.md"})
+
+        with self.assertRaisesRegex(
+            self.module.ArtifactError, "secret/VCS exclusion list"
+        ):
+            asyncio.run(self.module.publish(str(bundle / ".ENV")))
+
     def test_publish_refuses_symlink_escaping_the_artifact_root(self) -> None:
         bundle = self.tmp / "bundle"
         bundle.mkdir()
@@ -309,6 +374,31 @@ class ArtifactSkillTest(unittest.TestCase):
         self.assertEqual(fake.staged["alias.txt"], b"content")
         self.assertEqual(fake.staged["real.txt"], b"content")
 
+    def test_directory_symlink_alias_keeps_real_directory_and_cycles_terminate(self) -> None:
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+        self._write("bundle/real/asset.txt", "content")
+        # `a-link` sorts before `real`; the real directory must survive.
+        self._symlink(bundle / "real", bundle / "a-link")
+        fake = self._fake_hf()
+
+        asyncio.run(self.module.publish(str(bundle)))
+
+        self.assertEqual(fake.staged["real/asset.txt"], b"content")
+        self.assertEqual(fake.staged["a-link/asset.txt"], b"content")
+
+        cyclic = self.tmp / "cyclic"
+        cyclic.mkdir()
+        self._write("cyclic/index.html", "<p>ok</p>")
+        self._symlink(cyclic, cyclic / "self")
+        fake = self._fake_hf()
+
+        result = asyncio.run(self.module.publish(str(cyclic)))
+
+        self.assertTrue(result["ok"])
+        self.assertFalse(any(name.startswith("self/") for name in fake.staged))
+        self.assertEqual(fake.staged["index.html"], b"<p>ok</p>")
+
     def test_publish_private_by_default_and_public_opt_out(self) -> None:
         page = self._write("page.html", "<p>x</p>")
 
@@ -323,6 +413,47 @@ class ArtifactSkillTest(unittest.TestCase):
         self.assertIn("--public", create)
         self.assertNotIn("--private", create)
         self.assertNotIn("--private", self._upload_call(fake))
+
+    def test_update_enforces_space_visibility_before_upload(self) -> None:
+        page = self._write("page.html", "<p>v2</p>")
+
+        fake = self._fake_hf()
+        result = asyncio.run(
+            self.module.publish(str(page), slug="My Report", update=True)
+        )
+        settings = next(
+            call for call in fake.calls if call[:2] == ["repos", "settings"]
+        )
+        self.assertEqual(
+            settings,
+            ["repos", "settings", result["repo_id"], "--type", "space", "--private"],
+        )
+        create_index = next(
+            i for i, call in enumerate(fake.calls) if call[:2] == ["repos", "create"]
+        )
+        upload_index = next(
+            i for i, call in enumerate(fake.calls) if call[0] == "upload"
+        )
+        self.assertLess(create_index, fake.calls.index(settings))
+        self.assertLess(fake.calls.index(settings), upload_index)
+
+        fake = self._fake_hf()
+        asyncio.run(
+            self.module.publish(str(page), slug="My Report", update=True, private=False)
+        )
+        self.assertIn(
+            ["repos", "settings", "tester/my-report", "--type", "space", "--public"],
+            fake.calls,
+        )
+
+        # Fresh publishes can also reuse an existing Space through
+        # --exist-ok, so they enforce visibility too.
+        fake = self._fake_hf()
+        fresh = asyncio.run(self.module.publish(str(page)))
+        self.assertIn(
+            ["repos", "settings", fresh["repo_id"], "--type", "space", "--private"],
+            fake.calls,
+        )
 
     def test_slug_sanitization_and_fresh_suffix(self) -> None:
         page = self._write("page.html", "<p>x</p>")
@@ -470,13 +601,52 @@ class ArtifactSkillTest(unittest.TestCase):
                 "--format",
                 "json",
                 "--limit",
-                "5",
+                "100",
             ],
             fake.calls,
         )
 
         with self.assertRaises(ValueError):
             asyncio.run(self.module._list_artifacts(limit=0))
+
+    def test_list_limit_applies_after_static_filtering(self) -> None:
+        rows = [
+            {"id": "tester/gradio-app", "sdk": "gradio", "private": False},
+            {"id": "tester/docker-app", "sdk": "docker", "private": False},
+            {
+                "id": "tester/report-a",
+                "sdk": "static",
+                "private": True,
+                "created_at": "2026-12-09T10:00:00+00:00",
+                "likes": 2,
+            },
+            {
+                "id": "tester/report-b",
+                "sdk": "static",
+                "private": True,
+                "created_at": "2026-12-10T10:00:00+00:00",
+                "likes": 3,
+            },
+            {
+                "id": "tester/report-c",
+                "sdk": "static",
+                "private": True,
+                "created_at": "2026-12-11T10:00:00+00:00",
+                "likes": 4,
+            },
+        ]
+        fake = self._fake_hf(ls_rows=rows)
+
+        result = asyncio.run(self.module._list_artifacts(limit=2))
+
+        self.assertEqual(
+            [artifact["repo_id"] for artifact in result["artifacts"]],
+            ["tester/report-a", "tester/report-b"],
+        )
+        ls_call = next(call for call in fake.calls if call[:2] == ["spaces", "ls"])
+        # Non-static rows must not consume the limit: extra rows are
+        # fetched and sliced to `limit` only after the static filter.
+        self.assertEqual(ls_call[ls_call.index("--limit") + 1], "100")
 
     def test_namespace_resolution_precedence(self) -> None:
         page = self._write("page.html", "<p>x</p>")
@@ -522,6 +692,21 @@ class ArtifactSkillTest(unittest.TestCase):
 
         with self.assertRaisesRegex(self.module.ArtifactError, "staging cap"):
             asyncio.run(self.module.publish(str(page)))
+
+        self.assertEqual(fake.commands, ["auth"])
+
+    def test_nested_subdirectories_share_the_staging_cap(self) -> None:
+        bundle = self.tmp / "bundle"
+        bundle.mkdir()
+        self._write("bundle/first/data.bin", b"a" * 600)
+        self._write("bundle/second/data.bin", b"b" * 600)
+        cap = mock.patch.dict(os.environ, {"PRIME_ARTIFACT_MAX_MB": "0.001"})
+        cap.start()
+        self.addCleanup(cap.stop)
+        fake = self._fake_hf()
+
+        with self.assertRaisesRegex(self.module.ArtifactError, "staging cap"):
+            asyncio.run(self.module.publish(str(bundle)))
 
         self.assertEqual(fake.commands, ["auth"])
 

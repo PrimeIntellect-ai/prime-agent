@@ -35,7 +35,7 @@ _SIGN_IN_HINT = "Sign in to Hugging Face first (`hf auth login`)."
 # the character class blocks separators.
 _REPOSITORY_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
-_EXCLUDED_NAMES = frozenset({".env", ".git", "__pycache__", ".DS_Store"})
+_EXCLUDED_NAMES = frozenset({".env", ".git", "__pycache__", ".ds_store"})
 _EXCLUDED_PATTERNS = (".env.*", ".secrets*", "*.pem", "*.key")
 
 _HTML_EXTENSIONS = frozenset({".html", ".htm"})
@@ -241,9 +241,14 @@ def _max_staging_bytes() -> int:
 
 
 def _is_excluded(name: str) -> bool:
-    """Secret and VCS file names that never get staged."""
-    return name in _EXCLUDED_NAMES or any(
-        fnmatch.fnmatchcase(name, pattern) for pattern in _EXCLUDED_PATTERNS
+    """Secret and VCS file names that never get staged.
+
+    Names are matched case-insensitively so case-insensitive filesystems
+    (default macOS and Windows) cannot sneak `.ENV` or `Cert.PEM` through.
+    """
+    lowered = name.lower()
+    return lowered in _EXCLUDED_NAMES or any(
+        fnmatch.fnmatchcase(lowered, pattern) for pattern in _EXCLUDED_PATTERNS
     )
 
 
@@ -253,6 +258,20 @@ def _is_within(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _resolved_is_excluded(resolved: Path, root: Path) -> bool:
+    """Whether a resolved path touches an excluded name below `root`.
+
+    Catches symlinks with ordinary names that resolve to a secret or VCS
+    path inside the artifact root, such as `config.txt -> .env` or
+    `data -> .git`; `_is_excluded` on the entry name alone misses those.
+    """
+    try:
+        relative = resolved.relative_to(root)
+    except ValueError:
+        return False
+    return any(_is_excluded(part) for part in relative.parts)
 
 
 def _charge(total: int, path: Path, limit: int) -> int:
@@ -270,27 +289,40 @@ def _copy_tree(
     destination: Path,
     root: Path,
     limit: int,
-    seen_dirs: set[Path],
+    total: int,
+    ancestors: frozenset[Path],
 ) -> int:
-    """Copy an artifact directory, refusing symlinks that escape `root`."""
-    total = 0
+    """Copy an artifact directory, refusing symlinks that escape `root`.
+
+    `total` is the staging byte count so far; it threads through every
+    recursive call so nested subdirectories share one size cap. `ancestors`
+    holds the directories resolved on the current recursion path; a symlink
+    resolving back into them is a cycle and is skipped, while sibling
+    directories (including the target of a symlinked alias) are still
+    copied, only paying for the duplicated bytes against the cap.
+    """
     for entry in sorted(source.iterdir(), key=lambda item: item.name):
         if _is_excluded(entry.name):
             continue
-        target = destination / entry.name
-        if entry.is_symlink() and not _is_within(entry.resolve(), root):
-            raise ArtifactError(
-                f"refusing to stage {entry}: the symlink escapes the artifact root {root}"
-            )
-        if entry.is_dir():
-            resolved = entry.resolve()
-            # A symlink loop inside the artifact root resolves to an already
-            # copied directory; skip it instead of recursing forever.
-            if resolved in seen_dirs:
+        resolved = entry.resolve()
+        if entry.is_symlink():
+            if not _is_within(resolved, root):
+                raise ArtifactError(
+                    f"refusing to stage {entry}: the symlink escapes the artifact root {root}"
+                )
+            if _resolved_is_excluded(resolved, root):
                 continue
-            seen_dirs.add(resolved)
+        target = destination / entry.name
+        if entry.is_dir():
+            # A symlink loop inside the artifact root resolves to a
+            # directory on the current recursion path; skip it instead of
+            # recursing forever.
+            if resolved in ancestors:
+                continue
             target.mkdir()
-            total += _copy_tree(entry, target, root, limit, seen_dirs)
+            total = _copy_tree(
+                entry, target, root, limit, total, ancestors | {resolved}
+            )
         elif entry.is_file():
             total = _charge(total, entry, limit)
             shutil.copy2(entry, target)
@@ -313,10 +345,19 @@ def _copy_single_file(source: Path, staging: Path, title: str, limit: int) -> No
             f"refusing to publish {source.name}: it matches the artifact "
             "secret/VCS exclusion list"
         )
-    if source.is_symlink() and not _is_within(source.resolve(), source.parent.resolve()):
-        raise ArtifactError(
-            f"refusing to stage {source}: the symlink escapes the artifact root {source.parent}"
-        )
+    root = source.parent.resolve()
+    if source.is_symlink():
+        resolved = source.resolve()
+        if not _is_within(resolved, root):
+            raise ArtifactError(
+                f"refusing to stage {source}: the symlink escapes the artifact root {source.parent}"
+            )
+        if _resolved_is_excluded(resolved, root):
+            raise ArtifactError(
+                f"refusing to publish {source.name}: it is a symlink to "
+                f"{resolved.name}, which matches the artifact secret/VCS "
+                "exclusion list"
+            )
     suffix = source.suffix.lower()
     if suffix in _HTML_EXTENSIONS:
         _charge(0, source, limit)
@@ -379,7 +420,10 @@ def _viewer_document(title: str, body: str) -> str:
 
 
 def _image_viewer(title: str, filename: str) -> str:
-    source = html.escape(filename, quote=True)
+    # Percent-encode the src (the directory viewer already does for links)
+    # so `#`, `?`, `%`, and spaces in filenames request the right path;
+    # visible text stays HTML-escaped only.
+    source = html.escape(urllib.parse.quote(filename), quote=True)
     return (
         f"<h1>{html.escape(title)}</h1>\n"
         f'<figure><img src="{source}" alt="{html.escape(title, quote=True)}"></figure>'
@@ -463,7 +507,7 @@ def _stage_artifact(source: Path, staging: Path, title: str, limit: int) -> None
     """Stage the artifact: copy, generate viewers, write Space metadata."""
     if source.is_dir():
         root = source.resolve()
-        _copy_tree(source, staging, root, limit, {root})
+        _copy_tree(source, staging, root, limit, 0, frozenset({root}))
         index = staging / "index.html"
         if not index.exists():
             index.write_text(_directory_viewer(staging, title), encoding="utf-8")
@@ -497,7 +541,8 @@ async def publish(
             this argument, ``PRIME_ARTIFACT_NAMESPACE``,
             ``artifact.namespace`` in the agent settings, then the
             ``hf auth whoami`` username.
-        private: Host the Space privately (the default).
+        private: Host the Space privately (the default). An existing
+            Space is switched to this visibility before any upload.
         update: With ``slug``, update that Space in place instead of
             publishing a fresh one.
 
@@ -552,6 +597,20 @@ async def publish(
                 "--exist-ok",
             ]
         )
+        # `repos create --exist-ok` reuses an existing Space and then
+        # ignores --private/--public (as does `hf upload --private`), so a
+        # previously public Space would silently stay public. Enforce the
+        # requested visibility before a single file is uploaded.
+        await _hf_output(
+            [
+                "repos",
+                "settings",
+                repo_id,
+                "--type",
+                "space",
+                "--private" if private else "--public",
+            ]
+        )
         upload_args = [
             "upload",
             repo_id,
@@ -590,7 +649,8 @@ async def _list_artifacts(*, namespace: str | None = None, limit: int = 20) -> d
     Args:
         namespace: Hugging Face user or organization; resolved like
             ``publish`` (argument, env, settings, logged-in username).
-        limit: Maximum Spaces to request.
+        limit: Maximum static Spaces to return; extra rows are fetched so
+            non-static Spaces never consume the limit.
 
     Returns:
         ``{"ok": True, "namespace", "artifacts": [{"repo_id", "url",
@@ -601,8 +661,20 @@ async def _list_artifacts(*, namespace: str | None = None, limit: int = 20) -> d
         raise ValueError(f"limit must be a positive integer, got {limit!r}")
 
     resolved = await _resolve_namespace(namespace)
+    # Non-static Spaces must not consume the limit: `hf spaces ls` cannot
+    # filter by SDK, so fetch extra rows, keep `sdk == "static"` only, and
+    # slice to `limit` after that filter.
     stdout = await _hf_output(
-        ["spaces", "ls", "--author", resolved, "--format", "json", "--limit", str(limit)]
+        [
+            "spaces",
+            "ls",
+            "--author",
+            resolved,
+            "--format",
+            "json",
+            "--limit",
+            str(max(limit * 4, 100)),
+        ]
     )
     try:
         rows = json.loads(stdout)
@@ -626,7 +698,7 @@ async def _list_artifacts(*, namespace: str | None = None, limit: int = 20) -> d
                 "likes": row.get("likes") or 0,
             }
         )
-    return {"ok": True, "namespace": resolved, "artifacts": artifacts}
+    return {"ok": True, "namespace": resolved, "artifacts": artifacts[:limit]}
 
 
 async def delete(repo_id: str) -> dict[str, Any]:

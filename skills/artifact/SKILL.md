@@ -76,12 +76,15 @@ What gets staged:
 
 Staging rules:
 
-- Symlinks that escape the artifact root are refused.
-- Secret and VCS files are excluded: `.env`, `.env.*`, `.secrets*`,
-  `.git`, `__pycache__`, `*.pem`, `*.key`, `.DS_Store`. Publishing such a
-  file by name is refused.
-- Total staged size is capped at 100 MiB; `PRIME_ARTIFACT_MAX_MB`
-  overrides the cap.
+- Symlinks that escape the artifact root are refused, and symlinks that
+  resolve to an excluded secret or VCS path are excluded too.
+- Secret and VCS files are excluded (names match case-insensitively):
+  `.env`, `.env.*`, `.secrets*`, `.git`, `__pycache__`, `*.pem`,
+  `*.key`, `.DS_Store`. Publishing such a file by name is refused.
+- The requested visibility is always enforced: an existing Space is
+  switched to private (or public) before any file is uploaded.
+- Total staged size is capped at 100 MiB across all nested
+  subdirectories; `PRIME_ARTIFACT_MAX_MB` overrides the cap.
 - Fresh publishes append a `-<6-hex>` suffix to the sanitized slug
   (`[a-z0-9-]`, max 64 chars) so they never silently overwrite another
   artifact. `update=True` with `slug` keeps the exact sanitized slug and
@@ -97,7 +100,8 @@ Explicit `namespace` argument, then `PRIME_ARTIFACT_NAMESPACE`, then
 
 - `await artifact.list(namespace=None, limit=20)` returns
   `{"ok", "namespace", "artifacts": [{"repo_id", "url", "private",
-  "created_at", "likes"}]}` and keeps static Spaces only.
+  "created_at", "likes"}]}` and keeps static Spaces only;
+  `limit` applies after that filter.
 - `await artifact.delete(repo_id)` permanently deletes `namespace/slug`.
 - `await artifact.whoami()` returns `{"ok", "user", "orgs",
   "default_namespace"}`.
