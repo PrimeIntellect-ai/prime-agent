@@ -1084,15 +1084,7 @@ impl Supervisor {
                         false,
                     ),
                     Err(error) => {
-                        // A typed worker rejection carries its wire info to the client.
-                        let (message, error_info) =
-                            match error.downcast_ref::<TypedCreateRejection>() {
-                                Some(rejection) => (
-                                    rejection.message.clone(),
-                                    Some(rejection.error_info.clone()),
-                                ),
-                                None => (error.to_string(), None),
-                            };
+                        let (message, error_info) = format_create_rejection(&error);
                         (
                             vec![response_line(&response_failure(
                                 Some(&command_id),
@@ -3043,5 +3035,17 @@ mod tests {
         assert_eq!(abort_req.command_type, "abort");
 
         connection.abort();
+    }
+}
+
+pub(crate) fn format_create_rejection(
+    error: &anyhow::Error,
+) -> (String, Option<pa_types::daemon::DaemonErrorInfo>) {
+    match error.downcast_ref::<TypedCreateRejection>() {
+        Some(rejection) => (
+            rejection.message.clone(),
+            Some(rejection.error_info.clone()),
+        ),
+        None => (format!("{error:#}"), None),
     }
 }
