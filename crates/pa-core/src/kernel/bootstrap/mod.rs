@@ -196,8 +196,14 @@ async fn ensure_kernel_python_uncached(
         if !override_python.is_empty() {
             let python = expand_home(&override_python);
             let python_str = python.to_string_lossy().to_string();
+            let has_runtime = has_prime_agent_runtime(&python_str).map_err(|error| {
+                anyhow!(
+                    "PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed: {}: {error}",
+                    python.display()
+                )
+            })?;
             let mut missing = Vec::new();
-            if !has_prime_agent_runtime(&python_str) {
+            if !has_runtime {
                 missing.push(
                     "a current prime-agent-runtime with callable rlm.spawn, rlm.create_session, rlm.host_request, rlm.progress_note, rlm.rename, rlm._set_completion_notices_wired, and explicit harness CRUD methods".to_string(),
                 );

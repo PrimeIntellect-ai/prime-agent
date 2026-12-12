@@ -583,17 +583,31 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(!super::super::disk_memo::disk_memo_path(&venv).exists());
 }
 
-/// Env-mutating tests serialize on this lock: the process env is global.
-/// Unix only: its takers are the unix env-override tests.
+/// Env-mutating tests hold the crate's one env lock. It is a std mutex, so
+/// they are sync tests that drive their futures here instead of awaiting
+/// while holding it.
 #[cfg(unix)]
-static PRIME_AGENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[cfg(unix)]
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    crate::packages::test_support::ENV_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// A caller-owned `PRIME_AGENT_KERNEL_PYTHON` override resolves through
 /// the DIRECT probe and never reads or writes any memo file.
 #[cfg(unix)]
-#[tokio::test]
-async fn custom_override_never_touches_the_disk_memo() {
-    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
+#[test]
+fn custom_override_never_touches_the_disk_memo() {
+    let _guard = lock_env();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -609,9 +623,9 @@ async fn custom_override_never_touches_the_disk_memo() {
     std::env::set_var("HOME", &home);
     std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
     std::env::remove_var("PRIME_AGENT_KERNEL_VENV");
-    let resolved =
-        super::super::ensure_kernel_python(super::super::EnsureKernelPythonOptions::default())
-            .await;
+    let resolved = block_on(super::super::ensure_kernel_python(
+        super::super::EnsureKernelPythonOptions::default(),
+    ));
     match previous_venv {
         Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_VENV", value),
         None => std::env::remove_var("PRIME_AGENT_KERNEL_VENV"),
@@ -635,6 +649,38 @@ async fn custom_override_never_touches_the_disk_memo() {
     assert!(
         found.is_empty(),
         "the override path created no memo file: {found:?}"
+    );
+}
+
+/// An override interpreter this user cannot execute says so instead of
+/// reporting a missing runtime.
+#[cfg(unix)]
+#[test]
+fn override_that_cannot_be_executed_reports_the_spawn_error() {
+    let _guard = lock_env();
+    let dir = tempfile::tempdir().unwrap();
+    let python = dir.path().join("python");
+    // No execute bit: execve fails with EACCES, even for root.
+    std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+    let previous_override = std::env::var("PRIME_AGENT_KERNEL_PYTHON").ok();
+    std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
+    let resolved = block_on(super::super::ensure_kernel_python(
+        super::super::EnsureKernelPythonOptions::default(),
+    ));
+    match previous_override {
+        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
+        None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
+    }
+    let message = resolved
+        .expect_err("a non-executable override fails")
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed: {}: \
+             Permission denied (os error 13)",
+            python.display()
+        )
     );
 }
 
@@ -1515,6 +1561,66 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
     assert!(
         !message.contains("candidate-"),
         "no raw lock-candidate path: {message}"
+    );
+}
+
+/// The verifiers harness bootstraps as root and runs sessions as an
+/// `agent_user`: the venv's interpreter must not live in the installer's
+/// private home. Needs root (to run the interpreter as another user) and uv.
+#[cfg(unix)]
+#[test]
+fn venv_built_by_another_user_runs_its_python() {
+    use std::os::unix::process::CommandExt;
+
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: run as root (the venv python runs as another user)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    set_mode(dir.path(), 0o755);
+    let Ok(uv) = ensure_uv(Some(dir.path())) else {
+        eprintln!("skipped: uv not found");
+        return;
+    };
+    // uv's default install dir follows HOME/XDG_DATA_HOME: make it private, so
+    // only the bootstrap's own install dir lets another user run the python.
+    let home = dir.path().join("installer-home");
+    std::fs::create_dir(&home).unwrap();
+    set_mode(&home, 0o700);
+    let venv = dir.path().join("shared/kernel-venv");
+    std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
+    let created = {
+        let _guard = lock_env();
+        let previous_home = std::env::var_os("HOME");
+        let previous_data_home = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("XDG_DATA_HOME");
+        let created = block_on(create_venv(
+            &UvCommand {
+                executable: &uv,
+                project: Some(dir.path()),
+            },
+            &venv,
+        ));
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(value) = previous_data_home {
+            std::env::set_var("XDG_DATA_HOME", value);
+        }
+        created
+    };
+    created.expect("the venv is created");
+
+    let status = std::process::Command::new(kernel_venv_python(&venv))
+        .args(["-c", "pass"])
+        .uid(65534)
+        .gid(65534)
+        .status();
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "another user runs the venv python: {status:?}"
     );
 }
 

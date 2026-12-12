@@ -431,7 +431,7 @@ fn missing_sidecar_reports_actionable_bootstrap_error() {
     );
 }
 
-/// A `PRIME_AGENT_KERNEL_PYTHON` that lacks the runtime reports the TS override error.
+/// A `PRIME_AGENT_KERNEL_PYTHON` that does not exist reports the override error.
 #[test]
 fn invalid_kernel_python_override_reports_ts_error() {
     let _guard = serial_lock();
@@ -449,8 +449,8 @@ fn invalid_kernel_python_override_reports_ts_error() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("PRIME_AGENT_KERNEL_PYTHON points to a Python missing"),
-        "TS override error missing: {stderr}"
+        stderr.contains("PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed"),
+        "override error missing: {stderr}"
     );
 }
 
