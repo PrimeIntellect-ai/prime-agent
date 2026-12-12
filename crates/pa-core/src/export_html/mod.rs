@@ -124,6 +124,8 @@ fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
         file_index_low: u32,
     }
 
+    // Win32 API symbol name.
+    #[allow(non_snake_case)]
     extern "system" {
         fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
             -> i32;
@@ -194,12 +196,19 @@ fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
             return src_meta.dev() == out_meta.dev() && src_meta.ino() == out_meta.ino();
         }
     }
+    if let Err(error) = std::fs::metadata(output) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return false;
+        }
+    }
     #[cfg(windows)]
     {
         if let (Some(src_id), Some(out_id)) =
             (windows_file_identity(source), windows_file_identity(output))
         {
-            return src_id == out_id;
+            if src_id == out_id && src_id != (0, 0, 0) {
+                return true;
+            }
         }
     }
     if let (Ok(src_canon), Ok(out_canon)) =
@@ -460,13 +469,38 @@ mod tests {
     }
 
     #[test]
-    fn lexical_fallback_matches_equivalent_unresolvable_paths() {
+    fn lexical_fallback_matches_equivalent_paths_and_allows_symlink_parent_traversal_to_new_file() {
         let base = Path::new("/nonexistent-export-check-dir/session.jsonl");
         let dotted = Path::new("/nonexistent-export-check-dir/./sub/../session.jsonl");
         let other = Path::new("/nonexistent-export-check-dir/session.html");
-        assert!(paths_refer_to_same_file(base, base));
-        assert!(paths_refer_to_same_file(base, dotted));
-        assert!(!paths_refer_to_same_file(base, other));
+        assert!(lexical_paths_match(base, base));
+        assert!(lexical_paths_match(base, dotted));
+        assert!(!lexical_paths_match(base, other));
+
+        // A nonexistent output under `<symlink>/../<same-name>` resolves to a
+        // different directory than the source and must not be falsely rejected.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let agent_dir = dir.path().join("agent");
+            let other_root = dir.path().join("other");
+            let other_sub = other_root.join("sub");
+            std::fs::create_dir_all(&agent_dir).expect("agent dir");
+            std::fs::create_dir_all(&other_sub).expect("other sub");
+            let session = fixture_session(dir.path());
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&other_sub, &link).expect("create dir symlink");
+            let safe_output = link.join("..").join("fixture-session.jsonl");
+            assert!(
+                !paths_refer_to_same_file(&session, &safe_output),
+                "nonexistent output reached via symlink/.. is a distinct file"
+            );
+            let exported =
+                export_from_file(&session, Some(safe_output.to_str().unwrap()), &agent_dir)
+                    .expect("export to distinct file via symlink/.. succeeds");
+            assert!(Path::new(&exported).exists());
+            assert!(other_root.join("fixture-session.jsonl").exists());
+        }
     }
 
     #[test]
