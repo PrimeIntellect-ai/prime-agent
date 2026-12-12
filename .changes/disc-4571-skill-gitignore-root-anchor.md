@@ -1,0 +1,1 @@
+- Preserved root-anchored (`/pattern`) and negated (`!/pattern`) `.gitignore`/`.ignore` rules relative to each ignore file's directory during skill discovery so `/sample/` ignores only `<ignore_dir>/sample/` instead of nested `<ignore_dir>/group/sample/`.

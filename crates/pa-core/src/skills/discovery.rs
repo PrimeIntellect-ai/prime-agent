@@ -161,7 +161,7 @@ pub(crate) fn load_skill_from_file(
 /// (source file, prefixed pattern) pairs; the matcher rebuilds on demand.
 struct DiscoveryState {
     root: PathBuf,
-    lines: Vec<(PathBuf, String)>,
+    lines: Vec<String>,
 }
 
 impl DiscoveryState {
@@ -177,25 +177,23 @@ impl DiscoveryState {
             let Ok(content) = std::fs::read_to_string(&ignore_path) else {
                 continue;
             };
-            let patterns: Vec<String> = content
-                .lines()
-                .filter_map(|line| prefix_ignore_pattern(line, &prefix))
-                .collect();
-            for pattern in patterns {
-                self.lines.push((ignore_path.clone(), pattern));
-            }
+            self.lines.extend(
+                content
+                    .lines()
+                    .filter_map(|line| prefix_ignore_pattern(line, &prefix)),
+            );
         }
     }
 
-    fn ignores(&self, rel_path: &str, is_dir: bool) -> bool {
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&self.root);
-        for (source, line) in &self.lines {
-            let _ = builder.add_line(Some(source.clone()), line);
+        for line in &self.lines {
+            let _ = builder.add_line(None, line);
         }
         let matcher = builder
             .build()
             .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
-        matches!(matcher.matched(rel_path, is_dir), ignore::Match::Ignore(_))
+        matches!(matcher.matched(path, is_dir), ignore::Match::Ignore(_))
     }
 }
 
@@ -207,18 +205,24 @@ fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
     if trimmed.starts_with('#') && !trimmed.starts_with("\\#") {
         return None;
     }
-    let mut pattern = line.to_string();
-    let mut negated = false;
-    if pattern.starts_with('!') {
-        negated = true;
-        pattern = pattern[1..].to_string();
-    } else if pattern.starts_with("\\!") {
-        pattern = pattern[1..].to_string();
-    }
-    if pattern.starts_with('/') {
-        pattern = pattern[1..].to_string();
-    }
-    let prefixed = format!("{prefix}{pattern}");
+    let (negated, rest) = if let Some(rest) = line.strip_prefix('!') {
+        (true, rest)
+    } else {
+        (false, line)
+    };
+    let (anchored, body) = if let Some(body) = rest.strip_prefix('/') {
+        (true, body)
+    } else {
+        (false, rest)
+    };
+    let has_internal_slash = body.trim_end_matches('/').contains('/');
+    let prefixed = if anchored || has_internal_slash {
+        format!("/{prefix}{body}")
+    } else if prefix.is_empty() {
+        body.to_string()
+    } else {
+        format!("/{prefix}**/{body}")
+    };
     Some(if negated {
         format!("!{prefixed}")
     } else {
@@ -285,12 +289,7 @@ fn load_skills_from_dir_internal(
     }
     // SKILL.md in this directory: stop after loading it.
     if let Some((path, is_file, _)) = names.first() {
-        let rel = path
-            .strip_prefix(&state.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if *is_file && !state.ignores(&rel, false) {
+        if *is_file && !state.ignores(path, false) {
             let (skill, file_diagnostics) = load_skill_from_file(path, source);
             if let Some(skill) = skill {
                 skills.push(skill);
@@ -326,24 +325,15 @@ fn load_skills_from_dir_internal(
             Some(meta) => (meta.is_dir(), meta.is_file()),
             None => continue,
         };
-        let rel = path
-            .strip_prefix(&state.root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let ignore_path = if is_dir { format!("{rel}/") } else { rel };
-        if state.ignores(&ignore_path, is_dir) {
+        if state.ignores(&path, is_dir) {
             continue;
         }
         if is_dir {
-            // Recurse: children inherit this dir's ignore rules; sibling
-            // directories see rules children discovered too (TS shares one ig).
             let sub_state = DiscoveryState {
                 root: state.root.clone(),
                 lines: state.lines.clone(),
             };
-            let (sub, sub_state) = load_skills_from_dir_internal(&path, source, false, sub_state);
-            state.lines = sub_state.lines;
+            let (sub, _) = load_skills_from_dir_internal(&path, source, false, sub_state);
             skills.extend(sub.skills);
             diagnostics.extend(sub.diagnostics);
             continue;
@@ -364,4 +354,83 @@ fn load_skills_from_dir_internal(
         },
         state,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_skill(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).expect("create skill dir");
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: test skill {name}\n---\n# {name}\n"),
+        )
+        .expect("write SKILL.md");
+    }
+
+    fn skill_names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = load_skills_from_dir(root, "user")
+            .skills
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn root_anchored_gitignore_ignores_only_root_directory_not_nested_match() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join(".gitignore"), "/sample/\n").expect("write .gitignore");
+        write_skill(&dir.path().join("sample/root-demo"), "root-demo");
+        write_skill(&dir.path().join("group/sample/nested-demo"), "nested-demo");
+
+        assert_eq!(skill_names(dir.path()), vec!["nested-demo"]);
+    }
+
+    #[test]
+    fn negated_root_anchored_rule_re_includes_only_root_match() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join(".gitignore"), "sample/\n!/sample/\n")
+            .expect("write .gitignore");
+        write_skill(&dir.path().join("sample/root-demo"), "root-demo");
+        write_skill(&dir.path().join("group/sample/nested-demo"), "nested-demo");
+
+        assert_eq!(skill_names(dir.path()), vec!["root-demo"]);
+    }
+
+    #[test]
+    fn nested_gitignore_anchors_relative_to_its_own_directory_without_leaking_to_siblings() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("group")).expect("create group");
+        std::fs::write(
+            dir.path().join("group/.gitignore"),
+            "/sample/\nlocal-skip/\n",
+        )
+        .expect("write nested .gitignore");
+
+        write_skill(&dir.path().join("sample/top-demo"), "top-demo");
+        write_skill(
+            &dir.path().join("group/sample/group-root-demo"),
+            "group-root-demo",
+        );
+        write_skill(
+            &dir.path().join("group/sub/sample/group-nested-demo"),
+            "group-nested-demo",
+        );
+        write_skill(
+            &dir.path().join("group/sub/local-skip/hidden-local"),
+            "hidden-local",
+        );
+        write_skill(
+            &dir.path().join("sibling/local-skip/sibling-visible"),
+            "sibling-visible",
+        );
+
+        assert_eq!(
+            skill_names(dir.path()),
+            vec!["group-nested-demo", "sibling-visible", "top-demo"]
+        );
+    }
 }
