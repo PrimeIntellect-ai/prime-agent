@@ -440,7 +440,7 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
                 .await;
             ResponseData::Present(result)
         }
-        pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
+        pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip) => {
             // TS `compaction_end` omits an undefined `result` (the skip
             // is observable, the result is not).
             state
@@ -451,7 +451,7 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
                     None,
                 ))
                 .await;
-            return Err(message.to_string());
+            return Err(skip.user_message().to_string());
         }
     };
     Ok(outcome_value)

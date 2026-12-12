@@ -587,11 +587,10 @@ pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
         .or_else(|| first_fallback_model(options.available_models))
 }
 
-/// The substitute for a default the live catalog does not serve: preferring
-/// the provider's canonical default if served, else the configured twin in
-/// `available_models` of the first fallback-eligible model of `provider` in
-/// server order, else the first fallback-eligible served one. `claude-fable-*`
-/// is never chosen as an implicit substitute.
+/// The substitute for a default the live catalog does not serve: the
+/// configured twin in `available_models` of the first fallback-eligible model
+/// of `provider` in server order, else the first fallback-eligible served one.
+/// `claude-fable-*` is never chosen as an implicit substitute.
 fn first_live_served_model<'a>(
     provider: &str,
     live_models: &'a [Model],
@@ -601,17 +600,6 @@ fn first_live_served_model<'a>(
         .iter()
         .filter(|model| model.provider == provider && !is_excluded_fallback_model(model))
         .collect();
-    if let Some(default_id) = default_model_per_provider(provider) {
-        if let Some(default_served) = served.iter().copied().find(|model| model.id == default_id) {
-            return available_models
-                .iter()
-                .find(|available| {
-                    available.provider == default_served.provider
-                        && available.id == default_served.id
-                })
-                .or(Some(default_served));
-        }
-    }
     served
         .iter()
         .copied()

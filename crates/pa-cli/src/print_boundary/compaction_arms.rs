@@ -93,12 +93,12 @@ impl TurnBoundary {
             }
             // A skip consumed the request: the durable warning row plus
             // the `compaction_end` event.
-            Some(Ok(CompactOutcome::Skipped(message))) => {
+            Some(Ok(CompactOutcome::Skipped(skip))) => {
                 self.end_unsuccessfully(
                     engine,
                     CompactionOutcomeReason::Requested,
                     CompactionOutcomeKind::Skipped,
-                    &format!("Requested compaction skipped: {message}"),
+                    &format!("Requested compaction skipped: {}", skip.user_message()),
                     scheduled
                         .as_ref()
                         .and_then(|pending| pending.instructions.as_deref()),
@@ -139,12 +139,12 @@ impl TurnBoundary {
                                 None,
                             ));
                         }
-                        Ok(CompactOutcome::Skipped(message)) => {
+                        Ok(CompactOutcome::Skipped(skip)) => {
                             self.end_unsuccessfully(
                                 engine,
                                 CompactionOutcomeReason::Threshold,
                                 CompactionOutcomeKind::Skipped,
-                                &format!("Auto-compaction skipped: {message}"),
+                                &format!("Auto-compaction skipped: {}", skip.user_message()),
                                 None,
                             )
                             .await;
@@ -287,12 +287,12 @@ impl TurnBoundary {
                 Ok(OverflowOutcome::RetryTurn)
             }
             // A skipped overflow recovery does not re-issue.
-            Ok(CompactOutcome::Skipped(message)) => {
+            Ok(CompactOutcome::Skipped(skip)) => {
                 self.end_unsuccessfully(
                     engine,
                     CompactionOutcomeReason::Overflow,
                     CompactionOutcomeKind::Skipped,
-                    &format!("Auto-compaction skipped: {message}"),
+                    &format!("Auto-compaction skipped: {}", skip.user_message()),
                     custom_instructions.as_deref(),
                 )
                 .await;

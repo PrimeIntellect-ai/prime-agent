@@ -195,7 +195,9 @@ async fn prewarmed_kernel_lands_compaction_notice_without_tool_use() {
         .expect("compact");
     let run = match compacted {
         CompactOutcome::Ran(run) => run,
-        CompactOutcome::Skipped(reason) => panic!("compaction must run, skipped: {reason}"),
+        CompactOutcome::Skipped(skip) => {
+            panic!("compaction must run, skipped: {}", skip.user_message())
+        }
     };
     let notice = run
         .ipython_state
