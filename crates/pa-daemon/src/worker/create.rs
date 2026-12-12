@@ -432,6 +432,12 @@ impl Worker {
         if !store.path.as_os_str().is_empty() {
             self.engine.set_session_file(store.path.clone());
         }
+        // The session's inbox opens with the session (before the closed
+        // marker clears below), so notices route into it before the first
+        // build.
+        if let Some(agent_engine) = &self.agent_engine {
+            agent_engine.open_inbox();
+        }
         // `--no-session` trees share one ephemeral temp-dir board file across
         // the root and every spawned descendant; an inherited `boardPath` from
         // a `--no-session` parent takes precedence so descendants stay on the
@@ -678,6 +684,12 @@ impl Worker {
                 pa_core::models::ModelRegistry::create(auth, agent_dir.join("models.json"));
             let _ = registry.refresh_available_models().await;
         });
+        // Mail that waited while the session was closed (or arrived
+        // before this worker) gets one arrival notice, once the session's
+        // identity and queue modes are bound.
+        if let Some(router) = &self.inbox_router {
+            router.announce_waiting();
+        }
         self.work_notify.notify_one();
         // Warm the context-tree cache at session open, so an early `/context`
         // answers from it instead of walking the artifact tree inline.

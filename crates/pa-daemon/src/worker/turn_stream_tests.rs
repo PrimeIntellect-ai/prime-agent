@@ -59,7 +59,6 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         pending_next_turn: Vec::new(),
         active_action: None,
         inbox_wake_due: None,
-        inbox_batch_allow_inline: true,
         inbox_shown_unaccepted: std::collections::BTreeSet::new(),
         run_cut_at_tool_boundary: false,
         running_tool_calls: std::collections::HashSet::new(),
@@ -86,8 +85,6 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
             worker_token: String::new(),
         },
         herdr: std::sync::Arc::new(std::sync::Mutex::new(crate::herdr::HerdrReporter::default())),
-        inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals::default(),
-        inbox_engine: None,
     }
 }
 

@@ -4,14 +4,49 @@
 //! successes into its own row, a run cut at a tool boundary continues at
 //! once while a run that ended on its own holds the successes that landed
 //! during it, and a delivery consumes the items it shows.
-use super::inbox_queue_tests::{routing_state, steering_rows};
 use super::*;
-use pa_core::session_engine::inbox::{InboxArrivals, InboxNotice, SessionInbox};
+use pa_core::session_engine::inbox::{InboxNotice, SessionInbox};
 
 /// The default `agentInbox.successHoldMs` (30 s) and `idleDebounceMs` (5 s).
 const HOLD: Duration = Duration::from_secs(30);
 const DEBOUNCE: Duration = Duration::from_secs(5);
 const JUST_BEFORE_THE_HOLD: Duration = Duration::from_millis(29_999);
+
+/// A scripted worker (its runner takes queued rows) and an inbox store in
+/// its session dir.
+fn routing_state() -> (Arc<Worker>, Arc<SessionInbox>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("pa-worker-wake-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let worker = Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: dir.join("worker.sock"),
+            supervisor_socket_path: PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "target-session".to_string(),
+            agent_dir: dir.join("agent"),
+            recovery_journal_path: dir.join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "responses": ["ack"] })),
+        },
+        None,
+    ));
+    *worker.recovery.lock().unwrap() =
+        Some(WorkerRecoveryJournal::open(&worker.config.recovery_journal_path).unwrap());
+    let inbox = Arc::new(SessionInbox::open(Some(&dir)));
+    (worker, inbox, dir)
+}
+
+fn steering_rows(worker: &Worker) -> Vec<String> {
+    worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .map(|item| item.message.clone())
+        .collect()
+}
 
 fn notice(class: &'static str, text: &str, exit_code: i64) -> InboxNotice {
     InboxNotice {
@@ -30,36 +65,22 @@ fn bash_done(pid: u32, exit_code: i64) -> InboxNotice {
     )
 }
 
-fn admit(
-    worker: &Worker,
-    notify: &Arc<crate::worker::WorkNotify>,
-    inbox: &Arc<SessionInbox>,
-    arrivals: &InboxArrivals,
-    notice: InboxNotice,
-) {
-    admit_on(worker, notify, inbox, arrivals, notice, Lane::Steering);
+fn admit(worker: &Worker, inbox: &SessionInbox, notice: InboxNotice) {
+    admit_on(worker, inbox, notice, Lane::Steering);
 }
 
-fn admit_on(
-    worker: &Worker,
-    notify: &Arc<crate::worker::WorkNotify>,
-    inbox: &Arc<SessionInbox>,
-    arrivals: &InboxArrivals,
-    notice: InboxNotice,
-    lane: Lane,
-) {
-    admit_inbox_notice(
-        &worker.recovery,
-        &worker.core,
-        notify,
+fn admit_on(worker: &Worker, inbox: &SessionInbox, notice: InboxNotice, lane: Lane) {
+    let wake_delay = wake_delay(&notice, None);
+    store_and_announce(
+        &mut worker.core.lock().unwrap(),
         inbox,
-        arrivals,
+        false,
         notice,
         lane,
-        || false,
-        None,
+        wake_delay,
+        true,
     )
-    .expect("the admission succeeds");
+    .unwrap();
 }
 
 fn hold(worker: &Worker) -> Option<tokio::time::Instant> {
@@ -71,25 +92,17 @@ fn hold(worker: &Worker) -> Option<tokio::time::Instant> {
 }
 
 /// Take the queued arrival row the way the runner's pickup does.
-fn pick_up(
-    worker: &Worker,
-    arrivals: &InboxArrivals,
-    inbox: &Arc<SessionInbox>,
-) -> (String, Option<String>) {
+fn pick_up(worker: &Worker, inbox: &SessionInbox) -> (String, Option<String>) {
     let mut core = worker.core.lock().unwrap();
     let mut item = core.steering.pop_front().expect("the queued arrival row");
-    deliver_inbox_arrival_row_locked(&mut core, &mut item, arrivals, inbox);
+    deliver_inbox_arrival_row_locked(&mut core, &mut item, inbox, true);
     (item.message, item.preview)
 }
 
 /// Pick the row up and accept its transcript row, as a turn does.
-fn deliver(
-    worker: &Worker,
-    arrivals: &InboxArrivals,
-    inbox: &Arc<SessionInbox>,
-) -> (String, Option<String>) {
-    let delivered = pick_up(worker, arrivals, inbox);
-    consume_shown_inbox_items_locked(&mut worker.core.lock().unwrap(), arrivals, inbox);
+fn deliver(worker: &Worker, inbox: &SessionInbox) -> (String, Option<String>) {
+    let delivered = pick_up(worker, inbox);
+    consume_shown_inbox_items_locked(&mut worker.core.lock().unwrap(), inbox);
     delivered
 }
 
@@ -100,10 +113,10 @@ fn deliver(
 /// a waiting agent message still do.
 #[tokio::test(start_paused = true)]
 async fn a_background_wake_never_cuts_the_running_turn() {
-    let (worker, inbox, arrivals, notify) = routing_state();
+    let (worker, inbox, _dir) = routing_state();
     worker.core.lock().unwrap().busy = true;
     // A bash-done-only arrival row: the session's own work, no cut.
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
+    admit(&worker, &inbox, bash_done(1, 0));
     {
         let core = worker.core.lock().unwrap();
         assert!(
@@ -115,9 +128,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     // brings a new delivery, so it cuts the run again.
     admit(
         &worker,
-        &notify,
         &inbox,
-        &arrivals,
         notice(
             pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             "hello",
@@ -141,10 +152,10 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     {
         let mut core = worker.core.lock().unwrap();
         let mut item = core.steering.pop_front().expect("the queued arrival row");
-        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, false);
+        deliver_inbox_arrival_row_locked(&mut core, &mut item, &inbox, false);
     }
     worker.core.lock().unwrap().busy = true;
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(2, 0));
+    admit(&worker, &inbox, bash_done(2, 0));
     {
         let mut core = worker.core.lock().unwrap();
         assert!(
@@ -173,22 +184,18 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         );
         core.steering.pop_back();
     }
-    // The carryover: a coalescing arrival keeps the bit while the agent
-    // message still waits (the restored-row path after a restart relies
-    // on the same rule — the batch is gone, the bit rides the row), and
-    // a read that drains the message re-renders it away.
+    // A coalescing arrival keeps the bit while the agent message still
+    // waits, and a read that drains the message retracts the row.
     admit(
         &worker,
-        &notify,
         &inbox,
-        &arrivals,
         notice(
             pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             "hello again",
             0,
         ),
     );
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(4, 0));
+    admit(&worker, &inbox, bash_done(4, 0));
     {
         let core = worker.core.lock().unwrap();
         assert!(
@@ -205,7 +212,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
                 .map(|message| message.id.clone())
                 .collect::<std::collections::BTreeSet<_>>(),
         );
-        refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+        refresh_inbox_wake_rows(&mut core, &inbox);
         assert!(
             !steering_cuts_run(&core, Some(&inbox)),
             "the drained agent message no longer stops the running turn"
@@ -216,9 +223,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     // re-justify the cut after the row's own agent message is consumed.
     admit(
         &worker,
-        &notify,
         &inbox,
-        &arrivals,
         notice(
             pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             "already shown",
@@ -231,7 +236,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         let mut item = core.steering.pop_front().expect("the shown row");
         // The inline route shows the agent message; it stays waiting
         // until the transcript row is accepted.
-        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, true);
+        deliver_inbox_arrival_row_locked(&mut core, &mut item, &inbox, true);
         assert!(
             !core.inbox_shown_unaccepted.is_empty(),
             "the delivery marked the agent message shown"
@@ -240,16 +245,14 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     worker.core.lock().unwrap().busy = true;
     admit(
         &worker,
-        &notify,
         &inbox,
-        &arrivals,
         notice(
             pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             "the row's own",
             0,
         ),
     );
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(5, 0));
+    admit(&worker, &inbox, bash_done(5, 0));
     {
         let core = worker.core.lock().unwrap();
         assert!(
@@ -272,7 +275,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
         let mut withdraw = std::collections::BTreeSet::new();
         withdraw.insert(own);
         inbox.withdraw_ids(&withdraw);
-        refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+        refresh_inbox_wake_rows(&mut core, &inbox);
         assert!(
             !steering_cuts_run(&core, Some(&inbox)),
             "an already-shown agent message behind the consumed one must not keep the cut alive"
@@ -322,16 +325,11 @@ async fn a_background_wake_never_cuts_the_running_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn an_idle_success_is_held_and_delivers_at_the_hold_expiry() {
-    let (worker, inbox, arrivals, _) = routing_state();
+    let (worker, inbox, _dir) = routing_state();
     let start = tokio::time::Instant::now();
     // The worker's own runner takes the row: it parks until the due time.
-    admit(
-        &worker,
-        &worker.work_notify,
-        &inbox,
-        &arrivals,
-        bash_done(1, 0),
-    );
+    admit(&worker, &inbox, bash_done(1, 0));
+    worker.work_notify.notify_one();
     assert_eq!(hold(&worker), Some(start + HOLD));
     tokio::time::advance(JUST_BEFORE_THE_HOLD).await;
     for _ in 0..50 {
@@ -369,25 +367,25 @@ async fn a_waking_arrival_flushes_the_held_successes_into_its_row() {
             0,
         ),
     ] {
-        let (worker, inbox, arrivals, notify) = routing_state();
-        admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
+        let (worker, inbox, _dir) = routing_state();
+        admit(&worker, &inbox, bash_done(1, 0));
         tokio::time::advance(Duration::from_secs(10)).await;
-        admit(&worker, &notify, &inbox, &arrivals, bash_done(2, 0));
+        admit(&worker, &inbox, bash_done(2, 0));
         let flushed_at = tokio::time::Instant::now();
-        admit(&worker, &notify, &inbox, &arrivals, waking);
+        admit(&worker, &inbox, waking);
         assert_eq!(hold(&worker), Some(flushed_at + DEBOUNCE));
         let rows = steering_rows(&worker);
         assert_eq!(rows.len(), 1, "one row carries all three: {rows:?}");
-        assert!(rows[0].0.contains("3 new"), "{rows:?}");
+        assert!(rows[0].contains("3 new"), "{rows:?}");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_success_landing_in_a_turn_joins_it_or_is_held_after_it() {
-    let (worker, inbox, arrivals, notify) = routing_state();
+    let (worker, inbox, _dir) = routing_state();
     worker.core.lock().unwrap().busy = true;
     let start = tokio::time::Instant::now();
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
+    admit(&worker, &inbox, bash_done(1, 0));
     // The run was cut at a tool boundary: the row continues the turn now.
     {
         let mut core = worker.core.lock().unwrap();
@@ -418,9 +416,9 @@ async fn a_success_landing_in_a_turn_joins_it_or_is_held_after_it() {
 
 #[tokio::test]
 async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
-    let (worker, inbox, arrivals, notify) = routing_state();
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
-    let (text, preview) = deliver(&worker, &arrivals, &inbox);
+    let (worker, inbox, dir) = routing_state();
+    admit(&worker, &inbox, bash_done(1, 0));
+    let (text, preview) = deliver(&worker, &inbox);
     assert_eq!(inbox.count().0, 0, "the shown item is consumed");
     assert!(
         text.contains("1 new message (bash-done); shown below and marked read; total waiting: 0.\n\n[bash-done pid:1 exit:0]"),
@@ -428,7 +426,9 @@ async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
     );
     assert!(!text.contains("rlm.inbox.read()"), "{text}");
     assert_eq!(preview.as_deref(), Some("Inbox: 1 new message (bash-done)"));
-    let journal = std::fs::read_to_string(inbox.journal_path().unwrap()).unwrap();
+    let journal =
+        std::fs::read_to_string(dir.join(pa_core::session_engine::inbox::INBOX_JOURNAL_FILE))
+            .unwrap();
     assert!(
         journal
             .lines()
@@ -440,10 +440,10 @@ async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
 
     // Above the inline limit a success is one shown line; a failure is
     // only counted and waits for a read.
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(2, 0));
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(3, 0));
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(4, 7));
-    let (text, _) = deliver(&worker, &arrivals, &inbox);
+    admit(&worker, &inbox, bash_done(2, 0));
+    admit(&worker, &inbox, bash_done(3, 0));
+    admit(&worker, &inbox, bash_done(4, 7));
+    let (text, _) = deliver(&worker, &inbox);
     assert_eq!(
         inbox
             .waiting_messages()
@@ -464,9 +464,9 @@ async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
 
 #[tokio::test]
 async fn a_picked_row_that_is_never_accepted_leaves_its_items_waiting() {
-    let (worker, inbox, arrivals, notify) = routing_state();
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
-    let (text, _) = pick_up(&worker, &arrivals, &inbox);
+    let (worker, inbox, _dir) = routing_state();
+    admit(&worker, &inbox, bash_done(1, 0));
+    let (text, _) = pick_up(&worker, &inbox);
     assert!(text.contains("shown below and marked read"), "{text}");
     // The turn settles (an abort, a compaction) before the row is accepted.
     worker.core.lock().unwrap().inbox_shown_unaccepted.clear();
@@ -482,13 +482,11 @@ async fn a_picked_row_that_is_never_accepted_leaves_its_items_waiting() {
 
 #[tokio::test(start_paused = true)]
 async fn a_sole_follow_up_arrival_waits_out_the_debounce() {
-    let (worker, inbox, arrivals, notify) = routing_state();
+    let (worker, inbox, _dir) = routing_state();
     let start = tokio::time::Instant::now();
     admit_on(
         &worker,
-        &notify,
         &inbox,
-        &arrivals,
         notice(
             pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             "hello",
@@ -499,15 +497,24 @@ async fn a_sole_follow_up_arrival_waits_out_the_debounce() {
     assert_eq!(hold(&worker), Some(start + DEBOUNCE));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_heartbeat_fire_is_due_at_once() {
+    let (worker, inbox, _dir) = routing_state();
+    admit(
+        &worker,
+        &inbox,
+        notice(pa_types::inbox_notice::INBOX_CLASS_HEARTBEAT, "tick", 0),
+    );
+    assert_eq!(hold(&worker), None);
+}
+
 #[tokio::test]
 async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arrival() {
-    let (worker, inbox, arrivals, notify) = routing_state();
+    let (worker, inbox, _dir) = routing_state();
     // 1. Admit an agent message and pick it up inline (marks it shown-unaccepted).
     admit(
         &worker,
-        &notify,
         &inbox,
-        &arrivals,
         pa_core::session_engine::inbox::InboxNotice {
             class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             sender: Some("peer".to_string()),
@@ -518,14 +525,14 @@ async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arriva
     {
         let mut core = worker.core.lock().unwrap();
         let mut item = core.steering.pop_front().expect("agent message arrival");
-        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, true);
+        deliver_inbox_arrival_row_locked(&mut core, &mut item, &inbox, true);
         assert!(!core.inbox_shown_unaccepted.is_empty());
     }
     // 2. While the turn is still running (unaccepted), a bash-done arrives and
     //    queues an arrival row stamped `deliversAgentMessage: false` because
     //    the waiting agent message is excluded via `inbox_shown_unaccepted`.
     worker.core.lock().unwrap().busy = true;
-    admit(&worker, &notify, &inbox, &arrivals, bash_done(7, 0));
+    admit(&worker, &inbox, bash_done(7, 0));
     {
         let core = worker.core.lock().unwrap();
         assert!(

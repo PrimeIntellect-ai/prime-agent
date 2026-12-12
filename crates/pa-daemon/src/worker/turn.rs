@@ -2,12 +2,11 @@
 //! engine, and settles the result.
 use super::{
     checkpoint_queue_recovery, compact_action_label, consume_shown_inbox_items_locked,
-    create_daemon_event_meta, deliver_inbox_arrival_row_for_route_locked,
-    emit_refinement_event_for_session, gather_delivery_batch, json, oneshot, session_snapshot,
-    AssistantSnapshot, DaemonOutbound, EngineEvent, EventPump, Lane, Map, Notify, OutboundFrame,
-    PromptRequest, QueueCheckpoint, QueuedItem, Result, SessionActionSnapshot, SessionCore,
-    SessionEngine, TurnSettle, Value, WorkerRecoveryJournal, ABORTED_TURN_SETTLE_ERROR,
-    INBOX_ARRIVAL_QUEUE_KEY,
+    create_daemon_event_meta, deliver_inbox_arrival_row_locked, emit_refinement_event_for_session,
+    gather_delivery_batch, json, oneshot, session_snapshot, AssistantSnapshot, DaemonOutbound,
+    EngineEvent, EventPump, Lane, Map, Notify, OutboundFrame, PromptRequest, QueueCheckpoint,
+    QueuedItem, Result, SessionActionSnapshot, SessionCore, SessionEngine, TurnSettle, Value,
+    WorkerRecoveryJournal, ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY,
 };
 
 use std::sync::{Arc, Mutex};
@@ -32,10 +31,6 @@ pub(super) struct TurnRunner {
     /// runner reads it at every boundary so a create-time rebind is always
     /// current.
     pub(super) herdr: std::sync::Arc<std::sync::Mutex<crate::herdr::HerdrReporter>>,
-    /// The batch the queued inbox arrival row covers (the worker's
-    /// `inbox_arrivals`) and the engine whose live inbox it consumes from.
-    pub(super) inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals,
-    pub(super) inbox_engine: Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>,
 }
 
 /// The idle-passivation context on the turn runner: the worker token
@@ -50,19 +45,11 @@ impl TurnRunner {
     pub(super) async fn run(self) {
         loop {
             let engine = self.engine.clone();
-            // The live inbox store and routing policy, fetched before the core
-            // lock (settings lookup touches disk and the inbox slot has its own
-            // mutex): a picked arrival row consumes from it.
-            let inbox_engine = self
-                .inbox_engine
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade);
-            let inbox = inbox_engine
-                .as_deref()
-                .and_then(crate::agent_engine::AgentSessionEngine::inbox);
-            let allow_inline = inbox_engine
-                .as_deref()
-                .is_none_or(crate::agent_inbox::allow_inline_delivery);
+            // The live inbox store and the delivery-time routing, read
+            // before the core lock (the settings lookup touches the disk):
+            // a picked arrival row consumes from the store.
+            let inbox = engine.inbox_store();
+            let allow_inline = engine.inbox_allows_inline();
             let mut inbox_hold = None;
             let item: Option<(Lane, Vec<QueuedItem>)> = {
                 let mut core = self.core.lock().unwrap();
@@ -85,12 +72,12 @@ impl TurnRunner {
                 } else if core.steering.front().is_some() {
                     Some((
                         Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
+                        Self::pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
                     ))
                 } else if core.follow_up.front().is_some() {
                     Some((
                         Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
+                        Self::pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
                     ))
                 } else {
                     core.busy = false;
@@ -217,7 +204,6 @@ impl TurnRunner {
     /// [`deliver_inbox_arrival_row_locked`]; its accepted row consumes what
     /// it shows.
     fn pick(
-        &self,
         core: &mut SessionCore,
         lane: Lane,
         inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
@@ -229,13 +215,7 @@ impl TurnRunner {
                 .iter_mut()
                 .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
             {
-                deliver_inbox_arrival_row_for_route_locked(
-                    core,
-                    item,
-                    &self.inbox_arrivals,
-                    inbox,
-                    allow_inline,
-                );
+                deliver_inbox_arrival_row_locked(core, item, inbox, allow_inline);
             }
         }
         core.running_admission_ids = items
@@ -421,11 +401,7 @@ impl TurnRunner {
     /// delivery, so it is no continuation.
     fn agent_start_frame(&self, first: &QueuedItem) -> Value {
         let mut frame = json!({ "type": "agent_start" });
-        let inbox = self
-            .inbox_engine
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .and_then(|engine| engine.inbox());
+        let inbox = self.engine.inbox_store();
         if let Some(client_id) = first
             .admission_id
             .as_deref()
@@ -560,12 +536,7 @@ impl TurnRunner {
         let arrival_row = items
             .iter()
             .position(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
-        let inbox_arrivals = self.inbox_arrivals.clone();
-        let inbox = self
-            .inbox_engine
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .and_then(|engine| engine.inbox());
+        let inbox = self.engine.inbox_store();
         // The accepted prefix must survive an engine panic after persistence.
         let accepted_prefix = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_prefix_seen = Arc::clone(&accepted_prefix);
@@ -845,7 +816,7 @@ impl TurnRunner {
                         .as_ref()
                         .filter(|_| arrival_row == Some(accepted_rows - 1))
                     {
-                        consume_shown_inbox_items_locked(&mut core, &inbox_arrivals, inbox);
+                        consume_shown_inbox_items_locked(&mut core, inbox);
                     }
                     if accepted_rows == 1 {
                         if let Some(active) = core.active_action.as_mut() {
@@ -1312,14 +1283,9 @@ impl TurnRunner {
                 }
             }
             // An arrival row the turn never accepted leaves its shown items waiting.
-            let inbox_for_clear = self
-                .inbox_engine
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-                .and_then(|engine| engine.inbox());
             crate::worker::queue::clear_unaccepted_shown_inbox_items_locked(
                 &mut core,
-                inbox_for_clear.as_ref(),
+                self.engine.inbox_store().as_ref(),
             );
             let more_queued = !core.steering.is_empty() || !core.follow_up.is_empty();
             // Publish the note clear and idle transition atomically to

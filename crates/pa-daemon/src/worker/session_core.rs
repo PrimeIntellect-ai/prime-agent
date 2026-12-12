@@ -115,13 +115,8 @@ pub(crate) struct SessionCore {
     pub(crate) active_action: Option<crate::types::SessionActionActive>,
     /// The earliest instant the queued inbox arrival row may start a turn on
     /// an idle session (the success hold or the debounce, see
-    /// `inbox_router::wake_delay`); cleared when the row delivers.
+    /// `inbox_wake_row::wake_delay`); cleared when the row delivers.
     pub(crate) inbox_wake_due: Option<tokio::time::Instant>,
-    /// Whether the currently coalesced inbox arrival batch may still inline
-    /// items at wake delivery (`false` once any arrival in the batch tripped
-    /// burst/pull routing, so a long `successHoldMs` hold cannot lose burst
-    /// routing when the shorter `burstWindowMs` ages out before delivery).
-    pub(crate) inbox_batch_allow_inline: bool,
     /// The inbox items the picked arrival row shows: its accepted
     /// transcript row withdraws them, so a turn that never accepts the row
     /// leaves them waiting.
@@ -220,7 +215,6 @@ impl SessionCore {
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
-            inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
         }

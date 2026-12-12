@@ -1,7 +1,8 @@
 //! Real-admission headless e2e for the inbox notices: one arrival notice
 //! and one reminder notice ride the REAL daemon path — the kernel's
-//! detached bash completes, the inbox store takes the message,
-//! `admit_inbox_notice`/`admit_inbox_reminder` queue their custom rows,
+//! detached bash completes, the inbox store takes the message, the inbox
+//! router queues the arrival and reminder custom rows (the arrival row
+//! summary-only: the settings pin `mode: "pull"`),
 //! and the wake turns deliver them — then the headless TUI attaches to
 //! that live session and renders neither notice: the inbox stays out of
 //! the terminal transcript at every detail level while the model still
