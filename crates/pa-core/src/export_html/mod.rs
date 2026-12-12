@@ -145,7 +145,14 @@ fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
     ))
 }
 
-fn normalize_lexical_path(path: &Path) -> std::path::PathBuf {
+/// Resolve a path component-by-component, canonicalizing every prefix that
+/// exists on disk before evaluating any subsequent `..`.
+///
+/// This handles both `<symlink>/../<name>` (canonicalizing `<symlink>` before
+/// popping `..` so a distinct target directory is allowed) and
+/// `<missing-dir>/../<name>` (popping `<missing-dir>` lexically so a later
+/// `create_dir_all` + write cannot resolve back onto the source file).
+fn resolve_path_with_existing_prefixes(path: &Path) -> std::path::PathBuf {
     use std::path::{Component, PathBuf};
 
     let joined = if path.is_absolute() {
@@ -153,24 +160,31 @@ fn normalize_lexical_path(path: &Path) -> std::path::PathBuf {
     } else {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
-    let mut normalized = PathBuf::new();
+    let mut resolved = PathBuf::new();
     for component in joined.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !normalized.pop() {
-                    normalized.push(component.as_os_str());
+                if !resolved.pop() {
+                    resolved.push(component.as_os_str());
+                } else if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
                 }
             }
-            other => normalized.push(other.as_os_str()),
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
         }
     }
-    normalized
+    resolved
 }
 
-fn lexical_paths_match(source: &Path, output: &Path) -> bool {
-    let src = normalize_lexical_path(source);
-    let out = normalize_lexical_path(output);
+fn resolved_paths_match(source: &Path, output: &Path) -> bool {
+    let src = resolve_path_with_existing_prefixes(source);
+    let out = resolve_path_with_existing_prefixes(output);
     #[cfg(windows)]
     {
         src.to_string_lossy()
@@ -183,7 +197,7 @@ fn lexical_paths_match(source: &Path, output: &Path) -> bool {
 }
 
 /// Check whether `source` and `output` refer to the same underlying file
-/// (through relative spelling, symlinks, or hardlinks).
+/// (through relative spelling, symlinks, hardlinks, or missing-parent `..` aliases).
 fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
     if source.as_os_str().is_empty() || output.as_os_str().is_empty() {
         return false;
@@ -194,11 +208,6 @@ fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
         if let (Ok(src_meta), Ok(out_meta)) = (std::fs::metadata(source), std::fs::metadata(output))
         {
             return src_meta.dev() == out_meta.dev() && src_meta.ino() == out_meta.ino();
-        }
-    }
-    if let Err(error) = std::fs::metadata(output) {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return false;
         }
     }
     #[cfg(windows)]
@@ -216,7 +225,7 @@ fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
     {
         return src_canon == out_canon;
     }
-    lexical_paths_match(source, output)
+    resolved_paths_match(source, output)
 }
 
 /// Refuse an export whose destination resolves to the source session file so
@@ -473,21 +482,41 @@ mod tests {
         let base = Path::new("/nonexistent-export-check-dir/session.jsonl");
         let dotted = Path::new("/nonexistent-export-check-dir/./sub/../session.jsonl");
         let other = Path::new("/nonexistent-export-check-dir/session.html");
-        assert!(lexical_paths_match(base, base));
-        assert!(lexical_paths_match(base, dotted));
-        assert!(!lexical_paths_match(base, other));
+        assert!(resolved_paths_match(base, base));
+        assert!(resolved_paths_match(base, dotted));
+        assert!(!resolved_paths_match(base, other));
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let session = fixture_session(dir.path());
+
+        // Missing directory followed by `..` resolves back to the source file
+        // once a caller runs `create_dir_all` on the parent and must be refused.
+        let missing_parent_alias = dir
+            .path()
+            .join("missing-dir")
+            .join("..")
+            .join("fixture-session.jsonl");
+        assert!(
+            paths_refer_to_same_file(&session, &missing_parent_alias),
+            "missing-dir/../source must be detected as an alias to source"
+        );
+        let err = ensure_distinct_export_output(&session, &missing_parent_alias)
+            .expect_err("missing-dir/../source must be refused");
+        assert!(
+            err.to_string()
+                .contains("overwrite the source session file"),
+            "{err}"
+        );
 
         // A nonexistent output under `<symlink>/../<same-name>` resolves to a
         // different directory than the source and must not be falsely rejected.
         #[cfg(unix)]
         {
-            let dir = tempfile::TempDir::new().expect("temp dir");
-            let agent_dir = dir.path().join("agent");
             let other_root = dir.path().join("other");
             let other_sub = other_root.join("sub");
-            std::fs::create_dir_all(&agent_dir).expect("agent dir");
             std::fs::create_dir_all(&other_sub).expect("other sub");
-            let session = fixture_session(dir.path());
             let link = dir.path().join("link");
             std::os::unix::fs::symlink(&other_sub, &link).expect("create dir symlink");
             let safe_output = link.join("..").join("fixture-session.jsonl");
