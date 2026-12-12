@@ -2,7 +2,6 @@
 //! and queue recovery.
 use super::inbox_router::{
     delivered_notice_text_for_route, notice_text, notice_text_for_route, shown_items_for_route,
-    wake_delay,
 };
 use super::{
     json, oneshot, Arc, Duration, EventPump, Mutex, Result, SessionCore, Value, VecDeque,
@@ -732,8 +731,6 @@ pub(crate) fn admit_inbox_notice(
     session_is_closed: impl Fn() -> bool,
     engine: Option<&crate::agent_engine::AgentSessionEngine>,
 ) -> Result<bool, String> {
-    // Read before the lock: the settings lookup touches the disk.
-    let wake_delay = wake_delay(&notice, engine);
     let allow_inline = engine.is_none_or(crate::agent_inbox::record_arrival_allow_inline);
     // The busy sample, the batch, and the push share ONE critical
     // section, like the notice admission below: a turn starting between
@@ -744,7 +741,6 @@ pub(crate) fn admit_inbox_notice(
         inbox,
         arrivals,
         notice,
-        wake_delay,
         allow_inline,
         lane,
         session_is_closed,
@@ -759,8 +755,8 @@ pub(crate) fn admit_inbox_notice(
             operation: "steer_queued",
         },
     );
-    // The runner decides when the row starts a turn (the row's due time,
-    // `SessionCore::inbox_wake_hold`); an arrival may have moved it closer.
+    // The runner decides whether the row starts a turn now
+    // (`TurnRunner::inbox_row_held`).
     work_notify.notify_one();
     Ok(queued)
 }
@@ -768,15 +764,13 @@ pub(crate) fn admit_inbox_notice(
 /// [`admit_inbox_notice`] over an already locked core, without the
 /// checkpoint and wake (the checkpoint re-locks the core, so the caller
 /// runs both after releasing its guard): the heartbeat route holds the
-/// lock across its live-job check and withdrawal. `wake_delay` is the
-/// arrival's [`wake_delay`], read before the caller took the lock.
+/// lock across its live-job check and withdrawal.
 #[allow(clippy::too_many_arguments)] // the wrapper's seams minus the lock-order handles
 pub(crate) fn admit_inbox_notice_locked_with_route(
     core_guard: &mut SessionCore,
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     arrivals: &pa_core::session_engine::inbox::InboxArrivals,
     notice: pa_core::session_engine::inbox::InboxNotice,
-    wake_delay: std::time::Duration,
     allow_inline: bool,
     lane: Lane,
     session_is_closed: impl Fn() -> bool,
@@ -835,13 +829,6 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             core_guard.inbox_batch_allow_inline = false;
         }
         let batch_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
-        // Rules 2 and 4: the row's due time is the earliest of its
-        // arrivals' own, so a waking arrival flushes held successes.
-        let due = tokio::time::Instant::now() + wake_delay;
-        core_guard.inbox_wake_due = Some(match core_guard.inbox_wake_due {
-            Some(earlier) if coalescing => earlier.min(due),
-            _ => due,
-        });
         arrivals.push(message);
         // The wake eligibility and the cell-delivery bit, derived once at
         // the row render: only a batch that contains something besides
@@ -1052,7 +1039,6 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
     allow_inline: bool,
 ) {
     let effective_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
-    core_guard.inbox_wake_due = None;
     core_guard.inbox_batch_allow_inline = true;
     let mut batch = arrivals.lock().unwrap();
     let waiting = inbox.waiting_ids();

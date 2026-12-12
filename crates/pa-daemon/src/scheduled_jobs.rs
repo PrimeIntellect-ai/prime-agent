@@ -177,13 +177,11 @@ impl QueueHooks {
             } else {
                 Lane::Steering
             };
-            // A fired heartbeat is a scheduled turn: it wakes at once.
             admit_inbox_notice_locked_with_route(
                 &mut core,
                 &inbox,
                 &seam.arrivals,
                 fields,
-                std::time::Duration::ZERO,
                 allow_inline,
                 lane,
                 closed,

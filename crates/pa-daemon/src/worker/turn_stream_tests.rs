@@ -58,7 +58,6 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         abort_suspended_queue: false,
         pending_next_turn: Vec::new(),
         active_action: None,
-        inbox_wake_due: None,
         inbox_batch_allow_inline: true,
         inbox_shown_unaccepted: std::collections::BTreeSet::new(),
         run_cut_at_tool_boundary: false,

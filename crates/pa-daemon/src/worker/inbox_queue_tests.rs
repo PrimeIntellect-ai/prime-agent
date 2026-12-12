@@ -1250,10 +1250,6 @@ async fn a_withdrawal_from_a_replaced_store_leaves_the_successors_rows_alone() {
 async fn a_withdrawal_racing_an_arrival_settles_both() {
     let (worker, inbox, arrivals, notify) = routing_state();
     worker.dispatch("clear_queue", &json!({})).await;
-    // The admission stamps `inbox_wake_due` from the runtime clock
-    // (`tokio::time::Instant::now`), like every production caller; the
-    // racing threads enter the runtime so they read that clock.
-    let runtime = tokio::runtime::Handle::current();
     for i in 0..200u32 {
         let _ = admit_inbox_notice(
             &worker.recovery,
@@ -1269,17 +1265,15 @@ async fn a_withdrawal_racing_an_arrival_settles_both() {
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let admit = {
-            let (worker, inbox, arrivals, notify, barrier, done_tx, runtime) = (
+            let (worker, inbox, arrivals, notify, barrier, done_tx) = (
                 Arc::clone(&worker),
                 Arc::clone(&inbox),
                 Arc::clone(&arrivals),
                 Arc::clone(&notify),
                 Arc::clone(&barrier),
                 done_tx.clone(),
-                runtime.clone(),
             );
             std::thread::spawn(move || {
-                let _runtime = runtime.enter();
                 barrier.wait();
                 let _ = admit_inbox_notice(
                     &worker.recovery,
@@ -3174,9 +3168,9 @@ fn the_wake_predicate_classifies_the_queued_rows() {
 }
 
 /// Default `auto` routing uses the held, coalescing inbox path: quiet 1-2 item
-/// arrivals keep full verbatim agent messages inline in the wake row, honor
-/// `idleDebounceMs`, and switch to pull-only summary rows once rapid arrivals
-/// cross `burstThreshold`.
+/// arrivals keep full verbatim agent messages inline in the wake row and
+/// switch to pull-only summary rows once rapid arrivals cross
+/// `burstThreshold`.
 #[tokio::test]
 async fn auto_routing_coalesces_with_hold_keeps_agent_messages_verbatim_and_switches_to_pull_on_burst(
 ) {
@@ -3314,7 +3308,6 @@ async fn burst_pull_routing_survives_success_hold_after_burst_window_expires() {
         &inbox,
         &arrivals,
         n1,
-        std::time::Duration::from_secs(30),
         true,
         Lane::Steering,
         || false,
@@ -3326,7 +3319,6 @@ async fn burst_pull_routing_survives_success_hold_after_burst_window_expires() {
         &inbox,
         &arrivals,
         n2,
-        std::time::Duration::from_secs(30),
         false,
         Lane::Steering,
         || false,
