@@ -3915,10 +3915,14 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
         .collect();
     assert_eq!(
         usage_updates1.len(),
-        1,
-        "one usage_update per assistant message: {updates1:?}"
+        2,
+        "the assistant message's usage_update, then the settled session total: {updates1:?}"
     );
-    let u1 = &usage_updates1[0]["params"]["update"];
+    assert!(
+        usage_updates1[0]["params"]["update"].get("cost").is_none(),
+        "a message's usage_update carries no cost: {updates1:?}"
+    );
+    let u1 = &usage_updates1[1]["params"]["update"];
     assert!(u1["used"].as_u64().unwrap_or(0) > 0, "used > 0: {u1}");
     assert_eq!(u1["size"], 128_000, "faux context window: {u1}");
     assert_eq!(u1["cost"]["currency"], "USD", "cost currency: {u1}");
@@ -3950,7 +3954,7 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
         .iter()
         .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
         .collect();
-    assert_eq!(usage_updates2.len(), 1);
+    assert_eq!(usage_updates2.len(), 2);
     let edge_set2 = &resp2["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"];
     let edges2 = assert_verifiers_semantic_edges_schema(edge_set2);
     assert_eq!(edges2.len(), 1, "one continuation edge: {edges2:?}");
@@ -4145,7 +4149,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     assert_end_turn(&r1);
     let u1 = u1_frames
         .iter()
-        .find(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .rfind(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
         .expect("turn 1 usage_update");
     assert_eq!(u1["params"]["update"]["used"], 150);
     assert_eq!(u1["params"]["update"]["size"], 65_536);
@@ -4169,7 +4173,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     assert_end_turn(&r2);
     let u2 = u2_frames
         .iter()
-        .find(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .rfind(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
         .expect("turn 2 usage_update");
     assert_eq!(u2["params"]["update"]["used"], 300);
     assert_eq!(u2["params"]["update"]["size"], 65_536);

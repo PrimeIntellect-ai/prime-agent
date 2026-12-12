@@ -353,7 +353,8 @@ mod tests {
         let jobs = runtime
             .cron_store()
             .expect("the wired store")
-            .list_rlm_heartbeats("live-1", true);
+            .try_list_rlm_heartbeats("live-1", true)
+            .unwrap();
         assert_eq!(jobs.len(), 1);
     }
 

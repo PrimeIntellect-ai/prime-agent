@@ -566,7 +566,10 @@ pub(crate) struct SemanticSpawnAnchor {
 
 /// Session-scoped RLM state the handlers share.
 pub struct RlmHostBridge {
-    registry: Arc<std::sync::RwLock<Arc<ModelRegistry>>>,
+    agent_dir: std::path::PathBuf,
+    /// A fixed registry for `rlm.find_models`; `None` builds a fresh
+    /// `agent_dir` registry per call.
+    model_registry: Option<Arc<ModelRegistry>>,
     pub notes: Arc<RlmProgressNotes>,
     /// Fires on every accepted note; `None` keeps the store the only surface.
     note_emit: Option<RlmProgressNoteEmit>,
@@ -581,27 +584,19 @@ impl RlmHostBridge {
     /// [`SupervisorChildSessions`]; session embeddings without one pass
     /// [`NoRlmChildren`] (built against the session's own persistence).
     pub fn new(
-        registry: Arc<ModelRegistry>,
+        agent_dir: &std::path::Path,
+        model_registry: Option<Arc<ModelRegistry>>,
         host: Arc<dyn RlmSubagentHost>,
         note_emit: Option<RlmProgressNoteEmit>,
     ) -> Self {
         Self {
-            registry: Arc::new(std::sync::RwLock::new(registry)),
+            agent_dir: agent_dir.to_path_buf(),
+            model_registry,
             notes: Arc::new(RlmProgressNotes::default()),
             note_emit,
             host,
             semantic_spawn: std::sync::OnceLock::new(),
         }
-    }
-
-    /// Replace the model registry `rlm.find_models` searches (called after
-    /// `/reload` or a catalog refresh so live sessions immediately see newly
-    /// published models without restarting).
-    pub fn replace_model_registry(&self, registry: Arc<ModelRegistry>) {
-        *self
-            .registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
     }
 }
 
@@ -620,11 +615,13 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
 }
 
 fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
-    let registry = Arc::clone(&bridge.registry);
+    let agent_dir = bridge.agent_dir.clone();
+    let model_registry = bridge.model_registry.clone();
     handlers.register(
         "rlm.find_models",
         host_handler(move |payload| {
-            let registry = Arc::clone(&registry);
+            let agent_dir = agent_dir.clone();
+            let model_registry = model_registry.clone();
             Box::pin(async move {
                 let data = &payload.data;
                 let Some(query) = data.get("query").and_then(Value::as_str) else {
@@ -641,12 +638,13 @@ fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHost
                         "rlm.find_models limit must be an integer from 1 to {MAX_RLM_MODEL_SEARCH_LIMIT}"
                     );
                 };
-                let current_registry = Arc::clone(
-                    &*registry
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                let models: Vec<RlmModelInfo> = current_registry
+                let registry = model_registry.unwrap_or_else(|| {
+                    Arc::new(ModelRegistry::create(
+                        crate::auth::AuthStorage::create(&agent_dir),
+                        agent_dir.join("models.json"),
+                    ))
+                });
+                let models: Vec<RlmModelInfo> = registry
                     .get_rlm_searchable_models()
                     .into_iter()
                     .map(|model| RlmModelInfo {
@@ -1395,64 +1393,6 @@ mod tests {
             error.to_string(),
             "rlm.find_models limit must be an integer from 1 to 20"
         );
-    }
-
-    #[tokio::test]
-    async fn find_models_sees_replaced_model_registry_without_restart() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let wiring = wired(dir.path(), None);
-
-        let before = call(
-            &wiring,
-            "rlm.find_models",
-            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
-        )
-        .await
-        .unwrap();
-        assert!(
-            before["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|m| m["selector"] != "test-provider/glm-5.4"),
-            "glm-5.4 is absent before registry swap"
-        );
-
-        std::fs::write(
-            dir.path().join("models.json"),
-            serde_json::to_string(&json!({
-                "providers": {
-                    "test-provider": {
-                        "baseUrl": "https://example.invalid/v1",
-                        "apiKey": "TEST_KEY",
-                        "api": "openai-completions",
-                        "models": [
-                            { "id": "glm-5.4", "name": "GLM 5.4" },
-                        ],
-                    },
-                },
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let mut auth = crate::auth::AuthStorage::in_memory_without_env(
-            &crate::auth::AuthStorageData::default(),
-            Arc::new(crate::auth::NoOAuth),
-        );
-        auth.set_runtime_api_key("test-provider", "sk-test".to_string());
-        let updated = Arc::new(ModelRegistry::create(auth, dir.path().join("models.json")));
-        wiring.rlm.replace_model_registry(updated);
-
-        let after = call(
-            &wiring,
-            "rlm.find_models",
-            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
-        )
-        .await
-        .unwrap();
-        let models = after["models"].as_array().unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0]["selector"], "test-provider/glm-5.4");
     }
 
     #[tokio::test]

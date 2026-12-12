@@ -25,27 +25,10 @@ runs:
           mkdir -p "${install_dir}"
           archive="${install_dir}/cargo-deny.tar.gz"
           url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
-          downloaded=false
-          delay=2
-          for attempt in 1 2 3 4 5; do
-            if curl --fail --show-error --silent --location \
-                --retry 5 --retry-delay 2 --retry-all-errors \
-                --connect-timeout 15 --max-time 120 \
-                "${url}" --output "${archive}"; then
-              downloaded=true
-              break
-            fi
-            rm -f "${archive}"
-            if [ "${attempt}" -lt 5 ]; then
-              echo "::warning::cargo-deny download attempt ${attempt}/5 failed; retrying in ${delay}s"
-              sleep "${delay}"
-              delay=$((delay * 2))
-            fi
-          done
-          if [ "${downloaded}" != "true" ]; then
-            echo "::error::failed to download cargo-deny ${version} after 5 attempts"
-            exit 1
-          fi
+          curl --fail --show-error --silent --location \
+            --retry 5 --retry-delay 2 --retry-all-errors \
+            --connect-timeout 15 --max-time 120 \
+            "${url}" --output "${archive}"
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  ${archive}" | sha256sum --check --strict
           tar -xzf "${archive}" --directory "${install_dir}" --strip-components=1
           rm -f "${archive}"

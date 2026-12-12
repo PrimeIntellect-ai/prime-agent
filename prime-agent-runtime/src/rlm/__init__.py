@@ -150,7 +150,8 @@ class RLMInboxMessage:
     completion, the run id for a factory milestone, the agent name for
     an agent message, the child's session name for a child lifecycle
     notice, or the job id for a heartbeat fire; `meta` carries the
-    notice's metadata (pid/command/exitCode/exitClass, the run's
+    notice's metadata (pid/command/exitCode/exitClass, with exitClass
+    `success`, `failure`, or `stopped` after an explicit kill; the run's
     fields, the message id, sender and family relationship, the child's
     status and ids, or the fired heartbeat's job fields).
     """

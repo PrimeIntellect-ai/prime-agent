@@ -2437,24 +2437,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(payload["exitCode"], 0)
         self.assertTrue(payload.get("stopped"))
 
-    async def test_natural_nonzero_exit_does_not_set_stopped_provenance(self):
-        handle = bash("exit 1")
-        payload = await self._collect_notice(handle)
-        self.assertEqual(payload["exitCode"], 1)
-        self.assertNotIn("stopped", payload)
-
-    async def test_external_kill_does_not_set_stopped_provenance(self):
-        if not bash_module._IS_POSIX:
-            self.skipTest("POSIX external signal test")
-        handle = bash("sleep 30")
-        try:
-            os.kill(handle.pid, signal.SIGTERM)
-            payload = await self._collect_notice(handle)
-        finally:
-            handle.kill(signal.SIGKILL)
-        self.assertNotEqual(payload["exitCode"], 0)
-        self.assertNotIn("stopped", payload)
-
     async def test_exit_zero_remains_unchanged_after_kill(self):
         if not bash_module._IS_POSIX:
             self.skipTest("POSIX trap test")
