@@ -197,7 +197,26 @@ impl DiscoveryState {
     }
 }
 
+fn strip_unescaped_trailing_spaces(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        let mut backslashes = 0;
+        let mut i = end - 1;
+        while i > 0 && bytes[i - 1] == b'\\' {
+            backslashes += 1;
+            i -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
 fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
+    let line = strip_unescaped_trailing_spaces(line);
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -210,11 +229,17 @@ fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
     } else {
         (false, line)
     };
+    if rest.is_empty() {
+        return None;
+    }
     let (anchored, body) = if let Some(body) = rest.strip_prefix('/') {
         (true, body)
     } else {
         (false, rest)
     };
+    if body.is_empty() {
+        return None;
+    }
     let has_internal_slash = body.trim_end_matches('/').contains('/');
     let prefixed = if anchored || has_internal_slash {
         format!("/{prefix}{body}")
@@ -432,5 +457,29 @@ mod tests {
             skill_names(dir.path()),
             vec!["group-nested-demo", "sibling-visible", "top-demo"]
         );
+    }
+
+    #[test]
+    fn trailing_spaces_in_gitignore_do_not_anchor_unanchored_dir_rule() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join(".gitignore"), "sample/   \n").expect("write .gitignore");
+        write_skill(&dir.path().join("sample/root-demo"), "root-demo");
+        write_skill(&dir.path().join("group/sample/nested-demo"), "nested-demo");
+        write_skill(&dir.path().join("group/keep-demo"), "keep-demo");
+
+        assert_eq!(skill_names(dir.path()), vec!["keep-demo"]);
+    }
+
+    #[test]
+    fn bare_negation_in_nested_gitignore_does_not_re_include_ignored_subtree() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(dir.path().join(".gitignore"), "blocked/\n").expect("write root .gitignore");
+        std::fs::create_dir_all(dir.path().join("group")).expect("create group");
+        std::fs::write(dir.path().join("group/.gitignore"), "!\n!   \n!/\n")
+            .expect("write nested .gitignore");
+        write_skill(&dir.path().join("group/blocked/hidden-demo"), "hidden-demo");
+        write_skill(&dir.path().join("group/visible-demo"), "visible-demo");
+
+        assert_eq!(skill_names(dir.path()), vec!["visible-demo"]);
     }
 }
