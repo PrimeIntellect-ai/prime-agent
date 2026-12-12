@@ -97,8 +97,156 @@ fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String
 
 /// Write the export file and return the output path as the caller will
 /// report it (the given path verbatim, or the default name).
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    // Win32 API symbol name.
+    #[allow(non_snake_case)]
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+            -> i32;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `file` holds a live OS file handle and `info` is a valid, initialized struct.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &raw mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.volume_serial_number,
+        info.file_index_high,
+        info.file_index_low,
+    ))
+}
+
+/// Resolve a path component-by-component, canonicalizing every prefix that
+/// exists on disk before evaluating any subsequent `..`.
+///
+/// This handles both `<symlink>/../<name>` (canonicalizing `<symlink>` before
+/// popping `..` so a distinct target directory is allowed) and
+/// `<missing-dir>/../<name>` (popping `<missing-dir>` lexically so a later
+/// `create_dir_all` + write cannot resolve back onto the source file).
+fn resolve_path_with_existing_prefixes(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut resolved = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    resolved.push(component.as_os_str());
+                } else if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+fn resolved_paths_match(source: &Path, output: &Path) -> bool {
+    let src = resolve_path_with_existing_prefixes(source);
+    let out = resolve_path_with_existing_prefixes(output);
+    #[cfg(windows)]
+    {
+        src.to_string_lossy()
+            .eq_ignore_ascii_case(&out.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        src == out
+    }
+}
+
+/// Check whether `source` and `output` refer to the same underlying file
+/// (through relative spelling, symlinks, hardlinks, or missing-parent `..` aliases).
+fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
+    if source.as_os_str().is_empty() || output.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(src_meta), Ok(out_meta)) = (std::fs::metadata(source), std::fs::metadata(output))
+        {
+            return src_meta.dev() == out_meta.dev() && src_meta.ino() == out_meta.ino();
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let (Some(src_id), Some(out_id)) =
+            (windows_file_identity(source), windows_file_identity(output))
+        {
+            if src_id == out_id && src_id != (0, 0, 0) {
+                return true;
+            }
+        }
+    }
+    if let (Ok(src_canon), Ok(out_canon)) =
+        (std::fs::canonicalize(source), std::fs::canonicalize(output))
+    {
+        return src_canon == out_canon;
+    }
+    resolved_paths_match(source, output)
+}
+
+/// Refuse an export whose destination resolves to the source session file so
+/// exporting cannot truncate or overwrite the session log in place.
+///
+/// # Errors
+///
+/// Returns an error when `output` resolves to the same file as `source`.
+pub fn ensure_distinct_export_output(source: &Path, output: &Path) -> Result<()> {
+    if paths_refer_to_same_file(source, output) {
+        bail!(
+            "Export output path cannot overwrite the source session file: {}",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
 fn write_export(html: &str, session_file: &Path, output_path: Option<&str>) -> Result<String> {
     let output = output_path.map_or_else(|| default_html_output_path(session_file), str::to_string);
+    ensure_distinct_export_output(session_file, Path::new(&output))?;
     std::fs::write(&output, html)?;
     Ok(output)
 }
@@ -140,6 +288,9 @@ pub fn export_from_file(
     if !input_path.exists() {
         bail!("File not found: {}", input_path.display());
     }
+    let resolved_output =
+        output_path.map_or_else(|| default_html_output_path(input_path), str::to_string);
+    ensure_distinct_export_output(input_path, Path::new(&resolved_output))?;
     let data = session_data_from_file(input_path)?;
     let theme = resolve_export_theme(None, agent_dir)?;
     let html = generate_html(&data, &theme);
@@ -275,6 +426,112 @@ mod tests {
     }
 
     /// A missing input file is the TS error, verbatim.
+    #[test]
+    fn export_from_file_rejects_overwriting_source_via_same_relative_symlink_or_hardlink() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let session = fixture_session(dir.path());
+        let original = std::fs::read(&session).expect("read original session");
+
+        let err = export_from_file(&session, Some(session.to_str().unwrap()), &agent_dir)
+            .expect_err("exact same path must fail");
+        assert!(
+            err.to_string()
+                .contains("overwrite the source session file"),
+            "{err}"
+        );
+
+        let dotted = dir.path().join(".").join("fixture-session.jsonl");
+        let err = export_from_file(&session, Some(dotted.to_str().unwrap()), &agent_dir)
+            .expect_err("relative alias to source must fail");
+        assert!(
+            err.to_string()
+                .contains("overwrite the source session file"),
+            "{err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias.html");
+            std::os::unix::fs::symlink(&session, &link).expect("create symlink");
+            let err = export_from_file(&session, Some(link.to_str().unwrap()), &agent_dir)
+                .expect_err("symlink to source must fail");
+            assert!(
+                err.to_string()
+                    .contains("overwrite the source session file"),
+                "{err}"
+            );
+
+            let hard = dir.path().join("hardlink.html");
+            std::fs::hard_link(&session, &hard).expect("create hardlink");
+            let err = export_from_file(&session, Some(hard.to_str().unwrap()), &agent_dir)
+                .expect_err("hardlink to source must fail");
+            assert!(
+                err.to_string()
+                    .contains("overwrite the source session file"),
+                "{err}"
+            );
+        }
+
+        assert_eq!(std::fs::read(&session).expect("re-read"), original);
+    }
+
+    #[test]
+    fn lexical_fallback_matches_equivalent_paths_and_allows_symlink_parent_traversal_to_new_file() {
+        let base = Path::new("/nonexistent-export-check-dir/session.jsonl");
+        let dotted = Path::new("/nonexistent-export-check-dir/./sub/../session.jsonl");
+        let other = Path::new("/nonexistent-export-check-dir/session.html");
+        assert!(resolved_paths_match(base, base));
+        assert!(resolved_paths_match(base, dotted));
+        assert!(!resolved_paths_match(base, other));
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let session = fixture_session(dir.path());
+
+        // Missing directory followed by `..` resolves back to the source file
+        // once a caller runs `create_dir_all` on the parent and must be refused.
+        let missing_parent_alias = dir
+            .path()
+            .join("missing-dir")
+            .join("..")
+            .join("fixture-session.jsonl");
+        assert!(
+            paths_refer_to_same_file(&session, &missing_parent_alias),
+            "missing-dir/../source must be detected as an alias to source"
+        );
+        let err = ensure_distinct_export_output(&session, &missing_parent_alias)
+            .expect_err("missing-dir/../source must be refused");
+        assert!(
+            err.to_string()
+                .contains("overwrite the source session file"),
+            "{err}"
+        );
+
+        // A nonexistent output under `<symlink>/../<same-name>` resolves to a
+        // different directory than the source and must not be falsely rejected.
+        #[cfg(unix)]
+        {
+            let other_root = dir.path().join("other");
+            let other_sub = other_root.join("sub");
+            std::fs::create_dir_all(&other_sub).expect("other sub");
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&other_sub, &link).expect("create dir symlink");
+            let safe_output = link.join("..").join("fixture-session.jsonl");
+            assert!(
+                !paths_refer_to_same_file(&session, &safe_output),
+                "nonexistent output reached via symlink/.. is a distinct file"
+            );
+            let exported =
+                export_from_file(&session, Some(safe_output.to_str().unwrap()), &agent_dir)
+                    .expect("export to distinct file via symlink/.. succeeds");
+            assert!(Path::new(&exported).exists());
+            assert!(other_root.join("fixture-session.jsonl").exists());
+        }
+    }
+
     #[test]
     fn missing_input_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");

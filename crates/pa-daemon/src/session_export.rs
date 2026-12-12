@@ -158,6 +158,7 @@ impl ExportCommands {
                 pa_core::session::manager::format_iso_now().replace([':', '.'], "-")
             )),
         };
+        pa_core::export_html::ensure_distinct_export_output(&store.path, &file_path)?;
         if let Some(parent) = file_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
