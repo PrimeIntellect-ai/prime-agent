@@ -97,6 +97,89 @@ fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String
 
 /// Write the export file and return the output path as the caller will
 /// report it (the given path verbatim, or the default name).
+#[cfg(windows)]
+fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+            -> i32;
+    }
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `file` holds a live OS file handle and `info` is a valid, initialized struct.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &raw mut info) };
+    if ok == 0 {
+        return None;
+    }
+    Some((
+        info.volume_serial_number,
+        info.file_index_high,
+        info.file_index_low,
+    ))
+}
+
+fn normalize_lexical_path(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn lexical_paths_match(source: &Path, output: &Path) -> bool {
+    let src = normalize_lexical_path(source);
+    let out = normalize_lexical_path(output);
+    #[cfg(windows)]
+    {
+        src.to_string_lossy()
+            .eq_ignore_ascii_case(&out.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        src == out
+    }
+}
+
 /// Check whether `source` and `output` refer to the same underlying file
 /// (through relative spelling, symlinks, or hardlinks).
 fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
@@ -111,12 +194,20 @@ fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
             return src_meta.dev() == out_meta.dev() && src_meta.ino() == out_meta.ino();
         }
     }
+    #[cfg(windows)]
+    {
+        if let (Some(src_id), Some(out_id)) =
+            (windows_file_identity(source), windows_file_identity(output))
+        {
+            return src_id == out_id;
+        }
+    }
     if let (Ok(src_canon), Ok(out_canon)) =
         (std::fs::canonicalize(source), std::fs::canonicalize(output))
     {
         return src_canon == out_canon;
     }
-    false
+    lexical_paths_match(source, output)
 }
 
 /// Refuse an export whose destination resolves to the source session file so
@@ -366,6 +457,16 @@ mod tests {
         }
 
         assert_eq!(std::fs::read(&session).expect("re-read"), original);
+    }
+
+    #[test]
+    fn lexical_fallback_matches_equivalent_unresolvable_paths() {
+        let base = Path::new("/nonexistent-export-check-dir/session.jsonl");
+        let dotted = Path::new("/nonexistent-export-check-dir/./sub/../session.jsonl");
+        let other = Path::new("/nonexistent-export-check-dir/session.html");
+        assert!(paths_refer_to_same_file(base, base));
+        assert!(paths_refer_to_same_file(base, dotted));
+        assert!(!paths_refer_to_same_file(base, other));
     }
 
     #[test]
