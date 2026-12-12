@@ -1,0 +1,1 @@
+- Refused session HTML and JSONL exports whose output path resolves to the source session file (including relative aliases, symlinks, and hardlinks) before writing so exporting cannot overwrite the session log in place.

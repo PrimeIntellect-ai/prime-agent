@@ -97,8 +97,47 @@ fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String
 
 /// Write the export file and return the output path as the caller will
 /// report it (the given path verbatim, or the default name).
+/// Check whether `source` and `output` refer to the same underlying file
+/// (through relative spelling, symlinks, or hardlinks).
+fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
+    if source.as_os_str().is_empty() || output.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(src_meta), Ok(out_meta)) = (std::fs::metadata(source), std::fs::metadata(output))
+        {
+            return src_meta.dev() == out_meta.dev() && src_meta.ino() == out_meta.ino();
+        }
+    }
+    if let (Ok(src_canon), Ok(out_canon)) =
+        (std::fs::canonicalize(source), std::fs::canonicalize(output))
+    {
+        return src_canon == out_canon;
+    }
+    false
+}
+
+/// Refuse an export whose destination resolves to the source session file so
+/// exporting cannot truncate or overwrite the session log in place.
+///
+/// # Errors
+///
+/// Returns an error when `output` resolves to the same file as `source`.
+pub fn ensure_distinct_export_output(source: &Path, output: &Path) -> Result<()> {
+    if paths_refer_to_same_file(source, output) {
+        bail!(
+            "Export output path cannot overwrite the source session file: {}",
+            source.display()
+        );
+    }
+    Ok(())
+}
+
 fn write_export(html: &str, session_file: &Path, output_path: Option<&str>) -> Result<String> {
     let output = output_path.map_or_else(|| default_html_output_path(session_file), str::to_string);
+    ensure_distinct_export_output(session_file, Path::new(&output))?;
     std::fs::write(&output, html)?;
     Ok(output)
 }
@@ -140,6 +179,9 @@ pub fn export_from_file(
     if !input_path.exists() {
         bail!("File not found: {}", input_path.display());
     }
+    let resolved_output =
+        output_path.map_or_else(|| default_html_output_path(input_path), str::to_string);
+    ensure_distinct_export_output(input_path, Path::new(&resolved_output))?;
     let data = session_data_from_file(input_path)?;
     let theme = resolve_export_theme(None, agent_dir)?;
     let html = generate_html(&data, &theme);
@@ -275,6 +317,57 @@ mod tests {
     }
 
     /// A missing input file is the TS error, verbatim.
+    #[test]
+    fn export_from_file_rejects_overwriting_source_via_same_relative_symlink_or_hardlink() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let session = fixture_session(dir.path());
+        let original = std::fs::read(&session).expect("read original session");
+
+        let err = export_from_file(&session, Some(session.to_str().unwrap()), &agent_dir)
+            .expect_err("exact same path must fail");
+        assert!(
+            err.to_string()
+                .contains("overwrite the source session file"),
+            "{err}"
+        );
+
+        let dotted = dir.path().join(".").join("fixture-session.jsonl");
+        let err = export_from_file(&session, Some(dotted.to_str().unwrap()), &agent_dir)
+            .expect_err("relative alias to source must fail");
+        assert!(
+            err.to_string()
+                .contains("overwrite the source session file"),
+            "{err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("alias.html");
+            std::os::unix::fs::symlink(&session, &link).expect("create symlink");
+            let err = export_from_file(&session, Some(link.to_str().unwrap()), &agent_dir)
+                .expect_err("symlink to source must fail");
+            assert!(
+                err.to_string()
+                    .contains("overwrite the source session file"),
+                "{err}"
+            );
+
+            let hard = dir.path().join("hardlink.html");
+            std::fs::hard_link(&session, &hard).expect("create hardlink");
+            let err = export_from_file(&session, Some(hard.to_str().unwrap()), &agent_dir)
+                .expect_err("hardlink to source must fail");
+            assert!(
+                err.to_string()
+                    .contains("overwrite the source session file"),
+                "{err}"
+            );
+        }
+
+        assert_eq!(std::fs::read(&session).expect("re-read"), original);
+    }
+
     #[test]
     fn missing_input_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");
