@@ -204,10 +204,16 @@ def check_before_edit(
     with _lock:
         recorded = _read_snapshots.get(canonical)
     if recorded is None:
-        raise RuntimeError(f"Read {label} before editing it so you edit current contents.")
+        raise RuntimeError(
+            f"Read {label} before editing it so you edit current contents. Only reads in"
+            " this Python kernel count (e.g. Path(p).read_text()); shell reads such as"
+            " bash('cat ...') do not."
+        )
     if current != recorded:
         raise RuntimeError(
-            f"{label} changed on disk since it was last read; re-read it before editing."
+            f"{label} changed on disk since it was last read; re-read it in the Python"
+            " kernel before editing. Writes outside edit, including this kernel's own,"
+            " count as changes."
         )
 
 

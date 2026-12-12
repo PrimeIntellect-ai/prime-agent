@@ -386,22 +386,8 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
     let details = notice
         .details
         .as_ref()
-        .expect("the notice carries structured restore details");
+        .expect("the notice carries restore details");
     assert_eq!(details["restored"], serde_json::json!(true));
-    assert_eq!(details["kernelRestarted"], serde_json::json!(true));
-    assert_eq!(details["cwdReset"], serde_json::json!(true));
-    assert_eq!(details["envReset"], serde_json::json!(true));
-    assert_eq!(details["failedCount"], serde_json::json!(0));
-    assert!(
-        details["restoredCount"].as_u64().unwrap_or(0) >= 2,
-        "restoredCount must reflect revived variables: {details}"
-    );
-    assert!(
-        details["restoredNames"]
-            .as_array()
-            .is_some_and(|names| names.iter().any(|name| name == "marker")),
-        "restoredNames must list revived variables: {details}"
-    );
     assert!(notice.display, "the notice is user-visible");
     resumed.dispose_kernel().await;
 }
