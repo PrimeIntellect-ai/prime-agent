@@ -163,7 +163,7 @@ pub struct AgentView {
     sparse_enabled: bool,
     /// The height of the entry an in-place mutation is about to change:
     /// consumed by `mark_entry_stale` for the sparse tail bookkeeping.
-    sparse_mutation: Option<(usize, usize, Option<bool>)>,
+    sparse_mutation: Option<(usize, Option<usize>, Option<bool>)>,
     sparse_entries: std::collections::BTreeSet<usize>,
     /// The cross-view layout handoff (see `view::handoff`): consumed by
     /// the first layout preparation, dropped by every chat mutation.
@@ -699,10 +699,14 @@ impl AgentView {
     /// height for `mark_entry_stale`'s tail bookkeeping fold.
     pub fn prepare_entry_mutation(&mut self, index: usize) {
         self.pending_handoff = None;
-        if self.sparse_window_is_tail_anchored() && self.layout_width > 0 {
-            let rows = self.count_entry_rows(index, self.layout_width);
+        if self.layout_width > 0 {
+            let rows = self
+                .sparse_window_is_tail_anchored()
+                .then(|| self.count_entry_rows(index, self.layout_width));
             let cursor_spacing = self.prepend_cursor_spacing(0);
-            self.sparse_mutation = Some((index, rows, cursor_spacing));
+            if rows.is_some() || cursor_spacing.is_some() {
+                self.sparse_mutation = Some((index, rows, cursor_spacing));
+            }
         }
     }
 
@@ -712,8 +716,10 @@ impl AgentView {
         self.pending_handoff = None;
         if let Some((pending, before, cursor_spacing)) = self.sparse_mutation.take() {
             if pending == index && self.layout_width > 0 {
-                let after = self.count_entry_rows(index, self.layout_width);
-                self.sparse_tail_delta(after as isize - before as isize, index);
+                if let Some(before) = before {
+                    let after = self.count_entry_rows(index, self.layout_width);
+                    self.sparse_tail_delta(after as isize - before as isize, index);
+                }
                 self.adjust_cursor_for_spacing(cursor_spacing);
             }
         }

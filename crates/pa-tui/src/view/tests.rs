@@ -1252,6 +1252,52 @@ fn paused_bash_cursor_tracks_leading_blank_on_prepend_and_drop() {
     // Dropping that prepended AgentMessage restores the bash card's leading blank.
     view.drop_leading_entries(1);
     assert_eq!(view.reader_position(), Some((1, 2)));
+
+    // Top-anchored paused cursor adjusts when an earlier entry mutates to render nothing.
+    let end_turn_card = ChatEntry::Tool(Box::new(ToolCallCard {
+        id: "et1".to_string(),
+        name: "python_repl".to_string(),
+        args: serde_json::json!({ "code": "x = 1" }),
+        started: true,
+        ..Default::default()
+    }));
+    let bash_card2 = ChatEntry::BashExecution(Box::new(crate::bash_card::BashExecutionCard {
+        id: "b2".to_string(),
+        command: "echo hi".to_string(),
+        excluded: false,
+        output: "line 1\nline 2\nline 3\nline 4".to_string(),
+        running: false,
+        exit_code: Some(0),
+        cancelled: false,
+        error_message: None,
+        truncated: false,
+        full_output_path: None,
+        suppress_leading_space: false,
+    }));
+    let mut top_view = view_with(vec![
+        agent_message_row(),
+        end_turn_card,
+        bash_card2,
+        ChatEntry::User {
+            text: "tail".to_string(),
+        },
+    ]);
+    let _ = top_view.visible_transcript_window(80, 4);
+    top_view.scroll_to_entry(2, 2);
+    let _ = top_view.visible_transcript_window(80, 4);
+    assert_eq!(top_view.reader_position(), Some((2, 2)));
+
+    top_view.prepare_entry_mutation(1);
+    if let ChatEntry::Tool(card) = &mut top_view.chat[1] {
+        card.args = serde_json::json!({ "code": "await rlm.end_turn()" });
+        card.result = Some(ToolResultView {
+            content: Vec::new(),
+            details: serde_json::json!({ "status": "ok", "durationMs": 1 }),
+            is_error: false,
+        });
+    }
+    top_view.mark_entry_stale(1);
+    assert_eq!(top_view.reader_position(), Some((2, 1)));
 }
 
 #[test]
