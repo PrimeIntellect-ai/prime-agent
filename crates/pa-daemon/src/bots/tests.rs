@@ -6574,3 +6574,186 @@ async fn a_guest_child_row_with_a_control_bearing_name_is_dropped() {
 
     assert!(manager.get(&child_id).is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_prunes_relay_checkpoints_when_record_has_none() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+    assert!(manager.get(&bot_id).unwrap().checkpoint_id.is_none());
+
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    let cp3 = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert!(
+        !platform.state().checkpoints.contains_key(&cp1),
+        "oldest relay checkpoint is pruned"
+    );
+    assert!(
+        !platform.state().checkpoints.contains_key(&cp2),
+        "intermediate relay checkpoint is pruned"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&cp3),
+        "newest durable relay checkpoint is kept"
+    );
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(cp3.as_str())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_prunes_relay_checkpoints_newer_than_stale_record() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let stale = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    let newest = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert!(
+        platform.state().checkpoints.contains_key(&stale),
+        "recorded durable head stays protected across repeated boot prunes"
+    );
+    assert!(!platform.state().checkpoints.contains_key(&cp1));
+    assert!(!platform.state().checkpoints.contains_key(&cp2));
+    assert!(platform.state().checkpoints.contains_key(&newest));
+    let record = manager.get(&bot_id).unwrap();
+    assert_eq!(record.checkpoint_id.as_deref(), Some(stale.as_str()));
+    assert!(record.older_checkpoint_ids.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_keeps_pending_head_while_sweeping_older_external_checkpoints() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().pause_checkpoints_pending = true;
+    let pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+
+    assert!(
+        !platform.state().checkpoints.contains_key(&cp1),
+        "older external durable checkpoint is pruned"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&cp2),
+        "newest durable checkpoint stays as fallback behind the pending head"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&pending),
+        "pending head is never deleted"
+    );
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(pending.as_str())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_skips_checkpoint_prune_while_sandbox_is_creating() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Creating;
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert!(
+        platform.state().checkpoints.contains_key(&cp1),
+        "older fallback checkpoint stays intact while restore sandbox is Creating"
+    );
+    assert!(platform.state().checkpoints.contains_key(&cp2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_persists_adopted_checkpoint_even_when_nothing_is_pruned() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+    let sole = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(sole.as_str()),
+        "adopted checkpoint is persisted even when stale is empty"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_promotes_newer_durable_winner_over_older_pending_head_and_records_fallback() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    platform.state().pause_checkpoints_pending = true;
+    let older_pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let newer_durable = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(newer_durable.as_str()),
+        "an older non-durable head does not block promoting a newer durable winner"
+    );
+    assert!(platform.state().checkpoints.contains_key(&older_pending));
+
+    // And when a newer pending head IS preserved, the newest durable winner is recorded behind it.
+    let newer_pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    let rec = manager.get(&bot_id).unwrap();
+    assert_eq!(rec.checkpoint_id.as_deref(), Some(newer_pending.as_str()));
+    assert!(
+        rec.older_checkpoint_ids.contains(&newer_durable),
+        "durable fallback winner is recorded behind a newer pending head"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_inserts_durable_winner_chronologically_before_newer_pending_checkpoint() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let winner = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().pause_checkpoints_pending = true;
+    let p1 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let p2 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+
+    let rec = manager.get(&bot_id).unwrap();
+    assert_eq!(rec.checkpoint_id.as_deref(), Some(p2.as_str()));
+    assert_eq!(
+        rec.older_checkpoint_ids,
+        vec![winner, p1],
+        "older durable winner sits chronologically before newer pending p1"
+    );
+}
