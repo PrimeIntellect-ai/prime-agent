@@ -429,8 +429,10 @@ pub enum Login {
     Fresh(AuthCredential),
     /// Due, but the refresh failed; still valid until it expires.
     Stale(AuthCredential),
-    /// Expired, or logged out.
+    /// Expired, and the refresh failed: the grant stays for a later refresh.
     Expired,
+    /// No login: the auth storage holds no token for the provider.
+    LoggedOut,
 }
 
 /// Whether a token is due: less than [`REFRESH_MARGIN_MS`] or a quarter of
@@ -462,7 +464,7 @@ pub fn read_login(
         return Ok(Login::Fresh(token));
     }
     let Some(credential @ AuthCredential::Oauth { expires, .. }) = credential else {
-        return Ok(Login::Expired);
+        return Ok(Login::LoggedOut);
     };
     let obtained = obtained.unwrap_or(now);
     if !refresh_due(expires, obtained, now) {
@@ -965,18 +967,23 @@ impl Logins {
                 );
                 credential
             }
-            Login::Expired => {
+            login @ (Login::Expired | Login::LoggedOut) => {
                 {
                     let mut state = lock(&self.state);
                     state.stale.insert(provider.to_string());
                     state.expired.insert(provider.to_string());
                 }
                 self.warn_once(provider, "it expired; log in again on the Mac");
-                // A logged-out login (an MCP static token never expires)
-                // must not stay on the platform for the rules naming it.
-                // The names come from the platform's list, not this
-                // process's memory, so a logout while the daemon was down
-                // is cleaned up too; a failure is retried on the next tick.
+                // An expired login's secrets stay: its grant may still
+                // refresh. A logged-out login (an MCP static token never
+                // expires) must not stay on the platform for the rules
+                // naming it. The names come from the platform's list, not
+                // this process's memory, so a logout while the daemon was
+                // down is cleaned up too; a failure is retried on the next
+                // tick.
+                if login == Login::Expired {
+                    return Ok(None);
+                }
                 let names = super::manager::retry(|| self.platform.secret_names()).await?;
                 for name in names
                     .iter()
