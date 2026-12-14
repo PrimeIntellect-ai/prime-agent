@@ -177,16 +177,15 @@ async fn split_turn_compaction_runs_two_summarizer_calls_and_merges_the_turn_con
                 .take_while(|(a, b)| a == b)
                 .count();
             let cache_read = est(&prompt.chars().take(shared_chars).collect::<String>());
-            let cache_write = est(&prompt.chars().skip(shared_chars).collect::<String>());
-            let input = est(&prompt) - cache_read;
+            let cache_write = est(&prompt) - cache_read;
             previous_prompt = prompt;
             let output = est(response);
             pa_types::ai::Usage {
-                input,
+                input: 0,
                 output,
                 cache_read,
                 cache_write,
-                total_tokens: input + output + cache_read + cache_write,
+                total_tokens: output + cache_read + cache_write,
                 cost: pa_types::ai::UsageCost::default(),
             }
         };
@@ -506,16 +505,16 @@ async fn split_turn_without_history_makes_only_the_prefix_call() {
         super::super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT,
         requests[0]
     );
-    let input = est(&prompt);
+    let prompt_tokens = est(&prompt);
     let output = est("the turn prefix summary");
     assert_eq!(
         run.result.usage,
         Some(pa_types::ai::Usage {
-            input,
+            input: 0,
             output,
             cache_read: 0,
-            cache_write: input,
-            total_tokens: input * 2 + output,
+            cache_write: prompt_tokens,
+            total_tokens: prompt_tokens + output,
             cost: pa_types::ai::UsageCost::default(),
         })
     );

@@ -844,9 +844,8 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
             "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 }
         }),
     );
-    // The session-scoped faux cache counts the ~8.1k seed prompt as input
-    // plus cache-write tokens. It stays below the 23_808 ceiling (32k -
-    // 4_096 output - 4_096 headroom); the crossing turn exceeds it.
+    // The seed prompt stays below the 23_808 ceiling (32k - 4_096 output -
+    // 4_096 headroom); the crossing turn's 24k-token message alone exceeds it.
     let script = serde_json::json!({
         "contextWindow": 40000,
         "responses": [
@@ -856,7 +855,7 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
         ]
     });
     let first = "seed turn".to_string();
-    let second = format!("crossing turn {}", "x".repeat(64_000));
+    let second = format!("crossing turn {}", "x".repeat(96_000));
     let (stdout, stderr, code) = run_in_home(
         home.path(),
         &["--mode", "json", "-p", &first, &second],
