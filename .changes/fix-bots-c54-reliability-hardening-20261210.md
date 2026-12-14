@@ -1,0 +1,1 @@
+- Bots: bound transcript back-reads by bytes and wall-clock with `BackreadOutcome`, keep outbox delivery independent, serialize rules refresh retries under `SECRETS_CHANGE`, fail closed on unreadable `auth.json` in `secrets::plan_for`, and hold parent pause while a child is `Creating`.

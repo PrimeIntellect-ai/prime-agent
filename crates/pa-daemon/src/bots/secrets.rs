@@ -259,6 +259,9 @@ pub fn plan_for(
     reserved_hosts: usize,
 ) -> Result<Vec<Planned>> {
     let mut auth = AuthStorage::create(agent_dir);
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
     let settings = SettingsManager::create(agent_dir, agent_dir);
     let candidates = candidates(&mut auth, &settings, agent_dir, owner, required, github)?;
     Ok(plan(
@@ -1012,5 +1015,15 @@ mod tests {
             &key
         )
         .is_ok());
+    }
+
+    #[test]
+    fn plan_for_fails_closed_when_auth_storage_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("auth.json"), "{ not valid json").unwrap();
+        let err = plan_for(dir.path(), "owner-1", None, false, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("auth storage could not be read"), "{err}");
     }
 }

@@ -552,7 +552,8 @@ impl BotManager {
     #[must_use]
     pub fn runs_child(&self, bot_id: &str) -> bool {
         lock(&self.registry).all().iter().any(|child| {
-            child.parent_bot_id.as_deref() == Some(bot_id) && child.status == BotStatus::Running
+            child.parent_bot_id.as_deref() == Some(bot_id)
+                && matches!(child.status, BotStatus::Creating | BotStatus::Running)
         })
     }
 

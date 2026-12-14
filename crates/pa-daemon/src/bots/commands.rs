@@ -1010,6 +1010,7 @@ impl Supervisor {
     ) -> DaemonResponse {
         let agent_dir = self.options.agent_dir.clone();
         if super::registry::BotRegistry::path_in(&agent_dir).exists() {
+            let _change = SECRETS_CHANGE.lock().await;
             refresh_bot_rules(&agent_dir).await;
         }
         response_success(
@@ -1020,10 +1021,9 @@ impl Supervisor {
     }
 }
 
-/// Serializes the `/secrets` changes.
+/// Serializes the `/secrets` changes, and the rules refresh passes
+/// they run: one refresh pass at a time reads a stable secret state.
 static SECRETS_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Serializes the rules refresh passes.
-static RULES_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The newest refresh run: an older run stops retrying once a newer one starts.
 static RULES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The bots that kept old header rules after the last refresh, with why.
@@ -1064,6 +1064,7 @@ async fn refresh_bot_rules(agent_dir: &Path) {
         for (retry, delay) in RULES_RETRY_DELAYS.into_iter().enumerate() {
             tokio::time::sleep(delay).await;
             let last = retry + 1 == RULES_RETRY_DELAYS.len();
+            let _change = SECRETS_CHANGE.lock().await;
             if refresh_pass(&manager, generation, last).await {
                 return;
             }
@@ -1075,7 +1076,6 @@ async fn refresh_bot_rules(agent_dir: &Path) {
 /// every bot got its rules, or a newer run started.
 async fn refresh_pass(manager: &BotManager, generation: u64, last: bool) -> bool {
     use std::sync::atomic::Ordering;
-    let _refresh = RULES_REFRESH.lock().await;
     if RULES_GENERATION.load(Ordering::SeqCst) != generation {
         return true;
     }
