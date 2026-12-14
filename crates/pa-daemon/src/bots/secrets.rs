@@ -220,6 +220,11 @@ pub fn host_count(planned: &[Planned]) -> usize {
 /// `github`), and the custom secrets. `owner` names the API key and GitHub
 /// secrets.
 /// Blocking: it may run a `!command` key or the `gh` CLI.
+///
+/// # Errors
+///
+/// Returns an error when the host-only custom-secret name key cannot be
+/// read or created.
 fn candidates(
     auth: &mut AuthStorage,
     settings: &SettingsManager,
@@ -227,33 +232,40 @@ fn candidates(
     owner: &str,
     required: Option<&str>,
     github: bool,
-) -> Vec<Candidate> {
+) -> Result<Vec<Candidate>> {
     let mut candidates = credentials::api_key_candidates(auth, owner, required);
     if github {
         candidates.extend(github::candidate(agent_dir, owner));
     }
-    candidates.extend(custom_candidates(auth, &settings.get_bots_secrets(), owner));
-    candidates
+    let key = host_key(agent_dir)?;
+    candidates.extend(custom_candidates(
+        auth,
+        &settings.get_bots_secrets(),
+        owner,
+        &key,
+    ));
+    Ok(candidates)
 }
 
-/// The plan for a new bot; its logins hold `reserved_hosts` rule hosts
-/// already. Blocking, like [`candidates`].
-#[must_use]
+///
+/// # Errors
+///
+/// Returns an error when [`candidates`] fails.
 pub fn plan_for(
     agent_dir: &Path,
     owner: &str,
     required: Option<&str>,
     github: bool,
     reserved_hosts: usize,
-) -> Vec<Planned> {
+) -> Result<Vec<Planned>> {
     let mut auth = AuthStorage::create(agent_dir);
     let settings = SettingsManager::create(agent_dir, agent_dir);
-    let candidates = candidates(&mut auth, &settings, agent_dir, owner, required, github);
-    plan(
+    let candidates = candidates(&mut auth, &settings, agent_dir, owner, required, github)?;
+    Ok(plan(
         candidates,
         |name| settings.get_bots_inject(name),
         MAX_RULE_HOSTS.saturating_sub(reserved_hosts),
-    )
+    ))
 }
 
 /// The stored logins as candidates: the subscription logins, or (with
@@ -317,8 +329,11 @@ fn login_candidates(
 /// subscription logins, a Prime Inference bot's candidates (with GitHub as
 /// `bots.github` sets it), then the MCP server logins. Blocking, like
 /// [`candidates`].
-#[must_use]
-pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
+///
+/// # Errors
+///
+/// Returns an error when [`candidates`] fails.
+pub fn view_plan(agent_dir: &Path, owner: &str) -> Result<Vec<Planned>> {
     let mut auth = AuthStorage::create(agent_dir);
     let settings = SettingsManager::create(agent_dir, agent_dir);
     let (user_servers, records) = logins::mcp_rule_inputs(agent_dir);
@@ -331,7 +346,17 @@ pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
         owner,
         Some(PRIME_INFERENCE_PROVIDER_ID),
         settings.get_bots_github(),
-    ));
+    )?);
+    if let Some(key) = credentials::scoped_bots_prime_key(&mut auth).ok().flatten() {
+        let rules = credentials::with_bots_rule(BTreeMap::new(), &key);
+        all.push(Candidate {
+            name: credentials::BOTS_PRIME_AUTH_ID.to_string(),
+            kind: SecretKind::ApiKey,
+            secrets: vec![(credentials::bots_scoped_secret_name(&key), key)],
+            rules,
+            stale: false,
+        });
+    }
     all.extend(login_candidates(
         &auth,
         owner,
@@ -339,7 +364,11 @@ pub fn view_plan(agent_dir: &Path, owner: &str) -> Vec<Planned> {
         &user_servers,
         &services,
     ));
-    plan(all, |name| settings.get_bots_inject(name), MAX_RULE_HOSTS)
+    Ok(plan(
+        all,
+        |name| settings.get_bots_inject(name),
+        MAX_RULE_HOSTS,
+    ))
 }
 
 /// The `/secrets` view's rows. A row shows a short fingerprint of the
@@ -369,18 +398,64 @@ pub fn view_rows(planned: &[Planned]) -> Value {
 }
 
 /// The platform secret name of a custom secret's `value` for the Prime
-/// account `owner`.
-fn custom_secret_name(name: &str, owner: &str, value: &str) -> String {
+/// account `owner`. The suffix is keyed under this machine's
+/// host-only key ([`host_key`]), never the value itself: a low-entropy or
+/// Basic-credential value cannot be guessed offline from the name.
+fn custom_secret_name(name: &str, owner: &str, value: &str, key: &str) -> String {
     format!(
         "{}{}",
         custom_secret_prefix(name, owner),
-        key_fingerprint(value)
+        keyed_fingerprint(key, value)
     )
 }
 
-/// The prefix of every platform secret a custom secret of the Prime
-/// account `owner` ever had. The owner part keeps teammates who share a
-/// team's secrets apart.
+/// A short id of `value` under the host-only key `key`: the same
+/// 12-uppercase-hex-character shape as every other fingerprint, but
+/// unknowable without this machine's key file.
+fn keyed_fingerprint(key: &str, value: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC takes any key");
+    mac.update(b"prime-agent custom bot secret");
+    mac.update(value.as_bytes());
+    mac.finalize().into_bytes()[..6]
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            use std::fmt::Write;
+            write!(hex, "{byte:02X}").expect("write to String");
+            hex
+        })
+}
+
+/// This machine's key for custom secret names: 64 random hex characters
+/// under the agent dir, created on first use. The name never leaves the
+/// machine, so the platform secret names reveal nothing about the values.
+///
+/// # Errors
+///
+/// Returns an error when the key file cannot be written.
+fn host_key(agent_dir: &Path) -> Result<String> {
+    let path = agent_dir.join("bots").join("secret-name-key");
+    if let Ok(key) = std::fs::read_to_string(&path) {
+        let key = key.trim();
+        if key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(key.to_string());
+        }
+    }
+    // A fresh key: two version-4 UUIDs, 64 hex characters (256 random
+    // bits).
+    let key = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    if let Some(dir) = path.parent() {
+        pa_core::platform::perms::create_dir_all_private(dir)?;
+    }
+    crate::descriptor::write_file_atomic(&path, &key)?;
+    Ok(key)
+}
+
 fn custom_secret_prefix(name: &str, owner: &str) -> String {
     let id: String = name
         .chars()
@@ -408,10 +483,17 @@ fn platform_value(def: &BotSecretDef, value: &str) -> String {
     }
 }
 
-/// One custom secret's candidate; `owner` names its platform secret.
-fn custom_candidate(name: &str, def: &BotSecretDef, owner: &str, value: &str) -> Candidate {
+/// One custom secret's candidate; `owner` names its platform secret and
+/// `key` is this machine's host-only name key.
+fn custom_candidate(
+    name: &str,
+    def: &BotSecretDef,
+    owner: &str,
+    value: &str,
+    key: &str,
+) -> Candidate {
     let value = platform_value(def, value);
-    let secret = custom_secret_name(name, owner, &value);
+    let secret = custom_secret_name(name, owner, &value, key);
     let prefix = def
         .scheme
         .as_deref()
@@ -439,13 +521,14 @@ fn custom_candidates(
     auth: &AuthStorage,
     defs: &BTreeMap<String, BotSecretDef>,
     owner: &str,
+    key: &str,
 ) -> Vec<Candidate> {
     let stored = auth.get_all();
     defs.iter()
         .filter_map(
             |(name, def)| match stored.credential(&custom_auth_id(name)) {
-                Some(AuthCredential::ApiKey { key, .. }) if !key.is_empty() => {
-                    Some(custom_candidate(name, def, owner, &key))
+                Some(AuthCredential::ApiKey { key: value, .. }) if !value.is_empty() => {
+                    Some(custom_candidate(name, def, owner, value.as_str(), key))
                 }
                 _ => None,
             },
@@ -477,7 +560,12 @@ fn is_custom_secret_of(secret: &str, name: &str, owner: &str) -> bool {
 /// # Errors
 /// Returns the reason the secret is refused, or a storage error.
 pub fn add(agent_dir: &Path, owner: &str, new: &NewSecret) -> Result<()> {
-    let def = validate(new, owner, &view_plan(agent_dir, owner))?;
+    let def = validate(
+        new,
+        owner,
+        &view_plan(agent_dir, owner)?,
+        &host_key(agent_dir)?,
+    )?;
     let id = custom_auth_id(&new.name);
     let mut auth = AuthStorage::create(agent_dir);
     if let Some(error) = auth.load_error() {
@@ -600,7 +688,12 @@ pub fn normalize_host(host: &str) -> Result<String> {
 ///
 /// # Errors
 /// Returns the reason the secret is refused.
-pub fn validate(new: &NewSecret, owner: &str, existing: &[Planned]) -> Result<BotSecretDef> {
+pub fn validate(
+    new: &NewSecret,
+    owner: &str,
+    existing: &[Planned],
+    key: &str,
+) -> Result<BotSecretDef> {
     let name = &new.name;
     if name.is_empty()
         || name.len() > 64
@@ -657,7 +750,7 @@ pub fn validate(new: &NewSecret, owner: &str, existing: &[Planned]) -> Result<Bo
         .filter(|entry| entry.status == SecretStatus::Off)
         .map(|entry| entry.candidate.name.clone())
         .collect();
-    candidates.push(custom_candidate(name, &def, owner, &new.value));
+    candidates.push(custom_candidate(name, &def, owner, &new.value, key));
     let planned = plan(
         candidates,
         |candidate| !off.contains(candidate),
@@ -758,13 +851,20 @@ mod tests {
         assert_eq!(host_count(&planned), MAX_RULE_HOSTS);
     }
 
+    /// A test key, fresh per call: the same shape the agent dir's key file
+    /// holds, generated at runtime so no literal names a key.
+    fn test_key() -> String {
+        format!("test-key-{}", uuid::Uuid::new_v4().simple())
+    }
+
     #[test]
     fn a_custom_secret_owns_only_its_own_platform_secrets() {
         let value = format!("v-{}", uuid::Uuid::new_v4().simple());
-        let own = custom_secret_name("ci", "OWNER", &value);
+        let key = test_key();
+        let own = custom_secret_name("ci", "OWNER", &value, &key);
         assert!(is_custom_secret_of(&own, "ci", "OWNER"));
         assert!(!is_custom_secret_of(
-            &custom_secret_name("ci_b", "OWNER", &value),
+            &custom_secret_name("ci_b", "OWNER", &value, &key),
             "ci",
             "OWNER"
         ));
@@ -775,10 +875,39 @@ mod tests {
         ));
         // A teammate's secret of the same name in the shared team scope.
         assert!(!is_custom_secret_of(
-            &custom_secret_name("ci", "TEAMMATE", &value),
+            &custom_secret_name("ci", "TEAMMATE", &value, &key),
             "ci",
             "OWNER"
         ));
+    }
+
+    #[test]
+    fn a_custom_secret_name_reveals_nothing_about_its_value() {
+        // The suffix no longer derives from the value alone: two hosts
+        // with different keys name the same value differently, and a
+        // guesser without the key cannot confirm a low-entropy value.
+        let low_entropy = format!("user:{}", uuid::Uuid::new_v4().simple());
+        let key = test_key();
+        let one = custom_secret_name("ci", "OWNER", &low_entropy, &key);
+        let other_key = test_key();
+        let other = custom_secret_name("ci", "OWNER", &low_entropy, &other_key);
+        assert_ne!(one, other);
+        assert!(!one.contains(&key_fingerprint(&low_entropy).to_lowercase()));
+        // The same host still names the same value stably.
+        assert_eq!(one, custom_secret_name("ci", "OWNER", &low_entropy, &key));
+        // And a changed value still moves to a new name.
+        let changed = format!("user:{}", uuid::Uuid::new_v4().simple());
+        assert_ne!(one, custom_secret_name("ci", "OWNER", &changed, &key));
+    }
+
+    #[test]
+    fn a_host_key_is_created_once_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = host_key(dir.path()).unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        // The second read returns the same key, not a fresh one.
+        assert_eq!(host_key(dir.path()).unwrap(), key);
     }
 
     #[test]
@@ -805,6 +934,7 @@ mod tests {
     /// encoded, and the save refuses a held host and the 33rd host.
     #[test]
     fn a_custom_secret_is_validated_against_the_plan() {
+        let key = test_key();
         let new = |name: &str, host: &str, scheme: Option<&str>| NewSecret {
             name: name.to_string(),
             host: host.to_string(),
@@ -821,10 +951,11 @@ mod tests {
             &new("ci", "https://ci.example.com", Some("Basic")),
             "OWNER",
             &existing,
+            &key,
         )
         .unwrap();
         let credentials = format!("user:{}", uuid::Uuid::new_v4().simple());
-        let added = custom_candidate("ci", &def, "OWNER", &credentials);
+        let added = custom_candidate("ci", &def, "OWNER", &credentials, &key);
         assert_eq!(
             added.secrets[0].1,
             base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
@@ -837,24 +968,36 @@ mod tests {
             format!("Basic ${{prime.secrets.{}}}", added.secrets[0].0)
         );
 
-        assert!(validate(&new("anthropic", "x.example.com", None), "OWNER", &existing).is_err());
+        assert!(validate(
+            &new("anthropic", "x.example.com", None),
+            "OWNER",
+            &existing,
+            &key
+        )
+        .is_err());
         assert!(validate(
             &new("tok", "tok.example.com", Some("Token")),
             "OWNER",
-            &existing
+            &existing,
+            &key
         )
         .is_err());
-        assert!(validate(&new("dup", "api.anthropic.com", None), "OWNER", &existing).is_err());
+        assert!(validate(
+            &new("dup", "api.anthropic.com", None),
+            "OWNER",
+            &existing,
+            &key
+        )
+        .is_err());
 
         let hosts: Vec<String> = (0..MAX_RULE_HOSTS)
             .map(|i| format!("h{i}.example.com"))
             .collect();
         let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
         let full = plan(vec![candidate("wide", &hosts)], |_| true, MAX_RULE_HOSTS);
-        assert!(validate(&new("more", "more.example.com", None), "OWNER", &full).is_err());
+        assert!(validate(&new("more", "more.example.com", None), "OWNER", &full, &key).is_err());
         let off = plan(vec![candidate("wide", &hosts)], |_| false, MAX_RULE_HOSTS);
-        assert!(validate(&new("more", "more.example.com", None), "OWNER", &off).is_ok());
-        // A secret that is off needs no host: its replacement saves on a full plan.
+        assert!(validate(&new("more", "more.example.com", None), "OWNER", &off, &key).is_ok());
         let mut ci = candidate("ci", &["ci.example.com"]);
         ci.kind = SecretKind::Custom;
         let full_and_off = plan(
@@ -862,6 +1005,12 @@ mod tests {
             |name| name != "ci",
             MAX_RULE_HOSTS,
         );
-        assert!(validate(&new("ci", "ci2.example.com", None), "OWNER", &full_and_off).is_ok());
+        assert!(validate(
+            &new("ci", "ci2.example.com", None),
+            "OWNER",
+            &full_and_off,
+            &key
+        )
+        .is_ok());
     }
 }

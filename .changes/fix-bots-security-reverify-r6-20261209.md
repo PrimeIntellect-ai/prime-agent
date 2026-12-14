@@ -1,0 +1,1 @@
+- Protect host-brokered child records from guest merge overwrites, tighten generic bot stream bounds, and scrub guest control sequences.

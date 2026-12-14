@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::command_session::{
-    decode_command_session_event_response, CommandSessionEvent, EndEvent,
+    decode_command_session_event_response, CommandSessionEvent, EndEvent, OutputChannel,
 };
 use crate::proto::{
     encode_connect_frame, ConnectFrameDecoder, CONNECT_FRAME_COMPRESSED,
@@ -38,8 +38,7 @@ use crate::transport::{SandboxTransport, StreamedResponse, TransportRequest};
 use crate::types::Method;
 use crate::vm_error::{CommandSessionError, CommandSessionErrorCode};
 use crate::vm_process::{
-    with_auth_retry_on, ClientInner, GatewayAuthSource, DEFAULT_EVENT_FRAME_MAX_BYTES,
-    DEFAULT_KEEPALIVE_INTERVAL_SECONDS, DEFAULT_MAX_PENDING_EVENTS,
+    with_auth_retry_on, ClientInner, GatewayAuthSource, DEFAULT_KEEPALIVE_INTERVAL_SECONDS,
 };
 use crate::vm_wire::{
     error_from_status_body, is_media_type, parse_end_of_stream, proto_fault, read_error_preview,
@@ -121,18 +120,23 @@ pub(crate) struct PumpConfig {
     /// `Connect-Timeout-Ms` on Start; also the sandboxd process deadline
     /// (`None` sends no header: no deadline).
     pub(crate) connect_timeout_ms: Option<u64>,
+    /// Hard per-stream cap on a single event frame.
+    pub(crate) max_event_frame_bytes: usize,
+    /// Optional cumulative stdout byte budget enforced before channel send.
+    pub(crate) max_stdout_bytes: Option<usize>,
 }
 
 /// Spawn one stream's pump and return the unstarted handle.
 pub(crate) fn spawn_stream<T, A>(
     inner: Arc<ClientInner<T, A>>,
     config: PumpConfig,
+    max_pending_events: usize,
 ) -> CommandSessionStream
 where
     T: SandboxTransport + 'static,
     A: GatewayAuthSource + 'static,
 {
-    let (events_tx, events_rx) = mpsc::channel(DEFAULT_MAX_PENDING_EVENTS);
+    let (events_tx, events_rx) = mpsc::channel(max_pending_events);
     let (release_tx, release_rx) = watch::channel(false);
     let pump = tokio::spawn(pump(inner, config, events_tx, release_rx));
     CommandSessionStream {
@@ -251,6 +255,7 @@ async fn pump<T, A>(
 
 /// One attempt: open the Start stream, then read frames to its end
 /// event, clean end-of-stream, or fault. `release` aborts at every await.
+#[allow(clippy::too_many_lines)]
 async fn attempt_stream<T, A>(
     inner: &ClientInner<T, A>,
     config: &PumpConfig,
@@ -281,7 +286,8 @@ where
         url,
         token,
     } = opened;
-    let mut decoder = match ConnectFrameDecoder::new(DEFAULT_EVENT_FRAME_MAX_BYTES) {
+    let mut stdout_bytes = 0usize;
+    let mut decoder = match ConnectFrameDecoder::new(config.max_event_frame_bytes) {
         Ok(decoder) => decoder,
         // Unreachable: the bound is a positive constant.
         Err(error) => {
@@ -311,9 +317,9 @@ where
                 }
             },
         };
-        decoder.push(&chunk);
+        let mut remaining = chunk.as_slice();
         loop {
-            let frame = match decoder.next_frame() {
+            let frame = match decoder.feed_checked(&mut remaining) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(error) => return Attempt::Fault(proto_fault(&error, method, &url)),
@@ -349,6 +355,29 @@ where
                     }
                 }
                 Some(event @ CommandSessionEvent::Data { .. }) => {
+                    if let (
+                        Some(limit),
+                        CommandSessionEvent::Data {
+                            channel: OutputChannel::Stdout,
+                            ref data,
+                        },
+                    ) = (config.max_stdout_bytes, &event)
+                    {
+                        stdout_bytes = stdout_bytes.saturating_add(data.len());
+                        if stdout_bytes > limit {
+                            return Attempt::Fault(
+                                CommandSessionError::too_large(format!(
+                                    "Command session stdout exceeded {limit} bytes"
+                                ))
+                                .with_context(
+                                    method,
+                                    url.clone(),
+                                    None,
+                                    None,
+                                ),
+                            );
+                        }
+                    }
                     let item = StreamItem::Event(event);
                     if !send_item(events, release, item).await {
                         return Attempt::Released;

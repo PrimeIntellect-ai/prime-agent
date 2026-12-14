@@ -315,7 +315,14 @@ impl BotManager {
             envs: std::collections::BTreeMap::new(),
             cwd: None,
         };
-        let mut halves = self.platform.open_stream(sandbox_id, &command).await?;
+        let mut halves = self
+            .platform
+            .open_stream_capped(
+                sandbox_id,
+                &command,
+                usize::try_from(MAX_PULL_BYTES).unwrap_or(usize::MAX),
+            )
+            .await?;
         let mut file = tokio::fs::File::create(archive).await?;
         // Dropping the halves on an error ends the guest process.
         let size = copy_capped(&mut halves.read, &mut file, MAX_PULL_BYTES).await?;
@@ -392,6 +399,14 @@ impl Supervisor {
             .into_iter()
             .find(|bot| bot.bot_id == bot_id && bot.owner_session_id == owner_session_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown bot: {bot_id}"))?;
+        // A mirrored child row belongs to its parent bot's daemon, which
+        // owns its lifecycle: this daemon never resumes or archives it.
+        if !manager.manages(&record) {
+            bail!(
+                "the bot {} belongs to another bot; its parent bot pauses and resumes it",
+                record.name
+            );
+        }
         tokio::fs::create_dir_all(dest).await?;
         // The archive is staged under the daemon's own bots directory,
         // not `dest`: a daemon killed mid-pull leaves nothing behind in

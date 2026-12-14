@@ -126,6 +126,14 @@ pub struct StartOptions {
     /// deadline the first Start set. Unary control RPCs never set the
     /// process deadline; sandboxd reads the header as one only in Start.
     pub connect_timeout_ms: Option<u64>,
+    /// In-memory event backlog bound; default `DEFAULT_MAX_PENDING_EVENTS`.
+    pub max_pending_events: Option<usize>,
+    /// Optional per-stream cap on a single event frame; clamped to
+    /// `DEFAULT_EVENT_FRAME_MAX_BYTES`.
+    pub max_event_frame_bytes: Option<usize>,
+    /// Optional cumulative stdout byte budget enforced before decoded
+    /// stdout events enter the channel.
+    pub max_stdout_bytes: Option<usize>,
 }
 
 /// Unary control options.
@@ -215,13 +223,33 @@ where
         request: &StartRequest,
         options: StartOptions,
     ) -> Result<CommandSessionStream, CommandSessionError> {
+        let max_pending_events = options
+            .max_pending_events
+            .unwrap_or(DEFAULT_MAX_PENDING_EVENTS);
+        if max_pending_events == 0 {
+            return Err(CommandSessionError::invalid_request(
+                "maxPendingEvents must be a positive integer",
+            ));
+        }
+        let max_event_frame_bytes = match options.max_event_frame_bytes {
+            Some(0) => {
+                return Err(CommandSessionError::invalid_request(
+                    "maxEventFrameBytes must be a positive integer",
+                ));
+            }
+            Some(limit) => limit.min(DEFAULT_EVENT_FRAME_MAX_BYTES),
+            None => DEFAULT_EVENT_FRAME_MAX_BYTES,
+        };
         let start_bytes = self.encode_request("Start", || encode_start_request(request))?;
         let stream = spawn_stream(
             Arc::clone(&self.inner),
             PumpConfig {
                 start_bytes,
                 connect_timeout_ms: options.connect_timeout_ms,
+                max_event_frame_bytes,
+                max_stdout_bytes: options.max_stdout_bytes,
             },
+            max_pending_events,
         );
         // TS `await stream.started`; dropping the stream releases it.
         await_started(stream).await

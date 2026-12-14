@@ -423,6 +423,52 @@ impl ConnectFrameDecoder {
         self.buffer.extend_from_slice(chunk);
     }
 
+    /// Feed a response body chunk and decode the next complete frame,
+    /// advancing `chunk` past the bytes consumed. Only the bytes the
+    /// pending frame still needs are copied: the five header bytes are
+    /// inspected first — a frame declaring an oversized length fails
+    /// before any payload byte is buffered — and a completed frame is
+    /// popped before the next one starts, so the buffer never holds more
+    /// than one header plus one bounded frame however large the chunk is.
+    ///
+    /// `Ok(None)` means the chunk is exhausted with a partial frame
+    /// buffered; feed the next network chunk into the same slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtoErrorKind::OversizeFrame`] when the pending frame's
+    /// declared length exceeds the bound.
+    pub fn feed_checked(&mut self, chunk: &mut &[u8]) -> Result<Option<ConnectFrame>, ProtoError> {
+        if self.buffer.len() < 5 {
+            let take = (5 - self.buffer.len()).min(chunk.len());
+            self.buffer.extend_from_slice(&chunk[..take]);
+            *chunk = &chunk[take..];
+            if self.buffer.len() < 5 {
+                return Ok(None);
+            }
+        }
+        let length = u32::from_be_bytes([
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+            self.buffer[4],
+        ]) as usize;
+        if length > self.max_frame_bytes {
+            return Err(ProtoError::oversize_frame(format!(
+                "Connect frame of {length} bytes exceeds the {} byte limit",
+                self.max_frame_bytes
+            )));
+        }
+        let needed = (5 + length).saturating_sub(self.buffer.len());
+        let take = needed.min(chunk.len());
+        self.buffer.extend_from_slice(&chunk[..take]);
+        *chunk = &chunk[take..];
+        if take < needed {
+            return Ok(None);
+        }
+        self.next_frame()
+    }
+
     /// Pop the next complete frame, or `None` while more bytes are
     /// needed.
     ///
@@ -546,5 +592,49 @@ mod tests {
         let error = decoder.next_frame().unwrap_err();
         assert_eq!(error.kind(), ProtoErrorKind::OversizeFrame);
         assert!(ConnectFrameDecoder::new(0).is_err());
+    }
+
+    #[test]
+    fn feed_checked_rejects_an_oversized_header_before_buffering() {
+        let mut decoder = ConnectFrameDecoder::new(256 * 1024).unwrap();
+        // A 1 MiB chunk whose 5-byte header declares a 300 KiB frame:
+        // the fault fires before any payload byte is copied.
+        let mut chunk = encode_connect_frame(&vec![0_u8; 300 * 1024].into_boxed_slice(), 0);
+        chunk.resize(1024 * 1024, 0);
+        let mut rest = chunk.as_slice();
+        let error = decoder.feed_checked(&mut rest).unwrap_err();
+        assert_eq!(error.kind(), ProtoErrorKind::OversizeFrame);
+        assert!(decoder.buffered_len() <= 5);
+        // At most the five header bytes were consumed.
+        assert!(rest.len() >= 1024 * 1024 - 5);
+    }
+
+    #[test]
+    fn feed_checked_decodes_coalesced_frames_without_a_false_fault() {
+        let mut decoder = ConnectFrameDecoder::new(64).unwrap();
+        // A full-bound frame arrives one byte short.
+        let first = encode_connect_frame(&[0xaa_u8; 64], 0);
+        let mut rest: &[u8] = &first[..first.len() - 1];
+        assert!(decoder.feed_checked(&mut rest).unwrap().is_none());
+        assert!(rest.is_empty());
+        assert!(decoder.buffered_len() <= 5 + 64);
+
+        // The final byte of that frame plus a second complete frame ride
+        // one chunk: both decode cleanly, nothing faults as oversize.
+        let second = encode_connect_frame(&[0xbb, 0xcc], 0);
+        let mut chunk = first[first.len() - 1..].to_vec();
+        chunk.extend_from_slice(&second);
+        let mut rest = chunk.as_slice();
+        assert_eq!(
+            decoder.feed_checked(&mut rest).unwrap().unwrap().payload,
+            vec![0xaa; 64]
+        );
+        assert_eq!(
+            decoder.feed_checked(&mut rest).unwrap().unwrap().payload,
+            vec![0xbb, 0xcc]
+        );
+        assert!(decoder.feed_checked(&mut rest).unwrap().is_none());
+        assert!(rest.is_empty());
+        assert_eq!(decoder.buffered_len(), 0);
     }
 }

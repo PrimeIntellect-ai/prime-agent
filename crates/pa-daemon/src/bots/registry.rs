@@ -121,6 +121,10 @@ pub struct BotRecord {
     /// owner's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_bot_id: Option<String>,
+    /// True when the host's broker created this child: the host owns the
+    /// record, while the guest keeps a mirroring row for its own view.
+    #[serde(default)]
+    pub brokered: bool,
     /// When this daemon pauses the idle bot, from the bot's own daemon
     /// (a merged child row); `None` for this daemon's own bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,12 +195,18 @@ impl BotRegistry {
     /// Returns an error when the file exists but cannot be read or parsed.
     pub fn load(agent_dir: &Path) -> Result<Self> {
         let path = Self::path_in(agent_dir);
-        let file = match std::fs::read_to_string(&path) {
+        let mut file = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str::<RegistryFile>(&text)
                 .with_context(|| format!("parse {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => RegistryFile::default(),
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
+        // A pre-R7 registry can still carry control characters in bot
+        // names; scrub them once at load so they never survive an
+        // upgrade into a path, a label, or an error format.
+        for record in file.bots.values_mut() {
+            record.name = super::scrub_name(&record.name);
+        }
         Ok(Self { path, file })
     }
 
@@ -214,8 +224,25 @@ impl BotRegistry {
     ///
     /// # Errors
     /// Returns an error when the file cannot be written.
-    pub fn put(&mut self, record: BotRecord) -> Result<()> {
+    pub fn put(&mut self, mut record: BotRecord) -> Result<()> {
+        // No path into the file carries a control character in a name.
+        record.name = super::scrub_name(&record.name);
         self.file.bots.insert(record.bot_id.clone(), record);
+        self.save()
+    }
+
+    /// Insert or replace every record in one persist: a caller merging a
+    /// whole child list writes the file once, not once per row.
+    /// # Errors
+    /// Returns an error when the file cannot be written.
+    pub fn put_all(&mut self, records: Vec<BotRecord>) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        for mut record in records {
+            record.name = super::scrub_name(&record.name);
+            self.file.bots.insert(record.bot_id.clone(), record);
+        }
         self.save()
     }
 

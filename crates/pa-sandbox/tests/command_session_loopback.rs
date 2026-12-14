@@ -278,6 +278,7 @@ async fn start_speaks_the_exact_connect_wire_and_streams_events() {
             &start_request(),
             StartOptions {
                 connect_timeout_ms: Some(120_000),
+                ..StartOptions::default()
             },
         )
         .await
@@ -654,4 +655,27 @@ async fn end_of_stream_error_messages_never_carry_the_token() {
     assert_eq!(error.code(), CommandSessionErrorCode::NotFound);
     let rendered = format!("{error:?}");
     assert!(!rendered.contains(TOKEN), "{rendered}");
+}
+
+#[tokio::test]
+async fn start_enforces_per_stream_frame_and_stdout_byte_bounds() {
+    let server = MockServer::start(Vec::new()).await;
+    server.push(connect_stream(vec![
+        start_frame(19),
+        stdout_frame(b"123456"),
+        end_frame(),
+    ]));
+    let client = client_for(auth(server.url(""), TOKEN));
+    let mut stream = client
+        .start(
+            &start_request(),
+            StartOptions {
+                max_stdout_bytes: Some(4),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let err = stream.next_event().await.unwrap().unwrap_err();
+    assert_eq!(err.code(), CommandSessionErrorCode::TooLarge);
 }

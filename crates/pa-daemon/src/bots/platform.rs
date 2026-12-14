@@ -202,6 +202,28 @@ pub trait BotPlatform: Send + Sync {
         sandbox_id: &'a str,
         path: &'a str,
     ) -> BoxFuture<'a, PlatformResult<Vec<u8>>>;
+    /// [`BotPlatform::download`] with a caller-supplied byte cap, so a
+    /// caller taking a small file such as the guest harness state never
+    /// receives one over its limit. The default checks the cap after
+    /// the download; a streaming platform overrides this to refuse an
+    /// oversized file while it is still being read.
+    fn download_capped<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
+        async move {
+            let bytes = self.download(sandbox_id, path).await?;
+            if bytes.len() > max_bytes {
+                return Err(PlatformError::Other(format!(
+                    "the guest file {path} is larger than the {max_bytes}-byte download limit"
+                )));
+            }
+            Ok(bytes)
+        }
+        .boxed()
+    }
     /// Start `command` in the guest with its stdio as a byte stream; dropping
     /// the write half ends the process.
     fn open_stream<'a>(
@@ -209,9 +231,14 @@ pub trait BotPlatform: Send + Sync {
         sandbox_id: &'a str,
         command: &'a CommandSpec,
     ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>>;
-    /// The API-key secrets and guest auth for a bot, with GitHub access
-    /// when `github` is set. `provider` is the bot's provider when it uses
-    /// an API key; `reserved_hosts` rule hosts are left for its logins.
+    fn open_stream_capped<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        command: &'a CommandSpec,
+        _max_stdout_bytes: usize,
+    ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
+        self.open_stream(sandbox_id, command)
+    }
     fn credentials<'a>(
         &'a self,
         provider: Option<&'a str>,
@@ -314,6 +341,12 @@ const EXEC_WAIT: Duration = Duration::from_millis(EXEC_DEADLINE_MS + 60_000);
 const UPLOAD_TIMEOUT: Duration = Duration::from_mins(10);
 /// The daemon keeps this much of each guest output channel; the rest is dropped.
 const MAX_EXEC_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Combined stdout+stderr bytes `run` accepts before it kills the guest
+/// session: an adversarial output flood ends here, not at the exec
+/// deadline.
+const MAX_TOTAL_EXEC_OUTPUT_BYTES: usize = 4 * MAX_EXEC_OUTPUT_BYTES;
+const MAX_STREAM_PENDING_EVENTS: usize = 8;
+const MAX_STREAM_EVENT_FRAME_BYTES: usize = 256 * 1024;
 /// The largest guest file one `download` returns.
 pub const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
@@ -377,14 +410,14 @@ impl PrimePlatform {
         };
         // The Start is create-or-attach under the run's session key: after
         // an attempt that may have reached sandboxd, this one attaches to
-        // that process instead of running the script twice at once. An
-        // attached command's earlier output is lost, so it runs again
-        // under a fresh key after it ends; the guest scripts are safe to
-        // rerun in sequence.
+        // that process instead of running the script twice at once.
         let attached = exec_run.started;
         exec_run.started = true;
         let options = StartOptions {
             connect_timeout_ms: Some(EXEC_DEADLINE_MS),
+            max_pending_events: Some(MAX_STREAM_PENDING_EVENTS),
+            max_event_frame_bytes: Some(MAX_STREAM_EVENT_FRAME_BYTES),
+            max_stdout_bytes: None,
         };
         let started = tokio::time::timeout(STREAM_START_WAIT, sessions.start(&request, options))
             .await
@@ -432,6 +465,7 @@ impl PrimePlatform {
             }
         }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut received_bytes = 0_usize;
         while let Some(event) = stream.next_event().await {
             let event = match event {
                 Ok(event) => event,
@@ -444,6 +478,23 @@ impl PrimePlatform {
             };
             match event {
                 CommandSessionEvent::Data { channel, data } => {
+                    received_bytes = received_bytes.saturating_add(data.len());
+                    if received_bytes > MAX_TOTAL_EXEC_OUTPUT_BYTES {
+                        // Kill the session instead of draining an
+                        // adversarial flood until the exec deadline.
+                        let _ = sessions
+                            .send_signal(
+                                &request.session_uuid,
+                                VmSignal::Terminate,
+                                SendSignalOptions::default(),
+                            )
+                            .await;
+                        return Err(PlatformError::Other(format!(
+                            "the guest command streamed more than \
+                             {MAX_TOTAL_EXEC_OUTPUT_BYTES} bytes of output; \
+                             the session was terminated"
+                        )));
+                    }
                     let buffer = if channel == OutputChannel::Stderr {
                         &mut stderr
                     } else {
@@ -462,7 +513,7 @@ impl PrimePlatform {
                     return Ok(ExecOutput {
                         exit_code: end.exit_code.unwrap_or(-1),
                         stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                        stderr: super::scrub_controls(&String::from_utf8_lossy(&stderr)),
                     });
                 }
                 CommandSessionEvent::Start { .. } | CommandSessionEvent::Keepalive => {}
@@ -507,6 +558,44 @@ fn sandbox_view(sandbox: pa_sandbox::Sandbox) -> BotSandbox {
         labels: sandbox.labels,
         created_at: sandbox.created_at,
         error_message: sandbox.error_message,
+    }
+}
+
+impl PrimePlatform {
+    fn open_stream_with_options<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        command: &'a CommandSpec,
+        options: StartOptions,
+    ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
+        async move {
+            let sessions = self.sessions(sandbox_id)?;
+            let session_uuid = uuid::Uuid::new_v4().to_string();
+            let request = StartRequest {
+                command: command.clone(),
+                stdin: true,
+                session_uuid: session_uuid.clone(),
+            };
+            let started = tokio::time::timeout(
+                STREAM_START_WAIT,
+                spawn_exec_halves(Arc::clone(&sessions), sandbox_id, &request, options),
+            )
+            .await;
+            let error = match started {
+                Ok(Ok(halves)) => return Ok(halves),
+                Ok(Err(error)) => format!("{error:#}"),
+                Err(_) => "the guest process sent no start event in time".to_string(),
+            };
+            let _ = sessions
+                .send_signal(
+                    &session_uuid,
+                    VmSignal::Terminate,
+                    SendSignalOptions::default(),
+                )
+                .await;
+            Err(PlatformError::Transient(error))
+        }
+        .boxed()
     }
 }
 
@@ -761,6 +850,15 @@ impl BotPlatform for PrimePlatform {
         sandbox_id: &'a str,
         path: &'a str,
     ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
+        self.download_capped(sandbox_id, path, MAX_DOWNLOAD_BYTES)
+    }
+
+    fn download_capped<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        path: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, PlatformResult<Vec<u8>>> {
         async move {
             // `cat` over the exec stream: the buffered exec path caps its
             // output at one mebibyte, too small for a harness state.
@@ -770,7 +868,18 @@ impl BotPlatform for PrimePlatform {
                 envs: BTreeMap::new(),
                 cwd: None,
             };
-            let mut halves = self.open_stream(sandbox_id, &command).await?;
+            let mut halves = self
+                .open_stream_with_options(
+                    sandbox_id,
+                    &command,
+                    StartOptions {
+                        connect_timeout_ms: None,
+                        max_pending_events: Some(4),
+                        max_event_frame_bytes: Some(256 * 1024),
+                        max_stdout_bytes: Some(max_bytes),
+                    },
+                )
+                .await?;
             let mut bytes = Vec::new();
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
@@ -783,9 +892,11 @@ impl BotPlatform for PrimePlatform {
                     break;
                 }
                 bytes.extend_from_slice(&buffer[..read]);
-                if bytes.len() > MAX_DOWNLOAD_BYTES {
+                // The cap is checked while streaming, so an oversized
+                // guest file is refused before it is fully buffered.
+                if bytes.len() > max_bytes {
                     return Err(PlatformError::Other(format!(
-                        "the guest file {path} is larger than the download limit"
+                        "the guest file {path} is larger than the {max_bytes}-byte download limit"
                     )));
                 }
             }
@@ -809,45 +920,34 @@ impl BotPlatform for PrimePlatform {
         sandbox_id: &'a str,
         command: &'a CommandSpec,
     ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
-        async move {
-            let sessions = self.sessions(sandbox_id)?;
-            let session_uuid = uuid::Uuid::new_v4().to_string();
-            let request = StartRequest {
-                command: command.clone(),
-                stdin: true,
-                session_uuid: session_uuid.clone(),
-            };
-            let started = tokio::time::timeout(
-                STREAM_START_WAIT,
-                // The relay lives as long as the link: no deadline. A
-                // stream fault ends the link.
-                spawn_exec_halves(
-                    Arc::clone(&sessions),
-                    sandbox_id,
-                    &request,
-                    StartOptions {
-                        connect_timeout_ms: None,
-                    },
-                ),
-            )
-            .await;
-            let error = match started {
-                Ok(Ok(halves)) => return Ok(halves),
-                Ok(Err(error)) => format!("{error:#}"),
-                Err(_) => "the guest process sent no start event in time".to_string(),
-            };
-            // The process may have started without its start event reaching
-            // us; do not leave it running.
-            let _ = sessions
-                .send_signal(
-                    &session_uuid,
-                    VmSignal::Terminate,
-                    SendSignalOptions::default(),
-                )
-                .await;
-            Err(PlatformError::Transient(error))
-        }
-        .boxed()
+        self.open_stream_with_options(
+            sandbox_id,
+            command,
+            StartOptions {
+                connect_timeout_ms: None,
+                max_pending_events: Some(MAX_STREAM_PENDING_EVENTS),
+                max_event_frame_bytes: Some(MAX_STREAM_EVENT_FRAME_BYTES),
+                max_stdout_bytes: None,
+            },
+        )
+    }
+
+    fn open_stream_capped<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        command: &'a CommandSpec,
+        max_stdout_bytes: usize,
+    ) -> BoxFuture<'a, PlatformResult<ExecStreamHalves>> {
+        self.open_stream_with_options(
+            sandbox_id,
+            command,
+            StartOptions {
+                connect_timeout_ms: None,
+                max_pending_events: Some(MAX_STREAM_PENDING_EVENTS),
+                max_event_frame_bytes: Some(MAX_STREAM_EVENT_FRAME_BYTES),
+                max_stdout_bytes: Some(max_stdout_bytes),
+            },
+        )
     }
 
     fn credentials<'a>(

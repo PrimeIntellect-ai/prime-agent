@@ -22,6 +22,47 @@ use pa_core::mcp::{
 use pa_tui::auth_panel::{PastePromptTone, PasteStyle};
 use pa_tui::client_auth::{AuthFuture, ClientAuthCommands};
 
+/// How long a logout waits on the daemon's bot-rules refresh: the daemon
+/// answers after its first pass, and the background retries continue
+/// without the caller.
+const REFRESH_RULES_TIMEOUT_MS: u64 = 30_000;
+
+/// Delete `provider`'s platform secret and ask the daemon to refresh the
+/// bots' header rules, so a logged-out or removed login stops reaching
+/// them. Best effort and silent on success: without a Prime credential
+/// no platform secret was ever made, a missing daemon owns no bots, and
+/// a failure warns on stderr instead of failing the logout.
+pub(crate) async fn revoke_bots_login(
+    agent_dir: &std::path::Path,
+    provider: &str,
+    credential: Option<&AuthCredential>,
+) {
+    let (agent_dir, provider) = (agent_dir.to_path_buf(), provider.to_string());
+    let client =
+        tokio::task::spawn_blocking(move || pa_daemon::bots::prime_client(&agent_dir).ok())
+            .await
+            .ok()
+            .flatten();
+    if let Some((client, owner)) = client {
+        if let Err(error) =
+            pa_daemon::bots::logins::revoke_login_secrets(&client, &provider, &owner, credential)
+                .await
+        {
+            eprintln!("Warning: the removed login's platform secret was not deleted: {error:#}");
+        }
+    }
+    let socket = crate::config::resolve_daemon_socket_path(None);
+    if let Ok(mut client) = crate::daemon_client::DaemonClient::connect(&socket) {
+        let _ = client.request_with_timeout(
+            pa_types::daemon::DaemonCommand::RefreshBotRules {
+                id: None,
+                rest: serde_json::Map::default(),
+            },
+            REFRESH_RULES_TIMEOUT_MS,
+        );
+    }
+}
+
 /// The CLI's live MCP manager: the shared auth store and global-only `mcpServers` and
 /// `mcpCatalogSources`, re-read per resolve. No interactive login: hosts with
 /// a login UI call `set_begin_login` before the session registers host handlers.

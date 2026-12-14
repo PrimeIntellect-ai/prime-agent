@@ -137,7 +137,8 @@ fn owner_newer(owner: &HarnessEntry, guest: &HarnessEntry) -> bool {
 /// The refinement histories as one union by event id (the owner's copy of
 /// a shared id wins), sorted by `created_at` and capped at
 /// [`MAX_SYNCED_REFINEMENTS`] newest events.
-fn merged_refinements(
+#[must_use]
+pub fn merged_refinements(
     owner: &[HarnessRefinementEvent],
     guest: &[HarnessRefinementEvent],
 ) -> Vec<HarnessRefinementEvent> {
