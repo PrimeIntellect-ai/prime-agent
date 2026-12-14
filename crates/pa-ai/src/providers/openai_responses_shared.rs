@@ -293,9 +293,9 @@ pub fn convert_responses_messages(
             },
             Message::Assistant(assistant) => {
                 let mut output: Vec<Value> = Vec::new();
-                let is_different_model = assistant.model != model.id
-                    && assistant.provider == model.provider
-                    && assistant.api == model.api;
+                let is_same_route =
+                    assistant.provider == model.provider && assistant.api == model.api;
+                let is_different_model = is_same_route && assistant.model != model.id;
 
                 for block in &assistant.content {
                     match block {
@@ -332,14 +332,17 @@ pub fn convert_responses_messages(
                                     }
                                 }
                             };
+                            let has_stale_content = parsed_signature
+                                .as_ref()
+                                .and_then(|signature| signature.content.as_deref())
+                                .is_some_and(|parts| {
+                                    parts.is_empty()
+                                        || join_responses_message_parts(parts) != text.text
+                                });
                             let preserved_content = parsed_signature
                                 .as_ref()
-                                .filter(|_| !is_different_model)
-                                .and_then(|signature| signature.content.as_deref())
-                                .filter(|parts| {
-                                    !parts.is_empty()
-                                        && join_responses_message_parts(parts) == text.text
-                                });
+                                .filter(|_| is_same_route && !has_stale_content)
+                                .and_then(|signature| signature.content.as_deref());
                             let message_parts = match preserved_content {
                                 Some(parts) => Value::Array(sanitize_replay_content_parts(parts)),
                                 None => json!([{
@@ -350,7 +353,7 @@ pub fn convert_responses_messages(
                             };
                             let status = parsed_signature
                                 .as_ref()
-                                .filter(|_| !is_different_model)
+                                .filter(|_| is_same_route && !has_stale_content)
                                 .and_then(|signature| signature.status.as_deref())
                                 .unwrap_or("completed");
                             let mut entry = Map::new();
@@ -943,5 +946,93 @@ mod tests {
         let parsed: Value = serde_json::from_str(&sig).expect("json sig");
         assert!(parsed.get("content").is_none());
         assert!(parsed.get("status").is_none());
+    }
+
+    #[test]
+    fn preserved_parts_and_status_follow_same_route_and_drop_on_stale_content() {
+        let origin_model = test_model("openai-responses", "openai", "gpt-5.5");
+        let same_route_other_model = test_model("openai-responses", "openai", "gpt-5.6");
+        let other_route_model = test_model("openai-codex-responses", "openai-codex", "gpt-5.5");
+        let original_parts = vec![
+            json!({
+                "type": "output_text",
+                "text": "One",
+                "annotations": [{
+                    "type": "url_citation",
+                    "start_index": 0,
+                    "end_index": 3,
+                    "url": "https://example.invalid/",
+                    "title": "Test",
+                }],
+            }),
+            json!({
+                "type": "output_text",
+                "text": "Two",
+                "annotations": [],
+            }),
+        ];
+        let sig = encode_text_signature_v1(
+            "msg_route_1",
+            Some(TextSignaturePhase::FinalAnswer),
+            Some("incomplete"),
+            Some(&original_parts),
+        );
+        let msg = Message::Assistant(AssistantMessage {
+            content: vec![text_block("OneTwo", Some(&sig))],
+            api: origin_model.api.clone(),
+            provider: origin_model.provider.clone(),
+            model: origin_model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Length,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        });
+
+        // Same provider + API with a different model id still replays preserved parts and status.
+        let same_route_replayed = convert(&same_route_other_model, vec![msg.clone()]);
+        assert_eq!(same_route_replayed.len(), 1);
+        assert_eq!(
+            same_route_replayed[0]["content"],
+            Value::Array(original_parts)
+        );
+        assert_eq!(same_route_replayed[0]["status"], json!("incomplete"));
+
+        // Different provider or API drops preserved parts and status.
+        let cross_route_replayed = convert(&other_route_model, vec![msg]);
+        assert_eq!(cross_route_replayed.len(), 1);
+        assert_eq!(
+            cross_route_replayed[0]["content"],
+            json!([{ "type": "output_text", "text": "OneTwo", "annotations": [] }])
+        );
+        assert_eq!(cross_route_replayed[0]["status"], json!("completed"));
+
+        // Rewritten block.text invalidates both preserved parts and non-completed status.
+        let mutated = Message::Assistant(AssistantMessage {
+            content: vec![text_block("Edited text", Some(&sig))],
+            api: origin_model.api.clone(),
+            provider: origin_model.provider.clone(),
+            model: origin_model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Length,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        });
+        let mutated_replayed = convert(&origin_model, vec![mutated]);
+        assert_eq!(mutated_replayed.len(), 1);
+        assert_eq!(
+            mutated_replayed[0]["content"],
+            json!([{ "type": "output_text", "text": "Edited text", "annotations": [] }])
+        );
+        assert_eq!(mutated_replayed[0]["status"], json!("completed"));
     }
 }
