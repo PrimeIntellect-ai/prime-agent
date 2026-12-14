@@ -246,7 +246,7 @@ impl AgentView {
         self.chat[..index]
             .iter()
             .rev()
-            .find(|entry| !Self::renders_nothing(entry))
+            .find(|entry| !self.renders_nothing(entry))
             .is_some_and(Self::is_compact_neighbor)
     }
 
@@ -255,14 +255,17 @@ impl AgentView {
         self.chat[..index]
             .iter()
             .rev()
-            .find(|entry| !Self::renders_nothing(entry))
+            .find(|entry| !self.renders_nothing(entry))
             .is_none()
     }
 
-    /// A tool card with no rows (a bare `rlm.end_turn()` cell): the spacing rules look
-    /// through it as if it were absent.
-    pub(super) fn renders_nothing(entry: &ChatEntry) -> bool {
-        matches!(entry, ChatEntry::Tool(card) if crate::tool_card::renders_nothing(card))
+    pub(super) fn renders_nothing(&self, entry: &ChatEntry) -> bool {
+        match entry {
+            ChatEntry::Tool(card) => crate::tool_card::renders_nothing(card),
+            ChatEntry::AgentMessage(row) => row.expanded_only && !self.detail.show_thinking(),
+            ChatEntry::InboxNotice(_) => !self.detail.show_thinking(),
+            _ => false,
+        }
     }
 
     /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
@@ -544,8 +547,10 @@ impl AgentView {
         }
         let mut entry = item_to_entry(item);
         if let ChatEntry::BashExecution(card) = &mut entry {
-            card.suppress_leading_space =
-                matches!(self.chat.last(), Some(ChatEntry::AgentMessage(_)));
+            card.suppress_leading_space = matches!(
+                self.chat.last(),
+                Some(ChatEntry::AgentMessage(row)) if !row.expanded_only
+            );
         }
         self.push_entry(entry);
     }

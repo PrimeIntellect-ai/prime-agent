@@ -1,0 +1,1 @@
+- Decoded received `agent_message` and daemon `inbox_notice` rows in `pa-tui` so compact `Detail::Overview` mode remains quiet (`0` rows) while expanded modes (`Detail::Details` / `Detail::All`) render every received agent message and inbox notice in chronological order with exact geometry/render parity.

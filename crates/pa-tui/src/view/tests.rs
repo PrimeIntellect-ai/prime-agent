@@ -78,6 +78,7 @@ fn injected_terminal_links_are_not_clickable() {
             direction: crate::custom_message::AgentMessageDirection::Received,
             counterpart: "lane".to_string(),
             message: format!("{injected}\n{nested}"),
+            expanded_only: false,
         })),
         ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
             label: "Background shell command finished".to_string(),
@@ -1143,7 +1144,98 @@ fn agent_message_row() -> ChatEntry {
         direction: crate::custom_message::AgentMessageDirection::Received,
         counterpart: "lane".to_string(),
         message: "hi".to_string(),
+        expanded_only: false,
     }))
+}
+
+#[test]
+fn inbox_entries_hide_in_overview_and_render_with_geometry_parity_when_expanded() {
+    let agent_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
+        direction: crate::custom_message::AgentMessageDirection::Received,
+        counterpart: "worker-a".to_string(),
+        message: "finished build\nall green".to_string(),
+        expanded_only: true,
+    }));
+    let inbox_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+        sender: "Agent inbox".to_string(),
+        class: "arrival".to_string(),
+        text: "[inbox 19:14 UTC] 1 new message (bash-done)".to_string(),
+    }));
+    let mut view = view_with(vec![
+        ChatEntry::User {
+            text: "check status".to_string(),
+        },
+        agent_mail,
+        inbox_notice,
+        ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text("done".to_string())],
+            has_tool_calls: false,
+            streaming: false,
+            error: None,
+            aborted: false,
+        })),
+    ]);
+
+    for detail in [Detail::Overview, Detail::Details, Detail::All] {
+        view.detail = detail;
+        let layout = view.layout_pass(80);
+        let mut total_painted = 0;
+        for index in 0..view.chat.len() {
+            let preceded = view.preceded_by_tool_activity(index);
+            let first = view.paints_first(index);
+            let painted = view.render_entry(index, &view.chat[index], 80, first, preceded);
+            let counted = view.count_entry_rows(index, 80);
+            assert_eq!(counted, painted.len(), "{detail:?} entry {index}");
+            total_painted += painted.len();
+        }
+        let transcript = view.render_transcript(80);
+        assert_eq!(
+            layout.total,
+            transcript.len(),
+            "{detail:?} layout total mismatch"
+        );
+        assert!(total_painted <= transcript.len());
+        let flat: String = transcript
+            .iter()
+            .map(|line| line.iter().map(|s| s.content.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if detail == Detail::Overview {
+            assert!(
+                !flat.contains("worker-a"),
+                "overview leaked agent mail: {flat}"
+            );
+            assert!(
+                !flat.contains("Agent inbox"),
+                "overview leaked inbox notice: {flat}"
+            );
+            assert!(
+                !flat.contains("finished build"),
+                "overview leaked mail body: {flat}"
+            );
+        } else {
+            assert!(
+                flat.contains("worker-a"),
+                "{detail:?} missing sender: {flat}"
+            );
+            assert!(
+                flat.contains("finished build"),
+                "{detail:?} missing body line 1: {flat}"
+            );
+            assert!(
+                flat.contains("all green"),
+                "{detail:?} missing body line 2: {flat}"
+            );
+            assert!(
+                flat.contains("Agent inbox"),
+                "{detail:?} missing inbox header: {flat}"
+            );
+            assert!(
+                flat.contains("[inbox 19:14 UTC] 1 new message (bash-done)"),
+                "{detail:?} missing notice text: {flat}"
+            );
+        }
+    }
 }
 
 fn shell_completion_row() -> ChatEntry {
