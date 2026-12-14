@@ -337,6 +337,25 @@ pub struct Sandbox {
     pub region: Option<String>,
 }
 
+/// The maximum `resume_after_seconds` accepted by `POST /api/v1/sandbox/{id}/pause` (14 days).
+pub const MAX_PAUSE_RESUME_AFTER_SECONDS: u64 = 1_209_600;
+
+/// Optional automatic wake-up directives for `POST /api/v1/sandbox/{id}/pause`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PauseOptions {
+    /// Automatically resume at this timezone-aware ISO-8601 timestamp
+    /// (for example `2026-12-10T15:00:00Z`). Mutually exclusive with
+    /// `resume_after_seconds`.
+    pub resume_at: Option<String>,
+    /// Automatically resume after this many seconds
+    /// (`1..=MAX_PAUSE_RESUME_AFTER_SECONDS`). Mutually exclusive with
+    /// `resume_at`.
+    pub resume_after_seconds: Option<u64>,
+    /// Resume on the next request through the sandbox gateway (sandboxd API
+    /// or an exposed port), holding that request until the sandbox runs again.
+    pub wake_on_request: bool,
+}
+
 /// The answer to a pause request: the sandbox record and the checkpoint
 /// the pause froze. The sandbox reaches `PAUSED` asynchronously.
 #[derive(Debug, Clone, PartialEq)]

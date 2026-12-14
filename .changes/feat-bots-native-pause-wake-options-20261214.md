@@ -1,0 +1,1 @@
+- Bots: add native `PauseOptions` (`resume_at`, `resume_after_seconds`, `wake_on_request`) to `pa-sandbox` and `BotManager`, enabling `wake_on_request` by default on host-initiated pauses.
