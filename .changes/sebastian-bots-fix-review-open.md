@@ -1,0 +1,6 @@
+- The bots relay's registration token moved out of settings.json into the auth storage: store it with `prime-agent bots relay set` (clear it with `prime-agent bots relay clear`); a `bots.relay.token` setting is no longer read.
+- Bots: a dropped exec stream reattaches to the same guest process instead of losing its output, and a retried guest command (install, bootstrap) attaches to the first run instead of starting a second copy.
+- Bots: platform reads during resume, restore, boot reconcile and checkpoint pruning are retried on transient errors; a resume on the same version skips the version probe; status polling starts at 500 ms and backs off to 2 s.
+- Bots: a bot run that ends in an error delivers that error instead of an older step; an answer is no longer lost when waking the owner session fails; messages a bot sends its owner while still working arrive right away; bot messages arrive labeled `bot:<name>` as external content.
+- Bots: a logout or an expired login deletes its bot login secrets, also after a daemon restart (an unreadable auth file is not taken for a logout).
+- Bots: deleting a bot stops its sandbox before removing its child bots; a bot with a running child bot is not paused; child rows with an invalid bot id are ignored.

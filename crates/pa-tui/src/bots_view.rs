@@ -79,9 +79,14 @@ impl BotRow {
         }
     }
 
-    /// The right-hand cell: the version the bot runs.
+    /// The right-hand cell: the version the bot runs, blank until its
+    /// first install confirmed one.
     fn version_cell(&self) -> String {
-        format!("v{}", self.version)
+        if self.version.is_empty() {
+            String::new()
+        } else {
+            format!("v{}", self.version)
+        }
     }
 
     /// The dim note under the title: the status and the last turn.

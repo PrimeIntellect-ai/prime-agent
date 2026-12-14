@@ -403,6 +403,7 @@ impl Worker {
                 message: message.to_string(),
                 sender_name: sender_name.clone(),
                 from_relationship,
+                from_bot: sender.get("runtimeKind").and_then(Value::as_str) == Some("bot"),
             },
         );
         let lane = if payload.get("deliveryMode").and_then(Value::as_str) == Some("follow_up") {
