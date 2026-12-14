@@ -877,6 +877,10 @@ impl Worker {
                 roster_delta_sequence: std::sync::Arc::clone(&roster_delta_sequence),
             });
         crate::roster_activity::spawn_roster_activity_watch(&events, roster_pushes.clone());
+        if let Some(concrete) = agent_engine.as_ref() {
+            let queue = roster_pushes.clone();
+            concrete.set_roster_push_hook(std::sync::Arc::new(move || queue.push()));
+        }
         if let Some(children) = agent_engine
             .as_ref()
             .and_then(|engine| engine.children.as_ref())

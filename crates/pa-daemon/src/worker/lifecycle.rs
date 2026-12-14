@@ -1046,6 +1046,94 @@ mod tests {
         events
     }
 
+    /// T-0388: a fire-and-forget background `bash(...)` job outlives the
+    /// turn that started it. When the job settles, the engine must fire
+    /// its roster push hook so the supervisor roster refreshes the
+    /// session's summary — dropping the "working" status the in-flight
+    /// job justified — even when no wake turn follows the completion.
+    #[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
+    #[tokio::test]
+    async fn background_bash_settling_fires_the_roster_push_hook() {
+        let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir =
+            std::env::temp_dir().join(format!("pa-worker-roster-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "roster-hook-session".to_string(),
+            agent_dir: dir.join("agent"),
+            recovery_journal_path: dir.join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({
+                "engine": "faux",
+                "responses": [
+                    { "content": [
+                        { "type": "toolCall", "name": "python_repl", "id": "toolu_hook01",
+                          "arguments": { "code":
+                            "from rlm import bash\nh = bash('sleep 2; echo HOOK_JOB_DONE')\nprint('JOB_STARTED', h.pid)" } },
+                    ] },
+                    { "text": "job parked, ending the turn" },
+                ],
+            })),
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "noSession": true, "cwd": "/tmp", "name": "roster-hook" }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let mut subscription = worker.events.subscribe();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&fired);
+        worker
+            .agent_engine
+            .as_ref()
+            .expect("the worker owns a concrete engine")
+            .set_roster_push_hook(std::sync::Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        let start = worker
+            .dispatch(
+                "prompt_and_wait",
+                &json!({
+                    "activeSessionId": "roster-hook-session",
+                    "message": "run the job",
+                }),
+            )
+            .await;
+        assert!(start.success, "the parking turn failed: {start:?}");
+        // A gate run without the kernel environment fails the cell instead
+        // of parking a job: fail with the diagnosis instead of a silent
+        // hook mismatch.
+        let events = session_events_since(&mut subscription);
+        if let Some(failure) = events.iter().find(|event| {
+            event.get("type").and_then(Value::as_str) == Some("message_end")
+                && event["message"]["role"] == "toolResult"
+                && event["message"]["isError"] == json!(true)
+        }) {
+            panic!(
+                "the cell failed — this test needs the kernel environment                  (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while fired.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the background bash settle never fired the roster push hook"
+        );
+    }
+
     /// T-0342: the headless barrier holds for an auto-backgrounded Python
     /// cell — `wait_for_headless_completion` answers only after the
     /// detached cell settled AND the continuation turn its terminal notice
