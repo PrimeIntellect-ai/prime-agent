@@ -5,7 +5,7 @@
 //! link (`read_remote_parent`) and delivers each line at most once. A line's
 //! sequence number is its 1-based line index: the file only grows.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::Result;
@@ -56,15 +56,20 @@ pub fn append(agent_dir: &Path, message: &str) -> Result<RemoteParentEntry> {
         object.remove("seq");
     }
     let path = agent_dir.join(OUTBOX_FILE);
-    // A line a crash tore keeps no newline: start on a fresh line so only
-    // the torn line is lost.
-    let torn =
-        std::fs::read(&path).is_ok_and(|bytes| bytes.last().is_some_and(|byte| *byte != b'\n'));
     let created = !path.exists();
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)?;
+    // A line a crash tore keeps no newline: start on a fresh line so only
+    // the torn line is lost. Only the last byte is read.
+    let torn = file.metadata()?.len() > 0 && {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        last[0] != b'\n'
+    };
     // One write per line: O_APPEND keeps concurrent writers' lines whole.
     let prefix = if torn { "\n" } else { "" };
     file.write_all(format!("{prefix}{line}\n").as_bytes())?;
@@ -101,4 +106,27 @@ pub fn read_after(agent_dir: &Path, after_seq: u64) -> Result<Vec<RemoteParentEn
         })
         .take(READ_PAGE_LINES)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append, read_after, OUTBOX_FILE};
+
+    /// A line a crash tore loses only itself: the next append starts on a
+    /// fresh line, and both whole lines read back in order.
+    #[test]
+    fn a_torn_line_loses_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), "first").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(OUTBOX_FILE))
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"{\"id\":\"torn").unwrap();
+        append(dir.path(), "second").unwrap();
+        let entries = read_after(dir.path(), 0).unwrap();
+        let messages: Vec<&str> = entries.iter().map(|entry| entry.message.as_str()).collect();
+        assert_eq!(messages, ["first", "second"]);
+        assert_eq!(entries[1].seq, 3, "the torn line keeps its own line");
+    }
 }

@@ -156,6 +156,9 @@ mod tests {
             .state()
             .guest_versions
             .insert(sandbox_id.clone(), "0.0.1".into());
+        manager
+            .update(&bot.bot_id, |record| record.version = "0.0.1".into())
+            .unwrap();
         platform.state().install_exit_code = crate::bots::version::UNPUBLISHED_EXIT_CODE;
         let (ended, end) = std::sync::mpsc::channel();
         let error = attach_bot(&manager, dir.path(), &bot.bot_id, move || {

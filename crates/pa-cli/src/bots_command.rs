@@ -2,6 +2,9 @@
 //! use. The token stays on this machine; bots get it through platform
 //! header rules, never inside the sandbox.
 //!
+//! `prime-agent bots relay set|clear`: the relay's registration token,
+//! kept in the auth storage like the GitHub token.
+//!
 //! `prime-agent bots refresh`: upgrade every running bot in place to this
 //! binary's prime-agent version, through the daemon.
 
@@ -14,7 +17,7 @@ use pa_types::daemon::DaemonCommand;
 use crate::config::get_agent_dir;
 
 const USAGE: &str = "Usage: prime-agent bots refresh | prime-agent bots github <set|clear|status> \
-     | prime-agent bots allow-spawns <bot>";
+     | prime-agent bots relay <set|clear> | prime-agent bots allow-spawns <bot>";
 
 /// Run the `bots` command; returns the process exit code.
 pub fn run_bots_command(args: &[String]) -> i32 {
@@ -27,6 +30,8 @@ pub fn run_bots_command(args: &[String]) -> i32 {
             status(&agent_dir);
             Ok(())
         }
+        ["relay", "set"] => relay_set(&agent_dir),
+        ["relay", "clear"] => relay_clear(&agent_dir),
         ["allow-spawns", bot] => allow_spawns(bot),
         ["refresh"] => refresh(false),
         ["refresh", "--json"] => refresh(true),
@@ -42,8 +47,41 @@ pub fn run_bots_command(args: &[String]) -> i32 {
 }
 
 fn set(agent_dir: &Path) -> Result<(), String> {
+    let token = read_token("Paste a GitHub token (input is hidden): ")?;
+    github::store_token(agent_dir, &token).map_err(|error| error.to_string())?;
+    println!("Stored the GitHub token for bots. New bots use it.");
+    Ok(())
+}
+
+fn relay_set(agent_dir: &Path) -> Result<(), String> {
+    let token = read_token("Paste the relay token (input is hidden): ")?;
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return Err("a relay token is one line with no spaces".to_string());
+    }
+    pa_daemon::bots::manager::store_relay_token(agent_dir, Some(&token))
+        .map_err(|error| format!("{error:#}"))?;
+    println!("Stored the relay token. The daemon presents it at the next bot wake.");
+    Ok(())
+}
+
+fn relay_clear(agent_dir: &Path) -> Result<(), String> {
+    let stored = pa_daemon::bots::manager::store_relay_token(agent_dir, None)
+        .map_err(|error| format!("{error:#}"))?;
+    println!(
+        "{}",
+        if stored {
+            "Removed the stored relay token."
+        } else {
+            "No relay token was stored."
+        }
+    );
+    Ok(())
+}
+
+/// One trimmed line from stdin: hidden on a terminal, piped otherwise.
+fn read_token(prompt: &str) -> Result<String, String> {
     let token = if std::io::stdin().is_terminal() {
-        eprint!("Paste a GitHub token (input is hidden): ");
+        eprint!("{prompt}");
         read_hidden_line().map_err(|error| error.to_string())?
     } else {
         let mut line = String::new();
@@ -53,9 +91,7 @@ fn set(agent_dir: &Path) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         line
     };
-    github::store_token(agent_dir, token.trim()).map_err(|error| error.to_string())?;
-    println!("Stored the GitHub token for bots. New bots use it.");
-    Ok(())
+    Ok(token.trim().to_string())
 }
 
 /// Read one line from the terminal without echo.

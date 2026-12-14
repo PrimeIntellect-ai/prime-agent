@@ -619,21 +619,6 @@ impl SettingsManager {
         (accepted && clean).then_some(url)
     }
 
-    /// `bots.relay.token`: the relay-issued credential the daemon presents
-    /// when it registers a bot's pause token with the relay.
-    #[must_use]
-    pub fn get_bots_relay_token(&self) -> Option<String> {
-        let token = self
-            .global_raw()?
-            .get("bots")?
-            .get("relay")?
-            .get("token")?
-            .as_str()?
-            .trim()
-            .to_string();
-        (!token.is_empty()).then_some(token)
-    }
-
     /// `bots.enabled` setter: persists the opt-in gate to the global
     /// scope (the same shared settings key the daemon's
     /// sandbox-admission gate reads).
