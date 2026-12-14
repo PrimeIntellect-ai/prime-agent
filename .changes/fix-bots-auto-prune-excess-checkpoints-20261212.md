@@ -1,0 +1,1 @@
+- Bots: prune superseded durable checkpoints against the platform list after pause completion and on boot reconciliation so relay-paused bots do not accumulate stale checkpoints.

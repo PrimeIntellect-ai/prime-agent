@@ -1294,6 +1294,11 @@ impl BotManager {
                         self.replace_checkpoint(&mut record, checkpoint).await?;
                     }
                     self.poll_until_paused(&sandbox, deadline).await?;
+                    if let Err(error) = self.prune_checkpoints(&mut record).await {
+                        eprintln!(
+                            "pa-daemon: bot {bot_id}: post-pause checkpoint prune failed: {error:#}"
+                        );
+                    }
                 }
                 Err(PlatformError::Other(reason)) => {
                     eprintln!("pa-daemon: bot {bot_id}: pause refused ({reason}); checkpointing and deleting");
@@ -1776,6 +1781,13 @@ impl BotManager {
                     record.sandbox_id = Some(chosen.id.clone());
                     record.status = chosen.status;
                     self.commit_observed(&record).await?;
+                    if self.manages(&record) && chosen.status != BotStatus::Creating {
+                        if let Err(error) = self.prune_checkpoints(&mut record).await {
+                            eprintln!(
+                                "pa-daemon: bot {bot_id}: boot checkpoint prune failed: {error:#}"
+                            );
+                        }
+                    }
                 } else {
                     // An id the labels forged into a path shape is never
                     // adopted: the sandbox stays alone until its owner
@@ -3705,6 +3717,128 @@ impl BotManager {
 
     /// Delete every checkpoint older than the newest durable one.
     async fn prune_checkpoints(&self, record: &mut BotRecord) -> Result<()> {
+        if !self.manages(record) {
+            return Ok(());
+        }
+        let label = bot_label(&record.bot_id);
+        let listed = match retry(|| self.platform.list_checkpoints(&label)).await {
+            Ok(listed) => Some(listed),
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bot {}: checkpoint list failed ({error}); pruning the recorded ones",
+                    record.bot_id
+                );
+                None
+            }
+        };
+        if let Some(listed) = listed {
+            if let Some(winner) = listed
+                .iter()
+                .filter(|checkpoint| checkpoint.durable)
+                .max_by(|a, b| {
+                    checkpoint_millis(a)
+                        .cmp(&checkpoint_millis(b))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+            {
+                let winner_id = winner.id.clone();
+                let winner_millis = checkpoint_millis(winner);
+                let head_is_pending = record.checkpoint_id.as_deref().is_some_and(|head| {
+                    head != winner_id
+                        && listed
+                            .iter()
+                            .find(|checkpoint| checkpoint.id == head)
+                            .is_some_and(|checkpoint| {
+                                !checkpoint.durable
+                                    && checkpoint_millis(checkpoint) >= winner_millis
+                            })
+                });
+                let mut changed = false;
+                let mut stale = Vec::new();
+                if head_is_pending {
+                    let mut kept_older = Vec::new();
+                    for id in record.older_checkpoint_ids.drain(..) {
+                        let superseded = id != winner_id
+                            && listed
+                                .iter()
+                                .find(|checkpoint| checkpoint.id == id)
+                                .is_some_and(|checkpoint| {
+                                    checkpoint.durable
+                                        && checkpoint_millis(checkpoint) < winner_millis
+                                });
+                        if superseded {
+                            stale.push(id);
+                            changed = true;
+                        } else {
+                            kept_older.push(id);
+                        }
+                    }
+                    if !kept_older.contains(&winner_id) {
+                        kept_older.push(winner_id.clone());
+                        changed = true;
+                    }
+                    record.older_checkpoint_ids = kept_older;
+                } else {
+                    if let Some(head) = record.checkpoint_id.as_deref() {
+                        if head != winner_id {
+                            if let Some(listed_head) =
+                                listed.iter().find(|checkpoint| checkpoint.id == head)
+                            {
+                                if checkpoint_millis(listed_head) < winner_millis {
+                                    if listed_head.durable {
+                                        stale.push(head.to_string());
+                                    }
+                                    record.checkpoint_id = Some(winner_id.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else {
+                        record.checkpoint_id = Some(winner_id.clone());
+                        changed = true;
+                    }
+                    let mut kept_older = Vec::new();
+                    for id in record.older_checkpoint_ids.drain(..) {
+                        if id == winner_id || record.checkpoint_id.as_deref() == Some(id.as_str()) {
+                            changed = true;
+                            continue;
+                        }
+                        let keep = listed
+                            .iter()
+                            .find(|checkpoint| checkpoint.id == id)
+                            .is_some_and(|checkpoint| {
+                                !checkpoint.durable
+                                    || checkpoint_millis(checkpoint) >= winner_millis
+                            });
+                        if keep {
+                            kept_older.push(id);
+                        } else {
+                            stale.push(id);
+                            changed = true;
+                        }
+                    }
+                    record.older_checkpoint_ids = kept_older;
+                }
+                for checkpoint in &listed {
+                    if checkpoint.durable
+                        && checkpoint.id != winner_id
+                        && checkpoint_millis(checkpoint) < winner_millis
+                        && record.checkpoint_id.as_deref() != Some(checkpoint.id.as_str())
+                        && !record.older_checkpoint_ids.contains(&checkpoint.id)
+                        && !stale.contains(&checkpoint.id)
+                    {
+                        stale.push(checkpoint.id.clone());
+                    }
+                }
+                if stale.is_empty() {
+                    if changed {
+                        *record = self.commit(record)?;
+                    }
+                    return Ok(());
+                }
+                return self.prune(record, stale).await;
+            }
+        }
         let mut oldest_first = record.older_checkpoint_ids.clone();
         oldest_first.extend(record.checkpoint_id.clone());
         let mut newest_durable = None;
@@ -3774,7 +3908,7 @@ impl BotManager {
     /// Delete tracked orphan checkpoints; a failed delete stays tracked.
     async fn delete_orphans(&self, checkpoints: Vec<String>) -> Result<()> {
         for checkpoint in checkpoints {
-            match retry(|| self.platform.delete_checkpoint(&checkpoint)).await {
+            match retry_transient(|| self.platform.delete_checkpoint(&checkpoint)).await {
                 Ok(()) => lock(&self.registry).remove_orphan(&checkpoint)?,
                 Err(error) => {
                     eprintln!("pa-daemon: could not delete bot checkpoint {checkpoint}: {error}");
@@ -4490,6 +4624,27 @@ fn agent_dir_sessions(agent_dir: &Path) -> BTreeSet<String> {
 }
 
 /// Retry 409, 5xx, and network failures with backoff (orbs `_request_resume_with_retry`).
+async fn retry_transient<T, F, Fut>(mut call: F) -> PlatformResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = PlatformResult<T>>,
+{
+    let mut delay = Duration::from_millis(250);
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(PlatformError::Transient(_) | PlatformError::ServiceUnavailable(_))
+                if attempt < RETRY_ATTEMPTS =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) async fn retry<T, F, Fut>(mut call: F) -> PlatformResult<T>
 where
     F: FnMut() -> Fut,
