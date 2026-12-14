@@ -43,6 +43,7 @@ pub(crate) struct FakeState {
     /// Pauses answer that the team's checkpoint storage is full.
     pub checkpoint_storage_full: bool,
     pub pauses: usize,
+    pub pause_options: Vec<(String, pa_sandbox::PauseOptions)>,
     /// New pause checkpoints stay pending (not durable).
     pub pause_checkpoints_pending: bool,
     /// Checkpoints that exist but are not durable yet.
@@ -372,6 +373,17 @@ impl BotPlatform for FakePlatform {
             Ok(())
         }
         .boxed()
+    }
+
+    fn pause_with<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        options: &'a pa_sandbox::PauseOptions,
+    ) -> BoxFuture<'a, PlatformResult<Option<String>>> {
+        self.state()
+            .pause_options
+            .push((sandbox_id.to_string(), options.clone()));
+        self.pause(sandbox_id)
     }
 
     fn pause<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<Option<String>>> {
@@ -6731,4 +6743,34 @@ async fn prune_promotes_newer_durable_winner_over_older_pending_head_and_records
         rec.older_checkpoint_ids.contains(&newer_durable),
         "durable fallback winner is recorded behind a newer pending head"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_enables_wake_on_request_and_pause_with_forwards_schedule() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+
+    manager.pause(&bot_id).await.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let scheduled = pa_sandbox::PauseOptions {
+        resume_at: Some("2026-12-16T00:00:00Z".to_string()),
+        resume_after_seconds: None,
+        wake_on_request: true,
+    };
+    manager.pause_with(&bot_id, &scheduled).await.unwrap();
+
+    let recorded = platform.state().pause_options.clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, sandbox_id);
+    assert_eq!(
+        recorded[0].1,
+        pa_sandbox::PauseOptions {
+            resume_at: None,
+            resume_after_seconds: None,
+            wake_on_request: true,
+        }
+    );
+    assert_eq!(recorded[1], (sandbox_id, scheduled));
 }

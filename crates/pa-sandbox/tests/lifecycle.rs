@@ -547,3 +547,100 @@ async fn delete_treats_404_as_success() {
         Some(500)
     );
 }
+
+#[tokio::test]
+async fn pause_with_options_serializes_native_wake_payload_and_validates_inputs() {
+    let mut paused = sandbox_wire("RUNNING");
+    paused["checkpoint_id"] = json!("ckpt-wake");
+    let transport =
+        ScriptedTransport::new(vec![ok(paused.clone()), ok(paused.clone()), ok(paused)]);
+    let client = test_client(&transport);
+
+    client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: Some("2026-12-15T18:00:00Z".to_string()),
+                resume_after_seconds: None,
+                wake_on_request: true,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: None,
+                resume_after_seconds: Some(600),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .pause_sandbox_with("sb-1", &pa_sandbox::PauseOptions::default())
+        .await
+        .unwrap();
+
+    let recorded = transport.recorded();
+    let body0: serde_json::Value =
+        serde_json::from_slice(recorded[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        body0,
+        json!({ "resume_at": "2026-12-15T18:00:00Z", "wake_on_request": true })
+    );
+    let body1: serde_json::Value =
+        serde_json::from_slice(recorded[1].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body1, json!({ "resume_after_seconds": 600 }));
+    assert!(recorded[2].body.is_none(), "empty options omit JSON body");
+
+    let err = client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: Some("2026-12-15T18:00:00Z".to_string()),
+                resume_after_seconds: Some(60),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), pa_sandbox::SandboxErrorCode::InvalidRequest);
+
+    for bad in [
+        "2026-12-15T18:00:00",
+        "2026-99-99T99:99:99+99:99",
+        "2026-02-29T00:00:00Z",
+    ] {
+        let err = client
+            .pause_sandbox_with(
+                "sb-1",
+                &pa_sandbox::PauseOptions {
+                    resume_at: Some(bad.to_string()),
+                    resume_after_seconds: None,
+                    wake_on_request: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            pa_sandbox::SandboxErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+
+    let err = client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: None,
+                resume_after_seconds: Some(0),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), pa_sandbox::SandboxErrorCode::InvalidRequest);
+}

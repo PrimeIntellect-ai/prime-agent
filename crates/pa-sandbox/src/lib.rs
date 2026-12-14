@@ -47,9 +47,9 @@ pub use transport::{
     MAX_JSON_BODY_BYTES,
 };
 pub use types::{
-    HeaderRule, PausedSandbox, Sandbox, SandboxCheckpoint, SandboxStatus, StartCommand,
-    VmCreateRequest, DEFAULT_REQUEST_TIMEOUT, NO_TIMEOUT_MINUTES,
-    PRIME_SANDBOX_CREATE_MAX_ATTEMPTS,
+    HeaderRule, PauseOptions, PausedSandbox, Sandbox, SandboxCheckpoint, SandboxStatus,
+    StartCommand, VmCreateRequest, DEFAULT_REQUEST_TIMEOUT, MAX_PAUSE_RESUME_AFTER_SECONDS,
+    NO_TIMEOUT_MINUTES, PRIME_SANDBOX_CREATE_MAX_ATTEMPTS,
 };
 pub use vm_error::{CommandSessionError, CommandSessionErrorCode};
 pub use vm_process::{

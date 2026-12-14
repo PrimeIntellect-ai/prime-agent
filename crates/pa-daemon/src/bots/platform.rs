@@ -154,6 +154,13 @@ pub trait BotPlatform: Send + Sync {
     fn delete<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<()>>;
     /// Request a pause; returns the pause checkpoint id when the platform reports one.
     fn pause<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<Option<String>>>;
+    fn pause_with<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        _options: &'a pa_sandbox::PauseOptions,
+    ) -> BoxFuture<'a, PlatformResult<Option<String>>> {
+        self.pause(sandbox_id)
+    }
     fn resume<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<BotSandbox>>;
     /// Every checkpoint of the sandboxes carrying `label`, all pages,
     /// oldest first; deleted sandboxes' checkpoints included, so an
@@ -689,6 +696,21 @@ impl BotPlatform for PrimePlatform {
         async move {
             self.client
                 .pause_sandbox(sandbox_id)
+                .await
+                .map(|paused| paused.checkpoint_id)
+                .map_err(|error| map_error(&error))
+        }
+        .boxed()
+    }
+
+    fn pause_with<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        options: &'a pa_sandbox::PauseOptions,
+    ) -> BoxFuture<'a, PlatformResult<Option<String>>> {
+        async move {
+            self.client
+                .pause_sandbox_with(sandbox_id, options)
                 .await
                 .map(|paused| paused.checkpoint_id)
                 .map_err(|error| map_error(&error))

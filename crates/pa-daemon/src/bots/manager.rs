@@ -1261,12 +1261,29 @@ impl BotManager {
     /// # Errors
     /// Returns an error for an unknown bot or a failed pause.
     pub async fn pause(&self, bot_id: &str) -> Result<BotRecord> {
-        let bot_lock = self.lock_for(bot_id);
-        let _held = bot_lock.lock().await;
-        self.pause_locked(bot_id).await
+        let options = pa_sandbox::PauseOptions {
+            wake_on_request: true,
+            ..pa_sandbox::PauseOptions::default()
+        };
+        self.pause_with(bot_id, &options).await
     }
 
-    async fn pause_locked(&self, bot_id: &str) -> Result<BotRecord> {
+    /// # Errors
+    pub async fn pause_with(
+        &self,
+        bot_id: &str,
+        options: &pa_sandbox::PauseOptions,
+    ) -> Result<BotRecord> {
+        let bot_lock = self.lock_for(bot_id);
+        let _held = bot_lock.lock().await;
+        self.pause_locked(bot_id, options).await
+    }
+
+    async fn pause_locked(
+        &self,
+        bot_id: &str,
+        options: &pa_sandbox::PauseOptions,
+    ) -> Result<BotRecord> {
         let deadline = Instant::now() + OPERATION_BUDGET;
         let mut record = self.record(bot_id)?;
         let mut sandbox = self.resolve_existing(&mut record).await?;
@@ -1288,7 +1305,7 @@ impl BotManager {
             return self.commit(&record);
         };
         if sandbox.status == BotStatus::Running {
-            match retry(|| self.platform.pause(&sandbox.id)).await {
+            match retry(|| self.platform.pause_with(&sandbox.id, options)).await {
                 Ok(checkpoint) => {
                     if let Some(checkpoint) = checkpoint {
                         self.replace_checkpoint(&mut record, checkpoint).await?;
