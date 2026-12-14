@@ -29,8 +29,9 @@ struct RpcChild {
     stdin: Option<std::process::ChildStdin>,
     lines: Receiver<String>,
     next_id: u64,
-    /// The lease tests also read the agent dir off it.
-    home: tempfile::TempDir,
+    /// The lease tests also read the agent dir off it; `None` when the
+    /// caller owns the home (shared with an earlier child, `--continue`).
+    home: Option<tempfile::TempDir>,
     spawn_stderr: Option<std::process::ChildStderr>,
     /// Drain the child's stderr AFTER the Drop kills and reaps it (a live pipe blocks).
     drain_stderr_on_drop: bool,
@@ -80,8 +81,27 @@ impl RpcChild {
         kernel_python: Option<std::path::PathBuf>,
     ) -> RpcChild {
         let home = tempfile::TempDir::new().unwrap();
+        let home_path = home.path().to_path_buf();
+        Self::spawn_with_home(&home_path, Some(home), args, script, models, kernel_python)
+    }
+
+    /// Spawn into a home the caller owns and keeps alive (the session store
+    /// is shared with whatever ran there before, like `--continue` needs).
+    fn spawn_at(home: &std::path::Path, args: &[&str], script: &Value) -> RpcChild {
+        Self::spawn_with_home(home, None, args, script, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_home(
+        home: &std::path::Path,
+        owned_home: Option<tempfile::TempDir>,
+        args: &[&str],
+        script: &Value,
+        models: Option<Value>,
+        kernel_python: Option<std::path::PathBuf>,
+    ) -> RpcChild {
         if let Some(models) = models {
-            let agent_dir = home.path().join("agent");
+            let agent_dir = home.join("agent");
             std::fs::create_dir_all(&agent_dir).unwrap();
             std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
         }
@@ -89,8 +109,8 @@ impl RpcChild {
         let mut command = Command::new(bin);
         command
             .args(args)
-            .env("HOME", home.path())
-            .env("PRIME_AGENT_CODING_AGENT_DIR", home.path().join("agent"))
+            .env("HOME", home)
+            .env("PRIME_AGENT_CODING_AGENT_DIR", home.join("agent"))
             .env("PRIME_AGENT_FAUX_SCRIPT", script.to_string())
             .env_remove("RLM_DEPTH")
             .env_remove("RLM_MAX_DEPTH");
@@ -98,7 +118,7 @@ impl RpcChild {
             command.env("PRIME_AGENT_KERNEL_PYTHON", kernel);
         }
         let mut child = command
-            .current_dir(home.path())
+            .current_dir(home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -126,7 +146,7 @@ impl RpcChild {
             stdin: Some(stdin),
             lines,
             next_id: 0,
-            home,
+            home: owned_home,
             spawn_stderr: Some(stderr),
             drain_stderr_on_drop: false,
         }
@@ -173,7 +193,8 @@ impl RpcChild {
                     panic!("timed out waiting for response {id} (events: {events:?})")
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("rpc child stdout closed before response {id}")
+                    let status = self.child.try_wait().ok().flatten();
+                    panic!("rpc child stdout closed before response {id} (status: {status:?})")
                 }
             }
         }
@@ -218,7 +239,9 @@ impl RpcChild {
 
     /// The agent dir the child runs with; the lease owner records live under `session-leases`.
     fn agent_dir(&self) -> std::path::PathBuf {
-        self.home.path().join("agent")
+        self.home
+            .as_ref()
+            .map_or_else(std::path::PathBuf::new, |home| home.path().join("agent"))
     }
 }
 
@@ -1601,6 +1624,187 @@ fn rpc_compact_flush_is_bounded_against_a_stalled_reader() {
 
 /// The prompt-admitted `/compact`'s frames ride the prompt-response buffer (TS
 /// `promptResponsePending`) and publish AFTER the response.
+/// Discussion #4594: on Windows, the startup resume path panicked before
+/// `get_state` could answer, because the synchronous session open guard
+/// dialed the daemon through the blocking named-pipe client from inside the
+/// RPC runtime (a nested `Runtime::block_on`). Resuming `-r` must answer the
+/// matching response id instead of exiting 101.
+#[test]
+fn rpc_disc_4594_startup_resume_answers_get_state() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut source = RpcChild::spawn_at(
+        home.path(),
+        &["--mode", "rpc"],
+        &turn_script(&json!(["one"])),
+    );
+    source.drain_stderr();
+    let response = source.request(&json!({ "type": "prompt", "message": "hi" }));
+    assert_eq!(
+        response["success"], true,
+        "the source turn runs: {response}"
+    );
+    source.wait_event("agent_end", TIMEOUT);
+    let source_stats = source.request(&json!({ "type": "get_session_stats" }));
+    let saved = source_stats["data"]["sessionFile"]
+        .as_str()
+        .expect("the source session reports its file")
+        .to_string();
+    let saved_id = source_stats["data"]["sessionId"]
+        .as_str()
+        .expect("the source session reports its id")
+        .to_string();
+    drop(source.stdin.take());
+    let wait_status = source.child.wait().expect("the source exits cleanly");
+    assert!(wait_status.success(), "the source settles: {wait_status}");
+    source.spawn_stderr = None;
+
+    let mut client = RpcChild::spawn_at(
+        home.path(),
+        &["--mode", "rpc", "--offline", "-r", &saved],
+        &turn_script(&json!(["unused"])),
+    );
+    client.drain_stderr();
+    client.send(&json!({ "type": "get_state", "id": "st" }));
+    let (state, _) = client.wait_response("st", TIMEOUT);
+    assert_eq!(
+        state["success"], true,
+        "the resumed session answers get_state: {state}"
+    );
+    assert_eq!(
+        state["data"]["sessionId"], saved_id,
+        "the saved file is resumed, not a fresh session: {state}"
+    );
+    assert_eq!(
+        state["data"]["messageCount"], 3,
+        "the saved file's completed turn is loaded: {state}"
+    );
+    drop(client.stdin.take());
+    let wait_status = client.child.wait().expect("exit");
+    assert!(
+        wait_status.success(),
+        "eof settles the resumed session: {wait_status}"
+    );
+    client.spawn_stderr = None;
+}
+
+/// Discussion #4594's second startup selector: `--continue` picks the saved
+/// session through the same synchronous open guard and must answer
+/// `get_state` with the matching response id.
+#[test]
+fn rpc_disc_4594_startup_continue_answers_get_state() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut source = RpcChild::spawn_at(
+        home.path(),
+        &["--mode", "rpc"],
+        &turn_script(&json!(["one"])),
+    );
+    source.drain_stderr();
+    let response = source.request(&json!({ "type": "prompt", "message": "hi" }));
+    assert_eq!(
+        response["success"], true,
+        "the source turn runs: {response}"
+    );
+    source.wait_event("agent_end", TIMEOUT);
+    let source_stats = source.request(&json!({ "type": "get_session_stats" }));
+    let saved = source_stats["data"]["sessionFile"]
+        .as_str()
+        .expect("the source session reports its file")
+        .to_string();
+    drop(source.stdin.take());
+    let wait_status = source.child.wait().expect("the source exits cleanly");
+    assert!(wait_status.success(), "the source settles: {wait_status}");
+    source.spawn_stderr = None;
+
+    let mut client = RpcChild::spawn_at(
+        home.path(),
+        &["--mode", "rpc", "--offline", "--continue"],
+        &turn_script(&json!(["unused"])),
+    );
+    client.drain_stderr();
+    client.send(&json!({ "type": "get_state", "id": "st" }));
+    let (state, _) = client.wait_response("st", TIMEOUT);
+    assert_eq!(
+        state["success"], true,
+        "the continued session answers get_state: {state}"
+    );
+    assert_eq!(
+        state["data"]["sessionFile"], saved,
+        "--continue picked the only saved session: {state}"
+    );
+    assert_eq!(
+        state["data"]["messageCount"], 3,
+        "the saved file's completed turn is loaded: {state}"
+    );
+    drop(client.stdin.take());
+    let wait_status = client.child.wait().expect("exit");
+    assert!(
+        wait_status.success(),
+        "eof settles the continued session: {wait_status}"
+    );
+    client.spawn_stderr = None;
+}
+
+/// Discussion #4594's lost-reply case: switching to a different saved file
+/// runs the open guard inside the RPC runtime, which panicked a Tokio worker
+/// and swallowed the `switch` response entirely (exit 0 after EOF, no reply).
+/// The switch must answer its matching command id and adopt the target file.
+#[test]
+fn rpc_disc_4594_switch_session_answers_the_matching_id() {
+    let home = tempfile::TempDir::new().unwrap();
+    let mut client = RpcChild::spawn_at(
+        home.path(),
+        &["--mode", "rpc", "--offline"],
+        &turn_script(&json!(["one"])),
+    );
+    client.drain_stderr();
+    let response = client.request(&json!({ "type": "prompt", "message": "hi" }));
+    assert_eq!(response["success"], true, "the first turn runs: {response}");
+    client.wait_event("agent_end", TIMEOUT);
+    let before = client.request(&json!({ "type": "get_state" }));
+
+    let other = home
+        .path()
+        .join("agent")
+        .join("disc-4594-switch-target.jsonl");
+    let header = json!({
+        "type": "session",
+        "id": "disc-4594-switch-target",
+        "timestamp": "2026-12-14T00:00:00.000Z",
+        "cwd": home.path().to_string_lossy(),
+    });
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, format!("{header}\n")).unwrap();
+
+    client.send(&json!({
+        "type": "switch_session",
+        "id": "switch",
+        "sessionPath": other.to_string_lossy()
+    }));
+    let (switch, _) = client.wait_response("switch", TIMEOUT);
+    assert_eq!(
+        switch["success"], true,
+        "the different-file switch answers instead of panicking: {switch}"
+    );
+    assert_eq!(switch["data"], json!({ "cancelled": false }));
+
+    let after = client.request(&json!({ "type": "get_state" }));
+    assert_ne!(
+        before["data"]["sessionId"], after["data"]["sessionId"],
+        "the engine adopted the switched file: {after}"
+    );
+    assert_eq!(
+        after["data"]["messageCount"], 0,
+        "the switched file carries no messages: {after}"
+    );
+    drop(client.stdin.take());
+    let wait_status = client.child.wait().expect("exit");
+    assert!(
+        wait_status.success(),
+        "eof settles the switched session: {wait_status}"
+    );
+    client.spawn_stderr = None;
+}
+
 #[test]
 fn rpc_prompt_admitted_compact_frames_flush_after_the_response() {
     let home = tempfile::TempDir::new().unwrap();
