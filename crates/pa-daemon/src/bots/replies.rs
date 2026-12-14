@@ -101,21 +101,24 @@ pub(crate) fn settled_answer(
     let Some(row_id) = run.iter().rev().find_map(|row| row["id"].as_str()) else {
         return Ok(None);
     };
-    // The run's last assistant row is its answer, never an older mid-run
-    // step: a failed final call answers with its error, like a local child.
-    let answer = run
+    // Like a local child's answer: a failed final call answers with its
+    // error, else the newest assistant text does (a run can end on a
+    // textless tool call such as `rlm.end_turn()`).
+    let mut assistant = run
         .iter()
         .rev()
         .map(|row| &row["message"])
-        .find(|message| message["role"] == "assistant")
-        .map(|message| {
-            if message["stopReason"] == "error" {
-                crate::types::failed_call_answer(message["errorMessage"].as_str())
-            } else {
-                crate::types::message_text(message)
-            }
-        })
-        .unwrap_or_default();
+        .filter(|message| message["role"] == "assistant")
+        .peekable();
+    let answer = match assistant.peek() {
+        Some(last) if last["stopReason"] == "error" => {
+            crate::types::failed_call_answer(last["errorMessage"].as_str())
+        }
+        _ => assistant
+            .map(crate::types::message_text)
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default(),
+    };
     Ok(Some(SettledAnswer {
         row_id: row_id.to_string(),
         answer,

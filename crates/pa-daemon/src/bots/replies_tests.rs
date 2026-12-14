@@ -255,6 +255,22 @@ async fn a_failed_final_call_answers_with_its_error() {
     );
 }
 
+/// A run that ends on a textless tool call (`rlm.end_turn()`) answers
+/// with its newest assistant text.
+#[tokio::test]
+async fn a_textless_final_call_answers_with_the_last_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "the answer");
+    guest.rows.push(json!({ "id": "a1-end", "message": {
+        "role": "assistant",
+        "content": [{ "type": "toolCall", "id": "call-1", "name": "python_repl" }],
+        "stopReason": "toolUse",
+        "timestamp": guest.clock + 5,
+    } }));
+    assert_eq!(sync(dir.path(), &mut guest).await, ["the answer"]);
+}
+
 /// An owner session that cannot be reached moves no delivery mark: the
 /// next sync delivers the answer and the outbox line.
 #[tokio::test]
