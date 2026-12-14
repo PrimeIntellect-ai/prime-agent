@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 
 use crate::error::SandboxError;
-use crate::types::{VmCreateRequest, NO_TIMEOUT_MINUTES};
+use crate::types::{
+    PauseOptions, VmCreateRequest, MAX_PAUSE_RESUME_AFTER_SECONDS, NO_TIMEOUT_MINUTES,
+};
 
 /// URL path segments derived from platform data: 1-128 characters of
 /// letters, digits, dots, underscores, or dashes, starting with a letter
@@ -361,6 +363,128 @@ pub(crate) fn build_create_body(
         body.insert("team_id".into(), team_id.into());
     }
     serde_json::Value::Object(body)
+}
+
+fn parse_digits(slice: &[u8]) -> Option<u32> {
+    if !slice.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(slice).ok()?.parse().ok()
+}
+
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if leap { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+fn is_timezone_aware_iso8601(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 || value.chars().any(char::is_control) {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(&bytes[0..4]),
+        parse_digits(&bytes[5..7]),
+        parse_digits(&bytes[8..10]),
+        parse_digits(&bytes[11..13]),
+        parse_digits(&bytes[14..16]),
+        parse_digits(&bytes[17..19]),
+    ) else {
+        return false;
+    };
+    let Some(max_day) = days_in_month(year, month) else {
+        return false;
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if rest.first() == Some(&b'.') {
+        rest = &rest[1..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=9).contains(&digits) {
+            return false;
+        }
+        rest = &rest[digits..];
+    }
+    if rest == b"Z" || rest == b"z" {
+        return true;
+    }
+    if rest.len() != 6 || !matches!(rest[0], b'+' | b'-') || rest[3] != b':' {
+        return false;
+    }
+    let (Some(off_h), Some(off_m)) = (parse_digits(&rest[1..3]), parse_digits(&rest[4..6])) else {
+        return false;
+    };
+    off_h <= 23 && off_m <= 59
+}
+
+/// Validate and serialize optional auto-wake directives for
+/// `POST /api/v1/sandbox/{id}/pause`. Returns `Ok(None)` when no option is set
+/// so callers send the byte-identical empty-body pause request.
+/// Validate optional auto-wake directives for `POST /api/v1/sandbox/{id}/pause`
+/// before invoking the platform pause call.
+///
+/// # Errors
+///
+/// Returns [`crate::SandboxErrorCode::InvalidRequest`] when options conflict or
+/// carry an out-of-range duration or malformed timestamp.
+pub fn validate_pause_options(options: &PauseOptions) -> Result<(), SandboxError> {
+    let _ = build_pause_body(options)?;
+    Ok(())
+}
+
+pub(crate) fn build_pause_body(options: &PauseOptions) -> Result<Option<Vec<u8>>, SandboxError> {
+    if options.resume_at.is_some() && options.resume_after_seconds.is_some() {
+        return Err(SandboxError::invalid_request(
+            "Specify at most one of resume_at or resume_after_seconds, not both",
+        ));
+    }
+    let mut body = serde_json::Map::new();
+    if let Some(seconds) = options.resume_after_seconds {
+        if !(1..=MAX_PAUSE_RESUME_AFTER_SECONDS).contains(&seconds) {
+            return Err(SandboxError::invalid_request(format!(
+                "resume_after_seconds must be an integer between 1 and {MAX_PAUSE_RESUME_AFTER_SECONDS}"
+            )));
+        }
+        body.insert(
+            "resume_after_seconds".to_string(),
+            serde_json::Value::from(seconds),
+        );
+    }
+    if let Some(resume_at) = options.resume_at.as_deref() {
+        if !is_timezone_aware_iso8601(resume_at) {
+            return Err(SandboxError::invalid_request(
+                "resume_at must be a timezone-aware ISO-8601 timestamp (e.g. 2026-12-10T15:00:00Z)",
+            ));
+        }
+        body.insert(
+            "resume_at".to_string(),
+            serde_json::Value::String(resume_at.to_string()),
+        );
+    }
+    if options.wake_on_request {
+        body.insert("wake_on_request".to_string(), serde_json::Value::Bool(true));
+    }
+    if body.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_vec(&body)
+        .map(Some)
+        .map_err(|error| SandboxError::invalid_request(format!("serialize pause body: {error}")))
 }
 
 #[cfg(test)]

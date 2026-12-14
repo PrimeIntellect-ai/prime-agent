@@ -24,11 +24,12 @@ use crate::record::{
 };
 use crate::transport::{ReqwestSandboxTransport, SandboxTransport, TransportRequest};
 use crate::types::{
-    HeaderRule, Method, PausedSandbox, Sandbox, SandboxCheckpoint, VmCreateRequest,
+    HeaderRule, Method, PauseOptions, PausedSandbox, Sandbox, SandboxCheckpoint, VmCreateRequest,
     DEFAULT_REQUEST_TIMEOUT, PRIME_SANDBOX_CREATE_MAX_ATTEMPTS,
 };
 use crate::wire::{
-    assert_sandbox_id, build_create_body, normalize_base_url, validate_create_request,
+    assert_sandbox_id, build_create_body, build_pause_body, normalize_base_url,
+    validate_create_request,
 };
 
 /// The Prime platform API origin.
@@ -275,12 +276,30 @@ impl<T: SandboxTransport> PrimeSandboxClient<T> {
     /// `conflict` when the sandbox cannot pause now) and
     /// [`crate::SandboxErrorCode::InvalidResponse`] for a malformed 200 body.
     pub async fn pause_sandbox(&self, sandbox_id: &str) -> Result<PausedSandbox, SandboxError> {
+        self.pause_sandbox_with(sandbox_id, &PauseOptions::default())
+            .await
+    }
+
+    /// Request a pause of a running VM sandbox with optional automatic wake-up
+    /// directives (`resume_at`, `resume_after_seconds`, `wake_on_request`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SandboxErrorCode::InvalidRequest`] when `options` are
+    /// invalid, a status-mapped error for non-2xx responses, and
+    /// [`crate::SandboxErrorCode::InvalidResponse`] for a malformed 200 body.
+    pub async fn pause_sandbox_with(
+        &self,
+        sandbox_id: &str,
+        options: &PauseOptions,
+    ) -> Result<PausedSandbox, SandboxError> {
         assert_sandbox_id(sandbox_id)?;
+        let body = build_pause_body(options)?;
         self.request_json(
             Method::Post,
             format!("{}/api/v1/sandbox/{sandbox_id}/pause", self.base_url),
             self.platform_headers(),
-            None,
+            body,
             self.request_timeout,
             self.platform_secrets(),
             "Sandbox pause",
