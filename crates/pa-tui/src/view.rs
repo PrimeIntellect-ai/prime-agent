@@ -163,7 +163,7 @@ pub struct AgentView {
     sparse_enabled: bool,
     /// The height of the entry an in-place mutation is about to change:
     /// consumed by `mark_entry_stale` for the sparse tail bookkeeping.
-    sparse_mutation: Option<(usize, usize)>,
+    sparse_mutation: Option<(usize, usize, Option<bool>)>,
     sparse_entries: std::collections::BTreeSet<usize>,
     /// The cross-view layout handoff (see `view::handoff`): consumed by
     /// the first layout preparation, dropped by every chat mutation.
@@ -612,8 +612,9 @@ impl AgentView {
         }
         self.pending_handoff = None;
         self.reanchor_paused_window_for_prepend();
+        let cursor_spacing_before = self.prepend_cursor_spacing(0);
         self.splice_chat(0..count, Vec::new());
-        self.note_dropped_entries(count);
+        self.note_dropped_entries(count, cursor_spacing_before);
     }
 
     /// Splice the chat and every per-entry cache keyed by its index.
@@ -629,8 +630,8 @@ impl AgentView {
                 Some(index - removed + inserted)
             }
         };
-        if let Some((index, rows)) = self.sparse_mutation {
-            self.sparse_mutation = shift(index).map(|index| (index, rows));
+        if let Some((index, rows, spacing)) = self.sparse_mutation {
+            self.sparse_mutation = shift(index).map(|index| (index, rows, spacing));
         }
         {
             let mut caches = self.md_caches.borrow_mut();
@@ -700,7 +701,8 @@ impl AgentView {
         self.pending_handoff = None;
         if self.sparse_window_is_tail_anchored() && self.layout_width > 0 {
             let rows = self.count_entry_rows(index, self.layout_width);
-            self.sparse_mutation = Some((index, rows));
+            let cursor_spacing = self.prepend_cursor_spacing(0);
+            self.sparse_mutation = Some((index, rows, cursor_spacing));
         }
     }
 
@@ -708,10 +710,11 @@ impl AgentView {
     /// entry changes every LATER spacing-driven row, so those go stale too.
     pub fn mark_entry_stale(&mut self, index: usize) {
         self.pending_handoff = None;
-        if let Some((pending, before)) = self.sparse_mutation.take() {
+        if let Some((pending, before, cursor_spacing)) = self.sparse_mutation.take() {
             if pending == index && self.layout_width > 0 {
                 let after = self.count_entry_rows(index, self.layout_width);
                 self.sparse_tail_delta(after as isize - before as isize, index);
+                self.adjust_cursor_for_spacing(cursor_spacing);
             }
         }
         if let Some(slot) = self.entry_layout.get_mut(index) {

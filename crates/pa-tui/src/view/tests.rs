@@ -1213,6 +1213,48 @@ fn bash_leading_space_tracks_visible_agent_message_across_detail_modes() {
 }
 
 #[test]
+fn paused_bash_cursor_tracks_leading_blank_on_prepend_and_drop() {
+    let hidden_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+        sender: "Agent inbox".to_string(),
+        class: "arrival".to_string(),
+        text: "[inbox] 1 new".to_string(),
+    }));
+    let bash_card = ChatEntry::BashExecution(Box::new(crate::bash_card::BashExecutionCard {
+        id: "b1".to_string(),
+        command: "echo hi".to_string(),
+        excluded: false,
+        output: "line 1\nline 2\nline 3\nline 4".to_string(),
+        running: false,
+        exit_code: Some(0),
+        cancelled: false,
+        error_message: None,
+        truncated: false,
+        full_output_path: None,
+        suppress_leading_space: false,
+    }));
+    let mut view = view_with(vec![
+        hidden_notice,
+        bash_card,
+        ChatEntry::User {
+            text: "tail".to_string(),
+        },
+    ]);
+    view.detail = Detail::Overview;
+    let _ = view.visible_transcript_window(80, 4);
+    view.scroll_to_entry(1, 2);
+    let _ = view.visible_transcript_window(80, 4);
+    assert_eq!(view.reader_position(), Some((1, 2)));
+
+    // Prepending a visible AgentMessage above the hidden notice removes the bash card's leading blank.
+    view.prepend_entries(vec![agent_message_row()]);
+    assert_eq!(view.reader_position(), Some((2, 1)));
+
+    // Dropping that prepended AgentMessage restores the bash card's leading blank.
+    view.drop_leading_entries(1);
+    assert_eq!(view.reader_position(), Some((1, 2)));
+}
+
+#[test]
 fn inbox_entries_hide_in_overview_and_render_with_geometry_parity_when_expanded() {
     let agent_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
         direction: crate::custom_message::AgentMessageDirection::Received,
