@@ -1149,6 +1149,70 @@ fn agent_message_row() -> ChatEntry {
 }
 
 #[test]
+fn bash_leading_space_tracks_visible_agent_message_across_detail_modes() {
+    let bash_card = || {
+        ChatEntry::BashExecution(Box::new(crate::bash_card::BashExecutionCard {
+            id: "b1".to_string(),
+            command: "echo hi".to_string(),
+            excluded: false,
+            output: "hi".to_string(),
+            running: false,
+            exit_code: Some(0),
+            cancelled: false,
+            error_message: None,
+            truncated: false,
+            full_output_path: None,
+            suppress_leading_space: false,
+        }))
+    };
+    let hidden_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+        sender: "Agent inbox".to_string(),
+        class: "arrival".to_string(),
+        text: "[inbox] 1 new".to_string(),
+    }));
+    let expanded_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
+        direction: crate::custom_message::AgentMessageDirection::Received,
+        counterpart: "worker".to_string(),
+        message: "done".to_string(),
+        expanded_only: true,
+    }));
+
+    // In Overview, a hidden inbox notice between a visible agent message and bash must not break suppression.
+    let mut masked = view_with(vec![agent_message_row(), hidden_notice, bash_card()]);
+    masked.detail = Detail::Overview;
+    let painted_overview = masked.render_entry(2, &masked.chat[2], 80, false, true);
+    assert_eq!(painted_overview.len(), masked.count_entry_rows(2, 80));
+    assert!(
+        !painted_overview[0].is_empty(),
+        "bash should sit flush after visible agent message"
+    );
+
+    // In Overview, a hidden expanded_only mail after User keeps the leading blank; in All it suppresses it.
+    let mut after_mail = view_with(vec![
+        ChatEntry::User {
+            text: "hi".to_string(),
+        },
+        expanded_mail,
+        bash_card(),
+    ]);
+    after_mail.detail = Detail::Overview;
+    let overview_rows = after_mail.render_entry(2, &after_mail.chat[2], 80, false, false);
+    assert_eq!(overview_rows.len(), after_mail.count_entry_rows(2, 80));
+    assert!(
+        overview_rows[0].is_empty(),
+        "bash keeps leading blank when preceding mail is hidden"
+    );
+
+    after_mail.detail = Detail::All;
+    let expanded_rows = after_mail.render_entry(2, &after_mail.chat[2], 80, false, true);
+    assert_eq!(expanded_rows.len(), after_mail.count_entry_rows(2, 80));
+    assert!(
+        !expanded_rows[0].is_empty(),
+        "bash suppresses leading blank after visible received mail"
+    );
+}
+
+#[test]
 fn inbox_entries_hide_in_overview_and_render_with_geometry_parity_when_expanded() {
     let agent_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
         direction: crate::custom_message::AgentMessageDirection::Received,

@@ -429,27 +429,16 @@ fn agent_message_row(message: &Value, details: &Value) -> AgentMessageRow {
 }
 
 fn agent_message_counterpart(details: &Value, content: &str) -> String {
-    let from = details.get("from");
-    from.and_then(|value| value.get("sessionName"))
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            from.and_then(|value| value.get("sessionId"))
+    let from = details.get("from").unwrap_or(&Value::Null);
+    ["sessionName", "activeSessionId", "clientId", "sessionId"]
+        .iter()
+        .find_map(|key| {
+            from.get(*key)
                 .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
         })
-        .or_else(|| {
-            from.and_then(|value| value.get("activeSessionId"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-        })
-        .or_else(|| {
-            details
-                .get("fromRelationship")
-                .and_then(Value::as_str)
-                .filter(|role| !role.is_empty())
-        })
-        .map(str::to_string)
         .or_else(|| {
             content
                 .lines()
@@ -460,7 +449,7 @@ fn agent_message_counterpart(details: &Value, content: &str) -> String {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| "agent".to_string())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn inbox_notice_row(message: &Value, details: &Value) -> InboxNoticeRow {
@@ -1050,6 +1039,18 @@ mod tests {
         assert_eq!(fallback_row.counterpart, "fallback-bot");
         assert_eq!(fallback_row.message, "[from fallback-bot] raw prompt");
         assert!(fallback_row.expanded_only);
+
+        let relation_only = decoded(&json!({
+            "role": "custom",
+            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
+            "content": "plain body without header",
+            "display": true,
+            "details": { "id": "agentmsg_2", "message": "hello", "fromRelationship": "parent" },
+        }));
+        let [ChatEntry::AgentMessage(relation_row)] = relation_only.as_slice() else {
+            panic!("expected agent row: {relation_only:?}");
+        };
+        assert_eq!(relation_row.counterpart, "unknown");
 
         for (details, expected_sender, expected_class) in [
             (

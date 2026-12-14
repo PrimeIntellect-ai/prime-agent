@@ -268,6 +268,19 @@ impl AgentView {
         }
     }
 
+    pub(super) fn bash_suppresses_leading_space(
+        &self,
+        index: usize,
+        card: &crate::bash_card::BashExecutionCard,
+    ) -> bool {
+        card.suppress_leading_space
+            || self.chat[..index]
+                .iter()
+                .rev()
+                .find(|entry| !self.renders_nothing(entry))
+                .is_some_and(|entry| matches!(entry, ChatEntry::AgentMessage(_)))
+    }
+
     /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
     /// overlays consume it, and the bare dock's editor takes it when nothing is open.
     /// Returns whether an overlay took or consumed the paste.
@@ -545,14 +558,7 @@ impl AgentView {
             })));
             return;
         }
-        let mut entry = item_to_entry(item);
-        if let ChatEntry::BashExecution(card) = &mut entry {
-            card.suppress_leading_space = matches!(
-                self.chat.last(),
-                Some(ChatEntry::AgentMessage(row)) if !row.expanded_only
-            );
-        }
-        self.push_entry(entry);
+        self.push_entry(item_to_entry(item));
     }
 
     pub fn prepend_entries(&mut self, entries: Vec<ChatEntry>) {
@@ -715,7 +721,7 @@ impl AgentView {
             *slot = [None, None, None];
         }
         for (offset, entry) in self.chat.iter().enumerate().skip(index + 1) {
-            if entry.is_envelope_row() {
+            if entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_)) {
                 if let Some(slot) = self.entry_layout.get_mut(offset) {
                     *slot = [None, None, None];
                 }
