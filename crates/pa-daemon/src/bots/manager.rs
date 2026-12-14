@@ -2537,7 +2537,8 @@ impl BotManager {
             }
             // The checkpoint's own metadata sets the restore mode: one a
             // pause froze holds memory and restores only with it.
-            let Some(meta) = retry(|| self.platform.durable_checkpoint(&candidate.id)).await? else {
+            let Some(meta) = retry(|| self.platform.durable_checkpoint(&candidate.id)).await?
+            else {
                 continue;
             };
             match self.create(record, Some(&meta), deadline).await {

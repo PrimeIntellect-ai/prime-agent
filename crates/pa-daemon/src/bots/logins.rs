@@ -157,7 +157,7 @@ pub fn legacy_mcp_secret_name(provider: &str, owner: &str) -> String {
 /// login's names with or without the endpoint hash.
 fn is_login_secret_of(name: &str, provider: &str, owner: &str) -> bool {
     if provider.starts_with(MCP_PREFIX) {
-        let unqualified = mcp_secret_name_without_endpoint(provider, owner);
+        let unqualified = legacy_mcp_secret_name(provider, owner);
         let stem = &unqualified[..unqualified.len() - owner.len()];
         return name == unqualified
             || name
@@ -1205,7 +1205,7 @@ mod tests {
                 mcp_secret_name(mcp, "https://alpha.example.org/mcp", "OWNER"),
                 mcp,
             ),
-            (mcp_secret_name_without_endpoint(mcp, "OWNER"), mcp),
+            (legacy_mcp_secret_name(mcp, "OWNER"), mcp),
         ] {
             assert!(is_login_secret_of(&name, provider, "OWNER"), "{name}");
         }
