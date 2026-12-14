@@ -29,6 +29,9 @@ hmac = "0.13"
 tar = "0.4"
 flate2 = "1"
 uuid = { version = "1", features = ["v4", "v7"] }
+# The relay's per-bot endpoints build from parsed URLs, so a forged bot id
+# stays one encoded path segment.
+url = "2"
 # The A2A mode's HTTP/SSE listener (the hyper stack reqwest already pulls in).
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

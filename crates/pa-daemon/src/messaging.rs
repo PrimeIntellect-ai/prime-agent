@@ -189,6 +189,14 @@ impl Supervisor {
             Ok(manager) => manager,
             Err(error) => return fail(format!("{error:#}")),
         };
+        // A mirrored child row belongs to its parent bot's daemon, which
+        // owns its lifecycle: this daemon never resumes or prompts it.
+        if !manager.manages(bot) {
+            return fail(format!(
+                "the bot {} belongs to another bot; its parent bot pauses and resumes it",
+                bot.name
+            ));
+        }
         Self::touch_bot(&bot.bot_id);
         let msg_id = format!("agentmsg_{}", uuid::Uuid::new_v4());
         let began = std::sync::atomic::AtomicBool::new(false);

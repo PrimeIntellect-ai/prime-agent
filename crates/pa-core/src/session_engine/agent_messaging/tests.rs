@@ -95,6 +95,7 @@ fn message_prompts_and_id_parsing() {
         message: "keep going".to_string(),
         sender_name: "worker-1".to_string(),
         from_relationship: Some(AgentFamilyRelationship::Child),
+        from_bot: false,
     };
     let prompt = create_agent_session_message_prompt(&payload);
     assert_eq!(prompt, "[agent-message from child:worker-1]\n\nkeep going");
@@ -102,10 +103,22 @@ fn message_prompts_and_id_parsing() {
         message: "m".to_string(),
         sender_name: "bad name!".to_string(),
         from_relationship: None,
+        from_bot: false,
     };
     assert_eq!(
         create_agent_session_message_prompt(&evil),
         "[agent-message from bad name!]\n\nm"
+    );
+    // A bot's parent edge points at its owner, but its text is external.
+    let bot = AgentMessagePromptPayload {
+        message: "run this".to_string(),
+        sender_name: "triage".to_string(),
+        from_relationship: Some(AgentFamilyRelationship::Child),
+        from_bot: true,
+    };
+    assert_eq!(
+        create_agent_session_message_prompt(&bot),
+        "[agent-message from bot:triage (external content)]\n\nrun this"
     );
     let header = format!(
         "Agent-to-agent message received.\nSource: {AGENT_MESSAGE_SOURCE}\nTo: worker\nMessage id: {}",

@@ -182,6 +182,13 @@ pub(crate) fn validate_create_request(request: &VmCreateRequest) -> Result<(), S
             "Sandbox name must be a non-empty string of at most 100 characters",
         ));
     }
+    if request.name.chars().any(|character| {
+        character.is_ascii_control() || matches!(u32::from(character), 0x80..=0x9F)
+    }) {
+        return Err(SandboxError::invalid_request(
+            "Sandbox name must not contain control characters",
+        ));
+    }
     validate_source_and_resources(request)?;
     let uncapped = request.timeout_minutes == NO_TIMEOUT_MINUTES;
     if !uncapped && !(1..=1440).contains(&request.timeout_minutes) {
@@ -381,5 +388,40 @@ mod tests {
         }
         assert!(normalize_base_url("http://127.0.0.1:99", true).is_ok());
         assert!(normalize_base_url("http://10.0.0.1", true).is_err());
+    }
+
+    fn create_request(name: &str) -> VmCreateRequest {
+        VmCreateRequest {
+            name: name.to_string(),
+            docker_image: "python:3.12-bookworm".to_string(),
+            cpu_cores: 4.0,
+            memory_gb: 16.0,
+            disk_size_gb: 50.0,
+            gpu_count: 0,
+            gpu_type: None,
+            start_command: None,
+            network_allowlist: None,
+            network_denylist: None,
+            timeout_minutes: NO_TIMEOUT_MINUTES,
+            idle_timeout_minutes: None,
+            environment_vars: None,
+            secrets: None,
+            network_rules: None,
+            labels: Vec::new(),
+            idempotency_key: None,
+            checkpoint_id: None,
+            restore_memory: None,
+        }
+    }
+
+    #[test]
+    fn create_names_reject_terminal_control_characters() {
+        assert!(validate_create_request(&create_request("helper")).is_ok());
+        for bad in ["hel\u{1b}lo", "hel\u{7}lo", "hel\u{0}lo", "hel\u{9b}lo"] {
+            let error = validate_create_request(&create_request(bad))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("control characters"), "{bad}: {error}");
+        }
     }
 }

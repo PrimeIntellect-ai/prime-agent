@@ -40,8 +40,37 @@ pub fn sandbox_api_host() -> String {
 /// bot's sandbox API header rule. Fingerprinted, so a rotated key gets a
 /// new secret.
 #[must_use]
-pub fn bots_secret_name(key: &str) -> String {
-    format!("PRIME_AGENT_BOTS_KEY_{}", key_fingerprint(key))
+pub fn bots_scoped_secret_name(key: &str) -> String {
+    format!("PRIME_AGENT_BOTS_SCOPED_KEY_{}", key_fingerprint(key))
+}
+
+pub const BOTS_PRIME_AUTH_ID: &str = "prime-bots";
+
+pub const BOTS_PRIME_API_KEY_ENV: &str = "PRIME_AGENT_BOTS_API_KEY";
+
+/// # Errors
+pub fn scoped_bots_prime_key(auth: &mut AuthStorage) -> anyhow::Result<Option<String>> {
+    let key = std::env::var(BOTS_PRIME_API_KEY_ENV)
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .or_else(|| auth.get_api_key(BOTS_PRIME_AUTH_ID))
+        .filter(|key| !key.is_empty());
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    if auth
+        .get_api_key(PRIME_INFERENCE_PROVIDER_ID)
+        .is_some_and(|host| host == key)
+    {
+        anyhow::bail!(
+            "the prime-bots key is the owner's full-admin Prime API key. Bots need a \
+             dedicated scoped key (inference, evals, training, and sandboxes only, \
+             without /api/v1/secrets/* or egress-policy permissions): set \
+             PRIME_AGENT_BOTS_API_KEY or an auth.json \"prime-bots\" entry to it."
+        );
+    }
+    Ok(Some(key))
 }
 
 /// The sandbox API rule added to a bot's current rules: every rule the
@@ -78,7 +107,7 @@ pub fn bots_rule(key: &str) -> (String, HeaderRule) {
         HeaderRule {
             headers: BTreeMap::from([(
                 "Authorization".to_string(),
-                format!("Bearer ${{prime.secrets.{}}}", bots_secret_name(key)),
+                format!("Bearer ${{prime.secrets.{}}}", bots_scoped_secret_name(key)),
             )]),
         },
     )
@@ -113,6 +142,12 @@ fn secret_name(provider: &str) -> String {
         })
         .collect();
     format!("PRIME_AGENT_{id}_KEY")
+}
+
+/// The platform secret name of `provider`'s API key for the Prime account
+/// `owner`.
+pub(super) fn api_key_secret_name(provider: &str, owner: &str) -> String {
+    format!("{}_{owner}", secret_name(provider))
 }
 
 /// A short id of `key`: never the key itself. The key is the MAC key over
@@ -273,7 +308,7 @@ pub(super) fn api_key_candidates(
         let Some(key) = injectable_key(auth, &stored, &provider) else {
             continue;
         };
-        let secret = format!("{}_{owner}", secret_name(&provider));
+        let secret = api_key_secret_name(&provider, owner);
         let rules = provider_rules(&provider, &secret);
         if rules.is_empty() {
             continue;
@@ -448,7 +483,7 @@ pub async fn provision<T: SandboxTransport>(
     let (github_wanted, plan_dir) = (github, agent_dir.clone());
     // The owner outlives the planning closure, which moves its own copy.
     let owner_after_plan = owner.clone();
-    let ((mut planned, prime_team), github_lock) = match tokio::task::spawn_blocking(move || {
+    let (planned, prime_team, github_lock) = match tokio::task::spawn_blocking(move || {
         let github_lock = match github_wanted.then(|| super::github::lock(&plan_dir)) {
             Some(Ok(lock)) => Some(lock),
             Some(Err(error)) => {
@@ -465,12 +500,23 @@ pub async fn provision<T: SandboxTransport>(
             reserved_hosts,
         );
         let prime_team = effective_prime_team(&AuthStorage::create(&plan_dir));
-        ((planned, prime_team), github_lock)
+        (planned, prime_team, github_lock)
     })
     .await
     {
         Ok(read) => read,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
+    };
+    let (mut planned, prime_team, github_lock) = match planned {
+        Ok(planned) => (planned, prime_team, github_lock),
+        // The plan itself failed (the host-only custom-secret name key
+        // could not be read or written): no bot rule is safe to build.
+        Err(error) => {
+            return Provisioned {
+                failed: vec![("the bot secrets plan".to_string(), error)],
+                ..Provisioned::default()
+            }
+        }
     };
     if github
         && github_lock.is_some()
@@ -821,8 +867,11 @@ mod tests {
 
     #[test]
     fn the_bots_rule_keeps_the_current_rules() {
+        // A generated key: a literal would read as a hard-coded key to
+        // the scanner, and the rule's secret name fingerprints it.
+        let key = format!("sk-{}", uuid::Uuid::new_v4().simple());
         let current = header_rule("api.example.com", "Authorization", "Bearer keep");
-        let merged = with_bots_rule(current.clone(), "sk-prime");
+        let merged = with_bots_rule(current.clone(), &key);
         assert_eq!(
             merged["api.example.com"], current["api.example.com"],
             "the current rule is kept"
@@ -830,7 +879,10 @@ mod tests {
         let api = &merged[&sandbox_api_host()];
         assert_eq!(
             api.headers["Authorization"],
-            format!("Bearer ${{prime.secrets.{}}}", bots_secret_name("sk-prime")),
+            format!(
+                "Bearer ${{prime.secrets.{}}}",
+                bots_scoped_secret_name(&key)
+            ),
             "the sandbox API rule is added"
         );
     }
@@ -876,10 +928,102 @@ mod tests {
         let api = &merged[&sandbox_api_host()];
         assert_eq!(
             api.headers["Authorization"],
-            format!("Bearer ${{prime.secrets.{}}}", bots_secret_name(&key)),
+            format!(
+                "Bearer ${{prime.secrets.{}}}",
+                bots_scoped_secret_name(&key)
+            ),
             "the injected key rides along"
         );
         assert_eq!(api.headers["X-Custom"], "kept", "the other header stays");
+    }
+
+    static BOTS_KEY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_scoped_bots_key_comes_from_its_own_sources_only() {
+        let _held = BOTS_KEY_ENV_LOCK.lock().unwrap();
+        // The crate-wide env lock is held for an override's whole life,
+        // so each override is scoped: the next apply never waits on the
+        // one before it.
+        {
+            let _unset =
+                crate::test_support::KernelEnvOverride::apply(&[(BOTS_PRIME_API_KEY_ENV, None)]);
+            let mut owner_only = auth(&home_auth());
+            assert_eq!(
+                scoped_bots_prime_key(&mut owner_only).unwrap(),
+                None,
+                "the owner's prime-inference key alone injects nothing"
+            );
+            let mut stored = auth(&json!({
+                "prime-bots": { "type": "api_key", "key": "sk-bots" },
+            }));
+            assert_eq!(
+                scoped_bots_prime_key(&mut stored).unwrap().as_deref(),
+                Some("sk-bots")
+            );
+        }
+        {
+            let _from_env = crate::test_support::KernelEnvOverride::apply(&[(
+                BOTS_PRIME_API_KEY_ENV,
+                Some("sk-env".to_string()),
+            )]);
+            let mut stored = auth(&json!({
+                "prime-bots": { "type": "api_key", "key": "sk-bots" },
+            }));
+            assert_eq!(
+                scoped_bots_prime_key(&mut stored).unwrap().as_deref(),
+                Some("sk-env"),
+                "the env var wins over the stored entry"
+            );
+        }
+        {
+            let _blank = crate::test_support::KernelEnvOverride::apply(&[(
+                BOTS_PRIME_API_KEY_ENV,
+                Some("  ".to_string()),
+            )]);
+            let mut stored = auth(&json!({
+                "prime-bots": { "type": "api_key", "key": "sk-bots" },
+            }));
+            assert_eq!(
+                scoped_bots_prime_key(&mut stored).unwrap().as_deref(),
+                Some("sk-bots"),
+                "a blank env var falls through to the stored entry"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bots_key_identical_to_the_owners_key_is_refused() {
+        let _held = BOTS_KEY_ENV_LOCK.lock().unwrap();
+        // Same scoping as above: one env override alive at a time.
+        {
+            let _unset =
+                crate::test_support::KernelEnvOverride::apply(&[(BOTS_PRIME_API_KEY_ENV, None)]);
+            let mut same = auth(&json!({
+                "prime-inference": { "type": "api_key", "key": "sk-admin" },
+                "prime-bots": { "type": "api_key", "key": "sk-admin" },
+            }));
+            let error = scoped_bots_prime_key(&mut same).unwrap_err();
+            assert!(
+                error.to_string().contains("dedicated scoped key"),
+                "the error explains the fix: {error:#}"
+            );
+        }
+        {
+            let _from_env = crate::test_support::KernelEnvOverride::apply(&[(
+                BOTS_PRIME_API_KEY_ENV,
+                Some("sk-admin".to_string()),
+            )]);
+            let mut same = auth(&json!({
+                "prime-inference": { "type": "api_key", "key": "sk-admin" },
+                "prime-bots": { "type": "api_key", "key": "sk-admin" },
+            }));
+            let error = scoped_bots_prime_key(&mut same).unwrap_err();
+            assert!(
+                error.to_string().contains("full-admin"),
+                "the error names the problem: {error:#}"
+            );
+        }
     }
 
     /// The guest's prime CLI config: the owner's non-secret fields with

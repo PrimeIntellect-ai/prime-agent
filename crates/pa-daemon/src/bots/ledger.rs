@@ -69,11 +69,21 @@ impl BotLedger {
     #[must_use]
     pub fn new(agent_dir: &Path, bot_id: &str) -> Self {
         Self {
-            path: agent_dir
-                .join("bots")
-                .join("ledger")
-                .join(format!("{bot_id}.json")),
+            path: Self::path_for(agent_dir, bot_id),
         }
+    }
+
+    /// The ledger file of one bot. An id that could escape the ledger
+    /// directory (a forged `../` path) names a file under the directory
+    /// root instead, so it never touches another file.
+    #[must_use]
+    pub fn path_for(agent_dir: &Path, bot_id: &str) -> PathBuf {
+        let name = if super::is_valid_bot_id(bot_id) {
+            format!("{bot_id}.json")
+        } else {
+            format!("{}.json", super::sha256_hex(bot_id.as_bytes()))
+        };
+        agent_dir.join("bots").join("ledger").join(name)
     }
 
     /// The bot-to-owner delivery marks.

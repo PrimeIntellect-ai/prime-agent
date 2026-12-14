@@ -150,6 +150,29 @@ pub fn legacy_mcp_secret_name(provider: &str, owner: &str) -> String {
     format!("PRIME_AGENT_LOGIN_{id}_{id_hash}_{owner}")
 }
 
+/// Whether the platform secret `name` is one of the login secrets
+/// [`injection`] writes for `provider` and the Prime account `owner`,
+/// whatever account or endpoint named it: the plain name and its legacy
+/// Codex `_ACCOUNT` pair, the account-scoped Codex pair, and an MCP
+/// login's names with or without the endpoint hash.
+fn is_login_secret_of(name: &str, provider: &str, owner: &str) -> bool {
+    if provider.starts_with(MCP_PREFIX) {
+        let unqualified = legacy_mcp_secret_name(provider, owner);
+        let stem = &unqualified[..unqualified.len() - owner.len()];
+        return name == unqualified
+            || name
+                .strip_prefix(stem)
+                .and_then(|rest| rest.strip_suffix(&format!("_{owner}")))
+                .is_some_and(|endpoint_hash| endpoint_hash.len() == 8);
+    }
+    name.strip_prefix(&secret_name(provider, owner))
+        .is_some_and(|rest| {
+            let rest = rest.strip_suffix("_ACCOUNT").unwrap_or(rest);
+            // Empty, or the `_` and 8-character account hash.
+            rest.is_empty() || (rest.len() == 9 && rest.starts_with('_'))
+        })
+}
+
 /// The id part of an MCP secret name, truncated so the whole name fits
 /// the platform's 255-character limit even with the hashes and the
 /// owner fingerprint. Longer ids collide only in their truncation,
@@ -399,6 +422,64 @@ fn mcp_injection(
     })
 }
 
+/// The platform secrets `provider`'s stored credential gave bots: the
+/// login's injection names (an MCP login's legacy name included), or the
+/// API key's single name. Empty when the credential type never reaches
+/// bots.
+fn revoked_secret_names(
+    provider: &str,
+    owner: &str,
+    credential: &AuthCredential,
+) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = injection(provider, owner, credential)
+        .map(|injected| {
+            injected
+                .secrets
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if matches!(credential, AuthCredential::ApiKey { .. }) {
+        names.insert(super::credentials::api_key_secret_name(provider, owner));
+    }
+    names
+}
+
+/// Delete the platform secrets `provider`'s stored credential gave bots,
+/// so a logged-out or removed login, static token, or API key stops
+/// reaching them (the header rules inject nothing once the secret is
+/// gone). The credential is the one the logout is about to remove; the
+/// caller reads it before its own removal. Returns the deleted count.
+///
+/// # Errors
+///
+/// Returns an error when the platform secret list or a delete fails.
+pub async fn revoke_login_secrets<T: pa_sandbox::SandboxTransport>(
+    client: &pa_sandbox::PrimeSandboxClient<T>,
+    provider: &str,
+    owner: &str,
+    credential: Option<&AuthCredential>,
+) -> anyhow::Result<usize> {
+    let Some(credential) = credential else {
+        return Ok(0);
+    };
+    let names = revoked_secret_names(provider, owner, credential);
+    if names.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0;
+    for secret in client.list_secrets().await? {
+        if names.contains(&secret.name) {
+            client.delete_secret(&secret.id).await?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
 /// One read of a login.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Login {
@@ -406,8 +487,10 @@ pub enum Login {
     Fresh(AuthCredential),
     /// Due, but the refresh failed; still valid until it expires.
     Stale(AuthCredential),
-    /// Expired, or logged out.
+    /// Expired, and the refresh failed: the grant stays for a later refresh.
     Expired,
+    /// No login: the auth storage holds no token for the provider.
+    LoggedOut,
 }
 
 /// Whether a token is due: less than [`REFRESH_MARGIN_MS`] or a quarter of
@@ -421,22 +504,29 @@ pub fn refresh_due(expires: i64, obtained: i64, now: i64) -> bool {
 /// Read `provider`'s login, refreshing it first when it is due. The refresh
 /// runs through the auth storage's own refresh, under its single-flight gate
 /// and file lock, like a local session's refresh.
+///
+/// # Errors
+/// Returns an error when the auth storage could not be read: a failed read
+/// is not a logout.
 pub fn read_login(
     auth: &mut AuthStorage,
     provider: &str,
     obtained: Option<i64>,
     now: i64,
-) -> Login {
+) -> Result<Login> {
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
     let credential = auth.get_all().credential(provider);
     if let Some(token @ AuthCredential::McpStaticToken { .. }) = credential {
-        return Login::Fresh(token);
+        return Ok(Login::Fresh(token));
     }
     let Some(credential @ AuthCredential::Oauth { expires, .. }) = credential else {
-        return Login::Expired;
+        return Ok(Login::LoggedOut);
     };
     let obtained = obtained.unwrap_or(now);
     if !refresh_due(expires, obtained, now) {
-        return Login::Fresh(credential);
+        return Ok(Login::Fresh(credential));
     }
     // Due from here on: the refresh runs when the token expires before then.
     // Once a token is already expired, any peer-refreshed credential valid
@@ -447,7 +537,7 @@ pub fn read_login(
     } else {
         now.saturating_add(REFRESH_MARGIN_MS.max(expires.saturating_sub(obtained) / 4))
     };
-    match auth.refresh_oauth_ahead(provider, due_at) {
+    Ok(match auth.refresh_oauth_ahead(provider, due_at) {
         // A token valid now is fresh, even when it expires before the
         // next due date: the refresh ran, and reading it as stale would
         // keep publishing the older token it just replaced.
@@ -456,7 +546,7 @@ pub fn read_login(
         }
         _ if now < expires => Login::Stale(credential),
         _ => Login::Expired,
-    }
+    })
 }
 
 fn now_ms() -> i64 {
@@ -919,7 +1009,7 @@ impl Logins {
                 });
             read_login(&mut storage, &owned, obtained, now)
         })
-        .await?;
+        .await??;
         let credential = match login {
             Login::Fresh(credential) => {
                 let mut state = lock(&self.state);
@@ -935,12 +1025,31 @@ impl Logins {
                 );
                 credential
             }
-            Login::Expired => {
-                let mut state = lock(&self.state);
-                state.stale.insert(provider.to_string());
-                state.expired.insert(provider.to_string());
-                drop(state);
+            login @ (Login::Expired | Login::LoggedOut) => {
+                {
+                    let mut state = lock(&self.state);
+                    state.stale.insert(provider.to_string());
+                    state.expired.insert(provider.to_string());
+                }
                 self.warn_once(provider, "it expired; log in again on the Mac");
+                // An expired login's secrets stay: its grant may still
+                // refresh. A logged-out login (an MCP static token never
+                // expires) must not stay on the platform for the rules
+                // naming it. The names come from the platform's list, not
+                // this process's memory, so a logout while the daemon was
+                // down is cleaned up too; a failure is retried on the next
+                // tick.
+                if login == Login::Expired {
+                    return Ok(None);
+                }
+                let names = super::manager::retry(|| self.platform.secret_names()).await?;
+                for name in names
+                    .iter()
+                    .filter(|name| is_login_secret_of(name, provider, self.platform.owner()))
+                {
+                    super::manager::retry(|| self.platform.delete_secret(name)).await?;
+                    lock(&self.state).pushed.remove(name);
+                }
                 return Ok(None);
             }
         };
@@ -1096,6 +1205,115 @@ mod tests {
 
     const MINUTE: i64 = 60_000;
 
+    /// A logout deletes every secret the login put on the platform (an MCP
+    /// static token never expires, so nothing else would end it), also
+    /// after a daemon restart, and a new login puts them back. A
+    /// teammate's login secret stays.
+    #[tokio::test]
+    async fn a_logout_deletes_the_login_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        let auth = json!({
+            "anthropic": login("a-1", "r-1", now_ms() + 480 * MINUTE),
+            "mcp:alpha": AuthCredential::McpStaticToken {
+                bearer: "alpha-token".into(),
+                endpoint: Some("https://alpha.example.org/mcp".into()),
+            },
+        });
+        std::fs::write(dir.path().join("auth.json"), auth.to_string()).unwrap();
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["anthropic".to_string(), "mcp:alpha".to_string()]);
+        logins.tick(&providers).await;
+        assert!(platform.state().secrets.len() >= 2);
+        let teammate = secret_name("anthropic", "TEAMMATE");
+        platform
+            .state()
+            .secrets
+            .insert(teammate.clone(), "t-1".to_string());
+
+        // A restarted daemon remembers nothing it wrote.
+        let logins = self::logins(dir.path(), &platform, &refresh);
+        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
+        logins.tick(&providers).await;
+        assert_eq!(
+            platform.state().secrets.keys().collect::<Vec<_>>(),
+            [&teammate]
+        );
+
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        logins.tick(&providers).await;
+        assert_eq!(
+            platform.state().secrets[&secret_name("anthropic", "OWNER")],
+            "a-1"
+        );
+    }
+
+    /// Each provider's login secrets, whatever account or endpoint named
+    /// them, and no other provider's or owner's.
+    #[test]
+    fn login_secrets_match_their_provider_and_owner_only() {
+        let codex = OPENAI_CODEX_PROVIDER_ID;
+        let legacy = secret_name(codex, "OWNER");
+        let [token, account] = codex_secret_names(codex, "OWNER", "acct-1");
+        let mcp = "mcp:alpha";
+        for (name, provider) in [
+            (legacy.clone(), codex),
+            (format!("{legacy}_ACCOUNT"), codex),
+            (token, codex),
+            (account, codex),
+            (
+                mcp_secret_name(mcp, "https://alpha.example.org/mcp", "OWNER"),
+                mcp,
+            ),
+            (legacy_mcp_secret_name(mcp, "OWNER"), mcp),
+        ] {
+            assert!(is_login_secret_of(&name, provider, "OWNER"), "{name}");
+        }
+        for (name, provider) in [
+            (secret_name(codex, "TEAMMATE"), codex),
+            (secret_name(ANTHROPIC_PROVIDER_ID, "OWNER"), codex),
+            (
+                mcp_secret_name("mcp:beta", "https://alpha.example.org/mcp", "OWNER"),
+                mcp,
+            ),
+            (
+                mcp_secret_name(mcp, "https://alpha.example.org/mcp", "TEAMMATE"),
+                mcp,
+            ),
+        ] {
+            assert!(!is_login_secret_of(&name, provider, "OWNER"), "{name}");
+        }
+    }
+
+    /// An auth storage that cannot be read is not a logout: the login
+    /// secrets stay on the platform.
+    #[tokio::test]
+    async fn an_unreadable_auth_storage_keeps_the_login_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(FakePlatform::default());
+        let refresh = Arc::new(ScriptedRefresh::default());
+        write_auth(
+            dir.path(),
+            "anthropic",
+            &login("a-1", "r-1", now_ms() + 480 * MINUTE),
+        );
+        let logins = logins(dir.path(), &platform, &refresh);
+        let providers = BTreeSet::from(["anthropic".to_string()]);
+        logins.tick(&providers).await;
+        let name = secret_name("anthropic", "OWNER");
+        assert_eq!(platform.state().secrets[&name], "a-1");
+
+        std::fs::write(dir.path().join("auth.json"), "{ not json").unwrap();
+        logins.tick(&providers).await;
+        assert_eq!(platform.state().secrets[&name], "a-1");
+        assert_eq!(logins.expired("anthropic"), None);
+    }
+
     #[tokio::test]
     async fn a_due_login_refreshes_on_the_mac_and_updates_the_same_secret() {
         let dir = tempfile::tempdir().unwrap();
@@ -1157,7 +1375,7 @@ mod tests {
         let refresh = Arc::new(ScriptedRefresh::default());
         *refresh.0.lock().unwrap() = Some(login("a-2", "r-2", now + 30 * MINUTE));
         let mut auth = AuthStorage::create_with_oauth(dir.path(), Arc::clone(&refresh) as Arc<_>);
-        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now);
+        let read = read_login(&mut auth, "anthropic", Some(now - 470 * MINUTE), now).unwrap();
         assert!(
             matches!(read, Login::Fresh(_)),
             "a token valid now is fresh: {read:?}"
@@ -2151,5 +2369,151 @@ mod tests {
             restarted.login_refresher_running(),
             "reconcile_on_boot must restart the periodic login refresher"
         );
+    }
+
+    /// A scripted HTTP platform for the secret-revocation tests: answers
+    /// from a queue (the last repeats) and records every request.
+    #[derive(Default)]
+    struct SecretPlatform {
+        answers: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+        requests: std::sync::Mutex<Vec<pa_sandbox::transport::TransportRequest>>,
+    }
+
+    impl pa_sandbox::transport::SandboxTransport for &SecretPlatform {
+        fn execute(
+            &self,
+            request: pa_sandbox::transport::TransportRequest,
+        ) -> impl std::future::Future<
+            Output = Result<pa_sandbox::transport::TransportResponse, pa_sandbox::SandboxError>,
+        > + Send {
+            self.requests.lock().unwrap().push(request);
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .front()
+                .cloned()
+                .unwrap_or_default();
+            std::future::ready(Ok(pa_sandbox::transport::TransportResponse {
+                status: 200,
+                body: answer.to_string().into_bytes(),
+            }))
+        }
+
+        fn execute_streaming(
+            &self,
+            _request: pa_sandbox::transport::TransportRequest,
+        ) -> impl std::future::Future<
+            Output = Result<pa_sandbox::transport::StreamedResponse, pa_sandbox::SandboxError>,
+        > + Send {
+            std::future::ready(Ok(pa_sandbox::transport::StreamedResponse {
+                status: 500,
+                headers: Vec::new(),
+                body: pa_sandbox::transport::ResponseChunks::Reqwest(
+                    http::Response::new(Vec::<u8>::new()).into(),
+                ),
+            }))
+        }
+    }
+
+    fn secret_client(platform: &SecretPlatform) -> pa_sandbox::PrimeSandboxClient<&SecretPlatform> {
+        pa_sandbox::PrimeSandboxClient::with_transport(
+            platform,
+            "prime-key",
+            pa_sandbox::ClientOptions {
+                base_url: "https://api.test".to_string(),
+                team_id: None,
+                request_timeout: None,
+                allow_insecure_localhost: false,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A logged-out login's platform secrets are deleted: the plain
+    /// login's stable name, the MCP login's endpoint-qualified and legacy
+    /// names, and an API key's single name all go; a teammate's or another
+    /// provider's secret stays.
+    #[tokio::test]
+    async fn a_removed_logins_platform_secrets_are_deleted() {
+        let platform = SecretPlatform::default();
+        let listed = json!({ "data": [
+            { "id": "id-1", "name": secret_name("anthropic", "OWNER") },
+            { "id": "id-2", "name": mcp_secret_name("mcp:linear", "https://mcp.linear.app/mcp", "OWNER") },
+            { "id": "id-3", "name": legacy_mcp_secret_name("mcp:linear", "OWNER") },
+            { "id": "id-4", "name": super::super::credentials::api_key_secret_name("openai", "OWNER") },
+            { "id": "id-5", "name": secret_name("anthropic", "TEAMMATE") },
+        ] });
+        *platform.answers.lock().unwrap() = std::collections::VecDeque::from([listed]);
+        let client = secret_client(&platform);
+
+        // A subscription login.
+        let login = AuthCredential::Oauth {
+            access: "at".to_string(),
+            refresh: None,
+            expires: i64::MAX,
+            account_id: None,
+            endpoint: None,
+            token_endpoint: None,
+            client_id: None,
+            resource: None,
+            issuer: None,
+            audience_mode: None,
+            enterprise_url: None,
+        };
+        let deleted = revoke_login_secrets(&client, "anthropic", "OWNER", Some(&login))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        // An MCP login: both its names go.
+        let mut mcp = login.clone();
+        if let AuthCredential::Oauth {
+            endpoint: mcp_endpoint,
+            ..
+        } = &mut mcp
+        {
+            *mcp_endpoint = Some("https://mcp.linear.app/mcp".to_string());
+        }
+        let deleted = revoke_login_secrets(&client, "mcp:linear", "OWNER", Some(&mcp))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+
+        // An API key.
+        let key = AuthCredential::ApiKey {
+            key: "sk".to_string(),
+            prime_team: None,
+        };
+        let deleted = revoke_login_secrets(&client, "openai", "OWNER", Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        // Every delete named exactly the revoked secret's id, never the
+        // teammate's.
+        let delete_urls: Vec<String> = platform
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method.as_str() == "DELETE")
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            delete_urls,
+            [
+                "https://api.test/api/v1/secrets/id-1",
+                "https://api.test/api/v1/secrets/id-2",
+                "https://api.test/api/v1/secrets/id-3",
+                "https://api.test/api/v1/secrets/id-4",
+            ]
+        );
+
+        // A credential that never reached bots deletes nothing.
+        let none = revoke_login_secrets(&client, "anthropic", "OWNER", None)
+            .await
+            .unwrap();
+        assert_eq!(none, 0);
     }
 }

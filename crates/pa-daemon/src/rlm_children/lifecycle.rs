@@ -1057,11 +1057,9 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
                 if assistant.stop_reason != pa_types::ai::StopReason::Error {
                     return None;
                 }
-                let error = assistant
-                    .error_message
-                    .filter(|message| !message.trim().is_empty())
-                    .unwrap_or_else(|| "The final model call failed".to_string());
-                return Some(format!("Error: {error}"));
+                return Some(crate::types::failed_call_answer(
+                    assistant.error_message.as_deref(),
+                ));
             }
             FileEntry::Message { .. } => return None,
             FileEntry::Header { .. }

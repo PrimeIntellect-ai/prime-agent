@@ -16,9 +16,16 @@ impl Supervisor {
         let followed = bot_id.to_string();
         let on_end = move || this.follow_bot(&followed);
         let attached = match crate::bots::manager_for(agent_dir) {
-            Ok(manager) => {
-                crate::bots::attach::attach_bot(&manager, agent_dir, bot_id, on_end).await
-            }
+            Ok(manager) => match manager.get(bot_id) {
+                // A mirrored child row belongs to its parent bot's daemon,
+                // which owns its lifecycle: this daemon never resumes or
+                // links it.
+                Some(record) if !manager.manages(&record) => Err(anyhow::anyhow!(
+                    "the bot {} belongs to another bot; its parent bot pauses and resumes it",
+                    record.name
+                )),
+                _ => crate::bots::attach::attach_bot(&manager, agent_dir, bot_id, on_end).await,
+            },
             Err(error) => Err(error),
         };
         match attached {
