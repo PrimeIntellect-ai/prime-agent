@@ -98,6 +98,8 @@ struct Workflow {
 #[derive(Clone, Deserialize)]
 struct Job {
     #[serde(default)]
+    environment: Option<serde_yaml::Value>,
+    #[serde(default)]
     steps: Vec<Step>,
 }
 
@@ -1068,5 +1070,68 @@ fn the_channel_manifest_refuses_a_release_missing_the_windows_row() {
     assert!(
         output.contains("the release is missing artifact rows for ['win32-x64']"),
         "the refusal must name the missing win32-x64 row\n{output}"
+    );
+}
+
+/// Only the `promote` job (gated by its deployment environment) may reference
+/// `secrets.R2_*`, and `reuse-continuous` must verify that a beta tag commit
+/// has one parent on `main` and modifies only `Cargo.toml` and `Cargo.lock`
+/// at the workspace version rows before consuming artifacts.
+#[test]
+fn release_workflow_isolates_r2_secrets_and_verifies_beta_tag_tree() {
+    let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let workflow: Workflow = serde_yaml::from_str(&text).expect("release.yml parses as YAML");
+
+    for (job_name, job) in &workflow.jobs {
+        let uses_r2_secret = job.steps.iter().any(|step| {
+            let in_run = step
+                .run
+                .as_deref()
+                .is_some_and(|run| run.contains("secrets.R2_"));
+            let in_env = step.env.as_ref().is_some_and(|env| {
+                serde_yaml::to_string(env)
+                    .expect("serialize step env")
+                    .contains("secrets.R2_")
+            });
+            in_run || in_env
+        });
+        if job_name == "promote" {
+            assert!(
+                uses_r2_secret,
+                "promote must be the job that publishes with secrets.R2_*"
+            );
+            assert!(
+                job.environment.is_some(),
+                "promote must declare a GitHub deployment environment"
+            );
+        } else {
+            assert!(
+                !uses_r2_secret,
+                "job {job_name} must not reference secrets.R2_*"
+            );
+        }
+    }
+
+    let reuse = workflow
+        .jobs
+        .get("reuse-continuous")
+        .expect("release.yml carries the reuse-continuous job");
+    let resolve = reuse
+        .steps
+        .iter()
+        .find(|step| {
+            step.name.as_deref() == Some("Resolve the continuous run that built this beta's parent")
+        })
+        .expect("reuse-continuous resolves the beta parent")
+        .run
+        .as_deref()
+        .expect("resolve step carries a run script");
+    assert!(
+        resolve.contains("/git/trees/")
+            && resolve.contains("Cargo.toml")
+            && resolve.contains("Cargo.lock")
+            && resolve.contains("/compare/${parent}...main"),
+        "reuse-continuous must verify the tag tree diff against its main parent before consuming artifacts"
     );
 }

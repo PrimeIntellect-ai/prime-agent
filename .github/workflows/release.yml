@@ -641,7 +641,91 @@ jobs:
             tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
             obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
           fi
-          parent="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${obj_sha}" --jq '.parents[0].sha')"
+          # Verify the beta tag commit matches nightly.yml's exact shape:
+          # single parent on main, top-level tree identical to parent except
+          # Cargo.toml and Cargo.lock, and those two files equal parent's
+          # rewritten strictly at the workspace version rows. This prevents a
+          # tag-only commit from smuggling workflow, script, or source changes
+          # into the beta publish path (which also builds Windows from the tag).
+          commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${obj_sha}")"
+          parent_count="$(printf '%s' "${commit_json}" | jq -r '.parents | length')"
+          if [ "${parent_count}" != "1" ]; then
+            echo "::error::beta tag commit ${obj_sha} has ${parent_count} parents (expected 1)"
+            exit 1
+          fi
+          parent="$(printf '%s' "${commit_json}" | jq -r '.parents[0].sha')"
+          tag_tree_sha="$(printf '%s' "${commit_json}" | jq -r '.tree.sha')"
+          parent_tree_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${parent}" --jq '.tree.sha')"
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "${verify_dir}"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${tag_tree_sha}" > "${verify_dir}/tag-tree.json"
+          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${parent_tree_sha}" > "${verify_dir}/parent-tree.json"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/Cargo.toml?ref=${parent}" > "${verify_dir}/parent-Cargo.toml"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/Cargo.toml?ref=${obj_sha}" > "${verify_dir}/tag-Cargo.toml"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/Cargo.lock?ref=${parent}" > "${verify_dir}/parent-Cargo.lock"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/Cargo.lock?ref=${obj_sha}" > "${verify_dir}/tag-Cargo.lock"
+          python3 - "${verify_dir}" "${tag#v}" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          verify_dir, version = Path(sys.argv[1]), sys.argv[2]
+          tag_tree = json.loads((verify_dir / "tag-tree.json").read_text(encoding="utf-8"))
+          parent_tree = json.loads((verify_dir / "parent-tree.json").read_text(encoding="utf-8"))
+          if tag_tree.get("truncated") or parent_tree.get("truncated"):
+              sys.exit("::error::git tree listing truncated; refusing unverified beta tag")
+
+          tag_entries = {e["path"]: (e["mode"], e["type"], e["sha"]) for e in tag_tree["tree"]}
+          parent_entries = {e["path"]: (e["mode"], e["type"], e["sha"]) for e in parent_tree["tree"]}
+          allowed = {"Cargo.toml", "Cargo.lock"}
+          changed = sorted(
+              path for path in (set(tag_entries) | set(parent_entries))
+              if tag_entries.get(path) != parent_entries.get(path)
+          )
+          disallowed = [path for path in changed if path not in allowed]
+          if disallowed:
+              sys.exit(
+                  f"::error::beta tag commit modifies paths outside Cargo.toml/Cargo.lock: {', '.join(disallowed)}"
+              )
+          for path in sorted(allowed):
+              entry = tag_entries.get(path)
+              if entry is None or entry[:2] != ("100644", "blob"):
+                  sys.exit(f"::error::beta tag commit has unexpected entry for {path}: {entry!r}")
+
+          parent_toml = (verify_dir / "parent-Cargo.toml").read_text(encoding="utf-8")
+          tag_toml = (verify_dir / "tag-Cargo.toml").read_text(encoding="utf-8")
+          parent_lock = (verify_dir / "parent-Cargo.lock").read_text(encoding="utf-8")
+          tag_lock = (verify_dir / "tag-Cargo.lock").read_text(encoding="utf-8")
+
+          expected_toml = re.sub(
+              r'^version = "[^"]+"', f'version = "{version}"', parent_toml, count=1, flags=re.M
+          )
+          if expected_toml == parent_toml or tag_toml != expected_toml:
+              sys.exit("::error::beta tag Cargo.toml differs from parent beyond the workspace version row")
+
+          members_match = re.search(r"members = \[([\s\S]*?)\]", parent_toml)
+          if not members_match:
+              sys.exit("::error::could not parse workspace members from parent Cargo.toml")
+          names = {
+              m.replace("crates/", "").strip(' ",')
+              for m in re.findall(r'"([^"]+)"', members_match.group(1))
+          }
+          expected_lock_lines, current = [], None
+          for line in parent_lock.splitlines(keepends=True):
+              if line.startswith("name = "):
+                  current = line.split('"')[1]
+              elif line.startswith("version = ") and current in names:
+                  line = f'version = "{version}"' + line[line.rindex('"') + 1:]
+              expected_lock_lines.append(line)
+          expected_lock = "".join(expected_lock_lines)
+          if tag_lock != expected_lock:
+              sys.exit("::error::beta tag Cargo.lock differs from parent beyond workspace member versions")
+          PY
+          # Confirm the parent commit is reachable on main (not a dangling commit).
+          main_compare="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${parent}...main" --jq '.status')"
+          if [ "${main_compare}" != "identical" ] && [ "${main_compare}" != "ahead" ]; then
+            echo "::error::beta tag parent ${parent} is not on main (compare status: ${main_compare})"
+            exit 1
+          fi
           # The run whose artifacts this beta consumes - the same query
           # nightly.yml resolves the parent with. The cut is only created
           # after that run concluded green with its whole build matrix,
@@ -1006,15 +1090,15 @@ jobs:
       # everything either installer reads is R2-backed).
       #
       # THE SECURITY MODEL, in one block for every future reader:
-      #   - SEPARATION: the build jobs (build-gnu/build-darwin) produce and
-      #     attest the artifacts and never reference the R2 secrets; this
-      #     promote job is the only job that does. The R2 secrets are
-      #     repo-level (neither environment holds any), so the environment
-      #     is not a credential boundary. Stable tags run in the 'release'
-      #     environment, whose required-reviewer approval is a process gate:
-      #     a stable s3 cp runs only after a human approves. Beta tags run in
-      #     'release-beta' (no reviewers) and publish automatically once the
-      #     builds pass.
+      #   - SEPARATION: the build jobs (build-gnu/build-darwin/build-windows)
+      #     produce and attest the artifacts and never reference the R2
+      #     secrets; this promote job is the only job that does. Stable tags
+      #     run in the 'release' environment (required-reviewer approval gate);
+      #     beta tags run in 'release-beta' (automatic rolling publish). Keep
+      #     the R2 credentials scoped as environment secrets (never repo-level)
+      #     and restrict `v*` tag creation via a GitHub tag ruleset to the
+      #     release-bot App so arbitrary commits cannot trigger release.yml or
+      #     reach either publish environment.
       #   - CHECKSUM FIRST: sha256sum --check SHA256SUMS passes before any
       #     upload — a corrupt or mismatched artifact never reaches the
       #     bucket.
@@ -1024,8 +1108,8 @@ jobs:
       #     install.sh, install-beta.sh, install.ps1, install-beta.ps1) are
       #     no-cache — the user path is always fresh.
       #   - NO PATS, NO LEAKS: the GitHub side uses the workflow's own
-      #     identity (github.token); the R2 keys are repo-level secrets
-      #     read only by this job; nothing is echoed.
+      #     identity (github.token); the R2 keys are read only by this
+      #     promote job; nothing is echoed.
       #   - BETA SUPERSEDE: only the LATEST green commit gets a beta cut;
       #     a newer main push landing while this beta built means a newer
       #     cut is coming — this publish keeps its versioned artifacts but
