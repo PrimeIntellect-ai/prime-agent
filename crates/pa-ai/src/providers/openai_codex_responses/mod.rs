@@ -645,8 +645,41 @@ fn process_sse_chunk(
 /// GPT-6.2 Responses models place top-level `instructions` after `input`
 /// outside prompt-cache breakpoints, so reusable system guidance must be sent
 /// as an initial `developer` input item instead (discussion #4255).
+fn parse_gpt_version(model_id: &str) -> Option<(u32, u32)> {
+    let bare = model_id.rsplit_once('/').map_or(model_id, |(_, id)| id);
+    let lower = bare.to_ascii_lowercase();
+    let rest = lower.strip_prefix("gpt-")?;
+    let major_end = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if major_end == 0 {
+        return None;
+    }
+    let major: u32 = rest[..major_end].parse().ok()?;
+    let after_major = &rest[major_end..];
+    if let Some(after_dot) = after_major.strip_prefix('.') {
+        let minor_end = after_dot
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        if minor_end == 0 {
+            return None;
+        }
+        let minor: u32 = after_dot[..minor_end].parse().ok()?;
+        let trailing = &after_dot[minor_end..];
+        if !trailing.is_empty() && !trailing.starts_with(['-', '_', '.']) {
+            return None;
+        }
+        return Some((major, minor));
+    }
+    if !after_major.is_empty() && !after_major.starts_with(['-', '_']) {
+        return None;
+    }
+    Some((major, 0))
+}
+
 fn uses_developer_input_for_system_prompt(model: &Model) -> bool {
-    model.id.to_ascii_lowercase().starts_with("gpt-6.2")
+    parse_gpt_version(&model.id)
+        .is_some_and(|(major, minor)| major > 6 || (major == 6 && minor >= 2))
 }
 
 fn build_request_body(
@@ -1784,6 +1817,72 @@ mod tests {
             Some(&json!("Reusable session guidance."))
         );
         assert_eq!(older_body["input"][0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn uses_developer_input_matches_gpt_6_2_and_later_versions_numerically() {
+        let matches_id = |id: &str| {
+            let mut model = codex_wire_model();
+            model.id = id.into();
+            uses_developer_input_for_system_prompt(&model)
+        };
+        for expected_true in [
+            "gpt-6.2",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-6.10",
+            "gpt-6.20-mini",
+            "gpt-7",
+            "gpt-7.0",
+            "gpt-7.0-mini",
+            "openai-codex/gpt-6.3-astra",
+            "GPT-6.3-ASTRA",
+        ] {
+            assert!(
+                matches_id(expected_true),
+                "{expected_true} should use developer input for system prompt"
+            );
+        }
+        for expected_false in [
+            "gpt-6.1",
+            "gpt-6.1-mini",
+            "gpt-6.0",
+            "gpt-6",
+            "gpt-6-mini",
+            "gpt-5.4",
+            "gpt-4o",
+            "gpt-6o",
+            "gpt-6.",
+            "o3",
+            "o4-mini",
+        ] {
+            assert!(
+                !matches_id(expected_false),
+                "{expected_false} must not use developer input for system prompt"
+            );
+        }
+
+        let mut astra = codex_wire_model();
+        astra.id = "gpt-6.3-astra".into();
+        let context = Context {
+            system_prompt: Some("Reusable session guidance.".into()),
+            messages: vec![Message::User(crate::types::UserMessage {
+                content: UserMessageContent::Text("hello".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let body = build_request_body(&astra, &context, &OpenAICodexResponsesOptions::default());
+        assert!(body.get("instructions").is_none(), "got: {body}");
+        assert_eq!(
+            body["input"][0],
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "Reusable session guidance." }]
+            })
+        );
+        assert_eq!(body["input"][1]["role"], json!("user"));
     }
 
     #[test]
