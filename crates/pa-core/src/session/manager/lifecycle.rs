@@ -113,6 +113,7 @@ impl SessionManager {
         let mut manager = Self {
             session_id: String::new(),
             session_file: None,
+            ephemeral_board_path: None,
             session_dir,
             cwd,
             persist,
@@ -152,6 +153,18 @@ impl SessionManager {
     #[must_use]
     pub fn in_memory_in_session_dir(cwd: &Path, session_dir: &Path) -> Self {
         Self::new_with(cwd.to_path_buf(), session_dir.to_path_buf(), None, false)
+    }
+
+    /// Override the tree-scoped swarm board path (used by `--no-session` trees
+    /// so the root and its descendants share one ephemeral board file).
+    pub fn set_ephemeral_board_path(&mut self, path: PathBuf) {
+        self.ephemeral_board_path = Some(path);
+    }
+
+    /// The explicit tree-scoped ephemeral board path, when set.
+    #[must_use]
+    pub fn ephemeral_board_path(&self) -> Option<&Path> {
+        self.ephemeral_board_path.as_deref()
     }
 
     /// Open an existing session file (repair + migrate), or a fresh one.

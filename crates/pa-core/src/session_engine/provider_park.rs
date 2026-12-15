@@ -227,7 +227,6 @@ mod tests {
             payload: CustomEntry {
                 custom_type: custom_type.to_string(),
                 data,
-                rest: pa_types::JsonMap::new(),
             },
             base: EntryBase {
                 id: Some("e1".to_string()),

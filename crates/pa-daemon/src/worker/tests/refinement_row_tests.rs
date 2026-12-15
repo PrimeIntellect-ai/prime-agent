@@ -200,7 +200,7 @@ async fn wait_until_idle_holds_for_parked_refine_outcome_until_emitted() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(
-            "refine-child-1".to_string(),
+            "rlm-refine-1".to_string(),
             crate::refine_children::RefineChildFlight {
                 rlm_child_id: "rlm-refine-1".to_string(),
                 prepared,
@@ -227,7 +227,7 @@ async fn wait_until_idle_holds_for_parked_refine_outcome_until_emitted() {
         })
         .to_string(),
     );
-    assert!(engine.park_refine_child_outcome("refine-child-1", proposal));
+    assert!(engine.park_refine_child_outcome("rlm-refine-1", proposal));
     assert!(engine.refine_outcome_owed());
     worker.work_notify.notify_one();
 

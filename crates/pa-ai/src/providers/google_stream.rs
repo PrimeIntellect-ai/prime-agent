@@ -260,9 +260,12 @@ impl GoogleStreamState {
                     .unwrap_or(0)
             };
             let prompt_tokens = get("promptTokenCount");
+            let tool_use_tokens = get("toolUsePromptTokenCount");
             let cached_tokens = get("cachedContentTokenCount");
+            // Google lists tool-use tokens separately from promptTokenCount (inside
+            // totalTokenCount only); they are input tokens fed back as tool results (#4455).
             output.usage = Usage {
-                input: prompt_tokens.saturating_sub(cached_tokens),
+                input: prompt_tokens.saturating_sub(cached_tokens) + tool_use_tokens,
                 output: get("candidatesTokenCount") + get("thoughtsTokenCount"),
                 cache_read: cached_tokens,
                 cache_write: 0,
@@ -343,5 +346,71 @@ mod tests {
                 "{provider}"
             );
         }
+    }
+
+    /// Discussion #4455: Google lists tool-use tokens separately from `promptTokenCount` (inside
+    /// `totalTokenCount` only); they are input tokens fed back as tool results.
+    #[test]
+    fn tool_use_prompt_tokens_count_as_input() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-3-pro-preview", "name": "Gemini", "provider": "google",
+            "api": "google-generative-ai", "baseUrl": "https://unused.invalid",
+            "reasoning": true, "input": ["text"], "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 2, "output": 1, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut state = GoogleStreamState::new();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+
+        // A published Gemini usage sample: 149 = 70 prompt + 79 tool-use input tokens.
+        state
+            .handle_chunk(
+                &json!({
+                    "candidates": [],
+                    "usageMetadata": {
+                        "promptTokenCount": 70,
+                        "candidatesTokenCount": 53,
+                        "thoughtsTokenCount": 199,
+                        "toolUsePromptTokenCount": 79,
+                        "totalTokenCount": 401
+                    }
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                output.usage.input,
+                output.usage.output,
+                output.usage.total_tokens
+            ),
+            (149, 252, 401)
+        );
+        assert!((output.usage.cost.input.as_f64() - 0.000_298).abs() < 1e-12);
+
+        // Cache hits still leave ordinary input only, with tool-use tokens added on top.
+        state
+            .handle_chunk(
+                &json!({
+                    "candidates": [],
+                    "usageMetadata": {
+                        "promptTokenCount": 70,
+                        "candidatesTokenCount": 53,
+                        "thoughtsTokenCount": 199,
+                        "toolUsePromptTokenCount": 79,
+                        "cachedContentTokenCount": 30,
+                        "totalTokenCount": 401
+                    }
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+        assert_eq!(output.usage.input, 119);
+        assert_eq!(output.usage.cache_read, 30);
     }
 }

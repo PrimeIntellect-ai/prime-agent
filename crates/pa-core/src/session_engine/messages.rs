@@ -55,6 +55,9 @@ pub const BACKGROUND_CELL_PREVIEW_LABEL: &str = "Background cell finished";
 pub enum CompactionOutcomeReason {
     Threshold,
     Overflow,
+    /// The empty-reply recovery arm: a heavily loaded context that produced
+    /// an empty final reply compacts once before the turn retries.
+    EmptyReply,
     Requested,
 }
 
@@ -66,6 +69,7 @@ impl CompactionOutcomeReason {
         match self {
             Self::Threshold => "threshold",
             Self::Overflow => "overflow",
+            Self::EmptyReply => "empty_reply",
             Self::Requested => "requested",
         }
     }

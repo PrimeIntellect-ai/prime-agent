@@ -294,9 +294,13 @@ async fn run_stream(
                             if let Some(id) = message.get("id").and_then(|value| value.as_str()) {
                                 output.response_id = Some(id.to_string());
                             }
+                            // Anthropic reports the usage counters inside `message.usage`, never
+                            // flat on `message` (#4453); a flat read settled input at 0 until a
+                            // later delta repeated the field.
+                            let usage = message.get("usage");
                             let get = |field: &str| {
-                                message
-                                    .get(field)
+                                usage
+                                    .and_then(|value| value.get(field))
                                     .and_then(|value| value.as_u64())
                                     .unwrap_or(0)
                             };
@@ -307,8 +311,8 @@ async fn run_stream(
                             output.usage.total_tokens =
                                 crate::types::usage_total_tokens(&output.usage);
                             if cache_control.is_some() && uses_anthropic_cache_pricing {
-                                let creation = message
-                                    .get("cache_creation")
+                                let creation = usage
+                                    .and_then(|value| value.get("cache_creation"))
                                     .and_then(|value| value.as_object())
                                     .map(|map| AnthropicCacheCreationUsage {
                                         ephemeral_5m_input_tokens: map

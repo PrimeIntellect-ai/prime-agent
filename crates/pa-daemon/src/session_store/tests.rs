@@ -1091,3 +1091,232 @@ fn listing_and_frozen_usage_agree_on_duplicate_attribution_ids() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Regression test for T-0310 (discussion #4461): `--fork` (`fork_from`) must
+/// re-serialize every `FileEntry` variant without duplicate JSON keys so the
+/// daemon's strict `SessionFile::open` skips zero rows, preserves the full
+/// prior branch, and lets `/compact` summarize prior history cleanly.
+#[test]
+fn fork_from_reload_and_compact_preserves_full_prior_history_without_duplicate_keys() {
+    struct NoDup;
+    impl<'de> serde::de::DeserializeSeed<'de> for NoDup {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON without duplicate keys")
+                }
+                fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_none<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<(), A::Error> {
+                    while seq.next_element_seed(NoDup)?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<(), A::Error> {
+                    let mut seen = std::collections::HashSet::<String>::new();
+                    while let Some(k) = map.next_key::<String>()? {
+                        if !seen.insert(k.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key: {k}"
+                            )));
+                        }
+                        map.next_value_seed(NoDup)?;
+                    }
+                    Ok(())
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source_cwd = tmp.path().join("src-cwd");
+    let source_dir = tmp.path().join("src-sessions");
+    let target_cwd = tmp.path().join("fork-cwd");
+    let target_dir = tmp.path().join("fork-sessions");
+    fs::create_dir_all(&source_cwd).unwrap();
+    fs::create_dir_all(&target_cwd).unwrap();
+
+    let mut source = pa_core::session::manager::SessionManager::persisted(&source_cwd, &source_dir);
+    source.append_model_change("openai", "gpt-5").unwrap();
+    source.append_thinking_level_change("high").unwrap();
+    source
+        .append_message(pa_types::session::AgentMessage::User(
+            pa_types::ai::UserMessage {
+                content: pa_types::ai::UserContent::Text("first prior question".to_string()),
+                timestamp: 1,
+                rest: Map::default(),
+            },
+        ))
+        .unwrap();
+    source
+        .append_message(pa_types::session::AgentMessage::Assistant(
+            pa_types::ai::AssistantMessage {
+                content: vec![pa_types::ai::AssistantContentBlock::Text(
+                    pa_types::ai::TextContent {
+                        text: "first prior answer".to_string(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    },
+                )],
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
+                model: "gpt-5".to_string(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: pa_types::ai::Usage::default(),
+                stop_reason: pa_types::ai::StopReason::Stop,
+                stop_reason_raw: None,
+                error_message: None,
+                timestamp: 2,
+                rest: Map::default(),
+            },
+        ))
+        .unwrap();
+    source
+        .append_custom_entry("harness_note", Some(json!({ "keep": true })))
+        .unwrap();
+    source
+        .append_custom_message_entry(
+            "system_note",
+            pa_types::ai::UserContent::Text("mid-session note".to_string()),
+            true,
+            Some(json!({ "ok": 1 })),
+        )
+        .unwrap();
+    source.append_session_info("prior-work").unwrap();
+    source
+        .append_message(pa_types::session::AgentMessage::User(
+            pa_types::ai::UserMessage {
+                content: pa_types::ai::UserContent::Text("second prior question".to_string()),
+                timestamp: 3,
+                rest: Map::default(),
+            },
+        ))
+        .unwrap();
+    source
+        .append_message(pa_types::session::AgentMessage::Assistant(
+            pa_types::ai::AssistantMessage {
+                content: vec![pa_types::ai::AssistantContentBlock::Text(
+                    pa_types::ai::TextContent {
+                        text: "second prior answer".to_string(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    },
+                )],
+                api: "openai-completions".to_string(),
+                provider: "openai".to_string(),
+                model: "gpt-5".to_string(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: pa_types::ai::Usage::default(),
+                stop_reason: pa_types::ai::StopReason::Stop,
+                stop_reason_raw: None,
+                error_message: None,
+                timestamp: 4,
+                rest: Map::default(),
+            },
+        ))
+        .unwrap();
+    let source_file = source.get_session_file().unwrap().to_path_buf();
+
+    let forked = pa_core::session::manager::SessionManager::fork_from(
+        &source_file,
+        &target_cwd,
+        &target_dir,
+    )
+    .expect("fork_from succeeds");
+    let fork_file = forked.get_session_file().unwrap().to_path_buf();
+
+    let raw = fs::read_to_string(&fork_file).unwrap();
+    for (idx, line) in raw.lines().enumerate() {
+        let mut de = serde_json::Deserializer::from_str(line);
+        serde::de::DeserializeSeed::deserialize(NoDup, &mut de).unwrap_or_else(|err| {
+            panic!(
+                "forked line {} has duplicate JSON keys ({err}): {line}",
+                idx + 1
+            )
+        });
+    }
+
+    let mut daemon_store = SessionFile::open(&fork_file).expect("daemon opens forked session");
+    assert_eq!(
+        daemon_store.skipped_lines, 0,
+        "daemon must skip zero lines when loading a forked session"
+    );
+    let joined_before: String = daemon_store
+        .messages()
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined_before.contains("first prior question")
+            && joined_before.contains("first prior answer")
+            && joined_before.contains("second prior question")
+            && joined_before.contains("second prior answer"),
+        "full prior history must survive fork + daemon reload: {joined_before}"
+    );
+
+    let first_kept = daemon_store
+        .branch()
+        .iter()
+        .rev()
+        .find(|entry| entry.type_ == "message")
+        .expect("branch has message entries")
+        .id
+        .clone();
+    daemon_store
+        .persist_entry(
+            "compaction",
+            json!({
+                "summary": "summary of first and second prior turns",
+                "firstKeptEntryId": first_kept,
+                "tokensBefore": 4096,
+            }),
+        )
+        .expect("compaction appends to forked session");
+
+    let reloaded = SessionFile::open(&fork_file).expect("daemon reopens compacted fork");
+    assert_eq!(reloaded.skipped_lines, 0);
+    let after_compact: String = reloaded
+        .messages()
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        after_compact.contains("summary of first and second prior turns")
+            && after_compact.contains("second prior answer"),
+        "compacted fork keeps summary and kept tail: {after_compact}"
+    );
+}

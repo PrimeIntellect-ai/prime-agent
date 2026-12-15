@@ -150,6 +150,12 @@ pub struct SessionSummary {
     /// rolls into the parent). Absent on every ordinary session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_child: Option<bool>,
+    /// The session's EXPLICIT delegation effort (`subagentEffort`): the
+    /// saved-session wake replays it into the revived create config, so a
+    /// passivated child keeps its prompt layer. Absent when the session
+    /// never pinned one (the settings default resolves at wake).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished_action_count: Option<u32>,
     /// Whether this session has already drawn the Anthropic subscription
@@ -160,6 +166,25 @@ pub struct SessionSummary {
     /// session is still initializing (older workers never emit it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_warning_shown: Option<bool>,
+    /// The last turn error, capped (operator directive 2026-12-06):
+    /// set when a turn settles with `StopReason::Error` — retry
+    /// exhaustion or a fatal turn/engine error — and cleared by the
+    /// next turn that finishes with a clean non-error assistant reply,
+    /// so an inspecting sibling sees why an errored session dropped to
+    /// idle. Omitted when no error is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Epoch ms when [`SessionSummary::last_error`] was recorded;
+    /// cleared with it. Omitted when no error is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<i64>,
+    /// The session's latest known context token count (the latest
+    /// assistant usage fold); omitted when no usage has been seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// The active model's context window, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 /// The session action snapshot (TS `SessionActionSnapshot`).

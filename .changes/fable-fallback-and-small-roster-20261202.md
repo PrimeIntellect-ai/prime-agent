@@ -1,1 +1,0 @@
-- Prevented implicit model fallback from silently selecting `claude-fable-*` when it sorts first (explicit user selections remain unchanged), and accepted structurally valid smaller Prime Inference rosters carrying at least one public served model without requiring half the compiled table size.

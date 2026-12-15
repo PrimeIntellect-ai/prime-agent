@@ -190,33 +190,47 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
             )
             .await
             .map_err(failed)?;
+            let last_user_refine_error = status
+                .get("lastUserRefineError")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let status: pa_core::autonomous::AgentAutonomousStatus =
                 serde_json::from_value(status).map_err(|error| error.to_string())?;
             let mut exit_code = 0;
             if !json_mode {
-                let state = client
-                    .request_ok(DaemonCommand::GetConnectionState {
+                let state = relay_events_until(
+                    client.request_ok(DaemonCommand::GetConnectionState {
                         id: None,
                         active_session_id: active_session_id.clone(),
                         rest: Map::default(),
-                    })
-                    .await
-                    .map_err(failed)?;
+                    }),
+                    &mut events,
+                    json_mode,
+                    &active_session_id,
+                    &mut refine_failed,
+                )
+                .await
+                .map_err(failed)?;
                 crate::print_runtime::emit_goal_cap_result(
                     &goal_of(&state),
                     goal_updated_at_start,
                     &mut exit_code,
                 );
-                let messages = client
-                    .request_ok(DaemonCommand::GetMessages {
+                let messages = relay_events_until(
+                    client.request_ok(DaemonCommand::GetMessages {
                         id: None,
                         active_session_id: active_session_id.clone(),
                         page: None,
                         capabilities: None,
                         rest: Map::default(),
-                    })
-                    .await
-                    .map_err(failed)?;
+                    }),
+                    &mut events,
+                    json_mode,
+                    &active_session_id,
+                    &mut refine_failed,
+                )
+                .await
+                .map_err(failed)?;
                 let messages: Vec<pa_types::session::AgentMessage> = messages
                     .get("messages")
                     .and_then(Value::as_array)
@@ -232,6 +246,24 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
             ) {
                 eprintln!("{stderr}");
                 exit_code = 1;
+            }
+            drain_queued_events(&mut events, json_mode, &active_session_id, &mut refine_failed);
+            if let Some(error) =
+                unreported_user_refine_error(refine_failed, last_user_refine_error.as_deref())
+            {
+                if json_mode {
+                    println!(
+                        "{}",
+                        json!({
+                            "type": "refine_failed",
+                            "error": error,
+                            "source": pa_core::session_engine::refine::RefinementSource::User.as_str(),
+                        })
+                    );
+                } else {
+                    crate::print_runtime::emit_refinement_failure(error);
+                }
+                refine_failed = true;
             }
             if refine_failed {
                 exit_code = 1;
@@ -357,6 +389,58 @@ pub(crate) fn live_session_refusal(
 /// events before its response, and the RLM quiescence barrier holds for
 /// the refinement child, so every event the request produced is relayed
 /// when it returns.
+fn unreported_user_refine_error(
+    already_reported: bool,
+    last_user_refine_error: Option<&str>,
+) -> Option<&str> {
+    (!already_reported)
+        .then_some(last_user_refine_error)
+        .flatten()
+        .filter(|error| !error.is_empty())
+}
+
+fn handle_daemon_event(
+    event: DaemonClientEvent,
+    json_mode: bool,
+    active_session_id: &str,
+    refine_failed: &mut bool,
+) {
+    let DaemonClientEvent::SessionEvent {
+        active_session_id: from,
+        event,
+        ..
+    } = event
+    else {
+        return;
+    };
+    if from != active_session_id {
+        return;
+    }
+    if json_mode {
+        println!("{event}");
+    }
+    if event["type"] == "refine_failed" {
+        if !json_mode {
+            crate::print_runtime::emit_refinement_failure(
+                event["error"].as_str().unwrap_or_default(),
+            );
+        }
+        *refine_failed |=
+            event["source"] == pa_core::session_engine::refine::RefinementSource::User.as_str();
+    }
+}
+
+fn drain_queued_events(
+    events: &mut UnboundedReceiver<DaemonClientEvent>,
+    json_mode: bool,
+    active_session_id: &str,
+    refine_failed: &mut bool,
+) {
+    while let Ok(event) = events.try_recv() {
+        handle_daemon_event(event, json_mode, active_session_id, refine_failed);
+    }
+}
+
 async fn relay_events_until<T>(
     request: impl std::future::Future<Output = T>,
     events: &mut UnboundedReceiver<DaemonClientEvent>,
@@ -369,26 +453,31 @@ async fn relay_events_until<T>(
         tokio::select! {
             biased;
             Some(event) = events.recv() => {
-                let DaemonClientEvent::SessionEvent { active_session_id: from, event, .. } = event else {
-                    continue;
-                };
-                if from != active_session_id {
-                    continue;
-                }
-                if json_mode {
-                    println!("{event}");
-                }
-                if event["type"] == "refine_failed" {
-                    if !json_mode {
-                        crate::print_runtime::emit_refinement_failure(
-                            event["error"].as_str().unwrap_or_default(),
-                        );
-                    }
-                    *refine_failed |=
-                        event["source"] == pa_core::session_engine::refine::RefinementSource::User.as_str();
-                }
+                handle_daemon_event(event, json_mode, active_session_id, refine_failed);
             }
-            result = &mut request => return result,
+            result = &mut request => {
+                drain_queued_events(events, json_mode, active_session_id, refine_failed);
+                return result;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unreported_user_refine_error;
+
+    #[test]
+    fn unreported_user_refine_error_reconciles_raced_event_without_duplicating() {
+        assert_eq!(
+            unreported_user_refine_error(false, Some("Refinement ref_missing not found")),
+            Some("Refinement ref_missing not found")
+        );
+        assert_eq!(
+            unreported_user_refine_error(true, Some("Refinement ref_missing not found")),
+            None
+        );
+        assert_eq!(unreported_user_refine_error(false, Some("")), None);
+        assert_eq!(unreported_user_refine_error(false, None), None);
     }
 }

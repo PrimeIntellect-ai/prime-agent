@@ -34,6 +34,7 @@ Development rules for Prime Agent (Rust) on PrimeIntellect-ai/prime-agent, branc
 - If a change starts forcing edits across many crate internals, stop and fix the boundary instead.
 - Do not commit scripts or tools that no workflow, Makefile target, or other code runs (one-off review, parity, or reproduction scripts). Put their results in the PR body as a one-off run with its command and result, not as coverage.
 - Do not commit evidence logs, reports, generated outputs, or local venvs and caches that no code or test reads.
+- Do not edit the root `README.md` unless the user explicitly asks for it.
 
 ## Tests
 

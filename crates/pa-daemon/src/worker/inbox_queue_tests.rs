@@ -153,6 +153,7 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
             1,
             true,
             false,
+            false,
             admitted_at,
         ),
         "the arrival twin is exactly the builder's row"
@@ -355,6 +356,7 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
             pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
             1,
             true,
+            false,
             false,
             admitted_at,
         ),
@@ -581,6 +583,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
                 pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
                 1,
                 true,
+                false,
                 false,
                 SENTINEL_TIMESTAMP,
             ),
@@ -967,6 +970,7 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
                     class,
                     1,
                     true,
+                    false,
                     false,
                     SENTINEL_TIMESTAMP,
                 ),
@@ -2807,6 +2811,7 @@ async fn the_wake_row_refresh_follows_the_live_store() {
             arrivals.lock().unwrap().len(),
             true,
             false,
+            false,
             admitted_at,
         ),
         "the twin re-rendered its content and kept its admission identity"
@@ -3120,6 +3125,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1,
         true,
         false,
+        false,
         1_730_000_000_000,
     );
     assert!(row_wakes_a_cell(&item(Some(bash_arrival))));
@@ -3128,6 +3134,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        false,
         false,
         false,
         1_730_000_000_000,
@@ -3154,6 +3161,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         true,
+        false,
         false,
         1_730_000_000_000,
     );
@@ -3346,4 +3354,180 @@ async fn burst_pull_routing_survives_success_hold_after_burst_window_expires() {
         2,
         "both burst bash completions remain unread in inbox"
     );
+}
+
+/// A 100-worker fan-in spills into the pull-mode inbox once the inline
+/// pending limit fills, and filling the pull inbox up to `MAX_INBOX_ITEMS`
+/// rejects further overflow deliveries cleanly.
+#[tokio::test]
+async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
+    let (worker, inbox, dir) =
+        faux_worker_with_inbox_settings(Some(json!({ "agentInbox": { "enabled": false } })));
+    worker.dispatch("clear_queue", &json!({})).await;
+    for index in 0..DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION {
+        worker.core.lock().unwrap().steering.push_back(QueuedItem {
+            priority: QueuePriority::Background,
+            preview: None,
+            message: format!("queued row {index}"),
+            custom_message: None,
+            agent_message: None,
+            queue_key: None,
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: true,
+            policy: TurnPolicy::Queued,
+            forced_batch: false,
+        });
+    }
+    let before = inbox.count().0;
+    for index in 0..100 {
+        let response = worker
+            .dispatch(
+                "worker_deliver_message",
+                &json!({
+                    "targetActiveSessionId": "target-session",
+                    "message": format!("reply {index} from worker-{index}"),
+                    "sender": {
+                        "activeSessionId": format!("worker-{index}"),
+                        "sessionName": format!("worker-{index}"),
+                        "runtimeKind": "subagent",
+                        "parentActiveSessionId": "target-session",
+                    },
+                }),
+            )
+            .await;
+        assert!(response.success, "reply {index} was rejected: {response:?}");
+    }
+    let after = inbox.count().0;
+    assert_eq!(
+        after - before,
+        100,
+        "every reply landed in the pull inbox: {before} -> {after}"
+    );
+    let inline = worker
+        .core
+        .lock()
+        .unwrap()
+        .steering
+        .iter()
+        .filter(|item| item.queue_key.is_none())
+        .count();
+    assert_eq!(
+        inline, DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
+        "the spill added no inline rows"
+    );
+    let drained = inbox.drain_matching(&pa_core::session_engine::inbox::InboxReadFilter {
+        class: Some(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE.to_string()),
+        ..Default::default()
+    });
+    assert_eq!(drained.len(), 100);
+
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        let reply = worker.handle_worker_deliver_message(&json!({
+            "message": format!("quota-fill-{index}"),
+            "sender": { "sessionName": "flood-bot" },
+        }));
+        assert!(reply.success, "within inbox quota at {index}: {reply:?}");
+    }
+    let rejected = worker.handle_worker_deliver_message(&json!({
+        "message": "quota-overflow",
+        "sender": { "sessionName": "flood-bot" },
+    }));
+    assert!(
+        !rejected.success,
+        "delivery past MAX_INBOX_ITEMS must reject cleanly: {rejected:?}"
+    );
+    assert!(
+        rejected
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Session inbox is full")),
+        "unexpected rejection error: {rejected:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn retired_inbox_delivery_fails_without_falling_back_to_direct_lane() {
+    let (worker, inbox, dir) = faux_worker_with_inbox();
+    worker.dispatch("clear_queue", &json!({})).await;
+    let engine = std::sync::Arc::clone(worker.agent_engine.as_ref().expect("faux engine"));
+    // Simulate session replacement retiring the captured inbox before admission.
+    engine.clear_inbox();
+    let sender = json!({ "activeSessionId": "peer-1", "sessionName": "peer-1" });
+    let response = worker.deliver_agent_message_via_inbox(
+        &engine,
+        &inbox,
+        super::input::InboxAgentDelivery {
+            message: "lost-race",
+            sender_name: "peer-1".to_string(),
+            sender: &sender,
+            prompt: "lost-race",
+            from_relationship: None,
+            lane: Lane::Steering,
+        },
+    );
+    assert!(
+        !response.success,
+        "retired inbox must refuse delivery instead of falling back: {response:?}"
+    );
+    assert_eq!(response.error.as_deref(), Some("Target session is closed"));
+    let core = worker.core.lock().unwrap();
+    assert!(
+        core.steering.is_empty(),
+        "must not enqueue direct steering row"
+    );
+    assert!(
+        core.follow_up.is_empty(),
+        "must not enqueue direct follow-up row"
+    );
+    drop(core);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orphaned_worker_with_full_inbox_does_not_queue_runnable_turn() {
+    let (worker, inbox, dir) = faux_worker_with_inbox();
+    worker.dispatch("clear_queue", &json!({})).await;
+    for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
+        inbox
+            .try_push(
+                pa_core::session_engine::inbox::InboxNotice {
+                    class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                    sender: Some("peer".to_string()),
+                    text: format!("fill-{index}"),
+                    meta: json!({}),
+                },
+                index as u64,
+            )
+            .expect("fill within quota");
+    }
+    worker.core.lock().unwrap().supervisor_lost = true;
+    let sink = worker
+        .agent_engine
+        .as_ref()
+        .expect("faux engine")
+        .kernel_notice_sink
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("kernel notice sink");
+    sink(pa_core::session_engine::bash_notices::KernelNotice::bash_completion(4242, "echo hi", 0));
+    let core = worker.core.lock().unwrap();
+    assert!(
+        core.steering.is_empty(),
+        "orphaned worker must not queue a runnable steering turn when inbox quota rejects"
+    );
+    assert!(
+        core.follow_up.is_empty(),
+        "orphaned worker must not queue a follow-up turn when inbox quota rejects"
+    );
+    drop(core);
+    assert_eq!(
+        inbox.count().0,
+        pa_core::session_engine::inbox::MAX_INBOX_ITEMS + 1,
+        "orphaned worker must durably preserve its local kernel notice even past external quota"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

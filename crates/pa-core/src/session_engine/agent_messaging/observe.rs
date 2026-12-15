@@ -88,6 +88,16 @@ pub struct AgentObserveSummary {
     pub first_message: Option<String>,
     /// The session's file: a transcript read of a member no worker holds opens it.
     pub session_file: Option<String>,
+    /// The last turn error (capped), when a turn settled with an error no
+    /// later clean turn cleared (operator directive 2026-12-06: a sibling
+    /// inspecting an errored session sees why it dropped to idle).
+    pub last_error: Option<String>,
+    /// Epoch ms when `last_error` was recorded.
+    pub last_error_at: Option<i64>,
+    /// The session's latest known context token count.
+    pub context_tokens: Option<u64>,
+    /// The active model's context window, when known.
+    pub context_window: Option<u64>,
 }
 
 impl AgentObserveSummary {
@@ -128,6 +138,18 @@ impl AgentObserveSummary {
         }
         if let Some(first_message) = &self.first_message {
             row["firstMessage"] = json!(first_message);
+        }
+        if let Some(last_error) = &self.last_error {
+            row["lastError"] = json!(last_error);
+        }
+        if let Some(last_error_at) = self.last_error_at {
+            row["lastErrorAt"] = json!(last_error_at);
+        }
+        if let Some(context_tokens) = self.context_tokens {
+            row["contextTokens"] = json!(context_tokens);
+        }
+        if let Some(context_window) = self.context_window {
+            row["contextWindow"] = json!(context_window);
         }
         row
     }

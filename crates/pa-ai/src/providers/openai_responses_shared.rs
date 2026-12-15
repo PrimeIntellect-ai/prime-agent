@@ -16,12 +16,61 @@ pub use crate::providers::openai_responses_stream::{
     apply_service_tier_pricing, ResponsesStreamHooks, ResponsesStreamProcessor,
 };
 
-pub(crate) fn encode_text_signature_v1(id: &str, phase: Option<TextSignaturePhase>) -> String {
+pub(crate) fn join_responses_message_parts(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .map(|part| match part.get("type").and_then(Value::as_str) {
+            Some("output_text") => part.get("text").and_then(Value::as_str).unwrap_or(""),
+            Some("refusal") => part.get("refusal").and_then(Value::as_str).unwrap_or(""),
+            _ => part
+                .get("text")
+                .or_else(|| part.get("refusal"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        })
+        .collect()
+}
+
+fn is_default_single_plain_output_text(parts: &[Value]) -> bool {
+    let [part] = parts else {
+        return false;
+    };
+    let Some(obj) = part.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("output_text") {
+        return false;
+    }
+    let annotations_empty = match obj.get("annotations") {
+        None => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(_) => false,
+    };
+    annotations_empty
+        && obj
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "text" | "annotations"))
+}
+
+pub(crate) fn encode_text_signature_v1(
+    id: &str,
+    phase: Option<TextSignaturePhase>,
+    status: Option<&str>,
+    content: Option<&[Value]>,
+) -> String {
     let mut payload = Map::new();
     payload.insert("v".into(), json!(1));
     payload.insert("id".into(), json!(id));
     if let Some(phase) = phase {
         payload.insert("phase".into(), json!(phase));
+    }
+    if let Some(status) = status.filter(|status| !status.is_empty() && *status != "completed") {
+        payload.insert("status".into(), json!(status));
+    }
+    if let Some(parts) =
+        content.filter(|parts| !parts.is_empty() && !is_default_single_plain_output_text(parts))
+    {
+        payload.insert("content".into(), Value::Array(parts.to_vec()));
     }
     Value::Object(payload).to_string()
 }
@@ -30,6 +79,8 @@ pub(crate) fn encode_text_signature_v1(id: &str, phase: Option<TextSignaturePhas
 pub struct ParsedTextSignature {
     pub id: String,
     pub phase: Option<TextSignaturePhase>,
+    pub status: Option<String>,
+    pub content: Option<Vec<Value>>,
 }
 
 fn parse_text_signature(signature: Option<&str>) -> Option<ParsedTextSignature> {
@@ -43,19 +94,59 @@ fn parse_text_signature(signature: Option<&str>) -> Option<ParsedTextSignature> 
                         Some("final_answer") => Some(TextSignaturePhase::FinalAnswer),
                         _ => None,
                     };
+                    let status = parsed
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .filter(|status| !status.is_empty())
+                        .map(str::to_string);
+                    let content = parsed
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .filter(|parts| !parts.is_empty() && parts.iter().all(Value::is_object))
+                        .cloned();
                     return Some(ParsedTextSignature {
                         id: id.to_string(),
                         phase,
+                        status,
+                        content,
                     });
                 }
             }
         }
-        // Fall through to legacy plain-string handling.
     }
     Some(ParsedTextSignature {
         id: signature.to_string(),
         phase: None,
+        status: None,
+        content: None,
     })
+}
+
+fn sanitize_replay_content_parts(parts: &[Value]) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| {
+            let mut cloned = part.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                if let Some(text) = obj.get("text").and_then(Value::as_str).map(str::to_string) {
+                    obj.insert("text".into(), json!(sanitize_surrogates(&text)));
+                }
+                if let Some(refusal) = obj
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    obj.insert("refusal".into(), json!(sanitize_surrogates(&refusal)));
+                }
+                if obj.get("type").and_then(Value::as_str) == Some("output_text")
+                    && !obj.contains_key("annotations")
+                {
+                    obj.insert("annotations".into(), json!([]));
+                }
+            }
+            cloned
+        })
+        .collect()
 }
 
 /// Providers whose tool-call IDs may carry the `call_id|item_id` Responses encoding natively.
@@ -202,9 +293,9 @@ pub fn convert_responses_messages(
             },
             Message::Assistant(assistant) => {
                 let mut output: Vec<Value> = Vec::new();
-                let is_different_model = assistant.model != model.id
-                    && assistant.provider == model.provider
-                    && assistant.api == model.api;
+                let is_same_route =
+                    assistant.provider == model.provider && assistant.api == model.api;
+                let is_different_model = is_same_route && assistant.model != model.id;
 
                 for block in &assistant.content {
                     match block {
@@ -241,18 +332,35 @@ pub fn convert_responses_messages(
                                     }
                                 }
                             };
-                            let mut entry = Map::new();
-                            entry.insert("type".into(), json!("message"));
-                            entry.insert("role".into(), json!("assistant"));
-                            entry.insert(
-                                "content".into(),
-                                json!([{
+                            let has_stale_content = parsed_signature
+                                .as_ref()
+                                .and_then(|signature| signature.content.as_deref())
+                                .is_some_and(|parts| {
+                                    parts.is_empty()
+                                        || join_responses_message_parts(parts) != text.text
+                                });
+                            let preserved_content = parsed_signature
+                                .as_ref()
+                                .filter(|_| is_same_route && !has_stale_content)
+                                .and_then(|signature| signature.content.as_deref());
+                            let message_parts = match preserved_content {
+                                Some(parts) => Value::Array(sanitize_replay_content_parts(parts)),
+                                None => json!([{
                                     "type": "output_text",
                                     "text": sanitize_surrogates(&text.text),
                                     "annotations": [],
                                 }]),
-                            );
-                            entry.insert("status".into(), json!("completed"));
+                            };
+                            let status = parsed_signature
+                                .as_ref()
+                                .filter(|_| is_same_route && !has_stale_content)
+                                .and_then(|signature| signature.status.as_deref())
+                                .unwrap_or("completed");
+                            let mut entry = Map::new();
+                            entry.insert("type".into(), json!("message"));
+                            entry.insert("role".into(), json!("assistant"));
+                            entry.insert("content".into(), message_parts);
+                            entry.insert("status".into(), json!(status));
                             entry.insert("id".into(), json!(msg_id));
                             if let Some(signature) = &parsed_signature {
                                 if let Some(phase) = signature.phase {
@@ -631,5 +739,300 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    fn test_model(api: &str, provider: &str, id: &str) -> Model {
+        let mut model = codex_model();
+        model.api = api.into();
+        model.provider = provider.into();
+        model.id = id.into();
+        model.name = id.into();
+        model
+    }
+
+    fn stream_responses_events(model: &Model, events: &[Value]) -> AssistantMessage {
+        let (writer, _reader) = crate::event_stream::create_assistant_message_event_stream();
+        let mut output = AssistantMessage {
+            content: Vec::new(),
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        };
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            for event in events {
+                processor.handle_event(event).expect("handle SSE event");
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn round_trip_preserves_multi_part_output_text_and_url_citation_annotations() {
+        let model = test_model("openai-responses", "openai", "gpt-5.5");
+        let original_parts = json!([
+            {
+                "type": "output_text",
+                "text": "One",
+                "annotations": [{
+                    "type": "url_citation",
+                    "start_index": 0,
+                    "end_index": 3,
+                    "url": "https://example.invalid/",
+                    "title": "Test",
+                }],
+            },
+            {
+                "type": "output_text",
+                "text": "Two",
+                "annotations": [],
+            },
+        ]);
+        let assistant = stream_responses_events(
+            &model,
+            &[
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": { "type": "message", "id": "msg_multi_1", "role": "assistant", "status": "in_progress", "content": [] },
+                }),
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "part": { "type": "output_text", "text": "", "annotations": [] },
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "delta": "One",
+                }),
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "part": { "type": "output_text", "text": "", "annotations": [] },
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "delta": "Two",
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "message",
+                        "id": "msg_multi_1",
+                        "role": "assistant",
+                        "status": "completed",
+                        "phase": "final_answer",
+                        "content": original_parts,
+                    },
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_1", "status": "completed" },
+                }),
+            ],
+        );
+
+        // Display text stays joined for TUI/text consumers.
+        let AssistantContent::Text(block) = &assistant.content[0] else {
+            panic!("expected text block");
+        };
+        assert_eq!(block.text, "OneTwo");
+
+        // Replaying on the same Responses route preserves both parts, annotations, id, and phase.
+        let replayed = convert(&model, vec![Message::Assistant(assistant)]);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["id"], json!("msg_multi_1"));
+        assert_eq!(replayed[0]["phase"], json!("final_answer"));
+        assert_eq!(replayed[0]["status"], json!("completed"));
+        assert_eq!(replayed[0]["content"], original_parts);
+    }
+
+    #[test]
+    fn round_trip_preserves_refusal_part_type_without_converting_to_output_text() {
+        let model = test_model("openai-codex-responses", "openai-codex", "gpt-6.3-astra");
+        let refusal_parts = json!([
+            {
+                "type": "refusal",
+                "refusal": "Synthetic refusal",
+            }
+        ]);
+        let assistant = stream_responses_events(
+            &model,
+            &[
+                json!({
+                    "type": "response.output_item.added",
+                    "output_index": 0,
+                    "item": { "type": "message", "id": "msg_refusal_1", "role": "assistant", "status": "in_progress", "content": [] },
+                }),
+                json!({
+                    "type": "response.content_part.added",
+                    "output_index": 0,
+                    "part": { "type": "refusal", "refusal": "" },
+                }),
+                json!({
+                    "type": "response.refusal.delta",
+                    "output_index": 0,
+                    "delta": "Synthetic refusal",
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "message",
+                        "id": "msg_refusal_1",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": refusal_parts,
+                    },
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_refusal", "status": "completed" },
+                }),
+            ],
+        );
+
+        let AssistantContent::Text(block) = &assistant.content[0] else {
+            panic!("expected text block");
+        };
+        assert_eq!(block.text, "Synthetic refusal");
+
+        let replayed = convert(&model, vec![Message::Assistant(assistant)]);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["id"], json!("msg_refusal_1"));
+        assert_eq!(replayed[0]["content"], refusal_parts);
+    }
+
+    #[test]
+    fn legacy_plain_text_signature_and_single_plain_output_text_stay_backwards_compatible() {
+        let model = codex_model();
+        let legacy = assistant(
+            vec![text_block("legacy reply", Some("msg_legacy_42"))],
+            &model.id,
+        );
+        let replayed = convert(&model, vec![legacy]);
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["id"], json!("msg_legacy_42"));
+        assert_eq!(replayed[0]["status"], json!("completed"));
+        assert_eq!(
+            replayed[0]["content"],
+            json!([{ "type": "output_text", "text": "legacy reply", "annotations": [] }])
+        );
+
+        // Single plain output_text stays compact (no redundant content payload in text_signature).
+        let sig = encode_text_signature_v1(
+            "msg_plain",
+            Some(TextSignaturePhase::Commentary),
+            Some("completed"),
+            Some(&[json!({ "type": "output_text", "text": "plain", "annotations": [] })]),
+        );
+        let parsed: Value = serde_json::from_str(&sig).expect("json sig");
+        assert!(parsed.get("content").is_none());
+        assert!(parsed.get("status").is_none());
+    }
+
+    #[test]
+    fn preserved_parts_and_status_follow_same_route_and_drop_on_stale_content() {
+        let origin_model = test_model("openai-responses", "openai", "gpt-5.5");
+        let same_route_other_model = test_model("openai-responses", "openai", "gpt-5.6");
+        let other_route_model = test_model("openai-codex-responses", "openai-codex", "gpt-5.5");
+        let original_parts = vec![
+            json!({
+                "type": "output_text",
+                "text": "One",
+                "annotations": [{
+                    "type": "url_citation",
+                    "start_index": 0,
+                    "end_index": 3,
+                    "url": "https://example.invalid/",
+                    "title": "Test",
+                }],
+            }),
+            json!({
+                "type": "output_text",
+                "text": "Two",
+                "annotations": [],
+            }),
+        ];
+        let sig = encode_text_signature_v1(
+            "msg_route_1",
+            Some(TextSignaturePhase::FinalAnswer),
+            Some("incomplete"),
+            Some(&original_parts),
+        );
+        let msg = Message::Assistant(AssistantMessage {
+            content: vec![text_block("OneTwo", Some(&sig))],
+            api: origin_model.api.clone(),
+            provider: origin_model.provider.clone(),
+            model: origin_model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Length,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        });
+
+        // Same provider + API with a different model id still replays preserved parts and status.
+        let same_route_replayed = convert(&same_route_other_model, vec![msg.clone()]);
+        assert_eq!(same_route_replayed.len(), 1);
+        assert_eq!(
+            same_route_replayed[0]["content"],
+            Value::Array(original_parts)
+        );
+        assert_eq!(same_route_replayed[0]["status"], json!("incomplete"));
+
+        // Different provider or API drops preserved parts and status.
+        let cross_route_replayed = convert(&other_route_model, vec![msg]);
+        assert_eq!(cross_route_replayed.len(), 1);
+        assert_eq!(
+            cross_route_replayed[0]["content"],
+            json!([{ "type": "output_text", "text": "OneTwo", "annotations": [] }])
+        );
+        assert_eq!(cross_route_replayed[0]["status"], json!("completed"));
+
+        // Rewritten block.text invalidates both preserved parts and non-completed status.
+        let mutated = Message::Assistant(AssistantMessage {
+            content: vec![text_block("Edited text", Some(&sig))],
+            api: origin_model.api.clone(),
+            provider: origin_model.provider.clone(),
+            model: origin_model.id.clone(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Length,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: Map::default(),
+        });
+        let mutated_replayed = convert(&origin_model, vec![mutated]);
+        assert_eq!(mutated_replayed.len(), 1);
+        assert_eq!(
+            mutated_replayed[0]["content"],
+            json!([{ "type": "output_text", "text": "Edited text", "annotations": [] }])
+        );
+        assert_eq!(mutated_replayed[0]["status"], json!("completed"));
     }
 }

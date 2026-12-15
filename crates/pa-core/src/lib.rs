@@ -37,9 +37,9 @@ pub use tools::render_utils::{get_image_dimensions_prefix, IMAGE_DIMENSIONS_PREF
 
 // ipython tool: definition + kernel lifecycle seam (RLM bootstrap included).
 pub use tools::ipython::{
-    create_ipython_tool_definition, sent_agent_message_json, ExecuteResult, ExecuteStatus,
-    IpythonKernelProvisioner, IpythonToolOptions, KernelAttachment, KernelErrorInfo,
-    KernelExecutor, LateSentAgentMessageHandler,
+    create_ipython_tool_definition, ipython_tool_description, sent_agent_message_json,
+    ExecuteResult, ExecuteStatus, IpythonKernelProvisioner, IpythonToolOptions, KernelAttachment,
+    KernelErrorInfo, KernelExecutor, LateSentAgentMessageHandler,
 };
 // RLM kernel subsystem: persistent IPython kernel lifecycle.
 pub mod agent_traces;

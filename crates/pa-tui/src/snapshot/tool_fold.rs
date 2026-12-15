@@ -131,22 +131,27 @@ pub struct AssistantErrorRow {
 }
 
 /// The failed-attempt error row a retry supersedes (SANCTIONED
-/// DIVERGENCE, operator ruling 2026-09-23): an error-only assistant
-/// entry, no blocks, no tool calls, not an abort.
+/// DIVERGENCE, operator ruling 2026-09-23): a provider-error-only assistant
+/// entry (`Error: ...`), no blocks, no tool calls, not an abort and not an
+/// output-budget `stopReason: "length"` truncation diagnostic.
 #[must_use]
 pub fn is_superseded_attempt_row(entry: &ChatEntry) -> bool {
     matches!(
         entry,
         ChatEntry::Assistant(assistant)
-            if assistant.error.is_some()
+            if assistant
+                .error
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Error: "))
                 && !assistant.aborted
                 && assistant.blocks.is_empty()
                 && !assistant.has_tool_calls
     )
 }
 
-/// Decode a failed assistant message's error row (TS `createErrorComponent`
-/// inputs); `None` for settled messages.
+/// Decode a failed or output-budget-truncated empty assistant message's
+/// diagnostic row (TS `createErrorComponent` inputs); `None` for settled
+/// messages that produced visible text or tool calls.
 pub fn assistant_error_row(
     message: &Value,
     tool_calls: &[(String, String, Value)],
@@ -173,6 +178,37 @@ pub fn assistant_error_row(
             ),
             aborted: false,
         }),
+        Some("length") if tool_calls.is_empty() => {
+            let (blocks, _) = assistant_message_parts(message);
+            let has_text = blocks
+                .iter()
+                .any(|block| matches!(block, MessageBlock::Text(text) if !text.trim().is_empty()));
+            if has_text {
+                return None;
+            }
+            let has_thinking = blocks.iter().any(
+                |block| matches!(block, MessageBlock::Thinking(text) if !text.trim().is_empty()),
+            );
+            let output_tokens = message
+                .get("usage")
+                .and_then(|usage| usage.get("output"))
+                .and_then(Value::as_u64)
+                .filter(|tokens| *tokens > 0);
+            let text = match (has_thinking, output_tokens) {
+                (true, Some(tokens)) => format!(
+                    "Response truncated at the output token limit after {tokens} output tokens of reasoning with no visible reply. Lower thinking effort or continue in a follow-up."
+                ),
+                (true, None) => "Response truncated at the output token limit during reasoning with no visible reply. Lower thinking effort or continue in a follow-up.".to_string(),
+                (false, Some(tokens)) => format!(
+                    "Response truncated at the output token limit ({tokens} output tokens) with no visible reply or completed tool call. Compact or continue in a follow-up."
+                ),
+                (false, None) => "Response truncated at the output token limit with no visible reply or completed tool call. Compact or continue in a follow-up.".to_string(),
+            };
+            Some(AssistantErrorRow {
+                text,
+                aborted: false,
+            })
+        }
         _ => None,
     }
 }

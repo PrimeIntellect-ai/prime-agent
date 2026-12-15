@@ -615,6 +615,102 @@ mod tests {
         registration.unregister();
     }
 
+    /// The empty-reply recovery's post-compaction drop (PR #4466 review):
+    /// the failed reply settles with a clean `Stop`, so the kernel notice
+    /// lands AFTER it in the rebuilt live context — the drop must remove
+    /// the reply underneath the notice, or the retried request re-sends
+    /// it (with its thinking block).
+    #[tokio::test]
+    async fn empty_reply_drop_removes_the_clean_reply_behind_the_notice() {
+        // Two summarizer calls: the cut splits the failed turn, so the
+        // compaction summarizes the history and the turn prefix.
+        let summary = || {
+            pa_ai::faux::FauxResponseStep::Message(pa_ai::faux::faux_assistant_text_message(
+                "the compaction summary",
+                pa_ai::faux::FauxAssistantMessageOptions::default(),
+            ))
+        };
+        let registration = faux_registration(vec![summary(), summary()]);
+        let model = registration.get_model();
+        let (engine, agent) = session_with_probe(ScriptedProbe::running(
+            Some(vec!["large_text".to_string()]),
+            Some(vec!["small_value".to_string()]),
+        ))
+        .await;
+        // The failed empty reply: a thinking-only assistant with a clean
+        // `stop` reason, durable inside the compaction's kept tail.
+        let empty_reply = || {
+            SessionAgentMessage::Assistant(pa_types::ai::AssistantMessage {
+                content: vec![pa_types::ai::AssistantContentBlock::Thinking(
+                    pa_types::ai::ThinkingContent {
+                        thinking: "The answer is a short analogy.".to_string(),
+                        thinking_signature: None,
+                        redacted: None,
+                        rest: serde_json::Map::default(),
+                    },
+                )],
+                api: "openai-completions".to_string(),
+                provider: "test".to_string(),
+                model: "m".to_string(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: pa_types::ai::Usage::default(),
+                stop_reason: pa_types::ai::StopReason::Stop,
+                stop_reason_raw: None,
+                error_message: None,
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            })
+        };
+        {
+            let persistence = engine.shared_persistence();
+            let mut manager = persistence.lock().await;
+            manager.append_message(empty_reply()).unwrap();
+        }
+        let outcome = compact_once(&engine, &model).await.unwrap();
+        assert!(
+            matches!(outcome, CompactOutcome::Ran(run) if run.ipython_state.is_some()),
+            "the kernel-backed compaction ran and landed its notice"
+        );
+        // The precondition the recovery drop must survive: the rebuilt
+        // live context ends with the clean reply UNDER the notice (the
+        // notice only precedes error rows).
+        let messages = agent.state().await.messages;
+        let last_two = &messages[messages.len() - 2..];
+        assert!(
+            matches!(
+                &last_two[0],
+                AgentMessage::Standard(pa_agent::types::Message::Assistant(assistant))
+                    if assistant.stop_reason == pa_agent::types::StopReason::Stop
+            ),
+            "the clean reply sits under the notice: {messages:?}"
+        );
+        assert!(matches!(&last_two[1], AgentMessage::Custom(_)));
+        // The recovery drop: the reply goes, the notice stays.
+        engine
+            .drop_trailing_assistant(
+                crate::session_engine::TrailingAssistantFilter::AnyBehindCustom,
+            )
+            .await;
+        let messages = agent.state().await.messages;
+        assert!(
+            matches!(messages.last(), Some(AgentMessage::Custom(_))),
+            "the notice survives the drop: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| {
+                matches!(
+                    message,
+                    AgentMessage::Standard(pa_agent::types::Message::Assistant(assistant))
+                        if assistant.stop_reason == pa_agent::types::StopReason::Stop
+                )
+            }),
+            "the empty reply is gone from the retried context: {messages:?}"
+        );
+        registration.unregister();
+    }
+
     fn notices_in(messages: &[SessionAgentMessage]) -> Vec<String> {
         messages
             .iter()

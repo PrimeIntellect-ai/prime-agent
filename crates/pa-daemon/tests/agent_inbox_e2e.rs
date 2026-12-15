@@ -263,7 +263,8 @@ fn inbox_script(request: usize) -> Vec<String> {
         // queued wake). The count cell that follows runs with the batch
         // already parked: under the level wake contract it answers its own
         // tool result (the settle window lets a quick result win), and
-        // the queued notice steers the very next model request.
+        // the queued notice never cuts the turn — it steers the wake
+        // request after the model's own final answer.
         1 => [
             "@hold:coalesce-arrivals".to_string(),
             chunk(
@@ -283,11 +284,22 @@ fn inbox_script(request: usize) -> Vec<String> {
             ),
             chunk(&json!({}), Some("tool_calls")),
         ].to_vec(),
-        // The coalesced arrival delivered at the count's tool boundary, so
+        // The turn's own final answer: the queued arrival row is a
+        // background wake (bash-done only, no agent message), so it never
+        // cuts the run at the count's tool boundary — the model finishes
+        // its turn on its own and the row delivers at its natural end.
+        2 => [
+            chunk(
+                &json!({"role": "assistant", "content": "counted the arrivals, my turn ends on its own"}),
+                None,
+            ),
+            chunk(&json!({}), Some("stop")),
+        ].to_vec(),
+        // The coalesced arrival delivered at the turn's natural end, so
         // this request IS the wake: its prompt is the short notice row.
         // The woken turn reads the inbox: the read cell runs with an empty
         // lane (the level is false) and completes its own tool result.
-        2 => [
+        3 => [
             chunk(
                 &json!({
                     "role": "assistant",
@@ -305,14 +317,14 @@ fn inbox_script(request: usize) -> Vec<String> {
             ),
             chunk(&json!({}), Some("tool_calls")),
         ].to_vec(),
-        3 => [
+        4 => [
             chunk(
                 &json!({"role": "assistant", "content": "woken by the inbox notice"}),
                 None,
             ),
             chunk(&json!({}), Some("stop")),
         ].to_vec(),
-        4 => [
+        5 => [
             chunk(
                 &json!({
                     "role": "assistant",
@@ -330,7 +342,7 @@ fn inbox_script(request: usize) -> Vec<String> {
             ),
             chunk(&json!({}), Some("tool_calls")),
         ].to_vec(),
-        5 => [
+        6 => [
             chunk(
                 &json!({"role": "assistant", "content": "legacy turn complete"}),
                 None,
@@ -768,8 +780,9 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     let (turn, client) = turn.join().expect("the turn thread lives");
     let mut client = client;
     assert_eq!(turn["success"], true, "inbox turn failed: {turn}");
-    // The coalesced notice row delivered at the count's tool boundary:
-    // it steered the very next model request inside the same turn.
+    // The turn ran to the model's own final answer (the parked arrivals
+    // never cut it), and the coalesced notice row delivered at the turn's
+    // natural end, steering the wake request that follows.
     let _settled_cut = wait_until(Duration::from_secs(120), || {
         let messages = client.transcript(&active_id);
         messages
@@ -780,14 +793,14 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     // arrivals were already queued, and the settle window let the quick
     // count win (the level wake never backgrounds a cell that is about
     // to answer).
-    let after_cut_turn = client.transcript(&active_id);
+    let after_count_turn = client.transcript(&active_id);
     assert!(
-        after_cut_turn.contains("(3, True, {'bash-done': 3})"),
-        "the mid-turn count saw all three arrivals in the inbox: {after_cut_turn}"
+        after_count_turn.contains("(3, True, {'bash-done': 3})"),
+        "the mid-turn count saw all three arrivals in the inbox: {after_count_turn}"
     );
     assert!(
-        !after_cut_turn.contains("auto-backgrounded"),
-        "the count answered inline; no cell ever detached behind the parked arrivals: {after_cut_turn}"
+        !after_count_turn.contains("auto-backgrounded"),
+        "the count answered inline; no cell ever detached behind the parked arrivals: {after_count_turn}"
     );
 
     // The woken turn's reply: the read completed behind the delivered
@@ -815,6 +828,16 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
                 && text.contains("3 new bash-done messages")
         })
         .unwrap_or_else(|| panic!("the coalesced short notice never steered: {delivered:?}"));
+    // The turn's own answer settled BEFORE the notice row delivered: the
+    // row is a background wake, so it never cut the running turn.
+    let own_answer_at = delivered
+        .iter()
+        .position(|(text, _)| text == "counted the arrivals, my turn ends on its own")
+        .unwrap_or_else(|| panic!("the turn's own final answer missing: {delivered:?}"));
+    assert!(
+        own_answer_at < notice_at,
+        "the turn's own answer must precede the wake row's delivery: {delivered:?}"
+    );
     let notice_text = delivered[notice_at].0.clone();
     assert!(
         notice_text.contains("rlm.inbox.read()"),
@@ -848,7 +871,7 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
     // user message — the provider view of the injected row — equals the
     // delivered notice text exactly, so the row's typing change never
     // touched what the model reads.
-    let wake_body = captured_request_body(&bodies, 2);
+    let wake_body = captured_request_body(&bodies, 3);
     assert_eq!(
         last_user_text(&wake_body),
         notice_text,

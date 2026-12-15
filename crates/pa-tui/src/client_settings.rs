@@ -40,6 +40,22 @@ pub trait ClientSettings: Send + Sync {
     fn set_compaction_threshold_percent(&self, percent: f64) -> Result<()>;
     /// `theme` (TS `getTheme`/`setTheme`).
     fn theme(&self) -> Option<String>;
+    /// Resolved custom theme paths (highest-to-lowest precedence). Implementations
+    /// may return a cached snapshot so UI previews stay non-blocking. Defaults to
+    /// empty (built-ins only).
+    fn theme_context(&self) -> crate::theme::ThemeLoadContext {
+        crate::theme::ThemeLoadContext::default()
+    }
+    /// Return an already-cached custom theme context without blocking on
+    /// filesystem or package resolution (`None` on a cold cache).
+    fn cached_theme_context(&self) -> Option<crate::theme::ThemeLoadContext> {
+        Some(self.theme_context())
+    }
+    /// Re-resolve custom theme paths from disk/packages and refresh any cache.
+    /// Intended for off-thread calls on `/settings` open and `/reload`.
+    fn refresh_theme_context(&self) -> crate::theme::ThemeLoadContext {
+        self.theme_context()
+    }
     /// Persists `theme` to the global scope.
     ///
     /// # Errors
@@ -256,5 +272,254 @@ pub trait ClientSettings: Send + Sync {
     /// store fails.
     fn set_telemetry_notice_shown(&self) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ThemeStubSettings {
+    theme: Option<String>,
+    context: crate::theme::ThemeLoadContext,
+    /// When set, `theme_context()` blocks until the gate is released — the
+    /// hanging-resolver tests' stand-in for a wedged `npm root -g` behind the
+    /// startup `PackageManager::resolve`.
+    gate: Option<std::sync::Arc<ThemeContextGate>>,
+    fail_set_theme: bool,
+}
+
+/// A release valve for [`ThemeStubSettings::theme_context`]: the resolver
+/// marks itself entered, then parks until the test releases it.
+#[cfg(test)]
+pub(crate) struct ThemeContextGate {
+    entered: std::sync::Mutex<u32>,
+    entered_signal: std::sync::Condvar,
+    released: std::sync::Mutex<bool>,
+    release_signal: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl ThemeContextGate {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            entered: std::sync::Mutex::new(0),
+            entered_signal: std::sync::Condvar::new(),
+            released: std::sync::Mutex::new(false),
+            release_signal: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Block until a resolver has entered [`ThemeStubSettings::theme_context`],
+    /// or `timeout` elapses (a self-bound so a resolver that never starts
+    /// cannot wedge the runtime shutdown).
+    pub(crate) fn wait_until_entered_within(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut entered = self.entered.lock().expect("gate lock");
+        while *entered == 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, _) = self
+                .entered_signal
+                .wait_timeout(entered, deadline - now)
+                .expect("gate lock");
+            entered = guard;
+        }
+        true
+    }
+
+    /// Let the parked resolver through.
+    pub(crate) fn release(&self) {
+        *self.released.lock().expect("gate lock") = true;
+        self.release_signal.notify_all();
+    }
+
+    fn enter_and_wait_for_release(&self) {
+        *self.entered.lock().expect("gate lock") += 1;
+        self.entered_signal.notify_all();
+        let mut released = self.released.lock().expect("gate lock");
+        while !*released {
+            released = self.release_signal.wait(released).expect("gate lock");
+        }
+    }
+}
+
+#[cfg(test)]
+impl ThemeStubSettings {
+    pub(crate) fn new(theme: Option<&str>, context: crate::theme::ThemeLoadContext) -> Self {
+        Self {
+            theme: theme.map(str::to_string),
+            context,
+            gate: None,
+            fail_set_theme: false,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_failing_set_theme(mut self) -> Self {
+        self.fail_set_theme = true;
+        self
+    }
+
+    /// [`Self::new`] with a [`ThemeContextGate`] parking `theme_context()`.
+    pub(crate) fn gated(
+        theme: Option<&str>,
+        context: crate::theme::ThemeLoadContext,
+        gate: std::sync::Arc<ThemeContextGate>,
+    ) -> Self {
+        Self {
+            gate: Some(gate),
+            ..Self::new(theme, context)
+        }
+    }
+}
+
+#[cfg(test)]
+impl ClientSettings for ThemeStubSettings {
+    fn compaction_threshold_percent(&self) -> f64 {
+        80.0
+    }
+    fn set_compaction_threshold_percent(&self, _percent: f64) -> Result<()> {
+        Ok(())
+    }
+    fn theme(&self) -> Option<String> {
+        self.theme.clone()
+    }
+    fn theme_context(&self) -> crate::theme::ThemeLoadContext {
+        if let Some(gate) = &self.gate {
+            gate.enter_and_wait_for_release();
+        }
+        self.context.clone()
+    }
+    fn set_theme(&self, _theme: &str) -> Result<()> {
+        if self.fail_set_theme {
+            anyhow::bail!("read-only settings");
+        }
+        Ok(())
+    }
+    fn show_images(&self) -> bool {
+        true
+    }
+    fn set_show_images(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn clear_on_shrink(&self) -> bool {
+        false
+    }
+    fn set_clear_on_shrink(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn show_terminal_progress(&self) -> bool {
+        false
+    }
+    fn set_show_terminal_progress(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn image_auto_resize(&self) -> bool {
+        true
+    }
+    fn set_image_auto_resize(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn block_images(&self) -> bool {
+        false
+    }
+    fn set_block_images(&self, _blocked: bool) -> Result<()> {
+        Ok(())
+    }
+    fn image_model(&self) -> Option<String> {
+        None
+    }
+    fn enable_skill_commands(&self) -> bool {
+        true
+    }
+    fn set_enable_skill_commands(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn enable_builtin_skills(&self) -> bool {
+        true
+    }
+    fn set_enable_builtin_skills(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn show_hardware_cursor(&self) -> bool {
+        false
+    }
+    fn set_show_hardware_cursor(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn editor_padding_x(&self) -> u64 {
+        0
+    }
+    fn set_editor_padding_x(&self, _padding: u64) -> Result<()> {
+        Ok(())
+    }
+    fn autocomplete_max_visible(&self) -> u64 {
+        5
+    }
+    fn set_autocomplete_max_visible(&self, _max_visible: u64) -> Result<()> {
+        Ok(())
+    }
+    fn quiet_startup(&self) -> bool {
+        false
+    }
+    fn set_quiet_startup(&self, _quiet: bool) -> Result<()> {
+        Ok(())
+    }
+    fn idle_eviction_minutes(&self) -> String {
+        "90".to_string()
+    }
+    fn set_idle_eviction_minutes(&self, _value: &str) -> Result<()> {
+        Ok(())
+    }
+    fn mermaid_rendering_mode(&self) -> String {
+        "streaming".to_string()
+    }
+    fn set_mermaid_rendering_mode(&self, _mode: &str) -> Result<()> {
+        Ok(())
+    }
+    fn tree_filter_mode(&self) -> String {
+        "user-only".to_string()
+    }
+    fn set_tree_filter_mode(&self, _mode: &str) -> Result<()> {
+        Ok(())
+    }
+    fn default_service_tier(&self) -> String {
+        "default".to_string()
+    }
+    fn set_default_service_tier(&self, _tier: &str) -> Result<()> {
+        Ok(())
+    }
+    fn factory_enabled(&self) -> bool {
+        false
+    }
+    fn set_factory_enabled(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn chat_detail(&self) -> String {
+        "overview".to_string()
+    }
+    fn set_chat_detail(&self, _detail: &str) -> Result<()> {
+        Ok(())
+    }
+    fn warnings_anthropic_extra_usage(&self) -> bool {
+        true
+    }
+    fn set_warnings_anthropic_extra_usage(&self, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    fn update_channel(&self) -> Option<String> {
+        None
+    }
+    fn set_update_channel(&self, _channel: &str) -> Result<()> {
+        Ok(())
+    }
+    fn effective_update_channel(&self, _version: &str) -> String {
+        "stable".to_string()
+    }
+    fn telemetry_status(&self) -> String {
+        "off".to_string()
+    }
+    fn set_telemetry_enabled(&self, _enabled: bool) -> Result<String> {
+        Ok("off".to_string())
     }
 }

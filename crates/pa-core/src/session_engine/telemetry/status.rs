@@ -60,6 +60,17 @@ pub fn telemetry_switch(settings: &SettingsManager) -> TelemetrySwitch {
     )
 }
 
+/// Whether the process environment (`PI_OFFLINE`, `DO_NOT_TRACK`, or
+/// `PRIME_AGENT_TELEMETRY=0`) enforces telemetry opt-out for this invocation.
+/// Never consults `settings.json`, so settings-only opt-out stays dynamic.
+#[must_use]
+pub fn env_telemetry_disabled() -> bool {
+    matches!(
+        switch_from(|var| std::env::var(var).ok(), None),
+        TelemetrySwitch::Env { enabled: false, .. }
+    )
+}
+
 /// The environment variables that decide the switch (see [`TelemetrySwitch`]).
 pub const TELEMETRY_SWITCH_VARS: [&str; 3] =
     ["PI_OFFLINE", "DO_NOT_TRACK", "PRIME_AGENT_TELEMETRY"];

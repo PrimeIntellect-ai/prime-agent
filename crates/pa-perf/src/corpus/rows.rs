@@ -492,7 +492,6 @@ pub(crate) fn write_session_file(
                     content: UserContent::Text(format!("[{custom}] {}", sentence(rng, 8))),
                     details: None,
                     display: false,
-                    rest: serde_json::Map::new(),
                 })?,
                 rng,
             )?;

@@ -27,10 +27,28 @@ fn observe_rows_carry_the_typed_status_and_activity() {
         rlm_child_id: None,
         first_message: None,
         session_file: None,
+        last_error: None,
+        last_error_at: None,
+        context_tokens: None,
+        context_window: None,
     };
     let value = row.to_value();
     assert_eq!(value["status"], "running");
     assert_eq!(value["activity"], "tool");
+    // The observability fields omit cleanly when unknown.
+    assert!(value.get("lastError").is_none());
+    assert!(value.get("lastErrorAt").is_none());
+    assert!(value.get("contextTokens").is_none());
+    assert!(value.get("contextWindow").is_none());
+    row.last_error = Some("Retry failed after 3 attempts".to_string());
+    row.last_error_at = Some(1_766_000_000_000_i64);
+    row.context_tokens = Some(499_510);
+    row.context_window = Some(1_000_000);
+    let value = row.to_value();
+    assert_eq!(value["lastError"], "Retry failed after 3 attempts");
+    assert_eq!(value["lastErrorAt"], 1_766_000_000_000_i64);
+    assert_eq!(value["contextTokens"], 499_510);
+    assert_eq!(value["contextWindow"], 1_000_000);
 
     row.status = AgentFamilyStatus::Idle;
     row.activity = Some(AgentObserveActivity::User);
@@ -473,6 +491,10 @@ fn observe_row(active_session_id: &str, is_current: bool) -> AgentObserveSummary
         rlm_child_id: None,
         first_message: None,
         session_file: None,
+        last_error: None,
+        last_error_at: None,
+        context_tokens: None,
+        context_window: None,
     }
 }
 

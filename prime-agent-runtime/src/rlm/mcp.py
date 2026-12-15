@@ -35,7 +35,6 @@ from .mcp_base import (
     McpToolError,
     _parse_result,
     _read_auth,
-    _resolve_config_value,
     _resolve_streamable_http,
 )
 
@@ -982,9 +981,7 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
             cred = _bound_auth(provider, config)
             if refresh_error is not None:
                 reloaded_expires = (cred or {}).get("expires")
-                reloaded_access = _resolve_config_value(
-                    str((cred or {}).get("access") or (cred or {}).get("key") or "")
-                )
+                reloaded_access = _stored_bearer(cred)
                 if not (
                     reloaded_access
                     and isinstance(reloaded_expires, (int, float))
@@ -993,12 +990,21 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
                     raise RuntimeError(
                         f"Could not refresh MCP credentials for '{server}'"
                     ) from refresh_error
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
+        token = _stored_bearer(cred)
     if not token:
         if config.get("oauth") is True or env_name:
             raise _credentials_unavailable(server)
         return "anonymous"
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _stored_bearer(cred: dict[str, Any] | None) -> str:
+    if cred is None:
+        return ""
+    access = cred.get("access")
+    if not isinstance(access, str):
+        return ""
+    return access.strip()
 
 
 def _static_token(server: str, config: dict[str, Any]) -> str:
@@ -1032,7 +1038,7 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
     token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
     if config.get("oauth") is True and not token:
         cred = _bound_auth(f"mcp:{server}", config)
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
+        token = _stored_bearer(cred)
     if token:
         headers["Authorization"] = f"Bearer {token}"
     elif config.get("oauth") is True or env_name:

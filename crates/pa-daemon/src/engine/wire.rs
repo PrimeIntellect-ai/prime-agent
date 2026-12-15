@@ -266,6 +266,10 @@ pub struct RlmSessionIdentity {
     pub session_id: Option<String>,
     pub session_file: Option<String>,
     pub thinking: Option<String>,
+    /// The session's explicit delegation effort (the create flag or a
+    /// spawn's stepped-down inheritance); `None` resolves the settings
+    /// default, and a world without the knob stays without it.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Verification seam: children of this session spawn with a scripted
     /// engine file. Product sessions carry `None`.
     pub child_script: Option<String>,

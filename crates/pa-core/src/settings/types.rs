@@ -371,6 +371,10 @@ pub struct Settings {
     pub recent_models: Option<Vec<String>>,
     pub auxiliary_model: Option<String>,
     pub default_thinking_level: Option<ThinkingLevelSetting>,
+    /// Default delegation effort (`subagentEffort`): the prompt layer a
+    /// session gets when neither the CLI flag nor a spawn override set one.
+    /// `None` keeps sessions without the knob entirely.
+    pub default_subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub default_service_tier: Option<String>,
     pub rlm_max_depth: Option<u64>,
     /// `number | "off" | "none"`; raw JSON because the TS getter validates at access time.

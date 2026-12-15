@@ -502,7 +502,7 @@ class RlmCollectTest(unittest.TestCase):
                         "answer_preview": "task finished cleanly",
                         "error": None,
                         "duration_ms": 4321,
-                        "tool_use_count": 3,
+                        "tool_uses": 3,
                         "replied_since_task": False,
                     },
                     {
@@ -514,7 +514,7 @@ class RlmCollectTest(unittest.TestCase):
                         "answer_preview": None,
                         "error": None,
                         "duration_ms": None,
-                        "tool_use_count": None,
+                        "tool_uses": None,
                         "replied_since_task": None,
                     },
                 ]
@@ -534,13 +534,127 @@ class RlmCollectTest(unittest.TestCase):
         self.assertEqual(done.answer_preview, "task finished cleanly")
         self.assertIsNone(done.error)
         self.assertEqual(done.duration_ms, 4321)
-        self.assertEqual(done.tool_use_count, 3)
+        self.assertEqual(done.tool_uses, 3)
+        self.assertIsNone(done.input_tokens)
+        self.assertIsNone(done.output_tokens)
+        self.assertIsNone(done.cost_usd)
+        self.assertIsNone(done.board_posts)
         self.assertFalse(done.replied_since_task)
         running = results[1]
         self.assertEqual(running.status, "running")
         self.assertFalse(running.settled)
         self.assertIsNone(running.answer_preview)
         host_request.assert_awaited_once_with("rlm.collect", {"targets": [], "timeout_ms": 0})
+
+    def test_collect_parses_telemetry_fields(self) -> None:
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-tel-1",
+                        "session_name": "worker-a",
+                        "session_dir": "/tmp/parent/sub-tel-1",
+                        "status": "done",
+                        "settled": True,
+                        "tool_uses": 7,
+                        "duration_ms": 91_000,
+                        "input_tokens": 12_345,
+                        "output_tokens": 678,
+                        "cost_usd": 0.42,
+                        "board_posts": 3,
+                    }
+                ]
+            }
+        )
+
+        with patch.object(rlm_module, "host_request", host_request):
+            results = asyncio.run(rlm_module.rlm.collect())
+
+        done = results[0]
+        self.assertEqual(done.tool_uses, 7)
+        self.assertEqual(done.duration_ms, 91_000)
+        self.assertEqual(done.input_tokens, 12_345)
+        self.assertEqual(done.output_tokens, 678)
+        self.assertEqual(done.cost_usd, 0.42)
+        self.assertEqual(done.board_posts, 3)
+        # An integer cost stays a float-shaped value.
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-tel-2",
+                        "status": "done",
+                        "settled": True,
+                        "cost_usd": 1,
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            results = asyncio.run(rlm_module.rlm.collect())
+        self.assertEqual(results[0].cost_usd, 1.0)
+
+    def test_collect_parses_legacy_payloads_missing_telemetry(self) -> None:
+        # A payload from an older host carries the legacy `tool_use_count`
+        # key and no telemetry fields at all.
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-old-1",
+                        "session_name": "worker-old",
+                        "session_dir": "/tmp/parent/sub-old-1",
+                        "status": "done",
+                        "settled": True,
+                        "tool_use_count": 2,
+                    }
+                ]
+            }
+        )
+
+        with patch.object(rlm_module, "host_request", host_request):
+            results = asyncio.run(rlm_module.rlm.collect())
+
+        done = results[0]
+        self.assertEqual(done.tool_uses, 2)
+        self.assertIsNone(done.duration_ms)
+        self.assertIsNone(done.input_tokens)
+        self.assertIsNone(done.output_tokens)
+        self.assertIsNone(done.cost_usd)
+        self.assertIsNone(done.board_posts)
+
+    def test_collect_rejects_invalid_telemetry(self) -> None:
+        for bad in ("soon", True):
+            host_request = AsyncMock(
+                return_value={
+                    "results": [
+                        {
+                            "rlm_child_id": "sub-bad",
+                            "status": "done",
+                            "settled": True,
+                            "input_tokens": bad,
+                        }
+                    ]
+                }
+            )
+            with patch.object(rlm_module, "host_request", host_request):
+                with self.assertRaisesRegex(RuntimeError, "invalid input_tokens"):
+                    asyncio.run(rlm_module.rlm.collect())
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-bad",
+                        "status": "done",
+                        "settled": True,
+                        "cost_usd": "cheap",
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(RuntimeError, "invalid cost_usd"):
+                asyncio.run(rlm_module.rlm.collect())
 
     def test_collect_normalizes_spawn_handles_and_names(self) -> None:
         host_request = AsyncMock(return_value={"results": []})
@@ -601,3 +715,189 @@ class RlmCollectTest(unittest.TestCase):
         with patch.object(rlm_module, "host_request", host_request):
             with self.assertRaisesRegex(RuntimeError, "invalid status"):
                 asyncio.run(rlm_module.rlm.collect())
+
+    def test_collect_forwards_wait_any_only_when_true(self) -> None:
+        for wait_any, expected_payload in (
+            (False, {"targets": [], "timeout_ms": 500}),
+            (True, {"targets": [], "timeout_ms": 500, "wait_any": True}),
+        ):
+            host_request = AsyncMock(return_value={"results": []})
+
+            with patch.object(rlm_module, "host_request", host_request):
+                asyncio.run(rlm_module.rlm.collect(timeout_ms=500, wait_any=wait_any))
+
+            host_request.assert_awaited_once_with("rlm.collect", expected_payload)
+
+    def test_collect_rejects_non_bool_wait_any(self) -> None:
+        for bad in ("yes", 1, None):
+            with self.assertRaisesRegex(TypeError, "wait_any"):
+                asyncio.run(rlm_module.rlm.collect(wait_any=bad))
+
+
+class RlmSpawnManyTest(unittest.TestCase):
+    @staticmethod
+    def _handle(payload_kwargs: dict) -> dict:
+        name = payload_kwargs["name"]
+        return {
+            "rlm_child_id": f"sub-{name}",
+            "name": name,
+            "session_dir": f"/tmp/parent/sub-{name}",
+            "model": payload_kwargs.get("model", "mock/mock-1"),
+        }
+
+    def test_spawns_every_spec_in_input_order(self) -> None:
+        host_request = AsyncMock(
+            side_effect=lambda request_type, payload=None: self._handle(payload["kwargs"])
+        )
+
+        with patch.object(rlm_module, "host_request", host_request):
+            handles = asyncio.run(
+                rlm_module.spawn_many(
+                    [
+                        {"prompt": "task 0", "name": "worker-0"},
+                        {"prompt": "task 1", "name": "worker-1", "model": "deepseek/deepseek-v4-flash"},
+                        {"prompt": "task 2", "name": "worker-2", "cwd": "../api"},
+                    ]
+                )
+            )
+
+        self.assertEqual([handle.name for handle in handles], ["worker-0", "worker-1", "worker-2"])
+        self.assertEqual(handles[1].model, "deepseek/deepseek-v4-flash")
+        forwarded = [call.args[1]["kwargs"] for call in host_request.await_args_list]
+        self.assertEqual(
+            forwarded,
+            [
+                {"name": "worker-0"},
+                {"name": "worker-1", "model": "deepseek/deepseek-v4-flash"},
+                {"name": "worker-2", "cwd": "../api"},
+            ],
+        )
+
+    def test_bounds_in_flight_spawns_to_the_concurrency_limit(self) -> None:
+        in_flight = 0
+        max_in_flight = 0
+
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            nonlocal in_flight, max_in_flight
+            assert request_type == "rlm.run"
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return self._handle(payload["kwargs"])
+
+        specs = [{"prompt": f"task {index}", "name": f"worker-{index}"} for index in range(10)]
+
+        with patch.object(rlm_module, "host_request", host_request):
+            handles = asyncio.run(rlm_module.spawn_many(specs, max_concurrency=3))
+
+        self.assertEqual(len(handles), 10)
+        self.assertLessEqual(max_in_flight, 3)
+        self.assertGreater(max_in_flight, 1)
+
+    def test_validates_specs_before_any_spawn_runs(self) -> None:
+        host_request = AsyncMock()
+        bad_specs = [
+            [],
+            "worker-0",
+            {"prompt": "task 0", "name": "worker-0"},
+            ["worker-0"],
+            [{"name": "worker-0"}],
+            [{"prompt": "task 0"}],
+            [{"prompt": "task 0", "name": ""}],
+            [{"prompt": 5, "name": "worker-0"}],
+            [{"prompt": "task 0", "name": "worker-0", "unknown": True}],
+        ]
+        for specs in bad_specs:
+            with self.subTest(specs=specs):
+                if not isinstance(specs, list) or not specs:
+                    with self.assertRaises((TypeError, ValueError)):
+                        asyncio.run(rlm_module.spawn_many(specs))
+                else:
+                    with self.assertRaisesRegex(TypeError, "specs\[0\]"):
+                        asyncio.run(rlm_module.spawn_many(specs))
+        host_request.assert_not_awaited()
+
+    def test_rejects_invalid_max_concurrency(self) -> None:
+        for bad in (0, -1, True, "4", 2.0):
+            with self.assertRaisesRegex(TypeError, "max_concurrency"):
+                asyncio.run(
+                    rlm_module.spawn_many([{"prompt": "task 0", "name": "worker-0"}], max_concurrency=bad)
+                )
+
+    def test_propagates_a_failed_spawn(self) -> None:
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            if payload["kwargs"]["name"] == "worker-1":
+                raise RuntimeError("spawn refused")
+            return self._handle(payload["kwargs"])
+
+        with patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(RuntimeError, "spawn refused"):
+                asyncio.run(
+                    rlm_module.spawn_many(
+                        [
+                            {"prompt": "task 0", "name": "worker-0"},
+                            {"prompt": "task 1", "name": "worker-1"},
+                        ]
+                    )
+                )
+
+    def test_preflights_optional_kwargs_before_any_spawn_runs(self) -> None:
+        # With max_concurrency=1 an invalid later spec must fail the whole
+        # batch before the earlier child is ever admitted. These are the
+        # shape checks only: host policy (thinking levels, name limits,
+        # the decision child's model) surfaces from spawn itself.
+        bad_specs = [
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "cwd": 123}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": 7}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": 3}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": ["decision"]}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "   "}],
+        ]
+        for specs in bad_specs:
+            with self.subTest(specs=specs):
+                host_request = AsyncMock()
+                with patch.object(rlm_module, "host_request", host_request):
+                    with self.assertRaisesRegex(TypeError, r"specs\[1\]"):
+                        asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
+                host_request.assert_not_awaited()
+
+    def test_rejects_duplicate_names_before_any_spawn_runs(self) -> None:
+        host_request = AsyncMock()
+        specs = [
+            {"prompt": "task 0", "name": "worker-0"},
+            {"prompt": "task 1", "name": "worker-0"},
+        ]
+
+        with patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(ValueError, "duplicates the spawn name"):
+                asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
+
+        host_request.assert_not_awaited()
+
+    def test_cancels_waiting_spawns_after_a_failure(self) -> None:
+        # max_concurrency=1 keeps the order deterministic: worker-0 is
+        # admitted, worker-1 fails, and the semaphore-waiting worker-2
+        # must never issue another rlm.run request.
+        calls: list[str] = []
+
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            name = payload["kwargs"]["name"]
+            calls.append(name)
+            if name == "worker-1":
+                raise RuntimeError("spawn refused")
+            await asyncio.sleep(0.01)
+            return self._handle(payload["kwargs"])
+
+        async def scenario() -> list[str]:
+            specs = [{"prompt": f"task {index}", "name": f"worker-{index}"} for index in range(4)]
+            with patch.object(rlm_module, "host_request", host_request):
+                with self.assertRaisesRegex(RuntimeError, "spawn refused"):
+                    await rlm_module.spawn_many(specs, max_concurrency=1)
+            # Give any surviving coroutine a chance to (wrongly) admit
+            # another child after the failure surfaced.
+            await asyncio.sleep(0.05)
+            return list(calls)
+
+        observed = asyncio.run(scenario())
+        self.assertEqual(observed, ["worker-0", "worker-1"])

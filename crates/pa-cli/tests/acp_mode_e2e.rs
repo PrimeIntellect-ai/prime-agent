@@ -218,6 +218,18 @@ impl AcpChild {
     /// Read frames until one `sessionUpdate` of `kind` arrives — the
     /// observed-event readiness signal, never a timer. The frames
     /// before it are dropped.
+    fn wait_frame_in_or_after(
+        &mut self,
+        seen: &[Value],
+        timeout: Duration,
+        mut frame_matches: impl FnMut(&Value) -> bool,
+    ) -> Value {
+        if let Some(frame) = seen.iter().find(|frame| frame_matches(frame)) {
+            return frame.clone();
+        }
+        self.wait_frame(timeout, frame_matches)
+    }
+
     fn wait_update(&mut self, kind: &str, timeout: Duration) {
         self.wait_frame(timeout, |frame| {
             frame["params"]["update"]["sessionUpdate"] == kind
@@ -2868,12 +2880,12 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
         1,
         "the terminal quiescence never reported the live background job: {terminal}"
     );
-    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    let (prompt_response, prompt_notifications) = client.wait_response(prompt, TIMEOUT);
     assert_end_turn(&prompt_response);
 
     // The job finishes and its `[bash-done]` wake is consumed by the session
     // (the "notice seen" turn can only follow the notice).
-    client.wait_frame(TIMEOUT, |frame| {
+    client.wait_frame_in_or_after(&prompt_notifications, TIMEOUT, |frame| {
         frame["params"]["update"]["content"]["text"]
             .as_str()
             .is_some_and(|text| text.contains("notice seen"))
@@ -2911,6 +2923,306 @@ fn acp_prompt_reports_outstanding_background_bash_jobs() {
                 || meta["quiescence"]["outstandingBackgroundJobs"] == 0
         }),
         "every terminal frame must report a quiet bash lane: {updates:?}"
+    );
+}
+
+/// T-0342's cell lane: the sandbox home pins a short
+/// `pythonCellTimeoutMs` so the scripted sleeping cell auto-backgrounds
+/// (the wait budget detaches it), and the faux script ends the turn over
+/// the detached cell ("cell parked") before answering its terminal
+/// notice's continuation turn ("notice seen").
+fn cell_lane(cell_sleep_secs: u64, kernel_python: &std::path::Path) -> AcpChild {
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "python_repl", "id": "toolu_cell01",
+                  "arguments": { "code":
+                    format!("import time\ntime.sleep({cell_sleep_secs})\nprint('CELL_DONE')") } },
+            ] },
+            { "text": "cell parked, ending the turn" },
+            { "text": "notice seen" },
+        ],
+    });
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    std::fs::write(
+        home.path().join(".prime/agent/settings.json"),
+        json!({ "pythonCellTimeoutMs": 300 }).to_string(),
+    )
+    .unwrap();
+    let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+        .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
+        // Pin the agent dir inside the sandbox home so the settings read
+        // (the cell wait budget) cannot escape the tempdir.
+        .env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            home.path().join(".prime/agent"),
+        )
+        .spawn()
+        .expect("binary present");
+    AcpChild::wrap(child, Some(home), socket)
+}
+
+/// T-0342: an ACP prompt turn whose Python cell auto-backgrounds must not
+/// settle `end_turn` while the cell still runs — the settle's headless
+/// barrier holds the turn open until the detached cell settled AND the
+/// continuation turn its terminal notice woke answered (the `--print`
+/// drive's `has_background_cells` parity, #4506). A lingering background
+/// `bash()` handle still never holds the turn (the sibling bash test
+/// above keeps that arm).
+#[test]
+fn acp_prompt_holds_open_for_an_auto_backgrounded_cell() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let mut client = cell_lane(3, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the cell" }] }),
+    );
+    let started = Instant::now();
+    let (response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&response);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the prompt settled before the detached cell did ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        updates.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("notice seen"))
+        }),
+        "the cell completion's continuation turn never drained inside the prompt: {updates:?}"
+    );
+}
+
+/// T-0342: `session/cancel` while the settle holds for an auto-backgrounded
+/// cell aborts cleanly — the stop sequence's scoped `background_cell`
+/// abort stops the parked cell, so the cancelled prompt answers
+/// `cancelled` long before the cell's natural end, never wedging on it.
+#[test]
+fn acp_cancel_while_a_backgrounded_cell_holds_the_settle() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let mut client = cell_lane(30, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the cell" }] }),
+    );
+    // Readiness: the turn ended over the detached cell ("cell parked"),
+    // so the settle is provably holding on the 30s cell.
+    client.wait_frame(TIMEOUT, |frame| {
+        frame["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("cell parked"))
+    });
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let cancelled_at = Instant::now();
+    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        prompt_response["result"],
+        json!({ "stopReason": "cancelled" }),
+        "the cancel settles the prompt: {prompt_response}"
+    );
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(15),
+        "the cancelled prompt wedged on the parked cell ({:?})",
+        cancelled_at.elapsed()
+    );
+}
+
+/// T-0307: an ACP prompt turn that awaits a handle launched in an earlier
+/// prompt turn must keep running until the model answers — a background
+/// bash-completion wake row queued mid-turn (the split-turn await
+/// pattern's wake) must never cut the turn at its post-tool-call boundary
+/// and settle the prompt `end_turn` over a tool-call-only final message
+/// (the empty `root_reply` the live traces showed).
+///
+/// The lane: prompt 1 launches two detached jobs — `h` (5.5s, awaited in
+/// prompt 2) and `other` (3.5s, never read). Prompt 2's model re-awaits
+/// `h`; the kernel's fixed one-second bounded-await window degrades that
+/// first await, and the model then streams a five-second-delayed re-await
+/// response. Both `other`'s completion and `h`'s own land inside that
+/// streaming delay (never inside a waiting cell — a queued wakeable row
+/// detaches the next awaiting cell, the cascade the naive lane hits), so
+/// `other`'s wake row sits on the steering lane while the turn still
+/// runs, and the re-await begins only after `h` finished, so its result
+/// settles under this prompt's stream. The turn-stop probe must skip
+/// that background row, so the turn runs to its scripted text answer and
+/// the wake delivers at the turn's natural end instead.
+///
+/// Both wake routes run the same lane: the DEFAULT agent inbox (a bash
+/// completion queues as the coalesced `inbox:arrival` row, held by the
+/// 30 s success hold before it delivers) and the inbox-off kill switch
+/// (the direct full-row `kernel:notice` steer).
+fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &str) {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                "from rlm import bash\nh = bash('sleep 5.5; echo SPLIT_DONE')\nother = bash('sleep 3.5; echo OTHER_DONE')\nprint('launched', h.running, other.running)" } } ] },
+            { "text": "turn one done" },
+            { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                "r = await h\nprint('GOT', r.output)" } } ] },
+            { "content": [ { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                "r = await h\nprint('GOT', r.output)" } } ], "delayMs": 5000 },
+            { "text": "turn two done" },
+        ],
+        "repeatLastResponse": true,
+    });
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+    // The settings file is optional: `None` keeps the agent inbox on (the
+    // default — both completions queue as one coalesced inbox arrival
+    // row); the kill switch (`agentInbox.enabled: false`) restores the
+    // direct full-row steering the `[bash-done]` wake rides instead.
+    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    if let Some(settings) = settings {
+        std::fs::write(
+            home.path().join(".prime/agent/settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
+    }
+    let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+        .env("PRIME_AGENT_KERNEL_PYTHON", &kernel_python)
+        // Pin the agent dir inside the sandbox home: an ambient
+        // `PRIME_AGENT_CODING_AGENT_DIR` would otherwise point the daemon's
+        // settings reads (the kill switch lane below) outside the tempdir.
+        .env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            home.path().join(".prime/agent"),
+        )
+        .spawn()
+        .expect("binary present");
+    let mut client = AcpChild::wrap(child, Some(home), socket.clone());
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let active_session_id = live_sessions(&socket).remove(0)["activeSessionId"]
+        .as_str()
+        .expect("the session id")
+        .to_string();
+
+    let p1 = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the jobs" }] }),
+    );
+    let (r1, _) = client.wait_response(p1, TIMEOUT);
+    assert_end_turn(&r1);
+
+    let p2 = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "now await it" }] }),
+    );
+    let (r2, updates) = client.wait_response(p2, TIMEOUT);
+    assert_end_turn(&r2);
+    // The await's result must land under this prompt's stream.
+    let awaited_result = updates.iter().any(|frame| {
+        update_meta(frame)["promptTurnId"] == 2
+            && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+            && frame["params"]["update"]["status"] == "completed"
+            && frame["params"]["update"]["content"]
+                .to_string()
+                .contains("SPLIT_DONE")
+    });
+    assert!(
+        awaited_result,
+        "the split-turn await's result never reached prompt 2: {updates:?}"
+    );
+
+    // The prompt's own turn must have run to the model's text answer: the
+    // last assistant message before the background wake row delivered
+    // (the inbox notice row, or the `[bash-done]` custom row with the
+    // inbox off) carries text, not a bare tool call. The wake row only
+    // delivers at the turn's natural end — the default lane's success
+    // hold keeps it queued for a while, so poll for it.
+    let messages = {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            let messages = daemon_request(
+                &socket,
+                "get_messages",
+                &json!({ "type": "get_messages", "activeSessionId": active_session_id }),
+            )["data"]["messages"]
+                .as_array()
+                .expect("the message rows")
+                .clone();
+            let prompt_row = messages
+                .iter()
+                .position(|message| {
+                    message["role"] == "user"
+                        && message["content"].to_string().contains("now await it")
+                })
+                .expect("the prompt 2 user row");
+            let wake_row = messages[prompt_row + 1..]
+                .iter()
+                .position(|message| {
+                    message["role"] == "custom" && message["customType"] == wake_custom_type
+                })
+                .map(|offset| prompt_row + 1 + offset);
+            if let Some(wake_row) = wake_row {
+                break (messages, prompt_row, Some(wake_row));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background wake row ({wake_custom_type}) never delivered after the prompt's turn"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let (messages, prompt_row, wake_row) = messages;
+    let turn_rows = &messages[prompt_row + 1..wake_row.expect("polled until present")];
+    let last_assistant = turn_rows
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant")
+        .expect("an assistant message inside the prompt's turn");
+    let has_text = last_assistant["content"].as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| {
+            block["type"] == "text"
+                && block["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
+    });
+    assert!(
+        has_text,
+        "the prompt's turn settled over a tool-call-only final message (empty root reply): {last_assistant}"
+    );
+}
+
+/// The default route: the agent inbox stays on (no settings file at
+/// all), so both bash completions queue as one coalesced `inbox:arrival`
+/// steering row — the row the turn-stop probe must learn to skip.
+#[test]
+fn acp_prompt_survives_a_split_turn_bash_await() {
+    run_split_turn_bash_await_lane(None, "inbox_notice");
+}
+
+/// The kill-switch route: with the agent inbox off, the completion rides
+/// the direct full-row `kernel:notice` steering row instead.
+#[test]
+fn acp_prompt_survives_a_split_turn_bash_await_inbox_off() {
+    run_split_turn_bash_await_lane(
+        Some(json!({ "agentInbox": { "enabled": false } })),
+        "async_bash_completion",
     );
 }
 

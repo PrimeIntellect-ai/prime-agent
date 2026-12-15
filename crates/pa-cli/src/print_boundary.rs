@@ -29,6 +29,8 @@ mod autorefine;
 
 use autorefine::RefineSurface;
 
+use crate::print_auto_retry::{PrintAutoRetry, PrintRetryCancel};
+
 /// Where the boundary's json events go: stdout in the product, a captured
 /// buffer in tests.
 type EventSink = std::sync::Arc<dyn Fn(&serde_json::Value) + Send + Sync>;
@@ -56,6 +58,12 @@ pub(crate) struct TurnBoundary {
     /// the durable rows through the headless terminal result.
     json_mode: bool,
     sink: EventSink,
+    /// The provider auto-retry the admitted turns run under. `new` keeps
+    /// the no-retry default for boundaries without a settings context
+    /// (verification beds, the inline-children driver); the print root
+    /// installs the settings-resolved wiring.
+    auto_retry: PrintAutoRetry,
+    retry_cancel: std::sync::Arc<PrintRetryCancel>,
 }
 
 impl TurnBoundary {
@@ -70,7 +78,34 @@ impl TurnBoundary {
             entry_baseline: None,
             json_mode,
             sink: std::sync::Arc::new(|event| println!("{event}")),
+            auto_retry: PrintAutoRetry::disabled(json_mode),
+            retry_cancel: std::sync::Arc::new(PrintRetryCancel::new()),
         }
+    }
+
+    /// Install the settings-resolved provider auto-retry (the print root):
+    /// every turn this boundary admits — a CLI prompt or a goal or
+    /// autonomous continuation — runs under the shared retry loop.
+    pub(crate) fn with_auto_retry(
+        mut self,
+        auto_retry: PrintAutoRetry,
+        retry_cancel: std::sync::Arc<PrintRetryCancel>,
+    ) -> Self {
+        self.auto_retry = auto_retry;
+        self.retry_cancel = retry_cancel;
+        self
+    }
+
+    /// The installed provider auto-retry (the print root's wiring; the
+    /// prompt loop re-issues its settled turns through it).
+    pub(crate) fn auto_retry(&self) -> &PrintAutoRetry {
+        &self.auto_retry
+    }
+
+    /// The installed retry-cancel state (a Ctrl-C during a retry backoff):
+    /// the prompt loop and the quiescence drive stop on it.
+    pub(crate) fn retry_cancel(&self) -> &std::sync::Arc<PrintRetryCancel> {
+        &self.retry_cancel
     }
 
     /// A boundary with an explicit event sink (json-mode event-capture
@@ -87,6 +122,8 @@ impl TurnBoundary {
             entry_baseline: None,
             json_mode,
             sink,
+            auto_retry: PrintAutoRetry::disabled(json_mode),
+            retry_cancel: std::sync::Arc::new(PrintRetryCancel::new()),
         }
     }
 
@@ -170,28 +207,45 @@ impl TurnBoundary {
 
     /// Admit one autonomous continuation turn through the same boundary pair the
     /// CLI prompts run: the arms belong to the session loop, not the prompt loop.
+    /// Returns `Ok(false)` when the continuation was aborted or cancelled during
+    /// retry backoff so callers stop without running `run_at_settled_turn` or
+    /// subsequent queued turns.
     pub(crate) async fn admit_continuation(
         &mut self,
         engine: &SessionEngine,
         model: &Model,
         api_key: Option<String>,
         prompt: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if self.retry_cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.run_pre_turn(engine, model, api_key.clone()).await?;
-        engine
-            .session
-            .prompt(
+        // The continuation turn runs under the same retry wrapper the CLI
+        // prompts use: a transient provider failure backs off and
+        // re-issues here too.
+        let settled = self
+            .auto_retry
+            .run_turn(
+                engine,
                 prompt,
+                Vec::new(),
                 pa_core::session_engine::PromptOptions {
                     streaming_behavior: Some(pa_core::session_engine::StreamingBehavior::FollowUp),
                     queue_if_busy: true,
                     ..Default::default()
                 },
+                &self.retry_cancel,
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        engine.session.agent().wait_for_idle().await;
-        self.run_at_settled_turn(engine, model, api_key).await
+        if settled.stop_reason == pa_agent::types::StopReason::Aborted
+            || self.retry_cancel.is_cancelled()
+        {
+            return Ok(false);
+        }
+        self.run_at_settled_turn(engine, model, api_key).await?;
+        Ok(true)
     }
 }
 

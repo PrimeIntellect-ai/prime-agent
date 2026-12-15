@@ -93,6 +93,233 @@ fn deliver(
     delivered
 }
 
+/// The turn-stop rule the probe and `run_cut_at_tool_boundary` share:
+/// a background wake row (a kernel notice, or an inbox arrival whose
+/// row carries no agent-message delivery bit) never stops a running
+/// turn, while a prompt, an agent-message arrival, and a reminder over
+/// a waiting agent message still do.
+#[tokio::test(start_paused = true)]
+async fn a_background_wake_never_cuts_the_running_turn() {
+    let (worker, inbox, arrivals, notify) = routing_state();
+    worker.core.lock().unwrap().busy = true;
+    // A bash-done-only arrival row: the session's own work, no cut.
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "a bash-done-only arrival row must not stop the running turn"
+        );
+    }
+    // An agent message joins the same coalesced row's batch: the wake
+    // brings a new delivery, so it cuts the run again.
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "hello",
+            0,
+        ),
+    );
+    assert_eq!(steering_rows(&worker).len(), 1, "still one coalesced row");
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "an arrival row whose batch holds an agent message must stop the running turn"
+        );
+    }
+    // The row delivers in pull mode (nothing shown, nothing consumed):
+    // the agent message stays unread in the inbox, and the NEXT
+    // bash-only arrival starts a fresh batch — a background wake again.
+    // The older unread agent message must not resurrect the cut through
+    // the live-inbox back door.
+    worker.core.lock().unwrap().busy = false;
+    {
+        let mut core = worker.core.lock().unwrap();
+        let mut item = core.steering.pop_front().expect("the queued arrival row");
+        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, false);
+    }
+    worker.core.lock().unwrap().busy = true;
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(2, 0));
+    {
+        let mut core = worker.core.lock().unwrap();
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "a bash-only arrival row must not stop the turn over an older unread agent message"
+        );
+        // A reminder row covers the whole waiting set, so the unread
+        // agent message behind IT still cuts.
+        core.steering.push_back(QueuedItem {
+            priority: QueuePriority::Background,
+            preview: None,
+            message: "Inbox: 1 unread".to_string(),
+            custom_message: None,
+            agent_message: None,
+            queue_key: Some(INBOX_REMINDER_QUEUE_KEY.to_string()),
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: true,
+            policy: TurnPolicy::Queued,
+            forced_batch: false,
+        });
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "a reminder row over a waiting agent message must stop the running turn"
+        );
+        core.steering.pop_back();
+    }
+    // The carryover: a coalescing arrival keeps the bit while the agent
+    // message still waits (the restored-row path after a restart relies
+    // on the same rule — the batch is gone, the bit rides the row), and
+    // a read that drains the message re-renders it away.
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "hello again",
+            0,
+        ),
+    );
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(4, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "a coalesced row keeps surfacing the waiting agent message"
+        );
+    }
+    {
+        let mut core = worker.core.lock().unwrap();
+        inbox.withdraw_ids(
+            &inbox
+                .waiting_messages()
+                .iter()
+                .map(|message| message.id.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+        );
+        refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "the drained agent message no longer stops the running turn"
+        );
+    }
+    // The carryover never leans on an agent message another row already
+    // delivered: one that waits only on transcript acceptance does not
+    // re-justify the cut after the row's own agent message is consumed.
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "already shown",
+            0,
+        ),
+    );
+    worker.core.lock().unwrap().busy = false;
+    {
+        let mut core = worker.core.lock().unwrap();
+        let mut item = core.steering.pop_front().expect("the shown row");
+        // The inline route shows the agent message; it stays waiting
+        // until the transcript row is accepted.
+        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, true);
+        assert!(
+            !core.inbox_shown_unaccepted.is_empty(),
+            "the delivery marked the agent message shown"
+        );
+    }
+    worker.core.lock().unwrap().busy = true;
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            "the row's own",
+            0,
+        ),
+    );
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(5, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "the row's own waiting agent message must stop the running turn"
+        );
+    }
+    {
+        let mut core = worker.core.lock().unwrap();
+        let own = inbox
+            .waiting_messages()
+            .iter()
+            .find(|message| {
+                message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+                    && message.text.contains("the row's own")
+            })
+            .expect("the row's own agent message")
+            .id
+            .clone();
+        let mut withdraw = std::collections::BTreeSet::new();
+        withdraw.insert(own);
+        inbox.withdraw_ids(&withdraw);
+        refresh_inbox_wake_rows_locked(&mut core, &arrivals, &inbox);
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "an already-shown agent message behind the consumed one must not keep the cut alive"
+        );
+    }
+    // A kernel-notice row (the inbox-off route) is a background wake
+    // whatever the inbox holds, and an admitted prompt still cuts.
+    let mut core = worker.core.lock().unwrap();
+    core.steering.clear();
+    core.steering.push_back(QueuedItem {
+        priority: QueuePriority::Background,
+        preview: None,
+        message: "[bash-done pid:3 exit:0]".to_string(),
+        custom_message: None,
+        agent_message: None,
+        queue_key: Some(KERNEL_NOTICE_QUEUE_KEY.to_string()),
+        admission_id: None,
+        images: Vec::new(),
+        done: None,
+        queue_visible: true,
+        policy: TurnPolicy::Queued,
+        forced_batch: false,
+    });
+    assert!(
+        !steering_cuts_run(&core, Some(&inbox)),
+        "a kernel-notice row must not stop the running turn"
+    );
+    core.steering.push_back(QueuedItem {
+        priority: QueuePriority::Human,
+        preview: None,
+        message: "user prompt".to_string(),
+        custom_message: None,
+        agent_message: None,
+        queue_key: None,
+        admission_id: Some("admission".to_string()),
+        images: Vec::new(),
+        done: None,
+        queue_visible: true,
+        policy: TurnPolicy::Queued,
+        forced_batch: false,
+    });
+    assert!(
+        steering_cuts_run(&core, Some(&inbox)),
+        "an admitted prompt must stop the running turn"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_idle_success_is_held_and_delivers_at_the_hold_expiry() {
     let (worker, inbox, arrivals, _) = routing_state();
@@ -270,4 +497,51 @@ async fn a_sole_follow_up_arrival_waits_out_the_debounce() {
         Lane::FollowUp,
     );
     assert_eq!(hold(&worker), Some(start + DEBOUNCE));
+}
+
+#[tokio::test]
+async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arrival() {
+    let (worker, inbox, arrivals, notify) = routing_state();
+    // 1. Admit an agent message and pick it up inline (marks it shown-unaccepted).
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        pa_core::session_engine::inbox::InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            sender: Some("peer".to_string()),
+            text: "urgent".to_string(),
+            meta: json!({}),
+        },
+    );
+    {
+        let mut core = worker.core.lock().unwrap();
+        let mut item = core.steering.pop_front().expect("agent message arrival");
+        deliver_inbox_arrival_row_for_route_locked(&mut core, &mut item, &arrivals, &inbox, true);
+        assert!(!core.inbox_shown_unaccepted.is_empty());
+    }
+    // 2. While the turn is still running (unaccepted), a bash-done arrives and
+    //    queues an arrival row stamped `deliversAgentMessage: false` because
+    //    the waiting agent message is excluded via `inbox_shown_unaccepted`.
+    worker.core.lock().unwrap().busy = true;
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(7, 0));
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(
+            !steering_cuts_run(&core, Some(&inbox)),
+            "while agent message is shown-unaccepted, bash-done row is background wake"
+        );
+    }
+    // 3. The turn aborts before accepting the inlined row -> clearing
+    //    `inbox_shown_unaccepted` must restore `deliversAgentMessage: true` on
+    //    the queued arrival row so it cuts the next busy turn!
+    {
+        let mut core = worker.core.lock().unwrap();
+        crate::worker::queue::clear_unaccepted_shown_inbox_items_locked(&mut core, Some(&inbox));
+        assert!(
+            steering_cuts_run(&core, Some(&inbox)),
+            "queued arrival row must cut a busy turn once unaccepted agent message remains waiting"
+        );
+    }
 }

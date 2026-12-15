@@ -11,10 +11,13 @@ use serde::Deserialize;
 
 pub const MODEL_PROMPTS_TOML: &str = include_str!("layers/model_prompts.toml");
 
-const MODEL_PROMPT_FILES: &[(&str, &str)] = &[(
-    "bash-over-subprocess.md",
-    include_str!("layers/bash-over-subprocess.md"),
-)];
+const MODEL_PROMPT_FILES: &[(&str, &str)] = &[
+    (
+        "bash-over-subprocess.md",
+        include_str!("layers/bash-over-subprocess.md"),
+    ),
+    ("neon-async-v2.md", include_str!("layers/neon-async-v2.md")),
+];
 
 const USER_MODEL_PROMPTS_TOML: &str = "model-prompts.toml";
 
@@ -638,15 +641,26 @@ files = ["shared.md", "user-only.md"]
         }
         for selector in [
             "prime-inference/internal/deepseek-v4.1-flash",
-            "prime-inference/google/gemini-4-neon",
             "prime-inference/anthropic/claude-opus-5.5",
         ] {
             let resolution = load_model_prompts(Some(selector), dir.path());
             assert!(resolution.errors.is_empty());
             assert!(
                 resolution.extras.is_none(),
-                "{selector} must not get glm prompt"
+                "{selector} must not get shipped model prompts"
             );
+        }
+        for selector in [
+            "prime-inference/google/gemini-4-neon",
+            "google/gemini-4-neon:high",
+        ] {
+            let resolution = load_model_prompts(Some(selector), dir.path());
+            assert!(resolution.errors.is_empty());
+            let extras = resolution
+                .extras
+                .expect("gemini-4-neon* should get neon-async-v2.md");
+            assert!(extras.contains("# Background jobs vs single-reply completion"));
+            assert!(!extras.contains("Never run shell commands through `subprocess`"));
         }
     }
 }

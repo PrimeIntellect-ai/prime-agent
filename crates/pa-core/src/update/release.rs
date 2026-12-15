@@ -57,6 +57,14 @@ pub fn update_user_agent(version: &str) -> String {
     )
 }
 
+/// `PI_SKIP_VERSION_CHECK` skips the update check by presence (even `=0`).
+/// The single spelling of that predicate so callers cannot drift from
+/// [`latest_release`]'s short-circuit.
+#[must_use]
+pub fn version_check_skipped() -> bool {
+    std::env::var("PI_SKIP_VERSION_CHECK").is_ok()
+}
+
 /// Fetch and validate the channel's latest release.
 /// `PI_SKIP_VERSION_CHECK`/`PI_OFFLINE` short-circuit to `None`; a missing or
 /// malformed manifest is `None`, never an error - `Planning` decides skip.
@@ -76,7 +84,7 @@ pub async fn latest_release(
     base_url: &str,
     timeout: Duration,
 ) -> Result<Option<LatestRelease>> {
-    if std::env::var("PI_SKIP_VERSION_CHECK").is_ok() || pa_models::offline::is_catalog_offline() {
+    if version_check_skipped() || pa_models::offline::is_catalog_offline() {
         return Ok(None);
     }
     let manifest_path =

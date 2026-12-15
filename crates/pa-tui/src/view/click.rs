@@ -310,18 +310,18 @@ impl AgentView {
                 return Some(ClickAction::ToggleEditDiffs(section.entry));
             }
         }
-        (matches!(
-            entry,
+        let expandable = match entry {
+            ChatEntry::AgentMessage(row) => !row.expanded_only,
             ChatEntry::Tool(_)
-                | ChatEntry::BashExecution(_)
-                | ChatEntry::AgentMessage(_)
-                | ChatEntry::ShellCompletion(_)
-                | ChatEntry::CompactionSummary { .. }
-                | ChatEntry::RefinementOutcome(_)
-                | ChatEntry::SkillInvocation(_)
-                | ChatEntry::InjectedPrompt(_)
-        ))
-        .then_some(ClickAction::ToggleCardExpansion(section.entry))
+            | ChatEntry::BashExecution(_)
+            | ChatEntry::ShellCompletion(_)
+            | ChatEntry::CompactionSummary { .. }
+            | ChatEntry::RefinementOutcome(_)
+            | ChatEntry::SkillInvocation(_)
+            | ChatEntry::InjectedPrompt(_) => true,
+            _ => false,
+        };
+        expandable.then_some(ClickAction::ToggleCardExpansion(section.entry))
     }
 }
 

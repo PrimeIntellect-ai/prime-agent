@@ -433,6 +433,13 @@ pub(super) fn summaries_from_roster(
                 first_message: row_str(&session, "firstMessage")
                     .map(|text| truncate_chars(text, AGENT_OBSERVE_PREVIEW_MAX_CHARS)),
                 session_file: row_str(&session, "sessionFile").map(str::to_string),
+                // The error/context observability fields (operator
+                // directive 2026-12-06) ride the roster row when the
+                // worker's summary carries them.
+                last_error: row_str(&session, "lastError").map(str::to_string),
+                last_error_at: session.get("lastErrorAt").and_then(Value::as_i64),
+                context_tokens: session.get("contextTokens").and_then(Value::as_u64),
+                context_window: session.get("contextWindow").and_then(Value::as_u64),
             })
         })
         .collect()

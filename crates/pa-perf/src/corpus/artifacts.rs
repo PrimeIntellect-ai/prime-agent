@@ -220,6 +220,7 @@ pub(crate) fn spawn_child(
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })?;
         written.push(child_file.clone());
         if depth < tree.max_depth {

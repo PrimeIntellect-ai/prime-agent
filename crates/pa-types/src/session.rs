@@ -241,21 +241,18 @@ pub struct CustomEntry {
     pub custom_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
-    #[serde(flatten)]
-    pub rest: JsonMap,
 }
 
 /// `type: "child_usage_attributed"`: a legacy RLM child usage delta folded
 /// into a parent assistant message. Read for old transcripts; never written.
+/// Extra fields old writers recorded (the `origin` label) survive verbatim
+/// in [`EntryBase::rest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildUsageAttributionEntry {
     pub target_id: String,
     pub child_usage: Usage,
     pub aggregate_usage: Usage,
-    /// Fields old writers recorded (the `origin` label), kept verbatim.
-    #[serde(flatten)]
-    pub rest: JsonMap,
 }
 
 /// `type: "label"`: a tree-node label set from the UI.
@@ -335,8 +332,6 @@ pub struct CustomMessageEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     pub display: bool,
-    #[serde(flatten)]
-    pub rest: JsonMap,
 }
 
 /// One line of a session JSONL file: the header on line one, then tree entries sharing `id`,
@@ -345,118 +340,88 @@ pub struct CustomMessageEntry {
 /// Deserialization is catch-all like the TS loader: an unknown `type`, or a known kind whose
 /// payload fails validation, degrades verbatim to [`FileEntry::Unknown`] instead of failing the
 /// whole session load.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileEntry {
-    #[serde(rename = "session")]
     Header {
-        #[serde(flatten)]
         header: SessionHeader,
     },
     Message {
         message: AgentMessage,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ToolStarted {
-        #[serde(flatten)]
         payload: ToolStartedEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ToolProgress {
-        #[serde(flatten)]
         payload: ToolProgressEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ThinkingLevelChange {
-        #[serde(flatten)]
         payload: ThinkingLevelChangeEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ServiceTierChange {
-        #[serde(flatten)]
         payload: ServiceTierChangeEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ModelChange {
-        #[serde(flatten)]
         payload: ModelChangeEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     Compaction {
-        #[serde(flatten)]
         payload: CompactionEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     BranchSummary {
-        #[serde(flatten)]
         payload: BranchSummaryEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     Custom {
-        #[serde(flatten)]
         payload: CustomEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     ChildUsageAttributed {
-        #[serde(flatten)]
         payload: ChildUsageAttributionEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     Label {
-        #[serde(flatten)]
         payload: LabelEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     SessionInfo {
-        #[serde(flatten)]
         payload: SessionInfoEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     SessionState {
-        #[serde(flatten)]
         payload: SessionStateEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     GitState {
-        #[serde(flatten)]
         payload: GitStateEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     CustomMessage {
-        #[serde(flatten)]
         payload: CustomMessageEntry,
-        #[serde(flatten)]
         base: EntryBase,
     },
     /// An entry this version does not model (unknown `type` tag or failed
     /// payload); preserved verbatim.
     Unknown {
-        #[serde(flatten)]
         rest: JsonMap,
     },
 }
 
-/// Internally-tagged deserialization form of [`FileEntry`] over the known
-/// types; [`FileEntry`] falls back to [`FileEntry::Unknown`] for the rest.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// Internally-tagged form of [`FileEntry`] over the known types;
+/// [`FileEntry`] falls back to [`FileEntry::Unknown`] for the rest.
+///
+/// The known variants serialize through this enum's derive as well: the
+/// payload and base structs flatten the same way on both sides, so a new
+/// field on any payload is picked up automatically. [`FileEntry`] itself
+/// cannot take the derive — the internally-tagged derive would prepend
+/// `type: "unknown"` to the catch-all row and duplicate the preserved
+/// `type` key that row already carries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -588,6 +553,53 @@ impl From<KnownFileEntry> for FileEntry {
             KnownFileEntry::CustomMessage { payload, base } => {
                 Self::CustomMessage { payload, base }
             }
+        }
+    }
+}
+
+impl TryFrom<FileEntry> for KnownFileEntry {
+    type Error = FileEntry;
+
+    fn try_from(entry: FileEntry) -> Result<Self, Self::Error> {
+        let known = match entry {
+            FileEntry::Header { header } => Self::Header { header },
+            FileEntry::Message { message, base } => Self::Message { message, base },
+            FileEntry::ToolStarted { payload, base } => Self::ToolStarted { payload, base },
+            FileEntry::ToolProgress { payload, base } => Self::ToolProgress { payload, base },
+            FileEntry::ThinkingLevelChange { payload, base } => {
+                Self::ThinkingLevelChange { payload, base }
+            }
+            FileEntry::ServiceTierChange { payload, base } => {
+                Self::ServiceTierChange { payload, base }
+            }
+            FileEntry::ModelChange { payload, base } => Self::ModelChange { payload, base },
+            FileEntry::Compaction { payload, base } => Self::Compaction { payload, base },
+            FileEntry::BranchSummary { payload, base } => Self::BranchSummary { payload, base },
+            FileEntry::Custom { payload, base } => Self::Custom { payload, base },
+            FileEntry::ChildUsageAttributed { payload, base } => {
+                Self::ChildUsageAttributed { payload, base }
+            }
+            FileEntry::Label { payload, base } => Self::Label { payload, base },
+            FileEntry::SessionInfo { payload, base } => Self::SessionInfo { payload, base },
+            FileEntry::SessionState { payload, base } => Self::SessionState { payload, base },
+            FileEntry::GitState { payload, base } => Self::GitState { payload, base },
+            FileEntry::CustomMessage { payload, base } => Self::CustomMessage { payload, base },
+            unknown @ FileEntry::Unknown { .. } => return Err(unknown),
+        };
+        Ok(known)
+    }
+}
+
+impl Serialize for FileEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            // The catch-all row serializes verbatim: the internally-tagged
+            // derive would prepend `type: "unknown"` and duplicate the
+            // preserved `type` key the row already carries.
+            FileEntry::Unknown { rest } => rest.serialize(serializer),
+            known => KnownFileEntry::try_from(known.clone())
+                .expect("every non-Unknown FileEntry is a KnownFileEntry")
+                .serialize(serializer),
         }
     }
 }
@@ -821,5 +833,150 @@ mod tests {
             parsed,
             [true, false, false, false, false, false, false, false]
         );
+    }
+
+    /// Recursive JSON deserializer that rejects any duplicate object key at any
+    /// nesting depth (unlike `serde_json::Value`, which silently overwrites).
+    struct NoDuplicateKeys;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for NoDuplicateKeys {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = ();
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_str<E>(self, _: &str) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_unit<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_none<E>(self) -> Result<(), E> {
+                    Ok(())
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<(), A::Error> {
+                    while seq.next_element_seed(NoDuplicateKeys)?.is_some() {}
+                    Ok(())
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<(), A::Error> {
+                    let mut seen = std::collections::HashSet::<String>::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON key: {key}"
+                            )));
+                        }
+                        map.next_value_seed(NoDuplicateKeys)?;
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    fn assert_no_duplicate_keys(json: &str) {
+        let mut de = serde_json::Deserializer::from_str(json);
+        serde::de::DeserializeSeed::deserialize(NoDuplicateKeys, &mut de)
+            .unwrap_or_else(|err| panic!("serialized JSON has duplicate keys ({err}): {json}"));
+    }
+
+    #[test]
+    fn every_file_entry_variant_roundtrips_without_duplicate_json_keys() {
+        let samples = [
+            r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/w","extraHeader":1}"#,
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1},"extraMsg":true}"#,
+            r#"{"type":"tool_started","id":"ts1","parentId":"m1","timestamp":"2026-01-01T00:00:02Z","toolCallId":"c1","toolName":"python_repl","args":{"code":"1"},"extra":1}"#,
+            r#"{"type":"tool_progress","id":"tp1","parentId":"ts1","timestamp":"2026-01-01T00:00:03Z","toolCallId":"c1","toolName":"python_repl","elapsedMs":500,"extra":2}"#,
+            r#"{"type":"thinking_level_change","id":"tl1","parentId":"tp1","timestamp":"2026-01-01T00:00:04Z","thinkingLevel":"high","extra":3}"#,
+            r#"{"type":"service_tier_change","id":"st1","parentId":"tl1","timestamp":"2026-01-01T00:00:05Z","serviceTier":null,"extra":4}"#,
+            r#"{"type":"model_change","id":"mc1","parentId":"st1","timestamp":"2026-01-01T00:00:06Z","provider":"openai","modelId":"gpt-5","extra":5}"#,
+            r#"{"type":"compaction","id":"cp1","parentId":"mc1","timestamp":"2026-01-01T00:00:07Z","summary":"sum","firstKeptEntryId":"m1","tokensBefore":1000,"extra":6}"#,
+            r#"{"type":"branch_summary","id":"bs1","parentId":"cp1","timestamp":"2026-01-01T00:00:08Z","fromId":"m1","summary":"bsum","extra":7}"#,
+            r#"{"type":"custom","id":"cu1","parentId":"bs1","timestamp":"2026-01-01T00:00:09Z","customType":"my_custom","data":{"k":"v"},"extraCustom":"kept"}"#,
+            r#"{"type":"child_usage_attributed","id":"ca1","parentId":"cu1","timestamp":"2026-01-01T00:00:10Z","targetId":"m1","childUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"aggregateUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"extra":8}"#,
+            r#"{"type":"label","id":"lb1","parentId":"ca1","timestamp":"2026-01-01T00:00:11Z","targetId":"m1","label":"good","extra":9}"#,
+            r#"{"type":"session_info","id":"si1","parentId":"lb1","timestamp":"2026-01-01T00:00:12Z","name":"my-session","extra":10}"#,
+            r#"{"type":"session_state","id":"ss1","parentId":"si1","timestamp":"2026-01-01T00:00:13Z","state":{"status":"active"},"extra":11}"#,
+            r#"{"type":"git_state","id":"gs1","parentId":"ss1","timestamp":"2026-01-01T00:00:14Z","git":{"branch":"main"},"extra":12}"#,
+            r#"{"type":"custom_message","id":"cm1","parentId":"gs1","timestamp":"2026-01-01T00:00:15Z","customType":"note","content":"hello","display":true,"extraCm":"kept2"}"#,
+            r#"{"type":"request_started","id":"u1","parentId":"cm1","timestamp":"2026-01-01T00:00:16Z","request_id":"r1","session_id":"s1"}"#,
+        ];
+        for json in samples {
+            let parsed = entry(json);
+            let out = serde_json::to_string(&parsed).expect("serialize entry");
+            assert_no_duplicate_keys(&out);
+            let original: Value = serde_json::from_str(json).unwrap();
+            let reparsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(original, reparsed, "round trip mismatch: {out}");
+        }
+    }
+
+    #[test]
+    fn double_flatten_payloads_never_capture_each_others_keys() {
+        // The duplicate-key source was deserialization: a payload struct
+        // carrying its own `#[serde(flatten)] rest` next to `EntryBase.rest`
+        // claims no keys, so both maps captured each other's fields on load
+        // and the derived serialization wrote them twice. The payload `rest`
+        // fields are gone: unknown fields now live only in `EntryBase.rest`.
+        let json = r#"{"type":"custom","id":"cu1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","customType":"my_custom","data":{"k":"v"},"extraCustom":"kept"}"#;
+        let FileEntry::Custom { payload, base } = entry(json) else {
+            panic!("expected a custom entry");
+        };
+        assert_eq!(payload.custom_type, "my_custom");
+        let mut only_unknowns = JsonMap::new();
+        only_unknowns.insert("extraCustom".to_string(), Value::from("kept"));
+        assert_eq!(
+            base.rest, only_unknowns,
+            "only genuinely unknown fields survive in EntryBase.rest"
+        );
+        let out = serde_json::to_string(&entry(json)).expect("serialize entry");
+        assert_no_duplicate_keys(&out);
+        let reparsed: Value = serde_json::from_str(&out).unwrap();
+        let original: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(original, reparsed, "round trip mismatch: {out}");
+    }
+
+    #[test]
+    fn old_child_usage_attribution_fields_survive_verbatim_in_base_rest() {
+        let json = r#"{"type":"child_usage_attributed","id":"ca1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","targetId":"m1","childUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"aggregateUsage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"origin":"engine"}"#;
+        let FileEntry::ChildUsageAttributed { payload, base } = entry(json) else {
+            panic!("expected a child usage attribution entry");
+        };
+        assert_eq!(payload.target_id, "m1");
+        assert_eq!(
+            base.rest.get("origin"),
+            Some(&Value::String("engine".to_string())),
+            "the old writer's origin label survives verbatim in EntryBase.rest"
+        );
+        let out = serde_json::to_string(&entry(json)).expect("serialize entry");
+        assert_no_duplicate_keys(&out);
+        let reparsed: Value = serde_json::from_str(&out).unwrap();
+        let original: Value = serde_json::from_str(json).unwrap();
+        assert_eq!(original, reparsed, "round trip mismatch: {out}");
     }
 }

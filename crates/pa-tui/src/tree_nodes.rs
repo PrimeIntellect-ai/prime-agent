@@ -180,7 +180,6 @@ mod tests {
                 payload: pa_types::session::CustomEntry {
                     custom_type: "x".to_string(),
                     data: None,
-                    rest: Map::default(),
                 },
                 base: pa_types::session::EntryBase {
                     id: Some(id.to_string()),

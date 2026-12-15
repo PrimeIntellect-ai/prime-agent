@@ -101,7 +101,6 @@ impl SessionManager {
                 content,
                 display,
                 details,
-                rest: serde_json::Map::default(),
             },
             base,
         })?;

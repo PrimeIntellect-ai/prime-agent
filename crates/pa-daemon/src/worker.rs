@@ -34,14 +34,17 @@ pub(crate) use queue::{
     admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
     consume_shown_inbox_items_locked, continues_session_work,
     deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
-    parse_custom_message, parse_prompt_images, queue_lanes, queued_bash_completion_notices,
-    queued_cell_completion_deliveries, refresh_inbox_wake_rows_locked, restore_queue_snapshot,
-    restored_turn_policy, row_wakes_a_cell, withdraw_bash_completion_notice,
-    withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle,
-    ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY,
-    PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED,
-    SIDE_QUESTION_SETTLE_TIMEOUT,
+    inbox_wake_delivers_agent_message, parse_custom_message, parse_prompt_images, queue_lanes,
+    queued_bash_completion_notices, queued_cell_completion_deliveries,
+    refresh_inbox_wake_rows_locked, restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell,
+    steering_cuts_run, withdraw_bash_completion_notice, withdraw_drained_inbox_notice,
+    QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR,
+    INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY,
+    QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
+// The turn-stop rule's unit test reads the kernel-notice marker directly.
+#[cfg(test)]
+pub(crate) use queue::KERNEL_NOTICE_QUEUE_KEY;
 
 mod create;
 mod turn;
@@ -319,6 +322,7 @@ impl Worker {
             turn_cancelled: false,
             turn_completed: false,
             last_turn_error: None,
+            last_user_refine_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -331,6 +335,7 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,
@@ -342,6 +347,7 @@ impl Worker {
             forced_all_steering: false,
             retry_abort_requested: false,
             queued_input_suspended: false,
+            abort_suspended_queue: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
@@ -355,16 +361,34 @@ impl Worker {
         let active_session_id = config.active_session_id.clone();
         let script = config.script.clone();
         let core = Arc::new(Mutex::new(core));
+        let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
         // TS `_steeringStopPending`: a queued steer stops the running turn
         // at its next boundary — the follow-up lane never stops the run.
+        // A background wake row never stops a running turn; it delivers
+        // at the turn's natural end instead.
+        // The probe's inbox seam: the engine that owns the live inbox is
+        // built after the probe (the probe rides the engine's own
+        // config), so the slot below takes the engine's weak handle
+        // once it exists.
+        let inbox_engine_slot: Arc<
+            Mutex<Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>>,
+        > = Arc::new(Mutex::new(None));
         let queued_steering_probe: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = Some({
             let core = Arc::clone(&core);
+            let probe_inbox = Arc::clone(&inbox_engine_slot);
             std::sync::Arc::new(move || {
-                !core
+                let inbox = probe_inbox
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .steering
-                    .is_empty()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(|engine| engine.inbox());
+                steering_cuts_run(
+                    &core
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    inbox.as_ref(),
+                )
             })
         });
         // Shared worker recovery journal: the turn runner persists queue
@@ -424,7 +448,6 @@ impl Worker {
         // The coalescing arrival batch the queued short notice covers:
         // shared by the kernel-notice sink and the agent-message
         // delivery route, so both classes extend the same batch.
-        let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
         // The turn runner's passivation context: shared by both engine
         // branches below (the roster context after them moves the worker
         // token into its queue; the decision engine takes a clone).
@@ -529,6 +552,11 @@ impl Worker {
                     }
                 }
             };
+            // The turn-stop probe's inbox seam: the live inbox the
+            // background-wake rule reads hangs on the agent engine, so
+            // the slot built with the probe takes it here.
+            *inbox_engine_slot.lock().unwrap() =
+                agent_engine.as_ref().map(std::sync::Arc::downgrade);
             // The goal continuation seam (TS `getContinuationMessages`):
             // the worker owns the queue and gates, the engine owns the mint.
             if let Some(concrete) = agent_engine.as_ref() {
@@ -739,10 +767,9 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            if engine.push_to_live_inbox(&inbox, fields, now).is_some() {
-                                return;
-                            }
+                            let _ = engine.push_to_live_inbox_unbounded(&inbox, fields, now);
                         }
+                        return;
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.

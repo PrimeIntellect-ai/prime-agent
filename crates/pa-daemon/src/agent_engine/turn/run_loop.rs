@@ -5,6 +5,39 @@ use super::{
     OverflowArmRun, TurnAdmission, TurnPrompt, TurnResult,
 };
 
+/// The summary's `lastError` cap (operator directive 2026-12-06): the row
+/// is an inspection signal, not a log, so an error longer than this
+/// truncates with an ellipsis.
+const LAST_ERROR_MAX_CHARS: usize = 512;
+
+impl AgentSessionEngine {
+    /// Record the failed turn's error for the summary surfaces (see
+    /// [`Self::last_turn_error`]): capped at [`LAST_ERROR_MAX_CHARS`],
+    /// stamped with the wall clock.
+    pub(in crate::agent_engine) fn note_turn_error(&self, error: &str) {
+        let compact = if error.chars().count() > LAST_ERROR_MAX_CHARS {
+            let kept: String = error.chars().take(LAST_ERROR_MAX_CHARS - 3).collect();
+            format!("{}...", kept.trim_end())
+        } else {
+            error.to_string()
+        };
+        let recorded_at = crate::util::now_ms() as i64;
+        *self
+            .last_turn_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((compact, recorded_at));
+    }
+
+    /// Clear the recorded turn error: the turn settled with a clean
+    /// non-error assistant reply.
+    pub(in crate::agent_engine) fn clear_turn_error(&self) {
+        *self
+            .last_turn_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 impl AgentSessionEngine {
     /// Map a wire/settings queue mode ("all"/"one-at-a-time") onto the
     /// agent's `QueueMode`; an unknown value keeps the default.
@@ -66,8 +99,11 @@ impl AgentSessionEngine {
             let turn = self.run_model_turn(admission, &prompt, &boundary_passed, aborted, emit);
             match turn {
                 TurnResult::Message(_assistant) => {
-                    // A settled non-error turn resets the overflow state.
+                    // A settled non-error turn resets the overflow state and
+                    // clears the recorded turn error: the reply answers for
+                    // whatever failed before it.
                     self.reset_overflow_recovery();
+                    self.clear_turn_error();
                     // A parked session that completes a model call has its quota back:
                     // clear the park and resume; an early success queues a marker so the
                     // interrupted task continues.
@@ -89,6 +125,9 @@ impl AgentSessionEngine {
                     return;
                 }
                 TurnResult::Error { error, assistant } => {
+                    // The failed turn's error rides the summary surfaces
+                    // (cleared by the next clean reply).
+                    self.note_turn_error(&error);
                     // A context-overflow error triggers one compact-and-retry attempt.
                     let arm = assistant.map_or(OverflowArmRun::NotApplicable, |assistant| {
                         self.run_overflow_compaction(&assistant, emit)

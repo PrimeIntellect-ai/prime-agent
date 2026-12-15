@@ -6,7 +6,8 @@ use serde_json::{json, Map};
 use crate::event_stream::AssistantMessageEventExt;
 use crate::providers::anthropic::{stream_anthropic, AnthropicOptions};
 use crate::types::{
-    AssistantContent, Context, Model, StopReason, StreamOptions, ThinkingContent, ToolCall,
+    AssistantContent, CacheRetention, Context, Model, StopReason, StreamOptions, ThinkingContent,
+    ToolCall, Usage,
 };
 
 #[tokio::test]
@@ -253,6 +254,107 @@ data: {"type":"message_stop"}"#,
         .to_string()
 }
 
+/// Discussion #4453: `message_start` reports the usage counters inside `message.usage` (never flat
+/// on `message`), and a later `message_delta` that only repeats `output_tokens` must not lose the
+/// startup input and cache counts. The SSE script is Anthropic's documented basic streaming
+/// example, extended with startup cache counts.
+#[tokio::test]
+async fn message_start_usage_is_read_from_message_usage() {
+    let mut sse = [
+        r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_usage","usage":{"input_tokens":25,"output_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":200}}}"#,
+        r#"event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#,
+        r#"event: message_stop
+data: {"type":"message_stop"}"#,
+    ]
+    .join("\n\n");
+    sse.push_str("\n\n");
+
+    let usage = stream_final_usage(sse, None).await;
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write,
+            usage.total_tokens
+        ),
+        (25, 15, 100, 200, 340)
+    );
+    // Configured rates ($3/M input, $15/M output, $0.30/M cache read, $3.75/M cache write).
+    assert!((usage.cost.input.as_f64() - 0.000_075).abs() < 1e-12);
+    assert!((usage.cost.output.as_f64() - 0.000_225).abs() < 1e-12);
+    assert!((usage.cost.cache_read.as_f64() - 0.000_03).abs() < 1e-12);
+    assert!((usage.cost.cache_write.as_f64() - 0.000_75).abs() < 1e-12);
+    assert!((usage.cost.total.as_f64() - 0.001_08).abs() < 1e-12);
+}
+
+/// Discussion #4453: the `cache_creation` 5m/1h breakdown is nested inside `message.usage` too.
+/// With cache retention on and standard Anthropic cache pricing, the split blends the cache-write
+/// rate applied to `cache_creation_input_tokens`.
+#[tokio::test]
+async fn message_start_cache_creation_breakdown_blends_write_rate() {
+    let mut sse = [
+        r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_cache","usage":{"input_tokens":2048,"output_tokens":503,"cache_read_input_tokens":1800,"cache_creation_input_tokens":248,"cache_creation":{"ephemeral_5m_input_tokens":148,"ephemeral_1h_input_tokens":100}}}}"#,
+        r#"event: message_stop
+data: {"type":"message_stop"}"#,
+    ]
+    .join("\n\n");
+    sse.push_str("\n\n");
+
+    let usage = stream_final_usage(sse, Some(CacheRetention::Short)).await;
+    assert_eq!(
+        (
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_write
+        ),
+        (2048, 503, 1800, 248)
+    );
+    // Blended write rate: $3/M * (148 * 1.25 + 100 * 2) / 248 = $4.657258.../M on 248 tokens.
+    let blended_write = 3.0 * (148.0 * 1.25 + 100.0 * 2.0) / 248.0;
+    assert!(
+        (usage.cost.cache_write.as_f64() - 248.0 * blended_write / 1_000_000.0).abs() < 1e-12,
+        "cache write cost {}",
+        usage.cost.cache_write.as_f64()
+    );
+    assert!((usage.cost.total.as_f64() - 0.015_384).abs() < 1e-9);
+}
+
+/// Stream one SSE script against a priced Claude model to completion and return the final usage.
+async fn stream_final_usage(sse: String, cache_retention: Option<CacheRetention>) -> Usage {
+    let (addr, _head_rx) = serve_sse_capturing_head(sse).await;
+    let model: Model = serde_json::from_value(json!({
+        "id": "claude-test", "name": "Claude Test", "api": "anthropic-messages",
+        "provider": "anthropic", "baseUrl": format!("http://{addr}"), "reasoning": false,
+        "input": ["text"],
+        "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75},
+        "contextWindow": 128_000, "maxTokens": 8192
+    }))
+    .unwrap();
+    let options = AnthropicOptions::from_base(StreamOptions {
+        api_key: Some("sk-ant-api-test".into()),
+        cache_retention,
+        ..Default::default()
+    });
+    let mut reader = stream_anthropic(
+        &model,
+        &Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        },
+        Some(&options),
+    );
+    let mut final_usage = None;
+    while let Some(event) = reader.next_event().await {
+        final_usage = Some(event.partial().usage);
+    }
+    final_usage.expect("at least one event")
+}
 /// The messages POST carries exactly one `content-type: application/json`
 /// label; a strict anthropic-compatible frontend 400s without it.
 #[tokio::test]

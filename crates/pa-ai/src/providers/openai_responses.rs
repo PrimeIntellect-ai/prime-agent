@@ -90,13 +90,25 @@ pub struct OpenAIResponsesOptions {
 
 impl OpenAIResponsesOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let service_tier = base.service_tier;
         Self {
             base,
             reasoning_effort: None,
             reasoning_summary: None,
-            service_tier: None,
+            service_tier,
         }
     }
+}
+
+fn resolve_request_service_tier(
+    model: &Model,
+    options: &OpenAIResponsesOptions,
+) -> Option<ServiceTier> {
+    // GitHub Copilot rejects the service_tier FIELD itself (400) for every value.
+    if model.provider == "github-copilot" {
+        return None;
+    }
+    options.service_tier.or(options.base.service_tier)
 }
 
 pub fn stream_openai_responses(
@@ -224,11 +236,10 @@ fn build_params(model: &Model, context: &Context, options: &OpenAIResponsesOptio
     if let Some(temperature) = options.base.temperature {
         params.insert("temperature".into(), json!(temperature));
     }
-    // GitHub Copilot rejects the service_tier FIELD itself (400) for every value.
-    if options.service_tier.is_some() && model.provider != "github-copilot" {
+    if let Some(service_tier) = resolve_request_service_tier(model, options) {
         params.insert(
             "service_tier".into(),
-            serde_json::to_value(options.service_tier).unwrap_or(Value::Null),
+            serde_json::to_value(service_tier).unwrap_or(Value::Null),
         );
     }
     if let Some(tools) = &context.tools {
@@ -350,7 +361,7 @@ async fn run_stream(
 
     let model_id = model.id.clone();
     let hooks = ResponsesStreamHooks {
-        request_service_tier: options.service_tier,
+        request_service_tier: resolve_request_service_tier(model, &options),
         resolve_service_tier: None,
         apply_service_tier_pricing: Some(Box::new(move |usage, service_tier| {
             apply_service_tier_pricing(usage, service_tier.as_deref(), &model_id);
@@ -461,11 +472,12 @@ pub fn stream_simple_openai_responses(
         .and_then(|options| options.reasoning)
         .map(|reasoning| clamp_thinking_level(model, reasoning));
     let reasoning_effort = clamped_reasoning.filter(|level| *level != ModelThinkingLevel::Off);
+    let service_tier = base.service_tier;
     let stream_options = OpenAIResponsesOptions {
         base,
         reasoning_effort,
         reasoning_summary: None,
-        service_tier: None,
+        service_tier,
     };
     stream_openai_responses(model, context, Some(&stream_options))
 }
@@ -603,6 +615,100 @@ mod tests {
         assert_eq!(
             params.get("reasoning"),
             Some(&json!({ "effort": "xhigh", "summary": "auto" }))
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_simple_forwards_service_tier_and_omits_for_github_copilot() {
+        let capture = |model: &Model, tier: Option<ServiceTier>| {
+            let model = model.clone();
+            async move {
+                let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+                let captured_for_hook = std::sync::Arc::clone(&captured);
+                let signal = tokio_util::sync::CancellationToken::new();
+                let signal_for_hook = signal.clone();
+                let mut options = SimpleStreamOptions::default();
+                options.base.api_key = Some("sk-test".to_string());
+                options.base.service_tier = tier;
+                options.base.signal = Some(signal);
+                options.base.on_payload = Some(std::sync::Arc::new(move |payload, _| {
+                    *captured_for_hook.lock().unwrap() = Some(payload);
+                    signal_for_hook.cancel();
+                    None
+                }));
+                let context = Context {
+                    system_prompt: None,
+                    messages: vec![crate::types::Message::User(crate::types::UserMessage {
+                        content: pa_types::ai::UserContent::Text("hi".to_string()),
+                        timestamp: 0,
+                        rest: serde_json::Map::new(),
+                    })],
+                    tools: None,
+                };
+                let result = stream_simple_openai_responses(&model, &context, Some(&options))
+                    .result()
+                    .await;
+                assert_eq!(result.stop_reason, StopReason::Aborted);
+                let payload = captured
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("on_payload captured outgoing JSON");
+                payload
+            }
+        };
+
+        let mut openai_model = compat_model(serde_json::json!({}));
+        openai_model.id = "gpt-5.5".to_string();
+        openai_model.provider = "openai".to_string();
+
+        assert_eq!(
+            capture(&openai_model, Some(ServiceTier::Priority)).await["service_tier"],
+            json!("priority")
+        );
+        assert_eq!(
+            capture(&openai_model, Some(ServiceTier::Flex)).await["service_tier"],
+            json!("flex")
+        );
+        assert_eq!(
+            capture(&openai_model, Some(ServiceTier::Default)).await["service_tier"],
+            json!("default")
+        );
+        assert!(capture(&openai_model, None)
+            .await
+            .get("service_tier")
+            .is_none());
+
+        let mut copilot_model = openai_model.clone();
+        copilot_model.provider = "github-copilot".to_string();
+        assert!(capture(&copilot_model, Some(ServiceTier::Priority))
+            .await
+            .get("service_tier")
+            .is_none());
+        let copilot_opts = OpenAIResponsesOptions {
+            base: StreamOptions {
+                service_tier: Some(ServiceTier::Priority),
+                ..Default::default()
+            },
+            service_tier: Some(ServiceTier::Priority),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_request_service_tier(&copilot_model, &copilot_opts),
+            None
+        );
+
+        let override_opts = OpenAIResponsesOptions {
+            base: StreamOptions {
+                service_tier: Some(ServiceTier::Priority),
+                ..Default::default()
+            },
+            service_tier: Some(ServiceTier::Flex),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_request_service_tier(&openai_model, &override_opts),
+            Some(ServiceTier::Flex)
         );
     }
 }

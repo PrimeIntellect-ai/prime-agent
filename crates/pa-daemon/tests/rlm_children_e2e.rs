@@ -232,6 +232,7 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path, depth: u32) -> Super
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -257,6 +258,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
@@ -299,6 +301,7 @@ async fn rlm_spawn_cwd_starts_the_child_in_that_directory() {
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -501,17 +504,20 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
 
     // Collect: settled snapshot of the child, and the selector errors.
     let results = children
-        .collect(vec![handle.rlm_child_id.clone()], 5_000)
+        .collect(vec![handle.rlm_child_id.clone()], 5_000, false)
         .await
         .expect("collect");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].status, "done");
     assert!(results[0].settled);
     assert_eq!(results[0].answer_preview.as_deref(), Some("child answer"));
-    let snapshot = children.collect(vec![], 0).await.expect("collect all");
+    let snapshot = children
+        .collect(vec![], 0, false)
+        .await
+        .expect("collect all");
     assert_eq!(snapshot.len(), 1);
     let missing = children
-        .collect(vec!["ghost".to_string()], 0)
+        .collect(vec!["ghost".to_string()], 0, false)
         .await
         .expect_err("unknown selector");
     assert_eq!(
@@ -570,7 +576,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     // TS #2388 F4: a just-deleted target resolves immediately to the settled cancelled
     // envelope its delete receipt promised (by child id or name), without the timeout budget.
     let cancelled = children
-        .collect(vec![handle.rlm_child_id.clone()], 0)
+        .collect(vec![handle.rlm_child_id.clone()], 0, false)
         .await
         .expect("collect the deleted child by id");
     assert_eq!(cancelled.len(), 1);
@@ -583,7 +589,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         Some("Deleted by parent orchestrator")
     );
     let cancelled_by_name = children
-        .collect(vec!["worker-a".to_string()], 0)
+        .collect(vec!["worker-a".to_string()], 0, false)
         .await
         .expect("collect the deleted child by name");
     assert_eq!(cancelled_by_name.len(), 1);
@@ -596,7 +602,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
     );
     // An unknown selector keeps the TS miss.
     let missing = children
-        .collect(vec!["ghost".to_string()], 0)
+        .collect(vec!["ghost".to_string()], 0, false)
         .await
         .expect_err("unknown selector");
     assert_eq!(
@@ -611,7 +617,7 @@ async fn rlm_children_spawn_roster_collect_delete_end_to_end() {
         .expect("respawn under the freed name");
     children.notify_turn_done();
     let live = children
-        .collect(vec!["worker-a".to_string()], 0)
+        .collect(vec!["worker-a".to_string()], 0, false)
         .await
         .expect("collect the live respawn");
     assert_eq!(live.len(), 1);
@@ -647,6 +653,7 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
         // the parent is in-memory and its session file is empty.
         session_file: Some(String::new()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -692,7 +699,7 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
     assert_eq!(settled.rlm_child_id, handle.rlm_child_id);
     assert_eq!(settled.status, "completed");
     let collected = children
-        .collect(vec![handle.rlm_child_id.clone()], 5_000)
+        .collect(vec![handle.rlm_child_id.clone()], 5_000, false)
         .await
         .expect("collect");
     assert_eq!(collected.len(), 1);
@@ -860,6 +867,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
             session_id: Some(parent.session_id.clone()),
             session_file: Some(parent.session_file.clone()),
             thinking: None,
+            subagent_effort: None,
             child_script: None,
             refine_child: false,
         });
@@ -870,6 +878,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         name: Some("system-1".to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
         spawned_by_request_id: None,
@@ -1119,6 +1128,7 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
             session_id: Some(parent.session_id.clone()),
             session_file: Some(parent.session_file.clone()),
             thinking: None,
+            subagent_effort: None,
             child_script: None,
             refine_child: false,
         });
@@ -1129,6 +1139,7 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
         name: Some("system-1".to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
         spawned_by_request_id: None,
@@ -1333,7 +1344,7 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
     let deferred_file = child_session_file(&deferred.session_dir);
 
     let selected_result = children
-        .collect(vec![selected.rlm_child_id.clone()], 10_000)
+        .collect(vec![selected.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect selected child");
     assert_eq!(selected_result.len(), 1);
@@ -1354,7 +1365,7 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
 
     children.notify_turn_done();
     let deferred_result = children
-        .collect(vec![deferred.rlm_child_id.clone()], 10_000)
+        .collect(vec![deferred.rlm_child_id.clone()], 10_000, false)
         .await
         .expect("collect child released at the turn boundary");
     assert_eq!(deferred_result.len(), 1);
@@ -1369,6 +1380,7 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
         .collect(
             vec![selected.rlm_child_id.clone(), deferred.rlm_child_id.clone()],
             1_000,
+            false,
         )
         .await
         .expect("repeat collect does not resend either prompt");

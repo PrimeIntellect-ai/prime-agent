@@ -141,16 +141,40 @@ pub fn is_permanent_provider_failure_kind(
         // A payment failure never refills mid-ladder, so it settles on
         // the first attempt (the disclosure row still fires).
         Some("invalid_request" | "refusal" | "permission" | "safety" | "payment_required") => true,
-        // Auth retries once before it can be marked stale; an incomplete
-        // reply retries once before its turn fails.
-        Some("auth" | INCOMPLETE_REPLY_KIND) => retries_performed > 0,
+        // Auth retries once before it can be marked stale; an empty
+        // reply retries [`MAX_EMPTY_REPLY_RETRIES`] times before its
+        // turn fails.
+        Some("auth") => retries_performed > 0,
+        Some(INCOMPLETE_REPLY_KIND) => retries_performed >= MAX_EMPTY_REPLY_RETRIES,
         _ => false,
     }
 }
 
 /// The `provider_stream_failure` kind of a final reply that cannot end its
-/// turn (see [`incomplete_reply_reason`]). It gets one retry.
+/// turn (see [`incomplete_reply_reason`]). It gets
+/// [`MAX_EMPTY_REPLY_RETRIES`] retries.
 pub const INCOMPLETE_REPLY_KIND: &str = "incomplete_reply";
+
+/// How many retries an empty final reply (`stop=stop`, no visible text
+/// where an answer is owed) gets before the turn fails: 3 (operator
+/// directive 2026-12-06, the 01a20f87 incident — a bloated context
+/// silently dropped to idle after a single empty-reply retry).
+pub const MAX_EMPTY_REPLY_RETRIES: u32 = 3;
+
+/// The absolute context bar for the empty-reply auto-compaction arm: a
+/// context at or past this many tokens is heavily loaded even when the
+/// model's window is unknown.
+pub const EMPTY_REPLY_COMPACTION_MIN_TOKENS: u64 = 200_000;
+
+/// Whether an empty reply occurred on a heavily loaded context that owes
+/// one compaction pass before the turn retries: at least half the active
+/// model's context window, or [`EMPTY_REPLY_COMPACTION_MIN_TOKENS`]
+/// tokens when the window is unknown.
+#[must_use]
+pub fn empty_reply_compaction_due(context_tokens: u64, context_window: u64) -> bool {
+    (context_window > 0 && context_tokens >= context_window / 2)
+        || context_tokens >= EMPTY_REPLY_COMPACTION_MIN_TOKENS
+}
 
 /// Why a final reply cannot end its turn, if it cannot. The agent loop ends
 /// a turn on any reply without a tool call, so a clean stop with no visible
@@ -512,17 +536,37 @@ mod tests {
             );
         }
         assert!(!is_permanent_provider_failure_kind(None, 0, None));
-        // An incomplete reply gets exactly one retry.
-        assert!(!is_permanent_provider_failure_kind(
-            Some(INCOMPLETE_REPLY_KIND),
-            0,
-            None
-        ));
+        // An incomplete reply gets MAX_EMPTY_REPLY_RETRIES retries.
+        for retries_performed in 0..MAX_EMPTY_REPLY_RETRIES {
+            assert!(
+                !is_permanent_provider_failure_kind(
+                    Some(INCOMPLETE_REPLY_KIND),
+                    retries_performed,
+                    None
+                ),
+                "an incomplete reply is retryable at rung {retries_performed}"
+            );
+        }
         assert!(is_permanent_provider_failure_kind(
             Some(INCOMPLETE_REPLY_KIND),
-            1,
+            MAX_EMPTY_REPLY_RETRIES,
             None
         ));
+    }
+
+    #[test]
+    fn empty_reply_compaction_fires_on_half_the_window_or_200k_tokens() {
+        // Half the window: due.
+        assert!(empty_reply_compaction_due(64_000, 128_000));
+        assert!(!empty_reply_compaction_due(63_999, 128_000));
+        // An unknown window falls back to the absolute bar.
+        assert!(empty_reply_compaction_due(200_000, 0));
+        assert!(!empty_reply_compaction_due(199_999, 0));
+        // The absolute bar also covers a window whose half sits below it.
+        assert!(empty_reply_compaction_due(250_000, 1_000_000));
+        // A small context never compacts, whatever the window.
+        assert!(!empty_reply_compaction_due(1_000, 128_000));
+        assert!(!empty_reply_compaction_due(0, 0));
     }
 
     const WINDOW: u64 = 128_000;

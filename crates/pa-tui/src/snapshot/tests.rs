@@ -2438,3 +2438,120 @@ fn queued_input_suspended_decodes_from_attach_snapshot_and_action_update() {
         })
     ));
 }
+
+#[test]
+fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
+    // 1. Empty content: [] with stopReason: "length" (e.g. discarded incomplete tool batch)
+    let empty_msg = json!({
+        "role": "assistant",
+        "content": [],
+        "stopReason": "length",
+        "usage": { "output": 253 },
+    });
+    let entries = assistant_value_to_entries(&empty_msg);
+    assert_eq!(entries.len(), 1);
+    let ChatEntry::Assistant(assistant) = &entries[0] else {
+        panic!("expected assistant entry");
+    };
+    assert!(!assistant.aborted);
+    assert!(assistant.blocks.is_empty());
+    let error = assistant.error.as_deref().expect("truncation diagnostic");
+    assert!(error.contains("output token limit"), "got: {error}");
+    assert!(error.contains("253 output tokens"), "got: {error}");
+
+    // Render and row-count parity in Overview detail.
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    let mut cache = crate::markdown::MarkdownBlockCache::default();
+    let rows = crate::chat::render_assistant(
+        assistant,
+        crate::chat::Detail::Overview,
+        &theme,
+        "  ",
+        80,
+        false,
+        &mut cache,
+    );
+    let count = crate::chat::assistant_row_count(
+        assistant,
+        crate::chat::Detail::Overview,
+        &theme,
+        "  ",
+        80,
+        false,
+        &cache,
+    );
+    assert_eq!(rows.len(), count);
+    assert!(rows.len() >= 2, "must render visible diagnostic row");
+
+    // 2. Reasoning-only content with stopReason: "length" (thinking hidden in Overview)
+    let reasoning_only = json!({
+        "role": "assistant",
+        "content": [{ "type": "thinking", "thinking": "long internal chain of thought" }],
+        "stopReason": "length",
+        "usage": { "output": 473 },
+    });
+    let r_entries = assistant_value_to_entries(&reasoning_only);
+    assert_eq!(r_entries.len(), 1);
+    let ChatEntry::Assistant(r_assistant) = &r_entries[0] else {
+        panic!("expected assistant entry");
+    };
+    let r_error = r_assistant
+        .error
+        .as_deref()
+        .expect("reasoning-only truncation diagnostic");
+    assert!(
+        r_error.contains("473 output tokens of reasoning"),
+        "got: {r_error}"
+    );
+    assert!(r_error.contains("Lower thinking effort"), "got: {r_error}");
+
+    // 3. Normal length-truncated visible text or tool call stays untouched.
+    let text_len = json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "Partial answer before limit." }],
+        "stopReason": "length",
+        "usage": { "output": 500 },
+    });
+    let t_entries = assistant_value_to_entries(&text_len);
+    let ChatEntry::Assistant(t_assistant) = &t_entries[0] else {
+        panic!("expected assistant entry");
+    };
+    assert_eq!(t_assistant.error, None);
+
+    let tool_len = json!({
+        "role": "assistant",
+        "content": [{ "type": "toolCall", "id": "tc-1", "name": "python_repl", "arguments": { "code": "1" } }],
+        "stopReason": "length",
+    });
+    assert!(assistant_error_row(
+        &tool_len,
+        &[("tc-1".into(), "python_repl".into(), json!({}))]
+    )
+    .is_none());
+
+    // 4. Empty length truncation diagnostic is never collapsed as a superseded retry attempt.
+    assert!(
+        !is_superseded_attempt_row(&entries[0]),
+        "length truncation diagnostic must not match is_superseded_attempt_row"
+    );
+    let user = json!({ "role": "user", "content": "hi" });
+    let retry_outcome = json!({
+        "role": "custom",
+        "customType": crate::custom_message::PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE,
+        "content": "Recovered after 1 retry (429 Too many requests)",
+        "display": true,
+    });
+    let replayed = transcript_to_entries(&[user, empty_msg, retry_outcome]);
+    assert_eq!(replayed.len(), 3, "replayed: {replayed:?}");
+    assert!(
+        matches!(
+            &replayed[1],
+            ChatEntry::Assistant(assistant)
+                if assistant
+                    .error
+                    .as_deref()
+                    .is_some_and(|text| text.contains("output token limit"))
+        ),
+        "length diagnostic must survive a subsequent retry outcome: {replayed:?}"
+    );
+}

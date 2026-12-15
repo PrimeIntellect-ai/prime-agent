@@ -17,6 +17,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "recentModels",
     "auxiliaryModel",
     "defaultThinkingLevel",
+    "defaultSubagentEffort",
     "defaultServiceTier",
     "rlmMaxDepth",
     "idleEvictionMinutes",
@@ -149,6 +150,26 @@ mod tests {
             settings.extra.get("pythonCellTimeoutValid"),
             Some(&serde_json::json!(30_000)),
             "genuine unknown keys keep flowing through extra"
+        );
+    }
+
+    #[test]
+    fn default_subagent_effort_parses_and_wrong_types_load_as_none() {
+        let value: Value = serde_json::json!({
+            "defaultSubagentEffort": "high",
+            "defaultThinkingLevel": "low"
+        });
+        let settings = from_value_lenient(&value);
+        assert_eq!(
+            settings.default_subagent_effort,
+            Some(pa_types::ai::SubagentEffort::High)
+        );
+        let wrong_typed: Value = serde_json::json!({ "defaultSubagentEffort": 42 });
+        let settings = from_value_lenient(&wrong_typed);
+        assert_eq!(settings.default_subagent_effort, None);
+        assert!(
+            !settings.extra.contains_key("defaultSubagentEffort"),
+            "a wrong-typed known field never rides extra into a save"
         );
     }
 

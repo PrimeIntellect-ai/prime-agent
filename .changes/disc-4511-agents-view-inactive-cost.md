@@ -1,0 +1,1 @@
+- Fixed the agents view showing `$0.00` for Inactive (saved-only) sessions: `summary_for_record` now carries the saved row's `usage` and `totalUsage` into the summary, and a live row fills a missing `totalUsage` from its saved row.

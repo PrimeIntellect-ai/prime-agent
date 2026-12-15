@@ -331,6 +331,7 @@ impl crate::supervisor::Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<serde_json::Value>, bool) {
         let selector = match crate::protocol::command_active_session_id(command) {
             Some(selector) => selector.to_string(),
@@ -375,6 +376,7 @@ impl crate::supervisor::Supervisor {
         };
         // The supervisor-visible token takes the abort even when the worker cannot answer.
         let watch_epoch = resident.compaction.request_abort();
+        drop(enqueue_done);
         let forward = self.forward_abort_compaction(&resident, command, client_id);
         let supervisor = Arc::clone(self);
         let resident = Arc::clone(&resident);
@@ -990,6 +992,9 @@ mod tests {
         use std::io::Write;
         let dir = std::path::PathBuf::from("/tmp").join(format!("pa-c-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        // `bind_transport` refuses group-writable socket parents, and a
+        // umask such as 0002 would otherwise leave this dir at 0o775.
+        pa_core::platform::perms::restrict_dir(&dir).unwrap();
         let options = crate::supervisor::SupervisorOptions {
             socket_path: dir.join("supervisor.sock"),
             agent_dir: dir.join("agent"),

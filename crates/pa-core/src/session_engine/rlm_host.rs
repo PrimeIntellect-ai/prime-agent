@@ -17,9 +17,10 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::kernel::rlm_runtime::{
-    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_model,
-    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
-    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
+    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_effort,
+    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
+    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
+    MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -130,7 +131,21 @@ pub struct RlmChildResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_count: Option<u64>,
+    pub tool_uses: Option<u64>,
+    /// The child's own token usage as last observed live (the session
+    /// summary's usage fold): input tokens fold cache reads and writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// The provider-billed cost of the child's own usage, in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// The child's posts and votes on the tree's swarm board; `None`
+    /// when the tree has no board file (or the child has no durable
+    /// session id to attribute yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_posts: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replied_since_task: Option<bool>,
 }
@@ -163,6 +178,9 @@ pub struct RlmSpawnRequest {
     pub model: Option<String>,
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
+    /// Explicit delegation effort for the child; `None` inherits the
+    /// parent's effort stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The child kind the spawn selects: the default subagent or a
     /// dedicated child engine. One enum field, not a bool per kind.
     pub kind: RlmSpawnKind,
@@ -228,8 +246,16 @@ pub trait RlmSubagentHost: Send + Sync {
         })
     }
     fn delete_subagent(&self, target: String) -> RlmHostFuture<RlmDeleteSubagentResult>;
-    /// A timeout returns snapshots, never errors.
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>>;
+    /// A timeout returns snapshots, never errors. `wait_any` returns on the
+    /// FIRST selected settlement instead of waiting for every target (the
+    /// default wait-for-all behavior); it only matters with a positive
+    /// timeout.
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>>;
     /// Rename the current session (`session_id` absent) or one direct
     /// child (TS `rlm.rename`); answers the applied name.
     fn rename(&self, name: String, session_id: Option<String>) -> RlmHostFuture<String>;
@@ -295,6 +321,7 @@ impl RlmSubagentHost for NoRlmChildren {
         &self,
         targets: Vec<String>,
         _timeout_ms: u64,
+        _wait_any: bool,
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         Box::pin(async move { no_children_collect(&targets) })
     }
@@ -732,6 +759,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "factory",
             "factoryContract",
             "kind",
+            "subagentEffort",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -763,6 +791,9 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
+    let subagent_effort = optional_string_kwarg(&kwargs, "subagentEffort", OPERATION)?;
+    let subagent_effort = normalize_requested_rlm_subagent_effort(subagent_effort, OPERATION)?
+        .and_then(pa_types::ai::subagent_effort_from_str);
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
     let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
@@ -785,6 +816,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         name,
         model,
         thinking,
+        subagent_effort,
         kind,
         cwd,
         spawned_by_request_id: None,
@@ -929,7 +961,12 @@ fn register_collect(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBrid
                         "rlm.collect timeout_ms must be a non-negative integer up to {RLM_COLLECT_MAX_TIMEOUT_MS}"
                     );
                 };
-                let results = host.collect(targets, timeout_ms).await?;
+                let wait_any = match data.get("wait_any") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(wait_any)) => *wait_any,
+                    Some(_) => anyhow::bail!("rlm.collect wait_any must be a bool"),
+                };
+                let results = host.collect(targets, timeout_ms, wait_any).await?;
                 Ok(json!({ "results": results }))
             })
         }),
@@ -1044,8 +1081,8 @@ mod tests {
     use tokio::sync::Mutex;
 
     /// A host recording every call, answering with fixed handles.
-    /// One recorded collect call: its targets and timeout.
-    type CollectCall = (Vec<String>, u64);
+    /// One recorded collect call: its targets, timeout, and `wait_any` flag.
+    type CollectCall = (Vec<String>, u64, bool);
     /// One recorded rename: the normalized name and the optional child id.
     type RecordedRename = (String, Option<String>);
 
@@ -1152,10 +1189,11 @@ mod tests {
             &self,
             targets: Vec<String>,
             timeout_ms: u64,
+            wait_any: bool,
         ) -> RlmHostFuture<Vec<RlmChildResult>> {
             let collects = Arc::clone(&self.collects);
             Box::pin(async move {
-                collects.lock().await.push((targets, timeout_ms));
+                collects.lock().await.push((targets, timeout_ms, wait_any));
                 Ok(vec![RlmChildResult {
                     rlm_child_id: "sub-1".into(),
                     session_name: Some("worker".into()),
@@ -1167,7 +1205,11 @@ mod tests {
                     answer_text: Some("all done".into()),
                     error: None,
                     duration_ms: Some(2_000),
-                    tool_use_count: Some(3),
+                    tool_uses: Some(3),
+                    input_tokens: Some(1_200),
+                    output_tokens: Some(340),
+                    cost_usd: Some(0.42),
+                    board_posts: Some(2),
                     replied_since_task: Some(true),
                 }])
             })
@@ -1249,6 +1291,8 @@ mod tests {
                 usage_store: None,
                 progress_note_emit: None,
                 inbox: None,
+                board_log_path: None,
+                board_post_hook: None,
             },
             None,
             None,
@@ -1483,6 +1527,8 @@ mod tests {
                     sink.lock().unwrap().push((message.to_string(), timestamp));
                 })),
                 inbox: None,
+                board_log_path: None,
+                board_post_hook: None,
             },
             None,
             None,
@@ -1529,6 +1575,7 @@ mod tests {
                 "prompt": "ship the lane",
                 "kwargs": {
                     "name": "worker", "model": "p/m", "thinking": "High", "cwd": "lanes/a",
+                    "subagentEffort": "Low",
                     "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
                     "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
                 }
@@ -1551,6 +1598,10 @@ mod tests {
         assert_eq!(requests[0].name.as_deref(), Some("worker"));
         assert_eq!(requests[0].model.as_deref(), Some("p/m"));
         assert_eq!(requests[0].thinking.as_deref(), Some("high"));
+        assert_eq!(
+            requests[0].subagent_effort,
+            Some(pa_types::ai::SubagentEffort::Low)
+        );
         assert_eq!(requests[0].kind, RlmSpawnKind::Subagent);
         assert_eq!(requests[0].cwd.as_deref(), Some("lanes/a"));
         assert_eq!(
@@ -1566,8 +1617,18 @@ mod tests {
         );
         drop(requests);
 
-        // The decision-child kind parses into the spawn request; unknown
-        // kinds refuse.
+        // An unknown effort is refused loudly, not silently dropped.
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "subagentEffort": "turbo" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn subagentEffort must be one of: off, low, medium, high"
+        );
         let response = call(
             &wiring,
             "rlm.run",
@@ -1797,20 +1858,49 @@ mod tests {
         assert_eq!(collected["results"][0]["status"], "done");
         assert_eq!(collected["results"][0]["settled"], true);
         assert_eq!(collected["results"][0]["answer_preview"], "all done");
+        // The per-child telemetry rides the envelope, and `None` fields
+        // stay absent on the wire.
+        assert_eq!(collected["results"][0]["tool_uses"], 3);
+        assert_eq!(collected["results"][0]["input_tokens"], 1_200);
+        assert_eq!(collected["results"][0]["output_tokens"], 340);
+        assert_eq!(collected["results"][0]["cost_usd"], 0.42);
+        assert_eq!(collected["results"][0]["board_posts"], 2);
+        assert_eq!(collected["results"][0].get("factory_task_busy"), None);
         assert_eq!(
             *collects.lock().await,
-            vec![(vec!["sub-1".to_string()], 250u64)]
+            vec![(vec!["sub-1".to_string()], 250u64, false)]
         );
-        // Defaults: absent targets mean every child, absent timeout is 0.
+        // Defaults: absent targets mean every child, absent timeout is 0,
+        // absent wait_any is false.
         call(&wiring, "rlm.collect", json!({})).await.unwrap();
         assert_eq!(
             collects
                 .lock()
                 .await
                 .last()
-                .map(|(targets, timeout)| (targets.clone(), *timeout)),
-            Some((vec![], 0))
+                .map(|(targets, timeout, wait_any)| (targets.clone(), *timeout, *wait_any)),
+            Some((vec![], 0, false))
         );
+        // wait_any parses and reaches the host; a non-bool is refused.
+        call(
+            &wiring,
+            "rlm.collect",
+            json!({ "targets": ["sub-1"], "wait_any": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            collects
+                .lock()
+                .await
+                .last()
+                .map(|(_, _, wait_any)| *wait_any),
+            Some(true)
+        );
+        let error = call(&wiring, "rlm.collect", json!({ "wait_any": "yes" }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "rlm.collect wait_any must be a bool");
         // Validation: target shapes and timeout bound.
         let error = call(&wiring, "rlm.collect", json!({ "targets": "sub-1" }))
             .await

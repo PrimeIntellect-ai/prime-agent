@@ -339,3 +339,58 @@ async fn a_resume_is_append_only_and_never_deletes_rows() {
     let killed = worker.dispatch("kill", &json!({})).await;
     assert!(killed.success, "{killed:?}");
 }
+
+#[tokio::test]
+async fn persisted_create_after_no_session_create_clears_ephemeral_board_path() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sessions = dir.path().join("sessions");
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let worker = std::sync::Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "board-reset-test".to_string(),
+            agent_dir,
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({ "engine": "faux", "responses": [] })),
+        },
+        None,
+    ));
+
+    let ephemeral = worker
+        .dispatch("create", &json!({ "noSession": true, "cwd": "/tmp" }))
+        .await;
+    assert!(ephemeral.success, "{ephemeral:?}");
+    let engine = worker.agent_engine.as_ref().expect("concrete agent engine");
+    assert!(
+        engine.board_path.lock().unwrap().is_some(),
+        "noSession create must set an ephemeral board_path"
+    );
+
+    let closed = worker.dispatch("kill", &json!({})).await;
+    assert!(closed.success, "{closed:?}");
+
+    let persisted = worker
+        .dispatch(
+            "create",
+            &json!({
+                "noSession": false,
+                "cwd": "/tmp",
+                "sessionDir": sessions.display().to_string(),
+            }),
+        )
+        .await;
+    assert!(persisted.success, "{persisted:?}");
+    assert!(
+        engine.board_path.lock().unwrap().is_none(),
+        "persisted create without explicit boardPath must clear any prior ephemeral board_path"
+    );
+
+    let killed = worker.dispatch("kill", &json!({})).await;
+    assert!(killed.success, "{killed:?}");
+}

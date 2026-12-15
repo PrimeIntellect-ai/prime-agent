@@ -118,6 +118,8 @@ def _kernel32():
             ("WaitForSingleObject", [h, _DWORD], _DWORD),
             ("GetExitCodeProcess", [h, p], b),
             ("TerminateProcess", [h, wintypes.UINT], b),
+            ("OpenProcess", [_DWORD, b, _DWORD], h),
+            ("GetProcessTimes", [h, p, p, p, p], b),
         ):
             fn = getattr(k32, name)
             fn.argtypes, fn.restype = argtypes, restype
@@ -144,6 +146,44 @@ def _open_reader(handle: int) -> BinaryIO:
     except BaseException:
         os.close(fd)  # the CRT fd owns the handle now; closing it closes both
         raise
+
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def process_creation_ticks(pid: int) -> int | None:
+    """A process's creation time as raw Win32 FILETIME ticks.
+
+    100ns units since 1601-01-01, exactly what `process_start_id` in
+    pa-types `platform/process.rs` reads through GetProcessTimes, so the
+    caller can journal a `win:` identity the Rust reaper compares equal.
+    """
+    if pid == 0:
+        return None
+    try:
+        k32 = _kernel32()
+    except (OSError, AttributeError):
+        return None
+    handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        # A FILETIME is two adjacent DWORDs; one c_uint64 byref matches the
+        # little-endian (high << 32) | low layout the Rust side reads.
+        creation = ctypes.c_uint64()
+        exit_time = ctypes.c_uint64()
+        kernel = ctypes.c_uint64()
+        user = ctypes.c_uint64()
+        ok = k32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        )
+        return int(creation.value) if ok else None
+    finally:
+        k32.CloseHandle(handle)
 
 
 def create_job() -> int | None:

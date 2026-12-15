@@ -336,7 +336,6 @@ mod tests {
                     "kind": "completed_without_reply",
                 })),
                 display,
-                rest: serde_json::Map::new(),
             },
             base: pa_types::session::EntryBase {
                 id: Some("e1".to_string()),

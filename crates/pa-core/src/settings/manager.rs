@@ -812,6 +812,13 @@ impl SettingsManager {
         self.merged.default_thinking_level
     }
 
+    /// The default delegation effort (`defaultSubagentEffort`): the prompt
+    /// layer a session without an explicit flag or spawn override gets.
+    #[must_use]
+    pub fn get_default_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        self.merged.default_subagent_effort
+    }
+
     /// The shared provider retry policy from settings.
     #[must_use]
     pub fn get_provider_retry_policy(

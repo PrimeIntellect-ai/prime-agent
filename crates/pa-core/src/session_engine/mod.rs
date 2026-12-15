@@ -50,6 +50,7 @@ pub mod skill_problems_notice;
 pub mod skills_unavailable_notice;
 pub mod slash_commands;
 pub mod state_restore_notice;
+pub mod swarm_board;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
@@ -122,6 +123,11 @@ pub enum TrailingAssistantFilter {
     Any,
     /// The TS will-retry branch's post-rebuild drop.
     ErrorOnly,
+    /// The empty-reply recovery's post-rebuild drop: the failed reply
+    /// settled with a clean `Stop`, so the post-compaction `ipython_state`
+    /// notice trails it — the drop scans past trailing custom rows to the
+    /// reply underneath and removes it while keeping the notice.
+    AnyBehindCustom,
 }
 
 fn standard_message(message: &pa_agent::types::AgentMessage) -> Option<&pa_agent::types::Message> {
@@ -299,6 +305,25 @@ impl AgentSession {
     /// daemon's ACP transport records goal usage into it).
     pub fn shared_persistence(&self) -> Arc<tokio::sync::Mutex<SessionManager>> {
         self.session.clone()
+    }
+
+    /// Record one provider-retry episode's durable disclosure row (the ONE
+    /// outcome line per episode, never model context — the daemon worker
+    /// persists the same row). A failed disk write only logs: the retry
+    /// episode's settle must not fail on the row.
+    pub async fn record_provider_retry_outcome(&self, success: bool, attempts: u32, error: &str) {
+        let row = messages::create_provider_retry_outcome_message(success, attempts, error);
+        let persistence = self.shared_persistence();
+        let mut manager = persistence.lock().await;
+        let (_, write_error) = manager.append_custom_message_retained(
+            &row.custom_type,
+            row.content.clone(),
+            row.display,
+            row.details.clone(),
+        );
+        if let Some(error) = write_error {
+            eprintln!("pa-core: provider retry outcome row not persisted: {error}");
+        }
     }
 
     /// Session id (persistence identity).
