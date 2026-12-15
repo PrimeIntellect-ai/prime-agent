@@ -92,11 +92,15 @@ fn repo_root() -> PathBuf {
 
 #[derive(Clone, Deserialize)]
 struct Workflow {
+    #[serde(default)]
+    env: Option<serde_yaml::Value>,
     jobs: std::collections::BTreeMap<String, Job>,
 }
 
 #[derive(Clone, Deserialize)]
 struct Job {
+    #[serde(default)]
+    needs: Option<serde_yaml::Value>,
     #[serde(default)]
     environment: Option<serde_yaml::Value>,
     #[serde(default)]
@@ -1074,36 +1078,50 @@ fn the_channel_manifest_refuses_a_release_missing_the_windows_row() {
 }
 
 /// Only the `promote` job (gated by its deployment environment) may reference
-/// `secrets.R2_*`, and `reuse-continuous` must verify that a beta tag commit
-/// has one parent on `main` and modifies only `Cargo.toml` and `Cargo.lock`
-/// at the workspace version rows before consuming artifacts.
+/// `secrets.R2_*`, and `tag-check` must verify a beta tag commit against the
+/// immutable `GITHUB_SHA` before any checkout or downstream job (`catalog-ref`,
+/// `build-windows`, `reuse-continuous`) runs.
 #[test]
 fn release_workflow_isolates_r2_secrets_and_verifies_beta_tag_tree() {
     let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
         .expect("read release.yml");
+    let raw: serde_yaml::Value = serde_yaml::from_str(&text).expect("release.yml parses as YAML");
     let workflow: Workflow = serde_yaml::from_str(&text).expect("release.yml parses as YAML");
 
-    for (job_name, job) in &workflow.jobs {
-        let uses_r2_secret = job.steps.iter().any(|step| {
-            let in_run = step
-                .run
-                .as_deref()
-                .is_some_and(|run| run.contains("secrets.R2_"));
-            let in_env = step.env.as_ref().is_some_and(|env| {
-                serde_yaml::to_string(env)
-                    .expect("serialize step env")
-                    .contains("secrets.R2_")
-            });
-            in_run || in_env
-        });
+    if let Some(workflow_env) = &workflow.env {
+        let serialized = serde_yaml::to_string(workflow_env)
+            .expect("serialize workflow env")
+            .to_ascii_lowercase();
+        assert!(
+            !serialized.contains("secrets.r2_"),
+            "workflow-level env must not reference secrets.R2_*"
+        );
+    }
+
+    let raw_jobs = raw
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("release.yml defines jobs");
+    for (job_key, job_val) in raw_jobs {
+        let job_name = job_key.as_str().expect("job name is a string");
+        let serialized = serde_yaml::to_string(job_val)
+            .expect("serialize job")
+            .to_ascii_lowercase();
+        let uses_r2_secret = serialized.contains("secrets.r2_");
         if job_name == "promote" {
             assert!(
                 uses_r2_secret,
                 "promote must be the job that publishes with secrets.R2_*"
             );
+            let env_str = workflow
+                .jobs
+                .get("promote")
+                .and_then(|job| job.environment.as_ref())
+                .and_then(serde_yaml::Value::as_str)
+                .expect("promote must declare a GitHub deployment environment");
             assert!(
-                job.environment.is_some(),
-                "promote must declare a GitHub deployment environment"
+                env_str.contains("'release-beta'") && env_str.contains("'release'"),
+                "promote must route beta tags to release-beta and stable tags to release, got: {env_str}"
             );
         } else {
             assert!(
@@ -1113,25 +1131,50 @@ fn release_workflow_isolates_r2_secrets_and_verifies_beta_tag_tree() {
         }
     }
 
-    let reuse = workflow
+    let tag_check = workflow
         .jobs
-        .get("reuse-continuous")
-        .expect("release.yml carries the reuse-continuous job");
-    let resolve = reuse
+        .get("tag-check")
+        .expect("release.yml carries the tag-check job");
+    let verify_pos = step_position(
+        &tag_check.steps,
+        "Verify beta tag commit matches nightly shape",
+    );
+    let checkout_pos = tag_check
         .steps
         .iter()
-        .find(|step| {
-            step.name.as_deref() == Some("Resolve the continuous run that built this beta's parent")
+        .position(|step| {
+            step.uses
+                .as_deref()
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
         })
-        .expect("reuse-continuous resolves the beta parent")
+        .expect("tag-check checks out the repo");
+    assert!(
+        verify_pos < checkout_pos,
+        "beta tag verification must run before tag-check checks out the tag commit"
+    );
+    let verify = tag_check.steps[verify_pos]
         .run
         .as_deref()
-        .expect("resolve step carries a run script");
+        .expect("verify step carries a run script");
     assert!(
-        resolve.contains("/git/trees/")
-            && resolve.contains("Cargo.toml")
-            && resolve.contains("Cargo.lock")
-            && resolve.contains("/compare/${parent}...main"),
-        "reuse-continuous must verify the tag tree diff against its main parent before consuming artifacts"
+        verify.contains("GITHUB_SHA")
+            && !verify.contains("/git/ref/tags/")
+            && verify.contains("/git/trees/")
+            && verify.contains("/git/blobs/")
+            && verify.contains("Cargo.toml")
+            && verify.contains("Cargo.lock")
+            && verify.contains("/compare/${parent}...main"),
+        "tag-check must verify GITHUB_SHA's tree and blob contents against its main parent without following mutable tag refs"
+    );
+
+    let catalog_needs = workflow
+        .jobs
+        .get("catalog-ref")
+        .and_then(|job| job.needs.as_ref())
+        .map(|needs| serde_yaml::to_string(needs).expect("serialize catalog-ref needs"))
+        .unwrap_or_default();
+    assert!(
+        catalog_needs.contains("tag-check"),
+        "catalog-ref must depend on tag-check so unverified beta commits cannot execute repo scripts"
     );
 }
