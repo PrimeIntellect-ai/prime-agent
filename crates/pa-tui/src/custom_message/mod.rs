@@ -50,13 +50,13 @@ pub use injected_prompt::{InjectedPromptKind, InjectedPromptRow};
 
 use crate::chat::{ChatEntry, StatusKind};
 use crate::theme::ThemeColor;
-use pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE;
 pub use pa_types::inbox_notice::{
     AGENT_MESSAGE_CUSTOM_TYPE, ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
     ASYNC_BASH_COMPLETION_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
     HEARTBEAT_PROMPT_CUSTOM_TYPE, RLM_CHILD_FAILURE_CUSTOM_TYPE,
     RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
 };
+use pa_types::inbox_notice::{INBOX_NOTICE_CUSTOM_TYPE, INBOX_NOTICE_SENDER};
 use serde_json::Value;
 
 /// Custom types with a dedicated component (pa-core owns the engine-side
@@ -109,6 +109,14 @@ pub struct AgentMessageRow {
     /// `details.message` (the body shown expanded; never a collapsed
     /// preview).
     pub message: String,
+    pub expanded_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxNoticeRow {
+    pub sender: String,
+    pub class: String,
+    pub text: String,
 }
 
 /// Visual outcome tier of a standalone background completion row.
@@ -230,7 +238,12 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
         // Received mail and inbox notices stay out of the terminal transcript: they still
         // reach the model, the session log, and the session wake, but a row per message is
         // too much noise (operator ruling 2026-11-29).
-        AGENT_MESSAGE_CUSTOM_TYPE | INBOX_NOTICE_CUSTOM_TYPE => Vec::new(),
+        AGENT_MESSAGE_CUSTOM_TYPE => vec![ChatEntry::AgentMessage(Box::new(agent_message_row(
+            message, details,
+        )))],
+        INBOX_NOTICE_CUSTOM_TYPE => vec![ChatEntry::InboxNotice(Box::new(inbox_notice_row(
+            message, details,
+        )))],
         ASYNC_BASH_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
             shell_completion_row(message, details),
         ))],
@@ -396,19 +409,76 @@ fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
         direction: AgentMessageDirection::Received,
         counterpart,
         message: message.to_string(),
+        expanded_only: false,
     })))
 }
 
-/// One RLM child status notice (`rlm_child_terminal_notice` /
-/// `rlm_child_failure`) as the subagent-mail row: the child that exited is
-/// the mail's counterpart, the notice text is the body (the full content,
-/// header included, so the outcome wording rides intact).
+fn agent_message_row(message: &Value, details: &Value) -> AgentMessageRow {
+    let content = custom_content_text(message);
+    let body = details
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map_or_else(|| content.clone(), str::to_string);
+    AgentMessageRow {
+        direction: AgentMessageDirection::Received,
+        counterpart: agent_message_counterpart(details, &content),
+        message: body,
+        expanded_only: true,
+    }
+}
+
+fn agent_message_counterpart(details: &Value, content: &str) -> String {
+    let from = details.get("from").unwrap_or(&Value::Null);
+    ["sessionName", "activeSessionId", "clientId", "sessionId"]
+        .iter()
+        .find_map(|key| {
+            from.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            content
+                .lines()
+                .next()
+                .and_then(|line| line.strip_prefix("[from "))
+                .and_then(|rest| rest.split(']').next())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn inbox_notice_row(message: &Value, details: &Value) -> InboxNoticeRow {
+    let sender = details
+        .get("sender")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(INBOX_NOTICE_SENDER)
+        .to_string();
+    let class = details
+        .get("class")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("notice")
+        .to_string();
+    InboxNoticeRow {
+        sender,
+        class,
+        text: custom_content_text(message),
+    }
+}
+
 fn rlm_child_status_row(message: &Value, details: &Value) -> AgentMessageRow {
     let content = custom_content_text(message);
     AgentMessageRow {
         direction: AgentMessageDirection::Received,
         counterpart: rlm_child_session_name(details, &content),
         message: content,
+        expanded_only: false,
     }
 }
 
@@ -920,41 +990,110 @@ mod tests {
         ));
     }
 
-    /// Received mail and inbox notices stay out of the terminal transcript,
-    /// well-formed or not (the model still receives them).
     #[test]
-    fn agent_messages_and_inbox_notices_render_no_rows() {
-        for (custom_type, details) in [
+    fn agent_messages_and_inbox_notices_decode_for_expanded_mode() {
+        use crate::chat::Detail;
+
+        let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let received = decoded(&json!({
+            "role": "custom",
+            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
+            "content": "[from probe] full prompt",
+            "display": true,
+            "details": { "id": "agentmsg_1", "message": "ready", "from": { "sessionName": "probe" } },
+        }));
+        let [ChatEntry::AgentMessage(agent_row)] = received.as_slice() else {
+            panic!("expected agent message row: {received:?}");
+        };
+        assert_eq!(agent_row.direction, AgentMessageDirection::Received);
+        assert_eq!(agent_row.counterpart, "probe");
+        assert_eq!(agent_row.message, "ready");
+        assert!(agent_row.expanded_only);
+        assert!(
+            render::render_agent_message(agent_row, Detail::Overview, &theme, 60, true).is_empty()
+        );
+        assert_eq!(
+            geometry::agent_message_row_count(agent_row, Detail::Overview, &theme, 60, true),
+            0
+        );
+        let expanded_agent = render::render_agent_message(agent_row, Detail::All, &theme, 60, true);
+        assert_eq!(
+            expanded_agent.len(),
+            geometry::agent_message_row_count(agent_row, Detail::All, &theme, 60, true)
+        );
+        let expanded_agent_text = plain_rows(&expanded_agent).join("\n");
+        assert!(expanded_agent_text.contains("Agent message"));
+        assert!(expanded_agent_text.contains("probe"));
+        assert!(expanded_agent_text.contains("ready"));
+
+        let fallback = decoded(&json!({
+            "role": "custom",
+            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
+            "content": "[from fallback-bot] raw prompt",
+            "display": true,
+            "details": { "id": 1, "message": null },
+        }));
+        let [ChatEntry::AgentMessage(fallback_row)] = fallback.as_slice() else {
+            panic!("expected fallback agent row: {fallback:?}");
+        };
+        assert_eq!(fallback_row.counterpart, "fallback-bot");
+        assert_eq!(fallback_row.message, "[from fallback-bot] raw prompt");
+        assert!(fallback_row.expanded_only);
+
+        let relation_only = decoded(&json!({
+            "role": "custom",
+            "customType": AGENT_MESSAGE_CUSTOM_TYPE,
+            "content": "plain body without header",
+            "display": true,
+            "details": { "id": "agentmsg_2", "message": "hello", "fromRelationship": "parent" },
+        }));
+        let [ChatEntry::AgentMessage(relation_row)] = relation_only.as_slice() else {
+            panic!("expected agent row: {relation_only:?}");
+        };
+        assert_eq!(relation_row.counterpart, "unknown");
+
+        for (details, expected_sender, expected_class) in [
             (
-                AGENT_MESSAGE_CUSTOM_TYPE,
-                json!({ "id": "agentmsg_1", "message": "ready", "from": { "sessionName": "probe" } }),
-            ),
-            (
-                AGENT_MESSAGE_CUSTOM_TYPE,
-                json!({ "id": "", "message": "" }),
-            ),
-            (
-                AGENT_MESSAGE_CUSTOM_TYPE,
-                json!({ "id": 1, "message": null }),
-            ),
-            (
-                INBOX_NOTICE_CUSTOM_TYPE,
                 json!({ "sender": "Agent inbox", "class": "arrival", "count": 1 }),
+                "Agent inbox",
+                "arrival",
             ),
-            (INBOX_NOTICE_CUSTOM_TYPE, json!({ "class": "reminder" })),
+            (json!({ "class": "reminder" }), "Agent inbox", "reminder"),
             (
-                INBOX_NOTICE_CUSTOM_TYPE,
                 json!({ "sender": "Agent inbox", "class": 2 }),
+                "Agent inbox",
+                "notice",
             ),
         ] {
             let entries = decoded(&json!({
                 "role": "custom",
-                "customType": custom_type,
+                "customType": INBOX_NOTICE_CUSTOM_TYPE,
                 "content": "[inbox 19:14 UTC] 1 new message (bash-done)",
                 "display": true,
                 "details": details,
             }));
-            assert_eq!(entries, Vec::new(), "{custom_type} {details}");
+            let [ChatEntry::InboxNotice(notice)] = entries.as_slice() else {
+                panic!("expected inbox notice row: {entries:?}");
+            };
+            assert_eq!(notice.sender, expected_sender);
+            assert_eq!(notice.class, expected_class);
+            assert_eq!(notice.text, "[inbox 19:14 UTC] 1 new message (bash-done)");
+            assert!(
+                render::render_inbox_notice(notice, Detail::Overview, &theme, 60, true).is_empty()
+            );
+            assert_eq!(
+                geometry::inbox_notice_row_count(notice, Detail::Overview, &theme, 60, true),
+                0
+            );
+            let expanded = render::render_inbox_notice(notice, Detail::All, &theme, 60, true);
+            assert_eq!(
+                expanded.len(),
+                geometry::inbox_notice_row_count(notice, Detail::All, &theme, 60, true)
+            );
+            let expanded_text = plain_rows(&expanded).join("\n");
+            assert!(expanded_text.contains(expected_sender));
+            assert!(expanded_text.contains(expected_class));
+            assert!(expanded_text.contains("[inbox 19:14 UTC] 1 new message (bash-done)"));
         }
     }
 

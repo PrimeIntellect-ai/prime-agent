@@ -29,7 +29,7 @@ impl AgentView {
         let mut tool_separator = false;
         while idx > 0 {
             idx -= 1;
-            if Self::renders_nothing(&self.chat[idx]) {
+            if self.renders_nothing(&self.chat[idx]) {
                 continue;
             }
             match &self.chat[idx] {
@@ -227,7 +227,7 @@ impl AgentView {
                 // TS `BashExecutionComponent` mounts with `Spacer(1)` unless it follows an
                 // agent-message component (`suppressLeadingSpace`).
                 let mut rows: Vec<Line> = Vec::new();
-                if !card.suppress_leading_space {
+                if !self.bash_suppresses_leading_space(index, card) {
                     rows.push(Vec::new());
                 }
                 // TS `keyText("tui.select.cancel")`: every key of the
@@ -244,6 +244,13 @@ impl AgentView {
                 rows
             }
             ChatEntry::AgentMessage(row) => crate::custom_message::render::render_agent_message(
+                row,
+                detail,
+                &self.theme,
+                width,
+                self.conversation_leading(index, detail.tool_output_expanded()),
+            ),
+            ChatEntry::InboxNotice(row) => crate::custom_message::render::render_inbox_notice(
                 row,
                 detail,
                 &self.theme,

@@ -619,6 +619,10 @@ fn render_inbox_messages(
                 || geometry::agent_message_row_count(row, level, theme, width, leading),
                 || render::render_agent_message(row, level, theme, width, leading),
             ),
+            ChatEntry::InboxNotice(row) => lines.rows(
+                || geometry::inbox_notice_row_count(row, level, theme, width, leading),
+                || render::render_inbox_notice(row, level, theme, width, leading),
+            ),
             ChatEntry::ShellCompletion(row) => lines.rows(
                 || geometry::shell_completion_row_count(row, level, width, leading),
                 || render::render_shell_completion(row, level, theme, width, leading),
