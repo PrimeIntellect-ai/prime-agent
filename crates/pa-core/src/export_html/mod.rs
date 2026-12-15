@@ -95,56 +95,6 @@ fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String
         .replacen("{{HIGHLIGHT_JS}}", HIGHLIGHT_JS, 1)
 }
 
-/// Write the export file and return the output path as the caller will
-/// report it (the given path verbatim, or the default name).
-#[cfg(windows)]
-fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
-
-    // Win32 API symbol name.
-    #[allow(non_snake_case)]
-    extern "system" {
-        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
-            -> i32;
-    }
-
-    let file = std::fs::File::open(path).ok()?;
-    let mut info = ByHandleFileInformation::default();
-    // SAFETY: `file` holds a live OS file handle and `info` is a valid, initialized struct.
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &raw mut info) };
-    if ok == 0 {
-        return None;
-    }
-    Some((
-        info.volume_serial_number,
-        info.file_index_high,
-        info.file_index_low,
-    ))
-}
-
 /// Resolve a path component-by-component, canonicalizing every prefix that
 /// exists on disk before evaluating any subsequent `..`.
 ///
@@ -202,23 +152,8 @@ fn paths_refer_to_same_file(source: &Path, output: &Path) -> bool {
     if source.as_os_str().is_empty() || output.as_os_str().is_empty() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(src_meta), Ok(out_meta)) = (std::fs::metadata(source), std::fs::metadata(output))
-        {
-            return src_meta.dev() == out_meta.dev() && src_meta.ino() == out_meta.ino();
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let (Some(src_id), Some(out_id)) =
-            (windows_file_identity(source), windows_file_identity(output))
-        {
-            if src_id == out_id && src_id != (0, 0, 0) {
-                return true;
-            }
-        }
+    if let Ok(same) = same_file::is_same_file(source, output) {
+        return same;
     }
     if let (Ok(src_canon), Ok(out_canon)) =
         (std::fs::canonicalize(source), std::fs::canonicalize(output))
@@ -244,6 +179,8 @@ pub fn ensure_distinct_export_output(source: &Path, output: &Path) -> Result<()>
     Ok(())
 }
 
+/// Write the export file and return the output path as the caller will
+/// report it (the given path verbatim, or the default name).
 fn write_export(html: &str, session_file: &Path, output_path: Option<&str>) -> Result<String> {
     let output = output_path.map_or_else(|| default_html_output_path(session_file), str::to_string);
     ensure_distinct_export_output(session_file, Path::new(&output))?;
@@ -425,7 +362,6 @@ mod tests {
         assert!(cwd.path().join(&returned).exists());
     }
 
-    /// A missing input file is the TS error, verbatim.
     #[test]
     fn export_from_file_rejects_overwriting_source_via_same_relative_symlink_or_hardlink() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -532,6 +468,7 @@ mod tests {
         }
     }
 
+    /// A missing input file is the TS error, verbatim.
     #[test]
     fn missing_input_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");

@@ -44,6 +44,7 @@ flate2 = "1"
 unicode-normalization = "0.1"
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 ignore = "0.4"
+same-file = "1"
 
 [dev-dependencies]
 tempfile = "3"
