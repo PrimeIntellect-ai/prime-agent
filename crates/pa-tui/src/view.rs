@@ -259,6 +259,8 @@ impl AgentView {
             .is_none()
     }
 
+    /// An entry with no rows at the current detail level (a bare `rlm.end_turn()` cell, or
+    /// mail hidden in Collapsed mode): the spacing rules look through it as if it were absent.
     pub(super) fn renders_nothing(&self, entry: &ChatEntry) -> bool {
         match entry {
             ChatEntry::Tool(card) => crate::tool_card::renders_nothing(card),
@@ -268,17 +270,14 @@ impl AgentView {
         }
     }
 
-    pub(super) fn bash_suppresses_leading_space(
-        &self,
-        index: usize,
-        card: &crate::bash_card::BashExecutionCard,
-    ) -> bool {
-        card.suppress_leading_space
-            || self.chat[..index]
-                .iter()
-                .rev()
-                .find(|entry| !self.renders_nothing(entry))
-                .is_some_and(|entry| matches!(entry, ChatEntry::AgentMessage(_)))
+    /// The bash card's mount rule (TS `suppressLeadingSpace`): no leading spacer when the
+    /// nearest visible entry above is an agent message.
+    pub(super) fn bash_suppresses_leading_space(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !self.renders_nothing(entry))
+            .is_some_and(|entry| matches!(entry, ChatEntry::AgentMessage(_)))
     }
 
     /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
