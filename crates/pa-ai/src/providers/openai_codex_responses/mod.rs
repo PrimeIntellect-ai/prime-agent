@@ -56,18 +56,18 @@ pub struct OpenAICodexResponsesOptions {
     pub base: StreamOptions,
     pub reasoning_effort: Option<ModelThinkingLevel>,
     pub reasoning_summary: Option<ReasoningSummary>,
+    /// Overrides `base.service_tier` when set.
     pub service_tier: Option<ServiceTier>,
     pub text_verbosity: Option<CodexTextVerbosity>,
 }
 
 impl OpenAICodexResponsesOptions {
     pub fn from_base(base: StreamOptions) -> Self {
-        let service_tier = base.service_tier;
         Self {
             base,
             reasoning_effort: None,
             reasoning_summary: None,
-            service_tier,
+            service_tier: None,
             text_verbosity: None,
         }
     }
@@ -642,9 +642,6 @@ fn process_sse_chunk(
     Ok(())
 }
 
-/// GPT-6.2 Responses models place top-level `instructions` after `input`
-/// outside prompt-cache breakpoints, so reusable system guidance must be sent
-/// as an initial `developer` input item instead (discussion #4255).
 fn parse_gpt_version(model_id: &str) -> Option<(u32, u32)> {
     let bare = model_id.rsplit_once('/').map_or(model_id, |(_, id)| id);
     let lower = bare.to_ascii_lowercase();
@@ -677,6 +674,9 @@ fn parse_gpt_version(model_id: &str) -> Option<(u32, u32)> {
     Some((major, 0))
 }
 
+/// GPT-6.2 and later Responses models place top-level `instructions` after
+/// `input` outside prompt-cache breakpoints, so reusable system guidance must
+/// be sent as an initial `developer` input item instead (discussion #4255).
 fn uses_developer_input_for_system_prompt(model: &Model) -> bool {
     parse_gpt_version(&model.id)
         .is_some_and(|(major, minor)| major > 6 || (major == 6 && minor >= 2))
@@ -886,11 +886,9 @@ pub fn stream_simple_openai_codex_responses(
         .map(|reasoning| clamp_thinking_level(model, reasoning))
         .filter(|level| *level != ModelThinkingLevel::Off);
 
-    let service_tier = base.service_tier;
     let stream_options = OpenAICodexResponsesOptions {
         base,
         reasoning_effort,
-        service_tier,
         ..Default::default()
     };
     stream_openai_codex_responses(model, context, Some(&stream_options))
