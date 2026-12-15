@@ -62,14 +62,25 @@ pub struct OpenAICodexResponsesOptions {
 
 impl OpenAICodexResponsesOptions {
     pub fn from_base(base: StreamOptions) -> Self {
+        let service_tier = base.service_tier;
         Self {
             base,
             reasoning_effort: None,
             reasoning_summary: None,
-            service_tier: None,
+            service_tier,
             text_verbosity: None,
         }
     }
+}
+
+fn resolve_codex_request_service_tier(
+    model: &Model,
+    options: &OpenAICodexResponsesOptions,
+) -> Option<ServiceTier> {
+    options
+        .service_tier
+        .or(options.base.service_tier)
+        .filter(|tier| !(*tier == ServiceTier::Flex && is_chatgpt_codex_backend(model)))
 }
 
 /// `textVerbosity` request option.
@@ -441,7 +452,7 @@ async fn run_websocket_attempt(
         let mut events = sent?;
         let model_id = model.id.clone();
         let hooks = ResponsesStreamHooks {
-            request_service_tier: options.service_tier,
+            request_service_tier: resolve_codex_request_service_tier(model, options),
             resolve_service_tier: Some(Box::new(resolve_codex_service_tier)),
             apply_service_tier_pricing: Some(Box::new(move |usage, service_tier| {
                 apply_codex_service_tier_pricing(usage, service_tier.as_deref(), &model_id);
@@ -552,7 +563,7 @@ async fn run_sse_stream(
 ) -> Result<(), ProviderError> {
     let model_id = model.id.clone();
     let hooks = ResponsesStreamHooks {
-        request_service_tier: options.service_tier,
+        request_service_tier: resolve_codex_request_service_tier(model, options),
         resolve_service_tier: Some(Box::new(resolve_codex_service_tier)),
         apply_service_tier_pricing: Some(Box::new(move |usage, service_tier| {
             apply_codex_service_tier_pricing(usage, service_tier.as_deref(), &model_id);
@@ -691,7 +702,7 @@ fn build_request_body(
     if let Some(temperature) = options.base.temperature {
         body.insert("temperature".into(), json!(temperature));
     }
-    if let Some(service_tier) = options.service_tier {
+    if let Some(service_tier) = resolve_codex_request_service_tier(model, options) {
         body.insert("service_tier".into(), json!(service_tier_str(service_tier)));
     }
     if let Some(tools) = &context.tools {
@@ -842,9 +853,11 @@ pub fn stream_simple_openai_codex_responses(
         .map(|reasoning| clamp_thinking_level(model, reasoning))
         .filter(|level| *level != ModelThinkingLevel::Off);
 
+    let service_tier = base.service_tier;
     let stream_options = OpenAICodexResponsesOptions {
         base,
         reasoning_effort,
+        service_tier,
         ..Default::default()
     };
     stream_openai_codex_responses(model, context, Some(&stream_options))
@@ -2007,5 +2020,82 @@ mod tests {
         assert_eq!(result.stop_reason, StopReason::Error);
         assert_eq!(result.error_message.as_deref(), Some("fixture failure"));
         assert_failed_usage_retained(&result);
+    }
+
+    #[tokio::test]
+    async fn stream_simple_forwards_service_tier_and_drops_flex_on_chatgpt_codex() {
+        let capture = |model: &Model, tier: Option<ServiceTier>| {
+            let model = model.clone();
+            async move {
+                let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+                let captured_for_hook = std::sync::Arc::clone(&captured);
+                let signal = tokio_util::sync::CancellationToken::new();
+                let signal_for_hook = signal.clone();
+                let mut options = SimpleStreamOptions::default();
+                options.base.api_key = Some(mock_codex_token());
+                options.base.service_tier = tier;
+                options.base.signal = Some(signal);
+                options.base.on_payload = Some(std::sync::Arc::new(move |payload, _| {
+                    *captured_for_hook.lock().unwrap() = Some(payload);
+                    signal_for_hook.cancel();
+                    None
+                }));
+                let result = stream_simple_openai_codex_responses(
+                    &model,
+                    &codex_test_context("hi"),
+                    Some(&options),
+                )
+                .result()
+                .await;
+                assert_eq!(result.stop_reason, StopReason::Aborted);
+                let payload = captured
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("on_payload captured outgoing JSON");
+                payload
+            }
+        };
+
+        let mut model = codex_test_model(1);
+        model.id = "gpt-5.5".to_string();
+        model.base_url = "https://chatgpt.com/backend-api".to_string();
+
+        assert_eq!(
+            capture(&model, Some(ServiceTier::Priority)).await["service_tier"],
+            json!("priority")
+        );
+        assert_eq!(
+            capture(&model, Some(ServiceTier::Default)).await["service_tier"],
+            json!("default")
+        );
+        assert!(capture(&model, Some(ServiceTier::Flex))
+            .await
+            .get("service_tier")
+            .is_none());
+        assert!(capture(&model, None).await.get("service_tier").is_none());
+
+        let override_opts = OpenAICodexResponsesOptions {
+            base: StreamOptions {
+                service_tier: Some(ServiceTier::Priority),
+                ..Default::default()
+            },
+            service_tier: Some(ServiceTier::Default),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_codex_request_service_tier(&model, &override_opts),
+            Some(ServiceTier::Default)
+        );
+        assert_eq!(
+            resolve_codex_request_service_tier(
+                &model,
+                &OpenAICodexResponsesOptions {
+                    service_tier: Some(ServiceTier::Flex),
+                    ..Default::default()
+                },
+            ),
+            None
+        );
     }
 }
