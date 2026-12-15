@@ -248,7 +248,13 @@ impl Worker {
         // successor's file at the same path survives this worker's exit.
         *self.bound_socket_identity.lock().unwrap() =
             crate::socket::socket_identity(&self.config.socket_path);
-        crate::socket::restrict_socket_path(&self.config.socket_path);
+        if let Err(error) = crate::socket::restrict_socket_path(&self.config.socket_path) {
+            drop(listener);
+            let identity = self.bound_socket_identity.lock().unwrap().clone();
+            crate::socket::cleanup_socket_path_after_close(&self.config.socket_path, identity);
+            self.listener_closed.notify_one();
+            return Err(error);
+        }
         match WorkerRecoveryJournal::open(&self.config.recovery_journal_path) {
             Ok(journal) => *self.recovery.lock().unwrap() = Some(journal),
             Err(error) => {
@@ -282,6 +288,10 @@ impl Worker {
                             eprintln!("[worker {}] accepted connection", std::process::id());
                         }
                         accepted
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        eprintln!("pa-daemon worker rejected unauthorized peer: {error}");
+                        continue;
                     }
                     Err(error) => break Some(anyhow!("worker accept: {error}")),
                 },
@@ -663,7 +673,11 @@ impl Worker {
             .unwrap_or_default();
         // TS `worker_auth` validation: token, generation, pid, socket path are
         // mandatory; instance and process-start ids only checked when present.
-        if token.is_empty() || token != self.config.token {
+        // Constant-time: a plain `!=` bails at the first differing byte,
+        // leaking a token prefix through response timing.
+        if token.is_empty()
+            || !crate::peer::constant_time_eq(token.as_bytes(), self.config.token.as_bytes())
+        {
             return Err(anyhow!("Worker authentication failed"));
         }
         if payload

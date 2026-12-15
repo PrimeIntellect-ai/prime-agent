@@ -68,7 +68,7 @@ fn run_request(
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     // A near-zero retry backoff keeps the multi-retry battery fast.
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
@@ -295,7 +295,7 @@ fn run_prompts_with_settings(
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
         dir.path().join("agent").join("settings.json"),

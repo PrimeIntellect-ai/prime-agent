@@ -124,10 +124,9 @@ async fn sessions_with_gated_supervisor(
     rename_seen_tx: mpsc::UnboundedSender<Value>,
     rename_verdict_rx: Option<mpsc::UnboundedReceiver<()>>,
 ) -> SupervisorChildSessions {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-gate-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = crate::test_support::restricted_temp_dir()
+        .keep()
+        .join("rlm-gate.sock");
     spawn_gated_supervisor(
         socket.clone(),
         create_seen_tx,
@@ -161,6 +160,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,

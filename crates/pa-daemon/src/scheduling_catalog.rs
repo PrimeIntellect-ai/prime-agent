@@ -577,6 +577,7 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let DaemonCommand::HeartbeatManage {
             active_session_id,
@@ -647,13 +648,14 @@ impl Supervisor {
             }
         }
         // No passive job managed: the live worker owns the heartbeat.
-        self.route_client_command(
+        self.route_client_command_ordered(
             command,
             client_id,
             attached,
             command_id.to_string(),
             type_name.to_string(),
             None,
+            enqueue_done,
         )
         .await
     }
@@ -667,9 +669,17 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
-        self.route_scheduled_add(command, client_id, attached, command_id, type_name)
-            .await
+        self.route_scheduled_add(
+            command,
+            client_id,
+            attached,
+            command_id,
+            type_name,
+            enqueue_done,
+        )
+        .await
     }
 
     /// `heartbeat_set`: the same forward-plus-promote path as `cron_add`.
@@ -680,9 +690,17 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
-        self.route_scheduled_add(command, client_id, attached, command_id, type_name)
-            .await
+        self.route_scheduled_add(
+            command,
+            client_id,
+            attached,
+            command_id,
+            type_name,
+            enqueue_done,
+        )
+        .await
     }
 
     /// The shared `cron_add`/`heartbeat_set` path: resolve and forward, then promote the
@@ -694,6 +712,7 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let promote = matches!(
             command,
@@ -706,13 +725,14 @@ impl Supervisor {
             }
         );
         let outcome = self
-            .route_client_command(
+            .route_client_command_ordered(
                 command,
                 client_id,
                 attached,
                 command_id.to_string(),
                 type_name.to_string(),
                 None,
+                enqueue_done,
             )
             .await;
         if !promote {
@@ -1027,6 +1047,7 @@ mod tests {
                 &attached,
                 "manage-1",
                 "heartbeat_manage",
+                None,
             )
             .await;
         assert_eq!(

@@ -17,9 +17,10 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::kernel::rlm_runtime::{
-    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_model,
-    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
-    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
+    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_effort,
+    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
+    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
+    MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -177,6 +178,9 @@ pub struct RlmSpawnRequest {
     pub model: Option<String>,
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
+    /// Explicit delegation effort for the child; `None` inherits the
+    /// parent's effort stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The child kind the spawn selects: the default subagent or a
     /// dedicated child engine. One enum field, not a bool per kind.
     pub kind: RlmSpawnKind,
@@ -755,6 +759,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "factory",
             "factoryContract",
             "kind",
+            "subagentEffort",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -786,6 +791,9 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
+    let subagent_effort = optional_string_kwarg(&kwargs, "subagentEffort", OPERATION)?;
+    let subagent_effort = normalize_requested_rlm_subagent_effort(subagent_effort, OPERATION)?
+        .and_then(pa_types::ai::subagent_effort_from_str);
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
     let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
@@ -808,6 +816,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         name,
         model,
         thinking,
+        subagent_effort,
         kind,
         cwd,
         spawned_by_request_id: None,
@@ -1283,6 +1292,7 @@ mod tests {
                 progress_note_emit: None,
                 inbox: None,
                 board_log_path: None,
+                board_post_hook: None,
             },
             None,
             None,
@@ -1518,6 +1528,7 @@ mod tests {
                 })),
                 inbox: None,
                 board_log_path: None,
+                board_post_hook: None,
             },
             None,
             None,
@@ -1564,6 +1575,7 @@ mod tests {
                 "prompt": "ship the lane",
                 "kwargs": {
                     "name": "worker", "model": "p/m", "thinking": "High", "cwd": "lanes/a",
+                    "subagentEffort": "Low",
                     "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
                     "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
                 }
@@ -1586,6 +1598,10 @@ mod tests {
         assert_eq!(requests[0].name.as_deref(), Some("worker"));
         assert_eq!(requests[0].model.as_deref(), Some("p/m"));
         assert_eq!(requests[0].thinking.as_deref(), Some("high"));
+        assert_eq!(
+            requests[0].subagent_effort,
+            Some(pa_types::ai::SubagentEffort::Low)
+        );
         assert_eq!(requests[0].kind, RlmSpawnKind::Subagent);
         assert_eq!(requests[0].cwd.as_deref(), Some("lanes/a"));
         assert_eq!(
@@ -1601,8 +1617,18 @@ mod tests {
         );
         drop(requests);
 
-        // The decision-child kind parses into the spawn request; unknown
-        // kinds refuse.
+        // An unknown effort is refused loudly, not silently dropped.
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "subagentEffort": "turbo" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn subagentEffort must be one of: off, low, medium, high"
+        );
         let response = call(
             &wiring,
             "rlm.run",

@@ -600,6 +600,7 @@ async fn subagent_session_stays_a_distinct_store_entry() {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),

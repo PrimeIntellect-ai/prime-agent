@@ -79,6 +79,10 @@ pub struct AgentsViewOptions {
     pub version: String,
     /// The session the view was opened from: anchors the entry selection on its row.
     pub anchor_session_id: Option<String>,
+    /// The active session of the chat that opened the picker (a `/resume` from an existing
+    /// chat): Escape with an empty query reopens that chat instead of exiting; startup
+    /// pickers leave it unset.
+    pub origin_active_session_id: Option<String>,
     /// Open scoped to one session's subtree: the root lists its descendants.
     pub scope: Option<AgentsViewScope>,
     pub query: Option<String>,

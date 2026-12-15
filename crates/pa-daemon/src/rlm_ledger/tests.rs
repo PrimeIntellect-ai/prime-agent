@@ -92,6 +92,7 @@ fn spawn_rename_delete_replay_in_order() {
             factory: None,
             decision_child: true,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     ledger
@@ -121,6 +122,74 @@ fn spawn_rename_delete_replay_in_order() {
     assert_eq!(ledger.edges(true).unwrap(), tombstones);
 }
 
+/// The spawn's delegation effort rides the edge like the decision flag:
+/// both wakes replay it into the revived create config, so the round
+/// trip must survive the wire record (and a pre-field record reads as
+/// unset, never as a parse failure).
+#[test]
+fn the_spawn_edge_round_trips_the_delegation_effort() {
+    let dir = temp_dir("effort");
+    let ledger = ledger_for(&dir);
+    let parent = dir.join("parent.jsonl");
+    let child = dir.join("child.jsonl");
+    fs::write(&parent, "{\"type\":\"session\",\"id\":\"p\"}").unwrap();
+    fs::write(&child, "{\"type\":\"session\",\"id\":\"c\"}").unwrap();
+    ledger
+        .append_spawn(&RlmSpawnInput {
+            child_id: "sub-effort".into(),
+            parent: parent.to_string_lossy().into(),
+            child: child.to_string_lossy().into(),
+            depth: 1,
+            name: "worker".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+            subagent_effort: Some(pa_types::ai::SubagentEffort::Low),
+        })
+        .unwrap();
+    ledger
+        .append_spawn(&RlmSpawnInput {
+            child_id: "sub-plain".into(),
+            parent: parent.to_string_lossy().into(),
+            child: dir.join("plain.jsonl").to_string_lossy().into(),
+            depth: 1,
+            name: "plain".into(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+            subagent_effort: None,
+        })
+        .unwrap();
+    let edges = ledger.edges(false).unwrap();
+    let by_id = |id: &str| {
+        edges
+            .iter()
+            .find(|edge| edge.child_id == id)
+            .unwrap_or_else(|| panic!("the {id} edge"))
+    };
+    assert_eq!(
+        by_id("sub-effort").subagent_effort,
+        Some(pa_types::ai::SubagentEffort::Low),
+        "the edge round-trips the recorded effort"
+    );
+    assert_eq!(
+        by_id("sub-plain").subagent_effort,
+        None,
+        "an edge without the effort reads as unset"
+    );
+    // The wire record carries the effort where a reader expects it.
+    let record_text =
+        std::fs::read_to_string(rlm_ledger_path(&dir, &dir.join("sessions"))).unwrap();
+    let line = record_text
+        .lines()
+        .find(|line| line.contains("sub-effort"))
+        .expect("the spawn record");
+    assert!(
+        line.contains("\"subagentEffort\":\"low\""),
+        "the record: {line}"
+    );
+}
+
 #[test]
 fn edge_is_live_reflects_tombstones_and_files() {
     let dir = temp_dir("liveness");
@@ -140,6 +209,7 @@ fn edge_is_live_reflects_tombstones_and_files() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     assert!(ledger.edge_is_live("sub-1", &child_path));
@@ -167,6 +237,7 @@ fn edge_is_live_reflects_tombstones_and_files() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     ledger
@@ -210,6 +281,7 @@ fn edge_is_live_revalidates_paths_without_a_ledger_append() {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
     }
@@ -276,6 +348,7 @@ fn a_respawned_child_id_on_a_new_path_is_live_and_the_old_one_is_not() {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
     };
@@ -309,6 +382,7 @@ fn dead_child_or_parent_drops_from_live_edges() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     assert_eq!(ledger.live_edges().unwrap().len(), 1);
@@ -337,6 +411,7 @@ fn a_refine_edge_folds_into_the_spawn_tree_but_never_lists() {
             factory: None,
             decision_child: false,
             refine_child: true,
+            subagent_effort: None,
         })
         .unwrap();
     assert!(ledger.edges(true).unwrap().is_empty());
@@ -381,6 +456,7 @@ fn moved_edge_paths_resolve_through_the_session_id() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
 
@@ -439,6 +515,7 @@ fn the_artifact_index_updates_after_a_new_partition() {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
     };
@@ -501,6 +578,7 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     ledger
@@ -513,6 +591,7 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let deleted_child = sessions_dir.join("sess-d.jsonl");
@@ -527,6 +606,7 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     ledger
@@ -547,6 +627,7 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
     }
@@ -610,6 +691,7 @@ fn a_parent_left_in_the_archive_dir_is_a_dead_endpoint_walked_once() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let scans = replay::ARTIFACT_SCANS.with(std::cell::Cell::get);
@@ -644,6 +726,7 @@ fn live_edges_of_parent_follows_a_moved_parent() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let edges = ledger.live_edges_of_parent(&live_parent).unwrap();
@@ -674,6 +757,7 @@ fn live_edges_of_parent_follows_a_moved_parent() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let edges = ledger.live_edges_of_parent(&elsewhere).unwrap();
@@ -701,6 +785,7 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let duplicate = ledger.append_spawn(&RlmSpawnInput {
@@ -712,6 +797,7 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
         factory: None,
         decision_child: false,
         refine_child: false,
+        subagent_effort: None,
     });
     assert!(duplicate.is_err());
     let depth_zero = ledger.append_spawn(&RlmSpawnInput {
@@ -723,6 +809,7 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
         factory: None,
         decision_child: false,
         refine_child: false,
+        subagent_effort: None,
     });
     assert!(depth_zero.is_err());
     // A torn tail or bad line costs that record only; later appends still land.
@@ -740,6 +827,7 @@ fn duplicate_child_path_and_bad_spawn_inputs_fail_but_bad_lines_skip() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let edges = ledger.edges(false).unwrap();
@@ -892,6 +980,7 @@ fn the_artifact_index_rechecks_deleted_and_relocated_transcripts_without_an_appe
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let initial = ledger.live_edges().unwrap();
@@ -928,6 +1017,7 @@ fn artifact_misses_stay_cached_until_a_directory_changes() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let scans = replay::ARTIFACT_SCANS.with(std::cell::Cell::get);
@@ -947,6 +1037,7 @@ fn artifact_misses_stay_cached_until_a_directory_changes() {
         factory: None,
         decision_child: false,
         refine_child: false,
+        subagent_effort: None,
     }];
     assert_eq!(ledger.live_edges().unwrap(), expected);
     assert_eq!(ledger.live_edges().unwrap(), expected);
@@ -974,6 +1065,7 @@ fn family_edges_track_restore_and_relocation_without_a_ledger_append() {
             factory: None,
             decision_child: false,
             refine_child: false,
+            subagent_effort: None,
         })
         .unwrap();
     let family_children = || -> Vec<PathBuf> {
@@ -1022,6 +1114,7 @@ fn family_edges_recheck_symlink_targets_without_a_ledger_append() {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
     }

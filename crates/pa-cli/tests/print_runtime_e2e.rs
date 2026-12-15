@@ -848,7 +848,7 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
     // plus cache-write tokens. It stays below the 23_808 ceiling (32k -
     // 4_096 output - 4_096 headroom); the crossing turn exceeds it.
     let script = serde_json::json!({
-        "contextWindow": 32000,
+        "contextWindow": 40000,
         "responses": [
             {"text": "seed reply"},
             {"text": "crossing reply"},
@@ -856,7 +856,7 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
         ]
     });
     let first = "seed turn".to_string();
-    let second = format!("crossing turn {}", "x".repeat(48_000));
+    let second = format!("crossing turn {}", "x".repeat(64_000));
     let (stdout, stderr, code) = run_in_home(
         home.path(),
         &["--mode", "json", "-p", &first, &second],

@@ -138,6 +138,23 @@ fn sender_child_edge_decides_the_relationship_label() {
     ));
 }
 
+/// The explicit delegation effort reaches the summary wire (the
+/// saved-session wake replays it into the revived create config) and
+/// omits when the session never pinned one.
+#[test]
+fn the_explicit_subagent_effort_reaches_the_summary() {
+    let plain = SessionCore::test_core(None, "/tmp".to_string());
+    assert_eq!(session_summary(&plain, inputs()).subagent_effort, None);
+    let mut pinned = SessionCore::test_core(None, "/tmp".to_string());
+    pinned.subagent_effort = Some(pa_types::ai::SubagentEffort::Low);
+    let summary = session_summary(&pinned, inputs());
+    assert_eq!(summary.subagent_effort, Some("low".to_string()));
+    let wire = serde_json::to_value(&summary).expect("wire");
+    assert_eq!(wire["subagentEffort"], json!("low"));
+    let plain_wire = serde_json::to_value(session_summary(&plain, inputs())).expect("wire");
+    assert!(plain_wire.get("subagentEffort").is_none());
+}
+
 #[test]
 fn the_decision_child_flag_reaches_the_summary() {
     let plain = SessionCore::test_core(None, "/tmp".to_string());

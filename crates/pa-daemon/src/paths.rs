@@ -132,8 +132,15 @@ impl RotatingLog {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).append(true);
         pa_core::platform::perms::set_private_mode(&mut options);
-        let Ok(mut file) = options.open(&self.path) else {
-            return;
+        let mut file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: could not open log {}: {error}",
+                    self.path.display()
+                );
+                return;
+            }
         };
         let payload = format!("{line}\n");
         if let Ok(metadata) = file.metadata() {
@@ -143,11 +150,22 @@ impl RotatingLog {
                 let _ = std::fs::rename(&self.path, &rotated);
                 match options.open(&self.path) {
                     Ok(reopened) => file = reopened,
-                    Err(_) => return,
+                    Err(error) => {
+                        eprintln!(
+                            "pa-daemon: could not reopen log {} after rotation: {error}",
+                            self.path.display()
+                        );
+                        return;
+                    }
                 }
             }
         }
-        let _ = file.write_all(payload.as_bytes());
+        if let Err(error) = file.write_all(payload.as_bytes()) {
+            eprintln!(
+                "pa-daemon: could not write log {}: {error}",
+                self.path.display()
+            );
+        }
     }
 }
 

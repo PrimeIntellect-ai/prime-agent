@@ -161,15 +161,34 @@ impl AgentView {
         self.sparse_window = Some(window);
     }
 
-    /// A spacing-driven cursor can look past hidden assistant entries to the
-    /// prepended head, even when it is not on the first entry. Only its leading
-    /// blank can change; preserve the content row without measuring the history.
+    pub(super) fn cursor_leading_space(&self, index: usize) -> Option<bool> {
+        match self.chat.get(index)? {
+            crate::chat::ChatEntry::BashExecution(card) => {
+                Some(!self.bash_suppresses_leading_space(index, card))
+            }
+            entry if entry.is_envelope_row() => Some(
+                self.conversation_leading(index, self.entry_detail(index).tool_output_expanded()),
+            ),
+            _ => None,
+        }
+    }
+
     pub(super) fn prepend_cursor_spacing(&self, prepended: usize) -> Option<bool> {
         let (section, _) = self.sparse_window?.cursor?;
         let index = section.checked_sub(1)? + prepended;
-        self.chat.get(index)?.is_envelope_row().then(|| {
-            self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
-        })
+        self.cursor_leading_space(index)
+    }
+
+    pub(super) fn adjust_cursor_for_spacing(&mut self, before: Option<bool>) {
+        let after = self.prepend_cursor_spacing(0);
+        if let (Some(before), Some(after)) = (before, after) {
+            if let Some(window) = &mut self.sparse_window {
+                if let Some((section, row)) = window.cursor {
+                    let row = (row + usize::from(after)).saturating_sub(usize::from(before));
+                    window.cursor = Some((section, row));
+                }
+            }
+        }
     }
 
     pub(super) fn note_prepended_entries(
@@ -242,10 +261,26 @@ impl AgentView {
     }
 
     /// `count` leading entries above the window dropped: the cursor's entry moved up.
-    pub(super) fn note_dropped_entries(&mut self, count: usize) {
+    pub(super) fn note_dropped_entries(
+        &mut self,
+        count: usize,
+        cursor_spacing_before: Option<bool>,
+    ) {
+        let shifted = self
+            .sparse_window
+            .and_then(|window| window.cursor)
+            .and_then(|(section, row)| Some((section.checked_sub(count).filter(|s| *s > 0)?, row)));
+        let cursor_spacing_after =
+            shifted.and_then(|(section, _)| self.cursor_leading_space(section - 1));
         if let Some(window) = &mut self.sparse_window {
-            window.cursor = window.cursor.and_then(|(section, row)| {
-                Some((section.checked_sub(count).filter(|s| *s > 0)?, row))
+            window.cursor = shifted.map(|(section, row)| {
+                let row = match cursor_spacing_before.zip(cursor_spacing_after) {
+                    Some((before, after)) => {
+                        (row + usize::from(after)).saturating_sub(usize::from(before))
+                    }
+                    None => row,
+                };
+                (section, row)
             });
         }
     }

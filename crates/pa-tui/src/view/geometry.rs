@@ -107,6 +107,13 @@ impl AgentView {
                     spacing,
                 )
             }
+            ChatEntry::InboxNotice(row) => crate::custom_message::geometry::inbox_notice_row_count(
+                row,
+                detail,
+                &self.theme,
+                width,
+                spacing,
+            ),
             ChatEntry::ShellCompletion(row) => {
                 crate::custom_message::geometry::shell_completion_row_count(
                     row, detail, width, spacing,
@@ -137,7 +144,7 @@ impl AgentView {
                 // plus its chrome), so the exact count reuses the render
                 // instead of duplicating the wrap/preview/status logic.
                 let cancel_hint = self.editor.keybindings().key_text("tui.select.cancel");
-                usize::from(!card.suppress_leading_space)
+                usize::from(!self.bash_suppresses_leading_space(index, card))
                     + crate::bash_card::render_bash_execution(
                         card,
                         self.pulse_frame,
@@ -396,13 +403,23 @@ mod tests {
                 }),
             1 => assistant_message().prop_map(|message| ChatEntry::Assistant(Box::new(message))),
             6 => tool_card().prop_map(|card| ChatEntry::Tool(Box::new(card))),
-            1 => markdown_text().prop_map(|message| {
+            1 => (markdown_text(), any::<bool>()).prop_map(|(message, expanded_only)| {
                 ChatEntry::AgentMessage(Box::new(AgentMessageRow {
                     direction: AgentMessageDirection::Received,
                     counterpart: "lane".to_string(),
                     message,
+                    expanded_only,
                 }))
             }),
+            1 => (prop::sample::select(vec!["arrival", "reminder"]), markdown_text()).prop_map(
+                |(class, text)| {
+                    ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+                        sender: "Agent inbox".to_string(),
+                        class: class.to_string(),
+                        text,
+                    }))
+                },
+            ),
             1 => markdown_text().prop_map(|content| {
                 ChatEntry::SkillInvocation(Box::new(SkillInvocationRow {
                     name: "skill 数据".to_string(),
@@ -476,7 +493,8 @@ mod tests {
                 // the render cache, and the second count replays it.
                 let cold = view.count_entry_rows(index, width);
                 prop_assert_eq!(
-                    view.render_entry(index, entry, width, index == 0, preceded).len(),
+                    view.render_entry(index, entry, width, view.paints_first(index), preceded)
+                        .len(),
                     cold
                 );
                 prop_assert_eq!(view.count_entry_rows(index, width), cold);

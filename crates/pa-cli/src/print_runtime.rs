@@ -270,6 +270,9 @@ pub(crate) fn headless_daemon_create(
     if let Some(thinking) = config.thinking {
         create_config["thinking"] = serde_json::json!(thinking.wire_name());
     }
+    if let Some(effort) = config.subagent_effort {
+        create_config["subagentEffort"] = serde_json::json!(effort.wire_name());
+    }
     if let Some(system_prompt) = &config.system_prompt {
         create_config["systemPrompt"] = serde_json::json!(system_prompt);
     }
@@ -532,7 +535,7 @@ async fn print_mode_main(
     crate::telemetry_notice::print_if_due(&options.config);
     let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
     *lease = opened_lease;
-    let session_manager = session_manager.unwrap_or_else(|| {
+    let mut session_manager = session_manager.unwrap_or_else(|| {
         pa_core::session::manager::SessionManager::in_memory(&options.config.cwd)
     });
     // The print root's inline-subagent node: the quiescence drive, the
@@ -540,6 +543,9 @@ async fn print_mode_main(
     // script (when scripted) rides the recipe down to every child.
     let faux = faux_script_env()?;
     let root_node = crate::print_rlm::root_node(options, &session_manager, faux.clone());
+    if let Some(board_path) = &root_node.board_path {
+        session_manager.set_ephemeral_board_path(board_path.clone());
+    }
     let headless = build_engine(
         options,
         faux.as_ref(),
@@ -635,6 +641,9 @@ pub(crate) struct ChildEngineOverrides {
     pub node: std::sync::Arc<crate::print_rlm::InlineSessionNode>,
     pub lane: ChildLane,
     pub thinking: pa_types::ai::ModelThinkingLevel,
+    /// The child's delegation effort: the spawn override or the parent's
+    /// effort stepped down.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub semantic_parent_session_id: Option<String>,
     pub spawned_by_request_id: Option<String>,
     /// The spawn carried a factory run tag.
@@ -925,7 +934,7 @@ pub(crate) async fn build_headless_engine_with(
         on_late_sent_agent_message,
         kernel_ready_gate,
     } = headless_embedding_fields(embedding);
-    let (semantic_edges, thinking_level) = match embedding {
+    let (semantic_edges, thinking_level, subagent_effort) = match embedding {
         HeadlessEmbedding::Child(overrides) => (
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
@@ -940,6 +949,7 @@ pub(crate) async fn build_headless_engine_with(
                 },
             ),
             Some(pa_core::session_engine::provider_adapter::map_thinking_level(overrides.thinking)),
+            overrides.subagent_effort,
         ),
         HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => (
             Some(
@@ -954,6 +964,7 @@ pub(crate) async fn build_headless_engine_with(
                 },
             ),
             Some(resolve_thinking_level(config, &model)),
+            resolve_subagent_effort(config),
         ),
     };
     let engine = pa_core::session_engine::engine::create_session(
@@ -961,6 +972,7 @@ pub(crate) async fn build_headless_engine_with(
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message,
+            board_post_hook: None,
             cron_store: None,
             semantic_edges,
             telemetry,
@@ -971,6 +983,7 @@ pub(crate) async fn build_headless_engine_with(
             mcp_manager: Some(mcp_manager),
             model: Some(agent_model),
             thinking_level,
+            subagent_effort,
             stream_fn: Some(stream_fn),
             tools: builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
@@ -1380,6 +1393,17 @@ async fn select_model(
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),
         })
+}
+
+/// The session's delegation effort: the `--subagent-effort` flag, else the
+/// settings default. Unset stays unset — no prompt layer, no inheritance.
+pub(crate) fn resolve_subagent_effort(
+    config: &crate::mode::RuntimeConfig,
+) -> Option<pa_types::ai::SubagentEffort> {
+    let settings = pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
+    config
+        .subagent_effort
+        .or_else(|| settings.get_default_subagent_effort())
 }
 
 /// Resolve the session thinking level: the CLI flag, then the settings

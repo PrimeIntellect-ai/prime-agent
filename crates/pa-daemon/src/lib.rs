@@ -35,6 +35,7 @@ mod auto_compaction;
 mod autonomous_continuation;
 pub(crate) mod backpressure;
 pub(crate) mod bash_notices;
+pub mod board_mentions;
 pub(crate) mod boot_reap;
 pub mod branch_navigation;
 pub(crate) mod child_status_notices;

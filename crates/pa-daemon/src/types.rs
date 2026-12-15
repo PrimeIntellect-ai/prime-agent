@@ -150,6 +150,12 @@ pub struct SessionSummary {
     /// rolls into the parent). Absent on every ordinary session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_child: Option<bool>,
+    /// The session's EXPLICIT delegation effort (`subagentEffort`): the
+    /// saved-session wake replays it into the revived create config, so a
+    /// passivated child keeps its prompt layer. Absent when the session
+    /// never pinned one (the settings default resolves at wake).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfinished_action_count: Option<u32>,
     /// Whether this session has already drawn the Anthropic subscription
