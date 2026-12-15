@@ -76,6 +76,7 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
@@ -109,8 +110,19 @@ impl SupervisorChildSessionsInner {
         if let Some(thinking) = thinking {
             config["thinking"] = json!(thinking);
         }
+        if let Some(effort) = subagent_effort {
+            config["subagentEffort"] = json!(effort.wire_name());
+        }
         if let Some(parent_file) = &identity.session_file {
             config["parentSessionPath"] = json!(parent_file);
+        }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            config["boardPath"] = json!(board_path.to_string_lossy());
         }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
@@ -177,6 +189,7 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         cwd: &str,
         session_dir: &Path,
         runtime_metadata: Option<Value>,
@@ -191,6 +204,7 @@ impl SupervisorChildSessionsInner {
                 depth,
                 model,
                 thinking,
+                subagent_effort,
                 RlmSpawnKind::Subagent,
                 cwd,
                 session_dir,

@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 mod collect_release;
+mod ephemeral_board;
 #[cfg(unix)]
 mod rebind;
 
@@ -445,10 +446,9 @@ async fn sessions_with_fake_child_subagents(
     child: FakeChild,
     child_subagents: Arc<FakeChildSubagents>,
 ) -> (SupervisorChildSessions, mpsc::UnboundedReceiver<Value>) {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-watch-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = crate::test_support::restricted_temp_dir()
+        .keep()
+        .join("rlm-watch.sock");
     let (kill_tx, kill_rx) = mpsc::unbounded_channel();
     spawn_fake_supervisor(
         socket.clone(),
@@ -491,6 +491,7 @@ async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,
@@ -519,6 +520,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -585,6 +587,7 @@ async fn an_idle_read_that_the_recheck_sees_busy_records_factory_task_busy() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -646,6 +649,7 @@ async fn factory_task_activity_is_written_inside_the_direct_observation() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -733,6 +737,7 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -769,6 +774,7 @@ async fn a_factory_child_settles_without_a_parent_notice() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -804,10 +810,9 @@ async fn sessions_with_roster_peers(
     peers: Arc<std::sync::Mutex<Vec<Value>>>,
     idle_delay_ms: u64,
 ) -> (SupervisorChildSessions, mpsc::UnboundedReceiver<Value>) {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-peers-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = crate::test_support::restricted_temp_dir()
+        .keep()
+        .join("rlm-peers.sock");
     let (kill_tx, kill_rx) = mpsc::unbounded_channel();
     spawn_fake_supervisor(
         socket.clone(),
@@ -971,7 +976,7 @@ async fn a_collect_row_counts_the_childs_board_contributions() {
     let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (sessions, _kill_rx) = sessions_with_roster_peers(peers, 5_000).await;
     // A durable parent session file roots the tree the board lives in.
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let sessions_root = dir.path().join("agent").join("sessions");
     std::fs::create_dir_all(&sessions_root).unwrap();
     let mut parent =
@@ -1057,7 +1062,7 @@ async fn a_collect_row_counts_the_childs_board_contributions() {
 /// when that direct read settled the child before the list reply arrived.
 #[tokio::test]
 async fn a_delayed_roster_reply_keeps_the_newer_settled_observation() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket = dir.path().join("sup.sock");
     let gate = Arc::new(FakePeerGate::default());
     gate.armed.store(true, Ordering::SeqCst);
@@ -1378,6 +1383,7 @@ async fn a_refine_child_spawns_past_the_recursion_limit_while_an_ordinary_child_
             name: Some("d2-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             cwd: None,
             spawned_by_request_id: None,
             kind: RlmSpawnKind::Subagent,
@@ -1424,6 +1430,7 @@ async fn a_refinement_child_refuses_every_spawn() {
                 name: None,
                 model: None,
                 thinking: None,
+                subagent_effort: None,
                 cwd: None,
                 spawned_by_request_id: None,
                 kind,
@@ -1820,7 +1827,7 @@ async fn a_cancelled_child_keeps_its_display_running_through_the_watcher_settle(
 /// child's engine reads its own cwd — the admission must agree.
 #[tokio::test]
 async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::test_support::restricted_temp_dir();
     let agent_dir = tmp.path().join("agent");
     let parent_cwd = tmp.path().join("parent");
     let child_cwd = tmp.path().join("child");
@@ -1884,6 +1891,7 @@ async fn a_decision_spawn_resolves_the_model_from_the_child_cwd() {
             name: Some("f20-worker".to_string()),
             model: None,
             thinking: None,
+            subagent_effort: None,
             kind: RlmSpawnKind::Decision,
             cwd: Some(child_cwd.to_string_lossy().to_string()),
             spawned_by_request_id: None,
@@ -1907,7 +1915,7 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let (sessions, _kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
-    let display_dir = tempfile::tempdir().unwrap();
+    let display_dir = crate::test_support::restricted_temp_dir();
     let display_file = display_dir.path().join("rlm-subagent.json");
     std::fs::write(
         &display_file,
@@ -2118,6 +2126,7 @@ async fn spawn_refine_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandl
             name: None,
             model: None,
             thinking: None,
+            subagent_effort: None,
             cwd: None,
             spawned_by_request_id: None,
             kind: RlmSpawnKind::Refine,
@@ -2335,10 +2344,9 @@ async fn sessions_with_independent_children(
     running: Vec<(&'static str, Arc<AtomicBool>)>,
     stalled: &'static [&'static str],
 ) -> (SupervisorChildSessions, Arc<AtomicU32>) {
-    let socket = std::env::temp_dir().join(format!(
-        "pa-rlm-wait-any-{}.sock",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let socket = crate::test_support::restricted_temp_dir()
+        .keep()
+        .join("rlm-wait-any.sock");
     let running: Vec<(String, Arc<AtomicBool>)> = running
         .into_iter()
         .map(|(id, flag)| (id.to_string(), flag))
@@ -3127,7 +3135,7 @@ fn seeded_parent_recorder() -> (
     PathBuf,
     tempfile::TempDir,
 ) {
-    let dir = tempfile::TempDir::new().expect("temp dir");
+    let dir = crate::test_support::restricted_temp_dir();
     let ledger_path = dir.path().join("semantic-edges.jsonl");
     let registered = SemanticEdgeLedgerEvent::SessionRegistered {
         session_id: "parent-lead".to_string(),
@@ -4355,7 +4363,7 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket_path = dir.path().join("mock-supervisor.sock");
     let link = Arc::new(crate::supervisor_link::SupervisorLink::new(
         socket_path.clone(),
@@ -4569,7 +4577,7 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let socket_path = dir.path().join("mock-supervisor-republish.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
     let (first_seen_tx, first_seen_rx) = tokio::sync::oneshot::channel::<()>();

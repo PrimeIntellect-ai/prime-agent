@@ -186,6 +186,14 @@ In prime-agent, agents can create heartbeats to wake themselves up after a given
 - `rlm_heartbeat.update(id: str, instruction: str | None = None, interval: str | None = None, label: str | None = None, status: Literal["pause", "resume"] | None = None, delivery_mode: Literal["steer", "follow_up"] | None = None) -> dict`
 - `rlm_heartbeat.delete(id: str) -> dict`
 
+## Artifacts
+
+prime-agent can publish a local file or directory as a private static Hugging Face Space using the signed-in `hf` CLI (`hf auth login`). Published artifacts are private by default.
+
+- `artifact.publish(path: str, *, title: str | None = None, slug: str | None = None, namespace: str | None = None, private: bool = True, update: bool = False) -> dict`: stage and publish an artifact file or folder to a private static Hugging Face Space and return its URL and repo id
+- `artifact.list(*, namespace: str | None = None, limit: int = 20) -> dict`: list static artifact Spaces under the namespace
+- `artifact.delete(repo_id: str) -> dict`: delete an artifact Space by `namespace/slug`
+- `artifact.whoami() -> dict`: inspect the signed-in Hugging Face user, organizations, and default artifact namespace
 ## MCP
 
 prime-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.

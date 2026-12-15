@@ -219,6 +219,7 @@ impl AgentView {
             // Spacing-driven rows lean on the scan over PRECEDING entries; a preceding mutation
             // propagates through `mark_entry_stale`.
             | ChatEntry::AgentMessage(_)
+            | ChatEntry::InboxNotice(_)
             | ChatEntry::ShellCompletion(_)
             | ChatEntry::InjectedPrompt(_)
             | ChatEntry::RefinementOutcome(_)
@@ -258,12 +259,15 @@ impl AgentView {
             ChatEntry::SkillInvocation(_)
             | ChatEntry::SlashCommand { .. }
             | ChatEntry::CompactionSummary { .. } => !first,
-            ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_) => {
+            ChatEntry::AgentMessage(_)
+            | ChatEntry::InboxNotice(_)
+            | ChatEntry::ShellCompletion(_)
+            | ChatEntry::Tool(_) => {
                 self.conversation_leading(index, self.entry_detail(index).tool_output_expanded())
             }
             // The bash card's own mount rule (TS `Spacer(1)` unless the
             // chat's last child is an agent message).
-            ChatEntry::BashExecution(card) => !card.suppress_leading_space,
+            ChatEntry::BashExecution(card) => !self.bash_suppresses_leading_space(index, card),
             ChatEntry::Assistant(_) => preceded_by_tool_activity,
             ChatEntry::Status { .. }
             | ChatEntry::InjectedPrompt(_)
@@ -314,7 +318,7 @@ impl AgentView {
             }
             offsets.push(offsets.last().copied().unwrap_or(0) + count);
             // A zero-row card (a bare `rlm.end_turn()` cell) does not start the transcript.
-            first = first && Self::renders_nothing(entry);
+            first = first && self.renders_nothing(entry);
         }
         let tail = self.render_transcript_tail(width);
         let total = offsets.last().copied().unwrap_or(splash.len()) + tail.len();

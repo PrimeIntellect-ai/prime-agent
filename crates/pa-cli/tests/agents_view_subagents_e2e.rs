@@ -191,6 +191,7 @@ fn view_options(
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors,

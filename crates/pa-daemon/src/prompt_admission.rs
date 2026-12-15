@@ -196,6 +196,7 @@ impl Supervisor {
         command_id: String,
         type_name: String,
         active_session_id: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let mut key = prompt_admission_key(
             active_session_id,
@@ -221,7 +222,15 @@ impl Supervisor {
             // An admission that vanished before the route: prompt through
             // the generic path.
             return self
-                .route_client_command(command, client_id, attached, command_id, type_name, None)
+                .route_client_command_ordered(
+                    command,
+                    client_id,
+                    attached,
+                    command_id,
+                    type_name,
+                    None,
+                    enqueue_done,
+                )
                 .await;
         };
         let timeout = client_route_timeout(command);
@@ -298,12 +307,13 @@ impl Supervisor {
         // replaced waits out the replay inside its own budget; the
         // admission id keeps a retried send exactly-once.
         let response = self
-            .route_command_ready_typed(
+            .route_command_ready_typed_ordered(
                 &resident,
                 command_type,
                 payload,
                 timeout,
                 RouteAdmission::ClientRequest,
+                enqueue_done,
             )
             .await;
         let mut response = match response {

@@ -1,0 +1,1 @@
+- Added a built-in `artifact` skill: publish a report, dashboard, image, or file bundle to a private Hugging Face Static Space with `await artifact.publish(path)` (plus `list`, `delete`, and `whoami` calls and a matching `artifact` CLI).

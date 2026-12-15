@@ -1,0 +1,1 @@
+- `prime-agent update --check` now says the version check was skipped because `PI_SKIP_VERSION_CHECK` is set, instead of reporting a manifest read failure.

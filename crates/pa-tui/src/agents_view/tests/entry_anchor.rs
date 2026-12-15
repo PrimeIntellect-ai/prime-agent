@@ -278,6 +278,7 @@ fn a_scoped_reopen_expands_a_nested_anchor_outside_the_carried_branch() {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: Some("g".to_string()),
+        origin_active_session_id: None,
         scope: Some(AgentsViewScope {
             session_id: Some("p".to_string()),
             active_session_id: Some("p-live".to_string()),
@@ -320,6 +321,7 @@ fn returning_mode(
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: Some(anchor.to_string()),
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),

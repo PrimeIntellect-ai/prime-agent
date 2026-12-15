@@ -20,6 +20,7 @@ mod hints_render;
 mod hover_band;
 mod key_bindings;
 mod notices;
+mod origin_return;
 mod progress_note;
 mod render_pulse;
 mod reply;
@@ -42,6 +43,7 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -151,6 +153,7 @@ fn mode_with_parent_and_child() -> AgentsViewMode {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -182,6 +185,34 @@ fn mode_with_anchor(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> Age
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: anchor.map(str::to_string),
+        origin_active_session_id: None,
+        scope: None,
+        query: None,
+        expanded_ancestors: Vec::new(),
+        selected_row_identity: None,
+        selected_key: None,
+        status_message: None,
+        keybindings: crate::keybindings::KeybindingsManager::new(),
+        show_hardware_cursor: false,
+        incident_notice_state: None,
+        create_config: serde_json::json!({}),
+    });
+    mode.roster = roster;
+    mode.rebuild_rows();
+    mode
+}
+
+fn mode_with_origin(origin: Option<&str>, roster: Vec<serde_json::Value>) -> AgentsViewMode {
+    let mut mode = AgentsViewMode::new(AgentsViewOptions {
+        socket_path: PathBuf::from("/tmp/agents-view-test.sock"),
+        cwd: PathBuf::from("/tmp"),
+        session_dir: None,
+        theme: "prime".to_string(),
+        theme_context: crate::theme::ThemeLoadContext::default(),
+        theme_resolution: None,
+        version: "0.0.0".to_string(),
+        anchor_session_id: None,
+        origin_active_session_id: origin.map(str::to_string),
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -211,6 +242,7 @@ fn scoped_mode(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> AgentsVi
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: anchor.map(str::to_string),
+        origin_active_session_id: None,
         scope: Some(AgentsViewScope {
             session_id: Some("p".to_string()),
             active_session_id: Some("p-live".to_string()),
@@ -248,6 +280,7 @@ fn mode_with_user_bindings(bindings: &[(&str, &str)]) -> AgentsViewMode {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -277,6 +310,7 @@ fn fresh_mode(roster: Vec<serde_json::Value>) -> AgentsViewMode {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -320,6 +354,7 @@ fn agents_view_loads_custom_theme_from_theme_context() {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),
@@ -348,6 +383,7 @@ fn agents_view_surfaces_warning_for_unknown_theme_without_clobbering_status() {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),

@@ -96,6 +96,9 @@ pub struct ParentIdentity {
     pub session_id: Option<String>,
     pub session_file: Option<String>,
     pub thinking: Option<String>,
+    /// The parent session's resolved delegation effort; spawned children
+    /// inherit it stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Verification seam: create children with a scripted engine file.
     pub child_script: Option<String>,
     /// This session is a refinement child: it spawns no children (they
@@ -407,6 +410,8 @@ struct SupervisorChildSessionsInner {
     // Std mutex: the identity lock is only a data swap, never held across
     // an await, so sync engine paths can set it without a runtime `block_on`.
     identity: std::sync::Mutex<ParentIdentity>,
+    /// Shared ephemeral swarm board path inherited by children of `--no-session` trees.
+    board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
     /// Monotonic worker-registration epoch: incremented whenever the parent
     /// worker (re-)registers with the supervisor so a restarted supervisor's
@@ -653,6 +658,7 @@ impl SupervisorChildSessions {
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
+                board_path: std::sync::Mutex::new(None),
                 children,
                 outcome_epoch,
                 outcome_queue,
@@ -834,6 +840,16 @@ impl SupervisorChildSessions {
     /// Panics when the identity mutex is poisoned.
     pub fn set_identity(&self, identity: ParentIdentity) {
         *self.inner.identity.lock().expect("identity lock") = identity;
+    }
+
+    /// Set the tree-scoped ephemeral swarm board path inherited by spawned
+    /// descendants of a `--no-session` session.
+    pub fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        *self
+            .inner
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
     }
 
     /// Replace the parent session's live name (the worker's summary — the
@@ -1386,19 +1402,29 @@ impl SupervisorChildSessionsInner {
     pub(super) async fn board_contributions(
         &self,
     ) -> Option<std::collections::HashMap<String, u64>> {
+        let explicit_board = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let session_file = self
             .identity
             .lock()
             .expect("identity lock")
             .session_file
-            .clone()?;
+            .clone();
+        if explicit_board.is_none() && session_file.is_none() {
+            return None;
+        }
         tokio::task::spawn_blocking(move || {
-            pa_core::session_engine::swarm_board::swarm_board_path(Some(std::path::Path::new(
-                &session_file,
-            )))
-            .and_then(|board| {
-                pa_core::session_engine::swarm_board::board_contribution_counts(&board)
-            })
+            let board = explicit_board.or_else(|| {
+                session_file.as_deref().and_then(|file| {
+                    pa_core::session_engine::swarm_board::swarm_board_path(Some(
+                        std::path::Path::new(file),
+                    ))
+                })
+            })?;
+            pa_core::session_engine::swarm_board::board_contribution_counts(&board)
         })
         .await
         .ok()
@@ -1590,3 +1616,6 @@ mod watch_tests;
 /// so the reservation's lifecycle is observable.
 #[cfg(test)]
 mod spawn_name_reservation_tests;
+
+#[cfg(test)]
+mod subagent_effort_tests;

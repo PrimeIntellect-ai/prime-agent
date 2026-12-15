@@ -332,6 +332,7 @@ impl Worker {
             // The queue parks and a plain prompt is rejected until a
             // resume site fires.
             core.queued_input_suspended = true;
+            core.abort_suspended_queue = true;
         }
         // Queue-INVISIBLE turn actions cancel: a direct prompt admitted on an idle
         // session never became a queue row, so the abort must resolve its waiting
@@ -369,6 +370,7 @@ impl Worker {
         // The in-flight turn's fetch cancels now, not at its next
         // streamed event.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
     }
@@ -744,10 +746,12 @@ impl Worker {
         core.turn_cancelled = true;
         // The same TS `requestAbort()` suspension as the bare `abort`.
         core.queued_input_suspended = true;
+        core.abort_suspended_queue = true;
         drop(core);
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         response_success(None, "abort_and_clear_queue", cleared.data)
     }
 

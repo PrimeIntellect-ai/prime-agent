@@ -339,6 +339,7 @@ pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<Q
     core.turn_cancelled = false;
     core.turn_completed = false;
     core.last_turn_error = None;
+    core.last_user_refine_error = None;
     // The armed set forces "all" only when the front item is armed; an un-armed
     // front disarms the batch once no armed item remains queued.
     let forced = lane == Lane::Steering && core.forced_all_steering && first.forced_batch;
@@ -794,11 +795,8 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
     // against a store the replacement cannot read.
     let now = pa_core::autonomous::now_millis();
     let message = match engine {
-        Some(engine) => match engine.push_to_live_inbox(inbox, notice, now) {
-            Some(message) => message,
-            None => return Err("Target session is closed".to_string()),
-        },
-        None => inbox.push(notice, now),
+        Some(engine) => engine.push_to_live_inbox(inbox, notice, now)?,
+        None => inbox.try_push(notice, now)?,
     };
     // The admission's own busy sample: the receipt's `deliveryStatus`
     // follows THIS read (one critical section), never an earlier sample

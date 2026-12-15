@@ -44,7 +44,7 @@ impl AgentView {
             let preceded_by_tool_activity = self.preceded_by_tool_activity(index);
             let rows = self.render_entry(index, entry, width, first, preceded_by_tool_activity);
             sink.feed(out, &rows)?;
-            first = first && Self::renders_nothing(entry);
+            first = first && self.renders_nothing(entry);
         }
         sink.feed(out, &layout.tail)?;
         let dock = self.render_dock(width);

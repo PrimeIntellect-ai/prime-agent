@@ -42,6 +42,7 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                     version: options.version.clone(),
                     anchor_session_id: (!outcome.session_id.is_empty())
                         .then(|| outcome.session_id.clone()),
+                    origin_active_session_id: None,
                     scope: None,
                     query: None,
                     expanded_ancestors: Vec::new(),
@@ -80,6 +81,7 @@ pub(super) fn child_run(route: &str, socket: PathBuf) {
                     theme_resolution: None,
                     version: options.version.clone(),
                     anchor_session_id: None,
+                    origin_active_session_id: None,
                     scope: None,
                     query: None,
                     expanded_ancestors: Vec::new(),

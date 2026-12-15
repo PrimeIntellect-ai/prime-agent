@@ -118,6 +118,32 @@ impl AgentSessionEngine {
         inbox: &Arc<SessionInbox>,
         notice: pa_core::session_engine::inbox::InboxNotice,
         at_ms: u64,
+    ) -> Result<pa_core::session_engine::inbox::InboxMessage, String> {
+        let slot = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, inbox))
+        {
+            return Err("Target session is closed".to_string());
+        }
+        inbox.try_push(notice, at_ms)
+    }
+
+    /// Durable live-inbox append that bypasses external fan-in quotas for
+    /// local kernel completion notices on an orphaned worker (`supervisor_lost`)
+    /// so completions are preserved without starting an unmonitored model turn.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the inbox slot lock is poisoned.
+    pub(crate) fn push_to_live_inbox_unbounded(
+        &self,
+        inbox: &Arc<SessionInbox>,
+        notice: pa_core::session_engine::inbox::InboxNotice,
+        at_ms: u64,
     ) -> Option<pa_core::session_engine::inbox::InboxMessage> {
         let slot = self
             .inbox

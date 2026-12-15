@@ -160,6 +160,7 @@ pub fn view_options(socket: &Path) -> AgentsViewOptions {
         theme_resolution: None,
         version: "0.0.0".to_string(),
         anchor_session_id: None,
+        origin_active_session_id: None,
         scope: None,
         query: None,
         expanded_ancestors: Vec::new(),

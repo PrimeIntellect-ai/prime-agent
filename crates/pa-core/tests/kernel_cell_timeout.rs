@@ -246,6 +246,7 @@ async fn run_cells(
 
     let engine = create_session(SessionEngineConfig {
         on_late_sent_agent_message: None,
+        board_post_hook: None,
         semantic_edges: None,
         cron_store: None,
         steering_mode: None,
@@ -257,6 +258,7 @@ async fn run_cells(
         agent_dir,
         model: Some(model),
         thinking_level: None,
+        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,

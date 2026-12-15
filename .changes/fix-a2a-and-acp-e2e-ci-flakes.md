@@ -1,0 +1,1 @@
+- Installed A2A SIGTERM/SIGINT handlers before binding and announcing readiness to eliminate premature default-signal exits on fast shutdown, and added `AcpChild::wait_frame_in_or_after` so ACP E2E tests do not drop notifications arriving before `wait_response`.
