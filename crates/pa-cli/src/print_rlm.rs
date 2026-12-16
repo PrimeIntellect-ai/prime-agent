@@ -1448,6 +1448,7 @@ mod tests {
                 name: Some("worker".to_string()),
                 model: None,
                 thinking: None,
+                subagent_effort: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
                 spawned_by_request_id: None,
