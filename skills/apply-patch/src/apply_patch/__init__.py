@@ -495,13 +495,17 @@ def _match_chunk(
     old = chunk.old_texts
     if not old:
         return len(file.texts), 0, False
-    located = _locate(file, old, cursor, chunk.eof_anchor)
     if (
-        located is None
-        and hint_position is not None
+        hint_position is not None
         and _normalize_unicode(old[0]) == _normalize_unicode(chunk.context)
     ):
-        located = _locate(file, old, hint_position, chunk.eof_anchor)
+        # The hunk repeats the hint as its first context line, so the
+        # intended occurrence starts on the hint line itself. Searching
+        # from there (instead of after it) keeps a repeated hint from
+        # silently selecting, or ambiguity-failing on, a later duplicate
+        # block.
+        cursor = hint_position
+    located = _locate(file, old, cursor, chunk.eof_anchor)
     if located is None:
         raise ValueError(
             f"{display} hunk {chunk_index}: context lines not found in the file. "
@@ -544,10 +548,13 @@ def _apply_chunks(file: _FileLines, plan: list[tuple[_Chunk, int, int, bool]]) -
         cursor = position + old_len
     for index in range(cursor, len(file.texts)):
         out.append([file.texts[index], file.endings[index]])
-    # Updates terminate a previously-unterminated last line (Codex behavior).
-    for line in out:
-        if line[1] == "":
-            line[1] = file.preferred_ending
+    # Updates terminate a previously-unterminated last line (Codex behavior),
+    # but a change-free update (a pure move, or only no-op hunks) keeps the
+    # file byte-identical instead of gaining a terminator.
+    if any(chunk.added or chunk.removed for chunk, *_ in plan):
+        for line in out:
+            if line[1] == "":
+                line[1] = file.preferred_ending
     return "".join(text + ending for text, ending in out)
 
 
@@ -563,9 +570,31 @@ def _parent_of(target: Path) -> Path:
     return parent if str(parent) else Path(".")
 
 
+def _check_parent_symlinks(parent: Path, display: str) -> None:
+    """Refuse symlinked parent components below the working directory.
+
+    Components at or above the working directory are trusted: absolute
+    targets legitimately cross OS-level symlinks such as macOS
+    ``/tmp -> /private/tmp`` or ``/var -> /private/var``, and a destination
+    must behave the same whether it is spelled relatively or absolutely.
+    """
+    absolute = Path(os.path.abspath(str(parent)))
+    anchor = Path(os.path.realpath(os.getcwd()))
+    if not absolute.is_relative_to(anchor):
+        return
+    prefix = anchor
+    for part in absolute.parts[len(anchor.parts) :]:
+        prefix = prefix / part
+        if os.path.lexists(prefix) and prefix.is_symlink():
+            raise ValueError(
+                f"{display}: parent {prefix} is a symlink; refusing to patch through symlinks"
+            )
+
+
 def _check_existing_target(target: Path, display: str) -> int:
     if target.is_symlink():
         raise ValueError(f"{display}: target is a symlink; refusing to patch through symlinks")
+    _check_parent_symlinks(_parent_of(target), display)
     if not target.exists():
         raise ValueError(f"{display}: file does not exist")
     if not target.is_file():
@@ -580,19 +609,7 @@ def _check_existing_target(target: Path, display: str) -> int:
 
 
 def _check_parent_chain(parent: Path, display: str) -> None:
-    parts = parent.parts
-    if parts:
-        prefix = Path(parts[0])
-        if prefix.is_symlink():
-            raise ValueError(
-                f"{display}: parent {prefix} is a symlink; refusing to patch through symlinks"
-            )
-        for part in parts[1:]:
-            prefix = prefix / part
-            if os.path.lexists(prefix) and prefix.is_symlink():
-                raise ValueError(
-                    f"{display}: parent {prefix} is a symlink; refusing to patch through symlinks"
-                )
+    _check_parent_symlinks(parent, display)
     existing = parent
     while not os.path.lexists(existing):
         next_parent = existing.parent
@@ -627,7 +644,12 @@ def _atomic_write(target: Path, content: str, mode: int | None = None) -> None:
         return
     data = content.encode("utf-8")
     directory = str(parent)
-    handle, temp_name = tempfile.mkstemp(prefix=f".{target.name}.apply_patch-", dir=directory)
+    # A short, target-independent temp name keeps writes to valid long
+    # filenames under the filesystem's NAME_MAX (a prefix built from the
+    # target name could push a 255-byte name over the limit).
+    handle, temp_name = tempfile.mkstemp(
+        prefix=f".ap-{os.getpid()}-", suffix=".tmp", dir=directory
+    )
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(data)
@@ -641,18 +663,34 @@ def _atomic_write(target: Path, content: str, mode: int | None = None) -> None:
         raise
 
 
+def _is_ancestor_path(ancestor: str, path: str) -> bool:
+    """True when the normalized ``ancestor`` key is a parent of ``path``."""
+    if ancestor == path:
+        return False
+    prefix = ancestor if ancestor.endswith(os.sep) else ancestor + os.sep
+    return path.startswith(prefix)
+
+
 def _collect_plan(sections: list[_Update | _Add | _Delete]) -> None:
-    """Refuse patches that touch any path through two sections."""
-    plan: dict[str, str] = {}
+    """Refuse patches that touch any path through two sections, or that
+    plan two destinations where one is a parent directory of the other."""
+    plan: dict[str, tuple[str, str]] = {}
 
     def claim(path: str, role: str) -> None:
-        key = str(_target(path))
+        key = os.path.normcase(os.path.abspath(_target(path)))
+        for other_key, (other_path, other_role) in plan.items():
+            if _is_ancestor_path(other_key, key) or _is_ancestor_path(key, other_key):
+                raise ValueError(
+                    f'patch touches "{path}" ({role}) and "{other_path}" '
+                    f"({other_role}); one path is a parent directory of the "
+                    "other, so both cannot be files"
+                )
         if key in plan:
             raise ValueError(
-                f'patch touches "{path}" twice ({plan[key]} and {role}); '
+                f'patch touches "{path}" twice ({plan[key][1]} and {role}); '
                 "use one section per file"
             )
-        plan[key] = role
+        plan[key] = (path, role)
 
     for section in sections:
         if isinstance(section, _Update):
@@ -672,8 +710,10 @@ async def run(patch: str) -> str:
     absent, Update/Delete targets present, and every hunk matching its file
     exactly at exactly one place (a single unambiguous
     trailing-whitespace/line-ending fallback is allowed) — before the first
-    byte reaches disk. Any failure raises ``ValueError`` naming the file,
-    hunk index, and failing context lines, leaving every file untouched.
+    byte reaches disk. A preflight failure raises ``ValueError`` naming the
+    file, hunk index, and failing context lines, leaving every file
+    untouched; a commit-time failure (an OS error while writing) can leave
+    earlier files written, so inspect the repository state after it.
 
     Args:
         patch: The full patch text, starting with ``*** Begin Patch`` and
@@ -694,7 +734,7 @@ async def run(patch: str) -> str:
 
     Raises:
         ValueError: On any syntax, path-safety, existence, or hunk-match
-            error — before anything is written.
+            error — during preflight, before anything is written.
     """
     sections = _parse_patch(patch)
     _validate_updates(sections)

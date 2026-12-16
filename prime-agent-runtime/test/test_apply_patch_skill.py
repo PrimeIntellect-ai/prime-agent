@@ -275,6 +275,63 @@ class GrammarTest(ApplyPatchTestCase):
         )
         self.assertEqual(Path("nn.txt").read_bytes(), b"first line\nsecond line\n")
 
+    def test_repeated_context_hint_patches_the_hinted_occurrence(self) -> None:
+        # The hint line repeats as the hunk's first context line and the
+        # function name appears twice; only the hinted block matches the
+        # hunk, so that occurrence is patched.
+        self.write("dup.py", "def foo():\n    return 1\n\ndef foo():\n    return 2\n")
+        self.apply(
+            "*** Begin Patch\n"
+            "*** Update File: dup.py\n"
+            "@@ def foo():\n"
+            " def foo():\n"
+            "-    return 1\n"
+            "+    return 100\n"
+            "*** End Patch"
+        )
+        self.assertEqual(
+            Path("dup.py").read_text(encoding="utf-8"),
+            "def foo():\n    return 100\n\ndef foo():\n    return 2\n",
+        )
+
+    def test_pure_move_preserves_missing_trailing_newline(self) -> None:
+        self.write("src.txt", b"no newline at end")
+        summary = self.apply(
+            "*** Begin Patch\n"
+            "*** Update File: src.txt\n"
+            "*** Move to: dst.txt\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path("dst.txt").read_bytes(), b"no newline at end")
+        self.assertFalse(Path("src.txt").exists())
+        self.assertIn("moved src.txt -> dst.txt", summary)
+
+    def test_noop_hunk_move_preserves_missing_trailing_newline(self) -> None:
+        self.write("src.txt", b"no newline at end")
+        self.apply(
+            "*** Begin Patch\n"
+            "*** Update File: src.txt\n"
+            "*** Move to: dst.txt\n"
+            "@@\n"
+            " no newline at end\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path("dst.txt").read_bytes(), b"no newline at end")
+        self.assertFalse(Path("src.txt").exists())
+
+    def test_move_with_content_still_terminates_the_last_line(self) -> None:
+        self.write("src.txt", b"no newline at end")
+        self.apply(
+            "*** Begin Patch\n"
+            "*** Update File: src.txt\n"
+            "*** Move to: dst.txt\n"
+            "@@\n"
+            "-no newline at end\n"
+            "+renamed content\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path("dst.txt").read_bytes(), b"renamed content\n")
+
 
 class LineEndingTest(ApplyPatchTestCase):
     def test_crlf_file_keeps_crlf_endings(self) -> None:
@@ -343,7 +400,11 @@ class AtomicityTest(ApplyPatchTestCase):
         self.assertIn("'zzz'", str(error))
         for name, content in before.items():
             self.assertEqual(Path(name).read_bytes(), content, name)
-        leftovers = [p.name for p in Path(".").iterdir() if "apply_patch" in p.name]
+        leftovers = [
+            p.name
+            for p in Path(".").iterdir()
+            if "apply_patch" in p.name or p.name.startswith(".ap-")
+        ]
         self.assertEqual(leftovers, [])
 
     def test_failed_patch_does_not_create_add_targets(self) -> None:
@@ -574,6 +635,153 @@ class ErrorDiagnosticsTest(ApplyPatchTestCase):
         )
         self.assertIn("must start with '+'", str(error))
 
+    def test_repeated_context_hint_with_two_matching_blocks_is_ambiguous(self) -> None:
+        # The @@ hint repeats as the hunk's first context line, and the
+        # block appears twice: the patch must fail as ambiguous instead of
+        # silently editing the second occurrence.
+        content = "def foo():\n    return 1\n\ndef foo():\n    return 1\n"
+        self.write("dup.py", content)
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: dup.py\n"
+            "@@ def foo():\n"
+            " def foo():\n"
+            "-    return 1\n"
+            "+    return 100\n"
+            "*** End Patch"
+        )
+        self.assertIn("matches 2 places", str(error))
+        self.assertIn("unambiguous", str(error))
+        self.assertEqual(Path("dup.py").read_text(encoding="utf-8"), content)
+
+    def test_duplicate_sections_through_path_aliases_refused(self) -> None:
+        # "f.txt" and its absolute spelling are the same file, so the
+        # duplicate-section check must key on the normalized absolute path.
+        self.write("f.txt", "a\n")
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: f.txt\n"
+            "@@\n-a\n+x\n"
+            f"*** Update File: {os.path.abspath('f.txt')}\n"
+            "@@\n-x\n+y\n"
+            "*** End Patch"
+        )
+        self.assertIn("twice", str(error))
+        self.assertEqual(Path("f.txt").read_text(encoding="utf-8"), "a\n")
+
+    def test_ancestor_and_descendant_targets_refused(self) -> None:
+        # Adding both "new" and "new/child" cannot succeed on disk; the
+        # conflict must be rejected in preflight, before anything is written.
+        self.write("edit.txt", "a\nb\n")
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: edit.txt\n"
+            "@@\n-a\n+A\n"
+            "*** Add File: new\n"
+            "+x\n"
+            "*** Add File: new/child.txt\n"
+            "+y\n"
+            "*** End Patch"
+        )
+        self.assertIn("parent directory", str(error))
+        self.assertIn('"new"', str(error))
+        self.assertIn('"new/child.txt"', str(error))
+        self.assertEqual(Path("edit.txt").read_text(encoding="utf-8"), "a\nb\n")
+        self.assertFalse(Path("new").exists())
+        self.assertFalse(Path("new/child.txt").exists())
+
+    def test_move_destination_ancestor_of_another_target_refused(self) -> None:
+        self.write("src.txt", "a\n")
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: src.txt\n"
+            "*** Move to: new\n"
+            "@@\n-a\n+b\n"
+            "*** Add File: new/child.txt\n"
+            "+y\n"
+            "*** End Patch"
+        )
+        self.assertIn("parent directory", str(error))
+        self.assertEqual(Path("src.txt").read_text(encoding="utf-8"), "a\n")
+        self.assertFalse(Path("new").exists())
+        self.assertFalse(Path("new/child.txt").exists())
+
+
+class SymlinkPolicyTest(ApplyPatchTestCase):
+    """Symlinked parents are refused below the cwd but trusted above it."""
+
+    def _make_linked_dir(self, name: str = "link_dir") -> Path:
+        real_dir = Path("real_dir")
+        real_dir.mkdir()
+        os.symlink("real_dir", name)
+        return real_dir
+
+    def test_update_through_symlinked_parent_refused(self) -> None:
+        real_dir = self._make_linked_dir()
+        (real_dir / "f.txt").write_text("content\n", encoding="utf-8")
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: link_dir/f.txt\n"
+            "@@\n-content\n+new\n"
+            "*** End Patch"
+        )
+        self.assertIn("symlink", str(error))
+        self.assertEqual((real_dir / "f.txt").read_text(encoding="utf-8"), "content\n")
+
+    def test_delete_through_symlinked_parent_refused(self) -> None:
+        real_dir = self._make_linked_dir()
+        (real_dir / "f.txt").write_text("content\n", encoding="utf-8")
+        error = self.apply_error(
+            "*** Begin Patch\n*** Delete File: link_dir/f.txt\n*** End Patch"
+        )
+        self.assertIn("symlink", str(error))
+        self.assertTrue((real_dir / "f.txt").exists())
+
+    def test_move_destination_through_symlinked_parent_refused(self) -> None:
+        real_dir = self._make_linked_dir()
+        self.write("src.txt", "a\n")
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: src.txt\n"
+            "*** Move to: link_dir/dst.txt\n"
+            "@@\n-a\n+b\n"
+            "*** End Patch"
+        )
+        self.assertIn("symlink", str(error))
+        self.assertEqual(Path("src.txt").read_text(encoding="utf-8"), "a\n")
+        self.assertFalse((real_dir / "dst.txt").exists())
+
+    def test_absolute_target_across_symlink_above_cwd_allowed(self) -> None:
+        # Mimics macOS /tmp -> /private/tmp: a symlink above the working
+        # directory is an OS-level alias, not a traversal to refuse, and the
+        # absolute spelling must behave like the relative one.
+        outer = Path("outer")
+        work = outer / "real" / "work"
+        work.mkdir(parents=True)
+        os.symlink("real", outer / "alias")
+        alias_work = os.path.abspath(str(outer / "alias" / "work"))
+        os.chdir(work)
+        self.addCleanup(os.chdir, self._tmpdir.name)
+        self.assertTrue(Path(alias_work).is_dir())
+
+        summary = self.apply(
+            "*** Begin Patch\n"
+            f"*** Add File: {alias_work}/abs.txt\n"
+            "+content\n"
+            "*** End Patch"
+        )
+        self.assertIn("added", summary)
+        self.assertEqual(Path("abs.txt").read_text(encoding="utf-8"), "content\n")
+
+        self.write("rel.txt", "one\n")
+        self.apply(
+            "*** Begin Patch\n"
+            f"*** Update File: {alias_work}/rel.txt\n"
+            "@@\n-one\n+ONE\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path("rel.txt").read_text(encoding="utf-8"), "ONE\n")
+
 
 class FileModeTest(ApplyPatchTestCase):
     def test_update_preserves_the_existing_file_mode(self) -> None:
@@ -600,6 +808,31 @@ class FileModeTest(ApplyPatchTestCase):
         )
         self.apply(patch)
         self.assertEqual(Path("lf.txt").read_text(encoding="utf-8"), "ALPHA\nbeta\n")
+
+
+class LongNameTest(ApplyPatchTestCase):
+    # Near NAME_MAX: a temp prefix built from the target name would exceed
+    # the 255-byte filename limit.
+    NAME = "l" * 240 + ".txt"
+
+    def test_update_of_long_filename_succeeds(self) -> None:
+        self.write(self.NAME, "one\n")
+        self.apply(
+            "*** Begin Patch\n"
+            f"*** Update File: {self.NAME}\n"
+            "@@\n-one\n+ONE\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path(self.NAME).read_text(encoding="utf-8"), "ONE\n")
+
+    def test_add_of_long_filename_succeeds(self) -> None:
+        self.apply(
+            "*** Begin Patch\n"
+            f"*** Add File: {self.NAME}\n"
+            "+fresh\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path(self.NAME).read_text(encoding="utf-8"), "fresh\n")
 
 
 class SummaryTest(ApplyPatchTestCase):

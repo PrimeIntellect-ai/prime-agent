@@ -50,14 +50,18 @@ await apply_patch(patch)          # or await apply_patch.run(patch)
 
 ## Safety
 
-- The entire patch is validated before anything is written. Every hunk
-  must match its file exactly, at exactly one place (a single
-  unambiguous trailing-whitespace / line-ending fallback is allowed;
-  ambiguous hunks are rejected). On any error nothing is written and the
-  diagnostic names the file, hunk index, and failing context lines.
+- The entire patch goes through whole-patch preflight validation before
+  anything is written. Every hunk must match its file exactly, at exactly
+  one place (a single unambiguous trailing-whitespace / line-ending
+  fallback is allowed; ambiguous hunks are rejected). On a preflight error
+  nothing is written and the diagnostic names the file, hunk index, and
+  failing context lines; a commit-time failure can leave earlier writes in
+  place, so inspect repository state after it.
 - Add targets must not exist; Update / Delete targets must exist and be
   regular files. Paths may be relative, absolute, or `~`-prefixed, must
-  not contain `..`, and may not traverse symlinks; missing parent
+  not contain `..`, and may not traverse symlinks below the working
+  directory (OS-level symlinked prefixes above it, such as macOS
+  `/tmp -> /private/tmp`, are fine); missing parent
   directories for `*** Add File:` and `*** Move to:` are created
   automatically on commit (existing destinations are never overwritten).
   A path may be touched by only one section per patch.
