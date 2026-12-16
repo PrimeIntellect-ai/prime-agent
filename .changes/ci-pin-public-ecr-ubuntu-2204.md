@@ -1,0 +1,1 @@
+- Pinned the Linux GNU build container in `continuous.yml` and `release.yml` to the multi-arch `public.ecr.aws/ubuntu/ubuntu` 22.04 OCI index digest to avoid Docker Hub anonymous pull rate limits.
