@@ -1505,411 +1505,13 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ok", result.output)
 
 
-class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
-    """The yield-window contract: with completion notices wired (the kernel
-    bootstrap call) an await degrades to the live handle past the window;
-    without them every await stays unbounded (nothing wakes a collector)."""
-
-    def _wire_notices(self) -> None:
-        bash_module._set_completion_notices_wired(True)
-        self.addCleanup(bash_module._set_completion_notices_wired, False)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_bounded_await_degrades_to_a_snapshot(self):
-        self._wire_notices()
-        handle = bash("sleep 0.5")
-        returned = await handle
-        self.assertIsInstance(returned, bash_module.BashSnapshot)
-        self.assertIs(returned.handle, handle)
-        self.assertIsNone(returned.exit_code)
-        self.assertTrue(returned.running)
-        self.assertIsInstance(returned.output, str)
-        # The snapshot carries its timestamps: the command's elapsed running
-        # time (past the window) and the UTC wall-clock moment it was taken.
-        self.assertGreaterEqual(returned.duration, 0.3)
-        self.assertEqual(returned.result_time.tzinfo, timezone.utc)
-        # The repr is the directive: pid, elapsed, result time, and the
-        # end-the-turn contract, never the old "await .handle" invitation
-        # whose re-await degraded to the same snapshot again.
-        text = repr(returned)
-        self.assertIn(f"pid={handle.pid} ", text)
-        self.assertIn(f"after {returned.duration:g}s at ", text)
-        self.assertIn("do not await it again this turn", text)
-        self.assertIn("wait for the harness completion notice", text)
-        self.assertNotIn("[bash-done]", text)
-        self.assertIn(returned.result_time.strftime("%Y-%m-%dT%H:%M:%SZ"), text)
-        self.assertNotIn("await .handle", text)
-        # The prompt's collect idiom: re-awaiting the live handle returns the
-        # final result once the command finishes inside the window.
-        result = await returned.handle
+class AwaitCompletionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_await_bash_waits_for_completion_past_one_second(self):
+        result = await bash("sleep 1.2 && printf done")
+        self.assertIsInstance(result, bash_module.BashResult)
+        self.assertFalse(result.running)
         self.assertEqual(result.exit_code, 0)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_snapshot_liveness_delegates_to_the_live_handle(self):
-        # T-0328: a degraded await's snapshot used to freeze `running` at
-        # True and `exit_code` at None forever, so a polling loop spun past
-        # the command's own death. Both now read through the live handle.
-        self._wire_notices()
-        handle = bash("sleep 0.6; printf live")
-        snapshot = await handle
-        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-        self.assertTrue(snapshot.running)
-        self.assertIsNone(snapshot.exit_code)
-        # The polling loop the Terminal-Bench run spun forever: it must
-        # terminate once the group is reaped.
-        while snapshot.running:
-            await asyncio.sleep(0.05)
-        self.assertEqual(snapshot.exit_code, 0)
-        # The live readers populate from the finished command while the
-        # frozen `output` field keeps the snapshot-time text (empty here:
-        # the command printed only after the degrade).
-        self.assertIs(type(snapshot.output), str)
-        self.assertEqual(snapshot.output, "")
-        self.assertIn("live", snapshot.handle.output())
-        self.assertIn("live", snapshot.tail(1))
-        # Awaiting the snapshot awaits the handle: the finished result.
-        result = await snapshot
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("live", result.output)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_snapshot_output_is_plain_str_and_dill_serializable(self):
-        import dill
-
-        self._wire_notices()
-        handle = bash("printf snapshot-text; sleep 0.6")
-        snapshot = await handle
-        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-        self.assertIs(type(snapshot.output), str)
-        text = snapshot.output
-        self.assertEqual(dill.loads(dill.dumps(text)), text)
-        await handle
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_snapshot_kill_delegates_to_the_live_handle(self):
-        self._wire_notices()
-        handle = bash("sleep 5")
-        snapshot = await handle
-        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-        snapshot.kill(grace=0.1)
-        await asyncio.wait_for(handle._wait_reaped(), timeout=5)
-        self.assertFalse(snapshot.running)
-
-    async def test_snapshot_without_a_handle_falls_back_to_its_stored_liveness(self):
-        # Unit-test construction without a handle: the snapshot-time value
-        # answers, and the delegated readers stay inert instead of raising.
-        frozen = bash_module.BashSnapshot(
-            output="partial",
-            duration=1.5,
-            result_time=datetime.now(timezone.utc),
-        )
-        self.assertTrue(frozen.running)
-        self.assertIsNone(frozen.exit_code)
-        self.assertIsNone(frozen.poll())
-        self.assertIs(type(frozen.output), str)
-        self.assertEqual(frozen.output, "partial")
-        self.assertEqual(frozen.tail(1), "partial")
-        self.assertIn("pid=None", repr(frozen))
-        self.assertIn("pid unknown", frozen.directive())
-        with self.assertRaises(RuntimeError):
-            frozen.__await__()
-        finished = bash_module.BashSnapshot(
-            output="partial",
-            duration=1.5,
-            result_time=datetime.now(timezone.utc),
-            _running=False,
-        )
-        self.assertFalse(finished.running)
-
-    async def test_bounded_await_returns_the_result_within_the_window(self):
-        self._wire_notices()
-        result = await bash("printf quick")
-        self.assertEqual(result.exit_code, 0)
-        self.assertIn("quick", result.output)
-        self.assertIs(result.running, False)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2)
-    async def test_daemonless_await_ignores_the_bound(self):
-        # No completion notices wired: no wake-up exists to collect a
-        # degraded command, so the await stays unbounded.
-        result = await bash("sleep 0.5")
-        self.assertEqual(result.exit_code, 0)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
-    async def test_cancelling_a_later_await_of_a_degraded_handle_only_waits(self):
-        self._wire_notices()
-        handle = bash("sleep 1.5")
-        snapshot = await handle
-        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-
-        async def consume():
-            return await handle
-
-        task = asyncio.create_task(consume())
-        await asyncio.sleep(0.2)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        # The degrade released the handle: a cancelled later await stops
-        # waiting without killing the still-running command.
-        self.assertTrue(handle.running)
-        result = await asyncio.wait_for(handle._wait(), 10)
-        self.assertEqual(result.exit_code, 0)
-
-    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2)
-    async def test_every_degrade_notes_the_directive_with_growing_elapsed(self):
-        # The observed loop (T-0011): an agent re-awaits a running handle
-        # instead of ending the turn. Every degrade must write the
-        # directive (a quiet repeat reads as a successful empty call), and
-        # the elapsed it shows must grow so the loop is visible to the model.
-        self._wire_notices()
-        handle = bash("sleep 2")
-        notes = io.StringIO()
-        # Five degrades, past the size of the removed three-note budget:
-        # a budget revert (or an upstream parity sync restoring it) must go
-        # red here, not quietly silence degrades four and five.
-        cell = asyncio.current_task()
-        with (
-            mock.patch.object(sys, "stderr", notes),
-            mock.patch.object(bash_module, "_current_cell_completion_context", lambda: (asyncio.Event(), cell)),
-        ):
-            snapshots = [await handle for _ in range(5)]
-
-            # A background task's degrade writes no note: the cell does not
-            # wait for it, so the note would land in a later cell's output.
-            async def background_poll() -> object:
-                return await handle
-
-            background = asyncio.create_task(background_poll())
-            for _ in range(100):
-                if background.done():
-                    break
-                await asyncio.sleep(0.05)
-        handle.kill(grace=0.1)
-        self.assertIsInstance(background.result(), bash_module.BashSnapshot)
-        for snapshot in snapshots:
-            self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-        elapsed = [snapshot.duration for snapshot in snapshots]
-        self.assertTrue(all(a < b for a, b in zip(elapsed, elapsed[1:])), elapsed)
-        # Each note is its snapshot's directive: pid, elapsed, result time,
-        # and the end-the-turn contract, on every repeat.
-        note_text = notes.getvalue()
-        for snapshot in snapshots:
-            self.assertIn(snapshot.directive(), note_text)
-        self.assertEqual(note_text.count("still running after"), 5)
-        self.assertEqual(note_text.count("do not await it again this turn"), 5)
-        self.assertEqual(note_text.count("wait for the harness completion notice"), 5)
-        self.assertNotIn("[bash-done]", note_text)
-        self.assertIn(f"(pid {handle.pid}, snapshot at ", note_text)
-
-    async def test_dynamic_yield_window_scales_with_concurrency_and_respects_override(self):
-        # Quiet / low concurrency defaults to 30s; tightens progressively as
-        # concurrent background jobs or active subagents increase.
-        self.assertEqual(bash_module._YIELD_AFTER_SECONDS, 30.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(0), 30.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(2), 30.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(3), 10.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(5), 10.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(6), 4.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(11), 4.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(12), 2.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(15), 2.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(16), 1.0)
-        self.assertEqual(bash_module._compute_yield_after_seconds(32), 1.0)
-
-        # Explicit override takes precedence over concurrency scaling.
-        self.assertEqual(
-            bash_module._compute_yield_after_seconds(24, override_seconds=7.5),
-            7.5,
-        )
-        with mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS": "2500"}):
-            self.assertAlmostEqual(await bash_module._effective_yield_after_seconds(), 2.5)
-
-        # Host-reported active subagent count drives the effective bound without
-        # keeping a second kernel-side copy.
-        with mock.patch.object(
-            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
-        ):
-            self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
-
-        with mock.patch.object(
-            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=4)
-        ):
-            self.assertEqual(await bash_module._effective_yield_after_seconds(), 10.0)
-
-        with mock.patch.object(
-            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=6)
-        ):
-            self.assertEqual(await bash_module._effective_yield_after_seconds(), 4.0)
-
-        with mock.patch.object(
-            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=16)
-        ):
-            self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
-            # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command
-            # degrades at ~1s instead of waiting 30s.
-            self._wire_notices()
-            handle = bash("sleep 2.5")
-            self.addCleanup(lambda: handle.kill(grace=0.1))
-            snapshot = await handle
-            self.assertIsInstance(snapshot, bash_module.BashSnapshot)
-            self.assertLess(snapshot.duration, 2.2)
-
-    async def test_active_background_concurrency_counts_persistent_handles_without_shutdown_kill(self):
-        class _FakePersistent:
-            def __init__(self) -> None:
-                self._result = None
-
-        fake_persistent = [_FakePersistent() for _ in range(16)]
-        # Register synthetic running handles only in _activity_handles (mirroring
-        # PersistentBashHandle, which stays out of _live_handles so exit cleanup
-        # does not kill persistent shells).
-        keys = [f"test-persistent-{i}" for i in range(len(fake_persistent))]
-        with bash_module._live_lock:
-            for key, handle in zip(keys, fake_persistent):
-                bash_module._activity_handles[key] = handle  # type: ignore[assignment]
-        def _cleanup():
-            with bash_module._live_lock:
-                for key in keys:
-                    bash_module._activity_handles.pop(key, None)
-        self.addCleanup(_cleanup)
-
-        # None were added to _live_handles, yet all 16 count toward concurrency.
-        with bash_module._live_lock:
-            for handle in fake_persistent:
-                self.assertNotIn(handle, bash_module._live_handles)
-        with mock.patch.object(
-            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
-        ):
-            total = await bash_module._active_background_concurrency()
-            self.assertGreaterEqual(total, 16)
-            self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
-            # Excluding one persistent handle lowers the count by 1.
-            self.assertEqual(
-                await bash_module._active_background_concurrency(exclude=fake_persistent[0]),  # type: ignore[arg-type]
-                total - 1,
-            )
-            # Finished persistent handles stop contributing.
-            for handle in fake_persistent:
-                handle._result = bash_module.BashResult(exit_code=0, output="", duration=0.1)
-            self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
-
-    async def test_cancelled_direct_await_during_yield_window_query_kills_group(self):
-        # When completion notices are wired, cancelling `await bash(cmd)` while
-        # `_effective_yield_after_seconds()` is awaiting the host-count reply
-        # must still kill and confirm death of the owned process group; a
-        # released background handle cancelled at the same point must survive.
-        self._wire_notices()
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = os.path.join(tmp, "marker")
-            pids: list[int] = []
-            original_init = bash_module.BashHandle.__init__
-
-            def capturing_init(handle_self, command, *args, **kwargs):
-                original_init(handle_self, command, *args, **kwargs)
-                pids.append(handle_self._pid)
-
-            query_entered = asyncio.Event()
-
-            async def blocking_host_query() -> int:
-                query_entered.set()
-                await asyncio.sleep(10)
-                return 0
-
-            async def run_oneshot():
-                await bash(f"sleep 1.0 && touch {marker}")
-
-            with (
-                mock.patch.object(bash_module.BashHandle, "__init__", capturing_init),
-                mock.patch.object(
-                    bash_module,
-                    "_query_host_active_subagent_count",
-                    side_effect=blocking_host_query,
-                ),
-            ):
-                task = asyncio.ensure_future(run_oneshot())
-                await asyncio.wait_for(query_entered.wait(), timeout=5)
-                task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await task
-            if bash_module._IS_POSIX:
-                with self.assertRaises(ProcessLookupError):
-                    os.killpg(pids[0], 0)
-            await asyncio.sleep(1.1)
-            self.assertFalse(os.path.exists(marker))
-
-        # Released background handle cancelled during the host query stays alive.
-        bg_entered = asyncio.Event()
-
-        async def blocking_bg_query() -> int:
-            bg_entered.set()
-            await asyncio.sleep(10)
-            return 0
-
-        bg = bash("sleep 30")
-        self.assertTrue(bg.running)  # mark as released background handle
-        try:
-            with mock.patch.object(
-                bash_module,
-                "_query_host_active_subagent_count",
-                side_effect=blocking_bg_query,
-            ):
-                async def wait_bg():
-                    await bg
-
-                bg_task = asyncio.ensure_future(wait_bg())
-                await asyncio.wait_for(bg_entered.wait(), timeout=5)
-                bg_task.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await bg_task
-            if bash_module._IS_POSIX:
-                os.killpg(bg._pid, 0)  # still alive
-        finally:
-            bg.kill(signal.SIGKILL)
-            await asyncio.wait_for(bg, timeout=5)
-
-    async def test_query_host_active_subagent_count_awaits_directly_and_does_not_swallow_errors(self):
-        import rlm as rlm_module
-        from rlm import repl as repl_module
-
-        # Closed or unstarted host returns 0 without sending a request.
-        with (
-            mock.patch.object(repl_module, "_loop", None),
-            mock.patch.object(repl_module, "_host_closed", False),
-        ):
-            self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
-
-        loop = asyncio.get_running_loop()
-        with (
-            mock.patch.object(repl_module, "_loop", loop),
-            mock.patch.object(repl_module, "_host_closed", True),
-        ):
-            self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
-
-        # Slow replies (> 0.1s) are awaited directly and returned verbatim.
-        async def slow_reply(req_type: str) -> dict[str, int]:
-            self.assertEqual(req_type, "rlm.active_subagent_count")
-            await asyncio.sleep(0.15)
-            return {"count": 18}
-
-        with (
-            mock.patch.object(repl_module, "_loop", loop),
-            mock.patch.object(repl_module, "_host_closed", False),
-            mock.patch.object(rlm_module, "host_request", side_effect=slow_reply),
-        ):
-            self.assertEqual(await bash_module._query_host_active_subagent_count(), 18)
-
-        # Host errors propagate instead of silently falling back to 0.
-        async def failing_reply(req_type: str) -> dict[str, int]:
-            raise RuntimeError("daemon unavailable")
-
-        with (
-            mock.patch.object(repl_module, "_loop", loop),
-            mock.patch.object(repl_module, "_host_closed", False),
-            mock.patch.object(rlm_module, "host_request", side_effect=failing_reply),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
-                await bash_module._query_host_active_subagent_count()
+        self.assertEqual(result.output, "done")
 
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
@@ -1939,7 +1541,6 @@ async def _poll_journal(path: str, pid: int, count: int, timeout: float = 2.0) -
     return records
 
 
-@unittest.skipUnless(os.name == "posix", "persistent shells are POSIX-only")
 class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         agent_dir = tempfile.mkdtemp()
@@ -2036,13 +1637,6 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done.output(), "first\nsecond\n")
         self.assertEqual([r["pid"] for r in self.records()], [held_pid])
         self.assertEqual(len(self.files()), 2)
-
-        # Re-attached before the notices were wired, its await still degrades:
-        # the bound resolves at await time.
-        bash_module._set_completion_notices_wired(True)
-        self.addCleanup(bash_module._set_completion_notices_wired, False)
-        with mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.2):
-            self.assertIsInstance(await held, bash_module.BashSnapshot)
 
         held.kill()
         await held
@@ -2323,38 +1917,20 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.files(), [])
 
 class BashInventedKwargsTest(unittest.TestCase):
-    """The invented-kwarg teaching surface: `timeout=` (the eval trace's
-    recurring invention) is declined with the real signature and the
-    parked-turn alternative, never a bare TypeError."""
+    """The invented-kwarg teaching surface: `timeout=` is declined with the
+    real signature and wait/background guidance, never a bare TypeError."""
 
     def test_invented_kwargs_teach_the_real_signature(self):
-        with mock.patch.object(bash_module, "_completion_notices_wired", True):
-            with self.assertRaises(TypeError) as ctx:
-                bash("echo hi", timeout=600)
+        with self.assertRaises(TypeError) as ctx:
+            bash("echo hi", timeout=600)
         message = str(ctx.exception)
         self.assertIn("command, persistent", message)
         self.assertIn("'timeout'", message)
-        self.assertIn("[bash-done]", message)
-        self.assertIn("end the turn", message)
-
-    def test_a_notice_less_session_is_told_its_await_waits(self):
-        # The decline must not promise a [bash-done] wake the host never
-        # sends: without completion notices an await runs to completion.
-        with mock.patch.object(bash_module, "_completion_notices_wired", False):
-            with self.assertRaises(TypeError) as ctx:
-                bash("echo hi", timeout=600)
-        message = str(ctx.exception)
-        self.assertIn("command, persistent", message)
-        self.assertIn("no [bash-done] notice", message)
-        self.assertNotIn("notification resumes you", message)
-        self.assertNotIn("always yields", message)
         self.assertIn("waits until the command finishes", message)
 
     def test_the_contract_docstring_survives_the_decline(self):
-        # The decline block sits after the docstring: help(bash) must keep
-        # serving the await-degrade contract models read.
         self.assertIsNotNone(bash.__doc__)
-        self.assertIn("DEGRADES", bash.__doc__)
+        self.assertIn("waits for the command to finish", bash.__doc__)
 
     def test_positional_call_is_untouched(self):
         handle = bash("echo okay")
@@ -2373,8 +1949,6 @@ class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
     """The completion notice must not race an await of the same handle."""
 
     async def test_completion_notice_waits_for_an_in_flight_await(self):
-        bash_module._set_completion_notices_wired(True)
-        self.addCleanup(bash_module._set_completion_notices_wired, False)
         from rlm import repl
 
         calls = []
@@ -2744,28 +2318,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
             handle.kill(signal.SIGKILL)
         self.assertIn(payload["exitCode"], (-int(signal.SIGTERM), 128 + int(signal.SIGTERM)))
         self.assertNotIn("stopped", payload)
-
-    async def test_yield_query_error_does_not_drop_bash_completion_notice(self):
-        # If `_effective_yield_after_seconds` raises a non-cancellation error
-        # (such as a failed `rlm.active_subagent_count` host query) while the
-        # command is still running, the error propagates without setting
-        # `_awaited_by_creating_cell`, so the watcher still emits `bash.completed`.
-        orig_wired = bash_module._completion_notices_wired
-        bash_module._set_completion_notices_wired(True)
-        try:
-            handle = bash("sleep 0.05; echo still_announced")
-            with unittest.mock.patch.object(
-                bash_module,
-                "_effective_yield_after_seconds",
-                side_effect=RuntimeError("daemon unavailable"),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
-                    await handle
-            self.assertFalse(handle._awaited_by_creating_cell)
-            payload = await self._collect_notice(handle)
-            self.assertEqual(payload["exitCode"], 0)
-        finally:
-            bash_module._set_completion_notices_wired(orig_wired)
 
 
 if __name__ == "__main__":

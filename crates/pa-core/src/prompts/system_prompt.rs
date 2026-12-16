@@ -362,24 +362,13 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
                     .to_string(),
             );
         }
-        let bash_wait_lead = match options.settings.get_bash_await_timeout_ms() {
-            Some(ms) if ms % 1_000 == 0 => {
-                let secs = ms / 1_000;
-                let unit = if secs == 1 { "second" } else { "seconds" };
-                format!("`await bash(cmd)` waits up to {secs} {unit} for the command to finish.")
-            }
-            Some(ms) => {
-                format!("`await bash(cmd)` waits up to {ms} ms for the command to finish.")
-            }
-            None => "`await bash(cmd)` waits for the command to finish, tightening the wait window when multiple background jobs or subagents are active.".to_string(),
-        };
         let completion_notice = if options.daemonless {
-            "end the turn and wait for the harness completion notice — it arrives only while the run is still open; once you give your final answer, the run exits without waiting for a lingering background command and reaps its process group."
+            "its completion notice arrives only while the run is still open; once you give your final answer, the run exits without waiting for a lingering background command and reaps its process group."
         } else {
-            "end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
+            "its completion notice arrives when it finishes (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
         };
         lines.push(format!(
-            "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; {completion_notice}"
+            "`await bash(cmd)` waits for the command to finish and returns `BashResult` (`r.running` False, integer `r.exit_code`). Omit `await` (`h = bash(cmd)`) to launch a command in the background and end the turn; {completion_notice}"
         ));
         lines.push(
             if options.daemonless && !options.cell_wait_budget {

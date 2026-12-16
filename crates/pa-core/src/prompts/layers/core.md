@@ -16,7 +16,7 @@ The harness occasionally delivers system runtime notifications (such as backgrou
     - `.output() -> str`
     - `.poll() -> BashResult | None`
     - `.kill(sig: int = SIGTERM, grace: float = 5.0) -> None`: SIGTERM, escalating to SIGKILL; on Windows kill() uses taskkill /T and detached or reparented descendants may survive
-    - `await handle`: waits according to this session's bash completion contract; the handle remains awaitable after command completion
+    - `await handle`: waits for the command to finish and returns `BashResult`; the handle remains awaitable after command completion
   - `BashResult`
     - `.exit_code: int`
     - `.output: str`

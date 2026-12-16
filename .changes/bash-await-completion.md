@@ -1,0 +1,1 @@
+- Updated `await bash()` to wait for command completion instead of degrading after 1 second.

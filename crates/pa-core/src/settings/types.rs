@@ -409,10 +409,6 @@ pub struct Settings {
     /// session row when it carries rich output). The model can pass a
     /// per-call `timeout` instead. Daemonless sessions never arm it.
     pub python_cell_timeout_ms: Option<u64>,
-    /// Explicit override for `await bash(cmd)` inline wait window in
-    /// milliseconds. When unset, the runtime scales dynamically from 30s
-    /// (quiet) down to 1-10s under concurrent background jobs or subagents.
-    pub bash_await_timeout_ms: Option<u64>,
     pub autonomous: Option<AutonomousSettings>,
     /// Custom shell that runs every kernel `bash()` and user-bash command as
     /// `<shell> -c <command>`: an absolute path to an existing executable,
