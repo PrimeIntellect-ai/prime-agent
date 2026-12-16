@@ -712,6 +712,6 @@ fn drain_roster_pushes(
 }
 
 #[cfg(test)]
-mod delta_push;
+pub(crate) mod delta_push;
 #[cfg(test)]
 mod passivation;

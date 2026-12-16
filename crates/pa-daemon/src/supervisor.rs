@@ -26,6 +26,8 @@ use launch_budget::WORKER_AUTH_FLOOR_MS;
 use signals_shutdown::daemon_closing_shutdown_event;
 mod supervision;
 
+#[cfg(test)]
+mod child_outcome_restart_tests;
 #[cfg(all(test, unix))]
 mod dead_child_delete_tests;
 #[cfg(test)]

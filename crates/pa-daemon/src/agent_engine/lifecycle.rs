@@ -144,6 +144,7 @@ impl AgentSessionEngine {
             inbox_router: std::sync::Arc::new(
                 pa_core::session_engine::inbox::InboxRouter::default(),
             ),
+            inbox_routing: std::sync::Mutex::default(),
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),

@@ -51,8 +51,8 @@ impl TurnRunner {
         loop {
             let engine = self.engine.clone();
             // The live inbox store and routing policy, fetched before the core
-            // lock (settings lookup touches disk and the inbox slot has its own
-            // mutex): a picked arrival row consumes from it.
+            // lock (the inbox slot and the router have their own mutexes): a
+            // picked arrival row consumes from it.
             let inbox_engine = self
                 .inbox_engine
                 .as_ref()

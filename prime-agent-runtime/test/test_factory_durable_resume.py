@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import rlm as rlm_module
 from rlm.factory import FACTORY_OUTPUTS_FILE, FactoryExecutor, MachineFile
-from test.test_factory import (
+from test_factory import (
     FACTORY_VALIDATOR,
     DeleteFailsHost,
     FakeHost,

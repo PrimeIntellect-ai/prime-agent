@@ -167,6 +167,9 @@ pub struct AgentSessionEngine {
     pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
     /// Per-session frequency-based inbox router (inline vs pull-mode).
     pub(crate) inbox_router: std::sync::Arc<pa_core::session_engine::inbox::InboxRouter>,
+    /// The routing settings the latest arrival read; the wake row's delivery
+    /// check reuses them instead of reading settings again.
+    pub(crate) inbox_routing: std::sync::Mutex<pa_core::session_engine::inbox::InboxRoutingConfig>,
     pub(crate) quota_park: std::sync::Arc<std::sync::Mutex<Option<QuotaParkState>>>,
     /// Whether the settled turn parked: the park's pause, not the goal's death.
     pub(crate) quota_parked_this_run: std::sync::Arc<std::sync::atomic::AtomicBool>,
