@@ -29,6 +29,12 @@ use super::{
     BOT_LABEL, GITHUB_LABEL, LOGIN_LABEL_PREFIX,
 };
 
+/// Minutes between automatic filesystem checkpoints while a bot sandbox runs.
+pub const BOT_CHECKPOINT_INTERVAL_MINUTES: u32 = 30;
+
+/// Automatic filesystem checkpoints retained by the platform per running bot.
+pub const BOT_CHECKPOINT_RETENTION: u32 = 2;
+
 /// The budget for one wake, create, pause, or in-place refresh. The
 /// CLI's whole-pass timeout is sized from it.
 pub const OPERATION_BUDGET: Duration = Duration::from_mins(15);
@@ -2855,6 +2861,9 @@ impl BotManager {
             network_rules: credentials.network_rules.clone(),
             cpu: record.cpu,
             memory_gb: record.memory_gb,
+            restart_policy: Some("always".to_string()),
+            checkpoint_interval_minutes: Some(BOT_CHECKPOINT_INTERVAL_MINUTES),
+            checkpoint_retention: Some(BOT_CHECKPOINT_RETENTION),
         };
         let created = match retry_create(|| self.platform.create(&request)).await {
             Ok(created) => created,

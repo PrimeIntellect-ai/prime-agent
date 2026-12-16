@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use crate::error::SandboxError;
 use crate::types::{
-    PauseOptions, VmCreateRequest, MAX_PAUSE_RESUME_AFTER_SECONDS, NO_TIMEOUT_MINUTES,
+    PauseOptions, VmCreateRequest, MAX_CHECKPOINT_INTERVAL_MINUTES, MAX_CHECKPOINT_RETENTION,
+    MAX_PAUSE_RESUME_AFTER_SECONDS, MIN_CHECKPOINT_INTERVAL_MINUTES, MIN_CHECKPOINT_RETENTION,
+    NO_TIMEOUT_MINUTES,
 };
 
 /// URL path segments derived from platform data: 1-128 characters of
@@ -255,6 +257,43 @@ pub(crate) fn validate_create_request(request: &VmCreateRequest) -> Result<(), S
     if let Some(key) = request.idempotency_key.as_deref() {
         validate_idempotency_key(key)?;
     }
+    validate_restart_policy(request)
+}
+
+fn validate_restart_policy(request: &VmCreateRequest) -> Result<(), SandboxError> {
+    if let Some(policy) = request.restart_policy.as_deref() {
+        if !matches!(policy, "never" | "always") {
+            return Err(SandboxError::invalid_request(
+                "restart_policy must be 'never' or 'always'",
+            ));
+        }
+    }
+    if request.restart_policy.as_deref() == Some("always") {
+        let Some(interval) = request.checkpoint_interval_minutes else {
+            return Err(SandboxError::invalid_request(
+                "restart_policy='always' requires checkpoint_interval_minutes",
+            ));
+        };
+        if !(MIN_CHECKPOINT_INTERVAL_MINUTES..=MAX_CHECKPOINT_INTERVAL_MINUTES).contains(&interval)
+        {
+            return Err(SandboxError::invalid_request(format!(
+                "checkpoint_interval_minutes must be between {MIN_CHECKPOINT_INTERVAL_MINUTES} and {MAX_CHECKPOINT_INTERVAL_MINUTES}"
+            )));
+        }
+        if let Some(retention) = request.checkpoint_retention {
+            if !(MIN_CHECKPOINT_RETENTION..=MAX_CHECKPOINT_RETENTION).contains(&retention) {
+                return Err(SandboxError::invalid_request(format!(
+                    "checkpoint_retention must be between {MIN_CHECKPOINT_RETENTION} and {MAX_CHECKPOINT_RETENTION}"
+                )));
+            }
+        }
+    } else if request.checkpoint_interval_minutes.is_some()
+        || request.checkpoint_retention.is_some()
+    {
+        return Err(SandboxError::invalid_request(
+            "checkpoint_interval_minutes and checkpoint_retention require restart_policy='always'",
+        ));
+    }
     Ok(())
 }
 
@@ -352,6 +391,18 @@ pub(crate) fn build_create_body(
     }
     if let Some(idle) = request.idle_timeout_minutes {
         body.insert("idle_timeout_minutes".into(), idle.into());
+    }
+    if let Some(policy) = request.restart_policy.as_deref() {
+        body.insert("restart_policy".into(), policy.into());
+    }
+    if let Some(interval) = request.checkpoint_interval_minutes {
+        body.insert(
+            "checkpoint_interval_minutes".into(),
+            u64::from(interval).into(),
+        );
+    }
+    if let Some(retention) = request.checkpoint_retention {
+        body.insert("checkpoint_retention".into(), u64::from(retention).into());
     }
     if let Some(vars) = request.environment_vars.as_ref() {
         body.insert("environment_vars".into(), string_map(vars));
@@ -528,6 +579,9 @@ mod tests {
             network_denylist: None,
             timeout_minutes: NO_TIMEOUT_MINUTES,
             idle_timeout_minutes: None,
+            restart_policy: None,
+            checkpoint_interval_minutes: None,
+            checkpoint_retention: None,
             environment_vars: None,
             secrets: None,
             network_rules: None,

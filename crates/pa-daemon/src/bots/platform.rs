@@ -30,6 +30,7 @@ pub struct BotSandbox {
     /// RFC 3339; newest wins among duplicates.
     pub created_at: String,
     pub error_message: Option<String>,
+    pub resume_at: Option<String>,
 }
 
 /// One checkpoint the platform reports for a bot's sandboxes.
@@ -66,6 +67,12 @@ pub struct BotCreate {
     pub cpu: Option<u32>,
     /// The sandbox's memory in GB; `None` keeps the small default.
     pub memory_gb: Option<u32>,
+    /// Automatic restart policy (`"never"` or `"always"`); `None` omits the field.
+    pub restart_policy: Option<String>,
+    /// Minutes between automatic filesystem checkpoints (`5..=1440`).
+    pub checkpoint_interval_minutes: Option<u32>,
+    /// Automatic checkpoints to retain newest-first (`1..=10`).
+    pub checkpoint_retention: Option<u32>,
 }
 
 /// What a guest needs to call its model provider without holding a key.
@@ -565,6 +572,7 @@ fn sandbox_view(sandbox: pa_sandbox::Sandbox) -> BotSandbox {
         labels: sandbox.labels,
         created_at: sandbox.created_at,
         error_message: sandbox.error_message,
+        resume_at: sandbox.resume_at,
     }
 }
 
@@ -629,6 +637,9 @@ impl BotPlatform for PrimePlatform {
                 // No lifetime cap; the owner's daemon pauses idle bots.
                 timeout_minutes: NO_TIMEOUT_MINUTES,
                 idle_timeout_minutes: None,
+                restart_policy: request.restart_policy.clone(),
+                checkpoint_interval_minutes: request.checkpoint_interval_minutes,
+                checkpoint_retention: request.checkpoint_retention,
                 environment_vars: None,
                 secrets: None,
                 network_rules: (!request.network_rules.is_empty())

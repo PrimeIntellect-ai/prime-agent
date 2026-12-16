@@ -198,6 +198,7 @@ impl FakePlatform {
                 labels,
                 created_at,
                 error_message: None,
+                resume_at: None,
             },
         );
         id
@@ -6557,6 +6558,7 @@ fn a_rebuilt_record_strips_every_control_character_from_the_name() {
         labels: Vec::new(),
         created_at: String::new(),
         error_message: None,
+        resume_at: None,
     };
     let record = super::manager::rebuilt_record(&bot_id, &sandbox).unwrap();
     assert_eq!(record.name, "badlinetab]52;c;xname");
@@ -6825,4 +6827,44 @@ async fn pause_with_rejects_invalid_options_without_deleting_running_sandbox() {
         "invalid options must fail before touching the running sandbox"
     );
     assert_eq!(platform.state().pauses, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spawn_configures_always_restart_policy_and_automatic_checkpoints_prune_cleanly_on_pause() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+
+    let create = platform.state().creates.last().unwrap().clone();
+    assert_eq!(create.restart_policy.as_deref(), Some("always"));
+    assert_eq!(
+        create.checkpoint_interval_minutes,
+        Some(super::manager::BOT_CHECKPOINT_INTERVAL_MINUTES)
+    );
+    assert_eq!(
+        create.checkpoint_retention,
+        Some(super::manager::BOT_CHECKPOINT_RETENTION)
+    );
+
+    // Pause, resume, then simulate two automatic filesystem checkpoints taken while running.
+    let first_pause = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let auto_fs_1 = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().memory_checkpoints.remove(&auto_fs_1);
+    let auto_fs_2 = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().memory_checkpoints.remove(&auto_fs_2);
+
+    // Boot reconcile keeps both the recorded pause checkpoint and the newest auto FS checkpoint,
+    // while pruning the superseded intermediate automatic checkpoint.
+    manager.reconcile_on_boot().await.unwrap();
+    assert!(platform.state().checkpoints.contains_key(&first_pause));
+    assert!(!platform.state().checkpoints.contains_key(&auto_fs_1));
+    assert!(platform.state().checkpoints.contains_key(&auto_fs_2));
+
+    // The next pause supersedes both the prior pause checkpoint and the automatic FS checkpoint.
+    let second_pause = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    assert!(platform.state().checkpoints.contains_key(&second_pause));
+    assert!(!platform.state().checkpoints.contains_key(&first_pause));
+    assert!(!platform.state().checkpoints.contains_key(&auto_fs_2));
 }
