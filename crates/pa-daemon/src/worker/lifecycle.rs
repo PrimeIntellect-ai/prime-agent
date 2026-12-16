@@ -733,35 +733,65 @@ impl Worker {
     /// The parent's child wait (`wait_for_idle` with `waitForRlmQuiescence`,
     /// sent by the settle watcher and `collect`): the quiescence barrier,
     /// held while [`Self::pending_background_completions`] is non-zero, the
-    /// same count the parent's busy check reads from `get_state`. An owed
-    /// completion ends in a queued notice turn, whose end notifies idle, so
-    /// the re-check needs no poll. `wait_for_headless_completion` keeps the
-    /// plain barrier: ACP reports background work instead of waiting on it.
+    /// same count the parent's busy check reads from `get_state`.
     async fn wait_until_child_idle(&self, payload: &Value) {
-        let holds_background =
-            payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true);
+        if payload.get("waitForRlmQuiescence").and_then(Value::as_bool) != Some(true) {
+            self.wait_until_quiescent(payload).await;
+            return;
+        }
+        self.hold_for_background_completions(
+            || self.wait_until_quiescent(payload),
+            |core, detached| {
+                detached + queued_completion_deliveries(core) > 0 || !self.is_idle(core)
+            },
+        )
+        .await;
+    }
+
+    /// Re-run `settle` until `held` reads false over the detached-cell count
+    /// and the session core. An owed completion ends in a queued notice turn,
+    /// whose end notifies idle, and a detached cell leaving the count wakes
+    /// the release notify, so the re-check needs no poll.
+    async fn hold_for_background_completions<F: std::future::Future<Output = ()>>(
+        &self,
+        mut settle: impl FnMut() -> F,
+        held: impl Fn(&SessionCore, usize) -> bool,
+    ) {
         loop {
-            // Register the permit before the count read: a completion that
-            // lands between the read and the await still wakes this waiter.
+            // Register both permits before the reads: a completion or a
+            // release that lands between the read and the await still wakes
+            // this waiter. A cell queues its notice before it drops its hold,
+            // so the notice turn's final idle can fire while the count is
+            // still non-zero; the release notify covers that wake.
             let idle = self.idle_notify.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
-            self.wait_until_quiescent(payload).await;
-            if !holds_background {
-                return;
+            settle().await;
+            // The handle is read after the settle wait: it is absent while
+            // the core session builds.
+            let detached_handle = self.pending_detached_completions_handle();
+            let released = detached_handle.as_ref().map(|pending| pending.notified());
+            tokio::pin!(released);
+            if let Some(released) = released.as_mut().as_pin_mut() {
+                released.enable();
             }
             // The detached count first: a cell queues its notice before it
             // leaves the count. Then the queued rows and the idle state under
-            // one core lock: a notice the turn runner picks after the
-            // quiescent wait has left the queue but made the session busy.
-            let detached = self.pending_detached_completions();
-            {
-                let core = self.core.lock().unwrap();
-                if detached + queued_completion_deliveries(&core) == 0 && self.is_idle(&core) {
-                    return;
-                }
+            // one core lock: a notice the turn runner picks after the settle
+            // wait has left the queue but made the session busy.
+            let detached = detached_handle
+                .as_ref()
+                .map_or(0, |pending| pending.count());
+            if !held(&self.core.lock().unwrap(), detached) {
+                return;
             }
-            idle.await;
+            match released.as_pin_mut() {
+                Some(released) => tokio::select! {
+                    () = idle => {}
+                    () = released => {}
+                },
+                None => idle.await,
+            }
         }
     }
 
@@ -923,13 +953,6 @@ impl Worker {
         }
     }
 
-    fn headless_background_hold(&self) -> bool {
-        let pending = self.pending_detached_completions();
-        let core = self.core.lock().unwrap();
-        !Self::headless_abort_terminal(&core)
-            && (core.busy || pending > 0 || queued_cell_completion_deliveries(&core) > 0)
-    }
-
     pub(crate) async fn handle_wait_for_headless_completion(
         &self,
         payload: &Value,
@@ -939,39 +962,16 @@ impl Worker {
         }
         // The quiescence arm owns the abort exit inside
         // `wait_until_quiescent_or_aborted`: the barrier must not answer on
-        // the abort alone while cancelled children are still settling.
-        let quiescence = payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true);
-        loop {
-            if !quiescence && self.headless_aborted_and_idle() {
-                break;
-            }
-            self.wait_until_quiescent_or_aborted(payload).await;
-            if self.headless_aborted_and_idle() {
-                break;
-            }
-            let idle = self.idle_notify.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            let detached_handle = self.pending_detached_completions_handle();
-            let detached = detached_handle.as_ref().map(|pending| pending.notified());
-            tokio::pin!(detached);
-            if let Some(detached_wait) = detached.as_mut().as_pin_mut() {
-                detached_wait.enable();
-            }
-            if !self.headless_background_hold() {
-                break;
-            }
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-                match detached.as_pin_mut() {
-                    Some(detached_wait) => tokio::select! {
-                        () = idle => {}
-                        () = detached_wait => {}
-                    },
-                    None => idle.await,
-                }
-            })
-            .await;
-        }
+        // the abort alone while cancelled children are still settling. Past
+        // that wait, an abort-owned suspension ends the hold.
+        self.hold_for_background_completions(
+            || self.wait_until_quiescent_or_aborted(payload),
+            |core, detached| {
+                !Self::headless_abort_terminal(core)
+                    && (core.busy || detached > 0 || queued_cell_completion_deliveries(core) > 0)
+            },
+        )
+        .await;
         // The idle wait finished, so no turn holds the accounting state;
         // the snapshot read cannot interleave with a running turn.
         let status = self
