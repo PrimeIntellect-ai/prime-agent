@@ -95,8 +95,6 @@ fn generate_html(data: &SessionExportData, theme: &theme::ExportTheme) -> String
         .replacen("{{HIGHLIGHT_JS}}", HIGHLIGHT_JS, 1)
 }
 
-/// Write the export file and return the output path as the caller will
-/// report it (the given path verbatim, or the default name).
 #[cfg(windows)]
 fn windows_file_identity(path: &Path) -> Option<(u32, u32, u32)> {
     use std::ffi::c_void;
@@ -244,6 +242,8 @@ pub fn ensure_distinct_export_output(source: &Path, output: &Path) -> Result<()>
     Ok(())
 }
 
+/// Write the export file and return the output path as the caller will
+/// report it (the given path verbatim, or the default name).
 fn write_export(html: &str, session_file: &Path, output_path: Option<&str>) -> Result<String> {
     let output = output_path.map_or_else(|| default_html_output_path(session_file), str::to_string);
     ensure_distinct_export_output(session_file, Path::new(&output))?;
@@ -425,7 +425,6 @@ mod tests {
         assert!(cwd.path().join(&returned).exists());
     }
 
-    /// A missing input file is the TS error, verbatim.
     #[test]
     fn export_from_file_rejects_overwriting_source_via_same_relative_symlink_or_hardlink() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -532,6 +531,7 @@ mod tests {
         }
     }
 
+    /// A missing input file is the TS error, verbatim.
     #[test]
     fn missing_input_file() {
         let dir = tempfile::TempDir::new().expect("temp dir");

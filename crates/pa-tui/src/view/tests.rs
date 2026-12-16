@@ -1162,7 +1162,6 @@ fn bash_leading_space_tracks_visible_agent_message_across_detail_modes() {
             error_message: None,
             truncated: false,
             full_output_path: None,
-            suppress_leading_space: false,
         }))
     };
     let hidden_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
@@ -1230,7 +1229,6 @@ fn paused_bash_cursor_tracks_leading_blank_on_prepend_and_drop() {
         error_message: None,
         truncated: false,
         full_output_path: None,
-        suppress_leading_space: false,
     }));
     let mut view = view_with(vec![
         hidden_notice,
@@ -1272,7 +1270,6 @@ fn paused_bash_cursor_tracks_leading_blank_on_prepend_and_drop() {
         error_message: None,
         truncated: false,
         full_output_path: None,
-        suppress_leading_space: false,
     }));
     let mut top_view = view_with(vec![
         agent_message_row(),
@@ -1576,7 +1573,6 @@ fn hidden_thinking_after_a_bash_card_renders_zero_height() {
             error_message: None,
             truncated: false,
             full_output_path: None,
-            suppress_leading_space: false,
         })),
         thinking_tool_assistant(),
         settled_tool_card("c1"),

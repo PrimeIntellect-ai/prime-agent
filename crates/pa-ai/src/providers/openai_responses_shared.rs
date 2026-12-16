@@ -41,15 +41,11 @@ fn is_default_single_plain_output_text(parts: &[Value]) -> bool {
     if obj.get("type").and_then(Value::as_str) != Some("output_text") {
         return false;
     }
-    let annotations_empty = match obj.get("annotations") {
-        None => true,
-        Some(Value::Array(items)) => items.is_empty(),
-        Some(_) => false,
-    };
-    annotations_empty
-        && obj
-            .keys()
-            .all(|key| matches!(key.as_str(), "type" | "text" | "annotations"))
+    obj.iter().all(|(key, value)| match key.as_str() {
+        "type" | "text" => true,
+        "annotations" | "logprobs" => value.as_array().is_some_and(Vec::is_empty),
+        _ => false,
+    })
 }
 
 pub(crate) fn encode_text_signature_v1(
@@ -336,8 +332,7 @@ pub fn convert_responses_messages(
                                 .as_ref()
                                 .and_then(|signature| signature.content.as_deref())
                                 .is_some_and(|parts| {
-                                    parts.is_empty()
-                                        || join_responses_message_parts(parts) != text.text
+                                    join_responses_message_parts(parts) != text.text
                                 });
                             let preserved_content = parsed_signature
                                 .as_ref()
@@ -946,6 +941,32 @@ mod tests {
         let parsed: Value = serde_json::from_str(&sig).expect("json sig");
         assert!(parsed.get("content").is_none());
         assert!(parsed.get("status").is_none());
+    }
+
+    #[test]
+    fn single_output_text_with_empty_logprobs_keeps_signature_compact() {
+        let encode = |part: Value| -> Value {
+            let sig = encode_text_signature_v1("msg_lp", None, None, Some(&[part]));
+            serde_json::from_str(&sig).expect("json sig")
+        };
+        let default_part = json!({
+            "type": "output_text",
+            "text": "plain",
+            "annotations": [],
+            "logprobs": [],
+        });
+        assert!(encode(default_part).get("content").is_none());
+
+        let logprob_part = json!({
+            "type": "output_text",
+            "text": "plain",
+            "annotations": [],
+            "logprobs": [{ "token": "plain", "logprob": -0.1 }],
+        });
+        assert_eq!(
+            encode(logprob_part.clone())["content"],
+            json!([logprob_part])
+        );
     }
 
     #[test]

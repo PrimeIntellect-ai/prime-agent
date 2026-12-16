@@ -235,9 +235,8 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
             kind: crate::chat::StatusKind::Warning,
         }],
         REFINEMENT_OUTCOME_CUSTOM_TYPE => refinement::refinement_outcome_entries(message, details),
-        // Received mail and inbox notices stay out of the terminal transcript: they still
-        // reach the model, the session log, and the session wake, but a row per message is
-        // too much noise (operator ruling 2026-11-29).
+        // Received mail and inbox notices are hidden in Collapsed mode and shown in Details
+        // and Expanded modes; they always reach the model, the session log, and the wake.
         AGENT_MESSAGE_CUSTOM_TYPE => vec![ChatEntry::AgentMessage(Box::new(agent_message_row(
             message, details,
         )))],
@@ -376,8 +375,8 @@ fn compaction_outcome_entry(message: &Value, details: &Value) -> ChatEntry {
 }
 
 /// Decode one message the cell's `rlm.inbox.read` returned. The transcript
-/// renders no mail rows (operator ruling 2026-11-29), but an explicit read
-/// still shows the row it replaced: the operator sees what the model saw.
+/// hides mail rows in Collapsed mode, but an explicit read shows its row at
+/// every level: the operator sees what the model saw.
 pub(crate) fn inbox_read_entries(message: &Value) -> Vec<ChatEntry> {
     if message.get("customType").and_then(Value::as_str) != Some(AGENT_MESSAGE_CUSTOM_TYPE) {
         return custom_message_entries(message);
@@ -395,19 +394,9 @@ pub(crate) fn inbox_read_entries(message: &Value) -> Vec<ChatEntry> {
 fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
     details.get("id").and_then(Value::as_str)?;
     let message = details.get("message").and_then(Value::as_str)?;
-    let from = details.get("from").unwrap_or(&Value::Null);
-    let counterpart = ["sessionName", "activeSessionId", "clientId", "sessionId"]
-        .iter()
-        .find_map(|key| {
-            from.get(*key)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .filter(|name| !name.trim().is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
     Some(ChatEntry::AgentMessage(Box::new(AgentMessageRow {
         direction: AgentMessageDirection::Received,
-        counterpart,
+        counterpart: agent_message_counterpart(details, ""),
         message: message.to_string(),
         expanded_only: false,
     })))
@@ -472,6 +461,10 @@ fn inbox_notice_row(message: &Value, details: &Value) -> InboxNoticeRow {
     }
 }
 
+/// One RLM child status notice (`rlm_child_terminal_notice` /
+/// `rlm_child_failure`) as the subagent-mail row: the child that exited is
+/// the mail's counterpart, the notice text is the body (the full content,
+/// header included, so the outcome wording rides intact).
 fn rlm_child_status_row(message: &Value, details: &Value) -> AgentMessageRow {
     let content = custom_content_text(message);
     AgentMessageRow {
