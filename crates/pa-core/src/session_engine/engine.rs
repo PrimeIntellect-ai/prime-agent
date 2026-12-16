@@ -632,6 +632,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         config.daemonless,
         config.refine_child,
     );
+    let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
+        std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
+    );
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -639,6 +642,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::runtime_wiring::ipython_tool_options(
                 provisioner.clone(),
                 config.on_late_sent_agent_message.clone(),
+                Some(std::sync::Arc::clone(&spin_detector)),
             ),
         );
         tools.push(Arc::new(
@@ -893,10 +897,36 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         should_stop_before_turn: config.queued_steering_probe.clone(),
         steering_mode: config.steering_mode,
         follow_up_mode: config.follow_up_mode,
+        on_run_start: {
+            let spin_detector = std::sync::Arc::clone(&spin_detector);
+            Some(std::sync::Arc::new(move || {
+                spin_detector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
+            }))
+        },
         ..Default::default()
     });
 
     let agent = Arc::new(agent);
+    {
+        let spin_detector = std::sync::Arc::clone(&spin_detector);
+        agent
+            .subscribe(move |event, _signal| {
+                let spin_detector = std::sync::Arc::clone(&spin_detector);
+                Box::pin(async move {
+                    if crate::tools::busy_wait::should_reset_spin_detector(&event) {
+                        spin_detector
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reset();
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+    }
     // The in-process bash-notice sinks bind their agent late: their
     // handlers registered before the agent existed.
     *bash_notice_agent
@@ -1162,6 +1192,13 @@ impl SessionEngine {
         self.kernel_provisioner_weak()
             .upgrade()
             .is_some_and(|provisioner| provisioner.pending_detached_completions() > 0)
+    }
+
+    #[must_use]
+    pub fn has_awaited_bash_snapshots(&self) -> bool {
+        self.kernel_provisioner_weak()
+            .upgrade()
+            .is_some_and(|provisioner| provisioner.pending_awaited_bash_snapshots() > 0)
     }
 
     /// Expand a `/skill:<name>` submission into its `<skill>` block for

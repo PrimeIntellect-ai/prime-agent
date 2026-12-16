@@ -1,0 +1,1 @@
+- Added a per-run busy-wait spin circuit-breaker in `pa-core` (warning at 4 consecutive polling cells and ending the turn cleanly at 6 while background work runs), strengthened the `BashSnapshot`/auto-background directives, and held headless/ACP settles open for degraded `await bash(...)` snapshots with scoped `awaited_bash` cancellation.
