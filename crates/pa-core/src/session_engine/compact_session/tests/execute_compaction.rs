@@ -26,6 +26,8 @@ async fn execute_compaction_persists_and_rebuilds() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -115,6 +117,8 @@ async fn rebuilt_live_context_prevents_repeat_auto_compaction_until_new_usage() 
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -200,6 +204,8 @@ async fn execute_compaction_streams_summary_deltas_to_the_sink() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: Some(sink),
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -304,6 +310,8 @@ async fn split_turn_compaction_streams_in_final_order_and_converges() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: Some(sink),
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -412,6 +420,8 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -522,6 +532,8 @@ async fn execute_compaction_fails_on_an_error_summarizer_response() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -568,6 +580,8 @@ async fn execute_compaction_fails_on_an_empty_summarizer_response() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -616,6 +630,8 @@ async fn execute_compaction_retries_a_length_capped_summarizer_response() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -663,6 +679,8 @@ async fn execute_compaction_accepts_a_twice_capped_summary_behind_the_marker() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -710,6 +728,8 @@ async fn durable_compaction_row_carries_the_ts_record() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await

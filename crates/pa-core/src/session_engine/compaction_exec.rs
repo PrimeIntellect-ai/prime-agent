@@ -6,6 +6,7 @@ use super::compaction_utils::{
     compute_file_lists, extract_file_ops_from_message, format_file_operations, FileOperations,
 };
 use super::messages::convert_to_llm;
+use pa_ai::types::ModelExt;
 use pa_types::ai::{AssistantMessage, TextContent, UserContent, UserContentBlock, UserMessage};
 use pa_types::session::{AgentMessage, CompactionEntry, FileEntry};
 use std::fmt::Write as _;
@@ -19,6 +20,42 @@ pub struct CompactionDetails {
 }
 
 /// The result of running a compaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveCompactionContext {
+    pub system_prompt: String,
+    pub tools: Vec<pa_types::ai::Tool>,
+    pub block_images: bool,
+}
+
+#[must_use]
+pub fn model_clears_thinking_on_user_turn(model: &pa_types::ai::Model) -> bool {
+    let is_zai_format = matches!(
+        model.compat_kind(),
+        Some(pa_types::ai::CompatKind::OpenAiCompletions(compat))
+            if compat.thinking_format == Some(pa_types::ai::ThinkingFormat::Zai)
+    );
+    if is_zai_format {
+        return true;
+    }
+    let id = model.id.to_ascii_lowercase();
+    id.contains("glm-5") || id.contains("glm_5")
+}
+
+#[must_use]
+pub fn cached_summary_reasoning(
+    model: &pa_types::ai::Model,
+) -> Option<pa_types::ai::ModelThinkingLevel> {
+    if !pa_types::ai::supports_thinking(model) {
+        return None;
+    }
+    match pa_types::ai::minimum_reasoning(model) {
+        Some(pa_types::ai::ModelThinkingLevel::Minimal) => {
+            Some(pa_types::ai::ModelThinkingLevel::Minimal)
+        }
+        _ => Some(pa_types::ai::ModelThinkingLevel::Low),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionResult {
     pub summary: String,
@@ -102,6 +139,93 @@ pub fn split_summary(history: &str, turn_prefix: &str) -> String {
 
 /// The serialized prefix conversation under the turn-prefix instruction —
 /// no custom instructions, no previous summary, no kernel note.
+const CACHED_SUMMARY_NO_TOOLS_DIRECTIVE: &str = "Context compaction checkpoint: summarize the conversation above for handoff. Do NOT call any tools. Respond with plain text only.";
+
+fn session_message_to_ai(message: AgentMessage) -> Option<pa_types::ai::Message> {
+    match message {
+        AgentMessage::User(user) => Some(pa_types::ai::Message::User(user)),
+        AgentMessage::Assistant(assistant) => Some(pa_types::ai::Message::Assistant(assistant)),
+        AgentMessage::ToolResult(result) => Some(pa_types::ai::Message::ToolResult(result)),
+        _ => None,
+    }
+}
+
+fn ends_with_pending_tool_call(messages: &[pa_types::ai::Message]) -> bool {
+    matches!(
+        messages.last(),
+        Some(pa_types::ai::Message::Assistant(assistant))
+            if assistant
+                .content
+                .iter()
+                .any(|block| matches!(block, pa_types::ai::AssistantContentBlock::ToolCall(_)))
+    )
+}
+
+#[must_use]
+pub fn build_cached_summarization_request(
+    prefix_messages: &[AgentMessage],
+    custom_instructions: Option<&str>,
+    previous_summary: Option<&str>,
+    recent_state_anchor: Option<&str>,
+    block_images: bool,
+) -> Option<Vec<pa_types::ai::Message>> {
+    let mut llm_messages: Vec<pa_types::ai::Message> = convert_to_llm(prefix_messages)
+        .into_iter()
+        .filter_map(session_message_to_ai)
+        .collect();
+    if block_images {
+        llm_messages = super::image_gate::without_ai_images(llm_messages);
+    }
+    if llm_messages.is_empty() || ends_with_pending_tool_call(&llm_messages) {
+        return None;
+    }
+    let mut prompt_text = format!(
+        "{}
+
+{}
+
+",
+        super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT,
+        CACHED_SUMMARY_NO_TOOLS_DIRECTIVE
+    );
+    if let Some(previous_summary) = previous_summary {
+        let _ = write!(
+            prompt_text,
+            "<previous-summary>
+{previous_summary}
+</previous-summary>
+
+"
+        );
+    }
+    if let Some(recent_state_anchor) = recent_state_anchor {
+        let _ = write!(
+            prompt_text,
+            "<recent-state-anchor>
+Newest assistant message that stays retained below the summary. The conversation to summarize is older than this anchor; the retained messages below are authoritative, so treat this anchor, not the conversation above, as the current state.
+
+{recent_state_anchor}
+</recent-state-anchor>
+
+"
+        );
+    }
+    prompt_text.push_str(&build_summarization_prompt(
+        custom_instructions,
+        previous_summary,
+    ));
+    llm_messages.push(pa_types::ai::Message::User(UserMessage {
+        content: UserContent::Blocks(vec![UserContentBlock::Text(TextContent {
+            text: prompt_text,
+            text_signature: None,
+            rest: serde_json::Map::default(),
+        })]),
+        timestamp: 0,
+        rest: serde_json::Map::default(),
+    }));
+    Some(llm_messages)
+}
+
 #[must_use]
 pub fn build_turn_prefix_request(messages: &[AgentMessage]) -> Vec<AgentMessage> {
     let llm_messages = convert_to_llm(messages);
@@ -125,6 +249,7 @@ pub fn build_turn_prefix_request(messages: &[AgentMessage]) -> Vec<AgentMessage>
 /// streams, in arrival order. Fire-and-forget (emissions never gate the run);
 /// the final summary comes from the terminal assistant message.
 pub type SummaryDeltaSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+pub type SummaryResetSink = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Run one summarizer wire call through `pa_ai::complete_simple`: `headers`
 /// are the routed model's merged request headers; `on_delta` is the live sink
@@ -152,17 +277,63 @@ pub async fn complete_summary_call(
 ) -> anyhow::Result<SummarySlice> {
     let messages = request_messages
         .into_iter()
-        .filter_map(|message| match message {
-            AgentMessage::User(user) => Some(pa_types::ai::Message::User(user)),
-            AgentMessage::Assistant(assistant) => Some(pa_types::ai::Message::Assistant(assistant)),
-            _ => None,
-        })
+        .filter_map(session_message_to_ai)
         .collect();
     let context = pa_types::ai::Context {
         system_prompt: Some(super::compaction_utils::SUMMARIZATION_SYSTEM_PROMPT.to_string()),
         messages,
         tools: None,
     };
+    complete_summary_call_with_context(
+        model,
+        session_id,
+        api_key,
+        headers,
+        max_tokens,
+        context,
+        pa_types::ai::minimum_reasoning(model),
+        on_delta,
+        failure,
+    )
+    .await
+}
+
+/// # Errors
+///
+/// Returns an error when the summarizer wire call fails, stops with an
+/// error, tool call, or abort, or returns empty text.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_summary_call_with_context(
+    model: &pa_types::ai::Model,
+    session_id: &str,
+    api_key: Option<String>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    max_tokens: u64,
+    context: pa_types::ai::Context,
+    reasoning: Option<pa_types::ai::ModelThinkingLevel>,
+    on_delta: Option<SummaryDeltaSink>,
+    failure: &'static str,
+) -> anyhow::Result<SummarySlice> {
+    complete_summary_call_with_usage(
+        model, session_id, api_key, headers, max_tokens, context, reasoning, on_delta, None,
+        failure,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn complete_summary_call_with_usage(
+    model: &pa_types::ai::Model,
+    session_id: &str,
+    api_key: Option<String>,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    max_tokens: u64,
+    context: pa_types::ai::Context,
+    reasoning: Option<pa_types::ai::ModelThinkingLevel>,
+    on_delta: Option<SummaryDeltaSink>,
+    failed_usage: Option<&std::sync::Mutex<Option<pa_types::ai::Usage>>>,
+    failure: &'static str,
+) -> anyhow::Result<SummarySlice> {
     // Dropping the summary future must also retire its detached provider task.
     // The daemon races this future against cancellation at the compaction boundary.
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -172,20 +343,15 @@ pub async fn complete_summary_call(
             signal: Some(cancel),
             max_tokens: Some(max_tokens),
             session_id: Some(session_id.to_string()),
-            // One-off prompts ride SSE: they keep the conversation id (cache key, opencode routing)
-            // but never take or replace the session's Codex WebSocket and its continuation.
             transport: Some(pa_ai::types::Transport::Sse),
             api_key,
             headers: headers.map(|headers| headers.into_iter().collect()),
             ..Default::default()
         });
-    stream_options.reasoning = pa_types::ai::minimum_reasoning(model);
+    stream_options.reasoning = reasoning;
     let assistant = match on_delta {
         None => pa_ai::complete_simple(model, &context, Some(stream_options)).await?,
         Some(on_delta) => {
-            // The live path rides the same provider stream: every text delta
-            // forwards to the sink, and the terminal event's message is the
-            // summary; thinking deltas stay off the sink.
             let mut stream = pa_ai::stream_simple(model, &context, Some(stream_options))?;
             while let Some(event) = stream.next_event().await {
                 if let pa_types::ai::AssistantMessageEvent::TextDelta { delta, .. } = &event {
@@ -195,21 +361,33 @@ pub async fn complete_summary_call(
             stream.result().await
         }
     };
+    let record_failed = |usage: &pa_types::ai::Usage| {
+        if let Some(slot) = failed_usage {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_mut() {
+                Some(existing) => add_assistant_usage(existing, usage),
+                None => *guard = Some(*usage),
+            }
+        }
+    };
     let stop_reason = assistant.stop_reason;
     let truncated = match stop_reason {
         pa_types::ai::StopReason::Stop => false,
         pa_types::ai::StopReason::Length => true,
-        pa_types::ai::StopReason::Error => anyhow::bail!(
-            "{failure}: {}",
-            assistant
-                .error_message
-                .as_deref()
-                .unwrap_or("Unknown error")
-        ),
-        // A tool-call or aborted reply is not a usable summary: committing it
-        // as the compaction row would irreversibly replace the transcript
-        // with a fragment.
-        pa_types::ai::StopReason::ToolUse | pa_types::ai::StopReason::Aborted => {
+        pa_types::ai::StopReason::Error => {
+            record_failed(&assistant.usage);
+            anyhow::bail!(
+                "{failure}: {}",
+                assistant
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("Unknown error")
+            );
+        }
+        pa_types::ai::StopReason::Aborted | pa_types::ai::StopReason::ToolUse => {
+            record_failed(&assistant.usage);
             anyhow::bail!("{failure}: the summary stopped with reason {stop_reason:?}");
         }
     };
@@ -223,6 +401,7 @@ pub async fn complete_summary_call(
         .collect::<Vec<_>>()
         .join("\n");
     if summary.trim().is_empty() {
+        record_failed(&assistant.usage);
         anyhow::bail!("{failure}: the summary was empty");
     }
     Ok(SummarySlice {
@@ -232,9 +411,6 @@ pub async fn complete_summary_call(
     })
 }
 
-/// Sum one wire call's billed usage into a total. Token fields saturate
-/// at `u64::MAX`: JS numbers saturate to `Infinity`, and one overflowing
-/// record must never panic a whole-file reader.
 pub fn add_assistant_usage(total: &mut pa_types::ai::Usage, usage: &pa_types::ai::Usage) {
     total.input = total.input.saturating_add(usage.input);
     total.output = total.output.saturating_add(usage.output);

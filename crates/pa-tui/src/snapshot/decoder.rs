@@ -90,6 +90,7 @@ pub enum TurnUpdate {
     CompactionSummaryDelta {
         /// The delta text (one summarizer text delta, verbatim).
         delta: String,
+        reset: bool,
     },
     /// `compaction_end`: success carries the result; skip/failure
     /// carries the error message and its severity.
@@ -177,6 +178,7 @@ pub fn event_to_update(event: &Value) -> Option<TurnUpdate> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            reset: event.get("reset").and_then(Value::as_bool).unwrap_or(false),
         }),
         "compaction_end" => Some(TurnUpdate::CompactionEnd {
             reason: event

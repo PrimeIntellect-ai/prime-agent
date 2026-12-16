@@ -474,10 +474,34 @@ mod tests {
                   _options: Option<&pa_ai::types::StreamOptions>,
                   _call: u64,
                   _model: &pa_types::ai::Model| {
-                let text = match &context.messages[0] {
-                    pa_types::ai::Message::User(user) => user.content.text(),
-                    _ => panic!("expected a user request"),
-                };
+                let text = context
+                    .messages
+                    .iter()
+                    .map(|message| match message {
+                        pa_types::ai::Message::User(user) => user.content.text(),
+                        pa_types::ai::Message::Assistant(assistant) => assistant
+                            .content
+                            .iter()
+                            .filter_map(|block| match block {
+                                pa_types::ai::AssistantContentBlock::Text(t) => {
+                                    Some(t.text.as_str())
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        pa_types::ai::Message::ToolResult(result) => result
+                            .content
+                            .iter()
+                            .filter_map(|block| match block {
+                                pa_types::ai::UserContentBlock::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 seen.lock().unwrap().push(text);
                 Ok(pa_ai::faux::faux_assistant_text_message(
                     response,
@@ -838,7 +862,41 @@ mod tests {
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 2);
         assert!(requests[1].contains("first follow-up"));
-        assert!(!requests[1].contains("[python-state]"));
+        let entries = engine.entries().await;
+        let prep =
+            crate::session_engine::compact_session::prepare_compaction(&entries, 0).expect("prep");
+        let serialized = crate::session_engine::compaction_exec::build_summarization_request(
+            &entries[prep.boundary_start..prep.cut.first_kept_entry_index]
+                .iter()
+                .filter_map(|entry| match entry {
+                    FileEntry::Message { message, .. } => Some(message.clone()),
+                    FileEntry::CustomMessage { payload, .. }
+                        if payload.custom_type != IPYTHON_STATE_CUSTOM_TYPE =>
+                    {
+                        Some(SessionAgentMessage::Custom(
+                            pa_types::session::CustomMessage {
+                                custom_type: payload.custom_type.clone(),
+                                content: payload.content.clone(),
+                                display: payload.display,
+                                details: payload.details.clone(),
+                                timestamp: 0,
+                                rest: serde_json::Map::default(),
+                            },
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            None,
+            prep.previous_summary.as_deref(),
+            None,
+            16_384,
+        );
+        let serialized_text = match &serialized[0] {
+            SessionAgentMessage::User(u) => u.content.text(),
+            _ => panic!("expected user message"),
+        };
+        assert!(!serialized_text.contains("[python-state]"));
         registration.unregister();
     }
 

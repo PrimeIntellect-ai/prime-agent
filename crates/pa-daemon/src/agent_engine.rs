@@ -288,6 +288,8 @@ pub struct AgentSessionEngine {
     /// session. `None` without a worker pump.
     compaction_summary_sink:
         std::sync::Mutex<Option<pa_core::session_engine::compaction_exec::SummaryDeltaSink>>,
+    pub(crate) compaction_summary_reset_sink:
+        std::sync::Mutex<Option<pa_core::session_engine::compaction_exec::SummaryResetSink>>,
     /// The worker's accepted-note announcer, threaded into every session
     /// build; `None` without a worker pump.
     progress_note_emit:

@@ -598,11 +598,11 @@ impl SessionUi {
                     summary: String::new(),
                 });
             }
-            TurnUpdate::CompactionSummaryDelta { delta } => {
-                // One streamed chunk of the summary: append onto the live loader's state. A delta
-                // without a live loader (late attach, stale frame) drops — the settling end still
-                // carries the full summary.
+            TurnUpdate::CompactionSummaryDelta { delta, reset } => {
                 if let Some(compaction) = view.compaction.as_mut() {
+                    if reset {
+                        compaction.summary.clear();
+                    }
                     compaction.summary.push_str(&delta);
                 }
             }

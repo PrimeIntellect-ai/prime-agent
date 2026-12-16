@@ -731,6 +731,17 @@ impl Worker {
                         );
                     });
                 concrete.set_compaction_summary_sink(summary_sink);
+                let reset_core = Arc::clone(&core);
+                let reset_events = events.clone();
+                let reset_sink: pa_core::session_engine::compaction_exec::SummaryResetSink =
+                    Arc::new(move || {
+                        emit_worker_event_with(
+                            &reset_core,
+                            &reset_events,
+                            crate::compaction::compaction_summary_reset_event(),
+                        );
+                    });
+                concrete.set_compaction_summary_reset_sink(reset_sink);
                 // The kernel-notice wake seam (TS `_promptInjectedMessage`
                 // for `bash.completed` and `factory.progress`): the handlers
                 // validate, the sinks admit/withdraw through the queue lanes.
