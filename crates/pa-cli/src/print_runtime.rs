@@ -332,11 +332,24 @@ pub(crate) fn headless_daemon_create(
 }
 
 fn run_rpc_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    rt.block_on(rpc_mode_main(options))
+    // The RPC future chain is deep enough that a debug build overflows a
+    // Windows main thread's default 1 MiB stack (Unix defaults to 8 MiB)
+    // before the first response; drive the runtime on a thread with the
+    // Unix-sized stack instead.
+    let options = options.clone();
+    let worker = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            rt.block_on(rpc_mode_main(&options))
+        })
+        .map_err(|error| format!("could not start the rpc mode thread: {error}"))?;
+    worker
+        .join()
+        .map_err(|error| format!("the rpc mode thread failed: {error:?}"))?
 }
 
 async fn rpc_mode_main(options: &RunOptions) -> Result<i32, String> {
@@ -427,10 +440,22 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                     let lease = if *reuse_lease {
                         None
                     } else {
-                        Some(session_open_guard(
-                            options.daemon_socket.as_deref(),
-                            session_path,
-                        )?)
+                        // The guard dials the daemon socket through the
+                        // blocking transport and takes the session lease, so
+                        // it must run off the async worker: on Windows a
+                        // nested `Runtime::block_on` in the connect path
+                        // panics the RPC runtime (discussion #4594).
+                        let socket = options.daemon_socket.clone();
+                        let guarded_path = session_path.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                session_open_guard(socket.as_deref(), &guarded_path)
+                            })
+                            .await
+                            .map_err(|error| {
+                                format!("the session open guard task failed: {error}")
+                            })??,
+                        )
                     };
                     let manager = open_session_file(session_path, &session_dir, &cwd, None)?;
                     // The replacement ADOPTS the opened session's own cwd: tools,
@@ -533,7 +558,7 @@ async fn print_mode_main(
     // `print` or `json`: the telemetry execution mode is the app mode (TS
     // main.ts `executionMode: appMode`).
     crate::telemetry_notice::print_if_due(&options.config);
-    let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, opened_lease) = select_session_manager_with_lease(options).await?;
     *lease = opened_lease;
     let mut session_manager = session_manager.unwrap_or_else(|| {
         pa_core::session::manager::SessionManager::in_memory(&options.config.cwd)
@@ -775,7 +800,7 @@ async fn build_headless_engine_parts(
     // back behind onboarding; `--list-models` never reaches this
     // assembly, matching the TS exit before its diagnostics report).
     crate::telemetry_notice::print_if_due(&options.config);
-    let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, opened_lease) = select_session_manager_with_lease(options).await?;
     *lease = opened_lease;
     build_engine(
         options,
@@ -791,7 +816,7 @@ async fn build_headless_engine_parts(
 
 /// The session-manager selection every engine build shares, returning the opened session's runtime
 /// lease.
-fn select_session_manager_with_lease(
+async fn select_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
     (
@@ -803,7 +828,14 @@ fn select_session_manager_with_lease(
     if options.session.no_session {
         return Ok((None, None));
     }
-    let (manager, lease) = build_session_manager_with_lease(options)?;
+    // Resume selection runs the synchronous open guard (a blocking daemon
+    // probe plus the lease acquisition); run it off the async worker so the
+    // blocking transport never nests inside the runtime (discussion #4594).
+    let options = options.clone();
+    let (manager, lease) =
+        tokio::task::spawn_blocking(move || build_session_manager_with_lease(&options))
+            .await
+            .map_err(|error| format!("the session selection task failed: {error}"))??;
     Ok((Some(manager), lease))
 }
 
