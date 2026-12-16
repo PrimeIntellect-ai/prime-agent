@@ -1,0 +1,1 @@
+- Bots: wire `prime-sandboxes 0.5.27` `restart_policy`, `checkpoint_interval_minutes`, `checkpoint_retention`, and `Sandbox.resume_at` into `pa-sandbox` and `BotManager`, enabling `restart_policy = "always"` (30m interval, retention 2) on bot sandboxes.

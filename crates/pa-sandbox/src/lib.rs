@@ -48,8 +48,9 @@ pub use transport::{
 };
 pub use types::{
     HeaderRule, PauseOptions, PausedSandbox, Sandbox, SandboxCheckpoint, SandboxStatus,
-    StartCommand, VmCreateRequest, DEFAULT_REQUEST_TIMEOUT, MAX_PAUSE_RESUME_AFTER_SECONDS,
-    NO_TIMEOUT_MINUTES, PRIME_SANDBOX_CREATE_MAX_ATTEMPTS,
+    StartCommand, VmCreateRequest, DEFAULT_REQUEST_TIMEOUT, MAX_CHECKPOINT_INTERVAL_MINUTES,
+    MAX_CHECKPOINT_RETENTION, MAX_PAUSE_RESUME_AFTER_SECONDS, MIN_CHECKPOINT_INTERVAL_MINUTES,
+    MIN_CHECKPOINT_RETENTION, NO_TIMEOUT_MINUTES, PRIME_SANDBOX_CREATE_MAX_ATTEMPTS,
 };
 pub use vm_error::{CommandSessionError, CommandSessionErrorCode};
 pub use vm_process::{

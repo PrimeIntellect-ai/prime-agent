@@ -57,6 +57,8 @@ struct RawSandbox {
     #[serde(rename = "teamId")]
     team_id: Option<String>,
     region: Option<String>,
+    #[serde(default, rename = "resumeAt", alias = "resume_at")]
+    resume_at: Option<String>,
 }
 
 fn require_non_empty(value: &str, field: &str) -> Result<(), SandboxError> {
@@ -117,6 +119,7 @@ pub(crate) fn parse_sandbox(value: serde_json::Value) -> Result<Sandbox, Sandbox
         user_id: raw.user_id,
         team_id: raw.team_id,
         region: raw.region,
+        resume_at: raw.resume_at,
     })
 }
 
