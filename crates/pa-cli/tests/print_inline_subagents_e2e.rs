@@ -649,9 +649,9 @@ fn print_no_session_factory_child_emits_into_its_session_dir() {
     assert_eq!(outputs, serde_json::json!({"line": "no session"}));
 }
 
-/// A settled factory child's collect reports its task work idle: the inline
-/// settle already waits out background bash, so the executor need not pause
-/// the run as unverified. An ordinary child carries no task-activity flag.
+/// A settled factory child's collect reports its task work idle, so the
+/// executor need not pause the run as unverified. An ordinary child carries
+/// no task-activity flag.
 #[test]
 fn print_inline_collect_reports_a_settled_factory_child_idle() {
     let lane = lane();
@@ -682,6 +682,67 @@ fn print_inline_collect_reports_a_settled_factory_child_idle() {
     assert!(
         parent_text.contains("TASK_BUSY [(True, False), (True, None)]"),
         "the settled factory child reads idle and the plain child carries no flag: {parent_text}"
+    );
+}
+
+/// A factory child that leaves a background `bash()` running settles (the
+/// settle no longer waits out a lingering command) but keeps reporting its
+/// task work busy until the command ends, like a daemon-backed factory
+/// child's `outstandingBackgroundJobs`.
+#[test]
+fn print_inline_collect_reports_a_factory_child_busy_while_its_background_bash_runs() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let release = lane.home.path().join("release");
+    let release_py = serde_json::to_string(&release.to_string_lossy()).unwrap();
+    let cell = format!(
+        "import asyncio, pathlib\n\
+        from rlm import _spawn\n\
+        f = await _spawn(\"start the server\", name=\"server\", \
+        factory={{\"runId\": \"run-1\", \"specId\": \"spec\", \"stateId\": \"plan\"}})\n\
+        first = (await rlm.collect([f], timeout_ms=60000))[0]\n\
+        pathlib.Path({release_py}).write_text(\"go\")\n\
+        for _ in range(600):\n\
+        \x20   last = (await rlm.collect([f], timeout_ms=0))[0]\n\
+        \x20   if last.settled and last.factory_task_busy is False:\n\
+        \x20       break\n\
+        \x20   await asyncio.sleep(0.1)\n\
+        print(\"TASK_BUSY\", (first.settled, first.factory_task_busy), \
+        (last.settled, last.factory_task_busy))"
+    );
+    let child_cell = format!(
+        "h = bash(\"while [ ! -e {} ]; do sleep 0.1; done\")\nprint(\"SERVER STARTED\")",
+        release.display()
+    );
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": cell } },
+            ] },
+            "PARENT DONE",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "server": {
+                "responses": [
+                    { "content": [
+                        { "type": "toolCall", "name": "ipython",
+                          "arguments": { "code": child_cell } },
+                    ] },
+                    "server started",
+                ],
+                "repeatLastResponse": true,
+            },
+        },
+    });
+    let (stdout, stderr, code) = lane.run(&["-p", "collect the server"], &script, &kernel, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let parent_text =
+        serde_json::to_string(&PrintLane::entries(&lane.parent_session_file())).unwrap();
+    assert!(
+        parent_text.contains("TASK_BUSY (True, True) (True, False)"),
+        "the settled factory child reads busy while its background bash runs, then idle: \
+         {parent_text}"
     );
 }
 
@@ -807,6 +868,13 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
 fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
     let lane = lane();
     let kernel = PrintLane::kernel_python();
+    // Inline children retry transient provider failures; this test needs the
+    // child's task turn to fail terminally, so provider retry is off.
+    std::fs::write(
+        lane.agent_dir.join("settings.json"),
+        r#"{"retry": {"enabled": false}}"#,
+    )
+    .unwrap();
     // The turn over the failure row: read the failed verdict, then
     // re-task the child from the parent.
     let retask_cell = "collected = await rlm.collect([\"flaky\"], timeout_ms=60000)\nprint(\"FIRST-COLLECT\", collected[0].status, collected[0].error)\nawait agent_message.send(\"retry the task\", receiver_role=\"child\", receiver_name=\"flaky\")".to_string();
