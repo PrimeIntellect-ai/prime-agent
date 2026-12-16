@@ -530,10 +530,14 @@ impl SessionUi {
         std::mem::take(&mut self.trim_after_frame)
     }
 
-    /// The chat surface's OSC 7501 report: working while a turn or the
-    /// run it belongs to is in flight, including a pending provider retry,
-    /// or while a compaction runs; else the remembered outcome or idle.
+    /// The chat surface's OSC 7501 report: a blocking auth or confirm
+    /// overlay takes precedence; otherwise working while a turn or the run it
+    /// belongs to is in flight, including a pending provider retry or
+    /// compaction; else the remembered outcome or idle.
     pub(crate) fn program_status(&self, view: &AgentView) -> crate::program_status::Status {
+        if let Some(blocked) = overlay_program_status(view) {
+            return blocked;
+        }
         if self.turn_active || self.run_open || view.retry.is_some() || view.compaction.is_some() {
             crate::program_status::Status::Working
         } else {
@@ -808,6 +812,89 @@ impl SessionUi {
     /// The `tui exit` reason recorded at the point the loop stopped.
     pub(crate) fn exit_reason(&self) -> &'static str {
         self.exit_reason
+    }
+}
+
+pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_status::Status> {
+    use crate::program_status::{BlockedKind, Status};
+    match view.overlay.as_ref()? {
+        Overlay::AuthPanel(panel) => panel
+            .needs_input()
+            .then_some(Status::Blocked(BlockedKind::Auth)),
+        Overlay::ProviderAuth(selector) => Some(Status::Blocked(selector.blocked_kind())),
+        Overlay::Confirm { .. } => Some(Status::Blocked(BlockedKind::Permission)),
+        Overlay::Onboarding(screen) => screen.blocked_kind().map(Status::Blocked),
+        Overlay::ModelPicker(_)
+        | Overlay::ChoicePicker(_)
+        | Overlay::Mcp(_)
+        | Overlay::Library(_)
+        | Overlay::Factory { .. }
+        | Overlay::Heartbeats(_)
+        | Overlay::Goal(_)
+        | Overlay::Bash(_)
+        | Overlay::Info(_)
+        | Overlay::Tree(_)
+        | Overlay::Fork(_)
+        | Overlay::ShareLoader(_)
+        | Overlay::Reload(_)
+        | Overlay::Settings(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod program_status_tests {
+    use super::*;
+    use crate::program_status::{BlockedKind, Status};
+
+    fn view() -> AgentView {
+        AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ))
+    }
+
+    #[test]
+    fn blocking_overlays_map_to_expected_osc7501_statuses() {
+        use crate::provider_auth::{AuthSelectorKind, ProviderAuthSelector};
+        let mut v = view();
+        assert_eq!(overlay_program_status(&v), None);
+
+        v.overlay = Some(Overlay::AuthPanel(crate::auth_panel::AuthPanel::new(
+            "Login to Prime Inference",
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            None,
+            "a new login flow has no user input yet"
+        );
+        let Some(Overlay::AuthPanel(panel)) = &mut v.overlay else {
+            unreachable!()
+        };
+        panel.show_auth_url("https://example.com/login".into(), None);
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Auth))
+        );
+
+        v.overlay = Some(Overlay::ProviderAuth(ProviderAuthSelector::new(
+            AuthSelectorKind::Logout,
+            vec![],
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Question))
+        );
+
+        for screen in [
+            crate::onboarding::OnboardingScreen::welcome(),
+            crate::onboarding::OnboardingScreen::new(),
+        ] {
+            v.overlay = Some(Overlay::Onboarding(screen));
+            assert_eq!(
+                overlay_program_status(&v),
+                Some(Status::Blocked(BlockedKind::Question))
+            );
+        }
     }
 }
 
