@@ -30,7 +30,6 @@ pub struct BotSandbox {
     /// RFC 3339; newest wins among duplicates.
     pub created_at: String,
     pub error_message: Option<String>,
-    pub resume_at: Option<String>,
 }
 
 /// One checkpoint the platform reports for a bot's sandboxes.
@@ -572,7 +571,6 @@ fn sandbox_view(sandbox: pa_sandbox::Sandbox) -> BotSandbox {
         labels: sandbox.labels,
         created_at: sandbox.created_at,
         error_message: sandbox.error_message,
-        resume_at: sandbox.resume_at,
     }
 }
 

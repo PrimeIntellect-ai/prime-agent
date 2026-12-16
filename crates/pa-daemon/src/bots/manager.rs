@@ -1967,6 +1967,9 @@ impl BotManager {
         let relay_host = self.relay_settings().await.rule_host();
         self.ensure_pause_token(&mut record, relay_host.as_deref())
             .await?;
+        let prior_running_sandbox = (record.status == BotStatus::Running)
+            .then(|| record.sandbox_id.clone())
+            .flatten();
         let woken = match self.resolve_existing(&mut record).await? {
             Some(sandbox) => {
                 // Refresh expiring/expired owner logins (including MCP OAuth
@@ -1974,7 +1977,11 @@ impl BotManager {
                 // secrets begin propagating across the resume and bootstrap
                 // window.
                 self.refresh_logins(&record).await;
-                let woken = self.wake(&mut record, sandbox, deadline).await?;
+                let in_place_restart =
+                    prior_running_sandbox.as_deref() == Some(sandbox.id.as_str());
+                let woken = self
+                    .wake(&mut record, sandbox, in_place_restart, deadline)
+                    .await?;
                 if woken.is_none() {
                     lose_sandbox(&mut record);
                 }
@@ -2183,6 +2190,7 @@ impl BotManager {
         &self,
         record: &mut BotRecord,
         sandbox: BotSandbox,
+        in_place_restart: bool,
         deadline: Instant,
     ) -> Result<Option<BotSandbox>> {
         match sandbox.status {
@@ -2194,7 +2202,7 @@ impl BotManager {
             // a bot with a checkpoint lands here: without one, the
             // `Creating` sandbox below is a cold boot and keeps the full
             // budget.
-            BotStatus::Creating if record.checkpoint_id.is_some() => {
+            BotStatus::Creating if record.checkpoint_id.is_some() && !in_place_restart => {
                 let started = Instant::now();
                 let attempt_deadline = deadline.min(started + self.checkpoint_restore_timeout);
                 match self

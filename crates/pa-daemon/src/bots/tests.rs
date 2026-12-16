@@ -198,7 +198,6 @@ impl FakePlatform {
                 labels,
                 created_at,
                 error_message: None,
-                resume_at: None,
             },
         );
         id
@@ -6558,7 +6557,6 @@ fn a_rebuilt_record_strips_every_control_character_from_the_name() {
         labels: Vec::new(),
         created_at: String::new(),
         error_message: None,
-        resume_at: None,
     };
     let record = super::manager::rebuilt_record(&bot_id, &sandbox).unwrap();
     assert_eq!(record.name, "badlinetab]52;c;xname");
@@ -6867,4 +6865,44 @@ async fn spawn_configures_always_restart_policy_and_automatic_checkpoints_prune_
     assert!(platform.state().checkpoints.contains_key(&second_pause));
     assert!(!platform.state().checkpoints.contains_key(&first_pause));
     assert!(!platform.state().checkpoints.contains_key(&auto_fs_2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_waits_out_in_place_restart_of_running_bot_without_abandoning_sandbox() {
+    let (_dir, platform, mut manager) = setup();
+    manager.set_restore_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    manager.pause(&bot_id).await.unwrap();
+    let running = manager.ensure_running(&bot_id).await.unwrap();
+    let sandbox_id = running.sandbox_id.unwrap();
+    assert_eq!(running.status, BotStatus::Running);
+    assert!(running.checkpoint_id.is_some());
+
+    // Platform auto-restart under the same sandbox_id reports PROVISIONING (Creating).
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Creating;
+    let platform_bg = Arc::clone(&platform);
+    let sb_bg = sandbox_id.clone();
+    tokio::spawn(async move {
+        // Recover after checkpoint_restore_timeout (5s) but well inside operation_budget (30s).
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        platform_bg
+            .state()
+            .sandboxes
+            .get_mut(&sb_bg)
+            .unwrap()
+            .status = BotStatus::Running;
+    });
+
+    let woken = manager.ensure_running(&bot_id).await.unwrap();
+    assert_eq!(
+        woken.sandbox_id.as_deref(),
+        Some(sandbox_id.as_str()),
+        "in-place platform restart of a Running bot keeps the same sandbox_id instead of abandoning it"
+    );
 }
