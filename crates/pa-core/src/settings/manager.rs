@@ -681,13 +681,6 @@ impl SettingsManager {
             .unwrap_or(crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS)
     }
 
-    /// Explicit override for `await bash(cmd)` inline wait timeout in
-    /// milliseconds (`bashAwaitTimeoutMs`). `None` uses dynamic scaling.
-    #[must_use]
-    pub fn get_bash_await_timeout_ms(&self) -> Option<u64> {
-        self.merged.bash_await_timeout_ms.filter(|ms| *ms > 0)
-    }
-
     /// The agent-inbox kill switch (`agentInbox.enabled`, default on):
     /// `false` restores direct notice-row steering. Global scope only, so a
     /// project cannot flip the daemon's delivery route.
@@ -1244,10 +1237,9 @@ mod tests {
         assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 16);
         assert_eq!(manager.get_agent_inbox_burst_threshold(), 4);
         assert_eq!(manager.get_agent_inbox_burst_window_ms(), 5_000);
-        assert_eq!(manager.get_bash_await_timeout_ms(), None);
         std::fs::write(
             agent_dir.join("settings.json"),
-            r#"{"bashAwaitTimeoutMs": 2500, "agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900, "mode": "pull", "swarmAgentThreshold": 24, "burstThreshold": 6, "burstWindowMs": 10000}}"#,
+            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900, "mode": "pull", "swarmAgentThreshold": 24, "burstThreshold": 6, "burstWindowMs": 10000}}"#,
         )
         .unwrap();
         let manager = SettingsManager::create(dir.path(), agent_dir);
@@ -1262,7 +1254,6 @@ mod tests {
         assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 24);
         assert_eq!(manager.get_agent_inbox_burst_threshold(), 6);
         assert_eq!(manager.get_agent_inbox_burst_window_ms(), 10_000);
-        assert_eq!(manager.get_bash_await_timeout_ms(), Some(2500));
     }
 
     /// `agentInbox` keys read the GLOBAL scope only: a cloned repo's

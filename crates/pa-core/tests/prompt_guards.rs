@@ -198,7 +198,6 @@ const INTERNAL_HOST_REQUESTS: &[&str] = &[
     "factory.progress",
     // The bash module queries the host's live active subagent count for
     // dynamic await window scaling; the model never calls it.
-    "rlm.active_subagent_count",
 ];
 
 /// Map one registered host-request type to the prompt token that documents
@@ -349,7 +348,7 @@ fn all_string_literals(text: &str) -> Vec<String> {
 /// Kernel-bound REPL names from the real bootstrap code (`rlm`, `bash`,
 /// `mcp`), derived from `build_rlm_bootstrap_code`.
 fn kernel_bound_names() -> BTreeSet<String> {
-    let code = pa_core::kernel::bootstrap::build_rlm_bootstrap_code(&[], false);
+    let code = pa_core::kernel::bootstrap::build_rlm_bootstrap_code(&[]);
     let mut names = BTreeSet::new();
     for line in code.lines() {
         let line = line.trim_start();
@@ -619,10 +618,9 @@ fn every_shipped_skill_is_discoverable() {
     );
 }
 
-/// The bounded-await contract renders wherever the Python REPL does: every session kind, daemon
-/// or daemonless, registers the bash completion notice the degrade relies on.
+/// The bash await completion contract renders wherever the Python REPL does (daemon or daemonless).
 #[test]
-fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
+fn bash_await_completion_contract_renders_in_daemon_and_daemonless_sessions() {
     let skills = sorted_bundled_skills();
     let settings = default_settings();
     let resources = LoadedResources::default();
@@ -631,9 +629,9 @@ fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
         options.daemonless = daemonless;
         let prompt = system_prompt_breakdown(&options).assembled;
         assert!(
-            prompt.contains("`r.running` is True")
-                && prompt.contains("`r.exit_code` is None"),
-            "daemonless={daemonless}: the prompt must carry the bounded-await result contract: {prompt}"
+            prompt.contains("`await bash(cmd)` waits for the command to finish and returns `BashResult`")
+                && !prompt.contains("BashSnapshot"),
+            "daemonless={daemonless}: the prompt must carry the await-to-completion contract: {prompt}"
         );
     }
 }
@@ -769,51 +767,4 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
             );
         }
     }
-}
-
-#[test]
-fn system_prompt_aligns_dynamic_bash_wait_and_avoids_hallucination_bracket_tags() {
-    let skills = sorted_bundled_skills();
-    let settings = default_settings();
-    let resources = LoadedResources::default();
-    let options = session_options(&settings, &resources, &skills);
-    let prompt = pa_core::prompts::build_system_prompt(&options);
-    assert!(
-        prompt.contains(
-            "tightening the wait window when multiple background jobs or subagents are active"
-        ),
-        "system prompt must describe the dynamic bash wait window without hardcoding band numbers"
-    );
-    let override_settings = pa_core::settings::Settings {
-        bash_await_timeout_ms: Some(5_000),
-        ..Default::default()
-    };
-    let override_manager = pa_core::settings::SettingsManager::in_memory(&override_settings);
-    let override_options = session_options(&override_manager, &resources, &skills);
-    let override_prompt = pa_core::prompts::build_system_prompt(&override_options);
-    assert!(
-        override_prompt
-            .contains("`await bash(cmd)` waits up to 5 seconds for the command to finish."),
-        "system prompt must state the configured bashAwaitTimeoutMs override: {override_prompt}"
-    );
-    assert!(
-        !prompt.contains("waits at most 1 second"),
-        "stale 1-second bash wait wording must be removed"
-    );
-    assert!(
-        !prompt.contains("[bash-done]"),
-        "bracket-tag [bash-done] wording invites model self-continuation"
-    );
-    assert!(
-        !prompt.contains("[cell-done]"),
-        "bracket-tag [cell-done] wording invites model self-continuation"
-    );
-    assert!(
-        !prompt.contains("[<kind>"),
-        "fake-user bracket header template must be removed from core layer"
-    );
-    assert!(
-        prompt.contains("<harness_notice"),
-        "core layer must describe closed <harness_notice> tags"
-    );
 }

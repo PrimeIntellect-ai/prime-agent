@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
@@ -78,167 +78,6 @@ _ASYNCIO_WRAPPER_CALLBACKS = {
     ("asyncio.tasks", "as_completed.<locals>._on_completion"),
     ("asyncio.tasks", "_release_waiter"),
 }
-
-# Bounded awaits: in sessions whose host registers the bash.completed handler,
-# an await still running after the dynamic yield window degrades to returning a
-# BashSnapshot instead of blocking while the command keeps running. The default
-# quiet window is 30 seconds (covering 82%+ of commands in a single turn with no
-# yield turn) and tightens progressively under active concurrent background jobs
-# or subagents down to 1-10 seconds. Explicit config overrides (`bashAwaitTimeoutMs`
-# via PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS) always take precedence.
-_completion_notices_wired = False
-_YIELD_AFTER_SECONDS = 30.0
-_BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
-
-
-def _set_completion_notices_wired(wired: bool) -> None:
-    """Record whether the host wires bash completion notices.
-
-    Called by the kernel bootstrap only when the `bash.completed` host handler
-    is registered. Sessions without the notice keep unbounded awaits: nothing
-    would wake a cell that ended its turn on a degraded command.
-    """
-    global _completion_notices_wired
-    _completion_notices_wired = wired
-
-
-def _other_running_bash_count(exclude: "BashHandle | None" = None) -> int:
-    """Count other running bash/persistent handles."""
-    with _live_lock:
-        running_ids = {
-            id(handle) for handle in _live_handles if handle is not exclude and handle._result is None
-        }
-        for handle in _activity_handles.values():
-            if handle is not exclude and handle._result is None:
-                running_ids.add(id(handle))
-        return len(running_ids)
-
-
-async def _query_host_active_subagent_count() -> int:
-    """Ask the host for its authoritative count of active direct subagents."""
-    from . import host_request as _host_request
-    from . import repl as _repl
-
-    if _repl._loop is None or _repl._host_closed:
-        return 0
-    reply = await _host_request("rlm.active_subagent_count")
-    count = reply.get("count") if isinstance(reply, dict) else None
-    return int(count) if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
-
-
-async def _active_background_concurrency(exclude: "BashHandle | None" = None) -> int:
-    """Count active concurrent work (other running bash/persistent handles + active subagents)."""
-    other_running_bash = _other_running_bash_count(exclude=exclude)
-    subagents = await _query_host_active_subagent_count()
-    return other_running_bash + subagents
-
-
-def _configured_yield_override_seconds() -> float | None:
-    """Return an explicit positive timeout override from PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS."""
-    raw_ms = os.environ.get(_BASH_AWAIT_TIMEOUT_MS_ENV, "").strip()
-    if raw_ms:
-        try:
-            ms = float(raw_ms)
-            if ms > 0:
-                return ms / 1000.0
-        except ValueError:
-            pass
-    return None
-
-
-def _compute_yield_after_seconds(
-    active_concurrency: int,
-    *,
-    base_seconds: float | None = None,
-    override_seconds: float | None = None,
-) -> float:
-    """Scale the bounded `await bash()` window by active concurrency.
-
-    - Explicit override (`bashAwaitTimeoutMs` / env): returned verbatim.
-    - Quiet / low concurrency (`<= 2` active jobs/subagents): `base` (30.0s).
-    - Moderate concurrency (`3..5`): `min(base, 10.0)` seconds.
-    - Elevated concurrency (`6..11`): `min(base, 4.0)` seconds.
-    - Heavy concurrency (`12..15`): `min(base, 2.0)` seconds.
-    - Large burst / swarm (`>= 16`): `min(base, 1.0)` seconds.
-    """
-    if override_seconds is not None and override_seconds > 0:
-        return float(override_seconds)
-    base = float(_YIELD_AFTER_SECONDS if base_seconds is None else base_seconds)
-    conc = max(0, int(active_concurrency))
-    if conc <= 2:
-        return base
-    if conc <= 5:
-        return min(base, 10.0)
-    if conc <= 11:
-        return min(base, 4.0)
-    if conc <= 15:
-        return min(base, 2.0)
-    return min(base, 1.0)
-
-
-async def _effective_yield_after_seconds(exclude: "BashHandle | None" = None) -> float:
-    """Resolve the active bounded-await timeout for this `await bash()` call."""
-    override = _configured_yield_override_seconds()
-    if override is not None:
-        return override
-    return _compute_yield_after_seconds(
-        await _active_background_concurrency(exclude=exclude),
-        base_seconds=_YIELD_AFTER_SECONDS,
-    )
-
-
-# The machine-facing directive every degraded await carries: the command is
-# backgrounded, so this turn's work on it is done. Shared by the stderr note
-# and the snapshot repr so both tell the same story.
-_DEGRADE_DIRECTIVE = (
-    "The command continues running in the background: do not await it again this turn; "
-    "end the turn and wait for the harness completion notice."
-)
-
-
-def _note_degrade(snapshot: "BashSnapshot") -> None:
-    """Write the snapshot's directive to the awaiting cell's stderr.
-
-    One note per degrade of the cell's own await, never budgeted: for an
-    assignment-form await the note is the model's only feedback (no trailing
-    expression means no repr in the tool result), and a quiet repeat reads as
-    progress. The note is
-    what makes the re-await loop visible: every repeat shows the pid, the
-    growing elapsed, and the end-the-turn contract.
-    """
-    sys.stderr.write(f"{snapshot.directive()}\n")
-
-
-async def _bounded_wait(
-    wait: Awaitable[BashResult], bound: float | None
-) -> BashResult | None:
-    """Await a command wait, abandoning it after `bound` seconds.
-
-    Returns None only on the degrade: the wait task keeps running (cancelling
-    an owned wait would kill the command — the degrade must not), and its
-    late result is consumed silently by the done callback.
-    """
-    if bound is None:
-        return await wait
-    wait_task = asyncio.ensure_future(wait)
-    try:
-        done, _pending = await asyncio.wait({wait_task}, timeout=bound)
-    except asyncio.CancelledError:
-        # An interrupt inside the window: the wait must observe the cancel
-        # (an owned await runs its kill dance in _wait_owned) before the
-        # CancelledError propagates.
-        wait_task.cancel()
-        while not wait_task.done():
-            try:
-                await asyncio.shield(wait_task)
-            except asyncio.CancelledError:
-                continue
-        raise
-    if wait_task in done:
-        return wait_task.result()
-    wait_task.add_done_callback(_consume_notice_task)
-    return None
-
 
 _live_handles: set["BashHandle"] = set()
 # Kernel-owned opaque IDs: retained results are bounded, never resolved by PID.
@@ -393,104 +232,9 @@ class BashResult:
 
     @property
     def running(self) -> bool:
-        # The discriminator the prompt teaches: a finished result is never
-        # running (BashSnapshot.running is True). A property, not a field, so
+        # A finished result is never running. A property, not a field, so
         # repr, equality, and positional construction stay unchanged.
         return False
-
-
-@dataclass(frozen=True)
-class BashSnapshot:
-    """A degraded await's live view of its still-running command
-    (`BashHandle.__await__`).
-
-    `r.output` is the plain `str` output so far at the snapshot moment
-    (pickle/dill-safe without retaining a live handle), `r.duration` is the
-    command's elapsed running time then, and `r.result_time` (UTC) is the
-    wall-clock moment the snapshot was taken. Live delegation stays on
-    `r.running`, `r.exit_code`, `r.poll()`, `r.tail()`, `r.kill()`, and
-    `await r` (plus `r.handle.output()` for the live output buffer), so a
-    polling loop (`while r.running: await asyncio.sleep(...)`) observes the
-    command finish instead of spinning forever on frozen snapshot liveness.
-    The delegated public readers keep the handle's notice contract: a read of
-    the finished result from a live cell counts as consumed and withdraws the
-    [bash-done] notice, exactly like the same read on the handle itself.
-    `r.handle` is the live handle: collect the final result on the
-    [bash-done] notification. The repr carries the background directive so a
-    bare-expression await states it in the tool result.
-    """
-
-    output: str
-    duration: float
-    result_time: datetime
-    handle: "BashHandle | None" = None
-    # Snapshot-time liveness: answers `running` only when the snapshot was
-    # built without a handle (unit tests); with one, the handle's live
-    # group liveness is the truth.
-    _running: bool = True
-
-    @property
-    def running(self) -> bool:
-        """Live group liveness of the underlying command through the handle,
-        or the snapshot-time value when no handle is attached."""
-        if self.handle is not None:
-            return self.handle.running
-        return self._running
-
-    @property
-    def exit_code(self) -> int | None:
-        """The finished command's exit code, or None while it still runs
-        (and for snapshots built without a handle): the handle's poll()
-        decides, so this flips from None the moment the result settles."""
-        result = self.poll()
-        return result.exit_code if result is not None else None
-
-    def poll(self) -> "BashResult | None":
-        """The handle's poll(): the final `BashResult` once the command
-        finished, None while it runs (and without a handle)."""
-        if self.handle is None:
-            return None
-        return self.handle.poll()
-
-    def tail(self, n: int = 50) -> str:
-        """The handle's tail(): the last `n` lines of the live output (of
-        the frozen text when no handle is attached)."""
-        if self.handle is None:
-            return "\n".join(self.output.splitlines()[-n:])
-        return self.handle.tail(n)
-
-    def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
-        """The handle's kill(): signal the process group; a no-op without a
-        handle or once the group is already reaped."""
-        if self.handle is not None:
-            self.handle.kill(sig, grace=grace)
-
-    def __await__(self) -> Generator[Any, None, "BashResult | BashSnapshot"]:
-        """Awaiting the snapshot awaits its handle: a later await of a
-        degraded handle only waits — bounded by the yield window while the
-        command still runs, the final `BashResult` once it finished — never
-        the kill-on-cancel of a first await."""
-        if self.handle is None:
-            raise RuntimeError("cannot await a BashSnapshot without a live handle")
-        return self.handle.__await__()
-
-    def directive(self) -> str:
-        """The model-facing note for this snapshot: elapsed, result time,
-        and the end-the-turn directive, in the stderr note's exact wording."""
-        pid = self.handle._pid if self.handle is not None else "unknown"
-        return (
-            f"bash: still running after {self.duration:g}s "
-            f"(pid {pid}, snapshot at "
-            f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}). {_DEGRADE_DIRECTIVE}"
-        )
-
-    def __repr__(self) -> str:
-        pid = self.handle._pid if self.handle is not None else None
-        return (
-            f"<BashSnapshot running pid={pid} "
-            f"after {self.duration:g}s at "
-            f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}: {_DEGRADE_DIRECTIVE}>"
-        )
 
 
 class _BoundedBuffer:
@@ -1371,11 +1115,10 @@ class BashHandle:
         if self._awaiters == 0:
             self._awaiters_free_event().set()
 
-    def __await__(self) -> Generator[Any, None, BashResult | BashSnapshot]:
+    def __await__(self) -> Generator[Any, None, BashResult]:
         # A handle awaited before any other API use is a one-shot command tied
         # to the await (kill-on-cancel); touching the handle API first marks it
-        # as a deliberate background handle whose awaits only wait. Both paths
-        # wait at most the yield window, then degrade to this live handle.
+        # as a deliberate background handle whose awaits only wait.
         try:
             current_task = asyncio.current_task()
         except RuntimeError:
@@ -1384,39 +1127,19 @@ class BashHandle:
         owned = not self._released
         self._released = True
         completed = False
-        degraded = False
         cancelled = False
         self._begin_await()
         try:
-            if _completion_notices_wired and self._result is None:
-                try:
-                    bound: float | None = yield from _effective_yield_after_seconds(
-                        exclude=self
-                    ).__await__()
-                except asyncio.CancelledError:
-                    cancelled = True
-                    if owned:
-                        yield from self._terminate_owned_on_cancel().__await__()
-                    raise
-            else:
-                bound = None
             wait = self._wait_owned() if owned else self._wait()
             try:
-                result = yield from _bounded_wait(wait, bound).__await__()
+                result = yield from wait.__await__()
             except asyncio.CancelledError:
                 cancelled = True
                 raise
-            if result is None:
-                degraded = True
-            else:
-                completed = True
+            completed = True
         finally:
-            # A degraded await — or one aborted by a non-cancellation error that
-            # left the process running — never completed or killed the command,
-            # so [bash-done] must still fire.
             if (
-                not degraded
-                and (completed or (owned and cancelled))
+                (completed or (owned and cancelled))
                 and (
                     creating_cell_waited
                     or _creating_cell_waits_for(self._creating_cell_task, current_task)
@@ -1426,27 +1149,8 @@ class BashHandle:
             if completed:
                 self._note_result_consumed()
             self._end_await()
-        if degraded:
-            snapshot = self._degrade_snapshot()
-            # Only the calling cell's own await gets the note, while that cell
-            # runs (beside a newer cell too): a background task's note would
-            # land in a later, unrelated cell's output.
-            context = _current_cell_completion_context()
-            if context is not None and _creating_cell_waits_for(context[1], current_task):
-                _note_degrade(snapshot)
-            return snapshot
-        return cast("BashResult", result)
+        return result
 
-    def _degrade_snapshot(self) -> BashSnapshot:
-        """Read the internal buffer directly: the public readers count as a
-        result read, which would withdraw the [bash-done] notice the degrade
-        must keep alive."""
-        return BashSnapshot(
-            output=self._buffer.text(),
-            duration=time.monotonic() - self._started,
-            result_time=datetime.now(timezone.utc),
-            handle=self,
-        )
 
     def __reduce__(self) -> NoReturn:
         # Reviving a handle would resurrect a stale pid and raw fd numbers: dill
@@ -1686,16 +1390,9 @@ def bash(
 ) -> BashHandle:
     """Start a shell command immediately; await the handle for the result.
 
-    `await bash(cmd)` is a one-shot: cancelling the await (e.g. an interrupt)
-    kills the command's process group. In sessions whose host wires completion
-    notices (the kernel bootstrap turns the bound on), an await waits up to
-    30 seconds when concurrency is low (tightening dynamically to 1-10 seconds
-    under concurrent background jobs or subagents, or obeying an explicit
-    timeout override). If still running when the window expires, it DEGRADES to
-    a BashSnapshot (r.running True, r.output the output so far, r.handle the
-    live handle) while the command keeps running, and its completion notice
-    arrives when it finishes. In sessions without completion notices every await stays
-    unbounded. `h = bash(cmd)` used as a background handle (any
+    `await bash(cmd)` is a one-shot that waits for the command to finish and
+    returns `BashResult`; cancelling the await (e.g. an interrupt) kills the
+    command's process group. `h = bash(cmd)` used as a background handle (any
     .pid/.running/.output()/.tail()/.poll()/.kill() access before the first
     await) survives cancellation; awaiting it only waits. Leak
     containment is per-platform: process groups plus the orphan journal on
@@ -1711,8 +1408,8 @@ def bash(
     shell survives kernel, worker, and daemon restarts and its session's
     delete or archive (a deleted session's shells keep running as orphans);
     only its own exit or an explicit kill() ends it. Its output and exit
-    status live in files under the agent dir, and awaits never own it: a
-    bounded await degrades as for any handle and the shell runs on. After a
+    status live in files under the agent dir, and awaits never own it:
+    cancelling an await leaves the shell running. After a
     restart, get the handles back with `from rlm import persistent_shells;
     persistent_shells()`; a shell that finished while no
     kernel ran is listed once, finished. Completion of a re-attached shell is
@@ -1720,26 +1417,12 @@ def bash(
     exit_code is -1 when it was killed before recording a status.
     """
     if unknown:
-        # Invented wait parameters (`timeout=`) are the recurring failure the
-        # eval traces show: the model reaches for a common API shape, loses the
-        # cell to a bare TypeError, and flails. Decline with the real
-        # signature and the route this session can deliver: the parked-turn
-        # notice exists only where the host wires it, and a notice-less await
-        # waits for the command to finish.
-        route = (
-            "launch the command (bash() returns immediately and "
-            "auto-backgrounds it) and end the turn; a [bash-done] "
-            "notification resumes you. An await always yields after 1 second."
-            if _completion_notices_wired
-            else "launch the command (bash() returns immediately) and read "
-            "the handle in a later cell; this session has no [bash-done] "
-            "notice, so an await waits until the command finishes."
-        )
         raise TypeError(
             "bash() takes command, persistent — not "
             + ", ".join(f"{name!r}" for name in sorted(unknown))
-            + ". There is no wait or timeout parameter: "
-            + route
+            + ". There is no wait or timeout parameter: await bash(cmd) waits "
+            "until the command finishes (and returns BashResult), or omit await "
+            "to launch it in the background."
         )
     if not isinstance(command, str) or not command:
         raise TypeError("command must be a non-empty str")
