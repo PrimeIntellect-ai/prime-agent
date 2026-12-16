@@ -1,1 +1,1 @@
-- Pinned the Linux GNU build container in `continuous.yml` and `release.yml` to the multi-arch `public.ecr.aws/ubuntu/ubuntu` 22.04 OCI index digest to avoid Docker Hub anonymous pull rate limits.
+- Switched the `continuous.yml` Linux GNU build container from Docker Hub to `mirror.gcr.io/library/ubuntu` with the same pinned multi-arch 22.04 digest used by `release.yml`, avoiding anonymous Docker Hub pull rate limits.

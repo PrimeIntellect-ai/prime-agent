@@ -256,9 +256,13 @@ jobs:
     # stays a native build on the arm runner. The livecheck below runs inside
     # the container, so every release binary is proven to start on 22.04.
     container:
-      # Pinned by multi-arch OCI index digest on AWS Public ECR (ubuntu:22.04,
-      # linux/amd64 + linux/arm64) to avoid anonymous Docker Hub pull rate limits.
-      image: public.ecr.aws/ubuntu/ubuntu@sha256:e2211318ea1383a5aadcdb28081ecbfef3dbbd5b07ae1eac71c92f5f6e63bddf
+      # Pinned by digest (review finding: the mutable tag could drift the
+      # release baseline under promote). Pin the multi-arch index so both
+      # matrix arches resolve from one reviewed image; update the digest
+      # only through reviewed changes.
+      # Google's Docker Hub mirror avoids anonymous Docker Hub pull limits;
+      # the identical index digest preserves both reviewed architecture images.
+      image: mirror.gcr.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02
     # Container jobs run `run:` steps with the image's /bin/sh (dash on
     # ubuntu:22.04), which rejects `set -o pipefail`; pin the steps to bash.
     defaults:
