@@ -59,8 +59,8 @@ await apply_patch(patch)          # or await apply_patch.run(patch)
   place, so inspect repository state after it.
 - Add targets must not exist; Update / Delete targets must exist and be
   regular files. Paths may be relative, absolute, or `~`-prefixed, must
-  not contain `..`, and may not traverse symlinks below the working
-  directory (OS-level symlinked prefixes above it, such as macOS
+  not contain `..`, and may not traverse symlinks that resolve into or
+  below the working directory (symlinked prefixes above it, such as macOS
   `/tmp -> /private/tmp`, are fine); missing parent
   directories for `*** Add File:` and `*** Move to:` are created
   automatically on commit (existing destinations are never overwritten).

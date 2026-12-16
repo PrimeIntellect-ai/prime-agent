@@ -530,6 +530,7 @@ def _apply_chunks(file: _FileLines, plan: list[tuple[_Chunk, int, int, bool]]) -
         context_indices = chunk.context_old_indices()
         context_seen = 0
         emitted: list[list[str]] = []
+        sentinel_at: int | None = None
         for line in chunk.replacement:
             old_pos = (
                 context_indices[context_seen] if line.op == " " else None
@@ -539,10 +540,16 @@ def _apply_chunks(file: _FileLines, plan: list[tuple[_Chunk, int, int, bool]]) -
             if line.op == " " and old_pos is not None and old_pos < old_len:
                 emitted.append([file.texts[position + old_pos], file.endings[position + old_pos]])
             else:
+                if dropped and line.op == " " and old_pos == old_len:
+                    # The trimmed trailing empty context line is the
+                    # final-newline sentinel; remember where it lands so only
+                    # that entry (never an explicitly added blank line) can
+                    # be dropped when nothing follows it.
+                    sentinel_at = len(emitted)
                 # Added lines (and a context line past the matched old lines,
                 # the dropped trailing-newline sentinel) use the preferred one.
                 emitted.append([line.text, file.preferred_ending])
-        if dropped and emitted and emitted[-1][0] == "":
+        if sentinel_at is not None and sentinel_at == len(emitted) - 1:
             emitted.pop()
         out.extend(emitted)
         cursor = position + old_len
@@ -577,18 +584,26 @@ def _check_parent_symlinks(parent: Path, display: str) -> None:
     targets legitimately cross OS-level symlinks such as macOS
     ``/tmp -> /private/tmp`` or ``/var -> /private/var``, and a destination
     must behave the same whether it is spelled relatively or absolutely.
+    The whole lexical path is walked so an absolute spelling that enters
+    the workspace through a trusted alias still has its below-workspace
+    components checked. A symlink that resolves into or below the
+    workspace is a traversal to refuse; one that resolves to the working
+    directory itself merely names it.
     """
     absolute = Path(os.path.abspath(str(parent)))
     anchor = Path(os.path.realpath(os.getcwd()))
-    if not absolute.is_relative_to(anchor):
-        return
-    prefix = anchor
-    for part in absolute.parts[len(anchor.parts) :]:
+    entered = False
+    prefix = Path(absolute.parts[0])
+    for part in absolute.parts[1:]:
         prefix = prefix / part
-        if os.path.lexists(prefix) and prefix.is_symlink():
+        resolved = Path(os.path.realpath(prefix))
+        inside = resolved.is_relative_to(anchor)
+        if prefix.is_symlink() and (entered or (inside and resolved != anchor)):
             raise ValueError(
                 f"{display}: parent {prefix} is a symlink; refusing to patch through symlinks"
             )
+        if inside:
+            entered = True
 
 
 def _check_existing_target(target: Path, display: str) -> int:
@@ -677,7 +692,10 @@ def _collect_plan(sections: list[_Update | _Add | _Delete]) -> None:
     plan: dict[str, tuple[str, str]] = {}
 
     def claim(path: str, role: str) -> None:
-        key = os.path.normcase(os.path.abspath(_target(path)))
+        # realpath canonicalizes symlinked prefixes (an aliased absolute
+        # spelling and the real one are the same file), so two sections
+        # cannot claim one file through two spellings.
+        key = os.path.normcase(os.path.realpath(_target(path)))
         for other_key, (other_path, other_role) in plan.items():
             if _is_ancestor_path(other_key, key) or _is_ancestor_path(key, other_key):
                 raise ValueError(

@@ -249,6 +249,34 @@ class GrammarTest(ApplyPatchTestCase):
         )
         self.assertEqual(Path("t.txt").read_text(encoding="utf-8"), "alpha\n\nbeta\n")
 
+    def test_trailing_empty_context_with_added_blank_line_keeps_the_addition(self) -> None:
+        # The dropped trailing-empty context sentinel must not swallow an
+        # explicitly added blank line after it.
+        self.write("t.txt", "alpha\n")
+        self.apply(
+            "*** Begin Patch\n"
+            "*** Update File: t.txt\n"
+            "@@\n"
+            " alpha\n"
+            "\n"
+            "+beta\n"
+            "+\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path("t.txt").read_text(encoding="utf-8"), "alpha\n\nbeta\n\n")
+
+    def test_trailing_empty_context_alone_leaves_the_file_unchanged(self) -> None:
+        self.write("t.txt", "alpha\n")
+        self.apply(
+            "*** Begin Patch\n"
+            "*** Update File: t.txt\n"
+            "@@\n"
+            " alpha\n"
+            "\n"
+            "*** End Patch"
+        )
+        self.assertEqual(Path("t.txt").read_text(encoding="utf-8"), "alpha\n")
+
     def test_unicode_content(self) -> None:
         self.write("u.txt", "line1\nnaïve café\n")
         self.apply(
@@ -750,6 +778,66 @@ class SymlinkPolicyTest(ApplyPatchTestCase):
         self.assertIn("symlink", str(error))
         self.assertEqual(Path("src.txt").read_text(encoding="utf-8"), "a\n")
         self.assertFalse((real_dir / "dst.txt").exists())
+
+    def test_absolute_alias_into_cwd_still_refuses_symlinked_parents_below_cwd(self) -> None:
+        # Entering the workspace through a trusted alias above the cwd must
+        # not skip the symlink checks for components below the cwd: the
+        # absolute alias spelling must behave like the relative one.
+        outer = Path("outer")
+        work = outer / "real" / "work"
+        work.mkdir(parents=True)
+        real_dir = Path(os.path.abspath(str(work / "real_dir")))
+        real_dir.mkdir()
+        os.symlink("real_dir", work / "link_dir")
+        os.symlink("real", outer / "alias")
+        alias_work = os.path.abspath(str(outer / "alias" / "work"))
+        os.chdir(work)
+        self.addCleanup(os.chdir, self._tmpdir.name)
+        (real_dir / "f.txt").write_text("content\n", encoding="utf-8")
+
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            f"*** Update File: {alias_work}/link_dir/f.txt\n"
+            "@@\n-content\n+new\n"
+            "*** End Patch"
+        )
+        self.assertIn("symlink", str(error))
+        self.assertEqual((real_dir / "f.txt").read_text(encoding="utf-8"), "content\n")
+
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            f"*** Add File: {alias_work}/link_dir/new.txt\n"
+            "+x\n"
+            "*** End Patch"
+        )
+        self.assertIn("symlink", str(error))
+        self.assertFalse((real_dir / "new.txt").exists())
+
+    def test_duplicate_sections_through_symlinked_prefix_above_cwd_refused(self) -> None:
+        # The real and aliased spellings of one file outside the cwd must
+        # collide as duplicate sections, not let an update be undone by a
+        # delete through the alias.
+        outer = Path("outer")
+        work = outer / "real" / "work"
+        work.mkdir(parents=True)
+        os.symlink("real", outer / "alias")
+        data = Path(os.path.abspath(str(outer / "real" / "data")))
+        data.mkdir()
+        (data / "f.txt").write_text("a\n", encoding="utf-8")
+        real_file = os.path.abspath(str(data / "f.txt"))
+        alias_file = os.path.abspath(str(outer / "alias" / "data" / "f.txt"))
+        os.chdir(work)
+        self.addCleanup(os.chdir, self._tmpdir.name)
+
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            f"*** Update File: {real_file}\n"
+            "@@\n-a\n+x\n"
+            f"*** Delete File: {alias_file}\n"
+            "*** End Patch"
+        )
+        self.assertIn("twice", str(error))
+        self.assertEqual((data / "f.txt").read_text(encoding="utf-8"), "a\n")
 
     def test_absolute_target_across_symlink_above_cwd_allowed(self) -> None:
         # Mimics macOS /tmp -> /private/tmp: a symlink above the working
