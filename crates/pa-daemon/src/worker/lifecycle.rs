@@ -137,14 +137,21 @@ impl Worker {
         // The children close before the exit (an unreachable child must not
         // block the worker's own exit); their resume entries and scheduled
         // jobs survive.
-        if let Err(error) = self
+        let children_closed = match self
             .close_rlm_children(crate::rlm_children::ChildCloseReason::Shutdown)
             .await
         {
-            eprintln!("pa-daemon: RLM child close at shutdown failed: {error:#}");
-        }
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("pa-daemon: RLM child close at shutdown failed: {error:#}");
+                false
+            }
+        };
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
+        }
+        if children_closed {
+            self.remove_minted_board();
         }
         self.engine.end_telemetry().await;
         self.release_session_lease();
@@ -229,6 +236,17 @@ impl Worker {
         // replacement fails with the old runtime already retired.
         self.close_rlm_children(crate::rlm_children::ChildCloseReason::Replaced)
             .await
+    }
+
+    /// Remove the `--no-session` tree board directory this session minted at
+    /// create, when the session closes (kill or shutdown) after its RLM
+    /// children closed. Descendants only inherit the path, so no live session
+    /// of the tree still uses it; a failed child close keeps the directory.
+    pub(crate) fn remove_minted_board(&self) {
+        let minted = self.core.lock().unwrap().minted_board_path.take();
+        if let Some(board_path) = minted {
+            pa_core::session_engine::swarm_board::remove_ephemeral_board_dir(&board_path);
+        }
     }
 
     /// Close this session's supervisor-backed RLM children: every runtime
