@@ -121,7 +121,6 @@ impl Worker {
             leaf_id: store.and_then(|s| s.leaf_id().map(str::to_string)),
             auto_compaction_enabled: core.auto_compaction_enabled,
             message_count: store.map_or(0, crate::session_store::SessionFile::message_count) as u32,
-            queued_input_suspended: effective_queued_input_suspended(core).then_some(true),
             session_actions: session_snapshot(core),
             compaction_count: store.map_or(0, |store| store.compaction_count() as u32),
             goal: inputs.goal,
@@ -434,6 +433,7 @@ pub(crate) struct SummaryInputs {
     pub(crate) bash_running: bool,
     pub(crate) quota_parked: bool,
     pub(crate) subagents_running: bool,
+    pub(crate) background_wake_work: bool,
     pub(crate) progress_note: Option<String>,
     /// The last turn error and its epoch-ms recording time (operator
     /// directive 2026-12-06), when a turn settled with an error no later
@@ -482,6 +482,7 @@ impl SummaryInputs {
             bash_running: user_bash.is_running(),
             quota_parked: engine.is_quota_parked(),
             subagents_running: engine.has_running_subagents(),
+            background_wake_work: engine.has_background_wake_work(),
             progress_note: engine.progress_note(),
             last_turn_error: engine.last_turn_error(),
             context_window,
@@ -583,8 +584,16 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         lifecycle: active_lifecycle(&core.runtime_kind, scalars.message_count == 0, streaming)
             .to_string(),
         // Running children keep the session working after its own turn
-        // ended: every status surface classifies this activity.
-        activity: if streaming || compacting || inputs.subagents_running {
+        // ended, and so does live wake-producing background work (a
+        // non-persistent background bash job or a detached cell) and a
+        // direct user bash run: every status surface classifies this
+        // activity.
+        activity: if streaming
+            || compacting
+            || inputs.subagents_running
+            || inputs.background_wake_work
+            || inputs.bash_running
+        {
             "working"
         } else {
             "idle"
@@ -608,9 +617,9 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         is_bash_running: Some(inputs.bash_running),
         is_running_tools: streaming && !core.running_tool_calls.is_empty(),
         has_running_subagents: inputs.subagents_running,
+        has_background_wake_work: inputs.background_wake_work,
         attached_clients: core.attached_client_ids.len() as u32,
         message_count: store.map_or(0, crate::session_store::SessionFile::message_count) as u32,
-        queued_input_suspended: effective_queued_input_suspended(core).then_some(true),
         session_actions: session_snapshot(core),
         streaming_message: None,
         created: store.map(|s| s.header.timestamp.clone()),

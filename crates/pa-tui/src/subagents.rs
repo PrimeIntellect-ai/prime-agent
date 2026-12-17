@@ -400,6 +400,41 @@ mod tests {
     }
 
     #[test]
+    fn background_wake_work_counts_a_descendant_as_running() {
+        // A child whose LLM turn ended while a background bash job or a
+        // detached cell still runs reports wake work, not streaming.
+        let mut working = child_summary("c1", "p1", "subagent");
+        working["activity"] = json!("working");
+        working["isStreaming"] = json!(false);
+        working["hasBackgroundWakeWork"] = json!(true);
+        let roster = vec![
+            entry("parent", &parent_summary("p1"), "idle"),
+            json!({ "agentId": "c1", "summary": working }),
+        ];
+        let counts = count_descendants(
+            &roster,
+            &SessionIdentity::new(
+                Some("p1-live".to_string()),
+                Some("p1".to_string()),
+                Some("/sessions/p1.jsonl".to_string()),
+            ),
+        );
+        assert_eq!(counts.total, 1);
+        assert_eq!(counts.running, 1);
+        assert_eq!(counts.idle, 0);
+
+        // Even a lagging activity field must not drop the child to idle
+        // while the wake work is still in flight.
+        let mut lagging = child_summary("c2", "p1", "subagent");
+        lagging["activity"] = json!("idle");
+        lagging["hasBackgroundWakeWork"] = json!(true);
+        assert_eq!(
+            entry_status(&json!({ "agentId": "c2", "summary": lagging })),
+            AgentRosterStatus::Running
+        );
+    }
+
+    #[test]
     fn decision_children_never_count() {
         let mut decision = child_summary("dc", "p1", "subagent");
         decision["decisionChild"] = json!(true);

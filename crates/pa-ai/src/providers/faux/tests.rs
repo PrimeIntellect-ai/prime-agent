@@ -163,8 +163,11 @@ async fn simulates_prompt_caching_per_session_id() {
     )
     .await
     .unwrap();
+    let first_prompt = estimate_tokens(&serialize_context(&context));
     assert_eq!(first.usage.cache_read, 0);
-    assert!(first.usage.cache_write > 0);
+    assert_eq!(first.usage.cache_write, first_prompt);
+    assert_eq!(first.usage.input, 0);
+    assert_eq!(first.usage.total_tokens, first_prompt + first.usage.output);
 
     context.messages.push(Message::Assistant(first));
     context.messages.push(user_text("follow up"));
@@ -180,8 +183,46 @@ async fn simulates_prompt_caching_per_session_id() {
     )
     .await
     .unwrap();
+    let second_prompt = estimate_tokens(&serialize_context(&context));
     assert!(second.usage.cache_read > 0);
-    assert!(second.usage.input + second.usage.cache_read > second.usage.input);
+    assert!(second.usage.cache_write > 0);
+    assert_eq!(
+        second.usage.input + second.usage.cache_read + second.usage.cache_write,
+        second_prompt
+    );
+    assert_eq!(
+        second.usage.total_tokens,
+        second_prompt + second.usage.output
+    );
+    registration.unregister();
+}
+
+#[tokio::test]
+async fn bills_the_whole_prompt_as_input_without_prompt_caching() {
+    let registration = register();
+    registration.set_responses(vec![text_msg("first"), text_msg("second")]);
+    let context = Context {
+        system_prompt: Some("Be concise.".into()),
+        messages: vec![user_text("hello")],
+        tools: None,
+    };
+    let prompt = estimate_tokens(&serialize_context(&context));
+
+    for options in [
+        StreamOptions {
+            session_id: Some("session-1".into()),
+            cache_retention: Some(crate::types::CacheRetention::None),
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    ] {
+        let response = complete(&registration.get_model(), &context, Some(options))
+            .await
+            .unwrap();
+        assert_eq!(response.usage.input, prompt);
+        assert_eq!(response.usage.cache_read, 0);
+        assert_eq!(response.usage.cache_write, 0);
+    }
     registration.unregister();
 }
 

@@ -227,7 +227,7 @@ impl AgentView {
                 // TS `BashExecutionComponent` mounts with `Spacer(1)` unless it follows an
                 // agent-message component (`suppressLeadingSpace`).
                 let mut rows: Vec<Line> = Vec::new();
-                if !self.bash_suppresses_leading_space(index, card) {
+                if !self.bash_suppresses_leading_space(index) {
                     rows.push(Vec::new());
                 }
                 // TS `keyText("tui.select.cancel")`: every key of the

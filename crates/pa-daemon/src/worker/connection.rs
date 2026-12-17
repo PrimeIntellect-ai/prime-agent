@@ -246,15 +246,9 @@ impl Worker {
         // identity capture and `restrictDaemonSocketPath`): the exit
         // cleanups compare against THIS value, never a fresh read, so a
         // successor's file at the same path survives this worker's exit.
+        // `bind_transport` already restricted the socket to 0600.
         *self.bound_socket_identity.lock().unwrap() =
             crate::socket::socket_identity(&self.config.socket_path);
-        if let Err(error) = crate::socket::restrict_socket_path(&self.config.socket_path) {
-            drop(listener);
-            let identity = self.bound_socket_identity.lock().unwrap().clone();
-            crate::socket::cleanup_socket_path_after_close(&self.config.socket_path, identity);
-            self.listener_closed.notify_one();
-            return Err(error);
-        }
         match WorkerRecoveryJournal::open(&self.config.recovery_journal_path) {
             Ok(journal) => *self.recovery.lock().unwrap() = Some(journal),
             Err(error) => {

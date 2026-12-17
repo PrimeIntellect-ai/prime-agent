@@ -72,7 +72,19 @@ pub fn classify_summary_value(summary: &Value, queued_child: bool) -> AgentRoste
         .get("isSessionActive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    classify_session_roster_status(resident, activity, session_active, queued_child)
+    // Background work that will wake the session (a non-persistent
+    // background bash job or a detached cell) keeps it running even when
+    // the activity field lags the transition.
+    let background_wake_work = summary
+        .get("hasBackgroundWakeWork")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    classify_session_roster_status(
+        resident,
+        activity,
+        session_active || background_wake_work,
+        queued_child,
+    )
 }
 
 /// The roster agent id (TS `rosterAgentIdForSummary`): child ids are unique only per parent, so the
@@ -219,6 +231,9 @@ fn live_running_activity(summary: &Value) -> Option<&'static str> {
     }
     if active("isBashRunning") {
         return Some("running bash");
+    }
+    if active("hasBackgroundWakeWork") {
+        return Some("background work");
     }
     if active("hasRunningSubagents") {
         return Some("subagents running");
@@ -502,6 +517,77 @@ mod tests {
                 &options
             ),
             "recovering"
+        );
+    }
+
+    #[test]
+    fn background_wake_work_keeps_a_child_running_until_it_settles() {
+        let options = SessionActivityOptions {
+            heartbeat_label: "heartbeat".to_string(),
+            idle_label: String::new(),
+        };
+        let mut summary = activity_summary(json!({
+            "runtimeKind": "subagent",
+            "rlmChildId": "c1",
+            "hasBackgroundWakeWork": true,
+        }));
+
+        // The child's LLM turn ended while a non-persistent background
+        // bash job or a detached cell still runs: the ledger task is
+        // still open, so the child stays Running (never Idle/Completed)
+        // and the activity detail names the in-flight background work.
+        let running = ChildOutcomeSummary {
+            task_state: "running".to_string(),
+            replied_since_task: false,
+            answer_preview: None,
+            error: None,
+        };
+        running.stamp_onto_summary(summary.as_object_mut().unwrap());
+        assert_eq!(
+            session_activity_detail(&summary, &options),
+            "background work"
+        );
+        assert_eq!(
+            classify_child_roster_state(&summary),
+            Some(ChildRosterState {
+                outcome: ChildRosterOutcome::Running,
+                replied_since_task: Some(false),
+            })
+        );
+
+        // The background work finished and its wake turn settled: the
+        // same ledger row now completes cleanly.
+        let done = ChildOutcomeSummary {
+            task_state: "completed".to_string(),
+            replied_since_task: true,
+            answer_preview: Some("polled the handle".to_string()),
+            error: None,
+        };
+        done.stamp_onto_summary(summary.as_object_mut().unwrap());
+        summary
+            .as_object_mut()
+            .unwrap()
+            .remove("hasBackgroundWakeWork");
+        assert_eq!(
+            classify_child_roster_state(&summary),
+            Some(ChildRosterState {
+                outcome: ChildRosterOutcome::Completed {
+                    answer_preview: Some("polled the handle".to_string()),
+                },
+                replied_since_task: Some(true),
+            })
+        );
+    }
+
+    #[test]
+    fn background_wake_work_alone_marks_a_summary_running() {
+        let summary = activity_summary(json!({
+            "activeSessionId": "a1",
+            "hasBackgroundWakeWork": true,
+        }));
+        assert_eq!(
+            classify_summary_value(&summary, false),
+            AgentRosterStatus::Running
         );
     }
 

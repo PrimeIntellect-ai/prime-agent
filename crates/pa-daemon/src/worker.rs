@@ -335,6 +335,7 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
             subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
@@ -877,6 +878,10 @@ impl Worker {
                 roster_delta_sequence: std::sync::Arc::clone(&roster_delta_sequence),
             });
         crate::roster_activity::spawn_roster_activity_watch(&events, roster_pushes.clone());
+        if let Some(concrete) = agent_engine.as_ref() {
+            let queue = roster_pushes.clone();
+            concrete.set_roster_push_hook(std::sync::Arc::new(move || queue.push()));
+        }
         if let Some(children) = agent_engine
             .as_ref()
             .and_then(|engine| engine.children.as_ref())

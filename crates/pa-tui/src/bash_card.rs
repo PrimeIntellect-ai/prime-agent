@@ -36,9 +36,6 @@ pub struct BashExecutionCard {
     /// file when the daemon reported one).
     pub truncated: bool,
     pub full_output_path: Option<String>,
-    /// The mounted row skips its leading spacer against an agent-message
-    /// row (TS `suppressLeadingSpace`).
-    pub suppress_leading_space: bool,
 }
 
 impl BashExecutionCard {
@@ -56,7 +53,6 @@ impl BashExecutionCard {
             error_message: None,
             truncated: false,
             full_output_path: None,
-            suppress_leading_space: false,
         }
     }
 

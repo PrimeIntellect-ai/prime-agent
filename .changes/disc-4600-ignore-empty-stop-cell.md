@@ -1,0 +1,1 @@
+- Treated empty or whitespace-only `stop_cell` parameters in `python_repl` identically to omitted/`null` while preserving clear errors for unknown non-empty cell IDs and non-string values.
