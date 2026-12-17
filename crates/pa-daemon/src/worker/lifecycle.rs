@@ -1137,7 +1137,8 @@ mod tests {
                 && event["message"]["isError"] == json!(true)
         }) {
             panic!(
-                "the cell failed — this test needs the kernel environment                  (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
+                "the cell failed — this test needs the kernel environment \
+                 (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
             );
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

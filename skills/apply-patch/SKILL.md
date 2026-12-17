@@ -1,12 +1,12 @@
 ---
 name: apply-patch
-description: Apply a whole Codex / DeepSeek V4A patch (*** Begin Patch ... *** End Patch) with multi-file Add / Update / Move / Delete support in one atomic step. Use for multi-hunk or multi-file edits with whole-patch preflight validation before anything is written; use edit for quick single-occurrence replacements.
+description: Apply a whole Codex / DeepSeek V4A patch (*** Begin Patch ... *** End Patch) with multi-file Add / Update / Move / Delete support. Use for multi-hunk or multi-file edits with whole-patch preflight validation before anything is written; use edit for quick single-occurrence replacements.
 ---
 
 # Apply Patch
 
 Apply a complete V4A patch (`*** Begin Patch` ... `*** End Patch`, the
-Codex / DeepSeek grammar) in one atomic step:
+Codex / DeepSeek grammar) after validating the whole patch:
 
 ```python
 await apply_patch(patch)          # or await apply_patch.run(patch)
@@ -51,9 +51,11 @@ await apply_patch(patch)          # or await apply_patch.run(patch)
 ## Safety
 
 - The entire patch goes through whole-patch preflight validation before
-  anything is written. Every hunk must match its file exactly, at exactly
-  one place (a single unambiguous trailing-whitespace / line-ending
-  fallback is allowed; ambiguous hunks are rejected). On a preflight error
+  anything is written. Every hunk must match its file at exactly one
+  place. Matching tries four tiers in order: exact, ignoring trailing
+  whitespace, ignoring leading/trailing whitespace, then after Unicode
+  punctuation/space normalization; the first tier with any match decides,
+  and several matches there are rejected as ambiguous. On a preflight error
   nothing is written and the diagnostic names the file, hunk index, and
   failing context lines; a commit-time failure can leave earlier writes in
   place, so inspect repository state after it.
@@ -67,8 +69,8 @@ await apply_patch(patch)          # or await apply_patch.run(patch)
   A path may be touched by only one section per patch.
 - Each file's line endings are preserved exactly (CRLF, LF, or mixed);
   context lines keep their original endings, added lines use the file's
-  first ending. Every write is atomic (temp file in the same directory
-  + `os.replace`).
+  first ending. Each file write is atomic (temp file in the same directory
+  + `os.replace`); the patch as a whole is not.
 
 Returns a compact summary: `Applied patch: N file(s) touched, +A/-D
 lines` with one line per added / updated / moved / deleted file.

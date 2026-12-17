@@ -1,4 +1,4 @@
-"""Atomic multi-file application of V4A patches (Codex / DeepSeek grammar)."""
+"""Multi-file V4A patch application (Codex / DeepSeek grammar) with preflight."""
 
 from __future__ import annotations
 
@@ -505,7 +505,10 @@ def _match_chunk(
         # silently selecting, or ambiguity-failing on, a later duplicate
         # block.
         cursor = hint_position
-    located = _locate(file, old, cursor, chunk.eof_anchor)
+    try:
+        located = _locate(file, old, cursor, chunk.eof_anchor)
+    except ValueError as error:
+        raise ValueError(f"{display} hunk {chunk_index}: {error}") from None
     if located is None:
         raise ValueError(
             f"{display} hunk {chunk_index}: context lines not found in the file. "
@@ -690,12 +693,20 @@ def _collect_plan(sections: list[_Update | _Add | _Delete]) -> None:
     """Refuse patches that touch any path through two sections, or that
     plan two destinations where one is a parent directory of the other."""
     plan: dict[str, tuple[str, str]] = {}
+    existing: dict[tuple[int, int], tuple[str, str]] = {}
+
+    def twice(path: str, role: str, other_role: str) -> ValueError:
+        return ValueError(
+            f'patch touches "{path}" twice ({other_role} and {role}); '
+            "use one section per file"
+        )
 
     def claim(path: str, role: str) -> None:
         # realpath canonicalizes symlinked prefixes (an aliased absolute
         # spelling and the real one are the same file), so two sections
         # cannot claim one file through two spellings.
-        key = os.path.normcase(os.path.realpath(_target(path)))
+        target = _target(path)
+        key = os.path.normcase(os.path.realpath(target))
         for other_key, (other_path, other_role) in plan.items():
             if _is_ancestor_path(other_key, key) or _is_ancestor_path(key, other_key):
                 raise ValueError(
@@ -704,11 +715,21 @@ def _collect_plan(sections: list[_Update | _Add | _Delete]) -> None:
                     "other, so both cannot be files"
                 )
         if key in plan:
-            raise ValueError(
-                f'patch touches "{path}" twice ({plan[key][1]} and {role}); '
-                "use one section per file"
-            )
+            raise twice(path, role, plan[key][1])
         plan[key] = (path, role)
+        # Spellings realpath keeps apart can still name one existing file
+        # (case variants on a case-insensitive filesystem, hard links).
+        try:
+            info = target.stat()
+        except OSError:
+            return
+        if not info.st_ino:
+            # A zero st_ino means the filesystem reports no file identity.
+            return
+        identity = (info.st_dev, info.st_ino)
+        if identity in existing:
+            raise twice(path, role, existing[identity][1])
+        existing[identity] = (path, role)
 
     for section in sections:
         if isinstance(section, _Update):
@@ -722,16 +743,19 @@ def _collect_plan(sections: list[_Update | _Add | _Delete]) -> None:
 
 
 async def run(patch: str) -> str:
-    """Apply a V4A patch (Codex / DeepSeek grammar) atomically.
+    """Apply a V4A patch (Codex / DeepSeek grammar) with whole-patch preflight.
 
     The whole patch is parsed and validated — path safety, Add targets
     absent, Update/Delete targets present, and every hunk matching its file
-    exactly at exactly one place (a single unambiguous
-    trailing-whitespace/line-ending fallback is allowed) — before the first
-    byte reaches disk. A preflight failure raises ``ValueError`` naming the
-    file, hunk index, and failing context lines, leaving every file
-    untouched; a commit-time failure (an OS error while writing) can leave
-    earlier files written, so inspect the repository state after it.
+    at exactly one place — before the first byte reaches disk. Hunks are
+    matched in four tiers: exact, ignoring trailing whitespace, ignoring
+    leading/trailing whitespace, then after Unicode punctuation/space
+    normalization; the first tier with any match decides, and more than one
+    match there is an ambiguity error. A preflight failure raises
+    ``ValueError`` naming the file, hunk index, and failing context lines,
+    leaving every file untouched. Each file is then written atomically, but
+    a commit-time failure (an OS error while writing) can leave earlier
+    files written, so inspect the repository state after it.
 
     Args:
         patch: The full patch text, starting with ``*** Begin Patch`` and
@@ -743,8 +767,8 @@ async def run(patch: str) -> str:
             only ``+`` lines appends at the end of the file;
             ``*** End of File`` anchors a hunk to the file's last line.
             Paths are relative to the working directory (or absolute/``~``),
-            must not contain ``..``, and may not be symlinks; parent
-            directories must already exist.
+            must not contain ``..``, and may not be symlinks; missing
+            parent directories of Add and Move targets are created.
 
     Returns:
         A compact summary listing added/updated/moved/deleted files with
@@ -780,11 +804,15 @@ async def run(patch: str) -> str:
             target = _target(section.path)
             _check_protected_settings_delete(target, section.path)
             _check_existing_target(target, section.path)
-            file = _read_file_lines(target, section.path)
+            try:
+                # Count lines from raw bytes so binary and non-UTF-8 files
+                # can be deleted; bytes.splitlines splits on the same
+                # \r\n / \r / \n endings as _split_lines.
+                line_count = len(target.read_bytes().splitlines())
+            except OSError as error:
+                raise ValueError(f"{section.path}: cannot read file ({error})") from None
             removals.append(
-                _Removal(
-                    target, f"deleted {section.path} (-{len(file.texts)})", len(file.texts)
-                )
+                _Removal(target, f"deleted {section.path} (-{line_count})", line_count)
             )
         else:
             target = _target(section.path)
@@ -797,10 +825,6 @@ async def run(patch: str) -> str:
                 position, old_len, dropped = _match_chunk(
                     file, chunk, cursor, display, chunk_index
                 )
-                if position < cursor:
-                    raise ValueError(
-                        f"{display} hunk {chunk_index}: overlaps the previous hunk"
-                    )
                 plan.append((chunk, position, old_len, dropped))
                 cursor = position + old_len
             content = _apply_chunks(file, plan)

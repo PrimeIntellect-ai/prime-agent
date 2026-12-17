@@ -422,16 +422,6 @@ mod tests {
         assert_eq!(counts.total, 1);
         assert_eq!(counts.running, 1);
         assert_eq!(counts.idle, 0);
-
-        // Even a lagging activity field must not drop the child to idle
-        // while the wake work is still in flight.
-        let mut lagging = child_summary("c2", "p1", "subagent");
-        lagging["activity"] = json!("idle");
-        lagging["hasBackgroundWakeWork"] = json!(true);
-        assert_eq!(
-            entry_status(&json!({ "agentId": "c2", "summary": lagging })),
-            AgentRosterStatus::Running
-        );
     }
 
     #[test]

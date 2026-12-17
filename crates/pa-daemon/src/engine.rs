@@ -380,8 +380,8 @@ pub trait SessionEngine: Send + Sync {
     /// Live background work whose completion wakes this session:
     /// non-persistent background `bash(...)` jobs plus detached or
     /// auto-backgrounded Python cells. Persistent shells are excluded —
-    /// a long-lived server never wakes the session, so it must not hold
-    /// a "working" status open.
+    /// they may run indefinitely (a server), so they must not hold a
+    /// "working" status open; their exit still notifies the session.
     fn has_background_wake_work(&self) -> bool {
         false
     }
