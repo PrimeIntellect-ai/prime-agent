@@ -860,9 +860,9 @@ fn create_name_scope(command: &DaemonCommand, name: &str) -> NameScope {
     };
     let config_obj = config.as_ref().and_then(Value::as_object);
     let meta_obj = runtime_metadata.as_ref().and_then(Value::as_object);
-    let depth = meta_obj
-        .and_then(|meta| meta.get("rlmDepth"))
-        .or_else(|| config_obj.and_then(|cfg| cfg.get("rlmDepth")))
+    let depth = config_obj
+        .and_then(|cfg| cfg.get("rlmDepth"))
+        .or_else(|| meta_obj.and_then(|meta| meta.get("rlmDepth")))
         .and_then(Value::as_u64)
         .unwrap_or(0) as u32;
     let parent_session_id = meta_obj
@@ -870,9 +870,9 @@ fn create_name_scope(command: &DaemonCommand, name: &str) -> NameScope {
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    let parent_session_path = meta_obj
-        .and_then(|meta| meta.get("parentSessionFile"))
-        .or_else(|| config_obj.and_then(|cfg| cfg.get("parentSessionPath")))
+    let parent_session_path = config_obj
+        .and_then(|cfg| cfg.get("parentSessionPath"))
+        .or_else(|| meta_obj.and_then(|meta| meta.get("parentSessionFile")))
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
         .map(str::to_string);
@@ -925,9 +925,9 @@ fn descriptor_name_scope(
         .filter(|name| !name.is_empty())?
         .to_string();
     let meta = rest.get("runtimeMetadata").and_then(Value::as_object);
-    let depth = meta
-        .and_then(|meta| meta.get("rlmDepth"))
-        .or_else(|| rest.get("rlmDepth"))
+    let depth = rest
+        .get("rlmDepth")
+        .or_else(|| meta.and_then(|meta| meta.get("rlmDepth")))
         .and_then(Value::as_u64)
         .unwrap_or(0) as u32;
     let parent_session_id = meta
@@ -935,9 +935,9 @@ fn descriptor_name_scope(
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    let parent_session_path = meta
-        .and_then(|meta| meta.get("parentSessionFile"))
-        .or_else(|| rest.get("parentSessionPath"))
+    let parent_session_path = rest
+        .get("parentSessionPath")
+        .or_else(|| meta.and_then(|meta| meta.get("parentSessionFile")))
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
         .map(str::to_string);
@@ -1390,11 +1390,29 @@ mod tests {
             None,
         );
 
-        supervisor.rewrite_live_roster_session_name("w-ren", "new-name");
+        let rename_response = response_success(
+            None,
+            "rename",
+            Some(json!({
+                "sessionName": " new-name ",
+                "rosterDeltaSequence": 5,
+                "workerInstanceId": "inst-1",
+            })),
+        );
+        supervisor.apply_live_rename_summary("w-ren", &rename_response, " new-name ");
+
+        assert!(
+            !supervisor
+                .roster
+                .lock()
+                .unwrap()
+                .accept_delta_sequence("w-ren", "inst-1", 4),
+            "stale pre-rename delta must be rejected by the watermark fence"
+        );
 
         let new_scope = NameScope {
             id: String::new(),
-            name: "new-name".to_string(),
+            name: " new-name ".to_string(),
             depth: 1,
             parent_session_id: None,
             parent_session_path: Some(parent.to_string_lossy().to_string()),
@@ -1404,7 +1422,7 @@ mod tests {
                 .assert_session_name_available(&new_scope)
                 .await
                 .is_err(),
-            "renamed live session's new name must immediately collide"
+            "renamed live session's exact persisted name must immediately collide"
         );
 
         let old_scope = NameScope {
@@ -1465,5 +1483,36 @@ mod tests {
             "partial roster row without sessionName must not mask descriptor name"
         );
         assert!(rx.try_recv().is_err(), "no get_state RPC should be sent");
+    }
+
+    #[test]
+    fn create_name_scope_prefers_worker_config_over_runtime_metadata() {
+        let cmd = DaemonCommand::Create {
+            id: None,
+            session_path: None,
+            continue_recent: None,
+            no_session: None,
+            name: Some("worker-x".to_string()),
+            config: Some(json!({
+                "rlmDepth": 1,
+                "parentSessionPath": "/real/parent.jsonl",
+            })),
+            telemetry_disabled: None,
+            runtime_metadata: Some(json!({
+                "kind": "subagent",
+                "rlmDepth": 2,
+                "parentSessionFile": "/spoofed/parent.jsonl",
+            })),
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: serde_json::Map::new(),
+        };
+        let scope = create_name_scope(&cmd, "worker-x");
+        assert_eq!(scope.depth, 1);
+        assert_eq!(
+            scope.parent_session_path.as_deref(),
+            Some("/real/parent.jsonl")
+        );
     }
 }

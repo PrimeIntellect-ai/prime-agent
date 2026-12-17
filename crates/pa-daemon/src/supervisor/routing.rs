@@ -885,9 +885,10 @@ impl Supervisor {
                                 .await?;
                             let response = reply.typed()?;
                             if response.success {
-                                self.rewrite_live_roster_session_name(
+                                self.apply_live_rename_summary(
                                     &resident.worker_id,
-                                    &scope.name,
+                                    &response,
+                                    name,
                                 );
                             }
                             Ok(WorkerReply::Typed(response))
@@ -944,6 +945,7 @@ impl Supervisor {
                     | DaemonCommand::Kill { .. }
                     | DaemonCommand::Rename { .. }
                     | DaemonCommand::SetSessionName { .. }
+                    | DaemonCommand::RenameSavedSession { .. }
                     | DaemonCommand::CronAdd {
                         promote_owned_session: Some(true),
                         ..
@@ -1100,6 +1102,12 @@ impl Supervisor {
                                 resident.worker_id
                             ));
                         }
+                    }
+                }
+                if let DaemonCommand::RenameSavedSession { name, .. } = command {
+                    if response.success {
+                        self.apply_live_rename_summary(&resident.worker_id, &response, name.trim());
+                        response.data = None;
                     }
                 }
                 if let DaemonCommand::Rename { name, .. }

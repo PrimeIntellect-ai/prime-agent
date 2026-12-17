@@ -493,17 +493,42 @@ impl Supervisor {
         scope.ok_or_else(|| format!("Unknown active session: {active_session_id}"))
     }
 
-    pub(crate) fn rewrite_live_roster_session_name(&self, active_session_id: &str, name: &str) {
+    pub(crate) fn apply_live_rename_summary(
+        &self,
+        active_session_id: &str,
+        response: &DaemonResponse,
+        fallback_name: &str,
+    ) {
+        let persisted_name = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("sessionName"))
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_name);
+        let counter = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("rosterDeltaSequence"))
+            .and_then(Value::as_u64);
+        let instance = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("workerInstanceId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let changed = {
             let mut roster = self
                 .roster
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !roster.accept_roster_pull(active_session_id, instance, counter) {
+                return;
+            }
             let Some(entry) = roster.by_active_session_id(active_session_id).cloned() else {
                 return;
             };
             let mut summary = entry.summary.clone();
-            summary["sessionName"] = json!(name);
+            summary["sessionName"] = json!(persisted_name);
             let worker_id = entry.worker_id.clone();
             let status_label = entry.status_label;
             Some(roster.write_summary(summary, worker_id.as_deref(), status_label.as_deref()))
@@ -864,13 +889,12 @@ impl Worker {
             })
         };
         if own_file {
-            // The live form answers success with no data, unlike the
-            // `rename` command's summary.
+            // Return the stamped rename summary so the supervisor can update
+            // and fence its live roster synchronously; the supervisor strips
+            // `data` before sending the client response.
             let mut payload = Map::new();
             payload.insert("name".to_string(), json!(name));
-            let mut response = self.handle_rename("rename_saved_session", &Value::Object(payload));
-            response.data = None;
-            return response;
+            return self.handle_rename("rename_saved_session", &Value::Object(payload));
         }
         let path = Path::new(session_path);
         if read_session_info(path).is_none() {

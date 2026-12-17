@@ -947,7 +947,12 @@ impl Worker {
                 return response_failure(None, command, &error.to_string(), None);
             }
         }
-        let summary = self.summary_locked(&core, inputs);
+        let mut summary = self.summary_locked(&core, inputs);
+        let rename_sequence = self
+            .roster_delta_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        summary.roster_delta_sequence = Some(rename_sequence);
         // TS #2529 `applyStateSessionName`: a rename that changed an
         // existing name leaves the renamed session a displayed transcript
         // notice (" by parent" when the rename arrived from the parent
