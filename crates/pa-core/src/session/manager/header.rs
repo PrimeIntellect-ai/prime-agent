@@ -101,6 +101,77 @@ pub(super) fn resolve_session_rlm_depth(header: &SessionHeader, _session_path: &
     0
 }
 
+const MAX_FORK_ANCESTOR_DEPTH: usize = 32;
+
+fn resolve_parent_log_path(current_file: &Path, parent_session: &str) -> std::path::PathBuf {
+    let parent = Path::new(parent_session);
+    if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        current_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(parent)
+    }
+}
+
+fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Resolve the root fork-origin session log path for prompt-prefix stability.
+///
+/// Walks same-depth `parent_session` links back to the original session so a
+/// single or chained `--fork` keeps the `Conversation log:` line in the system
+/// prompt byte-for-byte identical to the parent. Spawned subagents have a
+/// strictly greater `rlm_depth` than their spawning parent and stop before it.
+#[must_use]
+pub fn resolve_fork_origin_log_path(
+    session_file: &Path,
+    initial_header: Option<&SessionHeader>,
+) -> std::path::PathBuf {
+    let mut current_file = session_file.to_path_buf();
+    let mut current_header = initial_header
+        .cloned()
+        .or_else(|| read_session_header(&current_file));
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(canonical_or_raw(&current_file));
+
+    for _ in 0..MAX_FORK_ANCESTOR_DEPTH {
+        let Some(header) = current_header.as_ref() else {
+            break;
+        };
+        let Some(parent_session) = header
+            .parent_session
+            .as_deref()
+            .filter(|path| !path.trim().is_empty())
+        else {
+            break;
+        };
+        let parent_path = resolve_parent_log_path(&current_file, parent_session);
+        if !visited.insert(canonical_or_raw(&parent_path)) {
+            break;
+        }
+        let current_depth = header.rlm_depth.unwrap_or(0);
+        if let Some(parent_header) = read_session_header(&parent_path) {
+            if parent_header.rlm_depth.unwrap_or(0) != current_depth {
+                break;
+            }
+            current_file = parent_path;
+            current_header = Some(parent_header);
+        } else {
+            // Depth-0 sessions are never spawned subagents, so a recorded
+            // parent_session is still a fork source even if the file moved.
+            if current_depth == 0 {
+                current_file = parent_path;
+            }
+            break;
+        }
+    }
+
+    current_file
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +243,82 @@ mod tests {
             read_latest_session_name(&dir.path().join("missing.jsonl")),
             None
         );
+    }
+
+    fn write_header(path: &Path, id: &str, rlm_depth: u64, parent_session: Option<&str>) {
+        let row = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": "2026-12-17T00:00:00Z",
+            "cwd": "/tmp",
+            "rlmDepth": rlm_depth,
+            "parentSession": parent_session,
+        });
+        std::fs::write(
+            path,
+            format!(
+                "{row}
+"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fork_origin_keeps_own_path_when_not_forked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.jsonl");
+        write_header(&root, "root", 0, None);
+        assert_eq!(resolve_fork_origin_log_path(&root, None), root);
+    }
+
+    #[test]
+    fn fork_origin_walks_single_and_chained_forks_to_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.jsonl");
+        let fork1 = dir.path().join("fork1.jsonl");
+        let fork2 = dir.path().join("fork2.jsonl");
+        write_header(&root, "root", 0, None);
+        write_header(&fork1, "fork1", 0, Some(&root.display().to_string()));
+        write_header(&fork2, "fork2", 0, Some(&fork1.display().to_string()));
+
+        assert_eq!(resolve_fork_origin_log_path(&fork1, None), root);
+        assert_eq!(resolve_fork_origin_log_path(&fork2, None), root);
+    }
+
+    #[test]
+    fn fork_origin_stops_before_spawning_parent_for_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.jsonl");
+        let sub = dir.path().join("sub.jsonl");
+        let sub_fork = dir.path().join("sub-fork.jsonl");
+        write_header(&root, "root", 0, None);
+        write_header(&sub, "sub", 1, Some(&root.display().to_string()));
+        write_header(&sub_fork, "sub-fork", 1, Some(&sub.display().to_string()));
+
+        assert_eq!(resolve_fork_origin_log_path(&sub, None), sub);
+        assert_eq!(resolve_fork_origin_log_path(&sub_fork, None), sub);
+    }
+
+    #[test]
+    fn fork_origin_terminates_on_parent_session_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.jsonl");
+        let b = dir.path().join("b.jsonl");
+        write_header(&a, "a", 0, Some(&b.display().to_string()));
+        write_header(&b, "b", 0, Some(&a.display().to_string()));
+
+        assert_eq!(resolve_fork_origin_log_path(&a, None), b);
+    }
+
+    #[test]
+    fn fork_origin_falls_back_to_recorded_parent_when_depth_zero_parent_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("deleted-root.jsonl");
+        let fork = dir.path().join("fork.jsonl");
+        write_header(&fork, "fork", 0, Some(&missing.display().to_string()));
+
+        assert_eq!(resolve_fork_origin_log_path(&fork, None), missing);
     }
 }
