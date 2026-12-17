@@ -5,7 +5,7 @@
 
 mod accept_loop;
 mod adoption;
-pub(crate) mod clients;
+mod clients;
 mod factory_overview;
 mod known_sessions;
 mod launch_budget;

@@ -31,11 +31,11 @@
 //! unchanged); only the transcript row's class moves.
 //!
 //! Received mail and the inbox notices (`agent_message`, `inbox_notice`:
-//! the daemon agent-inbox arrival and reminder notices) render no chat
-//! rows: they still reach the model, the session log, and the session
-//! wake, but a row per message is too much noise (operator ruling
-//! 2026-11-29). The notice renderers stay for the cell's own
-//! `rlm.inbox.read` output.
+//! the daemon agent-inbox arrival and reminder notices) are hidden in
+//! Collapsed mode and shown in Details and Expanded modes; they always reach
+//! the model, the session log, and the session wake. The cell's own
+//! `rlm.inbox.read` output renders the agent messages it returned at every
+//! level.
 
 pub(crate) mod geometry;
 pub(crate) mod injected_prompt;
@@ -77,32 +77,15 @@ pub const SKILL_PROBLEMS_CUSTOM_TYPE: &str = "skill_problems";
 /// Wire twin of `pa_core::session_engine::model_resolution_notice::MODEL_RESOLUTION_WARNING_CUSTOM_TYPE`.
 pub const MODEL_RESOLUTION_WARNING_CUSTOM_TYPE: &str = "model_resolution_warning";
 
-/// Which agent-message side a row renders: the received transcript rows, or the
-/// sent/queued ipython cell receipts. The direction word folds into the
-/// viewer-relative arrow (`↓` received, `↑` sent/queued), so the variants carry no label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentMessageDirection {
-    /// The transcript custom-message rows (this chat received the mail).
-    Received,
-    /// A delivered receipt in ipython cell output.
-    Sent,
-    /// An undelivered receipt in ipython cell output.
-    Queued,
-}
-
-/// The shared summary-line label: the direction word folds into the
-/// viewer-relative arrow, so every direction carries the same label.
+/// The shared summary-line label.
 pub(crate) const AGENT_MESSAGE_LABEL: &str = "Agent message";
 
-/// One agent-message summary row: `✉ Agent message · <arrow> <counterpart>` plus
+/// One received agent-message summary row: `✉ Agent message · ↓ <counterpart>` plus
 /// the guttered body when expanded. The `✉` mail envelope is a sanctioned
 /// divergence (Kevin directive 2026-09-24) from the TS `◆` diamond; the
 /// collapsed row carries no preview.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentMessageRow {
-    /// Which side renders: it drives the viewer-relative arrow (`↑`
-    /// sent/queued, `↓` received).
-    pub direction: AgentMessageDirection,
     /// The counterpart agent's display name (session name, then the id
     /// fallbacks, then `unknown`); the relationship words never render.
     pub counterpart: String,
@@ -395,7 +378,6 @@ fn agent_message_entry(details: &Value) -> Option<ChatEntry> {
     details.get("id").and_then(Value::as_str)?;
     let message = details.get("message").and_then(Value::as_str)?;
     Some(ChatEntry::AgentMessage(Box::new(AgentMessageRow {
-        direction: AgentMessageDirection::Received,
         counterpart: agent_message_counterpart(details, ""),
         message: message.to_string(),
         expanded_only: false,
@@ -410,7 +392,6 @@ fn agent_message_row(message: &Value, details: &Value) -> AgentMessageRow {
         .filter(|text| !text.is_empty())
         .map_or_else(|| content.clone(), str::to_string);
     AgentMessageRow {
-        direction: AgentMessageDirection::Received,
         counterpart: agent_message_counterpart(details, &content),
         message: body,
         expanded_only: true,
@@ -468,7 +449,6 @@ fn inbox_notice_row(message: &Value, details: &Value) -> InboxNoticeRow {
 fn rlm_child_status_row(message: &Value, details: &Value) -> AgentMessageRow {
     let content = custom_content_text(message);
     AgentMessageRow {
-        direction: AgentMessageDirection::Received,
         counterpart: rlm_child_session_name(details, &content),
         message: content,
         expanded_only: false,
@@ -790,7 +770,6 @@ mod tests {
                 [ChatEntry::AgentMessage(row)] => row,
                 other => panic!("{custom_type} must decode to the agent-message class: {other:?}"),
             };
-            assert_eq!(row.direction, AgentMessageDirection::Received);
             assert_eq!(row.counterpart, details["sessionName"]);
             // The content rides intact as the body (outcome wording and
             // the child's last text included).
@@ -998,7 +977,6 @@ mod tests {
         let [ChatEntry::AgentMessage(agent_row)] = received.as_slice() else {
             panic!("expected agent message row: {received:?}");
         };
-        assert_eq!(agent_row.direction, AgentMessageDirection::Received);
         assert_eq!(agent_row.counterpart, "probe");
         assert_eq!(agent_row.message, "ready");
         assert!(agent_row.expanded_only);

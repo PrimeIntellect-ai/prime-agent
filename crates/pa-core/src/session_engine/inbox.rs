@@ -190,10 +190,17 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
     let mut meta = details_meta(notice.row.details.as_ref());
     // The bash event's exit class rides beside the raw code: the handle
     // identity (pid + command) plus one word a targeted read can act on
-    // without decoding the code.
+    // without decoding the code. An explicit stop is not a failure.
     if class == INBOX_CLASS_BASH_DONE {
+        let stopped = meta.get("stopped").and_then(Value::as_bool) == Some(true);
         if let Some(code) = meta.get("exitCode").and_then(Value::as_i64) {
-            let exit_class = if code == 0 { "success" } else { "failure" };
+            let exit_class = if stopped {
+                "stopped"
+            } else if code == 0 {
+                "success"
+            } else {
+                "failure"
+            };
             meta.insert("exitClass".to_string(), json!(exit_class));
         }
     }
@@ -630,7 +637,7 @@ impl SessionInbox {
         let mut state = self.lock();
         if state.messages.len() >= MAX_INBOX_ITEMS {
             return Err(format!(
-                "Session inbox is full ({MAX_INBOX_ITEMS} pending items); drain with rlm.inbox.read() before sending more"
+                "Target session's inbox is full ({MAX_INBOX_ITEMS} unread items); retry after it reads its inbox"
             ));
         }
         let current_bytes: usize = state
@@ -640,7 +647,7 @@ impl SessionInbox {
             .sum();
         if current_bytes.saturating_add(incoming_bytes) > MAX_INBOX_BYTES {
             return Err(format!(
-                "Session inbox byte quota exceeded ({MAX_INBOX_BYTES} bytes); drain with rlm.inbox.read() before sending more"
+                "Target session's inbox is full ({MAX_INBOX_BYTES}-byte limit); retry after it reads its inbox"
             ));
         }
         Ok(Self::push_locked(&mut state, notice, arrived_at_ms))
@@ -989,17 +996,22 @@ use pa_types::inbox_notice::{INBOX_NOTICE_CUSTOM_TYPE, INBOX_NOTICE_SENDER};
 /// reminder's waiting count) for the transcript header.
 ///
 /// `wakes_cell` is the arrival's wake eligibility — whether the covered
-/// batch contained anything besides bare cell completions — and
-/// `covers_cell_done` is whether the batch contained a bare cell
-/// completion: both stored once at the row render. A later cell's wake
-/// predicate reads `wakes_cell` (a restored row without the bit is
-/// conservatively wakeable), and the quiescence observation reads
-/// `covers_cell_done` so a pending cell-done delivery is never reported
-/// as zero outstanding work (a restored row without the bit counts
+/// batch contained anything besides bare cell completions — `covers_cell_done`
+/// is whether the batch contained a bare cell completion, and
+/// `covers_bash_done` is whether it contained a bash completion: all three
+/// stored once at the row render. A later cell's wake predicate reads
+/// `wakes_cell` (a restored row without the bit is conservatively
+/// wakeable), and the quiescence observation reads `covers_cell_done` and
+/// `covers_bash_done` so a pending cell-done or bash-done delivery is never
+/// reported as zero outstanding work (a restored row without the bit counts
 /// conservatively). `delivers_agent_message` is whether the batch held
 /// an agent message — a new delivery the wake must surface; the
 /// turn-stop probe reads it off the row, so it never races a later
 /// admission replacing the live batch and survives a restart.
+// The four coverage bits ride the row's details as one render; grouping
+// them into a struct would move the queue-lane call sites away from the
+// bit-per-batch derivation they read today.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 #[must_use]
 pub fn create_inbox_notice_row(
     text: &str,
@@ -1007,6 +1019,7 @@ pub fn create_inbox_notice_row(
     count: usize,
     wakes_cell: bool,
     covers_cell_done: bool,
+    covers_bash_done: bool,
     delivers_agent_message: bool,
     timestamp: u64,
 ) -> Value {
@@ -1021,6 +1034,7 @@ pub fn create_inbox_notice_row(
             "count": count,
             "wakesCell": wakes_cell,
             "coversCellDone": covers_cell_done,
+            "coversBashDone": covers_bash_done,
             "deliversAgentMessage": delivers_agent_message,
         },
         "timestamp": timestamp,
@@ -1680,6 +1694,9 @@ mod tests {
             Value::Object(fields.meta),
             json!({"pid": 4321, "command": "sleep 1", "exitCode": 7, "exitClass": "failure"})
         );
+        let stopped = KernelNotice::bash_completion_with_provenance(4321, "sleep 30", -15, true);
+        let fields = inbox_notice_fields(&stopped).expect("the completion routes");
+        assert_eq!(fields.meta["exitClass"], "stopped");
         let progress = KernelNotice {
             row: super::super::messages::create_factory_progress_message(
                 "run-7",
@@ -2107,9 +2124,17 @@ mod tests {
         let reminder = format!(
             "<harness_notice kind=\"inbox_reminder\">3 messages still waiting. Call `await rlm.inbox.read()` to drain them. {INBOX_PERSISTENCE_ERROR_CLAUSE}</harness_notice>"
         );
-        for (class, count, text, covers_cell_done, delivers_agent_message) in [
-            (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, true, false),
-            (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false, true),
+        for (class, count, text, covers_cell_done, covers_bash_done, delivers_agent_message) in [
+            (
+                INBOX_NOTICE_CLASS_ARRIVAL,
+                1,
+                arrival.clone(),
+                true,
+                false,
+                false,
+            ),
+            (INBOX_NOTICE_CLASS_ARRIVAL, 1, arrival, false, true, false),
+            (INBOX_NOTICE_CLASS_REMINDER, 3, reminder, false, false, true),
         ] {
             let row = create_inbox_notice_row(
                 &text,
@@ -2117,6 +2142,7 @@ mod tests {
                 count,
                 true,
                 covers_cell_done,
+                covers_bash_done,
                 delivers_agent_message,
                 1_730_000_000_000,
             );
@@ -2133,6 +2159,7 @@ mod tests {
                     "count": count,
                     "wakesCell": true,
                     "coversCellDone": covers_cell_done,
+                    "coversBashDone": covers_bash_done,
                     "deliversAgentMessage": delivers_agent_message,
                 },
                 "timestamp": 1_730_000_000_000u64,
@@ -2475,7 +2502,7 @@ mod tests {
                 999,
             )
             .expect_err("item quota must reject");
-        assert!(overflow.contains("Session inbox is full"), "{overflow}");
+        assert!(overflow.contains("unread items"), "{overflow}");
 
         let drained = drain(&inbox);
         assert_eq!(drained.len(), MAX_INBOX_ITEMS);
@@ -2505,9 +2532,6 @@ mod tests {
                 5,
             )
             .expect_err("byte quota must reject");
-        assert!(
-            byte_overflow.contains("Session inbox byte quota exceeded"),
-            "{byte_overflow}"
-        );
+        assert!(byte_overflow.contains("byte limit"), "{byte_overflow}");
     }
 }

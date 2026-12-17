@@ -75,12 +75,8 @@ elif args[0] == 'api':
         print('HTTP/2.0 ' + status + '\n\n{}')
         sys.exit(0 if mode == 'view-error' else 1)
     if args[1].endswith('/releases/tags/nightly'):
-        print(json.dumps({'id': 999}))
+        print(999)
     elif '/releases/999/assets?' in args[1]:
-        from urllib.parse import parse_qs, urlparse
-        query = parse_qs(urlparse(args[1]).query)
-        per_page = int(query.get('per_page', ['100'])[0])
-        page = int(query.get('page', ['1'])[0])
         assets_file = os.environ.get('PRUNE_ASSETS_FILE')
         if assets_file:
             items = json.loads(pathlib.Path(assets_file).read_text())
@@ -88,8 +84,7 @@ elif args[0] == 'api':
             items = []
         else:
             items = [{'id': 1, 'name': 'beta.json'}]
-        start = (page - 1) * per_page
-        print(json.dumps(items[start : start + per_page]))
+        for item in items: print(f"{item['id']}\t{item['name']}")
     elif '/git/ref/' in args[1]: print(json.dumps({'object': {'type': 'commit', 'sha': 'tag'}}))
     elif '/git/commits/' in args[1]: print('built')
     elif '/commits/main' in args[1]: print('newer')

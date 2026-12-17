@@ -156,6 +156,7 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
             1,
             true,
             false,
+            true,
             false,
             admitted_at,
         ),
@@ -359,6 +360,7 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
             pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
             1,
             true,
+            false,
             false,
             false,
             admitted_at,
@@ -586,6 +588,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
                 pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
                 1,
                 true,
+                false,
                 false,
                 false,
                 SENTINEL_TIMESTAMP,
@@ -974,6 +977,7 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
                     class,
                     1,
                     true,
+                    false,
                     false,
                     false,
                     SENTINEL_TIMESTAMP,
@@ -1731,8 +1735,8 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     assert!(!covers_cell_done, "no cell completion is covered");
     assert_eq!(
         worker.outstanding_background_jobs(),
-        0,
-        "a bash-only inbox arrival is the bash lane's own count, not a cell delivery"
+        1,
+        "a bash-only inbox arrival counts as one pending bash completion delivery"
     );
     // The full-row lane: one queued `[cell-done]` row counts.
     let mut core = worker.core.lock().unwrap();
@@ -1766,8 +1770,8 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     drop(core);
     assert_eq!(
         worker.outstanding_background_jobs(),
-        1,
-        "the full cell-done row counts as one pending delivery"
+        2,
+        "the full cell-done row adds one pending delivery alongside the bash-only inbox arrival"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
@@ -2816,6 +2820,7 @@ async fn the_wake_row_refresh_follows_the_live_store() {
             true,
             false,
             false,
+            false,
             admitted_at,
         ),
         "the twin re-rendered its content and kept its admission identity"
@@ -3126,6 +3131,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1,
         true,
         false,
+        true,
         false,
         1_730_000_000_000,
     );
@@ -3135,6 +3141,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        false,
         false,
         false,
         false,
@@ -3162,6 +3169,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         true,
+        false,
         false,
         false,
         1_730_000_000_000,
@@ -3443,7 +3451,7 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
         rejected
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("Session inbox is full")),
+            .is_some_and(|error| error.contains("inbox is full")),
         "unexpected rejection error: {rejected:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -72,19 +72,7 @@ pub fn classify_summary_value(summary: &Value, queued_child: bool) -> AgentRoste
         .get("isSessionActive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // Background work that will wake the session (a non-persistent
-    // background bash job or a detached cell) keeps it running even when
-    // the activity field lags the transition.
-    let background_wake_work = summary
-        .get("hasBackgroundWakeWork")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    classify_session_roster_status(
-        resident,
-        activity,
-        session_active || background_wake_work,
-        queued_child,
-    )
+    classify_session_roster_status(resident, activity, session_active, queued_child)
 }
 
 /// The roster agent id (TS `rosterAgentIdForSummary`): child ids are unique only per parent, so the
@@ -576,18 +564,6 @@ mod tests {
                 },
                 replied_since_task: Some(true),
             })
-        );
-    }
-
-    #[test]
-    fn background_wake_work_alone_marks_a_summary_running() {
-        let summary = activity_summary(json!({
-            "activeSessionId": "a1",
-            "hasBackgroundWakeWork": true,
-        }));
-        assert_eq!(
-            classify_summary_value(&summary, false),
-            AgentRosterStatus::Running
         );
     }
 

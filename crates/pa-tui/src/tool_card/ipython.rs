@@ -112,11 +112,15 @@ fn cell_code(card: &ToolCallCard) -> &str {
 /// Whether the card is a bare `rlm.end_turn()` cell: turn bookkeeping that
 /// renders no rows (and so takes no spacing) unless it failed.
 pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
+    let code = cell_code(card).trim_end();
+    if !is_end_turn_cell(code) {
+        return false;
+    }
     let details = card.result.as_ref().map_or_else(
         || IpythonDetails::parse(&Value::Null),
         |result| IpythonDetails::parse(&result.details),
     );
-    is_hidden_end_turn(card, cell_code(card).trim_end(), &details)
+    is_hidden_end_turn(card, code, &details)
 }
 
 fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails) -> bool {

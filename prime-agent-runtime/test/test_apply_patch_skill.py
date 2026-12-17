@@ -557,7 +557,7 @@ class ErrorDiagnosticsTest(ApplyPatchTestCase):
         error = self.apply_error(
             "*** Begin Patch\n*** Update File: dup.txt\n@@\n-same\n+diff\n*** End Patch"
         )
-        self.assertIn("matches 2 places", str(error))
+        self.assertIn('Update File "dup.txt" hunk 1: context matches 2 places', str(error))
         self.assertIn("unambiguous", str(error))
         self.assertEqual(Path("dup.txt").read_text(encoding="utf-8"), "same\nother\nsame\n")
 
@@ -657,6 +657,12 @@ class ErrorDiagnosticsTest(ApplyPatchTestCase):
         )
         self.assertIn("not valid UTF-8", str(error))
 
+    def test_delete_binary_file(self) -> None:
+        self.write("bin.dat", b"\xff\xfe\x00bad\r\nmore\n")
+        summary = self.apply("*** Begin Patch\n*** Delete File: bin.dat\n*** End Patch")
+        self.assertFalse(Path("bin.dat").exists())
+        self.assertIn("deleted bin.dat (-2)", summary)
+
     def test_add_body_requires_plus_lines(self) -> None:
         error = self.apply_error(
             "*** Begin Patch\n*** Add File: f.txt\nplain line\n*** End Patch"
@@ -696,6 +702,21 @@ class ErrorDiagnosticsTest(ApplyPatchTestCase):
         )
         self.assertIn("twice", str(error))
         self.assertEqual(Path("f.txt").read_text(encoding="utf-8"), "a\n")
+
+    def test_duplicate_sections_naming_one_existing_file_refused(self) -> None:
+        # Case variants on a case-insensitive filesystem (macOS APFS) name
+        # one file under two spellings realpath keeps apart; a hard link
+        # reproduces that on any filesystem.
+        self.write("F.txt", "a\nb\n")
+        os.link("F.txt", "alias.txt")
+        error = self.apply_error(
+            "*** Begin Patch\n"
+            "*** Update File: F.txt\n@@\n-a\n+x\n"
+            "*** Update File: alias.txt\n@@\n-b\n+y\n"
+            "*** End Patch"
+        )
+        self.assertIn("twice", str(error))
+        self.assertEqual(Path("F.txt").read_text(encoding="utf-8"), "a\nb\n")
 
     def test_ancestor_and_descendant_targets_refused(self) -> None:
         # Adding both "new" and "new/child" cannot succeed on disk; the

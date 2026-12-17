@@ -24,8 +24,8 @@ mod skills;
 mod uv;
 mod version;
 
-use layout::home_dir;
 pub(crate) use layout::{expand_home, home_kernel_venv_dir, resolve_writable_kernel_venv_dir};
+use layout::{home_dir, kernel_python_install_dir};
 pub use layout::{kernel_venv_dir, kernel_venv_python};
 use layout::{remove_retired_venvs, retire_venv, retired_venvs};
 pub use probe::invalidate_runtime_probe_cache;
@@ -79,11 +79,19 @@ pub(crate) struct BootstrapVersion {
     python_skills: Option<Vec<BootstrapPythonSkill>>,
 }
 
-async fn run_async(command: &str, args: &[String], project: Option<&Path>) -> anyhow::Result<()> {
+/// `python_install_dir` is the only uv Python location the bootstrap allows:
+/// the caller's `UV_PYTHON_INSTALL_DIR` is dropped with the other overrides.
+async fn run_async(
+    command: &str,
+    args: &[String],
+    project: Option<&Path>,
+    python_install_dir: Option<&Path>,
+) -> anyhow::Result<()> {
     // Run on a blocking thread: the bootstrap is an IO-bound child process.
     let command = command.to_string();
     let args = args.to_vec();
     let project = project.map(Path::to_path_buf);
+    let python_install_dir = python_install_dir.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
         let mut child = std::process::Command::new(&command);
         // uv otherwise discovers uv.toml/pyproject.toml from the process cwd,
@@ -91,6 +99,9 @@ async fn run_async(command: &str, args: &[String], project: Option<&Path>) -> an
         child.arg("--no-config").args(&args).stdin(Stdio::null());
         let mut env = crate::kernel::python_env::inherited_python_env();
         crate::kernel::python_env::sanitize_uv_path(&mut env, project.as_deref());
+        if let Some(dir) = python_install_dir {
+            env.insert("UV_PYTHON_INSTALL_DIR".into(), dir.into_os_string());
+        }
         child.env_clear().envs(env);
         // Hidden window on Windows (TS `spawnHidden`).
         crate::platform::process::set_no_window(&mut child);
@@ -209,6 +220,39 @@ pub(crate) fn swap_venv_into_place(candidate: &Path, venv: &Path) -> anyhow::Res
     Ok(())
 }
 
+/// Create an empty venv on uv's managed Python, installed beside the venv.
+async fn create_venv(uv: &UvCommand<'_>, venv: &Path) -> anyhow::Result<()> {
+    let python_install_dir = kernel_python_install_dir(venv);
+    run_async(
+        uv.executable,
+        &[
+            "python".to_string(),
+            "install".to_string(),
+            PYTHON_VERSION.to_string(),
+        ],
+        uv.project,
+        Some(&python_install_dir),
+    )
+    .await?;
+    run_async(
+        uv.executable,
+        &[
+            "venv".to_string(),
+            venv.to_string_lossy().to_string(),
+            "--python".to_string(),
+            PYTHON_VERSION.to_string(),
+            // The preceding `uv python install` provisions this runtime.
+            // Avoid querying Python executables found on the caller's PATH.
+            "--managed-python".to_string(),
+            "--seed".to_string(),
+            "--relocatable".to_string(),
+        ],
+        uv.project,
+        Some(&python_install_dir),
+    )
+    .await
+}
+
 pub(crate) async fn bootstrap_venv(
     venv: &Path,
     source_dir: &Path,
@@ -225,7 +269,6 @@ pub(crate) async fn bootstrap_venv(
     };
     let python = kernel_venv_python(venv);
 
-    let venv_str = venv.to_string_lossy().to_string();
     let python_str = python.to_string_lossy().to_string();
     let mut install_args = vec![
         "pip".to_string(),
@@ -239,33 +282,14 @@ pub(crate) async fn bootstrap_venv(
         install_args.push(uv_arg.to_string());
     }
 
+    create_venv(&uv_command, venv).await?;
     run_async(
         uv_command.executable,
-        &[
-            "python".to_string(),
-            "install".to_string(),
-            PYTHON_VERSION.to_string(),
-        ],
+        &install_args,
         uv_command.project,
+        None,
     )
     .await?;
-    run_async(
-        uv_command.executable,
-        &[
-            "venv".to_string(),
-            venv_str,
-            "--python".to_string(),
-            PYTHON_VERSION.to_string(),
-            // The preceding `uv python install` provisions this runtime.
-            // Avoid querying Python executables found on the caller's PATH.
-            "--managed-python".to_string(),
-            "--seed".to_string(),
-            "--relocatable".to_string(),
-        ],
-        uv_command.project,
-    )
-    .await?;
-    run_async(uv_command.executable, &install_args, uv_command.project).await?;
     sync_python_skills(
         &uv_command,
         venv,
@@ -363,7 +387,7 @@ pub(crate) async fn sync_python_skills(
                 python_str.clone(),
             ];
             uninstall_args.extend(shadowing.iter().cloned());
-            if let Err(error) = run_async(uv.executable, &uninstall_args, uv.project).await {
+            if let Err(error) = run_async(uv.executable, &uninstall_args, uv.project, None).await {
                 options.report(&format!(
                     "Warning: failed to uninstall the Python skill distributions this sync replaces ({shadowing:?}); the next session retries: {error}"
                 ));
@@ -386,7 +410,7 @@ pub(crate) async fn sync_python_skills(
             install_args.push("--editable".to_string());
             install_args.push(skill.package_path.clone());
         }
-        if run_async(uv.executable, &install_args, uv.project)
+        if run_async(uv.executable, &install_args, uv.project, None)
             .await
             .is_ok()
         {
@@ -408,6 +432,7 @@ pub(crate) async fn sync_python_skills(
                         skill.package_path.clone(),
                     ],
                     uv.project,
+                    None,
                 )
                 .await;
                 match result {

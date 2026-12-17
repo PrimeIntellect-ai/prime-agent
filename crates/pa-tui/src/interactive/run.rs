@@ -649,6 +649,7 @@ async fn run_interactive_surface(
                         agents_view_notice: Some(format!(
                             "Session {selector} is no longer running — pick a session to continue."
                         )),
+                        attach_target_gone: true,
                         frames,
                         ..Default::default()
                     });
@@ -818,6 +819,7 @@ async fn run_interactive_surface(
                 copies: Vec::new(),
                 opened_urls: Vec::new(),
                 agents_view_notice: None,
+                attach_target_gone: false,
                 handoff_seeds: 0,
             });
         }
@@ -1645,6 +1647,16 @@ async fn run_interactive_surface(
                             Ok(crate::session_ui::ReattachOutcome::AttachBudgetExceeded) => {
                                 session.connection_event(ConnectionEvent::RestoreRetry, &mut view);
                             }
+                            // A supervisor still in its stop pass refuses the attach: like a
+                            // failed connect, the daemon is not up yet, so the driver backs off
+                            // quietly until the next supervisor answers or the window ends.
+                            Err(error)
+                                if crate::daemon_client::is_supervisor_shutting_down_rejection(
+                                    &error,
+                                ) =>
+                            {
+                                session.connection_event(ConnectionEvent::ConnectFailed, &mut view);
+                            }
                             Err(error) => {
                                 if let ConnectionEffect::Exit { .. } = session.connection_event(
                                     ConnectionEvent::ReattachFailed(format!("{error:#}")),
@@ -1979,6 +1991,7 @@ async fn run_interactive_surface(
         } else {
             None
         },
+        attach_target_gone: false,
         handoff_seeds: view.handoff_seeds,
     };
     // The agents-view handoff's background detach owns this connection now; every other exit

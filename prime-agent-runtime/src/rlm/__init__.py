@@ -152,9 +152,10 @@ class RLMInboxMessage:
     milestone, the cell id of a background cell completion, the child's
     session name of a child lifecycle notice, or the job id of a
     heartbeat fire; `meta` carries the notice's metadata
-    (pid/command/exitCode/exitClass, the run's fields, the message id,
-    sender and family relationship, the child's status and ids, or the
-    fired heartbeat's job fields).
+    (pid/command/exitCode/exitClass, with exitClass `success`,
+    `failure`, or `stopped` after an explicit kill; the run's fields,
+    the message id, sender and family relationship, the child's status
+    and ids, or the fired heartbeat's job fields).
     """
 
     id: str

@@ -95,8 +95,8 @@ where
 
 /// The shared reader body: one reader per process, joined across surfaces. Each
 /// chunk — one terminal write — is repaired ([`merge_legacy_meta_escapes`], then
-/// the [`SequenceGuard`]) and classified ([`filter_enhanced_key_events`]) before
-/// any of it reaches the surface.
+/// the [`SequenceGuard`]) and filtered ([`forward`]) before any of it reaches the
+/// surface.
 fn spawn_reader<F>(mut on_input: F)
 where
     F: FnMut(ReaderInput) -> bool + Send + 'static,
@@ -340,48 +340,20 @@ fn forward(outputs: Vec<GuardOutput>, on_input: &mut dyn FnMut(ReaderInput) -> b
     if let Some((text, _)) = burst_text(&outputs).filter(|(text, _)| is_raw_multiline_paste(text)) {
         return on_input(ReaderInput::BurstPaste(text));
     }
-    // The dispatch filters run after the guard — a reassembled sequence can complete mid-round, and
-    // its synthesized form must pass them like a parsed event. Mouse reports keep their stream
-    // slots.
-    let mut inputs = Vec::with_capacity(outputs.len());
-    let mut key_run: Vec<Event> = Vec::new();
+    // The dispatch filter runs after the guard: a reassembled sequence can complete mid-round, and
+    // its synthesized form must pass it like a parsed event. Key releases drop (no surface opts
+    // in); everything else forwards in stream order.
     for output in outputs {
-        match output {
-            GuardOutput::Event(event) => key_run.push(event),
-            GuardOutput::Mouse(report) => {
-                inputs.extend(
-                    filter_enhanced_key_events(std::mem::take(&mut key_run))
-                        .into_iter()
-                        .map(ReaderInput::Event),
-                );
-                inputs.push(ReaderInput::Mouse(report));
-            }
-        }
-    }
-    inputs.extend(
-        filter_enhanced_key_events(key_run)
-            .into_iter()
-            .map(ReaderInput::Event),
-    );
-    for input in inputs {
+        let input = match output {
+            GuardOutput::Event(event) if is_key_release(&event) => continue,
+            GuardOutput::Event(event) => ReaderInput::Event(event),
+            GuardOutput::Mouse(report) => ReaderInput::Mouse(report),
+        };
         if !on_input(input) {
             return false;
         }
     }
     true
-}
-
-/// The enhanced-key dispatch filter, applied to one terminal write:
-/// key releases are dropped before any surface sees them (no surface opts in).
-///
-/// Kitty-printable twin dedup (`CSI <cp>u` followed by its raw UTF-8 duplicate) runs earlier in
-/// the vendored crossterm Unix byte parser, where the two encodings are still distinguishable.
-/// Guessing by event equality here dropped real doubled characters arriving in one chunk (#3250).
-fn filter_enhanced_key_events(events: Vec<Event>) -> Vec<Event> {
-    events
-        .into_iter()
-        .filter(|event| !is_key_release(event))
-        .collect()
 }
 
 /// macOS-Terminal legacy-meta repair (TS `matchesKey`'s double-ESC branch): with "use option as
@@ -730,12 +702,14 @@ mod tests {
             KeyModifiers::CONTROL,
             KeyEventKind::Release,
         );
-        let chunk = vec![press('a'), release, up_release, ctrl_c_release, press('b')];
-        let filtered = filter_enhanced_key_events(chunk);
-        let ids: Vec<String> = filtered
+        let outputs = [press('a'), release, up_release, ctrl_c_release, press('b')]
+            .into_iter()
+            .map(GuardOutput::Event)
+            .collect();
+        let ids: Vec<String> = collect_forwarded(outputs)
             .iter()
-            .map(|event| {
-                let Event::Key(key) = event else {
+            .map(|input| {
+                let ReaderInput::Event(Event::Key(key)) = input else {
                     unreachable!()
                 };
                 crate::keys::key_event_to_id(key).unwrap()
@@ -779,14 +753,6 @@ mod tests {
                     .collect();
                 assert_eq!(got, sample, "kitty={kitty}: sample {sample:?} lost chars");
             }
-            // Key releases still drop while adjacent identical presses survive.
-            let release = key_with_kind(
-                KeyCode::Char('a'),
-                KeyModifiers::NONE,
-                KeyEventKind::Release,
-            );
-            let filtered = filter_enhanced_key_events(vec![press('a'), release, press('a')]);
-            assert_eq!(filtered.len(), 2, "kitty={kitty}: key release must drop");
         }
         crate::enhanced_keys::set_kitty_active_for_tests(false);
     }
