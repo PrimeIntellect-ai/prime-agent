@@ -842,22 +842,17 @@ impl Supervisor {
         let DaemonCommand::Create {
             session_path: Some(session_path),
             config,
-            runtime_metadata,
             ..
         } = command
         else {
             return scope;
         };
         let config_obj = config.as_ref().and_then(Value::as_object);
-        let meta_obj = runtime_metadata.as_ref().and_then(Value::as_object);
         let has_explicit_depth = config_obj
             .and_then(|cfg| cfg.get("rlmDepth"))
-            .or_else(|| meta_obj.and_then(|meta| meta.get("rlmDepth")))
             .and_then(Value::as_u64)
             .is_some();
-        let has_explicit_parent =
-            scope.parent_session_path.is_some() || scope.parent_session_id.is_some();
-        if has_explicit_depth && has_explicit_parent {
+        if has_explicit_depth && scope.parent_session_path.is_some() {
             return scope;
         }
         let Ok(mut expanded) = paths::expand_tilde(session_path) else {
@@ -921,9 +916,11 @@ impl Supervisor {
         if !has_explicit_depth {
             scope.depth = saved_depth;
         }
-        if !has_explicit_parent {
-            scope.parent_session_id = saved_parent_id;
+        if scope.parent_session_path.is_none() {
             scope.parent_session_path = saved_parent_path;
+        }
+        if scope.parent_session_id.is_none() {
+            scope.parent_session_id = saved_parent_id;
         }
         scope
     }
