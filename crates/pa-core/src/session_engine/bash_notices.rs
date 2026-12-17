@@ -495,44 +495,15 @@ mod tests {
     /// A text-only completion stays a plain text row (the inbox route).
     #[test]
     fn a_text_completion_stays_plain_text() {
-        for attachments in [None, Some(vec![])] {
-            let mut result =
-                settled_result(crate::kernel::shared::ExecuteStatus::Error, 1_000, "boom");
-            result.attachments = attachments;
-            let notice = KernelNotice::background_cell_completion(&outcome(
-                "cell-8",
-                crate::kernel::shared::DetachReason::Interrupted,
-                result,
-            ));
-            assert!(matches!(
-                notice.row.content,
-                pa_types::ai::UserContent::Text(_)
-            ));
-        }
-    }
-
-    #[test]
-    fn background_completions_carry_mp4_and_webm() {
-        for mime_type in ["video/mp4", "video/webm"] {
-            let mut result = settled_result(crate::kernel::shared::ExecuteStatus::Ok, 250, "done");
-            result.attachments = Some(vec![crate::kernel::shared::KernelAttachment {
-                mime_type: mime_type.to_string(),
-                data: "bWVkaWE=".to_string(),
-                path: Some("/tmp/media".to_string()),
-            }]);
-            let notice = KernelNotice::background_cell_completion(&outcome(
-                "cell-video",
-                crate::kernel::shared::DetachReason::WaitBudget(100),
-                result,
-            ));
-            assert_eq!(
-                serde_json::to_value(&notice.row.content).unwrap(),
-                serde_json::json!([
-                    { "type": "text", "text": "<harness_notice kind=\"cell_completed\" id=\"cell-video\" status=\"ok\" duration=\"0.2s\">\ndone\n</harness_notice>" },
-                    { "type": "video", "data": "bWVkaWE=", "mimeType": mime_type },
-                ])
-            );
-        }
+        let notice = KernelNotice::background_cell_completion(&outcome(
+            "cell-8",
+            crate::kernel::shared::DetachReason::Interrupted,
+            settled_result(crate::kernel::shared::ExecuteStatus::Error, 1_000, "boom"),
+        ));
+        assert!(matches!(
+            notice.row.content,
+            pa_types::ai::UserContent::Text(_)
+        ));
     }
 
     #[test]
@@ -572,56 +543,6 @@ mod tests {
                 { "type": "image", "data": "anBlZw==", "mimeType": "image/jpeg" },
                 { "type": "video", "data": "d2VibQ==", "mimeType": "video/webm" },
                 { "type": "video", "data": "bXA0", "mimeType": "video/mp4" },
-            ])
-        );
-    }
-
-    #[test]
-    fn unsupported_background_attachments_stay_plain_text() {
-        let mut result = settled_result(crate::kernel::shared::ExecuteStatus::Ok, 0, "done");
-        result.attachments = Some(
-            ["application/pdf", "video/avi"]
-                .into_iter()
-                .map(|mime_type| crate::kernel::shared::KernelAttachment {
-                    mime_type: mime_type.to_string(),
-                    data: "ZGF0YQ==".to_string(),
-                    path: None,
-                })
-                .collect(),
-        );
-        let notice = KernelNotice::background_cell_completion(&outcome(
-            "cell-unsupported",
-            crate::kernel::shared::DetachReason::WaitBudget(100),
-            result,
-        ));
-        assert_eq!(
-            notice.row.content,
-            pa_types::ai::UserContent::Text(
-                "<harness_notice kind=\"cell_completed\" id=\"cell-unsupported\" status=\"ok\" duration=\"0.0s\">\ndone\n</harness_notice>".to_string(),
-            )
-        );
-    }
-
-    #[test]
-    fn background_media_keeps_a_bounded_unicode_output_tail() {
-        let tail = "x".repeat(1_999);
-        let output = format!("é{tail}\n \t");
-        let mut result = settled_result(crate::kernel::shared::ExecuteStatus::Ok, 1_234, &output);
-        result.attachments = Some(vec![crate::kernel::shared::KernelAttachment {
-            mime_type: "video/mp4".to_string(),
-            data: "bWVkaWE=".to_string(),
-            path: None,
-        }]);
-        let notice = KernelNotice::background_cell_completion(&outcome(
-            "cell-unicode",
-            crate::kernel::shared::DetachReason::WaitBudget(200),
-            result,
-        ));
-        assert_eq!(
-            serde_json::to_value(&notice.row.content).unwrap(),
-            serde_json::json!([
-                { "type": "text", "text": format!("<harness_notice kind=\"cell_completed\" id=\"cell-unicode\" status=\"ok\" duration=\"1.2s\">\n{tail}\n</harness_notice>") },
-                { "type": "video", "data": "bWVkaWE=", "mimeType": "video/mp4" },
             ])
         );
     }

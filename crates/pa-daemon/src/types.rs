@@ -87,8 +87,9 @@ pub struct SessionSummary {
     pub has_running_subagents: bool,
     /// Live background work whose completion wakes this session:
     /// non-persistent background `bash(...)` jobs and detached or
-    /// auto-backgrounded Python cells. Persistent shells are excluded
-    /// (a long-lived server never wakes the session).
+    /// auto-backgrounded Python cells. Persistent shells are excluded:
+    /// they may run indefinitely (a server), so they must not hold the
+    /// session `working`; their exit still notifies it.
     #[serde(default)]
     pub has_background_wake_work: bool,
     pub attached_clients: u32,

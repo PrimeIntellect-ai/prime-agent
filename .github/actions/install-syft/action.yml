@@ -3,16 +3,8 @@ description: Put the pinned syft release on PATH with retry resilience and SHA-2
 runs:
   using: composite
   steps:
-    - name: Restore syft cache
-      id: cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/syft-1.51.1
-        key: syft-v1-${{ runner.os }}-${{ runner.arch }}-1.51.1
     - name: Download and verify syft
       shell: bash
-      env:
-        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         version=1.51.1
@@ -28,40 +20,15 @@ runs:
             echo "::error::no pinned syft build for $(uname -s)-$(uname -m)"
             exit 1 ;;
         esac
-        if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${install_dir}/syft" ]; then
-          mkdir -p "${install_dir}"
-          archive="${install_dir}/syft.tar.gz"
-          url="https://github.com/anchore/syft/releases/download/v${version}/syft_${version}_${asset}.tar.gz"
-          downloaded=false
-          delay=2
-          for attempt in 1 2 3 4 5; do
-            if curl --fail --show-error --silent --location \
-                --retry 5 --retry-delay 2 --retry-all-errors \
-                --connect-timeout 15 --max-time 120 \
-                "${url}" --output "${archive}"; then
-              downloaded=true
-              break
-            fi
-            rm -f "${archive}"
-            if [ "${attempt}" -lt 5 ]; then
-              echo "::warning::syft download attempt ${attempt}/5 failed; retrying in ${delay}s"
-              sleep "${delay}"
-              delay=$((delay * 2))
-            fi
-          done
-          if [ "${downloaded}" != "true" ]; then
-            echo "::error::failed to download syft v${version} (${asset}) after 5 attempts"
-            exit 1
-          fi
-          echo "${sha256}  ${archive}" | sha256sum --check --strict
-          tar -xzf "${archive}" --directory "${install_dir}" syft
-          rm -f "${archive}"
-        fi
+        mkdir -p "${install_dir}"
+        archive="${install_dir}/syft.tar.gz"
+        url="https://github.com/anchore/syft/releases/download/v${version}/syft_${version}_${asset}.tar.gz"
+        curl --fail --show-error --silent --location \
+          --retry 5 --retry-delay 2 --retry-all-errors \
+          --connect-timeout 15 --max-time 120 \
+          "${url}" --output "${archive}"
+        echo "${sha256}  ${archive}" | sha256sum --check --strict
+        tar -xzf "${archive}" --directory "${install_dir}" syft
+        rm -f "${archive}"
         "${install_dir}/syft" version
         echo "${install_dir}" >> "${GITHUB_PATH}"
-    - name: Save syft cache
-      if: steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
-      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ${{ runner.temp }}/syft-1.51.1
-        key: syft-v1-${{ runner.os }}-${{ runner.arch }}-1.51.1

@@ -1,10 +1,9 @@
 //! Session lifecycle on the worker: shutdown, replacement handoff,
 //! resume, compaction triggers, and the wait-for-settled arms.
 use super::{
-    json, queue_lanes, queued_bash_completion_notices, queued_cell_completion_deliveries,
-    response_failure, response_success, session_snapshot, AgentSessionEngine, DaemonResponse,
-    QueueCheckpoint, QueuePriority, QueuedItem, SessionCore, SessionFile, TurnPolicy, Value,
-    Worker, SIDE_QUESTION_SETTLE_TIMEOUT,
+    json, queue_lanes, queued_completion_delivery_rows, response_failure, response_success,
+    session_snapshot, AgentSessionEngine, DaemonResponse, QueueCheckpoint, QueuePriority,
+    QueuedItem, SessionCore, SessionFile, TurnPolicy, Value, Worker, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 
 /// How long the shutdown waits for the connections' fan-outs to flush.
@@ -971,6 +970,32 @@ impl Worker {
         }
     }
 
+    fn headless_background_hold_locked(&self, core: &SessionCore, detached: usize) -> bool {
+        if Self::headless_abort_terminal(core) {
+            return false;
+        }
+        let awaited = self.pending_awaited_bash_snapshots();
+        let queued = if self.input_pauses.paused() {
+            0
+        } else {
+            queued_completion_deliveries(core)
+        };
+        core.busy || detached > 0 || awaited > 0 || queued > 0
+    }
+
+    #[cfg(test)]
+    fn headless_background_hold(&self) -> bool {
+        let detached = self.pending_detached_completions();
+        let core = self.core.lock().unwrap();
+        self.headless_background_hold_locked(&core, detached)
+    }
+
+    fn pending_awaited_bash_snapshots(&self) -> usize {
+        self.agent_engine
+            .as_ref()
+            .map_or(0, |engine| engine.pending_awaited_bash_snapshots())
+    }
+
     pub(crate) async fn handle_wait_for_headless_completion(
         &self,
         payload: &Value,
@@ -984,10 +1009,7 @@ impl Worker {
         // that wait, an abort-owned suspension ends the hold.
         self.hold_for_background_completions(
             || self.wait_until_quiescent_or_aborted(payload),
-            |core, detached| {
-                !Self::headless_abort_terminal(core)
-                    && (core.busy || detached > 0 || queued_cell_completion_deliveries(core) > 0)
-            },
+            |core, detached| self.headless_background_hold_locked(core, detached),
         )
         .await;
         // The idle wait finished, so no turn holds the accounting state;
@@ -1035,11 +1057,13 @@ pub(super) fn active_lifecycle(runtime_kind: &str, messageless: bool, busy: bool
     }
 }
 
-/// The completion notices still queued for delivery: `[bash-done]` rows and
+/// The completion notices still queued for delivery: `[bash-done]` rows,
 /// pending cell deliveries (a full `[cell-done]` row or the coalesced inbox
-/// arrival that covers one).
+/// arrival that covers one), and the coalesced inbox arrival rows that
+/// cover a bash completion — a coalesced row covering both a cell and a
+/// bash completion is one pending delivery, so it counts once.
 fn queued_completion_deliveries(core: &SessionCore) -> usize {
-    queued_bash_completion_notices(core) + queued_cell_completion_deliveries(core)
+    queued_completion_delivery_rows(core)
 }
 
 #[cfg(test)]
@@ -1137,7 +1161,8 @@ mod tests {
                 && event["message"]["isError"] == json!(true)
         }) {
             panic!(
-                "the cell failed — this test needs the kernel environment                  (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
+                "the cell failed — this test needs the kernel environment \
+                 (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
             );
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1513,6 +1538,164 @@ mod tests {
         .await
         .expect("barrier must not deadlock on queued cell notice after abort");
         assert!(response.success, "barrier failed: {response:?}");
+    }
+
+    /// A bare worker config for the headless-hold predicate tests: no
+    /// engine script, so nothing runs turns and the pushed rows stay
+    /// queued (the runner only wakes on `work_notify`, which these tests
+    /// never fire).
+    fn hold_predicate_worker(name: &str) -> std::sync::Arc<Worker> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: format!("{name}-session"),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: None,
+        };
+        std::sync::Arc::new(Worker::new(config, None))
+    }
+
+    fn queued_row(custom_message: serde_json::Value) -> crate::worker::queue::QueuedItem {
+        crate::worker::queue::QueuedItem {
+            message: "row".to_string(),
+            priority: crate::worker::QueuePriority::Background,
+            preview: None,
+            custom_message: Some(custom_message),
+            agent_message: None,
+            queue_key: None,
+            admission_id: None,
+            images: Vec::new(),
+            done: None,
+            queue_visible: true,
+            policy: crate::worker::queue::TurnPolicy::Queued,
+            forced_batch: false,
+        }
+    }
+
+    /// The headless hold counts a bash completion routed through the
+    /// default inbox: the awaited command's `active: false` already
+    /// cleared the awaited count, so the coalesced arrival row carrying
+    /// its `coversBashDone` bit is the only pending-work signal left —
+    /// the barrier must hold until the row delivers, not answer while
+    /// the result is still queued.
+    #[tokio::test]
+    async fn the_headless_hold_counts_an_inbox_routed_bash_completion() {
+        let worker = hold_predicate_worker("inbox-bash-hold");
+        let covering = queued_row(pa_core::session_engine::inbox::create_inbox_notice_row(
+            "[inbox 12:00 UTC] 1 new message (bash-done)",
+            pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+            1,
+            true,
+            false,
+            true,
+            false,
+            1_730_000_000_000,
+        ));
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.push_back(covering);
+        }
+        assert!(
+            worker.headless_background_hold(),
+            "the inbox-routed bash completion must hold the barrier"
+        );
+        // The same row without the bit (an agent-message-only batch)
+        // holds nothing on its own.
+        let uncovered = queued_row(pa_core::session_engine::inbox::create_inbox_notice_row(
+            "[inbox 12:00 UTC] 1 new message (agent-message)",
+            pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+            1,
+            true,
+            false,
+            false,
+            false,
+            1_730_000_000_000,
+        ));
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.clear();
+            core.steering.push_back(uncovered);
+        }
+        assert!(
+            !worker.headless_background_hold(),
+            "an arrival row without a bash completion must not hold the barrier"
+        );
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
+    }
+
+    /// A coalesced inbox arrival that covers both a cell and a bash
+    /// completion is one pending delivery row: the outstanding-background
+    /// counts must not double it (the headless hold and the status keys
+    /// read the union of rows, one count per row).
+    #[tokio::test]
+    async fn a_coalesced_row_covering_cell_and_bash_counts_once() {
+        let worker = hold_predicate_worker("coalesced-once");
+        let covering = queued_row(pa_core::session_engine::inbox::create_inbox_notice_row(
+            "[inbox 12:00 UTC] 2 new messages (cell-done, bash-done)",
+            pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+            2,
+            true,
+            true,
+            true,
+            false,
+            1_730_000_000_000,
+        ));
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.push_back(covering);
+        }
+        let core = worker.core.lock().unwrap();
+        assert_eq!(
+            queued_completion_deliveries(&core),
+            1,
+            "one coalesced row covering both a cell and a bash completion is one delivery"
+        );
+        assert_eq!(worker.outstanding_background_jobs_locked(&core), 1);
+        drop(core);
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
+    }
+
+    /// While an input-pause lease holds the queue, the turn runner parks
+    /// and a queued completion row can never drain: the headless hold
+    /// must not count it, so the barrier answers the paused session's
+    /// status instead of spinning on the row.
+    #[tokio::test]
+    async fn the_headless_hold_ignores_undrainable_rows_while_an_input_pause_is_held() {
+        let worker = hold_predicate_worker("pause-bash-hold");
+        let notice = queued_row(json!({
+            "role": "custom",
+            "customType": pa_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+            "content": "[bash-done pid:4321 exit:0]",
+            "display": true,
+        }));
+        {
+            let mut core = worker.core.lock().unwrap();
+            core.steering.push_back(notice);
+        }
+        assert!(
+            worker.headless_background_hold(),
+            "the queued bash completion must hold the barrier"
+        );
+        let pause = worker.hold_queued_work_pause("headless-hold-test");
+        assert!(
+            !worker.headless_background_hold(),
+            "a paused queue's undrainable row must not hold the barrier"
+        );
+        drop(pause);
+        assert!(
+            worker.headless_background_hold(),
+            "releasing the pause restores the hold"
+        );
+        let mut core = worker.core.lock().unwrap();
+        core.steering.clear();
     }
 
     #[tokio::test]

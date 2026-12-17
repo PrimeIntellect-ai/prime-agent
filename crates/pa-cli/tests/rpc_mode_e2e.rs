@@ -1622,8 +1622,6 @@ fn rpc_compact_flush_is_bounded_against_a_stalled_reader() {
     assert_eq!(response["success"], true, "the response: {response}");
 }
 
-/// The prompt-admitted `/compact`'s frames ride the prompt-response buffer (TS
-/// `promptResponsePending`) and publish AFTER the response.
 /// Discussion #4594: on Windows, the startup resume path panicked before
 /// `get_state` could answer, because the synchronous session open guard
 /// dialed the daemon through the blocking named-pipe client from inside the
@@ -1805,6 +1803,8 @@ fn rpc_disc_4594_switch_session_answers_the_matching_id() {
     client.spawn_stderr = None;
 }
 
+/// The prompt-admitted `/compact`'s frames ride the prompt-response buffer (TS
+/// `promptResponsePending`) and publish AFTER the response.
 #[test]
 fn rpc_prompt_admitted_compact_frames_flush_after_the_response() {
     let home = tempfile::TempDir::new().unwrap();

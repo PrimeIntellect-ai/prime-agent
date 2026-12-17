@@ -294,9 +294,13 @@ impl PendingDetachedCompletions {
         self.count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Wait for the next detached completion hold release.
+    /// Wait for the next detached completion hold or awaited-bash release.
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
+    }
+
+    pub fn notify_release(&self) {
+        self.notify.notify_waiters();
     }
 
     /// Acquire a residency hold for one detached cell until dropped.

@@ -52,6 +52,10 @@ pub type ShouldStopAfterTurnFn = Arc<
 
 /// Called synchronously after a completed turn and before polling for another
 /// turn; never checked before the initial assistant turn.
+/// Fired at the start of every agent run so per-run state (the busy-wait
+/// spin detector's streak) resets at each new turn sequence.
+pub type OnRunStartFn = Arc<dyn Fn() + Send + Sync>;
+
 pub type ShouldStopBeforeTurnFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Returns steering messages to inject mid-run.

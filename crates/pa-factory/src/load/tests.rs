@@ -682,44 +682,28 @@ fn params_are_refused_not_dropped() {
 }
 
 #[test]
-fn join_plus_plain_edge_one_member_join_and_unloadable_spec_are_refused() {
+fn convert_refuses_invalid_joins_and_unloadable_specs_before_writing() {
     let state =
         |id: &str, entry: bool| json!({"id": id, "entry": entry, "subagent": {"prompt": "P."}});
+    let refusal = |spec: Value| convert_spec(&spec, &meta("a")).unwrap_err().join("\n");
 
-    // 1. State reached by both a join and a plain edge (outside or inside the join).
-    let join_plus_outside = json!({
-        "states": [state("a", true), state("b", true), state("c", true), state("d", false)],
-        "transitions": [
-            {"from": ["a", "b"], "to": "d"},
-            {"from": "c", "to": "d"},
-        ],
-    });
-    assert_eq!(
-        convert_spec(&join_plus_outside, &meta("a")).unwrap_err(),
-        ["state \"d\" is reached by both a join and a plain transition, which machine.toml cannot express"]
-    );
+    // The round-trip load reports a plain edge into a join, in either order.
+    for transitions in [
+        json!([{"from": ["a", "b"], "to": "d"}, {"from": "c", "to": "d"}]),
+        json!([{"from": "c", "to": "d"}, {"from": ["a", "b"], "to": "d"}]),
+    ] {
+        let spec = json!({
+            "states": [state("a", true), state("b", true), state("c", true), state("d", false)],
+            "transitions": transitions,
+        });
+        assert!(refusal(spec).contains("d joins a, b; add c to its join list or route elsewhere"));
+    }
 
-    let plain_then_join = json!({
-        "states": [state("a", true), state("b", true), state("c", true), state("d", false)],
-        "transitions": [
-            {"from": "c", "to": "d"},
-            {"from": ["a", "b"], "to": "d"},
-        ],
-    });
-    assert_eq!(
-        convert_spec(&plain_then_join, &meta("a")).unwrap_err(),
-        ["state \"d\" is reached by both a join and a plain transition, which machine.toml cannot express"]
-    );
-
-    // 2. A one-member join (and empty join).
     let one_member_join = json!({
         "states": [state("a", true), state("b", false)],
         "transitions": [{"from": ["a"], "to": "b"}],
     });
-    assert_eq!(
-        convert_spec(&one_member_join, &meta("a")).unwrap_err(),
-        ["a join ending at state \"b\" needs at least two members"]
-    );
+    assert!(refusal(one_member_join).contains("a join waits for two or more states"));
 
     let empty_join = json!({
         "states": [state("a", true), state("b", false)],
@@ -727,19 +711,14 @@ fn join_plus_plain_edge_one_member_join_and_unloadable_spec_are_refused() {
     });
     assert_eq!(
         convert_spec(&empty_join, &meta("a")).unwrap_err(),
-        ["a join ending at state \"b\" needs at least two members"]
+        ["the join ending at state \"b\" has no members"]
     );
 
-    // 3. Round-trip loader validation refuses any other unloadable directory (e.g. no entry state).
     let no_entry = json!({
         "states": [state("a", false), state("b", false)],
         "transitions": [{"from": "a", "to": "b"}],
     });
-    let errors = convert_spec(&no_entry, &meta("a")).unwrap_err();
-    assert!(
-        errors.iter().any(|error| error.contains("no entry state")),
-        "expected round-trip loader rejection for missing entry state, got: {errors:?}"
-    );
+    assert!(refusal(no_entry).contains("no entry state"));
 }
 
 #[test]

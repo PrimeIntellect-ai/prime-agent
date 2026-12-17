@@ -347,9 +347,14 @@ fn run_rpc_mode(options: &RunOptions) -> Result<i32, String> {
             rt.block_on(rpc_mode_main(&options))
         })
         .map_err(|error| format!("could not start the rpc mode thread: {error}"))?;
-    worker
-        .join()
-        .map_err(|error| format!("the rpc mode thread failed: {error:?}"))?
+    worker.join().map_err(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        format!("the rpc mode thread panicked: {reason}")
+    })?
 }
 
 async fn rpc_mode_main(options: &RunOptions) -> Result<i32, String> {

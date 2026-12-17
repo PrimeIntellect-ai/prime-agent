@@ -1,0 +1,3 @@
+- `apply_patch` can now delete binary and non-UTF-8 files.
+- `apply_patch` refuses a patch that edits one file through two spellings (case variants on case-insensitive filesystems such as macOS, or hard links) instead of silently dropping the first edit.
+- `apply_patch` ambiguity errors now name the file and hunk.
