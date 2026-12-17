@@ -1,0 +1,1 @@
+- Showed a needs-attention indicator in compatible terminals for sign-in prompts, onboarding choices and confirmations without sharing their contents.

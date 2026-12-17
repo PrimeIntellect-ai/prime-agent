@@ -406,16 +406,15 @@ fn with_usage_estimate(
     if let Some(session_id) = session_id {
         if !cache_retention_none.unwrap_or(false) {
             let mut cache = prompt_cache.lock().unwrap();
-            if let Some(previous_prompt) = cache.get(&session_id).cloned() {
-                let cached_chars = common_prefix_length(&previous_prompt, &prompt_text);
-                let cached_prefix: String = previous_prompt.chars().take(cached_chars).collect();
+            if let Some(previous_prompt) = cache.get(&session_id) {
+                let cached_chars = common_prefix_length(previous_prompt, &prompt_text);
+                let cached_prefix: String = prompt_text.chars().take(cached_chars).collect();
                 cache_read = estimate_tokens(&cached_prefix);
-                let remaining: String = prompt_text.chars().skip(cached_chars).collect();
-                cache_write = estimate_tokens(&remaining);
-                input = prompt_tokens.saturating_sub(cache_read);
-            } else {
-                cache_write = prompt_tokens;
             }
+            // As with real providers, `input` counts only tokens neither read from nor written
+            // to the cache. The uncached remainder is written, so `input` is zero.
+            cache_write = prompt_tokens - cache_read;
+            input = 0;
             cache.insert(session_id, prompt_text);
         }
     }

@@ -6,6 +6,7 @@
 mod geometry;
 pub(crate) use geometry::{markdown_row_count, markdown_row_count_tagged};
 mod inline;
+mod math;
 #[cfg(test)]
 mod tests;
 

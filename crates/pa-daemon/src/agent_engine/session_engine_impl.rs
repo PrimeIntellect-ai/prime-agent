@@ -666,6 +666,10 @@ impl SessionEngine for AgentSessionEngine {
             .is_some_and(|children| children.has_running_children())
     }
 
+    fn has_background_wake_work(&self) -> bool {
+        self.background_work_count() > 0
+    }
+
     /// `compact` over the hosted pa-core session: the session summarizes
     /// its own branch, persists the entry on its in-memory store, and
     /// rebuilds the loop context; the worker persists the durable entry.
@@ -742,9 +746,9 @@ impl SessionEngine for AgentSessionEngine {
             }
         };
         match compaction {
-            pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
+            pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip) => {
                 CompactionOutcome::Skipped {
-                    message: message.to_string(),
+                    message: skip.user_message().to_string(),
                 }
             }
             pa_core::session_engine::compact_session::CompactOutcome::Ran(run) => {

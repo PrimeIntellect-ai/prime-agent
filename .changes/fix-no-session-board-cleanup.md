@@ -1,0 +1,1 @@
+- A `--no-session` tree now removes its temporary swarm board directory when the root session closes, and a passivated child of such a tree keeps the shared board when it wakes.

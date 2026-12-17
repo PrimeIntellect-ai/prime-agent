@@ -423,71 +423,54 @@ class BashSnapshot:
     output: str
     duration: float
     result_time: datetime
-    handle: "BashHandle | None" = None
-    # Snapshot-time liveness: answers `running` only when the snapshot was
-    # built without a handle (unit tests); with one, the handle's live
-    # group liveness is the truth.
-    _running: bool = True
+    handle: "BashHandle"
 
     @property
     def running(self) -> bool:
-        """Live group liveness of the underlying command through the handle,
-        or the snapshot-time value when no handle is attached."""
-        if self.handle is not None:
-            return self.handle.running
-        return self._running
+        """Live group liveness of the underlying command through the handle."""
+        return self.handle.running
 
     @property
     def exit_code(self) -> int | None:
-        """The finished command's exit code, or None while it still runs
-        (and for snapshots built without a handle): the handle's poll()
-        decides, so this flips from None the moment the result settles."""
+        """The finished command's exit code, or None while it still runs:
+        the handle's poll() decides, so this flips from None the moment the
+        result settles."""
         result = self.poll()
         return result.exit_code if result is not None else None
 
     def poll(self) -> "BashResult | None":
         """The handle's poll(): the final `BashResult` once the command
-        finished, None while it runs (and without a handle)."""
-        if self.handle is None:
-            return None
+        finished, None while it runs."""
         return self.handle.poll()
 
     def tail(self, n: int = 50) -> str:
-        """The handle's tail(): the last `n` lines of the live output (of
-        the frozen text when no handle is attached)."""
-        if self.handle is None:
-            return "\n".join(self.output.splitlines()[-n:])
+        """The handle's tail(): the last `n` lines of the live output."""
         return self.handle.tail(n)
 
     def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
-        """The handle's kill(): signal the process group; a no-op without a
-        handle or once the group is already reaped."""
-        if self.handle is not None:
-            self.handle.kill(sig, grace=grace)
+        """The handle's kill(): signal the process group; a no-op once the
+        group is already reaped."""
+        self.handle.kill(sig, grace=grace)
 
     def __await__(self) -> Generator[Any, None, "BashResult | BashSnapshot"]:
         """Awaiting the snapshot awaits its handle: a later await of a
         degraded handle only waits — bounded by the yield window while the
         command still runs, the final `BashResult` once it finished — never
         the kill-on-cancel of a first await."""
-        if self.handle is None:
-            raise RuntimeError("cannot await a BashSnapshot without a live handle")
         return self.handle.__await__()
 
     def directive(self) -> str:
         """The model-facing note for this snapshot: elapsed, result time,
         and the end-the-turn directive, in the stderr note's exact wording."""
-        pid = self.handle._pid if self.handle is not None else "unknown"
         return (
             f"bash: still running after {self.duration:g}s "
-            f"(pid {pid}, snapshot at "
+            f"(pid {self.handle._pid}, snapshot at "
             f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}). {_DEGRADE_DIRECTIVE}"
         )
 
     def __repr__(self) -> str:
-        pid = self.handle._pid if self.handle is not None else None
         return (
-            f"<BashSnapshot running pid={pid} "
+            f"<BashSnapshot running pid={self.handle._pid} "
             f"after {self.duration:g}s at "
             f"{self.result_time.strftime('%Y-%m-%dT%H:%M:%SZ')}: {_DEGRADE_DIRECTIVE}>"
         )

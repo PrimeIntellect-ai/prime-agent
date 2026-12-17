@@ -183,6 +183,12 @@ async fn drive_onboarding_pane(
             }
             Renderer::Headless { .. } => drive.renderer.render_headless_pane(view),
         }
+        if drive.renderer.is_terminal() {
+            crate::program_status::report(
+                crate::session_ui::overlay_program_status(view)
+                    .unwrap_or(crate::program_status::Status::Idle),
+            );
+        }
         let Some(crate::view::Overlay::Onboarding(mut pane)) = view.overlay.take() else {
             unreachable!("the pane mounts at the top of every iteration");
         };

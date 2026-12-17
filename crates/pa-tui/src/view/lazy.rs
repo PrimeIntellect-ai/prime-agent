@@ -163,8 +163,8 @@ impl AgentView {
 
     pub(super) fn cursor_leading_space(&self, index: usize) -> Option<bool> {
         match self.chat.get(index)? {
-            crate::chat::ChatEntry::BashExecution(card) => {
-                Some(!self.bash_suppresses_leading_space(index, card))
+            crate::chat::ChatEntry::BashExecution(_) => {
+                Some(!self.bash_suppresses_leading_space(index))
             }
             entry if entry.is_envelope_row() => Some(
                 self.conversation_leading(index, self.entry_detail(index).tool_output_expanded()),
@@ -173,6 +173,9 @@ impl AgentView {
         }
     }
 
+    /// A spacing-driven cursor can look past hidden entries to the prepended head, even
+    /// when it is not on the first entry. Only its leading blank can change; report it
+    /// without measuring the history.
     pub(super) fn prepend_cursor_spacing(&self, prepended: usize) -> Option<bool> {
         let (section, _) = self.sparse_window?.cursor?;
         let index = section.checked_sub(1)? + prepended;

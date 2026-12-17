@@ -594,18 +594,18 @@ fn budget_exhausted_stops_with_the_ts_budget_steer() {
     let engine = std::sync::Arc::new(engine);
     let goal_work = goal_admission_collector(&engine);
     let mut events: Vec<EngineEvent> = Vec::new();
-    // A tiny budget: the goal-start turn's usage crosses it (faux
-    // usage is estimated from the context).
+    // A tiny budget: the goal-start turn's output crosses it (the goal
+    // bills input + output, and the faux prompt is all cache-written).
     admit(
         &engine,
-        "/goal --budget 10 budget the runaway turn".to_string(),
+        "/goal --budget 3 budget the runaway turn".to_string(),
         &mut events,
     );
     let goal = engine.goal_state_value();
     assert_eq!(goal["status"], "budget_limited");
     assert_eq!(
         goal["lastReason"],
-        serde_json::json!("Reached 10 token goal budget")
+        serde_json::json!("Reached 3 token goal budget")
     );
     let work = goal_work.lock().unwrap();
     let [crate::engine::GoalTurnEndWork::BudgetLimitSteer(steer)] = work.as_slice() else {

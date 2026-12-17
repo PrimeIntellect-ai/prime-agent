@@ -623,7 +623,14 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("python_repl tool requires a code string"))?
                     .to_string();
-                let stop_note = match params.get("stop_cell").and_then(serde_json::Value::as_str) {
+                let stop_cell_id = match params.get("stop_cell") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(cell_id)) => {
+                        (!cell_id.trim().is_empty()).then_some(cell_id.as_str())
+                    }
+                    Some(_) => anyhow::bail!("python_repl stop_cell must be a string"),
+                };
+                let stop_note = match stop_cell_id {
                     None => None,
                     Some(cell_id) => Some(match options.provisioner.stop_cell(cell_id).await {
                         CellStop::NotRunning => anyhow::bail!(
@@ -834,6 +841,113 @@ mod tests {
                 "abcdé".to_string(),
                 "cdé12345".to_string()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cell_empty_whitespace_or_null_is_ignored_while_non_empty_unknown_and_non_string_fail(
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingKernel {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl KernelExecutor for RecordingKernel {
+            fn execute(&self, code: &str, _options: KernelExecuteOptions) -> ExecuteCellFuture {
+                self.events.lock().unwrap().push(format!("execute:{code}"));
+                Box::pin(async {
+                    Ok(ExecuteResult {
+                        stdout: "ok".to_string(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        struct IdleRecordingProvisioner {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl IpythonKernelProvisioner for IdleRecordingProvisioner {
+            fn ensure(
+                &self,
+                _on_progress: Option<BootstrapProgressHandler>,
+                _signal: Option<crate::tools::tool_definition::AbortSignal>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>
+            {
+                let kernel: Box<dyn KernelExecutor> = Box::new(RecordingKernel {
+                    events: Arc::clone(&self.events),
+                });
+                Box::pin(async move { Ok(kernel) })
+            }
+            fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+            fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+                self.events.lock().unwrap().push(format!("stop:{cell_id}"));
+                Box::pin(async { CellStop::NotRunning })
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let options = IpythonToolOptions {
+            provisioner: Arc::new(IdleRecordingProvisioner {
+                events: Arc::clone(&events),
+            }),
+            on_late_sent_agent_message: None,
+        };
+        let definition = create_ipython_tool_definition("", options);
+
+        for (label, value) in [
+            ("empty", json!("")),
+            ("whitespace", json!("   \t ")),
+            ("null", serde_json::Value::Null),
+        ] {
+            let result = (definition.execute)(
+                label,
+                json!({ "code": format!("print('{label}')"), "stop_cell": value }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label} stop_cell should be ignored: {err}"));
+            assert_eq!(
+                result.details.as_ref().expect("details")["status"],
+                json!("ok"),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "execute:print('empty')".to_string(),
+                "execute:print('whitespace')".to_string(),
+                "execute:print('null')".to_string(),
+            ]
+        );
+
+        let err = (definition.execute)(
+            "bad-id",
+            json!({ "code": "1 + 1", "stop_cell": "bad-id" }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("unknown non-empty stop_cell must still fail");
+        assert_eq!(
+            err.to_string(),
+            "No running backgrounded cell 'bad-id', so this cell did not run."
+        );
+
+        let non_str = (definition.execute)(
+            "non-str",
+            json!({ "code": "1 + 1", "stop_cell": 42 }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("non-string stop_cell must fail");
+        assert_eq!(
+            non_str.to_string(),
+            "python_repl stop_cell must be a string"
         );
     }
 }

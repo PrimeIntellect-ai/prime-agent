@@ -144,7 +144,7 @@ impl AgentView {
                 // plus its chrome), so the exact count reuses the render
                 // instead of duplicating the wrap/preview/status logic.
                 let cancel_hint = self.editor.keybindings().key_text("tui.select.cancel");
-                usize::from(!self.bash_suppresses_leading_space(index, card))
+                usize::from(!self.bash_suppresses_leading_space(index))
                     + crate::bash_card::render_bash_execution(
                         card,
                         self.pulse_frame,

@@ -1,0 +1,1 @@
+- Added the missing `subagent_effort: None` field to the `RlmSpawnRequest` test literal in `pa-cli::print_rlm`.

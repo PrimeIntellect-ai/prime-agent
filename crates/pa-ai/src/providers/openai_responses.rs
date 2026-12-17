@@ -85,17 +85,17 @@ pub struct OpenAIResponsesOptions {
     pub base: StreamOptions,
     pub reasoning_effort: Option<ModelThinkingLevel>,
     pub reasoning_summary: Option<ReasoningSummary>,
+    /// Overrides `base.service_tier` when set.
     pub service_tier: Option<ServiceTier>,
 }
 
 impl OpenAIResponsesOptions {
     pub fn from_base(base: StreamOptions) -> Self {
-        let service_tier = base.service_tier;
         Self {
             base,
             reasoning_effort: None,
             reasoning_summary: None,
-            service_tier,
+            service_tier: None,
         }
     }
 }
@@ -472,12 +472,11 @@ pub fn stream_simple_openai_responses(
         .and_then(|options| options.reasoning)
         .map(|reasoning| clamp_thinking_level(model, reasoning));
     let reasoning_effort = clamped_reasoning.filter(|level| *level != ModelThinkingLevel::Off);
-    let service_tier = base.service_tier;
     let stream_options = OpenAIResponsesOptions {
         base,
         reasoning_effort,
         reasoning_summary: None,
-        service_tier,
+        service_tier: None,
     };
     stream_openai_responses(model, context, Some(&stream_options))
 }
