@@ -13,7 +13,9 @@ use crate::models::calculate_cost;
 pub use crate::providers::openai_responses_hooks::{
     apply_service_tier_pricing, ResponsesStreamHooks,
 };
-use crate::providers::openai_responses_shared::encode_text_signature_v1;
+use crate::providers::openai_responses_shared::{
+    encode_text_signature_v1, join_responses_message_parts,
+};
 use crate::types::{
     AssistantContent, AssistantMessage, Model, StopReason, TextContent, TextSignaturePhase,
     ThinkingContent, ToolCall, Usage, UsageCost,
@@ -579,30 +581,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     "message" => {
                         if let Some(content_index) = content_index {
                             if self.block_kind(content_index) == Some("text") {
-                                let text = item
+                                let parts = item
                                     .get("content")
-                                    .and_then(|content| content.as_array())
-                                    .map(|parts| {
-                                        parts
-                                            .iter()
-                                            .map(|part| {
-                                                match part
-                                                    .get("type")
-                                                    .and_then(|value| value.as_str())
-                                                {
-                                                    Some("output_text") => part
-                                                        .get("text")
-                                                        .and_then(|value| value.as_str())
-                                                        .unwrap_or(""),
-                                                    _ => part
-                                                        .get("refusal")
-                                                        .and_then(|value| value.as_str())
-                                                        .unwrap_or(""),
-                                                }
-                                            })
-                                            .collect::<String>()
-                                    })
-                                    .unwrap_or_default();
+                                    .and_then(Value::as_array)
+                                    .map(Vec::as_slice);
+                                let text =
+                                    parts.map(join_responses_message_parts).unwrap_or_default();
                                 let signature = encode_text_signature_v1(
                                     item.get("id")
                                         .and_then(|value| value.as_str())
@@ -614,6 +598,8 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                             _ => None,
                                         },
                                     ),
+                                    item.get("status").and_then(Value::as_str),
+                                    parts,
                                 );
                                 if let Some(AssistantContent::Text(block)) =
                                     self.output.content.get_mut(content_index)

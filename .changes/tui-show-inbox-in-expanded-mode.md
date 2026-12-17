@@ -1,0 +1,1 @@
+- The TUI now shows received agent messages and inbox notices in Details and Expanded modes; Collapsed mode stays quiet.

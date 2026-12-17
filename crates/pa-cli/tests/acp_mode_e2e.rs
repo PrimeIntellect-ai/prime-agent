@@ -2048,7 +2048,7 @@ fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
 
     let prompt = client.request(
         "session/prompt",
-        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "/goal --budget 5 reply with exactly: GOAL-PROGRESS" }] }),
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "/goal --budget 3 reply with exactly: GOAL-PROGRESS" }] }),
     );
     let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
 
@@ -2064,7 +2064,7 @@ fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
         &goal_frames[0]["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["goal"];
     assert_eq!(first["status"], "active");
     assert_eq!(first["objective"], "reply with exactly: GOAL-PROGRESS");
-    assert_eq!(first["tokenBudget"], 5);
+    assert_eq!(first["tokenBudget"], 3);
     assert_eq!(first["tokensUsed"], 0);
     // The tiny budget crosses at the first turn, so the goal is budget_limited before the wrap-up
     // steer segment runs.
@@ -3925,10 +3925,11 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
     assert!(u1["cost"]["amount"].as_f64().is_some(), "cost amount: {u1}");
 
     let prompt_usage1 = &resp1["result"]["usage"];
-    assert!(prompt_usage1["inputTokens"].as_u64().unwrap_or(0) > 0);
+    // The faux provider caches per session, so turn one's prompt is all cache write.
+    assert!(prompt_usage1["inputTokens"].is_u64());
     assert!(prompt_usage1["outputTokens"].as_u64().unwrap_or(0) > 0);
     assert!(prompt_usage1["cachedReadTokens"].is_u64());
-    assert!(prompt_usage1["cachedWriteTokens"].is_u64());
+    assert!(prompt_usage1["cachedWriteTokens"].as_u64().unwrap_or(0) > 0);
     assert!(
         prompt_usage1["totalTokens"].as_u64().unwrap_or(0)
             >= prompt_usage1["inputTokens"].as_u64().unwrap_or(0)

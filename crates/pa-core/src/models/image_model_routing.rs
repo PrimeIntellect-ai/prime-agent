@@ -89,13 +89,23 @@ pub fn resolve_image_model_override(
     Ok(Some(ResolvedImageModel {
         model: image_model.clone(),
         thinking_level: clamp_thinking_level(image_model, inputs.thinking_level),
-        service_tier: match inputs.service_tier {
-            Some(ServiceTier::Priority) if !supports_fast_mode(image_model) => {
-                Some(ServiceTier::Default)
-            }
-            other => other,
-        },
+        service_tier: image_route_service_tier(image_model, inputs.service_tier),
     }))
+}
+
+/// The session tier a routed image model serves with: fast mode falls back
+/// to the default tier on a model without it.
+#[must_use]
+pub fn image_route_service_tier(
+    image_model: &Model,
+    service_tier: Option<ServiceTier>,
+) -> Option<ServiceTier> {
+    match service_tier {
+        Some(ServiceTier::Priority) if !supports_fast_mode(image_model) => {
+            Some(ServiceTier::Default)
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]

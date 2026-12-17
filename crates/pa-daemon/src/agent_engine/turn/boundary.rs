@@ -181,9 +181,8 @@ impl AgentSessionEngine {
             }
             // A skip consumed the request: the disclosure row goes out
             // with its pair, then the end event carries the TS warning.
-            Some(Ok(pa_core::session_engine::compact_session::CompactOutcome::Skipped(
-                message,
-            ))) => {
+            Some(Ok(pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip))) => {
+                let message = skip.user_message();
                 eprintln!("pa-daemon: requested compaction skipped: {message}");
                 if !self.emit_unsuccessful_compaction(
                     pa_core::session_engine::messages::CompactionOutcomeReason::Requested,

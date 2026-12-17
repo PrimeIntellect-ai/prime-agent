@@ -144,6 +144,7 @@ impl AgentSessionEngine {
             inbox_router: std::sync::Arc::new(
                 pa_core::session_engine::inbox::InboxRouter::default(),
             ),
+            inbox_routing: std::sync::Mutex::default(),
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),
@@ -215,6 +216,7 @@ impl AgentSessionEngine {
             auto_compaction_abort: std::sync::Mutex::new(None),
             compaction_summary_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
+            roster_push_hook: std::sync::Mutex::new(None),
             model_refusal_telemetry,
             semantic_identity: std::sync::Mutex::new(None),
         };
@@ -342,6 +344,28 @@ impl AgentSessionEngine {
             .progress_note_emit
             .lock()
             .expect("progress note emit lock") = Some(emit);
+    }
+
+    /// Installs the worker's roster push hook (the queue collapses
+    /// bursts, so the callback may fire freely).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the hook slot's mutex is poisoned.
+    pub fn set_roster_push_hook(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self.roster_push_hook.lock().expect("roster push hook lock") = Some(hook);
+    }
+
+    /// Fire the installed roster push hook (a no-op when unset).
+    pub(crate) fn fire_roster_push_hook(&self) {
+        let hook = self
+            .roster_push_hook
+            .lock()
+            .expect("roster push hook lock")
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// The stale-row guard's deferred durable write: the terminal row
@@ -1150,6 +1174,12 @@ impl AgentSessionEngine {
                     if let Some(engine) = weak.upgrade() {
                         engine.retry_owed_goal_continuation();
                         engine.retry_owed_autonomous_continuation();
+                        // The settle also changed the roster-visible
+                        // background-work state (a bash job or detached
+                        // cell finished): push a fresh summary so the
+                        // TUI drops a stale "working" status when no
+                        // wake turn follows the completion.
+                        engine.fire_roster_push_hook();
                     }
                 }) as pa_core::kernel::shared::BackgroundWorkSettledCallback
             });

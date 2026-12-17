@@ -191,7 +191,7 @@ pub struct QueuedMessages {
     /// provenance rider); folded into the condensed count.
     pub injected_prompts: QueueLaneIndices,
     /// True while queued-input admission is suspended after abort or manual
-    /// `/compact` (plain `prompt` is blocked until resumed via `followUp`).
+    /// `/compact`; the next submitted message resumes it.
     pub suspended: bool,
 }
 
@@ -270,28 +270,7 @@ pub fn render_queue(
     browse_key: &str,
     width: usize,
 ) -> Vec<Line> {
-    let default_follow_up = crate::keybindings::format_key_text("alt+enter");
-    render_queue_with_follow_up(
-        theme,
-        queue,
-        browse_key,
-        Some(default_follow_up.as_str()),
-        width,
-    )
-}
-
-/// Render the queued-message strip with explicit `browse_key` and optional
-/// `follow_up_key` labels (`None` when `app.message.followUp` is unbound so the
-/// suspension hint never advertises a disabled shortcut).
-#[must_use]
-pub fn render_queue_with_follow_up(
-    theme: &Theme,
-    queue: &QueuedMessages,
-    browse_key: &str,
-    follow_up_key: Option<&str>,
-    width: usize,
-) -> Vec<Line> {
-    if queue.is_empty() && queue.starting.is_none() && !queue.suspended {
+    if queue.is_empty() && queue.starting.is_none() {
         return Vec::new();
     }
     let mut rows = vec![Vec::new()];
@@ -311,13 +290,8 @@ pub fn render_queue_with_follow_up(
     if let Some(counts) = condensed_counts(queue) {
         rows.push(condensed_row(theme, &counts, width));
     }
-    if queue.suspended {
-        let note = match follow_up_key.filter(|key| !key.is_empty()) {
-            Some(key) => {
-                format!("\u{26a0} Queued input suspended · send a follow-up ({key}) to resume")
-            }
-            None => "\u{26a0} Queued input suspended · resume queued input to continue".to_string(),
-        };
+    if queue.suspended && !queue.is_empty() {
+        let note = "\u{26a0} Queued input suspended · send a message to resume";
         let line: crate::Line = vec![
             crate::Span::raw(" ".repeat(width.min(1))),
             crate::Span::styled(note, theme.fg_style(ThemeColor::Warning)),
@@ -328,7 +302,7 @@ pub fn render_queue_with_follow_up(
         ));
     }
     if user_items.is_empty() {
-        // A starting row, suspension notice, or internal prompts alone carry no user-typed messages to browse.
+        // A starting row or internal prompts alone carry no user-typed messages to browse.
         return rows;
     }
     let hint = format!("\u{2570}\u{2500} {browse_key} to browse and edit queued messages");

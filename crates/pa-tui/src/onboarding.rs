@@ -162,6 +162,19 @@ impl OnboardingScreen {
         self.panel = Some(panel);
     }
 
+    pub(crate) fn blocked_kind(&self) -> Option<crate::program_status::BlockedKind> {
+        use crate::program_status::BlockedKind;
+        if !self.flow_started {
+            return Some(BlockedKind::Question);
+        }
+        match self.panel.as_ref()? {
+            OnboardingPanel::Auth { panel, .. } => panel.needs_input().then_some(BlockedKind::Auth),
+            OnboardingPanel::Question(_)
+            | OnboardingPanel::TeamQuestion { .. }
+            | OnboardingPanel::Providers(_) => Some(BlockedKind::Question),
+        }
+    }
+
     pub fn tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
     }

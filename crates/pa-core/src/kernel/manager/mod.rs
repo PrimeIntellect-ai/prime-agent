@@ -661,7 +661,8 @@ impl ReplKernelManager {
 
     /// Whether any background `bash()` handle is live: the `> 0` form of
     /// [`Self::background_bash_handle_count`], read by the CLI's inline
-    /// quiescence drive through `SessionEngine::has_background_bash`.
+    /// factory children's `factory_task_busy` through
+    /// `SessionEngine::has_background_bash`.
     #[must_use]
     pub fn has_background_work(&self) -> bool {
         self.background_bash_handle_count() > 0

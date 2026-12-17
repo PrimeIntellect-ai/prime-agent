@@ -46,8 +46,8 @@ impl TurnRunner {
         loop {
             let engine = self.engine.clone();
             // The live inbox store and the delivery-time routing, read
-            // before the core lock (the settings lookup touches the disk):
-            // a picked arrival row consumes from the store.
+            // before the core lock (the inbox slot and the router have their
+            // own mutexes): a picked arrival row consumes from the store.
             let inbox = engine.inbox_store();
             let allow_inline = engine.inbox_allows_inline();
             let mut inbox_hold = None;
@@ -1255,14 +1255,9 @@ impl TurnRunner {
         });
         let held_run_end = turn.await.ok().flatten();
         let accepted_rows = accepted_prefix.load(std::sync::atomic::Ordering::SeqCst);
-        // The emit path is joined: flush any remaining non-suppressed parked
-        // delta before closing, while suppressed/aborted turns drop stale
-        // partials so nothing surfaces after suppressed or aborted settles.
-        let flush_on_close = {
-            let core = self.core.lock().unwrap();
-            !core.abort_requested && !core.turn_cancelled && !core.suppress_aborted_row
-        };
-        coalescer.close(&self.events, flush_on_close);
+        // The emit path is joined: a stale parked partial must not
+        // surface after the settle events.
+        coalescer.close();
         flusher.abort();
         if let Some(frame) = held_run_end {
             self.emit_turn_event(frame);

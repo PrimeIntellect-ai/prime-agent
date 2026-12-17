@@ -29,7 +29,7 @@ mod autorefine;
 
 use autorefine::RefineSurface;
 
-use crate::print_auto_retry::{PrintAutoRetry, PrintRetryCancel};
+use crate::print_auto_retry::{PrintAutoRetry, PrintRetryCancel, TurnAdmission};
 
 /// Where the boundary's json events go: stdout in the product, a captured
 /// buffer in tests.
@@ -60,8 +60,8 @@ pub(crate) struct TurnBoundary {
     sink: EventSink,
     /// The provider auto-retry the admitted turns run under. `new` keeps
     /// the no-retry default for boundaries without a settings context
-    /// (verification beds, the inline-children driver); the print root
-    /// installs the settings-resolved wiring.
+    /// (verification beds); the print root and its inline children install
+    /// the settings-resolved wiring.
     auto_retry: PrintAutoRetry,
     retry_cancel: std::sync::Arc<PrintRetryCancel>,
 }
@@ -228,12 +228,16 @@ impl TurnBoundary {
             .auto_retry
             .run_turn(
                 engine,
-                prompt,
-                Vec::new(),
-                pa_core::session_engine::PromptOptions {
-                    streaming_behavior: Some(pa_core::session_engine::StreamingBehavior::FollowUp),
-                    queue_if_busy: true,
-                    ..Default::default()
+                TurnAdmission::Prompt {
+                    text: prompt,
+                    images: Vec::new(),
+                    options: pa_core::session_engine::PromptOptions {
+                        streaming_behavior: Some(
+                            pa_core::session_engine::StreamingBehavior::FollowUp,
+                        ),
+                        queue_if_busy: true,
+                        ..Default::default()
+                    },
                 },
                 &self.retry_cancel,
             )
