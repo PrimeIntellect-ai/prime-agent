@@ -354,5 +354,185 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse((self.root / 'release-notes').exists())
 
 
+FAKE_GH_RESOLVE = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+state = json.loads(pathlib.Path(os.environ['RESOLVE_FIXTURE']).read_text())
+url = next(a for a in args[1:] if a.startswith('repos/'))
+jq_expr = args[args.index('--jq') + 1] if '--jq' in args else None
+if url in state['raw']:
+    sys.stdout.write(state['raw'][url])
+    sys.exit(0)
+if url not in state['json']:
+    sys.stderr.write(f'unexpected gh api url: {url}\n')
+    sys.exit(2)
+data = state['json'][url]
+if jq_expr == '.tree.sha':
+    print(data['tree']['sha'])
+elif jq_expr == '.status':
+    print(data['status'])
+elif jq_expr is None:
+    print(json.dumps(data))
+else:
+    sys.stderr.write(f'unexpected jq expr: {jq_expr}\n')
+    sys.exit(2)
+'''
+
+
+class BetaTagVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        gh = self.bin / 'gh'
+        gh.write_text(FAKE_GH_RESOLVE)
+        gh.chmod(0o755)
+        self.version = '0.10.9-beta.8'
+        self.tag = f'v{self.version}'
+        self.tag_obj_sha = '1' * 40
+        self.commit_sha = '2' * 40
+        self.parent_sha = '3' * 40
+        self.tag_tree_sha = '4' * 40
+        self.parent_tree_sha = '5' * 40
+        self.parent_lock_blob = 'b' * 40
+        self.parent_toml_blob = 'c' * 40
+        self.tag_lock_blob = 'e' * 40
+        self.tag_toml_blob = 'f' * 40
+        self.parent_toml = (
+            '[workspace]\n'
+            'members = [\n'
+            '    "crates/pa-cli",\n'
+            '    "crates/pa-core",\n'
+            ']\n\n'
+            '[workspace.package]\n'
+            'version = "0.10.8"\n'
+        )
+        self.tag_toml = self.parent_toml.replace('0.10.8', self.version)
+        self.parent_lock = (
+            'version = 4\n\n'
+            '[[package]]\nname = "pa-cli"\nversion = "0.10.8"\n\n'
+            '[[package]]\nname = "pa-core"\nversion = "0.10.8"\n\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+        )
+        self.tag_lock = self.parent_lock.replace('0.10.8', self.version)
+
+    def make_fixture(self, *, parents=None, tag_tree_entries=None, parent_tree_entries=None,
+                     tag_toml=None, tag_lock=None, main_status='identical', truncated=False):
+        repo = 'owner/repo'
+        default_parent_entries = [
+            {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': 'a' * 40},
+            {'path': 'Cargo.lock', 'mode': '100644', 'type': 'blob', 'sha': self.parent_lock_blob},
+            {'path': 'Cargo.toml', 'mode': '100644', 'type': 'blob', 'sha': self.parent_toml_blob},
+            {'path': 'crates', 'mode': '040000', 'type': 'tree', 'sha': 'd' * 40},
+        ]
+        default_tag_entries = [
+            {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': 'a' * 40},
+            {'path': 'Cargo.lock', 'mode': '100644', 'type': 'blob', 'sha': self.tag_lock_blob},
+            {'path': 'Cargo.toml', 'mode': '100644', 'type': 'blob', 'sha': self.tag_toml_blob},
+            {'path': 'crates', 'mode': '040000', 'type': 'tree', 'sha': 'd' * 40},
+        ]
+        return {
+            'json': {
+                f'repos/{repo}/git/tags/{self.tag_obj_sha}': {
+                    'object': {'type': 'commit', 'sha': self.commit_sha},
+                },
+                f'repos/{repo}/git/commits/{self.commit_sha}': {
+                    'sha': self.commit_sha,
+                    'tree': {'sha': self.tag_tree_sha},
+                    'parents': [{'sha': p} for p in (parents if parents is not None else [self.parent_sha])],
+                },
+                f'repos/{repo}/git/commits/{self.parent_sha}': {
+                    'sha': self.parent_sha,
+                    'tree': {'sha': self.parent_tree_sha},
+                },
+                f'repos/{repo}/git/trees/{self.tag_tree_sha}': {
+                    'tree': tag_tree_entries if tag_tree_entries is not None else default_tag_entries,
+                    'truncated': truncated,
+                },
+                f'repos/{repo}/git/trees/{self.parent_tree_sha}': {
+                    'tree': parent_tree_entries if parent_tree_entries is not None else default_parent_entries,
+                    'truncated': False,
+                },
+                f'repos/{repo}/compare/{self.parent_sha}...main': {'status': main_status},
+            },
+            'raw': {
+                f'repos/{repo}/git/blobs/{self.parent_toml_blob}': self.parent_toml,
+                f'repos/{repo}/git/blobs/{self.tag_toml_blob}': (
+                    self.tag_toml if tag_toml is None else tag_toml
+                ),
+                f'repos/{repo}/git/blobs/{self.parent_lock_blob}': self.parent_lock,
+                f'repos/{repo}/git/blobs/{self.tag_lock_blob}': (
+                    self.tag_lock if tag_lock is None else tag_lock
+                ),
+            },
+        }
+
+    def run_verify(self, fixture, *, github_sha=None, tag=None):
+        fixture_path = self.root / 'fixture.json'
+        fixture_path.write_text(json.dumps(fixture))
+        github_output = self.root / 'github-output'
+        github_output.write_text('')
+        env = dict(
+            os.environ,
+            PATH=f'{self.bin}:{os.environ["PATH"]}',
+            GITHUB_REF_NAME=tag or self.tag,
+            GITHUB_SHA=github_sha or self.commit_sha,
+            GITHUB_REPOSITORY='owner/repo',
+            GITHUB_OUTPUT=str(github_output),
+            RESOLVE_FIXTURE=str(fixture_path),
+        )
+        script = step_script('Verify beta tag commit matches nightly shape')
+        result = subprocess.run(['bash', '-c', script], cwd=self.root, env=env, capture_output=True, text=True)
+        return result, github_output.read_text()
+
+    def test_valid_beta_tag_verifies_github_sha_without_reading_mutable_ref(self):
+        result, outputs = self.run_verify(self.make_fixture())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'parent={self.parent_sha}', outputs)
+
+    def test_valid_beta_tag_peels_annotated_tag_github_sha(self):
+        result, outputs = self.run_verify(self.make_fixture(), github_sha=self.tag_obj_sha)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'parent={self.parent_sha}', outputs)
+
+    def test_rejects_modified_workflow_or_source_tree(self):
+        fixture = self.make_fixture(tag_tree_entries=[
+            {'path': '.github', 'mode': '040000', 'type': 'tree', 'sha': '9' * 40},
+            {'path': 'Cargo.lock', 'mode': '100644', 'type': 'blob', 'sha': self.tag_lock_blob},
+            {'path': 'Cargo.toml', 'mode': '100644', 'type': 'blob', 'sha': self.tag_toml_blob},
+            {'path': 'crates', 'mode': '040000', 'type': 'tree', 'sha': 'd' * 40},
+        ])
+        result, _ = self.run_verify(fixture)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('modifies paths outside Cargo.toml/Cargo.lock: .github', result.stdout + result.stderr)
+
+    def test_rejects_cargo_toml_changes_beyond_version_row(self):
+        tampered_toml = self.tag_toml + '\n[patch.crates-io]\nserde = { path = "evil" }\n'
+        result, _ = self.run_verify(self.make_fixture(tag_toml=tampered_toml))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cargo.toml differs from parent', result.stdout + result.stderr)
+
+    def test_rejects_cargo_lock_changes_beyond_member_versions(self):
+        tampered_lock = self.tag_lock.replace('1.0.0', '9.9.9')
+        result, _ = self.run_verify(self.make_fixture(tag_lock=tampered_lock))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cargo.lock differs from parent', result.stdout + result.stderr)
+
+    def test_rejects_parent_not_on_main_multi_parent_and_malformed_tag(self):
+        result, _ = self.run_verify(self.make_fixture(main_status='diverged'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('is not on main', result.stdout + result.stderr)
+
+        result, _ = self.run_verify(self.make_fixture(parents=[self.parent_sha, '7' * 40]))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('has 2 parents', result.stdout + result.stderr)
+
+        result, _ = self.run_verify(self.make_fixture(), tag='v0.10.9-beta\\1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid beta tag format', result.stdout + result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

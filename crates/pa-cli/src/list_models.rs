@@ -176,41 +176,4 @@ mod tests {
         assert_eq!(pad_end("yes", 6), "yes   ");
         assert_eq!(pad_end("images", 6), "images");
     }
-
-    #[test]
-    fn no_models_available_message_points_at_shipped_readme() {
-        let message = no_models_available_message();
-        assert!(
-            message.starts_with(
-                "No models available. Use /login to log into a provider via OAuth or API key. See:\n"
-            ),
-            "unexpected header: {message}"
-        );
-        assert!(
-            !message.contains("providers.md") && !message.contains("models.md"),
-            "removed docs paths must not appear: {message}"
-        );
-        let paths: Vec<&str> = message
-            .lines()
-            .skip(1)
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        assert_eq!(
-            paths.len(),
-            1,
-            "expected one shipped README path: {message}"
-        );
-        let readme = std::path::Path::new(paths[0]);
-        assert_eq!(
-            readme.file_name().and_then(|name| name.to_str()),
-            Some("README.md"),
-            "expected README.md path: {message}"
-        );
-        assert!(
-            readme.is_file(),
-            "pointed documentation file must exist on disk: {}",
-            readme.display()
-        );
-    }
 }

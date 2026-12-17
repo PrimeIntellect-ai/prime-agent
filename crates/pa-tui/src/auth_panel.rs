@@ -450,6 +450,10 @@ impl AuthPanel {
         matches!(self.input, PanelInput::Teams { .. })
     }
 
+    pub(crate) fn needs_input(&self) -> bool {
+        self.auth_url.is_some() || !matches!(self.input, PanelInput::Working)
+    }
+
     /// The first line lands under the section title (rendered only while the panel was empty).
     pub fn push_progress(&mut self, message: &str) {
         if !self.content_open() {
@@ -468,10 +472,7 @@ impl AuthPanel {
     /// Whether any content block has landed: the leading blank row renders once content ever
     /// ran, and the section title renders only before it.
     fn content_open(&self) -> bool {
-        self.progress_open
-            || self.waiting.is_some()
-            || self.auth_url.is_some()
-            || !matches!(self.input, PanelInput::Working)
+        self.progress_open || self.waiting.is_some() || self.needs_input()
     }
 
     /// The URL block replaces the content (the progress lines and paste field unmount with it)

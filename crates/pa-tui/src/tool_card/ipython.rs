@@ -601,9 +601,9 @@ fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -
 }
 
 /// The messages the cell's `rlm.inbox.read` calls returned, each through the
-/// transcript row renderer of the notice it replaced. The transcript itself
-/// renders no mail rows; an explicit read shows what the model read, and its
-/// bodies follow the conversation level.
+/// transcript row renderer of the notice it replaced. The transcript hides
+/// mail rows in Collapsed mode; an explicit read shows what the model read,
+/// and its bodies follow the conversation level.
 fn render_inbox_messages(
     lines: &mut RowOutput,
     details: &IpythonDetails,

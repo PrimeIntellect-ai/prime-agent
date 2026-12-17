@@ -157,8 +157,11 @@ pub(crate) fn load_skill_from_file(
     (Some(skill), diagnostics)
 }
 
-/// Where the discovery recursion keeps shared ignore rules. Lines accumulate
-/// (source file, prefixed pattern) pairs; the matcher rebuilds on demand.
+/// The ignore rules in effect while descending: every `.gitignore`, `.ignore`,
+/// and `.fdignore` line seen so far, rewritten relative to `root`. Each
+/// subdirectory gets its own copy, so rules never leak to siblings; the matcher
+/// rebuilds on demand.
+#[derive(Clone)]
 struct DiscoveryState {
     root: PathBuf,
     lines: Vec<String>,
@@ -167,11 +170,11 @@ struct DiscoveryState {
 impl DiscoveryState {
     fn add_ignore_rules(&mut self, dir: &Path) {
         let relative = dir.strip_prefix(&self.root).unwrap_or(dir);
-        let prefix = if relative.as_os_str().is_empty() {
-            String::new()
-        } else {
-            format!("{}/", relative.to_string_lossy().replace('\\', "/"))
-        };
+        let mut prefix = String::new();
+        for component in relative.components() {
+            prefix.push_str(&escape_glob(&component.as_os_str().to_string_lossy()));
+            prefix.push('/');
+        }
         for filename in [".gitignore", ".ignore", ".fdignore"] {
             let ignore_path = dir.join(filename);
             let Ok(content) = std::fs::read_to_string(&ignore_path) else {
@@ -195,6 +198,18 @@ impl DiscoveryState {
             .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
         matches!(matcher.matched(path, is_dir), ignore::Match::Ignore(_))
     }
+}
+
+/// Escape the gitignore glob metacharacters in a literal path component.
+fn escape_glob(literal: &str) -> String {
+    let mut escaped = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        if matches!(ch, '[' | '*' | '?' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 fn strip_unescaped_trailing_spaces(line: &str) -> &str {
@@ -270,7 +285,7 @@ pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult
         root: dir.to_path_buf(),
         lines: Vec::new(),
     };
-    load_skills_from_dir_internal(dir, source, true, state).0
+    load_skills_from_dir_internal(dir, source, true, state)
 }
 
 fn load_skills_from_dir_internal(
@@ -278,28 +293,18 @@ fn load_skills_from_dir_internal(
     source: &str,
     include_root_files: bool,
     mut state: DiscoveryState,
-) -> (LoadSkillsFromDirResult, DiscoveryState) {
-    let mut skills = Vec::new();
-    let mut diagnostics = Vec::new();
+) -> LoadSkillsFromDirResult {
+    let mut result = LoadSkillsFromDirResult {
+        skills: Vec::new(),
+        diagnostics: Vec::new(),
+    };
     if !dir.is_dir() {
-        return (
-            LoadSkillsFromDirResult {
-                skills,
-                diagnostics,
-            },
-            state,
-        );
+        return result;
     }
     state.add_ignore_rules(dir);
 
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return (
-            LoadSkillsFromDirResult {
-                skills,
-                diagnostics,
-            },
-            state,
-        );
+        return result;
     };
     let mut names: Vec<(PathBuf, bool, bool)> = Vec::new();
     for entry in entries.flatten() {
@@ -316,28 +321,14 @@ fn load_skills_from_dir_internal(
     if let Some((path, is_file, _)) = names.first() {
         if *is_file && !state.ignores(path, false) {
             let (skill, file_diagnostics) = load_skill_from_file(path, source);
-            if let Some(skill) = skill {
-                skills.push(skill);
-            }
-            diagnostics.extend(file_diagnostics);
+            result.skills.extend(skill);
+            result.diagnostics.extend(file_diagnostics);
         }
-        return (
-            LoadSkillsFromDirResult {
-                skills,
-                diagnostics,
-            },
-            state,
-        );
+        return result;
     }
 
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return (
-            LoadSkillsFromDirResult {
-                skills,
-                diagnostics,
-            },
-            state,
-        );
+        return result;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -354,31 +345,19 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
-            let sub_state = DiscoveryState {
-                root: state.root.clone(),
-                lines: state.lines.clone(),
-            };
-            let (sub, _) = load_skills_from_dir_internal(&path, source, false, sub_state);
-            skills.extend(sub.skills);
-            diagnostics.extend(sub.diagnostics);
+            let sub = load_skills_from_dir_internal(&path, source, false, state.clone());
+            result.skills.extend(sub.skills);
+            result.diagnostics.extend(sub.diagnostics);
             continue;
         }
         if !is_file || !include_root_files || !skill_markdown_name(&name) {
             continue;
         }
         let (skill, file_diagnostics) = load_skill_from_file(&path, source);
-        if let Some(skill) = skill {
-            skills.push(skill);
-        }
-        diagnostics.extend(file_diagnostics);
+        result.skills.extend(skill);
+        result.diagnostics.extend(file_diagnostics);
     }
-    (
-        LoadSkillsFromDirResult {
-            skills,
-            diagnostics,
-        },
-        state,
-    )
+    result
 }
 
 #[cfg(test)]
@@ -402,6 +381,18 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn nested_gitignore_prefix_escapes_glob_metacharacters_in_directory_names() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let group = dir.path().join("group[1]");
+        std::fs::create_dir_all(&group).expect("create group dir");
+        std::fs::write(group.join(".gitignore"), "/hidden/\n").expect("write .gitignore");
+        write_skill(&group.join("hidden"), "hidden");
+        write_skill(&group.join("shown"), "shown");
+
+        assert_eq!(skill_names(dir.path()), vec!["shown"]);
     }
 
     #[test]

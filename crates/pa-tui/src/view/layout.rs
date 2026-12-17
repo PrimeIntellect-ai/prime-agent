@@ -267,7 +267,7 @@ impl AgentView {
             }
             // The bash card's own mount rule (TS `Spacer(1)` unless the
             // chat's last child is an agent message).
-            ChatEntry::BashExecution(card) => !self.bash_suppresses_leading_space(index, card),
+            ChatEntry::BashExecution(_) => !self.bash_suppresses_leading_space(index),
             ChatEntry::Assistant(_) => preceded_by_tool_activity,
             ChatEntry::Status { .. }
             | ChatEntry::InjectedPrompt(_)

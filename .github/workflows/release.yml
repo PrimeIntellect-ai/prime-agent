@@ -55,7 +55,144 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      beta-parent: ${{ steps.verify-beta.outputs.parent }}
     steps:
+      - name: Verify beta tag commit matches nightly shape
+        id: verify-beta
+        if: ${{ contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Anchor verification on the immutable event commit GITHUB_SHA rather
+          # than the mutable refs/tags/<tag> pointer, so moving a tag after the
+          # push (or before a re-run) cannot make verification inspect a
+          # different commit than checkout, build-windows, and promote execute.
+          tag="${GITHUB_REF_NAME}"
+          [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] \
+            || { echo "::error::invalid beta tag format: ${tag}"; exit 1; }
+          commit_sha="${GITHUB_SHA}"
+          [[ "${commit_sha}" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::invalid GITHUB_SHA: ${commit_sha}"; exit 1; }
+          # If GITHUB_SHA ever arrives as an annotated tag object rather than a
+          # peeled commit, peel it (bounded) while staying anchored on GITHUB_SHA.
+          if commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${commit_sha}" 2>/dev/null)"; then
+            :
+          else
+            obj_type="tag"
+            obj_sha="${commit_sha}"
+            for _ in 1 2 3 4; do
+              tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
+              obj_type="$(printf '%s' "${tag_obj}" | jq -r '.object.type')"
+              obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
+              [ "${obj_type}" = "commit" ] && break
+            done
+            if [ "${obj_type}" != "commit" ]; then
+              echo "::error::GITHUB_SHA ${GITHUB_SHA} did not peel to a commit (${obj_type})"
+              exit 1
+            fi
+            commit_sha="${obj_sha}"
+            commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${commit_sha}")"
+          fi
+          parent_count="$(printf '%s' "${commit_json}" | jq -r '.parents | length')"
+          if [ "${parent_count}" != "1" ]; then
+            echo "::error::beta tag commit ${commit_sha} has ${parent_count} parents (expected 1)"
+            exit 1
+          fi
+          parent="$(printf '%s' "${commit_json}" | jq -r '.parents[0].sha')"
+          tag_tree_sha="$(printf '%s' "${commit_json}" | jq -r '.tree.sha')"
+          parent_tree_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${parent}" --jq '.tree.sha')"
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "${verify_dir}"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${tag_tree_sha}" > "${verify_dir}/tag-tree.json"
+          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${parent_tree_sha}" > "${verify_dir}/parent-tree.json"
+          # Validate the top-level trees and extract the exact blob SHAs for
+          # Cargo.toml and Cargo.lock so content checks bind cryptographically
+          # to the verified tree entries (and avoid the 1 MB Contents API cap).
+          blob_shas="$(
+            python3 - "${verify_dir}" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          verify_dir = Path(sys.argv[1])
+          tag_tree = json.loads((verify_dir / "tag-tree.json").read_text(encoding="utf-8"))
+          parent_tree = json.loads((verify_dir / "parent-tree.json").read_text(encoding="utf-8"))
+          if tag_tree.get("truncated") or parent_tree.get("truncated"):
+              sys.exit("::error::git tree listing truncated; refusing unverified beta tag")
+
+          tag_entries = {e["path"]: (e["mode"], e["type"], e["sha"]) for e in tag_tree["tree"]}
+          parent_entries = {e["path"]: (e["mode"], e["type"], e["sha"]) for e in parent_tree["tree"]}
+          allowed = ("Cargo.toml", "Cargo.lock")
+          changed = sorted(
+              path for path in (set(tag_entries) | set(parent_entries))
+              if tag_entries.get(path) != parent_entries.get(path)
+          )
+          disallowed = [path for path in changed if path not in allowed]
+          if disallowed:
+              sys.exit(
+                  f"::error::beta tag commit modifies paths outside Cargo.toml/Cargo.lock: {', '.join(disallowed)}"
+              )
+          shas = []
+          for path in allowed:
+              p_entry = parent_entries.get(path)
+              t_entry = tag_entries.get(path)
+              if p_entry is None or p_entry[:2] != ("100644", "blob"):
+                  sys.exit(f"::error::beta parent commit has unexpected entry for {path}: {p_entry!r}")
+              if t_entry is None or t_entry[:2] != ("100644", "blob"):
+                  sys.exit(f"::error::beta tag commit has unexpected entry for {path}: {t_entry!r}")
+              shas.extend((p_entry[2], t_entry[2]))
+          print("\t".join(shas))
+          PY
+          )"
+          read -r parent_toml_sha tag_toml_sha parent_lock_sha tag_lock_sha <<< "${blob_shas}"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${parent_toml_sha}" > "${verify_dir}/parent-Cargo.toml"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${tag_toml_sha}" > "${verify_dir}/tag-Cargo.toml"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${parent_lock_sha}" > "${verify_dir}/parent-Cargo.lock"
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${tag_lock_sha}" > "${verify_dir}/tag-Cargo.lock"
+          python3 - "${verify_dir}" "${tag#v}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          verify_dir, version = Path(sys.argv[1]), sys.argv[2]
+          parent_toml = (verify_dir / "parent-Cargo.toml").read_text(encoding="utf-8")
+          tag_toml = (verify_dir / "tag-Cargo.toml").read_text(encoding="utf-8")
+          parent_lock = (verify_dir / "parent-Cargo.lock").read_text(encoding="utf-8")
+          tag_lock = (verify_dir / "tag-Cargo.lock").read_text(encoding="utf-8")
+
+          expected_toml = re.sub(
+              r'^version = "[^"]+"', lambda _: f'version = "{version}"',
+              parent_toml, count=1, flags=re.M,
+          )
+          if expected_toml == parent_toml or tag_toml != expected_toml:
+              sys.exit("::error::beta tag Cargo.toml differs from parent beyond the workspace version row")
+
+          members_match = re.search(r"members = \[([\s\S]*?)\]", parent_toml)
+          if not members_match:
+              sys.exit("::error::could not parse workspace members from parent Cargo.toml")
+          names = {
+              m.replace("crates/", "").strip(' ",')
+              for m in re.findall(r'"([^"]+)"', members_match.group(1))
+          }
+          expected_lock_lines, current = [], None
+          for line in parent_lock.splitlines(keepends=True):
+              if line.startswith('name = "') and line.count('"') >= 2:
+                  current = line.split('"')[1]
+              elif line.startswith('version = "') and line.count('"') >= 2 and current in names:
+                  line = f'version = "{version}"' + line[line.rindex('"') + 1:]
+              expected_lock_lines.append(line)
+          expected_lock = "".join(expected_lock_lines)
+          if tag_lock != expected_lock:
+              sys.exit("::error::beta tag Cargo.lock differs from parent beyond workspace member versions")
+          PY
+          # Confirm the parent commit is reachable on main (not a dangling commit).
+          main_compare="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${parent}...main" --jq '.status')"
+          if [ "${main_compare}" != "identical" ] && [ "${main_compare}" != "ahead" ]; then
+            echo "::error::beta tag parent ${parent} is not on main (compare status: ${main_compare})"
+            exit 1
+          fi
+          echo "verified beta tag ${tag} (${commit_sha}) from main parent ${parent}"
+          echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -83,6 +220,7 @@ jobs:
   # The prime-agent-catalog commit every build job bundles, resolved once
   # per run so all targets ship the same catalog revision.
   catalog-ref:
+    needs: tag-check
     name: Resolve the bundled catalog commit
     runs-on: ubuntu-latest
     permissions:
@@ -628,20 +766,14 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFIED_PARENT: ${{ needs.tag-check.outputs.beta-parent }}
         run: |
           set -euo pipefail
-          # THE ANNOTATED-TAG PEEL (the same ref-chain resolution the promote
-          # job's publish step uses): the tag names the tag-only commit
-          # nightly.yml created; its first parent is the continuous-built tip.
-          tag="${GITHUB_REF_NAME}"
-          ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")"
-          obj_type="$(printf '%s' "${ref_json}" | jq -r '.object.type')"
-          obj_sha="$(printf '%s' "${ref_json}" | jq -r '.object.sha')"
-          if [ "${obj_type}" = "tag" ]; then
-            tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
-            obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
-          fi
-          parent="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${obj_sha}" --jq '.parents[0].sha')"
+          # tag-check already verified GITHUB_SHA's commit shape and tree diff
+          # against its single main parent before any checkout/build job ran.
+          parent="${VERIFIED_PARENT}"
+          [[ "${parent}" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::missing verified beta parent from tag-check: ${parent}"; exit 1; }
           # The run whose artifacts this beta consumes - the same query
           # nightly.yml resolves the parent with. The cut is only created
           # after that run concluded green with its whole build matrix,
@@ -1006,15 +1138,15 @@ jobs:
       # everything either installer reads is R2-backed).
       #
       # THE SECURITY MODEL, in one block for every future reader:
-      #   - SEPARATION: the build jobs (build-gnu/build-darwin) produce and
-      #     attest the artifacts and never reference the R2 secrets; this
-      #     promote job is the only job that does. The R2 secrets are
-      #     repo-level (neither environment holds any), so the environment
-      #     is not a credential boundary. Stable tags run in the 'release'
-      #     environment, whose required-reviewer approval is a process gate:
-      #     a stable s3 cp runs only after a human approves. Beta tags run in
-      #     'release-beta' (no reviewers) and publish automatically once the
-      #     builds pass.
+      #   - SEPARATION: the build jobs (build-gnu/build-darwin/build-windows)
+      #     produce and attest the artifacts and never reference the R2
+      #     secrets; this promote job is the only job that does. Stable tags
+      #     run in the 'release' environment (required-reviewer approval gate);
+      #     beta tags run in 'release-beta' (automatic rolling publish). Keep
+      #     the R2 credentials scoped as environment secrets (never repo-level)
+      #     and restrict `v*` tag creation via a GitHub tag ruleset to the
+      #     release-bot App so arbitrary commits cannot trigger release.yml or
+      #     reach either publish environment.
       #   - CHECKSUM FIRST: sha256sum --check SHA256SUMS passes before any
       #     upload — a corrupt or mismatched artifact never reaches the
       #     bucket.
@@ -1024,8 +1156,8 @@ jobs:
       #     install.sh, install-beta.sh, install.ps1, install-beta.ps1) are
       #     no-cache — the user path is always fresh.
       #   - NO PATS, NO LEAKS: the GitHub side uses the workflow's own
-      #     identity (github.token); the R2 keys are repo-level secrets
-      #     read only by this job; nothing is echoed.
+      #     identity (github.token); the R2 keys are read only by this
+      #     promote job; nothing is echoed.
       #   - BETA SUPERSEDE: only the LATEST green commit gets a beta cut;
       #     a newer main push landing while this beta built means a newer
       #     cut is coming — this publish keeps its versioned artifacts but
@@ -1113,18 +1245,23 @@ jobs:
             grep -qF "\$ReleaseChannelDefault = '${channel}'" "/tmp/install-${channel}.ps1"
           }
 
-          # THE ANNOTATED-TAG PEEL: the nightly cuts create ANNOTATED tags,
-          # so GITHUB_SHA is the tag OBJECT, not the commit — resolve the
-          # commit (and its parent) through the ref chain instead of
-          # trusting the workflow sha.
+          # Resolve the event commit (and its parent) anchored on the immutable
+          # GITHUB_SHA rather than the mutable refs/tags/<tag> ref, peeling only
+          # if GITHUB_SHA itself is an annotated tag object.
           resolve_commit_sha() {
-            ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}")"
-            obj_type="$(printf '%s' "${ref_json}" | jq -r '.object.type')"
-            obj_sha="$(printf '%s' "${ref_json}" | jq -r '.object.sha')"
-            if [ "${obj_type}" = "tag" ]; then
-              tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
-              obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
+            obj_sha="${GITHUB_SHA}"
+            if gh api "repos/${GITHUB_REPOSITORY}/git/commits/${obj_sha}" >/dev/null 2>&1; then
+              printf '%s' "${obj_sha}"
+              return 0
             fi
+            obj_type="tag"
+            for _ in 1 2 3 4; do
+              tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
+              obj_type="$(printf '%s' "${tag_obj}" | jq -r '.object.type')"
+              obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
+              [ "${obj_type}" = "commit" ] && break
+            done
+            [ "${obj_type}" = "commit" ] || { echo "::error::GITHUB_SHA ${GITHUB_SHA} did not peel to a commit (${obj_type})" >&2; return 1; }
             printf '%s' "${obj_sha}"
           }
           tag_commit="$(resolve_commit_sha)"
