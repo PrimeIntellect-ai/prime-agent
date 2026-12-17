@@ -769,7 +769,9 @@ impl Supervisor {
                 if !live_worker_ids.contains(worker_id) {
                     continue;
                 }
-                roster_covered_workers.insert(worker_id.to_string());
+                if entry.summary.get("sessionName").is_some() {
+                    roster_covered_workers.insert(worker_id.to_string());
+                }
                 if let Some(existing_scope) = summary_name_scope(&entry.summary) {
                     if reservation_key(&existing_scope) == target_key {
                         return Err(anyhow!(name_unavailable_error(&scope.name, scope.depth)));
@@ -1353,5 +1355,115 @@ mod tests {
                 "worker w-{index} must not receive any get_state RPC during create name check"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn synchronous_live_rename_updates_name_availability_immediately_without_rpcs() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let parent = dir.path().join("parent.jsonl");
+        let worker = resident("w-ren", None);
+        {
+            let mut desc = worker.descriptor.lock().await;
+            desc.create_command
+                .rest
+                .insert("name".to_string(), json!("old-name"));
+            desc.create_command
+                .rest
+                .insert("rlmDepth".to_string(), json!(1));
+            desc.create_command.rest.insert(
+                "parentSessionPath".to_string(),
+                json!(parent.to_string_lossy()),
+            );
+        }
+        let mut rx = wedged_worker(&worker).await;
+        supervisor.registry.insert(Arc::clone(&worker)).await;
+        supervisor.roster.lock().unwrap().write_summary(
+            json!({
+                "activeSessionId": "w-ren",
+                "sessionId": "sess-ren",
+                "sessionName": "old-name",
+                "rlmDepth": 1,
+                "parentSessionPath": parent.to_string_lossy(),
+            }),
+            Some("w-ren"),
+            None,
+        );
+
+        supervisor.rewrite_live_roster_session_name("w-ren", "new-name");
+
+        let new_scope = NameScope {
+            id: String::new(),
+            name: "new-name".to_string(),
+            depth: 1,
+            parent_session_id: None,
+            parent_session_path: Some(parent.to_string_lossy().to_string()),
+        };
+        assert!(
+            supervisor
+                .assert_session_name_available(&new_scope)
+                .await
+                .is_err(),
+            "renamed live session's new name must immediately collide"
+        );
+
+        let old_scope = NameScope {
+            id: String::new(),
+            name: "old-name".to_string(),
+            depth: 1,
+            parent_session_id: None,
+            parent_session_path: Some(parent.to_string_lossy().to_string()),
+        };
+        supervisor
+            .assert_session_name_available(&old_scope)
+            .await
+            .expect("renamed live session's old name must be immediately reusable");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "name checks must not send any get_state RPCs"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_roster_row_without_session_name_falls_back_to_worker_descriptor() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let worker = resident("w-partial", None);
+        {
+            let mut desc = worker.descriptor.lock().await;
+            desc.create_command
+                .rest
+                .insert("name".to_string(), json!("created-name"));
+        }
+        let mut rx = wedged_worker(&worker).await;
+        supervisor.registry.insert(Arc::clone(&worker)).await;
+        // Roster row for live worker lacks `sessionName`: fallback must still
+        // consult the worker descriptor and reject a duplicate name.
+        supervisor.roster.lock().unwrap().write_summary(
+            json!({
+                "activeSessionId": "w-partial",
+                "sessionId": "sess-partial",
+                "rlmDepth": 0,
+            }),
+            Some("w-partial"),
+            None,
+        );
+
+        let dup_scope = NameScope {
+            id: String::new(),
+            name: "created-name".to_string(),
+            depth: 0,
+            parent_session_id: None,
+            parent_session_path: None,
+        };
+        assert!(
+            supervisor
+                .assert_session_name_available(&dup_scope)
+                .await
+                .is_err(),
+            "partial roster row without sessionName must not mask descriptor name"
+        );
+        assert!(rx.try_recv().is_err(), "no get_state RPC should be sent");
     }
 }

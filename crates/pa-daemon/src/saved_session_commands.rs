@@ -493,6 +493,26 @@ impl Supervisor {
         scope.ok_or_else(|| format!("Unknown active session: {active_session_id}"))
     }
 
+    pub(crate) fn rewrite_live_roster_session_name(&self, active_session_id: &str, name: &str) {
+        let changed = {
+            let mut roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = roster.by_active_session_id(active_session_id).cloned() else {
+                return;
+            };
+            let mut summary = entry.summary.clone();
+            summary["sessionName"] = json!(name);
+            let worker_id = entry.worker_id.clone();
+            let status_label = entry.status_label;
+            Some(roster.write_summary(summary, worker_id.as_deref(), status_label.as_deref()))
+        };
+        if let Some(entry) = changed {
+            self.push_roster_update(vec![entry], Vec::new());
+        }
+    }
+
     fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
         let canonical = canonical_session_path(Path::new(session_path))
             .to_string_lossy()
