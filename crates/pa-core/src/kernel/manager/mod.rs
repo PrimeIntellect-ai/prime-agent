@@ -759,7 +759,12 @@ impl ReplKernelManager {
         lock(&self.inner.guarded)
             .background_bash_handles
             .values()
-            .any(|activity| activity.cell.as_ref().is_some_and(|cell| cells.contains(cell)))
+            .any(|activity| {
+                activity
+                    .cell
+                    .as_ref()
+                    .is_some_and(|cell| cells.contains(cell))
+            })
     }
 
     #[must_use]
