@@ -2482,6 +2482,20 @@ async fn prompt_turn(
             settle_retry = settle_retry.saturating_add(1);
             continue;
         }
+        // The settled session's billed total, with every child's spend in.
+        if let Some(cost) = fetch_session_cost(link, &hosted_daemon_session_id).await {
+            let usage = state
+                .lock()
+                .await
+                .session
+                .as_ref()
+                .map(|current| current.mapping.settled_usage_update(cost));
+            if let Some(usage) = usage {
+                let _ = producer
+                    .publish(&usage, turn_id, PrimeAgentEventPhase::Event, None)
+                    .await;
+            }
+        }
         // TS `sealTerminal`: the terminal frame is the last update stamped
         // with this turn; later events resume turn 0.
         producer.finish_prompt(turn_id).await;
@@ -2687,6 +2701,24 @@ async fn fetch_semantic_edges_meta(
     let edge_set: pa_core::session_engine::semantic_edges::SemanticEdgeSet =
         serde_json::from_value(response.data?).ok()?;
     meta::semantic_edges_meta(&edge_set)
+}
+
+/// The session's billed cost from `get_session_stats`: children,
+/// compactions, and turns before a `session/load` included. `None` when the
+/// stats are unavailable.
+async fn fetch_session_cost(link: &Arc<DaemonLink>, active_session_id: &str) -> Option<f64> {
+    let response = link
+        .request(DaemonCommand::GetSessionStats {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            rest: Map::default(),
+        })
+        .await
+        .ok()?;
+    if !response.success {
+        return None;
+    }
+    response.data?.get("cost")?.as_f64()
 }
 
 /// TS `outstandingSubagentCount`: the roster's live statuses, verbatim.
@@ -3546,6 +3578,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_cost_reads_the_session_stats_cost() {
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let task = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { fetch_session_cost(&link, "daemon-1").await }
+        });
+        let sent = commands
+            .recv()
+            .await
+            .expect("get_session_stats command sent");
+        let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+        assert!(
+            matches!(envelope.command, DaemonCommand::GetSessionStats { .. }),
+            "expected GetSessionStats: {sent}"
+        );
+        // A loaded session's billed total, child spend included: no
+        // message_end on this connection carried it. The context usage is
+        // unknown after a compaction, and the cost still reads.
+        let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+        reply
+            .send(DaemonResponse {
+                id: Some(envelope.id.clone()),
+                command: "get_session_stats".to_string(),
+                success: true,
+                data: Some(json!({
+                    "cost": 4.5,
+                    "contextUsage": { "tokens": null, "contextWindow": 128_000, "percent": null },
+                })),
+                error: None,
+                error_info: None,
+            })
+            .unwrap();
+        assert_eq!(task.await.unwrap(), Some(4.5));
+    }
+
+    #[tokio::test]
     async fn cancel_during_semantic_edges_fetch_reports_cancelled_stop_reason() {
         let (sink, _drain) = mpsc::unbounded_channel();
         let mut hosted = hosted_session();
@@ -3615,6 +3695,14 @@ mod tests {
                     command: "get_rlm_children".to_string(),
                     success: true,
                     data: Some(json!({ "children": [] })),
+                    error: None,
+                    error_info: None,
+                },
+                DaemonCommand::GetSessionStats { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "get_session_stats".to_string(),
+                    success: true,
+                    data: Some(json!({ "cost": 0.0 })),
                     error: None,
                     error_info: None,
                 },
@@ -4177,6 +4265,14 @@ mod tests {
                 DaemonCommand::GetRlmChildren { active_session_id, .. } if active_session_id == "daemon-2"
             ));
         }
+
+        let cmd = fake
+            .expect(|_| Some(daemon_response("get_session_stats", None)))
+            .await;
+        assert!(matches!(
+            cmd,
+            DaemonCommand::GetSessionStats { active_session_id, .. } if active_session_id == "daemon-2"
+        ));
 
         let cmd = fake
             .expect(|_| Some(daemon_response("get_semantic_edges", None)))

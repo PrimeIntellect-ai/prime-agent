@@ -15,12 +15,18 @@ use crate::cron::{
 };
 
 impl AgentCronJobStore {
-    fn filter_and_sort_rlm_heartbeats(
-        jobs: Vec<AgentCronJob>,
+    /// List RLM heartbeat jobs for a session, failing closed on I/O or JSON errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cron jobs state cannot be read or parsed.
+    pub fn try_list_rlm_heartbeats(
+        &self,
         active_session_id: &str,
         include_inactive: bool,
-    ) -> Vec<AgentCronJob> {
-        let mut jobs: Vec<AgentCronJob> = jobs
+    ) -> anyhow::Result<Vec<AgentCronJob>> {
+        let mut jobs: Vec<AgentCronJob> = self
+            .try_read_jobs()?
             .into_iter()
             .filter(|job| {
                 if job.active_session_id != active_session_id
@@ -37,32 +43,7 @@ impl AgentCronJobStore {
         jobs.sort_by(|left, right| {
             compare_optional_iso(left.next_run_at.as_deref(), right.next_run_at.as_deref())
         });
-        jobs
-    }
-
-    /// List RLM heartbeat jobs for a session, failing closed on I/O or JSON errors.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the cron jobs state cannot be read or parsed.
-    pub fn try_list_rlm_heartbeats(
-        &self,
-        active_session_id: &str,
-        include_inactive: bool,
-    ) -> anyhow::Result<Vec<AgentCronJob>> {
-        Ok(Self::filter_and_sort_rlm_heartbeats(
-            self.try_read_jobs()?,
-            active_session_id,
-            include_inactive,
-        ))
-    }
-
-    pub fn list_rlm_heartbeats(
-        &self,
-        active_session_id: &str,
-        include_inactive: bool,
-    ) -> Vec<AgentCronJob> {
-        Self::filter_and_sort_rlm_heartbeats(self.read_jobs(), active_session_id, include_inactive)
+        Ok(jobs)
     }
 
     /// Create an RLM heartbeat job for a session.
@@ -290,7 +271,13 @@ mod tests {
         let mut rlm_input = input("watch pods", "every 10m", now);
         rlm_input.source = Some("rlm_heartbeat".to_string());
         let rlm = store.create_rlm_heartbeat(&rlm_input).unwrap();
-        assert_eq!(store.list_rlm_heartbeats("live-1", false).len(), 1);
+        assert_eq!(
+            store
+                .try_list_rlm_heartbeats("live-1", false)
+                .unwrap()
+                .len(),
+            1
+        );
         let paused = store
             .update_rlm_heartbeat(
                 "live-1",

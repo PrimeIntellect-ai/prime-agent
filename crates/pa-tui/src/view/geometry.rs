@@ -2,24 +2,7 @@
 use super::AgentView;
 use crate::chat::ChatEntry;
 
-#[cfg(test)]
-thread_local! {
-    /// Count of `edit_diff_rows` card-layout passes in tests (proves hover/click
-    /// hit-tests read the frame's cached `WindowSection` without re-measuring).
-    pub(super) static EDIT_DIFF_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 impl AgentView {
-    /// Entry-local edit-summary/diff row span for any visible transcript entry
-    /// (empty outside python tool cards). Projected once per visible section at
-    /// frame composition so hover and click hit-tests never re-measure.
-    pub(super) fn entry_edit_diff_rows(&self, index: usize) -> std::ops::Range<usize> {
-        match self.chat.get(index) {
-            Some(ChatEntry::Tool(card)) => self.edit_diff_rows(index, card),
-            _ => 0..0,
-        }
-    }
-
     /// The entry-local rows of a python card's edit summaries and diff rows: the click target
     /// that toggles its diff rows (empty for other tools and cells without edits).
     pub(super) fn edit_diff_rows(
@@ -30,8 +13,6 @@ impl AgentView {
         if !pa_types::ai::is_python_tool_name(&card.name) {
             return 0..0;
         }
-        #[cfg(test)]
-        EDIT_DIFF_MEASURES.with(|count| count.set(count.get() + 1));
         let preceded_by_tool = self.preceded_by_tool_activity(index);
         let lead = usize::from(self.entry_spacing(
             index,
@@ -49,11 +30,7 @@ impl AgentView {
             self.layout_width,
             self.show_images,
         );
-        if rows.is_empty() {
-            0..0
-        } else {
-            rows.start + lead..rows.end + lead
-        }
+        rows.start + lead..rows.end + lead
     }
 
     pub(super) fn count_entry_rows(&self, index: usize, width: usize) -> usize {

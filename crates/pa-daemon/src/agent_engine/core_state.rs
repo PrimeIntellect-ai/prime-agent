@@ -33,9 +33,6 @@ pub(crate) struct BuiltHandles {
     /// reference (the park arm never takes the session mutex).
     pub(crate) kernel_release: SettledKernelRelease,
     pub(crate) progress_notes: Arc<pa_core::session_engine::rlm_host::RlmProgressNotes>,
-    /// The built session's RLM host bridge: `/reload` and catalog refreshes
-    /// swap `rlm.find_models`'s registry in place without taking the session mutex.
-    pub(crate) rlm_bridge: Arc<pa_core::session_engine::rlm_host::RlmHostBridge>,
     /// The last emitted `goal_update`; unchanged states stay silent.
     pub(crate) published_goal: Mutex<Option<pa_core::goals::GoalState>>,
 }
@@ -76,7 +73,6 @@ impl BuiltHandles {
                 })
             }),
             progress_notes: Arc::clone(&built.rlm_progress_notes),
-            rlm_bridge: Arc::clone(&built.rlm_bridge),
             published_goal: Mutex::new(None),
         }
     }
@@ -213,7 +209,6 @@ impl AgentSessionEngine {
             kernel_provisioner: handles.kernel_provisioner.clone(),
             kernel_release: kernel_release.unwrap_or_else(|| Arc::clone(&handles.kernel_release)),
             progress_notes: Arc::clone(&handles.progress_notes),
-            rlm_bridge: Arc::clone(&handles.rlm_bridge),
             published_goal: Mutex::new(published_goal),
         }));
     }
