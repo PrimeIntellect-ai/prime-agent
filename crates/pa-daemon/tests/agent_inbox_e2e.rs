@@ -189,13 +189,16 @@ fn serve(
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    let request = next.fetch_add(1, Ordering::SeqCst);
-    if let Ok(captured) = serde_json::from_slice::<Value>(&body) {
-        bodies
-            .lock()
-            .expect("request bodies lock")
-            .push((request, captured));
-    }
+    // The index and its captured body publish under one lock: a test that
+    // saw the request count reach an index finds that index's body.
+    let request = {
+        let mut bodies = bodies.lock().expect("request bodies lock");
+        let request = next.fetch_add(1, Ordering::SeqCst);
+        if let Ok(captured) = serde_json::from_slice::<Value>(&body) {
+            bodies.push((request, captured));
+        }
+        request
+    };
     let data = script(request);
     let mut payload = String::new();
     for data in data {
