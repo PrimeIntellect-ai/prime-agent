@@ -676,7 +676,8 @@ impl Supervisor {
             name: Some(name), ..
         } = command
         {
-            self.assert_session_name_available(name).await?;
+            let scope = create_name_scope(command, name);
+            self.assert_session_name_available(&scope).await?;
         }
         // Only a `client_owned`-lifecycle create is client-owned; unspecified and `Resident`
         // are unowned. RLM child spawns declare `Resident`, so a spawned child never
@@ -740,26 +741,54 @@ impl Supervisor {
         Ok(summary)
     }
 
-    async fn assert_session_name_available(self: &Arc<Self>, name: &str) -> Result<()> {
-        if name.trim().is_empty() {
+    async fn assert_session_name_available(self: &Arc<Self>, scope: &NameScope) -> Result<()> {
+        if scope.name.trim().is_empty() {
             return Err(anyhow!("Session name cannot be empty"));
         }
-        for summary in self.worker_summaries(&self.registry.list().await).await {
-            let session_name = summary
-                .get("sessionName")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if session_name == name {
-                return Err(anyhow!(
-                    "Agent name \"{name}\" is unavailable: an agent of that name already exists at depth 0 under this parent"
-                ));
+        let target_key = reservation_key(scope);
+        let residents = self.registry.list().await;
+        let mut live_worker_ids = std::collections::HashSet::with_capacity(residents.len());
+        let mut resident_scopes: Vec<(String, Option<NameScope>)> =
+            Vec::with_capacity(residents.len());
+        for resident in &residents {
+            live_worker_ids.insert(resident.worker_id.clone());
+            let descriptor = resident.descriptor.lock().await;
+            let fallback_scope = descriptor_name_scope(&descriptor);
+            resident_scopes.push((resident.worker_id.clone(), fallback_scope));
+        }
+        let mut roster_covered_workers = std::collections::HashSet::new();
+        {
+            let roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in roster.entries() {
+                let Some(worker_id) = entry.worker_id.as_deref() else {
+                    continue;
+                };
+                if !live_worker_ids.contains(worker_id) {
+                    continue;
+                }
+                roster_covered_workers.insert(worker_id.to_string());
+                if let Some(existing_scope) = summary_name_scope(&entry.summary) {
+                    if reservation_key(&existing_scope) == target_key {
+                        return Err(anyhow!(name_unavailable_error(&scope.name, scope.depth)));
+                    }
+                }
+            }
+        }
+        for (worker_id, fallback_scope) in resident_scopes {
+            if roster_covered_workers.contains(&worker_id) {
+                continue;
+            }
+            if let Some(existing_scope) = fallback_scope {
+                if reservation_key(&existing_scope) == target_key {
+                    return Err(anyhow!(name_unavailable_error(&scope.name, scope.depth)));
+                }
             }
         }
         Ok(())
     }
-
-    /// Reserve a subagent spawn's name for the whole fresh-launch admission (TS #2396):
-    /// non-reserving creates answer `None`; a racing same-name admission fails closed.
     fn reserve_subagent_create_name(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -810,6 +839,113 @@ impl Supervisor {
             key,
         }))
     }
+}
+
+fn create_name_scope(command: &DaemonCommand, name: &str) -> NameScope {
+    let DaemonCommand::Create {
+        config,
+        runtime_metadata,
+        ..
+    } = command
+    else {
+        return NameScope {
+            id: String::new(),
+            name: name.to_string(),
+            depth: 0,
+            parent_session_id: None,
+            parent_session_path: None,
+        };
+    };
+    let config_obj = config.as_ref().and_then(Value::as_object);
+    let meta_obj = runtime_metadata.as_ref().and_then(Value::as_object);
+    let depth = meta_obj
+        .and_then(|meta| meta.get("rlmDepth"))
+        .or_else(|| config_obj.and_then(|cfg| cfg.get("rlmDepth")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let parent_session_id = meta_obj
+        .and_then(|meta| meta.get("parentSessionId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let parent_session_path = meta_obj
+        .and_then(|meta| meta.get("parentSessionFile"))
+        .or_else(|| config_obj.and_then(|cfg| cfg.get("parentSessionPath")))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    NameScope {
+        id: String::new(),
+        name: name.to_string(),
+        depth,
+        parent_session_id,
+        parent_session_path,
+    }
+}
+
+fn summary_name_scope(summary: &Value) -> Option<NameScope> {
+    let name = summary
+        .get("sessionName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?
+        .to_string();
+    let depth = summary.get("rlmDepth").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let parent_session_id = summary
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let parent_session_path = summary
+        .get("parentSessionPath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    Some(NameScope {
+        id: summary
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        name,
+        depth,
+        parent_session_id,
+        parent_session_path,
+    })
+}
+
+fn descriptor_name_scope(
+    descriptor: &pa_types::daemon::DaemonWorkerDescriptor,
+) -> Option<NameScope> {
+    let rest = &descriptor.create_command.rest;
+    let name = rest
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?
+        .to_string();
+    let meta = rest.get("runtimeMetadata").and_then(Value::as_object);
+    let depth = meta
+        .and_then(|meta| meta.get("rlmDepth"))
+        .or_else(|| rest.get("rlmDepth"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let parent_session_id = meta
+        .and_then(|meta| meta.get("parentSessionId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let parent_session_path = meta
+        .and_then(|meta| meta.get("parentSessionFile"))
+        .or_else(|| rest.get("parentSessionPath"))
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    Some(NameScope {
+        id: descriptor.root_session_id.clone().unwrap_or_default(),
+        name,
+        depth,
+        parent_session_id,
+        parent_session_path,
+    })
 }
 
 pub(super) fn saved_session_summary(
@@ -1128,13 +1264,94 @@ mod tests {
         supervisor.registry.insert(Arc::clone(&wedged)).await;
 
         let start = tokio::time::Instant::now();
-        let verdict = supervisor.assert_session_name_available("fresh-name").await;
+        let scope = NameScope {
+            id: String::new(),
+            name: "fresh-name".to_string(),
+            depth: 0,
+            parent_session_id: None,
+            parent_session_path: None,
+        };
+        let verdict = supervisor.assert_session_name_available(&scope).await;
         let elapsed = start.elapsed();
 
         assert!(verdict.is_ok(), "an unreachable resident is skipped");
         assert!(
-            elapsed < std::time::Duration::from_millis(ROUTE_TIMEOUT_MS),
-            "the name check waited {elapsed:?} behind one wedged resident"
+            elapsed < std::time::Duration::from_millis(100),
+            "the in-memory name check waited {elapsed:?} behind one wedged resident"
         );
+    }
+
+    #[tokio::test]
+    async fn named_create_name_check_sends_zero_get_state_rpcs_and_scopes_by_parent() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let parent_a = dir.path().join("parent-a.jsonl");
+        let parent_b = dir.path().join("parent-b.jsonl");
+        let mut receivers = Vec::new();
+        for index in 0..64 {
+            let worker_id = format!("w-{index}");
+            let worker = resident(&worker_id, None);
+            let rx = wedged_worker(&worker).await;
+            receivers.push(rx);
+            supervisor.registry.insert(Arc::clone(&worker)).await;
+            supervisor.roster.lock().unwrap().write_summary(
+                json!({
+                    "activeSessionId": worker_id,
+                    "sessionId": format!("sess-{index}"),
+                    "sessionName": format!("worker-{index}"),
+                    "rlmDepth": 1,
+                    "parentSessionPath": parent_a.to_string_lossy(),
+                }),
+                Some(&worker_id),
+                None,
+            );
+        }
+
+        let dup_same_parent = NameScope {
+            id: String::new(),
+            name: "worker-7".to_string(),
+            depth: 1,
+            parent_session_id: None,
+            parent_session_path: Some(parent_a.to_string_lossy().to_string()),
+        };
+        let err = supervisor
+            .assert_session_name_available(&dup_same_parent)
+            .await
+            .expect_err("duplicate sibling name under same parent must fail");
+        assert!(
+            err.to_string().contains("depth 1 under this parent"),
+            "unexpected error: {err}"
+        );
+
+        let same_name_other_parent = NameScope {
+            id: String::new(),
+            name: "worker-7".to_string(),
+            depth: 1,
+            parent_session_id: None,
+            parent_session_path: Some(parent_b.to_string_lossy().to_string()),
+        };
+        supervisor
+            .assert_session_name_available(&same_name_other_parent)
+            .await
+            .expect("same name under a different parent must be allowed");
+
+        let fresh_same_parent = NameScope {
+            id: String::new(),
+            name: "worker-64".to_string(),
+            depth: 1,
+            parent_session_id: None,
+            parent_session_path: Some(parent_a.to_string_lossy().to_string()),
+        };
+        supervisor
+            .assert_session_name_available(&fresh_same_parent)
+            .await
+            .expect("fresh sibling name must succeed");
+
+        for (index, rx) in receivers.iter_mut().enumerate() {
+            assert!(
+                rx.try_recv().is_err(),
+                "worker w-{index} must not receive any get_state RPC during create name check"
+            );
+        }
     }
 }

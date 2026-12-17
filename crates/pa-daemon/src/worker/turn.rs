@@ -632,6 +632,13 @@ impl TurnRunner {
                         | EngineEvent::Done(_)
                         | EngineEvent::DoneAborted
                 );
+                // The turn boundary releases RLM child prompt tasks waiting on
+                // it, also when the abort gate below swallows the frame. Call
+                // before locking SessionCore so on_turn_done() never blocks on
+                // self.runtime while holding the core mutex.
+                if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
+                    engine.on_turn_done();
+                }
                 let mut core = core.lock().unwrap();
                 // The run's TRUE end — an `agent_end` with no queued work
                 // taking the next turn — keys both the note clear here and
@@ -654,11 +661,6 @@ impl TurnRunner {
                     agent_end && (!core.steering.is_empty() || !core.follow_up.is_empty());
                 if agent_end && !more_queued {
                     engine.clear_progress_note();
-                }
-                // The turn boundary releases RLM child prompt tasks waiting on
-                // it, also when the abort gate below swallows the frame.
-                if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
-                    engine.on_turn_done();
                 }
                 // Durable model cleanup is independent of visual abort-row
                 // suppression and emits no client-facing frame. An admitted user
