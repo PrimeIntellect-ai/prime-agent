@@ -1408,7 +1408,7 @@ async fn a_full_inbox_refuses_delivery_without_falling_back_to_the_direct_lane()
         response
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("Session inbox is full")),
+            .is_some_and(|error| error.contains("inbox is full")),
         "{response:?}"
     );
     assert!(
