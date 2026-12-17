@@ -676,7 +676,7 @@ impl Supervisor {
             name: Some(name), ..
         } = command
         {
-            let scope = create_name_scope(command, name);
+            let scope = self.resolved_create_name_scope(command, name);
             self.assert_session_name_available(&scope).await?;
         }
         // Only a `client_owned`-lifecycle create is client-owned; unspecified and `Resident`
@@ -811,7 +811,7 @@ impl Supervisor {
         }
         // The child's scope keys the reservation exactly like a rename's: `[depth, parent,
         // name]`, the parent keyed by its session file when it has one.
-        let scope = create_name_scope(command, name);
+        let scope = self.resolved_create_name_scope(command, name);
         let key = reservation_key(&scope);
         let reserved = self
             .pending_session_names
@@ -825,6 +825,69 @@ impl Supervisor {
             supervisor: Arc::clone(self),
             key,
         }))
+    }
+}
+
+impl Supervisor {
+    fn resolved_create_name_scope(&self, command: &DaemonCommand, name: &str) -> NameScope {
+        let mut scope = create_name_scope(command, name);
+        let DaemonCommand::Create {
+            session_path: Some(session_path),
+            ..
+        } = command
+        else {
+            return scope;
+        };
+        if scope.depth > 0
+            || scope.parent_session_path.is_some()
+            || scope.parent_session_id.is_some()
+        {
+            return scope;
+        }
+        let Ok(expanded) = paths::expand_tilde(session_path) else {
+            return scope;
+        };
+        let canonical = crate::lease::canonical_session_path(&expanded)
+            .to_string_lossy()
+            .to_string();
+        let roster_match = {
+            let roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            roster.by_session_file(&canonical).map(|entry| {
+                (
+                    entry
+                        .summary
+                        .get("rlmDepth")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32,
+                    entry
+                        .summary
+                        .get("parentSessionId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string),
+                    entry
+                        .summary
+                        .get("parentSessionPath")
+                        .and_then(Value::as_str)
+                        .filter(|path| !path.is_empty())
+                        .map(str::to_string),
+                )
+            })
+        };
+        if let Some((depth, parent_id, parent_path)) = roster_match {
+            scope.depth = depth;
+            scope.parent_session_id = parent_id;
+            scope.parent_session_path = parent_path;
+            return scope;
+        }
+        if let Some(info) = crate::session_store::read_session_info(&expanded) {
+            scope.depth = info.rlm_depth;
+            scope.parent_session_path = info.parent_session_path;
+        }
+        scope
     }
 }
 
@@ -1581,23 +1644,66 @@ mod tests {
         assert!(other_file_resp.data.is_none());
 
         // Worker A's live name must stay "live-a", and file B's saved row must become "renamed-b".
-        let roster = supervisor.roster.lock().unwrap();
-        assert_eq!(
-            roster
-                .by_active_session_id("w-a")
-                .and_then(|e| e.summary.get("sessionName"))
-                .and_then(Value::as_str),
-            Some("live-a")
+        {
+            let roster = supervisor.roster.lock().unwrap();
+            assert_eq!(
+                roster
+                    .by_active_session_id("w-a")
+                    .and_then(|e| e.summary.get("sessionName"))
+                    .and_then(Value::as_str),
+                Some("live-a")
+            );
+            let canon_b = crate::lease::canonical_session_path(&file_b)
+                .to_string_lossy()
+                .to_string();
+            assert_eq!(
+                roster
+                    .by_session_file(&canon_b)
+                    .and_then(|e| e.summary.get("sessionName"))
+                    .and_then(Value::as_str),
+                Some("renamed-b")
+            );
+        }
+
+        // Reopening a saved child session with `session_path` and no explicit
+        // config/metadata must inherit depth & parent from the saved session.
+        let child_file = dir.path().join("child-saved.jsonl");
+        std::fs::write(&child_file, "").expect("write child");
+        supervisor.roster.lock().unwrap().write_summary(
+            json!({
+                "sessionId": "sess-child",
+                "sessionFile": child_file.to_string_lossy(),
+                "sessionName": "old-child",
+                "rlmDepth": 1,
+                "parentSessionPath": file_a.to_string_lossy(),
+            }),
+            None,
+            None,
         );
-        let canon_b = crate::lease::canonical_session_path(&file_b)
-            .to_string_lossy()
-            .to_string();
+        let reopen_cmd = DaemonCommand::Create {
+            id: None,
+            session_path: Some(child_file.to_string_lossy().to_string()),
+            continue_recent: None,
+            no_session: None,
+            name: Some("live-a".to_string()),
+            config: None,
+            telemetry_disabled: None,
+            runtime_metadata: None,
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: serde_json::Map::new(),
+        };
+        let reopen_scope = supervisor.resolved_create_name_scope(&reopen_cmd, "live-a");
+        assert_eq!(reopen_scope.depth, 1);
         assert_eq!(
-            roster
-                .by_session_file(&canon_b)
-                .and_then(|e| e.summary.get("sessionName"))
-                .and_then(Value::as_str),
-            Some("renamed-b")
+            reopen_scope.parent_session_path.as_deref(),
+            Some(file_a.to_string_lossy().as_ref())
         );
+        // Must not collide with unrelated depth-0 root "live-a".
+        supervisor
+            .assert_session_name_available(&reopen_scope)
+            .await
+            .expect("reopened depth-1 child must not collide with depth-0 root name");
     }
 }

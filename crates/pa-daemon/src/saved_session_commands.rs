@@ -533,6 +533,11 @@ impl Supervisor {
                 }
                 _ => entry.summary.clone(),
             };
+            if summary.get("telemetryDisabled").is_none() {
+                if let Some(disabled) = entry.summary.get("telemetryDisabled") {
+                    summary["telemetryDisabled"] = disabled.clone();
+                }
+            }
             summary["sessionName"] = json!(persisted_name);
             let worker_id = entry.worker_id.clone();
             let status_label = entry.status_label;
