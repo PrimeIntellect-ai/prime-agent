@@ -10,6 +10,10 @@ fn normalized_log_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 #[must_use]
 pub fn notice_message(active_log: &Path, origin_log: &Path) -> CustomMessage {
     let active = normalized_log_path(active_log);
@@ -19,7 +23,7 @@ pub fn notice_message(active_log: &Path, origin_log: &Path) -> CustomMessage {
         content: pa_types::ai::UserContent::Text(format!(
             "<harness_notice kind=\"session_forked\">\n\
              This session was forked from {origin}.\n\
-             Active conversation log: {active}\n\
+             Current active conversation log (supersedes any earlier conversation log path): {active}\n\
              </harness_notice>"
         )),
         display: false,
@@ -40,11 +44,7 @@ fn details_match_active(details: Option<&Value>, active: &str) -> bool {
 }
 
 #[must_use]
-pub fn has_notice_for_log(
-    existing_messages: &[AgentMessage],
-    active_log: &Path,
-    file_on_disk: Option<&Path>,
-) -> bool {
+pub fn has_notice_for_log(existing_messages: &[AgentMessage], active_log: &Path) -> bool {
     let active = normalized_log_path(active_log);
     if existing_messages.iter().any(|message| {
         matches!(
@@ -56,13 +56,10 @@ pub fn has_notice_for_log(
     }) {
         return true;
     }
-    if !existing_messages.is_empty() {
+    if !is_regular_file(active_log) {
         return false;
     }
-    let Some(path) = file_on_disk else {
-        return false;
-    };
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(active_log) else {
         return false;
     };
     for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
@@ -83,6 +80,33 @@ pub fn has_notice_for_log(
             .get("details")
             .or_else(|| row.pointer("/message/details"));
         if details_match_active(details, &active) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `session_file` already contains persisted conversation history
+/// (messages, compactions, or branch summaries). Used to distinguish real
+/// transcript forks (`fork_from`) from freshly created parented sessions
+/// (e.g. RPC `new_session` with `parent_session`) that have no inherited
+/// prompt prefix to preserve.
+#[must_use]
+pub fn has_persisted_conversation_history(session_file: &Path) -> bool {
+    if !is_regular_file(session_file) {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(session_file) else {
+        return false;
+    };
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if matches!(
+            row.get("type").and_then(Value::as_str),
+            Some("message" | "compaction" | "branch_summary")
+        ) {
             return true;
         }
     }

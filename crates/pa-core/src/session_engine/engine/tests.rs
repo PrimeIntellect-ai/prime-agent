@@ -1587,4 +1587,76 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
             .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
         "daemon-hosted resume of fork1 must detect persisted session_forked notice on disk"
     );
+    drop(daemon_engine);
+
+    // 6. Fresh parented session with no copied history (e.g. RPC new_session with
+    //    parent_session and depth 0) keeps its own log and emits no session_forked notice.
+    let mut fresh_parented_sm = SessionManager::persisted(&cwd, &sessions_dir);
+    fresh_parented_sm.new_session(&crate::session::manager::NewSessionOptions {
+        id: None,
+        parent_session: Some(root_file.display().to_string()),
+        rlm_depth: Some(0),
+    });
+    let fresh_parented_file = fresh_parented_sm.get_session_file().unwrap().to_path_buf();
+    let (fresh_parented_engine, _) = build_engine(fresh_parented_sm, None, "fresh reply").await;
+    let fresh_prompt = fresh_parented_engine
+        .session
+        .agent
+        .state()
+        .await
+        .system_prompt
+        .clone();
+    assert!(
+        fresh_prompt.contains(&format!(
+            "Conversation log: {}",
+            fresh_parented_file.display().to_string().replace('\\', "/")
+        )),
+        "fresh parented session without history must keep its own conversation log"
+    );
+    assert!(
+        fresh_parented_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "fresh parented session without history must not queue session_forked"
+    );
+    drop(fresh_parented_engine);
+
+    // 7. Compaction on fork1 removes earlier messages from rebuilt context, yet resuming
+    //    fork1 still detects the durable session_forked entry on disk and does not repeat it.
+    let mut compacted_sm = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let first_kept = compacted_sm.get_leaf_id().unwrap().to_string();
+    compacted_sm
+        .append_compaction(pa_types::session::CompactionEntry {
+            summary: "summary after fork".to_string(),
+            first_kept_entry_id: first_kept,
+            tokens_before: 100,
+            details: None,
+            from_hook: None,
+            custom_instructions: None,
+            usage: None,
+            harness_digest: None,
+            harness_state_fingerprint: None,
+        })
+        .unwrap();
+    let compacted_reopen = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let (compacted_engine, _) = build_engine(compacted_reopen, None, "post-compact reply").await;
+    assert_eq!(
+        compacted_engine.session.agent.state().await.system_prompt,
+        root_prompt,
+        "post-compaction resumed fork must keep root system prompt"
+    );
+    assert!(
+        compacted_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "post-compaction resumed fork must not repeat an already-persisted session_forked notice"
+    );
 }

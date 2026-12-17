@@ -103,15 +103,23 @@ pub(super) fn resolve_session_rlm_depth(header: &SessionHeader, _session_path: &
 
 const MAX_FORK_ANCESTOR_DEPTH: usize = 32;
 
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn resolve_parent_log_path(current_file: &Path, parent_session: &str) -> std::path::PathBuf {
     let parent = Path::new(parent_session);
-    if parent.is_absolute() {
-        parent.to_path_buf()
+    if parent.is_absolute() || is_regular_file(parent) {
+        return parent.to_path_buf();
+    }
+    let sibling = current_file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(parent);
+    if is_regular_file(&sibling) {
+        sibling
     } else {
-        current_file
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(parent)
+        parent.to_path_buf()
     }
 }
 
@@ -123,17 +131,20 @@ fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
 ///
 /// Walks same-depth `parent_session` links back to the original session so a
 /// single or chained `--fork` keeps the `Conversation log:` line in the system
-/// prompt byte-for-byte identical to the parent. Spawned subagents have a
-/// strictly greater `rlm_depth` than their spawning parent and stop before it.
+/// prompt byte-for-byte identical to the parent. Spawned subagents (including
+/// legacy subagent headers without `rlm_depth`) stop before their spawning
+/// parent.
 #[must_use]
 pub fn resolve_fork_origin_log_path(
     session_file: &Path,
     initial_header: Option<&SessionHeader>,
 ) -> std::path::PathBuf {
     let mut current_file = session_file.to_path_buf();
-    let mut current_header = initial_header
-        .cloned()
-        .or_else(|| read_session_header(&current_file));
+    let mut current_header = initial_header.cloned().or_else(|| {
+        is_regular_file(&current_file)
+            .then(|| read_session_header(&current_file))
+            .flatten()
+    });
     let mut visited = std::collections::HashSet::new();
     visited.insert(canonical_or_raw(&current_file));
 
@@ -148,21 +159,35 @@ pub fn resolve_fork_origin_log_path(
         else {
             break;
         };
+        // Legacy subagents may carry parent_session with no rlm_depth; do not
+        // assume depth 0 when rlm_depth is absent or invalid.
+        let Some(current_depth) = header.rlm_depth.filter(|depth| *depth < u64::MAX) else {
+            break;
+        };
         let parent_path = resolve_parent_log_path(&current_file, parent_session);
         if !visited.insert(canonical_or_raw(&parent_path)) {
             break;
         }
-        let current_depth = header.rlm_depth.unwrap_or(0);
-        if let Some(parent_header) = read_session_header(&parent_path) {
-            if parent_header.rlm_depth.unwrap_or(0) != current_depth {
+        let parent_header = is_regular_file(&parent_path)
+            .then(|| read_session_header(&parent_path))
+            .flatten();
+        if let Some(parent_header) = parent_header {
+            // A legacy root ancestor (no parent_session, no rlm_depth) is depth 0;
+            // any parented header missing rlm_depth could be a legacy subagent.
+            let parent_depth = parent_header
+                .rlm_depth
+                .filter(|depth| *depth < u64::MAX)
+                .or_else(|| parent_header.parent_session.is_none().then_some(0));
+            if parent_depth != Some(current_depth) {
                 break;
             }
             current_file = parent_path;
             current_header = Some(parent_header);
         } else {
             // Depth-0 sessions are never spawned subagents, so a recorded
-            // parent_session is still a fork source even if the file moved.
-            if current_depth == 0 {
+            // parent_session is still a fork source even if the file moved
+            // (skip non-regular files such as FIFOs/directories).
+            if current_depth == 0 && !parent_path.exists() {
                 current_file = parent_path;
             }
             break;
@@ -320,5 +345,60 @@ mod tests {
         write_header(&fork, "fork", 0, Some(&missing.display().to_string()));
 
         assert_eq!(resolve_fork_origin_log_path(&fork, None), missing);
+    }
+
+    #[test]
+    fn fork_origin_preserves_missing_relative_parent_session_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let fork = dir.path().join("nested").join("fork.jsonl");
+        std::fs::create_dir_all(fork.parent().unwrap()).unwrap();
+        write_header(&fork, "fork", 0, Some("./logs/missing-root.jsonl"));
+
+        assert_eq!(
+            resolve_fork_origin_log_path(&fork, None),
+            std::path::PathBuf::from("./logs/missing-root.jsonl")
+        );
+    }
+
+    #[test]
+    fn fork_origin_ignores_legacy_subagents_without_rlm_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.jsonl");
+        let legacy_sub = dir.path().join("legacy-sub.jsonl");
+        write_header(&root, "root", 0, None);
+        let row = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "legacy-sub",
+            "timestamp": "2026-12-17T00:00:00Z",
+            "cwd": "/tmp",
+            "parentSession": root.display().to_string(),
+        });
+        std::fs::write(
+            &legacy_sub,
+            format!(
+                "{row}
+"
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(resolve_fork_origin_log_path(&legacy_sub, None), legacy_sub);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_origin_does_not_hang_on_fifo_parent_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("parent.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let fork = dir.path().join("fork.jsonl");
+        write_header(&fork, "fork", 0, Some(&fifo.display().to_string()));
+
+        assert_eq!(resolve_fork_origin_log_path(&fork, None), fork);
     }
 }
