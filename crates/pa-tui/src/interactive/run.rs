@@ -649,6 +649,7 @@ async fn run_interactive_surface(
                         agents_view_notice: Some(format!(
                             "Session {selector} is no longer running — pick a session to continue."
                         )),
+                        attach_target_gone: true,
                         frames,
                         ..Default::default()
                     });
@@ -818,6 +819,7 @@ async fn run_interactive_surface(
                 copies: Vec::new(),
                 opened_urls: Vec::new(),
                 agents_view_notice: None,
+                attach_target_gone: false,
                 handoff_seeds: 0,
             });
         }
@@ -1979,6 +1981,7 @@ async fn run_interactive_surface(
         } else {
             None
         },
+        attach_target_gone: false,
         handoff_seeds: view.handoff_seeds,
     };
     // The agents-view handoff's background detach owns this connection now; every other exit

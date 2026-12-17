@@ -1582,6 +1582,20 @@ impl Supervisor {
     }
 }
 
+/// A create failure as the client response: a typed worker rejection keeps
+/// its wire info; any other error renders its full cause chain.
+fn format_create_rejection(
+    error: &anyhow::Error,
+) -> (String, Option<pa_types::daemon::DaemonErrorInfo>) {
+    match error.downcast_ref::<TypedCreateRejection>() {
+        Some(rejection) => (
+            rejection.message.clone(),
+            Some(rejection.error_info.clone()),
+        ),
+        None => (format!("{error:#}"), None),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[cfg(unix)]
@@ -3036,16 +3050,30 @@ mod tests {
 
         connection.abort();
     }
-}
 
-pub(crate) fn format_create_rejection(
-    error: &anyhow::Error,
-) -> (String, Option<pa_types::daemon::DaemonErrorInfo>) {
-    match error.downcast_ref::<TypedCreateRejection>() {
-        Some(rejection) => (
-            rejection.message.clone(),
-            Some(rejection.error_info.clone()),
-        ),
-        None => (format!("{error:#}"), None),
+    #[test]
+    fn spawn_open_failure_surfaces_the_underlying_os_error_cause() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        let path = crate::worker_stderr::log_path(&agent_dir, "a");
+        std::fs::create_dir_all(&path).expect("create the log path as a directory");
+        let error = crate::worker_stderr::open_for_spawn(&path)
+            .expect_err("opening a directory as a log fails");
+        let cause = error.root_cause().to_string();
+        assert!(!cause.is_empty(), "root cause io::Error must be non-empty");
+        assert!(
+            !error.to_string().contains(&cause),
+            "plain Display omits the root cause, which is why create rejections render the full chain"
+        );
+        let (message, error_info) = format_create_rejection(&error);
+        assert!(error_info.is_none());
+        assert!(
+            message.contains("open worker stderr log"),
+            "keeps the open context: {message}"
+        );
+        assert!(
+            message.contains(&cause),
+            "surfaces the underlying OS error cause ({cause:?}): {message}"
+        );
     }
 }
