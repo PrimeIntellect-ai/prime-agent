@@ -239,6 +239,10 @@ fn keyboard_capability(env: &TerminalEnvironment<'_>) -> KeyboardCapability {
     if env.kitty_window_id.is_some()
         || env.ghostty_resources_dir.is_some()
         || matches!(env.term_program, Some("kitty" | "ghostty"))
+        || env
+            .term_program
+            .is_some_and(|program| program.eq_ignore_ascii_case("rex"))
+        || term.eq_ignore_ascii_case("xterm-rex")
     {
         return KeyboardCapability::Supported;
     }
@@ -678,6 +682,14 @@ mod tests {
         };
         for env in [
             TerminalEnvironment {
+                term_program: Some("Rex"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term: Some("xterm-rex"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
                 kitty_window_id: Some("42"),
                 ..Default::default()
             },
@@ -705,6 +717,16 @@ mod tests {
             assert_eq!(keyboard_capability(&env), KeyboardCapability::Unsupported);
         }
         for env in [
+            TerminalEnvironment {
+                term_program: Some("rex"),
+                ssh_tty: Some("/dev/pts/0"),
+                ..Default::default()
+            },
+            TerminalEnvironment {
+                term: Some("xterm-rex"),
+                tmux: Some("/tmp/tmux"),
+                ..Default::default()
+            },
             TerminalEnvironment::default(),
             TerminalEnvironment {
                 term: Some("xterm-ghostty"),

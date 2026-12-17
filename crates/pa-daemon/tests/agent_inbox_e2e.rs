@@ -377,7 +377,7 @@ fn drain_run_script(request: usize) -> Vec<String> {
                         "id": "call-drain-1",
                         "type": "function",
                         "function": python_cell(
-                            "from rlm import bash, inbox\nh1 = bash('sleep 2; echo DRAIN_E2E_ONE')\nprint('handle started')"
+                            "from rlm import bash\nh1 = bash('sleep 2; echo DRAIN_E2E_ONE')\nprint('handle started')"
                         )
                     }]
                 }),

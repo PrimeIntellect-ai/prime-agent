@@ -1,0 +1,1 @@
+- Preserved ordered assistant `content` parts, `annotations` (such as `url_citation`), `refusal` part types, and non-completed `status` inside OpenAI Responses `v: 1` text signatures so stateless replay preserves the original assistant message structure without flattening while remaining backwards-compatible with legacy plain `text_signature` values.

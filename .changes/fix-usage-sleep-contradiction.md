@@ -1,0 +1,1 @@
+- Aligned sleep and wait guidance consistently across `usage.md`, `session_role_section`, `ipython_tool_description`, and `neon-async-v2.md` with no ban on `time.sleep(...)`, `asyncio.sleep(...)`, or sleep polling, while preferring awaited handles/completion notices and `await asyncio.sleep(...)` over blocking `time.sleep(...)`.

@@ -601,9 +601,9 @@ fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -
 }
 
 /// The messages the cell's `rlm.inbox.read` calls returned, each through the
-/// transcript row renderer of the notice it replaced. The transcript itself
-/// renders no mail rows; an explicit read shows what the model read, and its
-/// bodies follow the conversation level.
+/// transcript row renderer of the notice it replaced. The transcript hides
+/// mail rows in Collapsed mode; an explicit read shows what the model read,
+/// and its bodies follow the conversation level.
 fn render_inbox_messages(
     lines: &mut RowOutput,
     details: &IpythonDetails,
@@ -618,6 +618,10 @@ fn render_inbox_messages(
             ChatEntry::AgentMessage(row) => lines.rows(
                 || geometry::agent_message_row_count(row, level, theme, width, leading),
                 || render::render_agent_message(row, level, theme, width, leading),
+            ),
+            ChatEntry::InboxNotice(row) => lines.rows(
+                || geometry::inbox_notice_row_count(row, level, theme, width, leading),
+                || render::render_inbox_notice(row, level, theme, width, leading),
             ),
             ChatEntry::ShellCompletion(row) => lines.rows(
                 || geometry::shell_completion_row_count(row, level, width, leading),

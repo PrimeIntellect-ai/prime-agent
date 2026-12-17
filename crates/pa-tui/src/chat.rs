@@ -104,6 +104,8 @@ pub enum ChatEntry {
     Tool(Box<ToolCallCard>),
     /// One agent-message summary row: the received transcript rows.
     AgentMessage(Box<crate::custom_message::AgentMessageRow>),
+    /// One daemon inbox notice row.
+    InboxNotice(Box<crate::custom_message::InboxNoticeRow>),
     /// One skill-invocation card: the expandable `<skill>`-block card a
     /// user message carrying a skill invocation parses into.
     SkillInvocation(Box<crate::custom_message::SkillInvocationRow>),
@@ -128,7 +130,10 @@ impl ChatEntry {
     pub fn is_envelope_row(&self) -> bool {
         matches!(
             self,
-            ChatEntry::AgentMessage(_) | ChatEntry::ShellCompletion(_) | ChatEntry::Tool(_)
+            ChatEntry::AgentMessage(_)
+                | ChatEntry::InboxNotice(_)
+                | ChatEntry::ShellCompletion(_)
+                | ChatEntry::Tool(_)
         )
     }
 }

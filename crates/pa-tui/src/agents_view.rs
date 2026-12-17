@@ -863,6 +863,9 @@ async fn run_agents_view_surface(
     // The first frame renders from the live roster the moment the surface mounts: the
     // saved-catalog fetch applies as an input when it lands instead of holding the frame.
     renderer.draw(&mut mode);
+    if matches!(renderer, Renderer::Terminal { .. }) {
+        crate::program_resume::Target::Agents(&mode.options.cwd).report();
+    }
     // The saved catalog feeds the Inactive section (cwd + sessionDir scope); the scan runs while
     // the view is already interactive, so a large catalog never delays the first frame. The re-arm
     // closure shares these clones (the mode never holds the client).
@@ -930,6 +933,7 @@ async fn run_agents_view_surface(
     let mut wait_render_deadline: Option<tokio::time::Instant> = None;
     let mut wait_render_baseline: usize = 0;
 
+    let mut daemon_closed = false;
     while mode.running {
         let mut redraw = false;
         // `WaitRender` holds the queued plan batch until a post-arming frame contains the needle;
@@ -1240,6 +1244,7 @@ async fn run_agents_view_surface(
                                 mode.set_status_tone("the daemon connection closed",
                                     StatusTone::Error
             );
+                                daemon_closed = true;
                                 mode.running = false;
                                 redraw = true;
                             }
@@ -1418,6 +1423,9 @@ async fn run_agents_view_surface(
     // consumes the renderer, so the terminal check is read first.
     let handing_off = mode.opened.is_some();
     let terminal_exit = matches!(renderer, Renderer::Terminal { .. }) && !handing_off;
+    if terminal_exit && !daemon_closed {
+        crate::program_resume::Target::Clear.report();
+    }
     // A selection hands the pane to the chat it opened (TS `result.type !== "exit"`);
     // exiting releases the alternate screen.
     let frames = renderer.finish(mode.opened.is_some());
