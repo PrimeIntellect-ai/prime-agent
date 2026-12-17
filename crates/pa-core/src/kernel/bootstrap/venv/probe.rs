@@ -5,6 +5,7 @@ use super::{
     collect_python_files, Digest, HashMap, KernelPythonSkill, Mutex, Path, PathBuf, Stdio,
     DEFAULT_RLM_EXTRA_PACKAGES,
 };
+use crate::kernel::bootstrap::runtime_code::SKILL_LOADER_CODE;
 
 fn python_imports(python: &str, module_name: &str) -> bool {
     run_quiet(python, &["-c", &format!("import {module_name}")])
@@ -89,40 +90,17 @@ pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str>
 }
 
 fn python_imports_skill(python: &str, skill: &KernelPythonSkill) -> bool {
-    const SKILL_PROBE: &str = r"
-import importlib, importlib.util, os, sys
-name, selected_init = sys.argv[1], sys.argv[2]
-selected_real = os.path.realpath(selected_init)
-try:
-    existing_spec = importlib.util.find_spec(name)
-except Exception:
-    existing_spec = None
-if existing_spec is not None and existing_spec.origin and os.path.realpath(existing_spec.origin) == selected_real:
-    importlib.import_module(name)
-else:
-    spec = importlib.util.spec_from_file_location(
-        name,
-        selected_init,
-        submodule_search_locations=[os.path.dirname(selected_init)],
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(selected_init)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-";
-    let selected_init = skill
-        .package_path
-        .join("src")
-        .join(&skill.import_name)
-        .join("__init__.py");
-    if !selected_init.is_file() {
-        return python_imports(python, &skill.import_name);
-    }
-    let selected_init = selected_init.to_string_lossy();
+    let probe = format!(
+        "{SKILL_LOADER_CODE}\n_prime_agent_import_skill_module(_prime_agent_sys.argv[1], _prime_agent_sys.argv[2])\n"
+    );
     run_quiet(
         python,
-        &["-c", SKILL_PROBE, &skill.import_name, &selected_init],
+        &[
+            "-c",
+            &probe,
+            &skill.import_name,
+            &skill.package_path.to_string_lossy(),
+        ],
     )
 }
 
