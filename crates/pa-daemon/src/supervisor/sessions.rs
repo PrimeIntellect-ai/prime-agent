@@ -671,13 +671,16 @@ impl Supervisor {
         // TS `createRlmSubagentRuntime` (#2396): the sibling name is held under a daemon-wide
         // reservation for the whole admission, so a same-name sibling landing mid-admission
         // fails closed. Only a `kind: "subagent"` create reserves; the binding owns the guard.
-        let _name_reservation = self.reserve_subagent_create_name(command)?;
-        if let DaemonCommand::Create {
-            name: Some(name), ..
-        } = command
-        {
-            let scope = self.resolved_create_name_scope(command, name);
-            self.assert_session_name_available(&scope).await?;
+        let resolved_scope = match command {
+            DaemonCommand::Create {
+                name: Some(name), ..
+            } => Some(self.resolved_create_name_scope(command, name).await),
+            _ => None,
+        };
+        let _name_reservation =
+            self.reserve_subagent_create_name(command, resolved_scope.as_ref())?;
+        if let Some(scope) = resolved_scope.as_ref() {
+            self.assert_session_name_available(scope).await?;
         }
         // Only a `client_owned`-lifecycle create is client-owned; unspecified and `Resident`
         // are unowned. RLM child spawns declare `Resident`, so a spawned child never
@@ -794,6 +797,7 @@ impl Supervisor {
     fn reserve_subagent_create_name(
         self: &Arc<Self>,
         command: &DaemonCommand,
+        resolved_scope: Option<&NameScope>,
     ) -> Result<Option<CreateNameReservation>> {
         let DaemonCommand::Create {
             name,
@@ -809,10 +813,14 @@ impl Supervisor {
         if metadata.get("kind").and_then(Value::as_str) != Some("subagent") {
             return Ok(None);
         }
-        // The child's scope keys the reservation exactly like a rename's: `[depth, parent,
-        // name]`, the parent keyed by its session file when it has one.
-        let scope = self.resolved_create_name_scope(command, name);
-        let key = reservation_key(&scope);
+        let owned_scope;
+        let scope = if let Some(scope) = resolved_scope {
+            scope
+        } else {
+            owned_scope = create_name_scope(command, name);
+            &owned_scope
+        };
+        let key = reservation_key(scope);
         let reserved = self
             .pending_session_names
             .lock()
@@ -829,24 +837,43 @@ impl Supervisor {
 }
 
 impl Supervisor {
-    fn resolved_create_name_scope(&self, command: &DaemonCommand, name: &str) -> NameScope {
+    async fn resolved_create_name_scope(&self, command: &DaemonCommand, name: &str) -> NameScope {
         let mut scope = create_name_scope(command, name);
         let DaemonCommand::Create {
             session_path: Some(session_path),
+            config,
+            runtime_metadata,
             ..
         } = command
         else {
             return scope;
         };
-        if scope.depth > 0
-            || scope.parent_session_path.is_some()
-            || scope.parent_session_id.is_some()
-        {
+        let config_obj = config.as_ref().and_then(Value::as_object);
+        let meta_obj = runtime_metadata.as_ref().and_then(Value::as_object);
+        let has_explicit_depth = config_obj
+            .and_then(|cfg| cfg.get("rlmDepth"))
+            .or_else(|| meta_obj.and_then(|meta| meta.get("rlmDepth")))
+            .and_then(Value::as_u64)
+            .is_some();
+        let has_explicit_parent =
+            scope.parent_session_path.is_some() || scope.parent_session_id.is_some();
+        if has_explicit_depth && has_explicit_parent {
             return scope;
         }
-        let Ok(expanded) = paths::expand_tilde(session_path) else {
+        let Ok(mut expanded) = paths::expand_tilde(session_path) else {
             return scope;
         };
+        if expanded.is_relative() {
+            if let Some(cwd) = config_obj
+                .and_then(|cfg| cfg.get("cwd"))
+                .and_then(Value::as_str)
+                .filter(|cwd| !cwd.is_empty())
+            {
+                if let Ok(base) = paths::expand_tilde(cwd) {
+                    expanded = base.join(expanded);
+                }
+            }
+        }
         let canonical = crate::lease::canonical_session_path(&expanded)
             .to_string_lossy()
             .to_string();
@@ -877,15 +904,26 @@ impl Supervisor {
                 )
             })
         };
-        if let Some((depth, parent_id, parent_path)) = roster_match {
-            scope.depth = depth;
-            scope.parent_session_id = parent_id;
-            scope.parent_session_path = parent_path;
-            return scope;
+        let (saved_depth, saved_parent_id, saved_parent_path) = if let Some(found) = roster_match {
+            found
+        } else {
+            let path_for_read = expanded.clone();
+            let Some(info) = tokio::task::spawn_blocking(move || {
+                crate::session_store::read_session_info(&path_for_read)
+            })
+            .await
+            .ok()
+            .flatten() else {
+                return scope;
+            };
+            (info.rlm_depth, None, info.parent_session_path)
+        };
+        if !has_explicit_depth {
+            scope.depth = saved_depth;
         }
-        if let Some(info) = crate::session_store::read_session_info(&expanded) {
-            scope.depth = info.rlm_depth;
-            scope.parent_session_path = info.parent_session_path;
+        if !has_explicit_parent {
+            scope.parent_session_id = saved_parent_id;
+            scope.parent_session_path = saved_parent_path;
         }
         scope
     }
@@ -1565,7 +1603,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let supervisor = Arc::new(supervisor(dir.path()));
         let _first = supervisor
-            .reserve_subagent_create_name(&cmd)
+            .reserve_subagent_create_name(&cmd, None)
             .expect("first subagent reservation must succeed");
         let cmd_same_config_other_meta = DaemonCommand::Create {
             id: None,
@@ -1590,7 +1628,7 @@ mod tests {
         };
         assert!(
             supervisor
-                .reserve_subagent_create_name(&cmd_same_config_other_meta)
+                .reserve_subagent_create_name(&cmd_same_config_other_meta, None)
                 .is_err(),
             "concurrent subagent create with same config scope must collide on reservation"
         );
@@ -1694,10 +1732,39 @@ mod tests {
             launch_env: None,
             rest: serde_json::Map::new(),
         };
-        let reopen_scope = supervisor.resolved_create_name_scope(&reopen_cmd, "live-a");
+        let reopen_scope = supervisor
+            .resolved_create_name_scope(&reopen_cmd, "live-a")
+            .await;
         assert_eq!(reopen_scope.depth, 1);
         assert_eq!(
             reopen_scope.parent_session_path.as_deref(),
+            Some(file_a.to_string_lossy().as_ref())
+        );
+        // Relative sessionPath with explicit config.cwd + partial parent without rlmDepth
+        // must still resolve the saved child's depth.
+        let rel_reopen = DaemonCommand::Create {
+            id: None,
+            session_path: Some("child-saved.jsonl".to_string()),
+            continue_recent: None,
+            no_session: None,
+            name: Some("live-a".to_string()),
+            config: Some(json!({
+                "cwd": dir.path().to_string_lossy(),
+                "parentSessionPath": file_a.to_string_lossy(),
+            })),
+            telemetry_disabled: None,
+            runtime_metadata: None,
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: serde_json::Map::new(),
+        };
+        let rel_scope = supervisor
+            .resolved_create_name_scope(&rel_reopen, "live-a")
+            .await;
+        assert_eq!(rel_scope.depth, 1);
+        assert_eq!(
+            rel_scope.parent_session_path.as_deref(),
             Some(file_a.to_string_lossy().as_ref())
         );
         // Must not collide with unrelated depth-0 root "live-a".
