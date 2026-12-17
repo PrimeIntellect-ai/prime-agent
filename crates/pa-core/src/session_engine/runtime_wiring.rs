@@ -25,11 +25,12 @@ use super::host_requests::SessionBinding;
 use super::rlm_host::{register_rlm_host_handlers, RlmHostBridge, RlmSubagentHost};
 use super::runtime::SessionRuntime;
 
-/// RLM inputs the session composition supplies: a shared model registry and the daemon
+/// RLM inputs the session composition supplies: a fixed model registry and the daemon
 /// child-session host; defaults derive from `agent_dir` or the no-children behavior.
 #[derive(Default)]
 pub struct RlmWiring {
-    /// Registry `rlm.find_models` searches. Defaults to the `agent_dir` catalog.
+    /// A fixed registry for `rlm.find_models`; `None` builds a fresh
+    /// `agent_dir` registry per call.
     pub model_registry: Option<Arc<crate::models::registry::ModelRegistry>>,
     /// Child-session machinery backing `rlm.spawn`/`rlm.create_session` and
     /// the roster/collect/delete surface.
@@ -195,13 +196,6 @@ pub fn wire_session_runtime(
         rlm.board_post_hook.as_ref(),
         &mut handlers,
     );
-    let model_registry = rlm.model_registry.unwrap_or_else(|| {
-        let auth = crate::auth::AuthStorage::create(agent_dir);
-        Arc::new(crate::models::registry::ModelRegistry::create(
-            auth,
-            agent_dir.join("models.json"),
-        ))
-    });
     let usage_store = rlm
         .usage_store
         .unwrap_or_else(|| Arc::new(super::usage_store::SessionUsageStore(session.clone())));
@@ -212,7 +206,8 @@ pub fn wire_session_runtime(
         .subagent_host
         .unwrap_or_else(|| Arc::new(super::rlm_host::NoRlmChildren::new(session.clone())));
     let rlm_bridge = Arc::new(RlmHostBridge::new(
-        model_registry,
+        agent_dir,
+        rlm.model_registry,
         subagent_host,
         rlm.progress_note_emit,
     ));
@@ -465,6 +460,10 @@ impl IpythonKernelProvisioner for KernelProvisioner {
     fn take_kernel_restart_note(&self) -> bool {
         self.take_kernel_restart_note()
     }
+
+    fn has_background_work(&self) -> bool {
+        self.background_work_count() > 0
+    }
 }
 
 /// Adapts the kernel manager to the ipython tool's executor contract.
@@ -600,10 +599,12 @@ pub(crate) fn convert_execute_result(
 pub fn ipython_tool_options(
     provisioner: Arc<KernelProvisioner>,
     on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    spin_detector: Option<crate::tools::busy_wait::BusyWaitSpinDetectorHandle>,
 ) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
         on_late_sent_agent_message,
+        spin_detector,
     }
 }
 

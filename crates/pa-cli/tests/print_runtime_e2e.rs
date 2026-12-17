@@ -844,8 +844,9 @@ fn print_mode_json_streams_the_threshold_compaction_pair() {
             "compaction": { "enabled": true, "reserveTokens": 1, "keepRecentTokens": 10 }
         }),
     );
-    // The seed prompt stays below the 23_808 ceiling (32k - 4_096 output -
-    // 4_096 headroom); the crossing turn's 24k-token message alone exceeds it.
+    // The seed prompt stays below the 31_808 ceiling (40k - 4_096 output -
+    // 4_096 headroom); the crossing turn's 24k-token message pushes the
+    // context past it.
     let script = serde_json::json!({
         "contextWindow": 40000,
         "responses": [

@@ -154,7 +154,7 @@ impl Inner {
     /// Tear the child down: stop timers, fail pending work, close pipes, kill
     /// the process, and reap any `bash()` process groups it journaled.
     pub(crate) fn cleanup_resources(&self, kill_signal: Signal) {
-        let had_background_work = {
+        let (had_background_work, had_awaited_snapshot) = {
             let mut g = lock(&self.guarded);
             g.lifecycle.invalidate_starts();
             if let Some(timer) = lock(&self.snapshot_timer).take() {
@@ -165,16 +165,20 @@ impl Inner {
             g.bash_activity_waiters.clear();
             g.factory_activity_waiters.clear();
             g.mcp_status_waiters.clear();
+            let had_awaited_snapshot = g
+                .background_bash_handles
+                .values()
+                .any(|activity| activity.awaited_snapshot);
             let had_background_work = !g.background_bash_handles.is_empty();
             g.background_bash_handles.clear();
-            // Stale pre-teardown background output must not surface after a restart.
             g.pending_background_output.clear();
             g.pending_background_output_chars = 0;
             g.pending_background_output_truncated = false;
-            had_background_work
+            (had_background_work, had_awaited_snapshot)
         };
-        // Teardown kills the handles with the kernel, so owed continuations
-        // waiting on them must hear the settlement once before it is lost.
+        if had_awaited_snapshot {
+            self.pending_detached_completions.notify_release();
+        }
         if had_background_work {
             self.notify_background_work_settled();
         }

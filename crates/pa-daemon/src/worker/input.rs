@@ -389,7 +389,8 @@ impl Worker {
         // in the session's durable inbox, and ONE short coalesced notice
         // wakes on the delivery's lane instead of steering the full
         // `[agent-message from ...]` row. `agentInbox.enabled: false`
-        // restores the direct row below. The notice's meta is the
+        // restores the direct row below; deliveries past its pending cap
+        // still spill into the inbox. The notice's meta is the
         // provenance the targeted reads filter on: the sender name, the
         // message id, and the family relationship.
         let inbox_notice = || {

@@ -43,7 +43,7 @@ pub(crate) fn agent_message_row_count(
     if row.expanded_only && !detail.show_thinking() {
         return 0;
     }
-    let header = super::render::agent_message_summary_line(row.direction, &row.counterpart, theme);
+    let header = super::render::agent_message_summary_line(&row.counterpart, theme);
     usize::from(leading)
         + wrapped_line_count(&header, width.saturating_sub(2).max(1))
         + if row.expanded_only || detail.tool_output_expanded() {

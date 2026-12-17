@@ -1,0 +1,1 @@
+- The Python kernel starts again when the agent runs as a different user than the one that installed it (verifiers agent_user); a Python that cannot be executed now says so.

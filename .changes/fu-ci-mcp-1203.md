@@ -1,0 +1,1 @@
+- `factory convert` now reports a plain transition into a join, or a one-member join, with the same diagnostics as loading the machine directory.

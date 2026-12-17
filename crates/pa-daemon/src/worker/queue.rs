@@ -904,7 +904,7 @@ fn announce_inbox_arrivals(
     };
     // The wake eligibility, the cell-delivery bit, and the agent-message
     // delivery bit ride the row (see `row_wakes_a_cell`,
-    // `queued_cell_completion_deliveries`, and `is_background_wake`).
+    // `queued_completion_delivery_rows`, and `is_background_wake`).
     let carried = existing.as_ref().is_some_and(|(_, _, carried)| *carried);
     let mut custom_message = pa_core::session_engine::inbox::create_inbox_notice_row(
         &text,
@@ -912,6 +912,7 @@ fn announce_inbox_arrivals(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
+        batch_covers_bash_done(&batch),
         batch_delivers_agent_message(&batch, carried, inbox, &core.inbox_shown_unaccepted),
         pa_core::autonomous::now_millis(),
     );
@@ -984,6 +985,7 @@ pub(crate) fn refresh_inbox_wake_rows(
                         batch.len(),
                         batch_wakes_a_cell(&batch),
                         batch_covers_cell_done(&batch),
+                        batch_covers_bash_done(&batch),
                         delivers_agent_message,
                     ) {
                         item.preview = Some(preview);
@@ -1009,7 +1011,7 @@ pub(crate) fn refresh_inbox_wake_rows(
             .with_persistence_error_clause(pa_core::session_engine::inbox::reminder_notice(count));
         // A reminder stays wakeable input and is nobody's pending cell
         // delivery.
-        changed |= rerender_inbox_notice(item, &reminder, count, true, false, false);
+        changed |= rerender_inbox_notice(item, &reminder, count, true, false, false, false);
     }
     changed
 }
@@ -1058,6 +1060,7 @@ pub(crate) fn deliver_inbox_arrival_row_locked(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
+        batch_covers_bash_done(&batch),
         batch_delivers_agent_message(
             &batch,
             arrival_delivers_agent_message(item),
@@ -1144,6 +1147,7 @@ pub(crate) fn admit_inbox_reminder(
         count,
         true,
         false,
+        false,
         // The reminder's wake classification reads the live inbox (its
         // coverage is the whole waiting set), never this bit.
         false,
@@ -1173,16 +1177,21 @@ pub(crate) fn admit_inbox_reminder(
 }
 
 /// Re-render one queued inbox notice row's text: the queue's `message`
-/// and the custom row's `content`, `details.count`, and cell bits move
+/// and the custom row's `content`, `details.count`, and coverage bits move
 /// together — a stale custom row would deliver an old count — while its
 /// sender, class, and admission timestamp stay. Returns whether the text
 /// changed.
+// The four coverage bits re-render together with the row's text; they
+// mirror `create_inbox_notice_row`'s render, one bit per covered batch
+// fact.
+#[allow(clippy::fn_params_excessive_bools)]
 fn rerender_inbox_notice(
     item: &mut QueuedItem,
     text: &str,
     count: usize,
     wakes_cell: bool,
     covers_cell_done: bool,
+    covers_bash_done: bool,
     delivers_agent_message: bool,
 ) -> bool {
     if item.message == text && arrival_delivers_agent_message(item) == delivers_agent_message {
@@ -1192,6 +1201,10 @@ fn rerender_inbox_notice(
     if let Some(row) = item.custom_message.as_mut() {
         if let Some(object) = row.as_object_mut() {
             object.insert("content".to_string(), json!(text));
+            // The count, the wake eligibility, and the delivery bits
+            // re-render with the row: a trimmed batch can lose (or keep)
+            // its only wakeable input, and it keeps covering whatever cell
+            // or bash completions remain.
             if let Some(details) = object.get_mut("details").and_then(Value::as_object_mut) {
                 details.insert("count".to_string(), json!(count));
                 details.insert("wakesCell".to_string(), json!(wakes_cell));
@@ -1200,6 +1213,7 @@ fn rerender_inbox_notice(
                     json!(delivers_agent_message),
                 );
                 details.insert("coversCellDone".to_string(), json!(covers_cell_done));
+                details.insert("coversBashDone".to_string(), json!(covers_bash_done));
             }
         }
     }
@@ -1222,6 +1236,15 @@ fn batch_covers_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]
     batch
         .iter()
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE)
+}
+
+/// Whether an arrivals batch contains a bash completion: the covered
+/// command's pending delivery rides the inbox arrival row, so the
+/// headless hold counts it until the row delivers.
+fn batch_covers_bash_done(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> bool {
+    batch
+        .iter()
+        .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_BASH_DONE)
 }
 
 /// Withdraw one queued bash completion notice: the kernel read the finished
@@ -1336,21 +1359,6 @@ pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     true
 }
 
-/// The `[bash-done]` notices still queued for delivery across the
-/// steering and follow-up lanes: completed bash work the bash lane will
-/// still wake the session for.
-pub(crate) fn queued_bash_completion_notices(core: &SessionCore) -> usize {
-    core.steering
-        .iter()
-        .chain(core.follow_up.iter())
-        .filter(|item| {
-            item.custom_message
-                .as_ref()
-                .is_some_and(is_bash_completion_row)
-        })
-        .count()
-}
-
 /// Whether one queued row is a cell completion still pending delivery:
 /// a full `[cell-done]` row, or the coalesced inbox arrival row whose
 /// covered batch contains a cell completion (the stored
@@ -1375,19 +1383,39 @@ fn is_cell_delivery_row(row: &Value) -> bool {
             .unwrap_or(true)
 }
 
-/// The cell completions still queued for delivery across the steering and
-/// follow-up lanes: one count per pending row, never per historical
-/// unread inbox entry. The quiescence observation reads it, so a
-/// backgrounded cell's terminal notice reports as outstanding work until
+/// The coalesced inbox arrival row whose covered batch contains a bash
+/// completion (the stored `details.coversBashDone` bit — a restored row
+/// without the bit counts conservatively, so pending work is never
+/// hidden).
+fn is_inbox_bash_delivery_row(row: &Value) -> bool {
+    row.get("customType").and_then(Value::as_str)
+        == Some(pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE)
+        && row.pointer("/details/class").and_then(Value::as_str)
+            == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
+        && row
+            .pointer("/details/coversBashDone")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+}
+
+/// The completion delivery rows still queued across the steering and
+/// follow-up lanes: full `[bash-done]` notices, full `[cell-done]` rows,
+/// and the coalesced inbox arrival rows covering either — one count per
+/// pending row, never per historical unread inbox entry. A coalesced row
+/// covering both a cell and a bash completion is a single pending
+/// delivery, so it counts once. The headless hold and the
+/// outstanding-background counts read it, so awaited work reports until
 /// its row actually delivers.
-pub(crate) fn queued_cell_completion_deliveries(core: &SessionCore) -> usize {
+pub(crate) fn queued_completion_delivery_rows(core: &SessionCore) -> usize {
     core.steering
         .iter()
         .chain(core.follow_up.iter())
         .filter(|item| {
-            item.custom_message
-                .as_ref()
-                .is_some_and(is_cell_delivery_row)
+            item.custom_message.as_ref().is_some_and(|row| {
+                is_bash_completion_row(row)
+                    || is_cell_delivery_row(row)
+                    || is_inbox_bash_delivery_row(row)
+            })
         })
         .count()
 }

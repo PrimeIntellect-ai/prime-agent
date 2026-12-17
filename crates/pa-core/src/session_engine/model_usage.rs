@@ -18,24 +18,22 @@ pub struct ModelUsage {
     pub usage: Usage,
 }
 
+/// The usage one model call billed. A provider can report token buckets while
+/// omitting the total (the Responses parser defaults an absent total to zero), so
+/// the total is derived from the buckets (#4500). `None` when the call billed
+/// nothing at all: no tokens in any bucket, no reported total, and no cost (a
+/// request that failed before the provider counted anything).
+#[must_use]
+pub fn billed_usage(mut usage: Usage) -> Option<Usage> {
+    usage.total_tokens = super::compaction::calculate_context_tokens(&usage);
+    (usage.total_tokens > 0 || usage.cost.total.as_f64() > 0.0).then_some(usage)
+}
+
 impl ModelUsage {
-    /// `None` when the call billed nothing at all: no tokens in any bucket, no
-    /// reported total, and no cost (a request that failed before the provider
-    /// counted anything).
+    /// `None` when the call billed nothing (see [`billed_usage`]).
     #[must_use]
     pub fn new(source: &str, provider: &str, model_id: &str, usage: Usage) -> Option<Self> {
-        let mut usage = usage;
-        // A provider can report token buckets while omitting the total (the Responses
-        // parser defaults an absent total to zero); derive it from the buckets so the
-        // row keeps the billed token count (#4500).
-        if usage.total_tokens == 0 {
-            let buckets = usage.input + usage.output + usage.cache_read + usage.cache_write;
-            if buckets > 0 {
-                usage.total_tokens = buckets;
-            }
-        }
-        let billed = usage.total_tokens > 0 || usage.cost.total.as_f64() > 0.0;
-        billed.then(|| Self {
+        billed_usage(usage).map(|usage| Self {
             source: source.to_string(),
             provider: provider.to_string(),
             model_id: model_id.to_string(),

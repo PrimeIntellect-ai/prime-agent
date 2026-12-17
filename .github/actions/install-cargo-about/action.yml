@@ -46,27 +46,10 @@ runs:
           mkdir -p "${install_dir}"
           archive="${install_dir}/cargo-about.tar.gz"
           url="https://github.com/EmbarkStudios/cargo-about/releases/download/${version}/cargo-about-${version}-${asset}.tar.gz"
-          downloaded=false
-          delay=2
-          for attempt in 1 2 3 4 5; do
-            if curl --fail --show-error --silent --location \
-                --retry 5 --retry-delay 2 --retry-all-errors \
-                --connect-timeout 15 --max-time 120 \
-                "${url}" --output "${archive}"; then
-              downloaded=true
-              break
-            fi
-            rm -f "${archive}"
-            if [ "${attempt}" -lt 5 ]; then
-              echo "::warning::cargo-about download attempt ${attempt}/5 failed; retrying in ${delay}s"
-              sleep "${delay}"
-              delay=$((delay * 2))
-            fi
-          done
-          if [ "${downloaded}" != "true" ]; then
-            echo "::error::failed to download cargo-about ${version} (${asset}) after 5 attempts"
-            exit 1
-          fi
+          curl --fail --show-error --silent --location \
+            --retry 5 --retry-delay 2 --retry-all-errors \
+            --connect-timeout 15 --max-time 120 \
+            "${url}" --output "${archive}"
           echo "${sha256}  ${archive}" | ${hash_check}
           tar -xzf "${archive}" --directory "${install_dir}" --strip-components=1
           rm -f "${archive}"
@@ -74,7 +57,7 @@ runs:
         "${install_dir}/${bin_name}" --version
         echo "${path_entry}" >> "${GITHUB_PATH}"
     - name: Save cargo-about cache
-      if: steps.cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+      if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/cargo-about-0.9.3

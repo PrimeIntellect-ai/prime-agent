@@ -1016,16 +1016,16 @@ async fn the_arrival_rows_cell_bits_follow_its_covered_batch() {
     assert_eq!(fx.worker.outstanding_background_jobs(), 1);
 }
 
-/// A bash-only batch is wakeable but nobody's cell delivery, and a full
-/// `[cell-done]` row queued on the steering lane (the inbox-disabled lane)
-/// counts as a pending delivery.
+/// A bash-only batch is wakeable but nobody's cell delivery; it counts as
+/// one pending bash completion delivery, and a full `[cell-done]` row
+/// queued on the steering lane (the inbox-disabled lane) adds another.
 #[tokio::test]
 async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     let fx = fixture();
     fx.worker.core.lock().unwrap().busy = true;
     fx.route(bash_done(7777, "echo only"), Lane::Steering);
     assert_eq!(arrival_row_bits(&fx.worker), Some((true, false)));
-    assert_eq!(fx.worker.outstanding_background_jobs(), 0);
+    assert_eq!(fx.worker.outstanding_background_jobs(), 1);
     fx.worker
         .core
         .lock()
@@ -1058,7 +1058,7 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
             policy: TurnPolicy::Queued,
             forced_batch: false,
         });
-    assert_eq!(fx.worker.outstanding_background_jobs(), 1);
+    assert_eq!(fx.worker.outstanding_background_jobs(), 2);
 }
 
 /// The wake predicate classifies the queued rows: a bash-done arrival row
@@ -1093,6 +1093,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1,
         true,
         false,
+        true,
         false,
         1_730_000_000_000,
     );
@@ -1102,6 +1103,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         "[inbox 12:00 UTC] 1 new message (cell-done)",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
+        false,
         false,
         false,
         false,
@@ -1129,6 +1131,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         true,
+        false,
         false,
         false,
         1_730_000_000_000,
@@ -1382,7 +1385,7 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
         rejected
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("Session inbox is full")),
+            .is_some_and(|error| error.contains("inbox is full")),
         "delivery past MAX_INBOX_ITEMS must refuse cleanly: {rejected:?}"
     );
 }

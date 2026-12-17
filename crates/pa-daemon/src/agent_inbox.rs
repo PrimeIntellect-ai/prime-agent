@@ -437,7 +437,8 @@ impl AgentSessionEngine {
 }
 
 /// `agentInbox.enabled` (default on): the kill switch that restores
-/// direct notice-row steering.
+/// direct notice-row steering. Deliveries past the direct route's pending
+/// cap still spill into the inbox.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_agent_inbox_enabled()
 }
