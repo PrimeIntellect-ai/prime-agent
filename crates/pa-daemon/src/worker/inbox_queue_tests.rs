@@ -878,6 +878,27 @@ async fn a_message_sent_during_a_replacement_reaches_the_new_session() {
     );
 }
 
+/// A pathless session's replacement opens a fresh store: the outgoing
+/// session's bash notice stays behind, and the successor's open keeps the
+/// fresh store.
+#[tokio::test]
+async fn a_pathless_replacement_opens_a_fresh_inbox() {
+    let dir = std::env::temp_dir().join(format!("pa-worker-inbox-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let worker = faux_worker_in(&dir);
+    worker.core.lock().unwrap().created = true;
+    let inbox = worker.agent_engine.as_ref().unwrap().open_inbox();
+    let fx = Fixture { worker, inbox, dir };
+    fx.inbox.push(bash_done(4321, "sleep 1"), 1_000);
+    fx.worker
+        .retire_for_replacement(std::path::Path::new(""), true);
+    let successor = fx.engine().inbox().expect("the successor's inbox");
+    assert!(!Arc::ptr_eq(&successor, &fx.inbox));
+    assert_eq!(successor.count().0, 0, "the bash notice stays behind");
+    fx.worker.refresh_replaced_session_state().await;
+    assert!(Arc::ptr_eq(&fx.engine().inbox().unwrap(), &successor));
+}
+
 /// Mail admitted just before a replacement moves to the new session: it
 /// leaves the outgoing inbox, keeps its arrival time, and the new
 /// session's open announces it.

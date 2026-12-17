@@ -262,7 +262,7 @@ impl Worker {
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let successor_inbox = agent_engine
-                .open_inbox_at(Some(successor).filter(|path| !path.as_os_str().is_empty()));
+                .open_successor_inbox(Some(successor).filter(|path| !path.as_os_str().is_empty()));
             if let Some(outgoing) = outgoing.filter(|outgoing| {
                 moves_agent_messages && !std::sync::Arc::ptr_eq(outgoing, &successor_inbox)
             }) {

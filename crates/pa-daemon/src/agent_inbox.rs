@@ -24,11 +24,21 @@ const INBOX_REMINDER_DISABLED_POLL_MS: u64 = 60_000;
 
 impl AgentSessionEngine {
     /// The inbox store for the current session file, opened and
-    /// published on first use (see [`Self::open_inbox_at`]). Runs when a
-    /// session opens (create, replacement), so notices route into the
-    /// inbox before the first build.
+    /// published unless the store already opened for the same session dir
+    /// is published (kept even when its journal could not be read). Runs
+    /// when a session opens (create, replacement), so notices route into
+    /// the inbox before the first build.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the inbox slot lock is poisoned.
     pub(crate) fn open_inbox(&self) -> Arc<SessionInbox> {
-        self.open_inbox_at(self.current_session_file().as_deref())
+        let mut slot = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session_file = self.current_session_file();
+        self.publish_inbox(&mut slot, session_file.as_deref())
     }
 
     /// The store a session build hands the kernel: the published store
@@ -56,20 +66,24 @@ impl AgentSessionEngine {
         self.publish_inbox(&mut slot, session_file.as_deref())
     }
 
-    /// The inbox store for one session file (`None`: an in-memory
-    /// session), opened and published unless the store already opened for
-    /// the same session dir is published (kept even when its journal could
-    /// not be read).
+    /// The replacement successor's store (`None`: an in-memory session),
+    /// published like [`Self::open_inbox`]'s, except that a pathless
+    /// successor always gets a fresh store: two pathless sessions have no
+    /// session dir that tells them apart, and the outgoing session's
+    /// notices stay with it.
     ///
     /// # Panics
     ///
     /// Panics when the inbox slot lock is poisoned.
-    pub(crate) fn open_inbox_at(&self, session_file: Option<&Path>) -> Arc<SessionInbox> {
+    pub(crate) fn open_successor_inbox(&self, successor: Option<&Path>) -> Arc<SessionInbox> {
         let mut slot = self
             .inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.publish_inbox(&mut slot, session_file)
+        if successor.is_none() {
+            *slot = None;
+        }
+        self.publish_inbox(&mut slot, successor)
     }
 
     fn current_session_file(&self) -> Option<std::path::PathBuf> {
@@ -268,6 +282,12 @@ impl InboxRouter {
             return;
         };
         let _core = self.core.lock().unwrap();
+        // Checked under the core lock: a replacement that closed the
+        // session since the sink's check has published the successor's
+        // store.
+        if engine.session_is_closed() {
+            return;
+        }
         if let Some(inbox) = engine.inbox() {
             inbox.push(notice, pa_core::autonomous::now_millis());
         }
