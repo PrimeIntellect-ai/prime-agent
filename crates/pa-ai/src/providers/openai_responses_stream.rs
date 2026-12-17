@@ -1326,16 +1326,16 @@ mod tests {
 
     #[test]
     fn error_event_fallback_redacts_unrecognized_fields() {
-        let secret_top = "SYNTHETIC_TOP_SECRET_MARKER_4551";
-        let secret_nested = "SYNTHETIC_NESTED_SECRET_MARKER_4551";
+        let opaque_top = "SYNTHETIC_TOP_OPAQUE_MARKER_4551";
+        let opaque_nested = "SYNTHETIC_NESTED_OPAQUE_MARKER_4551";
         let failure = error_event_stream_failure(&json!({
             "type": "error",
             "event_id": "evt_safe_4551",
             "sequence_number": 7,
-            "unrecognized_header": secret_top,
+            "unrecognized_header": opaque_top,
             "error": {
                 "status": 502,
-                "opaque_payload": secret_nested,
+                "opaque_payload": opaque_nested,
             }
         }));
         assert!(
@@ -1365,20 +1365,19 @@ mod tests {
             .raw
             .as_deref()
             .expect("redacted raw fallback present");
-        for forbidden in [
-            secret_top,
-            secret_nested,
-            "unrecognized_header",
-            "opaque_payload",
+        for (label, forbidden) in [
+            ("top-level value", opaque_top),
+            ("nested value", opaque_nested),
+            ("top-level key", "unrecognized_header"),
+            ("nested key", "opaque_payload"),
         ] {
             assert!(
                 !failure.message.contains(forbidden),
-                "message leaked {forbidden}: {}",
-                failure.message
+                "message leaked unrecognized {label}"
             );
             assert!(
                 !raw.contains(forbidden),
-                "info.raw leaked {forbidden}: {raw}"
+                "info.raw leaked unrecognized {label}"
             );
         }
     }
