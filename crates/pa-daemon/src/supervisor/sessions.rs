@@ -811,22 +811,7 @@ impl Supervisor {
         }
         // The child's scope keys the reservation exactly like a rename's: `[depth, parent,
         // name]`, the parent keyed by its session file when it has one.
-        let scope = NameScope {
-            id: String::new(),
-            name: name.clone(),
-            depth: metadata
-                .get("rlmDepth")
-                .and_then(Value::as_u64)
-                .unwrap_or(1) as u32,
-            parent_session_id: metadata
-                .get("parentSessionId")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            parent_session_path: metadata
-                .get("parentSessionFile")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        };
+        let scope = create_name_scope(command, name);
         let key = reservation_key(&scope);
         let reserved = self
             .pending_session_names
@@ -1513,6 +1498,106 @@ mod tests {
         assert_eq!(
             scope.parent_session_path.as_deref(),
             Some("/real/parent.jsonl")
+        );
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let _first = supervisor
+            .reserve_subagent_create_name(&cmd)
+            .expect("first subagent reservation must succeed");
+        let cmd_same_config_other_meta = DaemonCommand::Create {
+            id: None,
+            session_path: None,
+            continue_recent: None,
+            no_session: None,
+            name: Some("worker-x".to_string()),
+            config: Some(json!({
+                "rlmDepth": 1,
+                "parentSessionPath": "/real/parent.jsonl",
+            })),
+            telemetry_disabled: None,
+            runtime_metadata: Some(json!({
+                "kind": "subagent",
+                "rlmDepth": 3,
+                "parentSessionFile": "/different-spoofed/parent.jsonl",
+            })),
+            lifecycle: None,
+            env: None,
+            launch_env: None,
+            rest: serde_json::Map::new(),
+        };
+        assert!(
+            supervisor
+                .reserve_subagent_create_name(&cmd_same_config_other_meta)
+                .is_err(),
+            "concurrent subagent create with same config scope must collide on reservation"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_file_rename_saved_session_does_not_overwrite_routed_workers_roster_name() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let file_a = dir.path().join("a.jsonl");
+        let file_b = dir.path().join("b.jsonl");
+        std::fs::write(&file_a, "").expect("write a");
+        std::fs::write(&file_b, "").expect("write b");
+
+        let worker_a = resident("w-a", Some(&file_a));
+        let _rx = wedged_worker(&worker_a).await;
+        supervisor.registry.insert(Arc::clone(&worker_a)).await;
+        {
+            let mut roster = supervisor.roster.lock().unwrap();
+            roster.write_summary(
+                json!({
+                    "activeSessionId": "w-a",
+                    "sessionId": "sess-a",
+                    "sessionFile": file_a.to_string_lossy(),
+                    "sessionName": "live-a",
+                    "rlmDepth": 0,
+                }),
+                Some("w-a"),
+                None,
+            );
+            roster.write_summary(
+                json!({
+                    "sessionId": "sess-b",
+                    "sessionFile": file_b.to_string_lossy(),
+                    "sessionName": "saved-b",
+                    "rlmDepth": 0,
+                }),
+                None,
+                None,
+            );
+        }
+
+        // Worker A renamed saved file B (not its own active file) -> returns success with data=None.
+        let mut other_file_resp = response_success(None, "rename_saved_session", None);
+        supervisor.apply_rename_saved_session_roster_update(
+            "w-a",
+            &file_b.to_string_lossy(),
+            "renamed-b",
+            &mut other_file_resp,
+        );
+        assert!(other_file_resp.data.is_none());
+
+        // Worker A's live name must stay "live-a", and file B's saved row must become "renamed-b".
+        let roster = supervisor.roster.lock().unwrap();
+        assert_eq!(
+            roster
+                .by_active_session_id("w-a")
+                .and_then(|e| e.summary.get("sessionName"))
+                .and_then(Value::as_str),
+            Some("live-a")
+        );
+        let canon_b = crate::lease::canonical_session_path(&file_b)
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            roster
+                .by_session_file(&canon_b)
+                .and_then(|e| e.summary.get("sessionName"))
+                .and_then(Value::as_str),
+            Some("renamed-b")
         );
     }
 }

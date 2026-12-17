@@ -1104,11 +1104,16 @@ impl Supervisor {
                         }
                     }
                 }
-                if let DaemonCommand::RenameSavedSession { name, .. } = command {
-                    if response.success {
-                        self.apply_live_rename_summary(&resident.worker_id, &response, name.trim());
-                        response.data = None;
-                    }
+                if let DaemonCommand::RenameSavedSession {
+                    session_path, name, ..
+                } = command
+                {
+                    self.apply_rename_saved_session_roster_update(
+                        &resident.worker_id,
+                        session_path,
+                        name.trim(),
+                        &mut response,
+                    );
                 }
                 if let DaemonCommand::Rename { name, .. }
                 | DaemonCommand::SetSessionName { name, .. } = command

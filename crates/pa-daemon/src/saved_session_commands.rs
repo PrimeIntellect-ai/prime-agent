@@ -527,7 +527,12 @@ impl Supervisor {
             let Some(entry) = roster.by_active_session_id(active_session_id).cloned() else {
                 return;
             };
-            let mut summary = entry.summary.clone();
+            let mut summary = match response.data.as_ref().filter(|data| data.is_object()) {
+                Some(fresh) if fresh.get("sessionId").and_then(Value::as_str).is_some() => {
+                    fresh.clone()
+                }
+                _ => entry.summary.clone(),
+            };
             summary["sessionName"] = json!(persisted_name);
             let worker_id = entry.worker_id.clone();
             let status_label = entry.status_label;
@@ -538,7 +543,25 @@ impl Supervisor {
         }
     }
 
-    fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
+    pub(crate) fn apply_rename_saved_session_roster_update(
+        &self,
+        worker_id: &str,
+        session_path: &str,
+        trimmed_name: &str,
+        response: &mut DaemonResponse,
+    ) {
+        if !response.success {
+            return;
+        }
+        if response.data.is_some() {
+            self.apply_live_rename_summary(worker_id, response, trimmed_name);
+            response.data = None;
+        } else {
+            self.rewrite_roster_session_name(session_path, trimmed_name);
+        }
+    }
+
+    pub(crate) fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
         let canonical = canonical_session_path(Path::new(session_path))
             .to_string_lossy()
             .to_string();
