@@ -7,3 +7,7 @@
 [[rule]]
 match = ["glm-5.3*"]
 files = ["bash-over-subprocess.md"]
+
+[[rule]]
+match = ["gemini-4-neon*"]
+files = ["neon-async-v2.md"]

@@ -1,1 +1,0 @@
-- Isolated `pa-core` resource and git snapshot unit tests from host `HOME`/`.agents/skills` and global git config.

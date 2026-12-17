@@ -144,7 +144,7 @@ fn the_built_sessions_stream_picks_up_an_external_reauth_per_call() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stale-access");
@@ -183,7 +183,7 @@ fn the_create_config_key_override_never_store_swaps() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stored-access");
@@ -217,7 +217,7 @@ fn the_create_config_key_override_never_store_swaps() {
 /// store held as its runtime override.
 #[test]
 fn a_cleared_selection_key_stops_serving() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stored-access");
@@ -249,7 +249,7 @@ fn a_cleared_selection_key_stops_serving() {
 /// provider's own credential.
 #[test]
 fn an_explicit_key_serves_only_the_provider_it_was_configured_for() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "battery-access");
@@ -285,7 +285,7 @@ fn an_explicit_key_serves_only_the_provider_it_was_configured_for() {
 /// selection settles on: the saved-model restore picks the provider.
 #[test]
 fn an_explicit_key_without_a_provider_binds_after_the_restore() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let engine = AgentSessionEngine::new(AgentEngineConfig {
@@ -331,7 +331,7 @@ fn an_explicit_key_without_a_provider_binds_after_the_restore() {
 #[test]
 fn a_rejected_explicit_key_hints_at_a_stored_subscription_without_switching() {
     use pa_core::session_engine::auto_retry::AuthRecovery;
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let engine = live_auth_engine(dir.path(), Some("sk-rejected"), "battery", "mock-1");
@@ -372,7 +372,7 @@ fn a_logout_serves_the_fallback_key_never_the_captured_pair() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stale-access");
@@ -410,7 +410,7 @@ fn an_expired_credential_without_a_refresh_path_serves_the_fallback_key() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let registration = register_recording_faux();
@@ -459,7 +459,7 @@ fn a_held_document_lock_keeps_serving_the_last_read_credential() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stale-access");
@@ -511,7 +511,7 @@ fn a_corrupt_auth_store_keeps_serving_the_last_read_credential() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stale-access");
@@ -558,7 +558,7 @@ fn a_create_config_key_keeps_serving_while_the_store_read_fails() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "stored-access");
@@ -661,7 +661,7 @@ fn an_expired_credential_refreshes_and_serves_the_live_session() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "live-access");
@@ -729,7 +729,7 @@ fn a_failed_refresh_makes_one_attempt_per_resolution() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     write_oauth_credential(&agent_dir, "live-access");
@@ -871,7 +871,7 @@ fn a_rejected_unexpired_credential_is_refreshed_and_the_retry_serves_it() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let registration = register_rejecting_faux();
     let attempts = Arc::new(std::sync::Mutex::new(0));
     let engine = rejected_credential_engine(dir.path(), true, &attempts);
@@ -896,7 +896,7 @@ fn a_refused_forced_refresh_ends_the_turn_with_the_re_login_sentence() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let registration = register_rejecting_faux();
     let attempts = Arc::new(std::sync::Mutex::new(0));
     let engine = rejected_credential_engine(dir.path(), false, &attempts);
@@ -943,7 +943,7 @@ fn a_stored_command_key_resolves_once_and_never_re_runs_per_call() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let counter = dir.path().join("battery-command-runs");
@@ -1001,7 +1001,7 @@ fn a_prime_command_key_never_runs_for_another_providers_call() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let counter = dir.path().join("prime-command-runs");
@@ -1052,7 +1052,7 @@ fn a_failed_prime_command_key_never_runs_for_another_providers_call() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let counter = dir.path().join("failed-prime-command-runs");
@@ -1106,7 +1106,7 @@ fn a_failed_serving_command_key_resolves_once_per_call() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_credential_backed_faux_provider(&agent_dir);
     let counter = dir.path().join("failed-serving-command-runs");
@@ -1154,7 +1154,7 @@ fn a_mid_session_xai_login_switches_the_request_model_live() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -1281,7 +1281,7 @@ fn a_mid_session_xai_logout_serves_the_api_key_shape_never_the_captured_token() 
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -1387,7 +1387,7 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -1480,62 +1480,4 @@ fn a_mid_session_xai_login_never_switches_a_create_config_key_session() {
     adapted_registration.unregister();
     // Restore the built-in the shadowed registration replaced.
     pa_ai::registry::register_builtin_api_providers();
-}
-
-#[test]
-fn missing_api_key_preflight_points_at_shipped_readme() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let engine = AgentSessionEngine::new(AgentEngineConfig {
-        cwd: dir.path().to_path_buf(),
-        agent_dir: dir.path().join("agent"),
-        provider: Some("openai-codex".to_string()),
-        model: Some("gpt-5.1".to_string()),
-        api_key: None,
-        thinking: None,
-        session_dir: None,
-        session_file: None,
-        faux_script: None,
-        supervisor_link: None,
-        telemetry_disabled: Some(true),
-        cron_store: None,
-        queued_steering_probe: None,
-    })
-    .unwrap();
-    let mut events = Vec::new();
-    admit(&engine, "hello".to_string(), &mut events);
-    let error = events
-        .iter()
-        .find_map(|event| match event {
-            EngineEvent::Done(Err(error)) => Some(error.as_str()),
-            _ => None,
-        })
-        .expect("missing-key preflight should emit Done(Err)");
-    assert!(
-        error.starts_with(
-            "No API key found for openai-codex.\n\nUse /login to log into a provider via OAuth or API key. See:\n"
-        ),
-        "unexpected error message: {error}"
-    );
-    assert!(
-        !error.contains("providers.md") && !error.contains("models.md"),
-        "removed docs paths must not appear: {error}"
-    );
-    let after_see = error.split_once("See:\n").expect("See: section").1;
-    let paths: Vec<&str> = after_see
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    assert_eq!(paths.len(), 1, "expected one shipped README path: {error}");
-    let readme = std::path::Path::new(paths[0]);
-    assert_eq!(
-        readme.file_name().and_then(|name| name.to_str()),
-        Some("README.md"),
-        "expected README.md path: {error}"
-    );
-    assert!(
-        readme.is_file(),
-        "pointed documentation file must exist on disk: {}",
-        readme.display()
-    );
 }

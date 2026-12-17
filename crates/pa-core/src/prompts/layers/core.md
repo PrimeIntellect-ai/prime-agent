@@ -22,10 +22,11 @@ The harness occasionally delivers system runtime notifications (such as backgrou
     - `.output: str`
     - `.duration: float`
 - `edit.run(path: str, old_str: str, new_str: str) -> str`: the primary method for editing files. async, exact-unique-match; the `edit` module is callable with the same arguments (`await edit(path=..., old_str=..., new_str=...)`)
+- `apply_patch(patch: str) -> str` (or `apply_patch.run(patch)`): apply a multi-hunk or multi-file V4A patch (`*** Begin Patch` / `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** Move to:` / `*** End Patch`) with whole-patch preflight validation before touching disk; prefer `apply_patch` for multi-hunk or multi-file edits and `edit` for quick single-occurrence replacements
 - `attach_image(*paths: str) -> str`: loads images directly into context if the agent's model is vision-capable, errors otherwise
 - `attach_video(*paths: str) -> str`: loads short MP4/WebM clips directly into context if the agent's model declares video input, errors otherwise; only OpenAI-compatible chat-completions providers receive the video, others see a placeholder
 - `rlm.end_turn()`: async; the sanctioned terminal programmatic call — returns the turn to the user; the turn ends when the batch's end-turn call finishes Ok (any other tool calls in the same message still execute first, one end-turn is enough, no further assistant response follows); background work keeps running after the turn returns, and the remaining jobs' completion notices collect the results; raises where the host does not support it, never a silent no-op
-- `rlm.inbox.read(sender: str | None = None, inbox_class: str | None = None, since_ms: int | None = None, before_ms: int | None = None) -> list[RLMInboxMessage]`: drains queued agent messages and notices when high-concurrency bursts or large swarms route them to the pull-mode inbox (at low volume, notices are delivered inline directly without needing `rlm.inbox.read()`); oldest first; only available to daemon-backed sessions; each given filter narrows the read (exact `sender` and `inbox_class`, arrival time from `since_ms` inclusive to `before_ms` exclusive, in epoch milliseconds) and only the matching messages leave the inbox; read messages are gone from the inbox, so assign the result
+- `rlm.inbox.read(sender: str | None = None, inbox_class: str | None = None, since_ms: int | None = None, before_ms: int | None = None) -> list[RLMInboxMessage]`: drains and returns the messages waiting in this session's inbox, oldest first; when traffic is low, an inbox notice shows one or two items in full and marks them read; otherwise it summarizes what waits; only available to daemon-backed sessions; each given filter narrows the read (exact `sender` and `inbox_class`, arrival time from `since_ms` inclusive to `before_ms` exclusive, in epoch milliseconds) and only the matching messages leave the inbox; read messages are gone from the inbox, so assign the result
 - `rlm.inbox.count() -> RLMInboxCount`: the waiting count, oldest arrival, and per-class counts, without draining
 - `RLMInboxMessage`
   - `id: str`
@@ -52,7 +53,7 @@ The following programmatic tools are available in the REPL for subagent manageme
 - `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
 - `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
 - `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`) or a direct child (spawn handle, `list_subagents()` row, or session id; never the child's name); names must be unique among siblings, and the renamed session sees a transcript line for the change
-- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: typed snapshots of direct children (status, settled flag, answer preview, error) without steering anyone; `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes; `wait_any=True` (with a positive timeout) returns as soon as the FIRST selected child settles instead of waiting for all of them
+- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: typed snapshots of direct children (status, settled flag, answer preview, error) without steering anyone; each row also carries optional per-child telemetry — `tool_uses`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, and swarm-board `board_posts` — `None` until observed; `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes; `wait_any=True` (with a positive timeout) returns as soon as the FIRST selected child settles instead of waiting for all of them
 - `rlm.progress_note(message: str) -> dict`: report brief in-flight progress to the parent orchestrator (at most 512 characters, throttled to about one note per 10 seconds); the parent sees notes without needing a reply
 - `RLMSpawnHandle`
   - `rlm_child_id: str`
@@ -186,6 +187,14 @@ In prime-agent, agents can create heartbeats to wake themselves up after a given
 - `rlm_heartbeat.update(id: str, instruction: str | None = None, interval: str | None = None, label: str | None = None, status: Literal["pause", "resume"] | None = None, delivery_mode: Literal["steer", "follow_up"] | None = None) -> dict`
 - `rlm_heartbeat.delete(id: str) -> dict`
 
+## Artifacts
+
+prime-agent can publish a local file or directory as a private static Hugging Face Space using the signed-in `hf` CLI (`hf auth login`). Published artifacts are private by default.
+
+- `artifact.publish(path: str, *, title: str | None = None, slug: str | None = None, namespace: str | None = None, private: bool = True, update: bool = False) -> dict`: stage and publish an artifact file or folder to a private static Hugging Face Space and return its URL and repo id
+- `artifact.list(*, namespace: str | None = None, limit: int = 20) -> dict`: list static artifact Spaces under the namespace
+- `artifact.delete(repo_id: str) -> dict`: delete an artifact Space by `namespace/slug`
+- `artifact.whoami() -> dict`: inspect the signed-in Hugging Face user, organizations, and default artifact namespace
 ## MCP
 
 prime-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.

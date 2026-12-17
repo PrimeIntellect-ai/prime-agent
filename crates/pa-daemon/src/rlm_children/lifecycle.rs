@@ -76,6 +76,7 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
@@ -109,8 +110,19 @@ impl SupervisorChildSessionsInner {
         if let Some(thinking) = thinking {
             config["thinking"] = json!(thinking);
         }
+        if let Some(effort) = subagent_effort {
+            config["subagentEffort"] = json!(effort.wire_name());
+        }
         if let Some(parent_file) = &identity.session_file {
             config["parentSessionPath"] = json!(parent_file);
+        }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            config["boardPath"] = json!(board_path.to_string_lossy());
         }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
@@ -177,6 +189,7 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         cwd: &str,
         session_dir: &Path,
         runtime_metadata: Option<Value>,
@@ -191,6 +204,7 @@ impl SupervisorChildSessionsInner {
                 depth,
                 model,
                 thinking,
+                subagent_effort,
                 RlmSpawnKind::Subagent,
                 cwd,
                 session_dir,
@@ -380,8 +394,25 @@ impl SupervisorChildSessionsInner {
     /// queued, or its own children still running - so a child stays
     /// running while any descendant does). `Err` means the child cannot be
     /// reached right now.
-    pub(super) async fn child_busy(&self, active_session_id: &str) -> Result<bool> {
-        let state = self.child_state(active_session_id, false).await?;
+    pub(super) async fn child_busy(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
+        let direct_observation = Arc::clone(&record.lock().await.direct_observation);
+        let _direct = direct_observation.lock().await;
+        self.child_busy_under_direct_lock(record).await
+    }
+
+    async fn child_busy_under_direct_lock(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
+        let active_session_id = record.lock().await.active_session_id.clone();
+        let request_order = self
+            .observation_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let state = self.child_state(&active_session_id, false).await?;
+        self.observe_live_state(
+            record,
+            &state,
+            request_order,
+            ChildObservationSource::Direct,
+        )
+        .await;
         Ok(child_busy_flags(&state))
     }
 
@@ -461,10 +492,9 @@ impl SupervisorChildSessionsInner {
                 return false;
             }
         }
-        let (active_session_id, direct_observation, recheck_idle, session_file, running, factory) = {
+        let (direct_observation, recheck_idle, session_file, running, factory) = {
             let record = record.lock().await;
             (
-                record.active_session_id.clone(),
                 Arc::clone(&record.direct_observation),
                 !record.run.funnel_fired()
                     || matches!(record.run.verdict(), Some(RunVerdict::Cancelled(_))),
@@ -475,6 +505,7 @@ impl SupervisorChildSessionsInner {
         };
         let state = {
             let _direct = direct_observation.lock().await;
+            let active_session_id = record.lock().await.active_session_id.clone();
             let request_order = self
                 .observation_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -515,7 +546,7 @@ impl SupervisorChildSessionsInner {
         if recheck_idle {
             tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
             let _direct = direct_observation.lock().await;
-            if matches!(self.child_busy(&active_session_id).await, Ok(true)) {
+            if matches!(self.child_busy_under_direct_lock(record).await, Ok(true)) {
                 // The busy re-check supersedes the idle read's task flag.
                 if factory {
                     record.lock().await.factory_task_busy = Some(true);
@@ -529,6 +560,7 @@ impl SupervisorChildSessionsInner {
         // full text for the collect envelope's binding lane. A worker that
         // left after the idle read (a crash, a passivation) answers from
         // its durable file.
+        let active_session_id = record.lock().await.active_session_id.clone();
         let raw_answer = self
             .last_assistant_text(&active_session_id, session_file.clone())
             .await;
@@ -662,7 +694,7 @@ impl SupervisorChildSessionsInner {
             }
             // Still running (a timed-out slice or a re-queued continuation):
             // re-check liveness so a dead worker cannot spin the watch.
-            let busy = self.child_busy(&active_session_id).await;
+            let busy = self.child_busy(record).await;
             if busy.is_ok() {
                 unreachable_polls = 0;
             } else {
@@ -945,12 +977,13 @@ impl SupervisorChildSessionsInner {
     /// collect), and any other end fails the refinement with the run's
     /// reason. `false` for any other child.
     pub(super) async fn deliver_refine_outcome(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
-        let (active_session_id, session_file, finished, error) = {
+        let (rlm_child_id, active_session_id, session_file, finished, error) = {
             let record = record.lock().await;
             if !record.refine_child {
                 return false;
             }
             (
+                record.rlm_child_id.clone(),
                 record.active_session_id.clone(),
                 record.session_file.clone(),
                 matches!(record.run.verdict(), Some(RunVerdict::Done)),
@@ -992,7 +1025,7 @@ impl SupervisorChildSessionsInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(hook) = hook {
-            hook(&active_session_id, outcome);
+            hook(&rlm_child_id, outcome);
         }
         true
     }

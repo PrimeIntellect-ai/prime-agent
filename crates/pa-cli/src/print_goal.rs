@@ -528,6 +528,9 @@ impl PrintGoalSurface {
     ) -> Result<bool, String> {
         let mut ran = false;
         loop {
+            if boundary.retry_cancel().is_cancelled() {
+                return Ok(ran);
+            }
             if let Some(message) = self.take_threshold_continuation().await {
                 // A goal that went inactive mid-turn drops its queued continuation.
                 if engine.goal_state().await.status == pa_types::goal::GoalStatus::Active {
@@ -556,14 +559,17 @@ impl PrintGoalSurface {
                     wake_at.saturating_sub(pa_core::autonomous::now_millis()),
                 ))
                 .await;
-                boundary
+                if !boundary
                     .admit_continuation(
                         engine,
                         model,
                         api_key.clone(),
                         pa_core::session_engine::goal_driver::GOAL_BACKOFF_WAKE_MARKER_TEXT,
                     )
-                    .await?;
+                    .await?
+                {
+                    return Ok(ran);
+                }
                 ran = true;
                 continue;
             }
@@ -589,12 +595,21 @@ impl PrintGoalSurface {
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
-        engine
-            .session
-            .prompt_injected_message(message)
+        boundary
+            .auto_retry()
+            .run_turn(
+                engine,
+                crate::print_auto_retry::TurnAdmission::Injected(message),
+                boundary.retry_cancel(),
+            )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        engine.session.agent().wait_for_idle().await;
+        // A Ctrl-C that cancelled a retry backoff stops here: the goal keeps
+        // its state instead of failing on the interrupted turn's error row.
+        if boundary.retry_cancel().is_cancelled() {
+            self.emit_action_drained().await;
+            return Ok(());
+        }
         boundary
             .run_at_settled_turn(engine, model, api_key.clone())
             .await?;
@@ -631,13 +646,20 @@ impl PrintGoalSurface {
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
-        engine
-            .session
-            .prompt_injected_message(message)
+        boundary
+            .auto_retry()
+            .run_turn(
+                engine,
+                crate::print_auto_retry::TurnAdmission::Injected(message),
+                boundary.retry_cancel(),
+            )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        engine.session.agent().wait_for_idle().await;
         self.emit_action_drained().await;
+        // A Ctrl-C that cancelled a retry backoff skips the settled-turn arms.
+        if boundary.retry_cancel().is_cancelled() {
+            return Ok(());
+        }
         boundary.run_at_settled_turn(engine, model, api_key).await?;
         Ok(())
     }
@@ -751,6 +773,49 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn a_queued_goal_turn_retries_a_transient_provider_failure() {
+        let bed = goal_bed(
+            json!({ "responses": [
+                { "text": "", "stopReason": "error", "errorMessage": "429 Too Many Requests" },
+                "recovered",
+            ] }),
+            json!({ "retry": { "enabled": true, "maxRetries": 2, "baseDelayMs": 1 } }),
+            None,
+        )
+        .await;
+        let auto_retry = crate::print_auto_retry::PrintAutoRetry::from_settings(
+            bed.dir.path(),
+            &bed.dir.path().join("agent"),
+            &bed.model,
+            false,
+        );
+        let mut boundary = crate::print_boundary::TurnBoundary::new(false).with_auto_retry(
+            auto_retry,
+            Arc::new(crate::print_auto_retry::PrintRetryCancel::new()),
+        );
+        let message = CustomMessage {
+            custom_type: "goal_continuation".to_string(),
+            content: pa_types::ai::UserContent::Text("Continue the goal.".to_string()),
+            display: true,
+            details: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        };
+        bed.surface
+            .run_queued_turn(&bed.engine, &mut boundary, &bed.model, None, &message)
+            .await
+            .unwrap();
+        assert_eq!(
+            assistant_texts(&bed.engine)
+                .await
+                .last()
+                .map(String::as_str),
+            Some("recovered"),
+            "the 429 retries instead of settling the goal turn on the error"
+        );
+    }
+
     /// Count the agent runs (`agent_end` events) a live subscription observes.
     async fn agent_run_counter(
         engine: &Arc<SessionEngine>,
@@ -809,6 +874,7 @@ mod tests {
                     cell_wake: None,
                     on_background_cell: None,
                     on_late_sent_agent_message: None,
+                    board_post_hook: None,
                     semantic_edges: None,
                     cron_store: None,
                     telemetry: None,
@@ -817,6 +883,7 @@ mod tests {
                     mcp_manager: None,
                     model: Some(agent_model),
                     thinking_level: None,
+                    subagent_effort: None,
                     stream_fn: Some(stream_fn),
                     tools: Vec::new(),
                     custom_system_prompt: None,
@@ -883,7 +950,7 @@ mod tests {
             frames,
             _accounting: accounting,
             _autonomous_run: autonomous_run,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -896,7 +963,7 @@ mod tests {
         /// Keeps the composed hook's autonomous arm alive for the bed's lifetime (the hook holds it
         /// weakly).
         _autonomous_run: Arc<crate::headless_autonomous::HeadlessAutonomous>,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl GoalBed {
@@ -1182,7 +1249,7 @@ mod tests {
         let bed = goal_bed(
             script(&json!(["goal turn reply", "wrap-up reply"]), 128_000),
             no_compaction(),
-            Some(("finish the work", Some(5))),
+            Some(("finish the work", Some(3))),
         )
         .await;
         let (counter, subscription) = agent_run_counter(&bed.engine).await;
@@ -1195,7 +1262,7 @@ mod tests {
         assert_eq!(goal.status, pa_types::goal::GoalStatus::BudgetLimited);
         assert_eq!(
             goal.last_reason.as_deref(),
-            Some("Reached 5 token goal budget")
+            Some("Reached 3 token goal budget")
         );
         assert_eq!(goal.continuations_used, 0, "the steer consumes no slot");
         let texts = assistant_texts(&bed.engine).await;
@@ -1416,6 +1483,7 @@ mod tests {
                     cell_wake: None,
                     on_background_cell: None,
                     on_late_sent_agent_message: None,
+                    board_post_hook: None,
                     semantic_edges: None,
                     cron_store: None,
                     telemetry: None,
@@ -1424,6 +1492,7 @@ mod tests {
                     mcp_manager: None,
                     model: Some(agent_model),
                     thinking_level: None,
+                    subagent_effort: None,
                     stream_fn: Some(stream_fn),
                     tools: Vec::new(),
                     custom_system_prompt: None,
@@ -1489,7 +1558,7 @@ mod tests {
             frames,
             _accounting: accounting,
             _autonomous_run: autonomous_run,
-            _dir: dir,
+            dir,
         }
     }
 }

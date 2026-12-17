@@ -307,6 +307,25 @@ impl AgentSession {
         self.session.clone()
     }
 
+    /// Record one provider-retry episode's durable disclosure row (the ONE
+    /// outcome line per episode, never model context — the daemon worker
+    /// persists the same row). A failed disk write only logs: the retry
+    /// episode's settle must not fail on the row.
+    pub async fn record_provider_retry_outcome(&self, success: bool, attempts: u32, error: &str) {
+        let row = messages::create_provider_retry_outcome_message(success, attempts, error);
+        let persistence = self.shared_persistence();
+        let mut manager = persistence.lock().await;
+        let (_, write_error) = manager.append_custom_message_retained(
+            &row.custom_type,
+            row.content.clone(),
+            row.display,
+            row.details.clone(),
+        );
+        if let Some(error) = write_error {
+            eprintln!("pa-core: provider retry outcome row not persisted: {error}");
+        }
+    }
+
     /// Session id (persistence identity).
     pub async fn session_id(&self) -> String {
         self.session.lock().await.get_session_id().to_string()

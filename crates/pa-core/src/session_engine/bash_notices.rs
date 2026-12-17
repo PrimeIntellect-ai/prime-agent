@@ -265,18 +265,7 @@ pub fn register_in_process_kernel_notice_handlers(
     agent_slot: &BashNoticeAgentSlot,
     handlers: &mut HostRequestHandlers,
 ) {
-    let notice_wake = Arc::clone(wake);
-    let notice_slot = Arc::clone(agent_slot);
-    let notice: KernelNoticeSink = Arc::new(move |notice| {
-        let Some(agent) = bound_agent(&notice_slot) else {
-            return;
-        };
-        let Some(row) = session_message_to_loop(&SessionAgentMessage::Custom(notice.row)) else {
-            return;
-        };
-        agent.steer(row);
-        notice_wake();
-    });
+    let notice = in_process_notice_sink(wake, agent_slot);
     let consumed_slot = Arc::clone(agent_slot);
     let consumed: BashConsumedSink = Arc::new(move |notice| {
         let Some(agent) = bound_agent(&consumed_slot) else {
@@ -294,6 +283,48 @@ pub fn register_in_process_kernel_notice_handlers(
         });
     });
     register_kernel_notice_host_handlers(notice, consumed, handlers);
+}
+
+/// The in-process notice sink over one session's own agent: a notice steers
+/// its row onto the agent's steering queue and fires the embedding's wake
+/// (TS `queueIfBusy: true` + `resumeIfIdle: true` — the row rides the
+/// steering lane and the embedding resumes the idle run). Shared by the
+/// `bash.completed` host handler and the daemonless background-cell lane,
+/// so every kernel notice a daemonless embedding admits rides one path.
+fn in_process_notice_sink(
+    wake: &BashNoticeWake,
+    agent_slot: &BashNoticeAgentSlot,
+) -> KernelNoticeSink {
+    let notice_wake = Arc::clone(wake);
+    let notice_slot = Arc::clone(agent_slot);
+    Arc::new(move |notice| {
+        let Some(agent) = bound_agent(&notice_slot) else {
+            return;
+        };
+        let Some(row) = session_message_to_loop(&SessionAgentMessage::Custom(notice.row)) else {
+            return;
+        };
+        agent.steer(row);
+        notice_wake();
+    })
+}
+
+/// The daemonless embedding's default `on_background_cell` sink (T-0328): an
+/// auto-backgrounded cell's completion rides the same in-process lane the
+/// `bash.completed` notices do — its `[cell-done]` row steers onto this
+/// session's own agent and the embedding's wake fires — instead of vanishing
+/// with no daemon worker to admit it. Wiring this lane is what lets the
+/// daemonless cell wait budget arm.
+pub fn in_process_background_cell_sink(
+    wake: &BashNoticeWake,
+    agent_slot: &BashNoticeAgentSlot,
+) -> crate::kernel::shared::BackgroundCellCallback {
+    let notice = in_process_notice_sink(wake, agent_slot);
+    Arc::new(
+        move |outcome: crate::kernel::shared::BackgroundCellOutcome| {
+            notice(KernelNotice::background_cell_completion(&outcome));
+        },
+    )
 }
 
 /// The bound agent behind the late slot, when the session still lives.

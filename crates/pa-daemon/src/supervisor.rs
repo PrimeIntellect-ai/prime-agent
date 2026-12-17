@@ -5,7 +5,7 @@
 
 mod accept_loop;
 mod adoption;
-mod clients;
+pub(crate) mod clients;
 mod factory_overview;
 mod known_sessions;
 mod launch_budget;
@@ -26,6 +26,8 @@ use launch_budget::WORKER_AUTH_FLOOR_MS;
 use signals_shutdown::daemon_closing_shutdown_event;
 mod supervision;
 
+#[cfg(test)]
+mod child_outcome_restart_tests;
 #[cfg(all(test, unix))]
 mod dead_child_delete_tests;
 #[cfg(test)]
@@ -431,9 +433,9 @@ impl Supervisor {
         // `restrictDaemonSocketPath`): the exit cleanup below compares
         // against THIS value, never a fresh read, so a successor's file
         // at the same path survives this supervisor's exit.
+        // `bind_transport` already restricted the socket to 0600.
         *self.bound_socket_identity.lock().unwrap() =
             socket::socket_identity(&self.options.socket_path);
-        socket::restrict_socket_path(&self.options.socket_path);
         match crate::compaction_supervision::TerminalCompactionJournal::open(
             &self.descriptor_dir.join("compaction-supervision.jsonl"),
         ) {

@@ -68,7 +68,7 @@ fn run_request(
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     // A near-zero retry backoff keeps the multi-retry battery fast.
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
@@ -295,7 +295,7 @@ fn run_prompts_with_settings(
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     std::fs::create_dir_all(dir.path().join("agent")).unwrap();
     std::fs::write(
         dir.path().join("agent").join("settings.json"),
@@ -454,14 +454,9 @@ fn a_bloated_empty_reply_recovery_drops_the_reply_behind_the_kernel_notice() {
         ("PRIME_AGENT_CODING_AGENT_DIR", None),
         ("PRIME_API_KEY", None),
     ]);
-    // A wider faux window than the shared battery's: the empty-reply
-    // guard still fires (the bloated context crosses half the window)
-    // while the turn-boundary threshold arm stays silent afterwards, so
-    // the live context the retry re-issued is what the run ends on.
     let (engine, events) = run_prompts_with_settings(
         &json!({
             "engine": "faux",
-            "contextWindow": 256_000,
             "responses": [
                 // The first turn boots the kernel and leaves it running.
                 {"content": [

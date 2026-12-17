@@ -29,7 +29,11 @@ pub fn run() -> i32 {
     let groups = resource_config::build_groups(&resolved);
     let (rows, items) = selector_rows(&groups);
     let selector = ConfigSelector::new(rows);
-    let theme = pa_tui::app::load_theme(&theme_name);
+    let loaded_theme = load_config_theme(&theme_name, &resolved);
+    if let Some(warning) = loaded_theme.warning {
+        eprintln!("Warning: {warning}");
+    }
+    let theme = loaded_theme.theme;
     // The config selector navigates with the user's effective bindings.
     let keybindings = KeybindingsManager::create(&agent_dir);
     let options = ConfigSelectorOptions::new(theme, keybindings);
@@ -78,6 +82,20 @@ fn selector_rows(
         }
     }
     (rows, items)
+}
+
+fn load_config_theme(
+    theme_name: &str,
+    resolved: &pa_core::packages::ResolvedPaths,
+) -> pa_tui::theme::LoadedTheme {
+    let paths = resolved
+        .themes
+        .iter()
+        .filter(|resource| resource.enabled())
+        .map(|resource| resource.path.clone())
+        .collect();
+    let theme_ctx = pa_tui::theme::ThemeLoadContext::from_paths(paths);
+    pa_tui::app::load_theme_with_warning(theme_name, &theme_ctx)
 }
 
 #[cfg(test)]
@@ -131,5 +149,27 @@ mod tests {
             other => panic!("expected an item row, got {other:?}"),
         }
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn load_config_theme_surfaces_warning_for_corrupt_custom_theme() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        let themes_dir = agent_dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).expect("themes dir");
+        std::fs::write(themes_dir.join("broken.json"), "{not valid json").expect("broken theme");
+
+        let settings = SettingsManager::create(dir.path(), &agent_dir);
+        let mut manager = PackageManager::new(dir.path().to_path_buf(), agent_dir, settings);
+        let resolved = manager.resolve().expect("resolve");
+        let loaded = load_config_theme("broken", &resolved);
+        assert!(
+            loaded
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains(r#"Failed to load theme "broken""#)),
+            "expected corrupt-theme warning, got: {:?}",
+            loaded.warning
+        );
     }
 }

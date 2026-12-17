@@ -86,7 +86,7 @@ async fn execute_compaction(
     let started_at = std::time::Instant::now();
     let mut attempt = match prepare_attempt(session, &options) {
         Ok(attempt) => attempt,
-        Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
+        Err(skip) => return Ok(CompactOutcome::Skipped(skip)),
     };
     let prepared = summarize_attempt(&attempt, &options, &SummaryBill::default()).await?;
     assert!(

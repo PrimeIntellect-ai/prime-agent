@@ -502,7 +502,7 @@ class RlmCollectTest(unittest.TestCase):
                         "answer_preview": "task finished cleanly",
                         "error": None,
                         "duration_ms": 4321,
-                        "tool_use_count": 3,
+                        "tool_uses": 3,
                         "replied_since_task": False,
                     },
                     {
@@ -514,7 +514,7 @@ class RlmCollectTest(unittest.TestCase):
                         "answer_preview": None,
                         "error": None,
                         "duration_ms": None,
-                        "tool_use_count": None,
+                        "tool_uses": None,
                         "replied_since_task": None,
                     },
                 ]
@@ -534,13 +534,127 @@ class RlmCollectTest(unittest.TestCase):
         self.assertEqual(done.answer_preview, "task finished cleanly")
         self.assertIsNone(done.error)
         self.assertEqual(done.duration_ms, 4321)
-        self.assertEqual(done.tool_use_count, 3)
+        self.assertEqual(done.tool_uses, 3)
+        self.assertIsNone(done.input_tokens)
+        self.assertIsNone(done.output_tokens)
+        self.assertIsNone(done.cost_usd)
+        self.assertIsNone(done.board_posts)
         self.assertFalse(done.replied_since_task)
         running = results[1]
         self.assertEqual(running.status, "running")
         self.assertFalse(running.settled)
         self.assertIsNone(running.answer_preview)
         host_request.assert_awaited_once_with("rlm.collect", {"targets": [], "timeout_ms": 0})
+
+    def test_collect_parses_telemetry_fields(self) -> None:
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-tel-1",
+                        "session_name": "worker-a",
+                        "session_dir": "/tmp/parent/sub-tel-1",
+                        "status": "done",
+                        "settled": True,
+                        "tool_uses": 7,
+                        "duration_ms": 91_000,
+                        "input_tokens": 12_345,
+                        "output_tokens": 678,
+                        "cost_usd": 0.42,
+                        "board_posts": 3,
+                    }
+                ]
+            }
+        )
+
+        with patch.object(rlm_module, "host_request", host_request):
+            results = asyncio.run(rlm_module.rlm.collect())
+
+        done = results[0]
+        self.assertEqual(done.tool_uses, 7)
+        self.assertEqual(done.duration_ms, 91_000)
+        self.assertEqual(done.input_tokens, 12_345)
+        self.assertEqual(done.output_tokens, 678)
+        self.assertEqual(done.cost_usd, 0.42)
+        self.assertEqual(done.board_posts, 3)
+        # An integer cost stays a float-shaped value.
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-tel-2",
+                        "status": "done",
+                        "settled": True,
+                        "cost_usd": 1,
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            results = asyncio.run(rlm_module.rlm.collect())
+        self.assertEqual(results[0].cost_usd, 1.0)
+
+    def test_collect_parses_legacy_payloads_missing_telemetry(self) -> None:
+        # A payload from an older host carries the legacy `tool_use_count`
+        # key and no telemetry fields at all.
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-old-1",
+                        "session_name": "worker-old",
+                        "session_dir": "/tmp/parent/sub-old-1",
+                        "status": "done",
+                        "settled": True,
+                        "tool_use_count": 2,
+                    }
+                ]
+            }
+        )
+
+        with patch.object(rlm_module, "host_request", host_request):
+            results = asyncio.run(rlm_module.rlm.collect())
+
+        done = results[0]
+        self.assertEqual(done.tool_uses, 2)
+        self.assertIsNone(done.duration_ms)
+        self.assertIsNone(done.input_tokens)
+        self.assertIsNone(done.output_tokens)
+        self.assertIsNone(done.cost_usd)
+        self.assertIsNone(done.board_posts)
+
+    def test_collect_rejects_invalid_telemetry(self) -> None:
+        for bad in ("soon", True):
+            host_request = AsyncMock(
+                return_value={
+                    "results": [
+                        {
+                            "rlm_child_id": "sub-bad",
+                            "status": "done",
+                            "settled": True,
+                            "input_tokens": bad,
+                        }
+                    ]
+                }
+            )
+            with patch.object(rlm_module, "host_request", host_request):
+                with self.assertRaisesRegex(RuntimeError, "invalid input_tokens"):
+                    asyncio.run(rlm_module.rlm.collect())
+        host_request = AsyncMock(
+            return_value={
+                "results": [
+                    {
+                        "rlm_child_id": "sub-bad",
+                        "status": "done",
+                        "settled": True,
+                        "cost_usd": "cheap",
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(RuntimeError, "invalid cost_usd"):
+                asyncio.run(rlm_module.rlm.collect())
 
     def test_collect_normalizes_spawn_handles_and_names(self) -> None:
         host_request = AsyncMock(return_value={"results": []})

@@ -64,6 +64,8 @@ impl SessionUi {
             attach_cursor_present: false,
             session_name: None,
             cwd: options.cwd.clone(),
+            session_cwd: options.cwd.clone(),
+            resume_changed: false,
             session_dir: options.session_dir.clone(),
             script_path: options.script_path.clone(),
             model_selection: options.model_selection.clone(),
@@ -79,6 +81,9 @@ impl SessionUi {
             tree_filter_mode: crate::tree_list::filter_mode_from_str(&options.tree_filter_mode),
             branch_summary_skip_prompt: options.branch_summary_skip_prompt,
             last_status_index: None,
+            theme_override_applied: false,
+            theme_preview_active: false,
+            pending_startup_theme: None,
             show_images: options.show_images,
             fullscreen_mouse: options.fullscreen_mouse,
             service_tier: None,
@@ -448,13 +453,8 @@ impl SessionUi {
         self.session_name.clone_from(&reconstructed.session_name);
         self.service_tier.clone_from(&reconstructed.service_tier);
         self.pending_model_fallback_message = reconstructed.model_fallback_message;
-        self.session_file = attach
-            .snapshot
-            .get("state")
-            .and_then(|state| state.get("sessionFile"))
-            .and_then(Value::as_str)
-            .filter(|file| !file.is_empty())
-            .map(str::to_string);
+        self.sync_resume_target(state);
+        self.resume_changed = true;
         // The subagent summary follows the fresh session's family; the focus
         // returns to the editor.
         self.roster.clear();
@@ -801,6 +801,23 @@ impl SessionUi {
         // suppresses it, every rebuild into an empty chat keeps it.
         view.splash_suppressed = !view.chat.is_empty();
         self.dirty = true;
+    }
+
+    pub(super) fn sync_resume_target(&mut self, state: Option<&Value>) {
+        let file = state
+            .and_then(|s| s.get("sessionFile"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let cwd = state
+            .and_then(|s| s.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or(self.cwd.as_path(), std::path::Path::new);
+        if file != self.session_file.as_deref() || cwd != self.session_cwd {
+            self.session_file = file.map(str::to_owned);
+            self.session_cwd = cwd.to_owned();
+            self.resume_changed = true;
+        }
     }
 
     /// Refresh context usage from `get_session_stats`: tokens, context window,
@@ -1409,6 +1426,61 @@ mod backfill_tests {
         .expect("mock session open and reload outcome complete within ten seconds");
     }
 
+    #[tokio::test]
+    async fn reload_outcome_preserves_invalid_theme_warning_after_success_note() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("reload-theme-warn.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.client_settings = Some(std::sync::Arc::new(
+                crate::client_settings::ThemeStubSettings::new(
+                    Some("missing-custom-theme"),
+                    crate::theme::ThemeLoadContext::default(),
+                ),
+            ));
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session
+                .apply_reload_outcome(
+                    Ok(crate::session_ui::settings::ReloadOutcome {
+                        catalog_warning: None,
+                        theme_context: crate::theme::ThemeLoadContext::default(),
+                    }),
+                    &mut view,
+                )
+                .await;
+
+            let statuses: Vec<(&str, crate::chat::StatusKind)> = view
+                .chat
+                .iter()
+                .filter_map(|entry| match entry {
+                    ChatEntry::Status { text, kind } => Some((text.as_str(), kind.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                statuses.iter().any(|(text, kind)| {
+                    text.contains("Reloaded keybindings, skills, prompts, themes")
+                        && *kind == crate::chat::StatusKind::Info
+                }),
+                "reload confirmation missing: {statuses:?}"
+            );
+            assert!(
+                statuses.iter().any(|(text, kind)| {
+                    text.contains("missing-custom-theme")
+                        && *kind == crate::chat::StatusKind::Warning
+                }),
+                "invalid theme warning was overwritten or dropped: {statuses:?}"
+            );
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("mock session reload theme warning test completes within ten seconds");
+    }
+
     /// The open `/heartbeats` view paints its next-run column from the clock at paint time, so
     /// the 2s countdown tick repaints it.
     #[tokio::test]
@@ -1430,6 +1502,34 @@ mod backfill_tests {
         })
         .await
         .expect("mock session open completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn resume_follows_replacements_in_the_attached_worker_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("resume.sock");
+        let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+        assert!(session.resume_changed);
+        assert!(session.session_file.is_none());
+        session.resume_changed = false;
+        let update = |id, file| {
+            json!({"agentId":id, "summary":{
+                "activeSessionId": id, "cwd": "/work", "sessionFile":file
+            }})
+        };
+        session.apply_roster_update(vec![update("other", "/other.jsonl")], vec![], false);
+        assert!(!session.resume_changed);
+        let id = session.active_session_id.clone();
+        for file in ["/original.jsonl", "/fork.jsonl"] {
+            let row = update(&id, file);
+            session.apply_roster_update(vec![row.clone()], vec![], false);
+            assert!(std::mem::take(&mut session.resume_changed));
+            assert_eq!(session.session_file.as_deref(), Some(file));
+            assert_eq!(session.session_cwd, std::path::Path::new("/work"));
+            session.apply_roster_update(vec![row], vec![], false);
+            assert!(!session.resume_changed);
+        }
+        server.abort();
     }
 
     /// Every successful attach clears an expired re-attach window's failure: the flag is
@@ -1641,5 +1741,109 @@ mod backfill_tests {
         drop(session);
         server.abort();
         }).await.expect("mock session open, warning rebuild complete within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn failed_set_theme_restores_settings_menu_row_and_painted_theme() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("theme-fail.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            session.client_settings = Some(std::sync::Arc::new(
+                crate::client_settings::ThemeStubSettings::new(
+                    Some("dark"),
+                    crate::theme::ThemeLoadContext::default(),
+                )
+                .with_failing_set_theme(),
+            ));
+            let expected_theme =
+                crate::theme::Theme::builtin("dark", crate::theme::ColorMode::TrueColor);
+            let mut view = AgentView::new(expected_theme.clone());
+            session.open_settings_menu(&mut view).await;
+
+            // Simulate the submenu having previewed and set the row to the rejected choice.
+            view.theme = crate::theme::Theme::builtin("light", crate::theme::ColorMode::TrueColor);
+            if let Some(Overlay::Settings(menu)) = &mut view.overlay {
+                menu.set_row_current("theme", "light");
+            }
+            session.theme_preview_active = true;
+
+            session
+                .apply_settings_change("theme", "light", &mut view)
+                .await;
+
+            assert!(!session.theme_preview_active);
+            assert_eq!(view.theme.name, "dark");
+            let row_current = match &view.overlay {
+                Some(Overlay::Settings(menu)) => menu.row_current("theme").map(str::to_string),
+                _ => None,
+            };
+            assert_eq!(row_current.as_deref(), Some("dark"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("failed set_theme test completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn program_status_preserves_run_states_and_reports_blocking_overlays() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("status.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Idle
+            );
+
+            session.turn_active = true;
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Working
+            );
+
+            let mut panel = crate::auth_panel::AuthPanel::new("Login");
+            panel.show_auth_url("https://example.com/".into(), None);
+            view.overlay = Some(Overlay::AuthPanel(panel));
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Blocked(crate::program_status::BlockedKind::Auth)
+            );
+            view.overlay = None;
+            session.turn_active = false;
+            session.settled = Some(crate::program_status::Status::Done);
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Done
+            );
+
+            view.overlay = Some(Overlay::Confirm {
+                panel: crate::confirm::ConfirmPanel::yes_no("Import session", "Replace current?"),
+                pending: crate::session_ui::PendingConfirm::Update,
+            });
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Blocked(
+                    crate::program_status::BlockedKind::Permission
+                )
+            );
+            view.overlay = None;
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Done
+            );
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("program_status test completes within ten seconds");
     }
 }

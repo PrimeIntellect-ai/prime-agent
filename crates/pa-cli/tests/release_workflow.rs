@@ -92,11 +92,17 @@ fn repo_root() -> PathBuf {
 
 #[derive(Clone, Deserialize)]
 struct Workflow {
+    #[serde(default)]
+    env: Option<serde_yaml::Value>,
     jobs: std::collections::BTreeMap<String, Job>,
 }
 
 #[derive(Clone, Deserialize)]
 struct Job {
+    #[serde(default)]
+    needs: Option<serde_yaml::Value>,
+    #[serde(default)]
+    environment: Option<serde_yaml::Value>,
     #[serde(default)]
     steps: Vec<Step>,
 }
@@ -1068,5 +1074,107 @@ fn the_channel_manifest_refuses_a_release_missing_the_windows_row() {
     assert!(
         output.contains("the release is missing artifact rows for ['win32-x64']"),
         "the refusal must name the missing win32-x64 row\n{output}"
+    );
+}
+
+/// Only the `promote` job (gated by its deployment environment) may reference
+/// `secrets.R2_*`, and `tag-check` must verify a beta tag commit against the
+/// immutable `GITHUB_SHA` before any checkout or downstream job (`catalog-ref`,
+/// `build-windows`, `reuse-continuous`) runs.
+#[test]
+fn release_workflow_isolates_r2_secrets_and_verifies_beta_tag_tree() {
+    let text = fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let raw: serde_yaml::Value = serde_yaml::from_str(&text).expect("release.yml parses as YAML");
+    let workflow: Workflow = serde_yaml::from_str(&text).expect("release.yml parses as YAML");
+
+    if let Some(workflow_env) = &workflow.env {
+        let serialized = serde_yaml::to_string(workflow_env)
+            .expect("serialize workflow env")
+            .to_ascii_lowercase();
+        assert!(
+            !serialized.contains("secrets.r2_"),
+            "workflow-level env must not reference secrets.R2_*"
+        );
+    }
+
+    let raw_jobs = raw
+        .get("jobs")
+        .and_then(serde_yaml::Value::as_mapping)
+        .expect("release.yml defines jobs");
+    for (job_key, job_val) in raw_jobs {
+        let job_name = job_key.as_str().expect("job name is a string");
+        let serialized = serde_yaml::to_string(job_val)
+            .expect("serialize job")
+            .to_ascii_lowercase();
+        let uses_r2_secret = serialized.contains("secrets.r2_");
+        if job_name == "promote" {
+            assert!(
+                uses_r2_secret,
+                "promote must be the job that publishes with secrets.R2_*"
+            );
+            let env_str = workflow
+                .jobs
+                .get("promote")
+                .and_then(|job| job.environment.as_ref())
+                .and_then(serde_yaml::Value::as_str)
+                .expect("promote must declare a GitHub deployment environment");
+            assert!(
+                env_str.contains("'release-beta'") && env_str.contains("'release'"),
+                "promote must route beta tags to release-beta and stable tags to release, got: {env_str}"
+            );
+        } else {
+            assert!(
+                !uses_r2_secret,
+                "job {job_name} must not reference secrets.R2_*"
+            );
+        }
+    }
+
+    let tag_check = workflow
+        .jobs
+        .get("tag-check")
+        .expect("release.yml carries the tag-check job");
+    let verify_pos = step_position(
+        &tag_check.steps,
+        "Verify beta tag commit matches nightly shape",
+    );
+    let checkout_pos = tag_check
+        .steps
+        .iter()
+        .position(|step| {
+            step.uses
+                .as_deref()
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .expect("tag-check checks out the repo");
+    assert!(
+        verify_pos < checkout_pos,
+        "beta tag verification must run before tag-check checks out the tag commit"
+    );
+    let verify = tag_check.steps[verify_pos]
+        .run
+        .as_deref()
+        .expect("verify step carries a run script");
+    assert!(
+        verify.contains("GITHUB_SHA")
+            && !verify.contains("/git/ref/tags/")
+            && verify.contains("/git/trees/")
+            && verify.contains("/git/blobs/")
+            && verify.contains("Cargo.toml")
+            && verify.contains("Cargo.lock")
+            && verify.contains("/compare/${parent}...main"),
+        "tag-check must verify GITHUB_SHA's tree and blob contents against its main parent without following mutable tag refs"
+    );
+
+    let catalog_needs = workflow
+        .jobs
+        .get("catalog-ref")
+        .and_then(|job| job.needs.as_ref())
+        .map(|needs| serde_yaml::to_string(needs).expect("serialize catalog-ref needs"))
+        .unwrap_or_default();
+    assert!(
+        catalog_needs.contains("tag-check"),
+        "catalog-ref must depend on tag-check so unverified beta commits cannot execute repo scripts"
     );
 }

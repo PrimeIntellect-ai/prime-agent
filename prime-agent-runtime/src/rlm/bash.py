@@ -401,24 +401,63 @@ class BashResult:
 
 @dataclass(frozen=True)
 class BashSnapshot:
-    """A degraded await's still-running snapshot (`BashHandle.__await__`).
+    """A degraded await's live view of its still-running command
+    (`BashHandle.__await__`).
 
-    `r.output`/`r.exit_code` read like a BashResult's — output so far and
-    None while running — and `r.running` is True. `r.duration` is the
-    command's elapsed running time at `r.result_time` (UTC), the wall-clock
-    moment the snapshot was taken, so repeated snapshots show the elapsed
-    growing. `r.handle` is the live handle: collect the final result on the
-    completion notice. The snapshot itself is not awaitable (that was
-    #3076's rejected wrapper shape), and its repr carries the background
-    directive so a bare-expression await states it in the tool result.
+    `r.output` is the plain `str` output so far at the snapshot moment
+    (pickle/dill-safe without retaining a live handle), `r.duration` is the
+    command's elapsed running time then, and `r.result_time` (UTC) is the
+    wall-clock moment the snapshot was taken. Live delegation stays on
+    `r.running`, `r.exit_code`, `r.poll()`, `r.tail()`, `r.kill()`, and
+    `await r` (plus `r.handle.output()` for the live output buffer), so a
+    polling loop (`while r.running: await asyncio.sleep(...)`) observes the
+    command finish instead of spinning forever on frozen snapshot liveness.
+    The delegated public readers keep the handle's notice contract: a read of
+    the finished result from a live cell counts as consumed and withdraws the
+    [bash-done] notice, exactly like the same read on the handle itself.
+    `r.handle` is the live handle: collect the final result on the
+    [bash-done] notification. The repr carries the background directive so a
+    bare-expression await states it in the tool result.
     """
 
     output: str
-    exit_code: None
-    running: bool
     duration: float
     result_time: datetime
     handle: "BashHandle"
+
+    @property
+    def running(self) -> bool:
+        """Live group liveness of the underlying command through the handle."""
+        return self.handle.running
+
+    @property
+    def exit_code(self) -> int | None:
+        """The finished command's exit code, or None while it still runs:
+        the handle's poll() decides, so this flips from None the moment the
+        result settles."""
+        result = self.poll()
+        return result.exit_code if result is not None else None
+
+    def poll(self) -> "BashResult | None":
+        """The handle's poll(): the final `BashResult` once the command
+        finished, None while it runs."""
+        return self.handle.poll()
+
+    def tail(self, n: int = 50) -> str:
+        """The handle's tail(): the last `n` lines of the live output."""
+        return self.handle.tail(n)
+
+    def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
+        """The handle's kill(): signal the process group; a no-op once the
+        group is already reaped."""
+        self.handle.kill(sig, grace=grace)
+
+    def __await__(self) -> Generator[Any, None, "BashResult | BashSnapshot"]:
+        """Awaiting the snapshot awaits its handle: a later await of a
+        degraded handle only waits — bounded by the yield window while the
+        command still runs, the final `BashResult` once it finished — never
+        the kill-on-cancel of a first await."""
+        return self.handle.__await__()
 
     def directive(self) -> str:
         """The model-facing note for this snapshot: elapsed, result time,
@@ -1387,8 +1426,6 @@ class BashHandle:
         must keep alive."""
         return BashSnapshot(
             output=self._buffer.text(),
-            exit_code=None,
-            running=True,
             duration=time.monotonic() - self._started,
             result_time=datetime.now(timezone.utc),
             handle=self,
@@ -1817,7 +1854,7 @@ def _signal_group(pid: int, sig: int) -> bool:
 
 def _system32(*parts: str) -> str:
     # Absolute paths for Windows helper binaries: PATH (and CWD on Windows
-    # CPython) lookup could resolve a planted taskkill.exe/powershell.exe.
+    # CPython) lookup could resolve a planted taskkill.exe.
     root = os.environ.get("SystemRoot", r"C:\Windows")
     return os.path.join(root, "System32", *parts)
 
@@ -2023,26 +2060,14 @@ def _taskkill_tree(pid: int) -> bool:
 
 def _process_start_id(pid: int) -> str | None:
     if os.name == "nt":
-        # Mirrors getWindowsProcessStartId in session-lease.ts byte-for-byte so
-        # the host's identity comparison matches the journaled string.
-        try:
-            out = subprocess.run(
-                [
-                    _system32("WindowsPowerShell", "v1.0", "powershell.exe"),
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    f"([System.Diagnostics.Process]::GetProcessById({pid})).StartTime.ToUniversalTime().Ticks",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=_helper_env(),
-            ).stdout.strip()
-            return f"win:{out}" if out.isdigit() else None
-        except (OSError, subprocess.SubprocessError):
-            return None
+        # Mirrors process_start_id in pa-types platform/process.rs: raw Win32
+        # FILETIME creation ticks (100ns units since 1601-01-01) read straight
+        # from kernel32, so the journaled "win:" identity matches the host's
+        # reaper byte-for-byte. The retired PowerShell probe read .NET
+        # DateTime.Ticks (epoch 0001-01-01, 504,911,232,000,000,000 ticks
+        # higher), which never compared equal to the host's FILETIME reading.
+        ticks = _winjob.process_creation_ticks(pid)
+        return None if ticks is None else f"win:{ticks}"
     try:
         with open(f"/proc/{pid}/stat", "r") as f:
             stat = f.read()

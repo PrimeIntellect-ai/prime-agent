@@ -1,0 +1,1 @@
+- Fixed a failed worker spawn reporting no cause: create rejections now render the full error chain (so the underlying `io::Error`, e.g. "No space left on device", reaches the client), and `RotatingLog::append` warns on daemon stderr when the supervisor log cannot be opened, reopened after rotation, or written instead of failing silently.

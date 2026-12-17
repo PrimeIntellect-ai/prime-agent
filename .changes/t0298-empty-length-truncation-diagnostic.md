@@ -1,1 +1,0 @@
-- Surfaced a visible output-token-limit truncation diagnostic in the TUI when an assistant turn ends with `stopReason: "length"` and no visible text or completed tool call (empty `content: []` or reasoning-only), instead of appearing as a silent idle turn.

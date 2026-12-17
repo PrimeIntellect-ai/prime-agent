@@ -1,1 +1,0 @@
-- Fixed HTTP 401 OAuth token refresh being skipped after an earlier transient retry or discarded when `retry.maxRetries` or `retry.failover.maxRetries` is `0`.

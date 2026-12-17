@@ -62,13 +62,16 @@ impl PrintLane {
         candidate
     }
 
-    fn run(
+    /// The assembled print-run command (the wrapper interpreter, the
+    /// hermetic env, the faux script seam) plus its redirected output
+    /// files — the shared body of [`Self::run`] and the timed lanes.
+    fn command(
         &self,
         args: &[&str],
         script: &serde_json::Value,
         kernel_python: &Path,
         env_extra: &[(&str, &str)],
-    ) -> (String, String, i32) {
+    ) -> (std::process::Command, PathBuf, PathBuf) {
         let bin = env!("CARGO_BIN_EXE_prime-agent");
         // This test explicitly selects its interpreter, which supplies the
         // checkout's skills without relying on the product's inherited env.
@@ -128,6 +131,18 @@ impl PrintLane {
             .stdout(std::fs::File::create(&stdout_path).unwrap())
             .stderr(std::fs::File::create(&stderr_path).unwrap());
         pa_core::platform::set_new_process_group(&mut command);
+        (command, stdout_path, stderr_path)
+    }
+
+    fn run(
+        &self,
+        args: &[&str],
+        script: &serde_json::Value,
+        kernel_python: &Path,
+        env_extra: &[(&str, &str)],
+    ) -> (String, String, i32) {
+        let (command, stdout_path, stderr_path) =
+            self.command(args, script, kernel_python, env_extra);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -154,6 +169,49 @@ impl PrintLane {
             panic!("print run exceeded 120s; stderr: {stderr}\nstdout: {stdout}")
         });
         (stdout, stderr, status.code().unwrap_or(-1))
+    }
+
+    /// One print run whose exit lag is measured from the moment the final
+    /// answer lands in the session file (the quiescence wait and the exit
+    /// teardown — not the process startup). `None` when the answer never
+    /// landed before the exit.
+    fn run_measuring_exit_lag(
+        &self,
+        args: &[&str],
+        script: &serde_json::Value,
+        kernel_python: &Path,
+        final_answer: &str,
+    ) -> (String, String, i32, Option<std::time::Duration>) {
+        let (mut command, stdout_path, stderr_path) =
+            self.command(args, script, kernel_python, &[]);
+        let sessions = self.agent_dir.join("sessions");
+        let mut child = command.spawn().expect("binary present");
+        let needle = format!("\"{final_answer}\"");
+        let mut answer_at = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            if answer_at.is_none()
+                && std::fs::read_dir(&sessions).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl")
+                            && std::fs::read_to_string(entry.path())
+                                .is_ok_and(|text| text.contains(&needle))
+                    })
+                })
+            {
+                answer_at = Some(std::time::Instant::now());
+            }
+            if let Some(status) = child.try_wait().expect("print run is observable") {
+                let stdout = std::fs::read_to_string(&stdout_path).unwrap();
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+                let lag = answer_at.map(|at| std::time::Instant::now().duration_since(at));
+                return (stdout, stderr, status.code().unwrap_or(-1), lag);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("print run exceeded 120s; the final answer landed: {answer_at:?}");
     }
 
     /// The one persisted parent session file the print run wrote.
@@ -591,9 +649,9 @@ fn print_no_session_factory_child_emits_into_its_session_dir() {
     assert_eq!(outputs, serde_json::json!({"line": "no session"}));
 }
 
-/// A settled factory child's collect reports its task work idle: the inline
-/// settle already waits out background bash, so the executor need not pause
-/// the run as unverified. An ordinary child carries no task-activity flag.
+/// A settled factory child's collect reports its task work idle, so the
+/// executor need not pause the run as unverified. An ordinary child carries
+/// no task-activity flag.
 #[test]
 fn print_inline_collect_reports_a_settled_factory_child_idle() {
     let lane = lane();
@@ -624,6 +682,67 @@ fn print_inline_collect_reports_a_settled_factory_child_idle() {
     assert!(
         parent_text.contains("TASK_BUSY [(True, False), (True, None)]"),
         "the settled factory child reads idle and the plain child carries no flag: {parent_text}"
+    );
+}
+
+/// A factory child that leaves a background `bash()` running settles (the
+/// settle no longer waits out a lingering command) but keeps reporting its
+/// task work busy until the command ends, like a daemon-backed factory
+/// child's `outstandingBackgroundJobs`.
+#[test]
+fn print_inline_collect_reports_a_factory_child_busy_while_its_background_bash_runs() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let release = lane.home.path().join("release");
+    let release_py = serde_json::to_string(&release.to_string_lossy()).unwrap();
+    let cell = format!(
+        "import asyncio, pathlib\n\
+        from rlm import _spawn\n\
+        f = await _spawn(\"start the server\", name=\"server\", \
+        factory={{\"runId\": \"run-1\", \"specId\": \"spec\", \"stateId\": \"plan\"}})\n\
+        first = (await rlm.collect([f], timeout_ms=60000))[0]\n\
+        pathlib.Path({release_py}).write_text(\"go\")\n\
+        for _ in range(600):\n\
+        \x20   last = (await rlm.collect([f], timeout_ms=0))[0]\n\
+        \x20   if last.settled and last.factory_task_busy is False:\n\
+        \x20       break\n\
+        \x20   await asyncio.sleep(0.1)\n\
+        print(\"TASK_BUSY\", (first.settled, first.factory_task_busy), \
+        (last.settled, last.factory_task_busy))"
+    );
+    let child_cell = format!(
+        "h = bash(\"while [ ! -e {} ]; do sleep 0.1; done\")\nprint(\"SERVER STARTED\")",
+        release.display()
+    );
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython", "arguments": { "code": cell } },
+            ] },
+            "PARENT DONE",
+        ],
+        "repeatLastResponse": true,
+        "children": {
+            "server": {
+                "responses": [
+                    { "content": [
+                        { "type": "toolCall", "name": "ipython",
+                          "arguments": { "code": child_cell } },
+                    ] },
+                    "server started",
+                ],
+                "repeatLastResponse": true,
+            },
+        },
+    });
+    let (stdout, stderr, code) = lane.run(&["-p", "collect the server"], &script, &kernel, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let parent_text =
+        serde_json::to_string(&PrintLane::entries(&lane.parent_session_file())).unwrap();
+    assert!(
+        parent_text.contains("TASK_BUSY (True, True) (True, False)"),
+        "the settled factory child reads busy while its background bash runs, then idle: \
+         {parent_text}"
     );
 }
 
@@ -749,6 +868,13 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
 fn print_inline_subagents_report_a_failed_child_then_a_clean_retry() {
     let lane = lane();
     let kernel = PrintLane::kernel_python();
+    // Inline children retry transient provider failures; this test needs the
+    // child's task turn to fail terminally, so provider retry is off.
+    std::fs::write(
+        lane.agent_dir.join("settings.json"),
+        r#"{"retry": {"enabled": false}}"#,
+    )
+    .unwrap();
     // The turn over the failure row: read the failed verdict, then
     // re-task the child from the parent.
     let retask_cell = "collected = await rlm.collect([\"flaky\"], timeout_ms=60000)\nprint(\"FIRST-COLLECT\", collected[0].status, collected[0].error)\nawait agent_message.send(\"retry the task\", receiver_role=\"child\", receiver_name=\"flaky\")".to_string();
@@ -1337,11 +1463,12 @@ fn bash_done_row(entries: &[serde_json::Value]) -> serde_json::Value {
         .unwrap_or_else(|| panic!("the [bash-done] completion row: {entries:?}"))
 }
 
-/// The root print session wakes on a background `bash()` completion
-/// (audit #3; TS registers `bash.completed` in every mode): turn 1
-/// starts a detached command and ends, the run stays open (the
-/// quiescence predicate counts live background bash), and the
-/// completion row steers onto the agent and runs as the second turn.
+/// A background `bash()` completion that lands while unsettled work
+/// holds the print run still steers a turn on the root (TS registers
+/// `bash.completed` in every mode): turn 1 starts a detached command
+/// and an inline child, the child keeps the run open (a lingering
+/// background command alone no longer does — T-0327), and the
+/// completion row runs as the root's second turn while the child runs.
 #[test]
 fn print_root_wakes_on_a_background_bash_completion() {
     let lane = lane();
@@ -1350,7 +1477,7 @@ fn print_root_wakes_on_a_background_bash_completion() {
         "responses": [
             { "content": [
                 { "type": "toolCall", "name": "ipython",
-                  "arguments": { "code": "h = bash(\"sleep 3; echo BG_DONE\")\nprint(\"STARTED\", h.pid)" } },
+                  "arguments": { "code": "h = bash(\"sleep 2; echo BG_DONE\")\nkid = await rlm.spawn(\"hold the run open\", name=\"holder\")\nprint(\"STARTED\", h.pid, kid.rlm_child_id)" } },
             ] },
             "WAITING",
             { "content": [
@@ -1360,9 +1487,18 @@ fn print_root_wakes_on_a_background_bash_completion() {
             "COMPLETED WOKEN",
         ],
         "repeatLastResponse": true,
+        "children": {
+            "holder": { "responses": [
+                { "content": [
+                    { "type": "toolCall", "name": "ipython",
+                      "arguments": { "code": "import asyncio\nawait asyncio.sleep(4)\nprint(\"HOLDER DONE\")" } },
+                ] },
+                "holder finished",
+            ] },
+        },
     });
     let (stdout, stderr, code) = lane.run(
-        &["-p", "run the long command in the background"],
+        &["-p", "delegate and run the long command in the background"],
         &script,
         &kernel,
         &[],
@@ -1374,7 +1510,8 @@ fn print_root_wakes_on_a_background_bash_completion() {
         "the completion row ran as the second turn, not the pre-completion \"WAITING\" answer"
     );
 
-    // The injected row is durable in the session transcript.
+    // The injected row is durable in the session transcript, and the
+    // wake turn read the finished output before the child settled.
     let entries = PrintLane::entries(&lane.parent_session_file());
     let row = bash_done_row(&entries);
     assert_eq!(
@@ -1383,12 +1520,111 @@ fn print_root_wakes_on_a_background_bash_completion() {
         Some(0),
         "the row carries the finished exit code: {row}"
     );
+    let transcript = serde_json::to_string(&entries).unwrap();
+    assert!(
+        transcript.contains("WOKEN True"),
+        "the wake turn read the completed output: {transcript}"
+    );
+}
+/// T-0327: a headless `-p` run that leaves a long-lived background
+/// `bash()` process behind exits promptly after its final answer — the
+/// quiescence drive no longer waits out a lingering detached command
+/// (zero subagents, zero running background cells), and the exit
+/// teardown reaps the process group instead of leaking it.
+#[test]
+fn print_mode_exits_promptly_when_a_lingering_background_bash_outlives_the_answer() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "ipython",
+                  "arguments": { "code": "h = bash(\"sleep 120\")\nprint(\"BG_PID\", h.pid)" } },
+            ] },
+            "DONE FAST",
+        ],
+        "repeatLastResponse": true,
+    });
+    let (stdout, stderr, code, exit_lag) = lane.run_measuring_exit_lag(
+        &["-p", "start the server in the background and finish"],
+        &script,
+        &kernel,
+        "DONE FAST",
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(
+        stdout.trim_end(),
+        "DONE FAST",
+        "the final answer is the model's text, not a background wait"
+    );
+    let exit_lag =
+        exit_lag.unwrap_or_else(|| panic!("the final answer must land before the exit: {stderr}"));
+    assert!(
+        exit_lag < std::time::Duration::from_secs(5),
+        "the run must not wait out the lingering background command after its final answer \
+         (took {exit_lag:?}): {stderr}"
+    );
+
+    // The started pid is durable in the session transcript.
+    let entries = PrintLane::entries(&lane.parent_session_file());
+    let transcript = serde_json::to_string(&entries).unwrap();
+    let marker = transcript
+        .find("BG_PID ")
+        .and_then(|at| transcript[at + "BG_PID ".len()..].parse::<u32>().ok())
+        .or_else(|| {
+            // The number may be followed by a JSON escape (a quoted
+            // newline), so stop at the first non-digit.
+            let tail = &transcript[transcript.find("BG_PID ")? + "BG_PID ".len()..];
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        });
+    let pid =
+        marker.unwrap_or_else(|| panic!("the started pid is in the transcript: {transcript}"));
+    #[cfg(not(unix))]
+    let _ = pid;
+
+    // The exit teardown killed the lingering process group: poll for the
+    // pid to leave the live set (a zombie counts as gone — its group was
+    // reaped, only the reparented corpse awaits the init sweep). Linux
+    // carries the zombie state in /proc; a Unix without /proc (macOS/BSD)
+    // falls back to a signal-0 liveness probe, so a missing mount never
+    // reads as gone, and a transient read error is a poll miss, not a pass.
+    #[cfg(unix)]
+    {
+        let gone = |pid: u32| match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state.starts_with('Z')),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if Path::new("/proc").exists() {
+                    true
+                } else {
+                    matches!(
+                        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None),
+                        Err(nix::errno::Errno::ESRCH)
+                    )
+                }
+            }
+            Err(_) => false,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !gone(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lingering background command must be reaped at exit: pid {pid} still live"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
 }
 
-/// A spawned child's own background `bash()` holds the print run open
-/// (TS `child.isSessionActive` includes the kernel's background work):
-/// the child's completion row wakes its driver, the reply turn runs,
-/// and the parent answers with the combined text before it exits.
+/// A spawned child's own background `bash()` completion steers a turn on
+/// the child while its run is still held (a lingering background command
+/// alone no longer holds it — T-0327): the child's first cell starts the
+/// detached command and keeps running, the completion row queues behind
+/// the busy turn, the reply turn runs once the cell settles, and the
+/// parent answers with the combined text before it exits.
 #[test]
 fn print_inline_child_wakes_on_a_background_bash_completion() {
     let lane = lane();
@@ -1407,7 +1643,7 @@ fn print_inline_child_wakes_on_a_background_bash_completion() {
             "bgkid": { "responses": [
                 { "content": [
                     { "type": "toolCall", "name": "ipython",
-                      "arguments": { "code": "h = bash(\"sleep 3; echo KID_BG\")\nprint(\"KID STARTED\")" } },
+                      "arguments": { "code": "h = bash(\"sleep 2; echo KID_BG\")\nimport asyncio\nawait asyncio.sleep(4)\nprint(\"KID STARTED\")" } },
                 ] },
                 "kid waiting",
                 { "content": [
@@ -1594,4 +1830,54 @@ fn print_inline_subagents_share_the_swarm_board() {
     .expect("board json");
     assert_eq!(board["votes"]["ship"].as_object().unwrap().len(), 2);
     assert_eq!(board["claims"].as_object().unwrap().len(), 0, "released");
+}
+
+/// `rlm.board` in a `--no-session` print run: the inline child shares the
+/// root's ephemeral temp-dir board, and the root removes the board
+/// directory when the run ends.
+#[test]
+fn print_no_session_inline_subagents_share_and_remove_the_ephemeral_board() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let tmp_path = tmp.path().to_string_lossy().to_string();
+    let (stdout, stderr, code) = lane.run(
+        &["-p", "--no-session", "coordinate on the board"],
+        &board_parent_script(),
+        &kernel,
+        &[
+            ("TMPDIR", &tmp_path),
+            ("TMP", &tmp_path),
+            ("TEMP", &tmp_path),
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(stdout.trim_end(), "COMBINED BOARD DONE");
+
+    let read: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(lane.home.path().join("board-parent-read.json"))
+            .expect("parent read receipt"),
+    )
+    .expect("parent read receipt json");
+    let posts = read["read"]["posts"].as_array().expect("posts");
+    assert!(
+        posts
+            .iter()
+            .any(|post| post["message"] == "child checked in"),
+        "the parent sees the child's post: {read}"
+    );
+    let leftover: Vec<PathBuf> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("prime-agent-board-"))
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "the root removes its board dir: {leftover:?}"
+    );
 }

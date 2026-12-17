@@ -153,7 +153,7 @@ jobs:
           set -euo pipefail
           apt-get update
           apt-get install -y --no-install-recommends \
-            build-essential curl ca-certificates python3 git binutils
+            build-essential curl ca-certificates python3 git binutils xz-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -163,20 +163,64 @@ jobs:
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           targets: ${{ matrix.target }}
+      - name: Install pinned zig 0.13.0 and cargo-zigbuild v0.24.1 (SHA-256 verified)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          case "${TARGET}" in
+            x86_64-unknown-linux-gnu)
+              ZIG_DIR="zig-linux-x86_64-0.13.0"
+              ZIG_URL="https://ziglang.org/download/0.13.0/${ZIG_DIR}.tar.xz"
+              ZIG_SHA="d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea"
+              ZB_DIR="cargo-zigbuild-x86_64-unknown-linux-musl"
+              ZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/${ZB_DIR}.tar.xz"
+              ZB_SHA="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
+              ;;
+            aarch64-unknown-linux-gnu)
+              ZIG_DIR="zig-linux-aarch64-0.13.0"
+              ZIG_URL="https://ziglang.org/download/0.13.0/${ZIG_DIR}.tar.xz"
+              ZIG_SHA="041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556"
+              ZB_DIR="cargo-zigbuild-aarch64-unknown-linux-gnu"
+              ZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/${ZB_DIR}.tar.xz"
+              ZB_SHA="70bb4c9cc71a6d16211b9079996e3cd588671053312adeff4d043499ed887601"
+              ;;
+            *)
+              echo "::error::unsupported GNU target for zigbuild: ${TARGET}"
+              exit 1
+              ;;
+          esac
+          tools_dir="${RUNNER_TEMP}/zigbuild-tools"
+          mkdir -p "${tools_dir}"
+          curl -fsSL "${ZIG_URL}" -o "${tools_dir}/zig.tar.xz"
+          printf '%s  %s\n' "${ZIG_SHA}" "${tools_dir}/zig.tar.xz" | sha256sum -c -
+          tar -xJf "${tools_dir}/zig.tar.xz" -C "${tools_dir}"
+          rm -f "${tools_dir}/zig.tar.xz"
+          curl -fsSL "${ZB_URL}" -o "${tools_dir}/cargo-zigbuild.tar.xz"
+          printf '%s  %s\n' "${ZB_SHA}" "${tools_dir}/cargo-zigbuild.tar.xz" | sha256sum -c -
+          tar -xJf "${tools_dir}/cargo-zigbuild.tar.xz" -C "${tools_dir}"
+          rm -f "${tools_dir}/cargo-zigbuild.tar.xz"
+          echo "${tools_dir}/${ZIG_DIR}" >> "${GITHUB_PATH}"
+          echo "${tools_dir}/${ZB_DIR}" >> "${GITHUB_PATH}"
+          "${tools_dir}/${ZIG_DIR}/zig" version
+          "${tools_dir}/${ZB_DIR}/cargo-zigbuild" --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The glibc235 marker scopes the cache to the Ubuntu 22.04 build
-          # baseline: cargo fingerprints do not encode the host libc, so a
-          # key without it could restore a target/ tree linked on the old
-          # ubuntu-24.04 host and reuse a GLIBC_2.39 binary. First run on
-          # the new key builds cold; the marker moves only with reviewed
-          # baseline changes (same protocol as the image digest below).
-          key: ${{ matrix.target }}-glibc235
+          # The glibc217 marker scopes the cache to the zigbuild GLIBC 2.17
+          # baseline so cached target/ trees from older glibc baselines are
+          # never reused.
+          key: ${{ matrix.target }}-glibc217
       # Only the shipped binary links here: the job packages `prime-agent`
       # alone, so pa-daemon's [[bin]] would be a second thin-LTO link with
-      # no consumer (~26% of the build step, measured).
-      - name: Build (release, locked)
-        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
+      # no consumer (~26% of the build step, measured). Pass --build-id=sha1
+      # because zig cc omits GNU build IDs by default and assemble_artifacts.py
+      # requires matching build IDs between the shipped ELF and split decoder.
+      - name: Build (release, locked, GLIBC 2.17 via cargo-zigbuild)
+        run: >-
+          cargo-zigbuild rustc --release --locked
+          --target ${{ matrix.target }}.2.17 -j 4
+          -p pa-cli --bin prime-agent
+          -- -C link-arg=-Wl,--build-id=sha1
       - name: Split the shipped binary + split-debug decoder (Option C posture)
         run: |
           set -euo pipefail
@@ -188,7 +232,7 @@ jobs:
             --out "target/${{ matrix.target }}/dist" \
             --version "${version}" \
             --target "${{ matrix.target }}"
-      - name: "GLIBC baseline gate: no symbols above GLIBC_2.35 (Ubuntu 22.04)"
+      - name: "GLIBC baseline gate: no symbols above GLIBC_2.17"
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/dist/prime-agent"
@@ -199,9 +243,9 @@ jobs:
           fi
           max_glibc="$(printf '%s\n' "${syms}" | sort -Vu | tail -1)"
           echo "highest GLIBC symbol required: ${max_glibc}"
-          top="$(printf '%s\nGLIBC_2.35\n' "${max_glibc}" | sort -Vu | tail -1)"
-          if [ "${top}" != "GLIBC_2.35" ]; then
-            echo "::error::binary requires ${max_glibc}, above the GLIBC_2.35 (Ubuntu 22.04) release baseline"
+          top="$(printf '%s\nGLIBC_2.17\n' "${max_glibc}" | sort -Vu | tail -1)"
+          if [ "${top}" != "GLIBC_2.17" ]; then
+            echo "::error::binary requires ${max_glibc}, above the GLIBC_2.17 release baseline"
             exit 1
           fi
       # The live catalog from prime-agent-catalog (public; no token needed)

@@ -38,12 +38,35 @@ impl Default for AppOptions {
 
 #[must_use]
 pub fn load_theme(name: &str) -> Theme {
+    load_theme_with_warning(name, &crate::theme::ThemeLoadContext::default()).theme
+}
+
+/// Resolve a built-in or custom theme file using `ctx`, returning any warning
+/// when the configured name is unknown or unreadable and falls back to `prime`.
+#[must_use]
+pub fn load_theme_with_warning(
+    name: &str,
+    ctx: &crate::theme::ThemeLoadContext,
+) -> crate::theme::LoadedTheme {
     let mode = crate::theme::detect_color_mode();
-    // The default brand theme when the caller passes none (empty) or an
-    // unknown name; only known builtins resolve.
-    let known = ["prime", "dark", "light"];
-    let name = if known.contains(&name) { name } else { "prime" };
-    Theme::builtin(name, mode)
+    crate::theme::load_theme_with_context(name, mode, ctx)
+}
+
+/// Resolve a custom theme off the paint path (AGENTS.md: first paint never
+/// awaits the package resolve behind `PackageManager::resolve`). The caller
+/// paints with [`crate::theme::LoadedTheme::prime_fallback`] immediately; the
+/// loaded theme — or its fallback warning — lands on the returned channel once
+/// the background resolve finishes.
+pub fn spawn_theme_resolution(
+    settings: std::sync::Arc<dyn crate::client_settings::ClientSettings>,
+    name: String,
+) -> tokio::sync::mpsc::UnboundedReceiver<crate::theme::LoadedTheme> {
+    let (theme_tx, theme_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::task::spawn_blocking(move || {
+        let context = settings.theme_context();
+        let _ = theme_tx.send(load_theme_with_warning(&name, &context));
+    });
+    theme_rx
 }
 
 /// Run the view against a session stream until the stream ends and the user exits. `on_submit`

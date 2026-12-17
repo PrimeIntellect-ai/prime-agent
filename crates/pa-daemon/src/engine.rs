@@ -273,6 +273,12 @@ pub trait SessionEngine: Send + Sync {
         let _ = path;
     }
 
+    /// Tell the engine which ephemeral tree-scoped swarm board path a
+    /// `--no-session` tree shares (inherited by spawned descendants).
+    fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        let _ = path;
+    }
+
     /// Capture the worker-owned durable leaf before the current prompt rows
     /// persist. Lazy engines restore model context only through this boundary;
     /// admission supplies the current rows once. This must not build a session.
@@ -371,6 +377,15 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
+    /// Live background work whose completion wakes this session:
+    /// non-persistent background `bash(...)` jobs plus detached or
+    /// auto-backgrounded Python cells. Persistent shells are excluded —
+    /// a long-lived server never wakes the session, so it must not hold
+    /// a "working" status open.
+    fn has_background_wake_work(&self) -> bool {
+        false
+    }
+
     /// Apply a live model switch (the daemon `set_model` command, TS
     /// `session.setModel`): the selection merges over the current one and
     /// a built session's agent and provider stream follow the new model on
@@ -457,7 +472,7 @@ pub trait SessionEngine: Send + Sync {
 
     /// An agent message from one of this session's RLM children reached this
     /// session: the child's terminal no-reply notice can be withheld.
-    fn mark_child_reply(&self, _child_active_session_id: &str) {}
+    fn mark_child_reply(&self, _child_active_session_id: &str, _child_session_id: Option<&str>) {}
 
     /// The session's RLM children as wire snapshots (the `get_rlm_children`
     /// response and the context-tree children).

@@ -322,6 +322,7 @@ impl Worker {
             turn_cancelled: false,
             turn_completed: false,
             last_turn_error: None,
+            last_user_refine_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -334,6 +335,8 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
+            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,
@@ -345,6 +348,7 @@ impl Worker {
             forced_all_steering: false,
             retry_abort_requested: false,
             queued_input_suspended: false,
+            abort_suspended_queue: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_batch_allow_inline: true,
@@ -763,10 +767,9 @@ impl Worker {
                             pa_core::session_engine::inbox::inbox_notice_fields(&notice),
                         ) {
                             let now = pa_core::autonomous::now_millis();
-                            if engine.push_to_live_inbox(&inbox, fields, now).is_some() {
-                                return;
-                            }
+                            let _ = engine.push_to_live_inbox_unbounded(&inbox, fields, now);
                         }
+                        return;
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.
@@ -880,6 +883,10 @@ impl Worker {
                 roster_delta_sequence: std::sync::Arc::clone(&roster_delta_sequence),
             });
         crate::roster_activity::spawn_roster_activity_watch(&events, roster_pushes.clone());
+        if let Some(concrete) = agent_engine.as_ref() {
+            let queue = roster_pushes.clone();
+            concrete.set_roster_push_hook(std::sync::Arc::new(move || queue.push()));
+        }
         if let Some(children) = agent_engine
             .as_ref()
             .and_then(|engine| engine.children.as_ref())

@@ -1,1 +1,0 @@
-- Updated the `glm-5.3*`-gated `bash-over-subprocess.md` prompt rule to await `bash(...)` inline in the same `python_repl` cell instead of splitting `h = bash(...)` and `await h` across cells.

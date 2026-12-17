@@ -1,1 +1,0 @@
-- Fixed `FileEntry` deserialization in `pa-types` (the `rest` flatten on the `Custom`/`CustomMessage`/`ChildUsageAttributed` payloads captured `EntryBase`'s keys on load) so re-serializing forked session entries never emits duplicate JSON keys that caused `SessionFile::open` to drop rows and truncate history before `/compact`.

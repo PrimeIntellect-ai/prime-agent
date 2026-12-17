@@ -332,6 +332,7 @@ impl Worker {
             // The queue parks and a plain prompt is rejected until a
             // resume site fires.
             core.queued_input_suspended = true;
+            core.abort_suspended_queue = true;
         }
         // Queue-INVISIBLE turn actions cancel: a direct prompt admitted on an idle
         // session never became a queue row, so the abort must resolve its waiting
@@ -369,6 +370,7 @@ impl Worker {
         // The in-flight turn's fetch cancels now, not at its next
         // streamed event.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
     }
@@ -744,10 +746,12 @@ impl Worker {
         core.turn_cancelled = true;
         // The same TS `requestAbort()` suspension as the bare `abort`.
         core.queued_input_suspended = true;
+        core.abort_suspended_queue = true;
         drop(core);
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         // And the same eager agent abort.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         response_success(None, "abort_and_clear_queue", cleared.data)
     }
 
@@ -828,9 +832,13 @@ impl Worker {
             KillCloseReason::Shutdown => crate::rlm_children::ChildCloseReason::Shutdown,
             KillCloseReason::Replaced => crate::rlm_children::ChildCloseReason::Replaced,
         };
-        if let Err(error) = self.close_rlm_children(child_reason).await {
-            eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
-        }
+        let children_closed = match self.close_rlm_children(child_reason).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
+                false
+            }
+        };
         // The `archived` entry lands before the turn's aborted row (the abort flag
         // below gates the aborted row), so the file order stays the TS one.
         // The guard rides a block, not an explicit drop: a `drop(core)` does not
@@ -877,6 +885,9 @@ impl Worker {
         // object, so the #235 engine-drop teardown cannot run yet — dispose explicitly.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
+        }
+        if children_closed {
+            self.remove_minted_board();
         }
         let active_session_id = self.core.lock().unwrap().active_session_id.clone();
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());

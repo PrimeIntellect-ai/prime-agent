@@ -191,31 +191,27 @@ impl AgentSessionEngine {
 
     /// Switch the serving target and per-run agent override to a failover
     /// candidate while an image-model route is armed, keeping the route's
-    /// service-tier clamp for `next`. Returns `Ok(None)` when no route is
+    /// service-tier clamp for `next`. Returns `Ok(false)` when no route is
     /// armed. Caller holds `self.reload_lock`.
     pub(crate) fn install_armed_route_failover_target(
         &self,
         next: &pa_types::ai::Model,
         agent: &std::sync::Arc<pa_agent::agent::Agent>,
         clamped_thinking: pa_types::ai::ModelThinkingLevel,
-    ) -> anyhow::Result<Option<ImageRoute>> {
+    ) -> anyhow::Result<bool> {
         let slot = self
             .image_route
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(route) = slot.as_ref() else {
-            return Ok(None);
-        };
+        if slot.is_none() {
+            return Ok(false);
+        }
         let agent_model =
             json_round_trip(next).ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
-        let service_tier = match *self.service_tier.read().expect("service tier lock") {
-            Some(pa_types::ai::ServiceTier::Priority)
-                if !pa_types::ai::supports_fast_mode(next) =>
-            {
-                Some(pa_types::ai::ServiceTier::Default)
-            }
-            other => other,
-        };
+        let service_tier = pa_core::models::image_route_service_tier(
+            next,
+            *self.service_tier.read().expect("service tier lock"),
+        );
         agent.set_model_override(Some(pa_agent::agent::AgentModelOverride {
             thinking_level: map_thinking_level(clamped_thinking),
             model: agent_model,
@@ -228,7 +224,7 @@ impl AgentSessionEngine {
             model: next.clone(),
             headers: None,
         });
-        Ok(Some(route.clone()))
+        Ok(true)
     }
 
     /// Restore the armed route's original target and per-run agent override

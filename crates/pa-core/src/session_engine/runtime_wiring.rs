@@ -46,6 +46,7 @@ pub struct RlmWiring {
     /// durable file): the tree-scoped `rlm.board.*` host requests resolve
     /// the shared board from this file when the manager names none.
     pub board_log_path: Option<std::path::PathBuf>,
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -163,27 +164,27 @@ pub fn wire_session_runtime(
     // root of this session's tree, shared by every descendant session —
     // daemon workers and inline children alike. A pathless manager (the
     // daemon worker's) reads the board root off the wiring's log path.
+    let explicit_board_path = session.ephemeral_board_path().map(std::path::PathBuf::from);
     let board_session_file = rlm
         .board_log_path
         .clone()
         .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
-    let board_path = board_session_file.as_deref().and_then(|file| {
-        // A freshly created child wires its kernel before its first
-        // flush: seed the walk with the manager's in-memory header (a
-        // fallback only — the file's own header stays authoritative) so
-        // the board resolves the tree's root, not a child-local board.
-        super::swarm_board::swarm_board_path_with_header(file, session.get_header().cloned())
-    });
     // The board's author identity resolves per request off the live
     // session state (the durable session file's name row first, the
     // manager's in-memory rows otherwise), so `rlm.rename` mid-session is
     // reflected on later board posts instead of the name captured at
     // wiring time.
     let board_session_id = session.get_session_id().to_string();
+    let board_path = super::swarm_board::resolve_board_path_with_fallback(
+        explicit_board_path,
+        board_session_file.as_deref(),
+        session.get_header().cloned(),
+        (!board_session_id.is_empty()).then_some(board_session_id.as_str()),
+    );
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
-    super::swarm_board::register_board_host_handlers(
+    super::swarm_board::register_board_host_handlers_with_hook(
         board_path.as_deref(),
         &board_session_id,
         &super::swarm_board::live_board_author(
@@ -191,6 +192,7 @@ pub fn wire_session_runtime(
             board_session_file,
             board_session_id.clone(),
         ),
+        rlm.board_post_hook.as_ref(),
         &mut handlers,
     );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {
@@ -528,16 +530,19 @@ impl KernelExecutor for KernelManagerExecutor {
     }
 }
 
-/// Whether the cell time limit arms for this session. Daemonless sessions
-/// keep `await bash()` unbounded by design (#3523): every over-limit cell
-/// there would be a sanctioned long await with no background lane to move
-/// to, so the limit arms only in daemon-backed sessions.
-pub(crate) fn arm_cell_timeout_ms(daemonless: bool, settings_ms: u64) -> Option<u64> {
-    if daemonless {
-        None
-    } else {
-        Some(settings_ms)
-    }
+/// Whether the cell time limit arms for this session: it arms exactly when a
+/// lane can deliver an auto-backgrounded cell's completion — the embedding's
+/// own `on_background_cell` sink (the daemon worker), or the in-process
+/// notice lane the engine defaults for a daemonless embedding with a wake
+/// (the print host). #3523's unbounded over-limit cell stays only where no
+/// lane exists at all (a daemonless embedding with neither sink nor wake):
+/// detaching there would silently drop the completion. `0` is the explicit
+/// disable and still reaches the executor as an armed zero budget.
+pub(crate) fn arm_cell_timeout_ms(
+    on_background_cell: Option<&crate::kernel::shared::BackgroundCellCallback>,
+    settings_ms: u64,
+) -> Option<u64> {
+    on_background_cell.is_some().then_some(settings_ms)
 }
 
 fn convert_status(
@@ -795,14 +800,16 @@ mod tests {
     }
 
     #[test]
-    fn cell_timeout_arms_only_in_daemon_backed_sessions() {
-        // Daemonless sessions keep `await bash()` unbounded by design
-        // (#3523): their over-limit cells are sanctioned long awaits.
-        assert_eq!(arm_cell_timeout_ms(true, 60_000), None);
-        assert_eq!(arm_cell_timeout_ms(true, 0), None);
-        assert_eq!(arm_cell_timeout_ms(false, 60_000), Some(60_000));
+    fn cell_timeout_arms_exactly_when_a_completion_lane_exists() {
+        // T-0328: the budget keys on a deliverable completion lane, not on
+        // the daemon flag — the daemonless print host's in-process lane
+        // arms it too, while a daemonless embedding with no lane (no
+        // `on_background_cell` sink) keeps #3523's unbounded cell.
+        let sink: crate::kernel::shared::BackgroundCellCallback = Arc::new(|_| {});
+        assert_eq!(arm_cell_timeout_ms(Some(&sink), 60_000), Some(60_000));
+        assert_eq!(arm_cell_timeout_ms(None, 60_000), None);
         // A zero setting is the explicit disable: it must reach the
         // executor as an armed zero budget, not fall back to a default.
-        assert_eq!(arm_cell_timeout_ms(false, 0), Some(0));
+        assert_eq!(arm_cell_timeout_ms(Some(&sink), 0), Some(0));
     }
 }

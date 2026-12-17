@@ -225,10 +225,7 @@ async fn execute_compaction_skips_short_sessions() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        outcome,
-        CompactOutcome::Skipped("Session is too short to compact — try again once it grows")
-    );
+    assert_eq!(outcome, CompactOutcome::Skipped(CompactSkip::TooShort));
     assert!(session
         .get_entries()
         .iter()
@@ -269,6 +266,9 @@ async fn execute_compaction_skips_when_already_compacted() {
     )
     .await
     .unwrap();
-    assert_eq!(outcome, CompactOutcome::Skipped("Already compacted"));
+    assert_eq!(
+        outcome,
+        CompactOutcome::Skipped(CompactSkip::AlreadyCompacted)
+    );
     registration.unregister();
 }

@@ -260,6 +260,7 @@ async fn run_agents_view_flow(
     let mut selected_row_identity: Option<String> = None;
     let mut selected_key: Option<pa_tui::agents_view::AgentsViewSelectionKey> = None;
     let mut status_message: Option<String> = notice;
+    let mut origin_active_session_id: Option<String> = None;
     let mut handoff = entry;
     loop {
         // The session runs chained by handoffs, each with the options it ran
@@ -280,6 +281,9 @@ async fn run_agents_view_flow(
                     link.close();
                 }
                 return Ok(());
+            }
+            if !outcome.active_session_id.is_empty() {
+                origin_active_session_id = Some(outcome.active_session_id.clone());
             }
             if let Some(scope) = outcome.agents_view_scope {
                 // Push a frame with the session as the return chat and clear the
@@ -312,13 +316,34 @@ async fn run_agents_view_flow(
                 handoff = Some((requester, outcome));
             }
         }
+        let theme_name = base
+            .client_settings
+            .as_ref()
+            .and_then(|settings| settings.theme())
+            .unwrap_or_else(|| base.theme.clone());
+        // The first frame never awaits the theme's package resolve
+        // (AGENTS.md): built-in names load without any context, and a
+        // custom name paints `prime` while the resolve runs in the
+        // background — the loaded theme lands through the view's channel.
+        let mut theme_resolution = None;
+        if let Some(settings) = base.client_settings.clone() {
+            if pa_tui::theme::theme_name_needs_context(&theme_name) {
+                theme_resolution = Some(pa_tui::app::spawn_theme_resolution(
+                    settings,
+                    theme_name.clone(),
+                ));
+            }
+        }
         let view_options = pa_tui::agents_view::AgentsViewOptions {
             socket_path: base.socket_path.clone(),
             cwd: base.cwd.clone(),
             session_dir: base.session_dir.clone(),
-            theme: base.theme.clone(),
+            theme: theme_name,
+            theme_context: pa_tui::theme::ThemeLoadContext::default(),
+            theme_resolution,
             version: base.version.clone(),
             anchor_session_id: anchor.clone(),
+            origin_active_session_id: origin_active_session_id.clone(),
             scope: frames.last().map(|(scope, _)| scope.clone()),
             query: query.clone(),
             expanded_ancestors: expanded_ancestors.clone(),
@@ -498,6 +523,7 @@ fn build_tui_options(
             api_key: config.api_key.clone(),
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,
+            subagent_effort: config.subagent_effort,
         },
         no_session: options.session.no_session,
         session,
@@ -507,9 +533,11 @@ fn build_tui_options(
         theme: settings.get_theme().map(str::to_string).unwrap_or_default(),
         // The client-settings seam the interactive commands persist
         // through (`/settings`).
-        client_settings: Some(crate::client_settings::CliClientSettings::new(
+        client_settings: Some(crate::client_settings::CliClientSettings::new_with_themes(
             config.cwd.clone(),
             config.agent_dir.clone(),
+            config.themes.clone(),
+            config.no_themes,
         )),
         version: crate::config::version().to_string(),
         onboarding,

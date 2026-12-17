@@ -1,4 +1,5 @@
 use super::*;
+use crate::providers::openai_completions::decode_tool_call_extra_content;
 use std::time::Instant;
 
 #[test]
@@ -259,4 +260,206 @@ async fn abort_after_partial_preserves_content() {
         "partial"
     );
     drop(continue_stream_tx);
+}
+
+fn openai_compat_model(provider: &str, id: &str) -> Model {
+    serde_json::from_value(json!({
+        "id": id,
+        "name": id,
+        "api": "openai-completions",
+        "provider": provider,
+        "baseUrl": "http://localhost",
+        "reasoning": true,
+        "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": 128_000,
+        "maxTokens": 8192
+    }))
+    .unwrap()
+}
+
+fn stream_gemini_tool_call_deltas(model: &Model) -> AssistantMessage {
+    let output =
+        crate::event_stream::initial_assistant_message(&model.api, &model.provider, &model.id);
+    let mut state = StreamingState::new(output);
+    let (writer, _reader) = create_assistant_message_event_stream();
+    let deltas = [
+        json!({
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_google",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":" },
+                    "extra_content": { "google": { "thought_signature": "sig_google_1" } }
+                },
+                {
+                    "index": 1,
+                    "id": "call_plain",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":\"two\"}" },
+                    "extra_content": { "google": { "thought_signature": "" } }
+                },
+                {
+                    "index": 2,
+                    "id": "call_vertex",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":" }
+                },
+                {
+                    "index": 3,
+                    "id": "call_flat",
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{\"q\":\"four\"}" },
+                    "thought_signature": "sig_flat_4"
+                }
+            ]
+        }),
+        json!({
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "function": { "arguments": "\"one\"}" }
+                },
+                {
+                    "index": 2,
+                    "function": { "arguments": "\"three\"}" },
+                    "extra_content": { "vertex": { "thought_signature": "sig_vertex_3" } }
+                }
+            ]
+        }),
+    ];
+    for delta in deltas {
+        handle_chunk(
+            &json!({"choices": [{"delta": delta}]}),
+            model,
+            None,
+            &mut state,
+            &writer,
+        );
+    }
+    finish_blocks(&mut state, &writer);
+    encode_reasoning_details_signature(&mut state);
+    state.output
+}
+
+#[test]
+fn stream_captures_gemini_openai_compat_tool_call_thought_signatures() {
+    let model = openai_compat_model("google-compat", "gemini-3-pro");
+    let message = stream_gemini_tool_call_deltas(&model);
+    let tool_calls: Vec<&ToolCall> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContent::ToolCall(tc) => Some(tc),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_calls.len(), 4);
+    assert_eq!(
+        decode_tool_call_extra_content(tool_calls[0].thought_signature.as_deref()),
+        Some(json!({"google": {"thought_signature": "sig_google_1"}}))
+    );
+    assert!(tool_calls[1].thought_signature.is_none());
+    assert_eq!(
+        decode_tool_call_extra_content(tool_calls[2].thought_signature.as_deref()),
+        Some(json!({"vertex": {"thought_signature": "sig_vertex_3"}}))
+    );
+    assert_eq!(
+        decode_tool_call_extra_content(tool_calls[3].thought_signature.as_deref()),
+        Some(json!({"google": {"thought_signature": "sig_flat_4"}}))
+    );
+}
+
+#[test]
+fn convert_replays_tool_call_extra_content_without_polluting_reasoning_details() {
+    let model = openai_compat_model("google-compat", "gemini-3-pro");
+    let other_model = openai_compat_model("openai", "gpt-5");
+    let message = stream_gemini_tool_call_deltas(&model);
+
+    let replay = crate::providers::openai_completions::convert::convert_messages(
+        &model,
+        &Context {
+            system_prompt: None,
+            messages: vec![crate::types::Message::Assistant(message.clone())],
+            tools: None,
+        },
+        &get_compat(&model),
+    );
+    assert_eq!(replay[0]["role"], "assistant");
+    let assistant_msg = replay[0].as_object().expect("assistant message object");
+    assert!(
+        !assistant_msg.contains_key("reasoning_details"),
+        "extra_content signatures must not pollute OpenRouter reasoning_details: {assistant_msg:?}"
+    );
+    let serialized_calls = assistant_msg["tool_calls"].as_array().expect("tool_calls");
+    assert_eq!(serialized_calls.len(), 4);
+    assert_eq!(
+        serialized_calls[0]["extra_content"],
+        json!({"google": {"thought_signature": "sig_google_1"}})
+    );
+    assert!(serialized_calls[1].get("extra_content").is_none());
+    assert_eq!(
+        serialized_calls[2]["extra_content"],
+        json!({"vertex": {"thought_signature": "sig_vertex_3"}})
+    );
+    assert_eq!(
+        serialized_calls[3]["extra_content"],
+        json!({"google": {"thought_signature": "sig_flat_4"}})
+    );
+
+    let cross_model_replay = crate::providers::openai_completions::convert::convert_messages(
+        &other_model,
+        &Context {
+            system_prompt: None,
+            messages: vec![crate::types::Message::Assistant(message)],
+            tools: None,
+        },
+        &get_compat(&other_model),
+    );
+    for call in cross_model_replay[0]["tool_calls"]
+        .as_array()
+        .expect("cross-model tool_calls")
+    {
+        assert!(
+            call.get("extra_content").is_none(),
+            "cross-model replay must strip extra_content: {call}"
+        );
+    }
+}
+
+#[test]
+fn openrouter_reasoning_details_on_tool_call_stays_in_reasoning_details_not_extra_content() {
+    let model = openai_compat_model("openrouter", "google/gemini-3-pro");
+    let encrypted = json!({
+        "type": "reasoning.encrypted",
+        "data": "enc_payload",
+        "id": "call_or",
+        "format": "google-gemini-v1",
+        "index": 0
+    });
+    let mut msg =
+        crate::event_stream::initial_assistant_message(&model.api, &model.provider, &model.id);
+    msg.content = vec![AssistantContent::ToolCall(ToolCall {
+        id: "call_or".to_string(),
+        name: "lookup".to_string(),
+        arguments: Map::default(),
+        thought_signature: Some(encrypted.to_string()),
+        rest: Map::default(),
+    })];
+    let replay = crate::providers::openai_completions::convert::convert_messages(
+        &model,
+        &Context {
+            system_prompt: None,
+            messages: vec![crate::types::Message::Assistant(msg)],
+            tools: None,
+        },
+        &get_compat(&model),
+    );
+    assert_eq!(replay[0]["role"], "assistant");
+    assert!(
+        replay[0]["tool_calls"][0].get("extra_content").is_none(),
+        "OpenRouter encrypted reasoning detail must not serialize as extra_content"
+    );
+    assert_eq!(replay[0]["reasoning_details"], json!([encrypted]));
 }

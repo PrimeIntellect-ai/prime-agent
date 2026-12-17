@@ -1,0 +1,1 @@
+- Preserved Gemini reasoning `thought_signature` (`extra_content.{google,vertex}.thought_signature` and flat `thought_signature`) on streamed tool calls in the `openai-completions` provider and replayed it under `tool_calls[i].extra_content` without polluting `reasoning_details`.

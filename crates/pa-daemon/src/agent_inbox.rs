@@ -118,6 +118,32 @@ impl AgentSessionEngine {
         inbox: &Arc<SessionInbox>,
         notice: pa_core::session_engine::inbox::InboxNotice,
         at_ms: u64,
+    ) -> Result<pa_core::session_engine::inbox::InboxMessage, String> {
+        let slot = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, inbox))
+        {
+            return Err("Target session is closed".to_string());
+        }
+        inbox.try_push(notice, at_ms)
+    }
+
+    /// Durable live-inbox append that bypasses external fan-in quotas for
+    /// local kernel completion notices on an orphaned worker (`supervisor_lost`)
+    /// so completions are preserved without starting an unmonitored model turn.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the inbox slot lock is poisoned.
+    pub(crate) fn push_to_live_inbox_unbounded(
+        &self,
+        inbox: &Arc<SessionInbox>,
+        notice: pa_core::session_engine::inbox::InboxNotice,
+        at_ms: u64,
     ) -> Option<pa_core::session_engine::inbox::InboxMessage> {
         let slot = self
             .inbox
@@ -201,6 +227,7 @@ pub(crate) fn routing_config(
 /// under explicit `Pull`, swarms `>= swarmAgentThreshold`, or bursts).
 pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
     let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    *engine.inbox_routing.lock().unwrap() = config;
     let now_ms = pa_core::autonomous::now_millis();
     engine
         .inbox_router
@@ -212,9 +239,9 @@ pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
 
 /// Read-only check at wake-row delivery: whether the delivered wake row may
 /// inline 1-2 items and auto-mark them read, or must stay summary-only for
-/// `rlm.inbox.read()`.
+/// `rlm.inbox.read()`. Uses the routing settings the latest arrival read.
 pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
-    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let config = *engine.inbox_routing.lock().unwrap();
     let now_ms = pa_core::autonomous::now_millis();
     engine
         .inbox_router
