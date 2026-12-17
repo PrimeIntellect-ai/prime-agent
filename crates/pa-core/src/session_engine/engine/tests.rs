@@ -1357,7 +1357,7 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                     .push((context.system_prompt.clone(), messages));
                 inner_stream(model, context, options)
             });
-            let engine = create_session(SessionEngineConfig {
+            let engine = Box::pin(create_session(SessionEngineConfig {
                 cell_wake: None,
                 on_background_cell: None,
                 on_late_sent_agent_message: None,
@@ -1401,7 +1401,7 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                 kernel_ready_gate: None,
                 prewarm_ipython_kernel: None,
                 queued_goal_context_purge: None,
-            })
+            }))
             .await
             .unwrap();
             (engine, captured)
@@ -1623,7 +1623,67 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
             .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
         "fresh parented session without history must not queue session_forked"
     );
+    // Even after a turn is persisted and the parented session is reopened, it must
+    // keep its own conversation log (never switching to parent_session on resume).
+    fresh_parented_engine
+        .session
+        .prompt("hello fresh parented", PromptOptions::default())
+        .await
+        .unwrap();
     drop(fresh_parented_engine);
+    let reopened_parented_sm = SessionManager::open(&cwd, &sessions_dir, &fresh_parented_file);
+    let (reopened_parented, _) = build_engine(reopened_parented_sm, None, "reopened reply").await;
+    assert_eq!(
+        reopened_parented.session.agent.state().await.system_prompt,
+        fresh_prompt,
+        "resuming a non-forked parented session after its first turn must keep its own log"
+    );
+    assert!(
+        reopened_parented
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "resuming a non-forked parented session must not emit session_forked"
+    );
+    drop(reopened_parented);
+
+    // Forking a parented depth-0 session must anchor to that immediate source session
+    // (matching its system prompt), NOT skip past it to its parent_session grandparent.
+    let fork_of_parented_sm =
+        SessionManager::fork_from(&fresh_parented_file, &cwd, &sessions_dir).unwrap();
+    let (fork_of_parented, _) =
+        build_engine(fork_of_parented_sm, None, "fork of parented reply").await;
+    assert_eq!(
+        fork_of_parented.session.agent.state().await.system_prompt,
+        fresh_prompt,
+        "fork of a parented depth-0 session must match its immediate source's system prompt"
+    );
+    drop(fork_of_parented);
+
+    // Message-free fork (header-only source) still anchors to the source session's log.
+    let mut empty_source_sm = SessionManager::persisted(&cwd, &sessions_dir);
+    empty_source_sm.new_session(&crate::session::manager::NewSessionOptions::default());
+    empty_source_sm.flush_now().unwrap();
+    let empty_source_file = empty_source_sm.get_session_file().unwrap().to_path_buf();
+    let empty_fork_sm = SessionManager::fork_from(&empty_source_file, &cwd, &sessions_dir).unwrap();
+    let (empty_fork_engine, _) = build_engine(empty_fork_sm, None, "empty fork reply").await;
+    assert!(
+        empty_fork_engine
+            .session
+            .agent
+            .state()
+            .await
+            .system_prompt
+            .contains(&format!(
+                "Conversation log: {}",
+                empty_source_file.display().to_string().replace('\\', "/")
+            )),
+        "message-free fork must inherit its source session's conversation log"
+    );
+    drop(empty_fork_engine);
 
     // 7. Compaction on fork1 removes earlier messages from rebuilt context, yet resuming
     //    fork1 still detects the durable session_forked entry on disk and does not repeat it.
@@ -1658,5 +1718,33 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
             .iter()
             .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
         "post-compaction resumed fork must not repeat an already-persisted session_forked notice"
+    );
+    drop(compacted_engine);
+
+    // 8. Moving the active leaf before the earlier session_forked notice abandons that
+    //    branch; reopening on the new active branch must queue a replacement notice.
+    let mut branched_sm = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let pre_fork_entry_id = branched_sm
+        .get_branch(None)
+        .iter()
+        .find(|entry| matches!(entry, pa_types::session::FileEntry::Message { .. }))
+        .and_then(|entry| entry.id())
+        .map(str::to_string)
+        .expect("inherited parent message entry id");
+    branched_sm.branch(&pre_fork_entry_id);
+    assert!(
+        !super::super::fork_notice::has_notice_on_active_branch(&branched_sm, &fork1_file),
+        "abandoned branch's session_forked notice must not suppress notice on new active branch"
+    );
+    let (branched_engine, _) = build_engine(branched_sm, None, "branched reply").await;
+    assert!(
+        branched_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|row| row.custom_type == super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "reopening on a branch before the earlier session_forked row must queue a notice"
     );
 }

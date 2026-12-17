@@ -277,24 +277,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .get_session_file()
         .map(std::path::Path::to_path_buf)
         .or_else(|| config.conversation_log_path.clone());
-    let has_inherited_history = !session_manager.get_branch(None).iter().all(|entry| {
-        !matches!(
-            entry,
-            pa_types::session::FileEntry::Message { .. }
-                | pa_types::session::FileEntry::Compaction { .. }
-                | pa_types::session::FileEntry::BranchSummary { .. }
-        )
-    }) || active_conversation_log
-        .as_deref()
-        .is_some_and(super::fork_notice::has_persisted_conversation_history);
     let prompt_conversation_log_path = active_conversation_log.as_deref().map(|active| {
-        if !has_inherited_history {
-            return active.to_path_buf();
-        }
-        let initial_header = session_manager
-            .get_header()
-            .filter(|header| header.parent_session.is_some());
-        crate::session::manager::resolve_fork_origin_log_path(active, initial_header)
+        crate::session::manager::resolve_fork_origin_log_path(active, session_manager.get_header())
     });
     let conversation_log = prompt_conversation_log_path
         .as_ref()
@@ -782,13 +766,17 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         active_conversation_log.as_deref(),
         prompt_conversation_log_path.as_deref(),
     ) {
-        if active_log != origin_log
-            && !super::fork_notice::has_notice_for_log(&existing_messages, active_log)
-        {
-            boot_notice_rows
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(super::fork_notice::notice_message(active_log, origin_log));
+        if active_log != origin_log {
+            let has_notice = {
+                let session = wiring.session.lock().await;
+                super::fork_notice::has_notice_on_active_branch(&session, active_log)
+            };
+            if !has_notice {
+                boot_notice_rows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(super::fork_notice::notice_message(active_log, origin_log));
+            }
         }
     }
     if !skill_problems.is_empty()

@@ -1,8 +1,9 @@
-use std::io::BufRead;
 use std::path::Path;
 
-use pa_types::session::{AgentMessage, CustomMessage};
+use pa_types::session::{CustomMessage, FileEntry};
 use serde_json::Value;
+
+use crate::session::manager::SessionManager;
 
 pub const SESSION_FORKED_CUSTOM_TYPE: &str = "session_forked";
 
@@ -43,72 +44,42 @@ fn details_match_active(details: Option<&Value>, active: &str) -> bool {
         == Some(active)
 }
 
-#[must_use]
-pub fn has_notice_for_log(existing_messages: &[AgentMessage], active_log: &Path) -> bool {
-    let active = normalized_log_path(active_log);
-    if existing_messages.iter().any(|message| {
+fn branch_has_notice(entries: &[&FileEntry], active: &str) -> bool {
+    entries.iter().any(|entry| {
         matches!(
-            message,
-            AgentMessage::Custom(custom)
-                if custom.custom_type == SESSION_FORKED_CUSTOM_TYPE
-                    && details_match_active(custom.details.as_ref(), &active)
+            entry,
+            FileEntry::CustomMessage { payload, .. }
+                if payload.custom_type == SESSION_FORKED_CUSTOM_TYPE
+                    && details_match_active(payload.details.as_ref(), active)
         )
-    }) {
-        return true;
+    })
+}
+
+/// Whether the active branch of `session` already contains a `session_forked`
+/// notice for `active_log`.
+///
+/// Inspects the active branch (`get_branch(None)`) rather than scanning raw
+/// lines on disk, so:
+/// - Notices before a compaction on the active branch are still detected (no
+///   duplicate after compaction).
+/// - Notices on an abandoned sibling branch after moving the leaf are ignored
+///   so the new active branch receives its notice.
+/// - Daemon workers that pass an in-memory `SessionManager` hydrate the active
+///   branch from `active_log` on disk when it is a regular file.
+#[must_use]
+pub fn has_notice_on_active_branch(session: &SessionManager, active_log: &Path) -> bool {
+    let active = normalized_log_path(active_log);
+    if session.get_session_file().is_some() {
+        return branch_has_notice(&session.get_branch(None), &active);
+    }
+    let in_memory_branch = session.get_branch(None);
+    if !in_memory_branch.is_empty() {
+        return branch_has_notice(&in_memory_branch, &active);
     }
     if !is_regular_file(active_log) {
         return false;
     }
-    let Ok(file) = std::fs::File::open(active_log) else {
-        return false;
-    };
-    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-        if !line.contains(SESSION_FORKED_CUSTOM_TYPE) {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let custom_type = row
-            .get("customType")
-            .and_then(Value::as_str)
-            .or_else(|| row.pointer("/message/customType").and_then(Value::as_str));
-        if custom_type != Some(SESSION_FORKED_CUSTOM_TYPE) {
-            continue;
-        }
-        let details = row
-            .get("details")
-            .or_else(|| row.pointer("/message/details"));
-        if details_match_active(details, &active) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether `session_file` already contains persisted conversation history
-/// (messages, compactions, or branch summaries). Used to distinguish real
-/// transcript forks (`fork_from`) from freshly created parented sessions
-/// (e.g. RPC `new_session` with `parent_session`) that have no inherited
-/// prompt prefix to preserve.
-#[must_use]
-pub fn has_persisted_conversation_history(session_file: &Path) -> bool {
-    if !is_regular_file(session_file) {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(session_file) else {
-        return false;
-    };
-    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(row) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if matches!(
-            row.get("type").and_then(Value::as_str),
-            Some("message" | "compaction" | "branch_summary")
-        ) {
-            return true;
-        }
-    }
-    false
+    let session_dir = active_log.parent().unwrap_or_else(|| Path::new("."));
+    let reopened = SessionManager::open(session.get_cwd(), session_dir, active_log);
+    branch_has_notice(&reopened.get_branch(None), &active)
 }
