@@ -1,0 +1,1 @@
+- Raised `CLIENT_DISPATCH_CONCURRENCY` from `64` to `512` and eliminated the lost-wakeup stall in `supervisor/clients.rs` via `DispatchSlotGuard` and a `slot_freed` notify arm when dispatch slots saturate.
