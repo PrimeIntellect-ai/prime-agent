@@ -679,6 +679,16 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
 
 // Async turn discipline
 
+/// Wordings that would ban sleeping or sleep polling outright; no prompt layer may carry them.
+const SLEEP_BAN_PHRASES: [&str; 6] = [
+    "Never call `asyncio.sleep",
+    "Never call `time.sleep",
+    "never call `time.sleep",
+    "Do not use `time.sleep",
+    "do not use sleep loops",
+    "do not sleep, poll",
+];
+
 /// Since #3580 every session kind wakes on bash completion: daemonless runs
 /// get a queued `[bash-done]` turn, so the static usage layer must not carry
 /// the pre-#3580 rule to await commands before ending the turn.
@@ -688,6 +698,85 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         !USAGE_LAYER.contains("await commands before ending the turn"),
         "every session kind has completion notifications: the await-before-turn-end rule is stale"
     );
+    let neon_async_layer: &str = include_str!("../src/prompts/layers/neon-async-v2.md");
+    assert!(
+        USAGE_LAYER.contains(
+            "Long-running cells, awaiting a handle, and waits (such as `await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open."
+        ),
+        "the usage layer must keep waits allowed consistently"
+    );
+    assert!(
+        USAGE_LAYER.contains(
+            "Prefer awaiting a handle or waiting for the completion notice for background jobs and subagents, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`"
+        ),
+        "the usage layer must express preference without banning sleep or sleep polling"
+    );
+    assert!(
+        neon_async_layer.contains(
+            "Prefer awaiting handles or waiting for completion notices for background work"
+        ),
+        "neon-async-v2 must align on preference without banning sleep or sleep polling"
+    );
+    let tool = pa_core::create_ipython_tool_definition(
+        "",
+        pa_core::IpythonToolOptions {
+            provisioner: std::sync::Arc::new(
+                pa_core::kernel::provisioner::IpythonKernelProvisioner::new(
+                    std::env::temp_dir(),
+                    pa_core::kernel::provisioner::IpythonKernelProvisionerOptions::default(),
+                ),
+            ),
+            on_late_sent_agent_message: None,
+        },
+    );
+    let tool_desc = tool.description.as_str();
+    assert!(
+        tool_desc.contains(
+            "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open; prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)` and prefer awaiting handles or completion notices for background work."
+        ),
+        "ipython_tool_description must match the consistent sleep/wait guidance"
+    );
+    for (name, text) in [
+        ("usage.md", USAGE_LAYER),
+        ("neon-async-v2.md", neon_async_layer),
+        ("ipython_tool_description", tool_desc),
+    ] {
+        for forbidden in SLEEP_BAN_PHRASES {
+            assert!(
+                !text.contains(forbidden),
+                "{name} must not ban sleeping or sleep polling (found {forbidden:?})"
+            );
+        }
+    }
+    let skills = sorted_bundled_skills();
+    let resources = LoadedResources::default();
+    let inbox_on = default_settings();
+    let inbox_off_settings: pa_core::settings::Settings =
+        serde_json::from_value(serde_json::json!({ "agentInbox": { "enabled": false } }))
+            .expect("agentInbox settings");
+    let inbox_off = SettingsManager::in_memory(&inbox_off_settings);
+    for (label, settings, daemonless) in [
+        ("daemonless", &inbox_on, true),
+        ("daemon-inbox-on", &inbox_on, false),
+        ("daemon-inbox-off", &inbox_off, false),
+    ] {
+        let mut options = session_options(settings, &resources, &skills);
+        options.daemonless = daemonless;
+        options.cell_wait_budget = true;
+        let prompt = system_prompt_breakdown(&options).assembled;
+        assert!(
+            prompt.contains(
+                "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run."
+            ),
+            "{label}: session role must match the consistent sleep/wait guidance"
+        );
+        for forbidden in SLEEP_BAN_PHRASES {
+            assert!(
+                !prompt.contains(forbidden),
+                "{label}: assembled prompt must not ban sleeping or sleep polling (found {forbidden:?})"
+            );
+        }
+    }
 }
 
 #[test]

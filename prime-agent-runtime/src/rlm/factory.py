@@ -7715,7 +7715,8 @@ the cap, fails to capture, and fails the producing state through its
   `"optional": true` binds a null sentinel in every no-value case (a
   source that offers no value is not a value, so the dependent that
   declared the input optional proceeds). A state's own declared outputs
-  capture from its settle's full answer: a declared port that binds no
+  capture from its settle's full answer (per instance for a foreach
+  `json` port, see foreach): a declared port that binds no
   value — no parseable JSON for it (a fenced ```json block, or a bare
   JSON object ending the answer), or a payload past the executor's
   capture cap — is retried once and then FAILS the producing
@@ -7751,7 +7752,11 @@ the cap, fails to capture, and fails the producing state through its
 - **foreach**: `{"over": "<input>", "max": 1..256}` expands one entry into
   one child per item of the named `json` input (clamped at `max`), each
   child rendered with its item bound as that input; an empty list settles
-  the entry with no children.
+  the entry with no children. A foreach state's `json` output binds a list
+  of the instances' values in item order (`[]` for an empty list), so
+  guards and dependents read a list; every instance's answer must carry
+  the port, and a capture failure retries only the instances that missed
+  it. Its `text` outputs bind the joined answer.
 - **Residents**: `"lifecycle": "resident"` states declare no outputs, no
   foreach, no retries, and no outgoing transitions, nothing reads from
   them, and their instance stays alive under the parent session after the

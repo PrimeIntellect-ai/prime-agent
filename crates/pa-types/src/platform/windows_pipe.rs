@@ -501,7 +501,7 @@ fn ensure_owned_by(owner: &str, user: &str, name: &str) -> io::Result<()> {
 /// dedicated single-threaded runtime, because std exposes no read deadline for named pipes; the
 /// runtime gives `set_read_timeout` a real bounded wait.
 struct BlockingPipeState {
-    runtime: Runtime,
+    runtime: DropSafeRuntime,
     client: AsyncMutex<NamedPipeClient>,
     /// Read deadline for pending reads; `None` blocks indefinitely.
     read_timeout: Mutex<Option<Duration>>,
@@ -522,20 +522,82 @@ impl std::fmt::Debug for BlockingPipeClient {
     }
 }
 
-impl BlockingPipeClient {
-    /// Connect to the pipe at `name`, blocking until connected.
-    pub(crate) fn connect(name: &str) -> io::Result<Self> {
+/// Run `work` to completion without nesting `Runtime::block_on`.
+///
+/// `Runtime::block_on` panics with "Cannot start a runtime from within a
+/// runtime" when the calling thread already drives a Tokio runtime, so a
+/// caller inside one gets the work done on a short-lived helper thread
+/// instead of panicking (discussion #4594's named-pipe path).
+fn block_outside_runtime<T>(work: impl FnOnce() -> T + Send) -> T
+where
+    T: Send,
+{
+    if tokio::runtime::Handle::try_current().is_err() {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(work)
+            .join()
+            .expect("the named-pipe helper thread must not panic")
+    })
+}
+
+/// A current-thread runtime that can be dropped from inside a Tokio context.
+///
+/// Dropping a `Runtime` from within an async context panics ("Cannot drop a
+/// runtime in a context where blocking is not allowed") — the destructor-side
+/// sibling of the nested-`block_on` panic `block_outside_runtime` avoids — so
+/// when a Tokio context is present the shutdown runs on a short-lived helper
+/// thread.
+struct DropSafeRuntime(Option<Runtime>);
+
+impl DropSafeRuntime {
+    fn new_current_thread() -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let client = runtime.block_on(connect(name))?;
-        Ok(Self {
-            name: name.to_string(),
-            state: Arc::new(BlockingPipeState {
+        Ok(Self(Some(runtime)))
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0
+            .as_ref()
+            .expect("the runtime lives until the drop")
+            .block_on(future)
+    }
+}
+
+impl Drop for DropSafeRuntime {
+    fn drop(&mut self) {
+        let Some(runtime) = self.0.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(runtime));
+        });
+    }
+}
+
+impl BlockingPipeClient {
+    /// Connect to the pipe at `name`, blocking until connected.
+    pub(crate) fn connect(name: &str) -> io::Result<Self> {
+        let dial = name.to_string();
+        let state = block_outside_runtime(move || {
+            let runtime = DropSafeRuntime::new_current_thread()?;
+            let client = runtime.block_on(connect(&dial))?;
+            Ok::<_, io::Error>(BlockingPipeState {
                 runtime,
                 client: AsyncMutex::new(client),
                 read_timeout: Mutex::new(None),
-            }),
+            })
+        })?;
+        Ok(Self {
+            name: name.to_string(),
+            state: Arc::new(state),
         })
     }
 
@@ -550,26 +612,28 @@ impl BlockingPipeClient {
 
     /// One blocking read, bounded by the configured deadline when present.
     fn read_bounded(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let deadline = self
+        let timeout = *self
             .state
             .read_timeout
             .lock()
             .map_err(|_| io::Error::other("read deadline lock poisoned"))?;
-        let read = async { self.state.client.lock().await.read(buf).await };
-        match *deadline {
-            Some(timeout) => match self
-                .state
-                .runtime
-                // Construct the timer only after entering this client's runtime.
-                .block_on(async { tokio::time::timeout(timeout, read).await })
-            {
-                Ok(result) => result,
-                // Cancelled reads leave the buffer untouched; callers treat
-                // the deadline as an empty poll, like Unix `SO_RCVTIMEO`.
-                Err(_elapsed) => Err(io::ErrorKind::TimedOut.into()),
-            },
-            None => self.state.runtime.block_on(read),
-        }
+        let state = Arc::clone(&self.state);
+        block_outside_runtime(move || {
+            let read = async { state.client.lock().await.read(buf).await };
+            match timeout {
+                Some(timeout) => match state
+                    .runtime
+                    // Construct the timer only after entering this client's runtime.
+                    .block_on(async { tokio::time::timeout(timeout, read).await })
+                {
+                    Ok(result) => result,
+                    // Cancelled reads leave the buffer untouched; callers treat
+                    // the deadline as an empty poll, like Unix `SO_RCVTIMEO`.
+                    Err(_elapsed) => Err(io::ErrorKind::TimedOut.into()),
+                },
+                None => state.runtime.block_on(read),
+            }
+        })
     }
 }
 
@@ -581,15 +645,21 @@ impl std::io::Read for BlockingPipeClient {
 
 impl std::io::Write for BlockingPipeClient {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.state
-            .runtime
-            .block_on(async { self.state.client.lock().await.write(buf).await })
+        let state = Arc::clone(&self.state);
+        block_outside_runtime(move || {
+            state
+                .runtime
+                .block_on(async { state.client.lock().await.write(buf).await })
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.state
-            .runtime
-            .block_on(async { self.state.client.lock().await.flush().await })
+        let state = Arc::clone(&self.state);
+        block_outside_runtime(move || {
+            state
+                .runtime
+                .block_on(async { state.client.lock().await.flush().await })
+        })
     }
 }
 
@@ -840,5 +910,55 @@ mod tests {
         let error = connect_blocking(&path).expect_err("no listener owns this pipe name");
         // The CLI maps NotFound to Node's `connect ENOENT <path>` error text.
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// Discussion #4594: a synchronous daemon probe dialed from inside a
+    /// Tokio runtime used to panic with "Cannot start a runtime from within a
+    /// runtime" at `Runtime::block_on`. The blocking client must answer
+    /// (here: `NotFound`, no listener owns the name) instead of panicking.
+    #[tokio::test]
+    async fn blocking_connect_inside_a_runtime_reports_missing_pipes() {
+        let path = test_pipe("in-runtime-missing");
+        let error =
+            connect_blocking(&path).expect_err("no listener owns this pipe name, and no panic");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// The same nested-runtime hazard covers the blocking client's reads and
+    /// writes, not just its connect: a full round trip driven from inside a
+    /// `#[tokio::test]` must complete without panicking.
+    #[tokio::test]
+    async fn blocking_client_round_trips_from_inside_a_tokio_runtime() {
+        let path = test_pipe("in-runtime-roundtrip");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let server_path = path.clone();
+
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().expect("server runtime");
+            runtime.block_on(async move {
+                let listener = bind_transport(&server_path).await.expect("bind");
+                ready_tx.send(()).expect("listener ready");
+                let server = listener.accept().await.expect("accept");
+                let (mut reader, mut writer) = server.split();
+                writer.write_all(b"hello").await.expect("server write");
+                let mut buf = [0u8; 4];
+                reader.read_exact(&mut buf).await.expect("server read");
+                assert_eq!(&buf, b"echo");
+            });
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("listener ready");
+        let mut stream = connect_blocking(&path).expect("blocking connect inside the runtime");
+        stream
+            .set_read_timeout(Duration::from_secs(5))
+            .expect("deadline");
+        let mut buf = [0u8; 5];
+        stream.read_exact(&mut buf).expect("client read");
+        assert_eq!(&buf, b"hello");
+        stream.write_all(b"echo").expect("client write");
+        stream.flush().expect("client flush");
+        server.join().expect("server thread");
     }
 }

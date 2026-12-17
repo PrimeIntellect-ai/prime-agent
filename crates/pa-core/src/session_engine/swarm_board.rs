@@ -77,8 +77,9 @@ pub const SWARM_BOARD_MAX_CLAIM_TTL_MS: i64 = 2_592_000_000;
 
 /// Cap on the whole board file's size, checked before reading (a metadata
 /// probe plus a bounded read, so a file that grows mid-read cannot exhaust
-/// memory) and before writing. The legitimate worst case (the post cap
-/// times the field caps) stays under it.
+/// memory) and before writing. This is the hard bound on the board: the
+/// post, vote, and field caps alone allow a larger file, so a full board
+/// refuses writes that would grow it.
 pub const SWARM_BOARD_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Refuse a string field above the UTF-8 byte cap (Rust `str` lengths are
@@ -485,7 +486,8 @@ pub fn swarm_board_path_with_header(
 /// board directory) and a sanitized tree id (a `UUIDv7` session id, so the
 /// name is not guessable) — keeps the board JSON, lock sidecar, and atomic
 /// write temp files co-located. The directory is created lazily on first
-/// `rlm.board.*` use, owner-only (see [`lock_board`]).
+/// `rlm.board.*` use, owner-only (see [`lock_board`]), and the tree root that
+/// minted the path removes it on teardown ([`remove_ephemeral_board_dir`]).
 #[must_use]
 pub fn ephemeral_swarm_board_path(tree_id: &str) -> PathBuf {
     let safe_id: String = tree_id
@@ -510,6 +512,16 @@ pub fn ephemeral_swarm_board_path(tree_id: &str) -> PathBuf {
     std::env::temp_dir()
         .join(dir_name)
         .join(SWARM_BOARD_FILE_NAME)
+}
+
+/// Remove the dedicated directory of an [`ephemeral_swarm_board_path`] board.
+/// Only the tree root that minted the path calls this, after its descendants
+/// closed; descendants inherit the path and never remove it. A board that was
+/// never used has no directory, so a missing one is not an error.
+pub fn remove_ephemeral_board_dir(board_path: &Path) {
+    if let Some(dir) = board_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Resolve the tree's board path with `--no-session` ephemeral fallback:

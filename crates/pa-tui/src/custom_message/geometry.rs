@@ -1,5 +1,5 @@
 //! Count custom rows using the same headers and body geometry as rendering.
-use super::{AgentMessageRow, CustomPanelRow, ShellCompletionRow};
+use super::{AgentMessageRow, CustomPanelRow, InboxNoticeRow, ShellCompletionRow};
 use crate::branch::{branch_block_count, branch_markdown_count};
 use crate::chat::Detail;
 use crate::theme::{Theme, ThemeColor};
@@ -40,14 +40,33 @@ pub(crate) fn agent_message_row_count(
     width: usize,
     leading: bool,
 ) -> usize {
+    if row.expanded_only && !detail.show_thinking() {
+        return 0;
+    }
     let header = super::render::agent_message_summary_line(row.direction, &row.counterpart, theme);
     usize::from(leading)
         + wrapped_line_count(&header, width.saturating_sub(2).max(1))
-        + if detail.tool_output_expanded() {
+        + if row.expanded_only || detail.tool_output_expanded() {
             agent_message_body_count(&row.message, width)
         } else {
             0
         }
+}
+
+pub(crate) fn inbox_notice_row_count(
+    row: &InboxNoticeRow,
+    detail: Detail,
+    theme: &Theme,
+    width: usize,
+    leading: bool,
+) -> usize {
+    if !detail.show_thinking() {
+        return 0;
+    }
+    let header = super::render::inbox_notice_summary_line(&row.sender, &row.class, theme);
+    usize::from(leading)
+        + wrapped_line_count(&header, width.saturating_sub(2).max(1))
+        + agent_message_body_count(&row.text, width)
 }
 
 pub(crate) fn shell_completion_row_count(

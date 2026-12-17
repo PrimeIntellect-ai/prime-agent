@@ -357,6 +357,18 @@ impl Supervisor {
         }
     }
 
+    /// The `--no-session` tree board (`boardPath`) a woken child replays: its
+    /// parent's durable create command carries it, and that parent is
+    /// resident, since a worker that holds RLM children never passivates.
+    pub(crate) async fn parent_board_path(&self, parent_session_file: &str) -> Option<Value> {
+        let parent = self
+            .registry
+            .find_by_session_file(parent_session_file)
+            .await?;
+        let descriptor = parent.descriptor.lock().await;
+        descriptor.create_command.rest.get("boardPath").cloned()
+    }
+
     /// The ledger-child wake's create config: the child's durable identity
     /// replays — the decision-child flag, the delegation effort the spawn
     /// recorded on the edge (a dropped key would revive the child at the
@@ -416,7 +428,12 @@ impl Supervisor {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let config = Self::ledger_child_wake_config(edge, &cwd, depth, parent_file);
+        let mut config = Self::ledger_child_wake_config(edge, &cwd, depth, parent_file);
+        if !parent_file.is_empty() {
+            if let Some(board_path) = self.parent_board_path(parent_file).await {
+                config["boardPath"] = board_path;
+            }
+        }
         let mut runtime_metadata = json!({ "kind": "subagent", "rlmChildId": child_id });
         if !parent_session_id.is_empty() {
             runtime_metadata["parentSessionId"] = json!(parent_session_id);

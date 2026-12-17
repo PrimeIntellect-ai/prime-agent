@@ -278,7 +278,7 @@ impl AgentSession {
                 let session = self.session.lock().await;
                 match crate::session_engine::compact_session::prepare_attempt(&session, options) {
                     Ok(attempt) => attempt,
-                    Err(skip) => return Ok(CompactOutcome::Skipped(skip.user_message())),
+                    Err(skip) => return Ok(CompactOutcome::Skipped(skip)),
                 }
             };
             // The digest ranks the branch THIS attempt summarizes: a

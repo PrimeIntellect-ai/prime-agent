@@ -126,6 +126,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p pa-types --lib windows_pipe -- --nocapture
+      # Discussion #4594: the RPC resume/switch regression. The startup
+      # open guard and the different-file switch must answer their matching
+      # command ids on Windows, not panic a Tokio worker (the named-pipe
+      # nested-runtime bug these tests pin down).
+      - name: The Windows RPC resume and switch regression (discussion #4594)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p pa-cli --test rpc_mode_e2e rpc_disc_4594 -- --test-threads=1 --nocapture
       - name: Run the triage battery (the three scripted TUI scenarios)
         shell: bash
         run: |

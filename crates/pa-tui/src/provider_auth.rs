@@ -383,6 +383,14 @@ impl ProviderAuthSelector {
         }
     }
 
+    pub(crate) fn blocked_kind(&self) -> crate::program_status::BlockedKind {
+        use crate::program_status::BlockedKind;
+        match self.mode {
+            Mode::List => BlockedKind::Question,
+            Mode::Prompt { .. } => BlockedKind::Auth,
+        }
+    }
+
     fn is_logout(&self) -> bool {
         self.kind == AuthSelectorKind::Logout
     }

@@ -2392,7 +2392,6 @@ fn queued_input_suspended_decodes_from_attach_snapshot_and_action_update() {
             "messages": [],
             "state": {
                 "sessionId": "s-1",
-                "queuedInputSuspended": true,
                 "sessionActions": {
                     "queuedCount": 0,
                     "steering": [],

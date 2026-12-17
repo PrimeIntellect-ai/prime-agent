@@ -137,14 +137,21 @@ impl Worker {
         // The children close before the exit (an unreachable child must not
         // block the worker's own exit); their resume entries and scheduled
         // jobs survive.
-        if let Err(error) = self
+        let children_closed = match self
             .close_rlm_children(crate::rlm_children::ChildCloseReason::Shutdown)
             .await
         {
-            eprintln!("pa-daemon: RLM child close at shutdown failed: {error:#}");
-        }
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("pa-daemon: RLM child close at shutdown failed: {error:#}");
+                false
+            }
+        };
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
+        }
+        if children_closed {
+            self.remove_minted_board();
         }
         self.engine.end_telemetry().await;
         self.release_session_lease();
@@ -229,6 +236,17 @@ impl Worker {
         // replacement fails with the old runtime already retired.
         self.close_rlm_children(crate::rlm_children::ChildCloseReason::Replaced)
             .await
+    }
+
+    /// Remove the `--no-session` tree board directory this session minted at
+    /// create, when the session closes (kill or shutdown) after its RLM
+    /// children closed. Descendants only inherit the path, so no live session
+    /// of the tree still uses it; a failed child close keeps the directory.
+    pub(crate) fn remove_minted_board(&self) {
+        let minted = self.core.lock().unwrap().minted_board_path.take();
+        if let Some(board_path) = minted {
+            pa_core::session_engine::swarm_board::remove_ephemeral_board_dir(&board_path);
+        }
     }
 
     /// Close this session's supervisor-backed RLM children: every runtime
@@ -733,35 +751,65 @@ impl Worker {
     /// The parent's child wait (`wait_for_idle` with `waitForRlmQuiescence`,
     /// sent by the settle watcher and `collect`): the quiescence barrier,
     /// held while [`Self::pending_background_completions`] is non-zero, the
-    /// same count the parent's busy check reads from `get_state`. An owed
-    /// completion ends in a queued notice turn, whose end notifies idle, so
-    /// the re-check needs no poll. `wait_for_headless_completion` keeps the
-    /// plain barrier: ACP reports background work instead of waiting on it.
+    /// same count the parent's busy check reads from `get_state`.
     async fn wait_until_child_idle(&self, payload: &Value) {
-        let holds_background =
-            payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true);
+        if payload.get("waitForRlmQuiescence").and_then(Value::as_bool) != Some(true) {
+            self.wait_until_quiescent(payload).await;
+            return;
+        }
+        self.hold_for_background_completions(
+            || self.wait_until_quiescent(payload),
+            |core, detached| {
+                detached + queued_completion_deliveries(core) > 0 || !self.is_idle(core)
+            },
+        )
+        .await;
+    }
+
+    /// Re-run `settle` until `held` reads false over the detached-cell count
+    /// and the session core. An owed completion ends in a queued notice turn,
+    /// whose end notifies idle, and a detached cell leaving the count wakes
+    /// the release notify, so the re-check needs no poll.
+    async fn hold_for_background_completions<F: std::future::Future<Output = ()>>(
+        &self,
+        mut settle: impl FnMut() -> F,
+        held: impl Fn(&SessionCore, usize) -> bool,
+    ) {
         loop {
-            // Register the permit before the count read: a completion that
-            // lands between the read and the await still wakes this waiter.
+            // Register both permits before the reads: a completion or a
+            // release that lands between the read and the await still wakes
+            // this waiter. A cell queues its notice before it drops its hold,
+            // so the notice turn's final idle can fire while the count is
+            // still non-zero; the release notify covers that wake.
             let idle = self.idle_notify.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
-            self.wait_until_quiescent(payload).await;
-            if !holds_background {
-                return;
+            settle().await;
+            // The handle is read after the settle wait: it is absent while
+            // the core session builds.
+            let detached_handle = self.pending_detached_completions_handle();
+            let released = detached_handle.as_ref().map(|pending| pending.notified());
+            tokio::pin!(released);
+            if let Some(released) = released.as_mut().as_pin_mut() {
+                released.enable();
             }
             // The detached count first: a cell queues its notice before it
             // leaves the count. Then the queued rows and the idle state under
-            // one core lock: a notice the turn runner picks after the
-            // quiescent wait has left the queue but made the session busy.
-            let detached = self.pending_detached_completions();
-            {
-                let core = self.core.lock().unwrap();
-                if detached + queued_completion_deliveries(&core) == 0 && self.is_idle(&core) {
-                    return;
-                }
+            // one core lock: a notice the turn runner picks after the settle
+            // wait has left the queue but made the session busy.
+            let detached = detached_handle
+                .as_ref()
+                .map_or(0, |pending| pending.count());
+            if !held(&self.core.lock().unwrap(), detached) {
+                return;
             }
-            idle.await;
+            match released.as_pin_mut() {
+                Some(released) => tokio::select! {
+                    () = idle => {}
+                    () = released => {}
+                },
+                None => idle.await,
+            }
         }
     }
 
@@ -923,13 +971,6 @@ impl Worker {
         }
     }
 
-    fn headless_background_hold(&self) -> bool {
-        let pending = self.pending_detached_completions();
-        let core = self.core.lock().unwrap();
-        !Self::headless_abort_terminal(&core)
-            && (core.busy || pending > 0 || queued_cell_completion_deliveries(&core) > 0)
-    }
-
     pub(crate) async fn handle_wait_for_headless_completion(
         &self,
         payload: &Value,
@@ -939,39 +980,16 @@ impl Worker {
         }
         // The quiescence arm owns the abort exit inside
         // `wait_until_quiescent_or_aborted`: the barrier must not answer on
-        // the abort alone while cancelled children are still settling.
-        let quiescence = payload.get("waitForRlmQuiescence").and_then(Value::as_bool) == Some(true);
-        loop {
-            if !quiescence && self.headless_aborted_and_idle() {
-                break;
-            }
-            self.wait_until_quiescent_or_aborted(payload).await;
-            if self.headless_aborted_and_idle() {
-                break;
-            }
-            let idle = self.idle_notify.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            let detached_handle = self.pending_detached_completions_handle();
-            let detached = detached_handle.as_ref().map(|pending| pending.notified());
-            tokio::pin!(detached);
-            if let Some(detached_wait) = detached.as_mut().as_pin_mut() {
-                detached_wait.enable();
-            }
-            if !self.headless_background_hold() {
-                break;
-            }
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), async {
-                match detached.as_pin_mut() {
-                    Some(detached_wait) => tokio::select! {
-                        () = idle => {}
-                        () = detached_wait => {}
-                    },
-                    None => idle.await,
-                }
-            })
-            .await;
-        }
+        // the abort alone while cancelled children are still settling. Past
+        // that wait, an abort-owned suspension ends the hold.
+        self.hold_for_background_completions(
+            || self.wait_until_quiescent_or_aborted(payload),
+            |core, detached| {
+                !Self::headless_abort_terminal(core)
+                    && (core.busy || detached > 0 || queued_cell_completion_deliveries(core) > 0)
+            },
+        )
+        .await;
         // The idle wait finished, so no turn holds the accounting state;
         // the snapshot read cannot interleave with a running turn.
         let status = self
@@ -1044,6 +1062,94 @@ mod tests {
             }
         }
         events
+    }
+
+    /// T-0388: a fire-and-forget background `bash(...)` job outlives the
+    /// turn that started it. When the job settles, the engine must fire
+    /// its roster push hook so the supervisor roster refreshes the
+    /// session's summary — dropping the "working" status the in-flight
+    /// job justified — even when no wake turn follows the completion.
+    #[allow(clippy::await_holding_lock)] // the faux registry is process-global: the guard must span the async flow
+    #[tokio::test]
+    async fn background_bash_settling_fires_the_roster_push_hook() {
+        let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir =
+            std::env::temp_dir().join(format!("pa-worker-roster-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("agent")).unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.join("worker.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "roster-hook-session".to_string(),
+            agent_dir: dir.join("agent"),
+            recovery_journal_path: dir.join("recovery.jsonl"),
+            telemetry_disabled: None,
+            script: Some(json!({
+                "engine": "faux",
+                "responses": [
+                    { "content": [
+                        { "type": "toolCall", "name": "python_repl", "id": "toolu_hook01",
+                          "arguments": { "code":
+                            "from rlm import bash\nh = bash('sleep 2; echo HOOK_JOB_DONE')\nprint('JOB_STARTED', h.pid)" } },
+                    ] },
+                    { "text": "job parked, ending the turn" },
+                ],
+            })),
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "noSession": true, "cwd": "/tmp", "name": "roster-hook" }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let mut subscription = worker.events.subscribe();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&fired);
+        worker
+            .agent_engine
+            .as_ref()
+            .expect("the worker owns a concrete engine")
+            .set_roster_push_hook(std::sync::Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        let start = worker
+            .dispatch(
+                "prompt_and_wait",
+                &json!({
+                    "activeSessionId": "roster-hook-session",
+                    "message": "run the job",
+                }),
+            )
+            .await;
+        assert!(start.success, "the parking turn failed: {start:?}");
+        // A gate run without the kernel environment fails the cell instead
+        // of parking a job: fail with the diagnosis instead of a silent
+        // hook mismatch.
+        let events = session_events_since(&mut subscription);
+        if let Some(failure) = events.iter().find(|event| {
+            event.get("type").and_then(Value::as_str) == Some("message_end")
+                && event["message"]["role"] == "toolResult"
+                && event["message"]["isError"] == json!(true)
+        }) {
+            panic!(
+                "the cell failed — this test needs the kernel environment                  (a bootstrapped kernel venv, or uv on PATH to build it): {failure:?}"
+            );
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while fired.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the background bash settle never fired the roster push hook"
+        );
     }
 
     /// T-0342: the headless barrier holds for an auto-backgrounded Python
