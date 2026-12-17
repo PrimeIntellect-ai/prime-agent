@@ -342,9 +342,13 @@ impl InboxRouter {
 
     /// Announce the messages already waiting when a session opens (a
     /// wake, a resume, a replacement): one arrival row covers every
-    /// waiting message no queued row announces yet.
+    /// waiting message no queued row announces yet. Routed as one arrival,
+    /// so the row and its delivery honor the session's current routing
+    /// (`agentInbox.mode`, swarm size) from the first open on.
     pub(crate) fn announce_waiting(&self) {
-        self.admission(|core, inbox, _| ((), announce_waiting_inbox(core, inbox)));
+        self.arrival_admission(|core, inbox, _, allow_inline| {
+            ((), announce_waiting_inbox(core, inbox, allow_inline))
+        });
     }
 
     /// One reminder cycle: queue the unread reminder while the session is

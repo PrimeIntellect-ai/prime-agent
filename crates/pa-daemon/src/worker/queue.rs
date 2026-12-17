@@ -841,6 +841,7 @@ pub(crate) fn store_and_announce(
 pub(crate) fn announce_waiting_inbox(
     core: &mut SessionCore,
     inbox: &pa_core::session_engine::inbox::SessionInbox,
+    allow_inline: bool,
 ) -> bool {
     let covered = queued_arrival_covers(core);
     let uncovered: Vec<String> = inbox
@@ -852,7 +853,14 @@ pub(crate) fn announce_waiting_inbox(
     if uncovered.is_empty() {
         return false;
     }
-    announce_inbox_arrivals(core, inbox, uncovered, Lane::Steering, Duration::ZERO, true);
+    announce_inbox_arrivals(
+        core,
+        inbox,
+        uncovered,
+        Lane::Steering,
+        Duration::ZERO,
+        allow_inline,
+    );
     true
 }
 

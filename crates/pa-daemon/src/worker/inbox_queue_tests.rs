@@ -1221,6 +1221,26 @@ async fn pull_mode_keeps_a_single_quiet_arrival_summary_only() {
     );
 }
 
+/// `mode: "pull"` also holds for the mail a session opens over: the open's
+/// notice stays summary-only before any new arrival was routed.
+#[tokio::test]
+async fn pull_mode_keeps_the_open_notice_summary_only() {
+    let fx = fixture();
+    write_inbox_settings(&fx.worker.config.agent_dir, &json!({ "mode": "pull" }));
+    fx.inbox.push(
+        notice(INBOX_CLASS_AGENT_MESSAGE, "waiting body marker"),
+        pa_core::autonomous::now_millis(),
+    );
+    fx.router().announce_waiting();
+    let rows = rows(&fx.worker);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        !rows[0].text.contains("waiting body marker") && rows[0].text.contains("rlm.inbox.read()"),
+        "{}",
+        rows[0].text
+    );
+}
+
 /// A batch that took one summary-only arrival stays summary-only at
 /// delivery, even when the delivery-time routing allows inlining again
 /// (the burst window aged out during a long `successHoldMs` hold): its
