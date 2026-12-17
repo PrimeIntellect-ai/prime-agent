@@ -723,6 +723,9 @@ def _collect_plan(sections: list[_Update | _Add | _Delete]) -> None:
             info = target.stat()
         except OSError:
             return
+        if not info.st_ino:
+            # A zero st_ino means the filesystem reports no file identity.
+            return
         identity = (info.st_dev, info.st_ino)
         if identity in existing:
             raise twice(path, role, existing[identity][1])
