@@ -1234,6 +1234,23 @@ pub(crate) async fn stop_session_work(
         rest: Map::default(),
     })
     .await?;
+    // The scoped awaited-bash abort runs AFTER the idle wait: while the
+    // turn was still running, a cell could degrade another `await bash()`
+    // after the abort enumerated the marked handles, so the later abort
+    // and idle wait would miss (and never kill) the straggler. Idle, no
+    // cell can mark new handles, so the enumeration sees every one. A
+    // peer without the capability keeps the old stop (its barrier never
+    // waits for awaited bash handles).
+    if link.supports_server_capability("awaited_bash_abort") {
+        let _ = link
+            .request_ok(DaemonCommand::Abort {
+                id: None,
+                active_session_id: daemon_session_id.to_string(),
+                scope: Some("awaited_bash".to_string()),
+                rest: Map::default(),
+            })
+            .await;
+    }
     // A parked auto-backgrounded cell outlives the queue clear, and the
     // prompt settlement's headless barrier holds for it: the scoped abort
     // stops the cell so the cancelled prompt's turn settles with the stop
