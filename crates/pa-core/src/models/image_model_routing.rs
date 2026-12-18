@@ -93,8 +93,6 @@ pub fn resolve_image_model_override(
     }))
 }
 
-/// The session tier a routed image model serves with: fast mode falls back
-/// to the default tier on a model without it.
 #[must_use]
 pub fn image_route_service_tier(
     image_model: &Model,
