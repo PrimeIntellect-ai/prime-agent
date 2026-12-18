@@ -322,7 +322,7 @@ pub fn render_queue(
 #[must_use]
 pub fn browse_header_text(selected: &QueueSelectionItem, key_display: &QueueBrowseKeys) -> String {
     format!(
-        "{} {} \u{00b7} {}/{} browse \u{00b7} {}/{} reorder \u{00b7} enter steers \u{00b7} {} queues \u{00b7} empty deletes",
+        "{} {} \u{00b7} {}/{} browse \u{00b7} {}/{} reorder \u{00b7} enter steers \u{00b7} {} queues \u{00b7} {} stashes \u{00b7} empty deletes",
         selected.lane.display_name(),
         selected.position + 1,
         key_display.navigate_older,
@@ -330,6 +330,7 @@ pub fn browse_header_text(selected: &QueueSelectionItem, key_display: &QueueBrow
         key_display.move_earlier,
         key_display.move_later,
         key_display.follow_up,
+        key_display.stash,
     )
 }
 
@@ -341,6 +342,7 @@ pub struct QueueBrowseKeys {
     pub move_earlier: String,
     pub move_later: String,
     pub follow_up: String,
+    pub stash: String,
 }
 
 /// One styled preview row: the labeled message's first line with the TS prompt-highlight styling,

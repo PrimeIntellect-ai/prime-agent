@@ -4411,27 +4411,57 @@ async fn tui_ctrl_s_stash_is_remappable_via_keybindings_json() {
     drop(supervisor);
 }
 
-/// Ctrl+s during a queue browse (Bugbot 79739005): the browse parks the real
-/// draft and shows the parked text, so the stash must stash the user's draft,
-/// and the disarmed browse keeps the next Enter from deleting the parked message.
+/// The user-message texts of `session`, in transcript order.
+async fn user_message_texts(socket: &Path, session: &str) -> Vec<String> {
+    let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(socket)
+        .await
+        .expect("connect supervisor");
+    let data = client
+        .request_ok(DaemonCommand::GetMessages {
+            id: None,
+            active_session_id: session.to_string(),
+            page: None,
+            capabilities: None,
+            rest: serde_json::Map::default(),
+        })
+        .await
+        .expect("get_messages");
+    client.close();
+    data["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            content => content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+        })
+        .collect()
+}
+
+/// Ctrl+s on a browsed queued prompt: the daemon drops it from the queue, the edited text lands in
+/// the stash, and the browse ends on the parked draft. The removed prompt never runs; the stashed
+/// edit returns after the next admitted send and runs as typed.
 #[tokio::test]
-async fn tui_ctrl_s_during_queue_browse_stashes_the_draft_and_keeps_the_parked_message() {
+async fn tui_ctrl_s_during_queue_browse_stashes_the_edited_queued_prompt() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let agent_dir = dir.path().join("agent");
-    let session_dir = agent_dir.join("sessions");
+    let session_dir = dir.path().join("agent").join("sessions");
     std::fs::create_dir_all(&session_dir).expect("session dir");
-    // The first turn holds for 8s: the whole queue dance runs inside the
-    // busy window, deterministically.
+    // The first turn holds for 8s: the whole queue dance runs inside the busy window.
     let supervisor = spawn_supervisor(dir.path());
     let script = serde_json::json!({
         "engine": "faux",
         "responses": [
             { "text": "the slow turn reply", "delayMs": 8000 },
-            { "text": "steered delivery" },
-            { "text": "followed up delivery" },
-            { "text": "browse draft reply", "delayMs": 10 },
+            { "text": "draft reply", "delayMs": 10 },
+            { "text": "edited stash reply", "delayMs": 10 },
         ],
     });
     let script_path = dir.path().join("script.json");
@@ -4443,40 +4473,9 @@ async fn tui_ctrl_s_during_queue_browse_stashes_the_draft_and_keeps_the_parked_m
         &session_dir,
     )
     .await;
-
     let options = pa_tui::interactive::InteractiveOptions {
-        provider_auth: None,
-        traces: None,
-        update_commands: None,
-        socket_path: supervisor.socket.clone(),
-        cwd: dir.path().to_path_buf(),
-        session_dir: Some(session_dir.clone()),
-        script_path: Some(script_path.clone()),
-        model_selection: pa_tui::interactive::ModelSelection::default(),
-        model_catalog: Vec::new(),
-        model_configured_providers: std::collections::HashSet::default(),
-        model_recent_models: Vec::new(),
-        default_thinking_level: None,
-        no_session: false,
         session: pa_tui::interactive::SessionSelection::Attach(session.clone()),
-        show_images: true,
-        fullscreen_mouse: true,
-        initial_message: None,
-        theme: "prime".to_string(),
-        code_block_indent: "  ".to_string(),
-        tree_filter_mode: String::new(),
-        branch_summary_skip_prompt: false,
-        version: "0.0.0".to_string(),
-        onboarding: None,
-        telemetry_disabled: None,
-        client_auth: None,
-        client_settings: None,
-        telemetry: None,
-        keybindings: pa_tui::keybindings::KeybindingsManager::new(),
-        prompt_stash: std::sync::Arc::default(),
-        session_rlm_depth: None,
-        session_has_children: false,
-        restore_dock_focus: false,
+        ..base_options(&supervisor, dir.path(), &session_dir)
     };
     let key = |code: KeyCode, modifiers: KeyModifiers| {
         pa_tui::interactive::HeadlessStep::Key(KeyEvent::new(code, modifiers))
@@ -4485,41 +4484,33 @@ async fn tui_ctrl_s_during_queue_browse_stashes_the_draft_and_keeps_the_parked_m
         steps: vec![
             pa_tui::interactive::HeadlessStep::Submit("start the slow turn".to_string()),
             pa_tui::interactive::HeadlessStep::WaitMs(750),
-            // Enter parks on the steering lane, alt+Enter on the follow-up lane.
-            pa_tui::interactive::HeadlessStep::Submit("steering prompt".to_string()),
             pa_tui::interactive::HeadlessStep::Type("follow-up prompt".to_string()),
             key(KeyCode::Enter, KeyModifiers::ALT),
             pa_tui::interactive::HeadlessStep::WaitRender {
                 needle: "Follow-up: follow-up prompt".to_string(),
                 timeout_ms: 5_000,
             },
-            // A real draft, then the browse that parks it and loads the newest parked text.
             pa_tui::interactive::HeadlessStep::Type("f24 browse draft".to_string()),
-            pa_tui::interactive::HeadlessStep::WaitRender {
-                needle: "f24 browse draft".to_string(),
-                timeout_ms: 5_000,
-            },
             key(KeyCode::Up, KeyModifiers::ALT),
             pa_tui::interactive::HeadlessStep::WaitRender {
                 needle: "enter steers".to_string(),
                 timeout_ms: 5_000,
             },
+            pa_tui::interactive::HeadlessStep::Type(" edited".to_string()),
             key(KeyCode::Char('s'), KeyModifiers::CONTROL),
             pa_tui::interactive::HeadlessStep::WaitRender {
-                needle: "Stashed prompt".to_string(),
+                needle: "Stashed queued prompt".to_string(),
                 timeout_ms: 5_000,
             },
-            // The empty-editor Enter with the browse disarmed submits nothing
-            // (the armed-browse bug would apply an empty edit and DELETE it).
-            key(KeyCode::Enter, KeyModifiers::NONE),
-            // The run drains: both parked prompts deliver (the follow-up's delivery is the proof).
+            // The slow turn settles; a surviving queued prompt would run here.
             pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 60_000 },
-            // The stash held the pre-browse draft: the key restores it, Enter submits it.
-            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            // Submitting the restored draft is the admitted send that returns the stashed edit.
+            key(KeyCode::Enter, KeyModifiers::NONE),
             pa_tui::interactive::HeadlessStep::WaitRender {
                 needle: "Restored stashed prompt".to_string(),
                 timeout_ms: 5_000,
             },
+            pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
             key(KeyCode::Enter, KeyModifiers::NONE),
             pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
         ],
@@ -4530,60 +4521,112 @@ async fn tui_ctrl_s_during_queue_browse_stashes_the_draft_and_keeps_the_parked_m
         .await
         .expect("interactive run");
     let frames = &outcome.frames;
-    let browse_index = frames
-        .iter()
-        .position(|frame| frame.contains("enter steers"))
-        .expect("the browse header rendered");
     let stash_index = frames
         .iter()
-        .position(|frame| frame.contains("Stashed prompt"))
+        .position(|frame| frame.contains("Stashed queued prompt"))
         .expect("the stash status rendered");
-    assert!(browse_index < stash_index);
-    // The browse ended with the stash: its header never renders again (the
-    // armed browse would route the next Enter into a queue edit).
-    for frame in &frames[stash_index..] {
-        assert!(
-            !frame.contains("enter steers"),
-            "the browse ended at the stash:\n{frame}"
-        );
-    }
-    // Both parked prompts delivered: nothing was deleted and nothing submitted early.
-    let rendered = frames.join("\n");
     assert!(
-        rendered.contains("steered delivery"),
-        "the steering prompt delivered:\n{rendered}"
+        frames[stash_index].contains("f24 browse draft")
+            && !frames[stash_index].contains("enter steers"),
+        "the browse ended on the parked draft:\n{}",
+        frames[stash_index]
     );
-    assert!(
-        rendered.contains("followed up delivery"),
-        "the parked follow-up survived the stash and the empty Enter:\n{rendered}"
-    );
-    let restore_index = frames
-        .iter()
-        .position(|frame| frame.contains("Restored stashed prompt"))
-        .expect("the restore status rendered");
-    assert!(restore_index > stash_index);
-    assert!(
-        frames[restore_index..]
-            .iter()
-            .any(|frame| frame.contains("f24 browse draft")),
-        "the restored draft is the pre-browse draft, not the parked text"
-    );
-    let (client, _events) = pa_tui::daemon_client::DaemonClient::connect(&supervisor.socket)
-        .await
-        .expect("connect supervisor");
-    let last = client
-        .request_ok(DaemonCommand::GetLastAssistantText {
-            id: None,
-            active_session_id: session.clone(),
-            rest: serde_json::Map::default(),
-        })
-        .await
-        .expect("get_last_assistant_text");
     assert_eq!(
-        last["text"], "browse draft reply",
-        "the restored draft submitted after the browse round-trip"
+        user_message_texts(&supervisor.socket, &session).await,
+        [
+            "start the slow turn",
+            "f24 browse draft",
+            "follow-up prompt edited"
+        ],
+        "the stashed queued prompt ran once, as edited, and only from the stash"
     );
-    client.close();
+    drop(supervisor);
+}
+
+/// Ctrl+s on a browsed queued prompt while the stash holds a draft: nothing leaves the queue, the
+/// edit stays in the editor under the browse, and the queued prompt still runs.
+#[tokio::test]
+async fn tui_ctrl_s_during_queue_browse_keeps_the_queued_prompt_when_the_stash_is_full() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let session_dir = dir.path().join("agent").join("sessions");
+    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let supervisor = spawn_supervisor(dir.path());
+    let script = serde_json::json!({
+        "engine": "faux",
+        "responses": [
+            { "text": "the slow turn reply", "delayMs": 8000 },
+            { "text": "followed up delivery", "delayMs": 10 },
+        ],
+    });
+    let script_path = dir.path().join("script.json");
+    let session = create_session_via_daemon(
+        &supervisor.socket,
+        &script_path,
+        &script,
+        dir.path(),
+        &session_dir,
+    )
+    .await;
+    let options = pa_tui::interactive::InteractiveOptions {
+        session: pa_tui::interactive::SessionSelection::Attach(session.clone()),
+        ..base_options(&supervisor, dir.path(), &session_dir)
+    };
+    let key = |code: KeyCode, modifiers: KeyModifiers| {
+        pa_tui::interactive::HeadlessStep::Key(KeyEvent::new(code, modifiers))
+    };
+    let plan = pa_tui::interactive::HeadlessPlan {
+        steps: vec![
+            pa_tui::interactive::HeadlessStep::Submit("start the slow turn".to_string()),
+            pa_tui::interactive::HeadlessStep::WaitMs(750),
+            pa_tui::interactive::HeadlessStep::Type("follow-up prompt".to_string()),
+            key(KeyCode::Enter, KeyModifiers::ALT),
+            pa_tui::interactive::HeadlessStep::WaitRender {
+                needle: "Follow-up: follow-up prompt".to_string(),
+                timeout_ms: 5_000,
+            },
+            pa_tui::interactive::HeadlessStep::Type("f24 held draft".to_string()),
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            pa_tui::interactive::HeadlessStep::WaitRender {
+                needle: "Stashed prompt".to_string(),
+                timeout_ms: 5_000,
+            },
+            key(KeyCode::Up, KeyModifiers::ALT),
+            pa_tui::interactive::HeadlessStep::WaitRender {
+                needle: "enter steers".to_string(),
+                timeout_ms: 5_000,
+            },
+            pa_tui::interactive::HeadlessStep::Type(" edited".to_string()),
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            pa_tui::interactive::HeadlessStep::WaitRender {
+                needle: "Prompt stash already has a draft".to_string(),
+                timeout_ms: 5_000,
+            },
+            // Leave the browse without applying the edit; the parked prompt runs as queued.
+            key(KeyCode::Esc, KeyModifiers::NONE),
+            pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 60_000 },
+        ],
+        width: 100,
+        height: 30,
+    };
+    let outcome = run_headless_bounded(options, plan)
+        .await
+        .expect("interactive run");
+    let refused = outcome
+        .frames
+        .iter()
+        .find(|frame| frame.contains("Prompt stash already has a draft"))
+        .expect("the full-stash status rendered");
+    assert!(
+        refused.contains("follow-up prompt edited") && refused.contains("enter steers"),
+        "the edit stays in the editor under the browse:\n{refused}"
+    );
+    assert_eq!(
+        user_message_texts(&supervisor.socket, &session).await,
+        ["start the slow turn", "follow-up prompt"],
+        "the queued prompt stayed queued and ran"
+    );
     drop(supervisor);
 }
 

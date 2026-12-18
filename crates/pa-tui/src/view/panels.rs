@@ -99,6 +99,7 @@ impl AgentView {
                     move_earlier: display("app.message.moveEarlier"),
                     move_later: display("app.message.moveLater"),
                     follow_up: display("app.message.followUp"),
+                    stash: display("app.prompt.stash"),
                 }
             };
             let dim = crate::chrome::editor_background(&self.theme)

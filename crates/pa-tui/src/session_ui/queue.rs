@@ -170,6 +170,51 @@ impl SessionUi {
         self.dirty = true;
         Ok(())
     }
+
+    /// Move the selected parked message, with the editor's edits, into the prompt stash: the
+    /// daemon deletes it from the queue first, and the browse ends on the parked draft. Nothing is
+    /// deleted when the edit is empty or the stash already holds a draft; a failed delete keeps the
+    /// edit in the editor.
+    pub(crate) async fn stash_queue_selection(&mut self, view: &mut AgentView) -> Result<()> {
+        let Some(selected) = self.queue_selection.selected().cloned() else {
+            return Ok(());
+        };
+        let Some(draft) = self.snapshot_prompt_stash(view, false) else {
+            self.note("No prompt to stash", view);
+            return Ok(());
+        };
+        if self.prompt_stash_holds_draft() {
+            self.note("Prompt stash already has a draft", view);
+            return Ok(());
+        }
+        let status = self
+            .queue_mutation(
+                selected.lane,
+                selected.index,
+                &selected.text,
+                serde_json::json!({ "type": "delete" }),
+            )
+            .await;
+        match status {
+            Ok(Some(status)) if status == "applied" => {
+                self.emit_queue_edit("delete");
+                self.prompt_stash
+                    .lock()
+                    .expect("prompt stash store poisoned")
+                    .for_session(&self.stash_session_id)
+                    .stash_draft_head(draft);
+                let parked_draft = self.queue_selection.reset();
+                view.editor.set_text(&parked_draft);
+                self.note("Stashed queued prompt", view);
+            }
+            Ok(Some(status)) => self.note(&queue_mutation_status_note(&status, true), view),
+            Ok(None) => {}
+            Err(error) => self.note(&format!("{error:#}"), view),
+        }
+        self.sync_queue_selection(view);
+        self.dirty = true;
+        Ok(())
+    }
 }
 
 /// The mutation status vocabulary (`applied`, `rejected`, `invalid`,
