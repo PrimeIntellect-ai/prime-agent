@@ -484,6 +484,7 @@ impl BotPlatform for FakePlatform {
                 .map(|(id, (_, created_at))| BotCheckpoint {
                     id: id.clone(),
                     durable: !state.pending_checkpoints.contains(id),
+                    failed: false,
                     has_memory: !state.misreport_memory && state.memory_checkpoints.contains(id),
                     created_at: created_at.clone(),
                 })
@@ -547,6 +548,7 @@ impl BotPlatform for FakePlatform {
             Ok(Some(BotCheckpoint {
                 id: checkpoint_id.to_string(),
                 durable: true,
+                failed: false,
                 has_memory: !state.misreport_memory
                     && state.memory_checkpoints.contains(checkpoint_id),
                 created_at: state

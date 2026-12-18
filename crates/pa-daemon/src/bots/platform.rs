@@ -39,12 +39,22 @@ pub struct BotCheckpoint {
     /// True once the checkpoint outlives its source sandbox and can be
     /// restored; a pending or failed one cannot.
     pub durable: bool,
+    /// True when the checkpoint ended in a terminal failure state (`FAILED`).
+    pub failed: bool,
     /// True when the checkpoint holds the sandbox's memory (a pause froze
     /// it): it restores only with `restore_memory`, never as a cold disk
     /// boot.
     pub has_memory: bool,
     /// RFC 3339; newest wins among the durable ones.
     pub created_at: String,
+}
+
+impl BotCheckpoint {
+    /// True when the checkpoint is still uploading (neither durable nor failed).
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        !self.durable && !self.failed
+    }
 }
 
 /// One VM create.
@@ -792,6 +802,7 @@ impl BotPlatform for PrimePlatform {
             Ok(Some(BotCheckpoint {
                 id: checkpoint.id,
                 durable: true,
+                failed: false,
                 has_memory: checkpoint.has_memory,
                 created_at: checkpoint.created_at,
             }))
@@ -1079,12 +1090,14 @@ impl BotPlatform for PrimePlatform {
 fn bot_checkpoints(checkpoints: Vec<pa_sandbox::SandboxCheckpoint>) -> Vec<BotCheckpoint> {
     checkpoints
         .into_iter()
-        .filter(|checkpoint| !checkpoint.is_failed())
+        .filter(|checkpoint| checkpoint.state != "DELETING")
         .map(|checkpoint| {
             let durable = checkpoint.is_durable();
+            let failed = checkpoint.is_failed();
             BotCheckpoint {
                 id: checkpoint.id,
                 durable,
+                failed,
                 has_memory: checkpoint.has_memory,
                 created_at: checkpoint.created_at,
             }
@@ -1169,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn list_checkpoints_drops_deleting_and_failed_checkpoints() {
+    fn list_checkpoints_drops_deleting_and_marks_failed_checkpoints() {
         let mk = |id: &str, state: &str| pa_sandbox::SandboxCheckpoint {
             id: id.into(),
             sandbox_id: "sb-1".into(),
@@ -1193,16 +1206,17 @@ mod tests {
             mk("cp-pending", "PENDING"),
             mk("cp-frozen", "FROZEN"),
         ]);
-        let ids: Vec<(&str, bool)> = mapped
+        let rows: Vec<(&str, bool, bool, bool)> = mapped
             .iter()
-            .map(|cp| (cp.id.as_str(), cp.durable))
+            .map(|cp| (cp.id.as_str(), cp.durable, cp.failed, cp.is_pending()))
             .collect();
         assert_eq!(
-            ids,
+            rows,
             vec![
-                ("cp-durable", true),
-                ("cp-pending", false),
-                ("cp-frozen", false),
+                ("cp-failed", false, true, false),
+                ("cp-durable", true, false, false),
+                ("cp-pending", false, false, true),
+                ("cp-frozen", false, false, true),
             ]
         );
     }

@@ -1943,6 +1943,7 @@ impl BotManager {
                 .and_then(|checkpoints| {
                     checkpoints
                         .iter()
+                        .filter(|checkpoint| !checkpoint.failed)
                         .filter_map(|checkpoint| {
                             crate::util::iso_to_unix_ms(&checkpoint.created_at)
                         })
@@ -2438,7 +2439,7 @@ impl BotManager {
             .await
             .ok()?;
         let mut newest: Option<&BotCheckpoint> = None;
-        for checkpoint in &listed {
+        for checkpoint in listed.iter().filter(|checkpoint| !checkpoint.failed) {
             if newest.is_none_or(|found| checkpoint_millis(checkpoint) > checkpoint_millis(found)) {
                 newest = Some(checkpoint);
             }
@@ -2576,7 +2577,7 @@ impl BotManager {
             .as_deref()
             .and_then(|head| listed.iter().find(|checkpoint| checkpoint.id == head))
             .is_some_and(|head| {
-                !head.durable && checkpoint_millis(head) > checkpoint_millis(newest)
+                head.is_pending() && checkpoint_millis(head) > checkpoint_millis(newest)
             });
         if head_pending_newer {
             if !record.older_checkpoint_ids.contains(&newest.id) {
@@ -3791,7 +3792,7 @@ impl BotManager {
                             .iter()
                             .find(|checkpoint| checkpoint.id == head)
                             .is_some_and(|checkpoint| {
-                                !checkpoint.durable
+                                checkpoint.is_pending()
                                     && checkpoint_millis(checkpoint) >= winner_millis
                             })
                 });
@@ -3805,8 +3806,9 @@ impl BotManager {
                                 .iter()
                                 .find(|checkpoint| checkpoint.id == id)
                                 .is_some_and(|checkpoint| {
-                                    checkpoint.durable
-                                        && checkpoint_millis(checkpoint) < winner_millis
+                                    checkpoint.failed
+                                        || (checkpoint.durable
+                                            && checkpoint_millis(checkpoint) < winner_millis)
                                 });
                         if superseded {
                             stale.push(id);
@@ -3837,8 +3839,9 @@ impl BotManager {
                             if let Some(listed_head) =
                                 listed.iter().find(|checkpoint| checkpoint.id == head)
                             {
-                                if !listed_head.durable
-                                    && checkpoint_millis(listed_head) < winner_millis
+                                if listed_head.failed
+                                    || (!listed_head.durable
+                                        && checkpoint_millis(listed_head) < winner_millis)
                                 {
                                     record.checkpoint_id = Some(winner_id.clone());
                                     changed = true;
@@ -3863,8 +3866,9 @@ impl BotManager {
                             .iter()
                             .find(|checkpoint| checkpoint.id == id)
                             .is_some_and(|checkpoint| {
-                                !checkpoint.durable
-                                    || checkpoint_millis(checkpoint) >= winner_millis
+                                !checkpoint.failed
+                                    && (!checkpoint.durable
+                                        || checkpoint_millis(checkpoint) >= winner_millis)
                             });
                         if keep {
                             kept_older.push(id);
@@ -3876,9 +3880,9 @@ impl BotManager {
                     record.older_checkpoint_ids = kept_older;
                 }
                 for checkpoint in &listed {
-                    if checkpoint.durable
+                    if (checkpoint.failed
+                        || (checkpoint.durable && checkpoint_millis(checkpoint) < winner_millis))
                         && checkpoint.id != winner_id
-                        && checkpoint_millis(checkpoint) < winner_millis
                         && record.checkpoint_id.as_deref() != Some(checkpoint.id.as_str())
                         && !record.older_checkpoint_ids.contains(&checkpoint.id)
                         && !stale.contains(&checkpoint.id)
