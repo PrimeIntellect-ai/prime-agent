@@ -1,5 +1,5 @@
 //! Headless e2e for the queue-browse stash key when the daemon refuses the delete: the parked
-//! message changed under the browse, so nothing is stashed and the edit stays in the editor.
+//! message was consumed under the browse, so nothing is stashed and the edit stays in the editor.
 #![cfg(unix)]
 
 mod support;
@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use support::{
     accept_within_idle_window, attach_response, respond, run_headless, serve_connection,
-    write_json, MockSupervisor, Request,
+    write_json, write_session_event, MockSupervisor, Request,
 };
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> HeadlessStep {
@@ -40,12 +40,15 @@ fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
                 needle: "Queue changed; edit kept in the editor".to_string(),
                 timeout_ms: 5_000,
             },
-            // Leaving the browse restores the empty parked draft; the key on an empty editor then
-            // reports an empty stash (a stashed edit would be restored instead).
-            key(KeyCode::Esc, KeyModifiers::NONE),
+            // The consumed message's queue update ends the browse; the kept edit then stashes
+            // through the plain key, which proves the refused stash left the stash empty.
+            HeadlessStep::WaitGone {
+                needle: "enter steers".to_string(),
+                timeout_ms: 5_000,
+            },
             key(KeyCode::Char('s'), KeyModifiers::CONTROL),
             HeadlessStep::WaitRender {
-                needle: "No prompt to stash".to_string(),
+                needle: "Stashed prompt".to_string(),
                 timeout_ms: 5_000,
             },
         ],
@@ -77,6 +80,17 @@ fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
                         }
                         "mutate_queued_message" => {
                             seen.lock().expect("mutations").push(command);
+                            write_session_event(
+                                writer,
+                                &json!({
+                                    "type": "session_action_update",
+                                    "actions": {
+                                        "queuedCount": 0,
+                                        "steering": [],
+                                        "followUps": [],
+                                    },
+                                }),
+                            );
                             respond(
                                 writer,
                                 id,
@@ -98,8 +112,8 @@ fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
         .find(|frame| frame.contains("Queue changed; edit kept in the editor"))
         .expect("the refusal status rendered");
     assert!(
-        refused.contains("parked prompt edited") && refused.contains("enter steers"),
-        "the edit stays in the editor under the browse:\n{refused}"
+        refused.contains("parked prompt edited"),
+        "the edit stays in the editor:\n{refused}"
     );
     let mutations = mutations.lock().expect("mutations");
     assert_eq!(mutations.len(), 1, "one delete was sent: {mutations:?}");
