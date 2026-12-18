@@ -114,6 +114,27 @@ fn strip_leading_ascii_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
+struct DispatchSlotGuard {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl DispatchSlotGuard {
+    fn new(permit: tokio::sync::OwnedSemaphorePermit, wake: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            permit: Some(permit),
+            wake,
+        }
+    }
+}
+
+impl Drop for DispatchSlotGuard {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.wake.notify_one();
+    }
+}
+
 struct WatchBarrierRelease(tokio::sync::watch::Sender<bool>);
 
 impl Drop for WatchBarrierRelease {
@@ -261,6 +282,26 @@ impl Supervisor {
         connection_id: String,
         effective_client_id: Arc<std::sync::Mutex<String>>,
     ) -> Result<()> {
+        self.serve_client_with_slots(
+            stream,
+            connection_id,
+            effective_client_id,
+            Arc::new(tokio::sync::Semaphore::new(
+                crate::backpressure::CLIENT_DISPATCH_CONCURRENCY,
+            )),
+            Arc::new(tokio::sync::Notify::new()),
+        )
+        .await
+    }
+
+    async fn serve_client_with_slots(
+        self: Arc<Self>,
+        stream: Box<dyn TransportStream>,
+        connection_id: String,
+        effective_client_id: Arc<std::sync::Mutex<String>>,
+        dispatch_slots: Arc<tokio::sync::Semaphore>,
+        slot_freed: Arc<tokio::sync::Notify>,
+    ) -> Result<()> {
         let (reader, mut writer) = stream.split();
         // The factory lane's advertisement gate reads the settings file
         // (metadata plus a locked read on a cache miss) — off the
@@ -328,18 +369,19 @@ impl Supervisor {
         // One dispatch slot per concurrent command. The read arm is armed only while a
         // slot is free — at the bound the loop stops reading the client's socket
         // (transport-level flow control, not unbounded task spawn).
-        let dispatch_slots = Arc::new(tokio::sync::Semaphore::new(
-            crate::backpressure::CLIENT_DISPATCH_CONCURRENCY,
-        ));
         let mut session_order: std::collections::HashMap<
             String,
             tokio::sync::oneshot::Receiver<()>,
         > = std::collections::HashMap::new();
         let mut global_barrier: Option<tokio::sync::watch::Receiver<bool>> = None;
         let served: Result<()> = 'serve: loop {
+            let slot_wake = slot_freed.notified();
+            tokio::pin!(slot_wake);
+            slot_wake.as_mut().enable();
+            let can_read = dispatch_slots.available_permits() > 0;
             tokio::select! {
                 biased;
-                read = read_client_line(&mut reader, &mut line), if dispatch_slots.available_permits() > 0 => {
+                read = read_client_line(&mut reader, &mut line), if can_read => {
                     let Ok(read) = read else { break 'serve Ok(()) };
                     // At end of stream, bytes a cancelled read took are still
                     // buffered: they are the client's last command, even
@@ -427,9 +469,12 @@ impl Supervisor {
                     if global_barrier.as_ref().is_some_and(|rx| *rx.borrow()) {
                         global_barrier = None;
                     }
-                    let dispatch_slot = Arc::clone(&dispatch_slots)
-                        .try_acquire_owned()
-                        .expect("the read arm's guard held a dispatch slot");
+                    let dispatch_slot = DispatchSlotGuard::new(
+                        Arc::clone(&dispatch_slots)
+                            .try_acquire_owned()
+                            .expect("the read arm's guard held a dispatch slot"),
+                        Arc::clone(&slot_freed),
+                    );
                     let parsed = match parse_supervisor_command_line(&trimmed) {
                         Ok(envelope) => envelope,
                         Err(error) => {
@@ -533,6 +578,7 @@ impl Supervisor {
                         drop(dispatch_slot);
                     });
                 }
+                () = &mut slot_wake, if !can_read => {}
                 targeted = targeted_rx.recv() => {
                     // A session event routed by the subscriber registry at
                     // publish time: the delivery decision already ran, the
@@ -3075,5 +3121,153 @@ mod tests {
             message.contains(&cause),
             "surfaces the underlying OS error cause ({cause:?}): {message}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn client_connection_wakes_from_zero_dispatch_slots_without_events() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let dispatch_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot_freed = Arc::new(tokio::sync::Notify::new());
+        let held = DispatchSlotGuard::new(
+            Arc::clone(&dispatch_slots)
+                .try_acquire_owned()
+                .expect("acquire the sole dispatch slot"),
+            Arc::clone(&slot_freed),
+        );
+        assert_eq!(dispatch_slots.available_permits(), 0);
+
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let dispatch_slots = Arc::clone(&dispatch_slots);
+            let slot_freed = Arc::clone(&slot_freed);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move {
+                supervisor
+                    .serve_client_with_slots(
+                        stream,
+                        "conn-wake".to_string(),
+                        Arc::new(std::sync::Mutex::new("conn-wake".to_string())),
+                        dispatch_slots,
+                        slot_freed,
+                    )
+                    .await
+            })
+        };
+
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut reader = BufReader::new(client_read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+
+        let cmd = format!(
+            "{}
+",
+            json!({
+                "type": "command",
+                "id": "wake-after-zero",
+                "protocol": current_protocol_info(),
+                "command": { "type": "list" },
+            })
+        );
+        client_write.write_all(cmd.as_bytes()).await.expect("write");
+        client_write.flush().await.expect("flush");
+
+        // While all slots are occupied, the read arm stays disabled and no response arrives.
+        let mut line = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), reader.read_line(&mut line))
+                .await
+                .is_err(),
+            "connection must not read while zero dispatch slots are free"
+        );
+
+        // Releasing the slot with zero events or queued responses must wake the loop.
+        drop(held);
+        let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("releasing a dispatch slot must wake the parked read loop")
+            .expect("read response");
+        assert!(read > 0);
+        let response: Value = serde_json::from_str(line.trim()).expect("valid json");
+        assert_eq!(response["id"], json!("wake-after-zero"));
+        assert_eq!(response["success"], json!(true));
+        connection.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn client_connection_resumes_reading_after_dispatch_concurrency_saturation_without_events(
+    ) {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let supervisor = Arc::new(
+            Supervisor::new(SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .expect("supervisor"),
+        );
+        let (server_side, client_side) = tokio::net::UnixStream::pair().expect("socket pair");
+        let connection = {
+            let supervisor = Arc::clone(&supervisor);
+            let stream: Box<dyn TransportStream> = Box::new(server_side);
+            tokio::spawn(async move { supervisor.handle_client(stream).await })
+        };
+
+        let (client_read, mut client_write) = client_side.into_split();
+        let mut reader = BufReader::new(client_read);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).await.expect("hello");
+
+        let total = crate::backpressure::CLIENT_DISPATCH_CONCURRENCY + 16;
+        let mut batch = String::new();
+        for index in 0..total {
+            let _ = writeln!(
+                batch,
+                "{}",
+                json!({
+                    "type": "command",
+                    "id": format!("sat-{index}"),
+                    "protocol": current_protocol_info(),
+                    "command": { "type": "list" },
+                })
+            );
+        }
+        let writer_task = tokio::spawn(async move {
+            client_write
+                .write_all(batch.as_bytes())
+                .await
+                .expect("write saturated batch");
+            client_write.flush().await.expect("flush");
+            client_write
+        });
+
+        let mut seen = std::collections::HashSet::with_capacity(total);
+        for _ in 0..total {
+            let mut line = String::new();
+            let read = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("connection must not stall after saturating CLIENT_DISPATCH_CONCURRENCY")
+                .expect("read response");
+            assert!(read > 0, "connection closed after {} responses", seen.len());
+            let response: Value = serde_json::from_str(line.trim()).expect("valid response json");
+            assert_eq!(response["success"], json!(true), "unexpected: {response}");
+            if let Some(id) = response.get("id").and_then(Value::as_str) {
+                seen.insert(id.to_string());
+            }
+        }
+        assert_eq!(seen.len(), total, "every pipelined command must answer");
+        let _client_write = writer_task.await.expect("writer task");
+        connection.abort();
     }
 }
