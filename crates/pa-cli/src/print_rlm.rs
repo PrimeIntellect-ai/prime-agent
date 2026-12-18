@@ -664,7 +664,7 @@ async fn dispose_child(child: &Arc<InlineChild>, remove_worktrees: bool) {
     }
     if !worktrees.is_empty() {
         let _ = tokio::task::spawn_blocking(move || {
-            for wt in worktrees {
+            for wt in worktrees.into_iter().rev() {
                 pa_core::session_engine::rlm_worktree::remove_child_worktree(
                     &wt.repo_root,
                     &wt.worktree_root,
