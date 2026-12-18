@@ -746,20 +746,7 @@ impl BotPlatform for PrimePlatform {
             self.client
                 .list_checkpoints(&[label.to_string()])
                 .await
-                .map(|checkpoints| {
-                    checkpoints
-                        .into_iter()
-                        .map(|checkpoint| {
-                            let durable = checkpoint.is_durable();
-                            BotCheckpoint {
-                                id: checkpoint.id,
-                                durable,
-                                has_memory: checkpoint.has_memory,
-                                created_at: checkpoint.created_at,
-                            }
-                        })
-                        .collect()
-                })
+                .map(bot_checkpoints)
                 .map_err(|error| map_error(&error))
         }
         .boxed()
@@ -1089,6 +1076,22 @@ impl BotPlatform for PrimePlatform {
     }
 }
 
+fn bot_checkpoints(checkpoints: Vec<pa_sandbox::SandboxCheckpoint>) -> Vec<BotCheckpoint> {
+    checkpoints
+        .into_iter()
+        .filter(|checkpoint| !checkpoint.is_failed())
+        .map(|checkpoint| {
+            let durable = checkpoint.is_durable();
+            BotCheckpoint {
+                id: checkpoint.id,
+                durable,
+                has_memory: checkpoint.has_memory,
+                created_at: checkpoint.created_at,
+            }
+        })
+        .collect()
+}
+
 /// A credential provisioning failure; a platform blip is retried.
 fn credential_error(error: &anyhow::Error) -> PlatformError {
     let message = format!("{error:#}");
@@ -1163,5 +1166,44 @@ mod tests {
             map_error(&error),
             PlatformError::CheckpointQuota(_)
         ));
+    }
+
+    #[test]
+    fn list_checkpoints_drops_deleting_and_failed_checkpoints() {
+        let mk = |id: &str, state: &str| pa_sandbox::SandboxCheckpoint {
+            id: id.into(),
+            sandbox_id: "sb-1".into(),
+            parent_id: None,
+            team_id: None,
+            state: state.into(),
+            depth: 1,
+            docker_image: "prime/primeintellect/prime-agent-bot:latest".into(),
+            disk_size_bytes: None,
+            stored_bytes: None,
+            occupied_bytes: 0,
+            error: None,
+            has_memory: state == "DURABLE",
+            created_at: "2026-12-18T15:00:00Z".into(),
+            updated_at: "2026-12-18T15:00:00Z".into(),
+        };
+        let mapped = super::bot_checkpoints(vec![
+            mk("cp-deleting", "DELETING"),
+            mk("cp-failed", "FAILED"),
+            mk("cp-durable", "DURABLE"),
+            mk("cp-pending", "PENDING"),
+            mk("cp-frozen", "FROZEN"),
+        ]);
+        let ids: Vec<(&str, bool)> = mapped
+            .iter()
+            .map(|cp| (cp.id.as_str(), cp.durable))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("cp-durable", true),
+                ("cp-pending", false),
+                ("cp-frozen", false),
+            ]
+        );
     }
 }
