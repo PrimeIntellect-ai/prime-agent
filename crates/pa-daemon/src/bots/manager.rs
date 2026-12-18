@@ -2439,12 +2439,20 @@ impl BotManager {
             .await
             .ok()?;
         let mut newest: Option<&BotCheckpoint> = None;
-        for checkpoint in listed.iter().filter(|checkpoint| !checkpoint.failed) {
+        for checkpoint in &listed {
             if newest.is_none_or(|found| checkpoint_millis(checkpoint) > checkpoint_millis(found)) {
                 newest = Some(checkpoint);
             }
         }
         let newest = newest?;
+        if newest.failed {
+            eprintln!(
+                "pa-daemon: bot {}: the newest checkpoint {} failed; the paused \
+                 sandbox keeps its state",
+                record.bot_id, newest.id
+            );
+            return None;
+        }
         // A newest checkpoint still uploading means the paused sandbox
         // holds the only copy of the state it froze: trading it would
         // abort the upload and roll the bot back, so an older durable
@@ -3806,9 +3814,8 @@ impl BotManager {
                                 .iter()
                                 .find(|checkpoint| checkpoint.id == id)
                                 .is_some_and(|checkpoint| {
-                                    checkpoint.failed
-                                        || (checkpoint.durable
-                                            && checkpoint_millis(checkpoint) < winner_millis)
+                                    (checkpoint.durable || checkpoint.failed)
+                                        && checkpoint_millis(checkpoint) < winner_millis
                                 });
                         if superseded {
                             stale.push(id);
@@ -3839,9 +3846,8 @@ impl BotManager {
                             if let Some(listed_head) =
                                 listed.iter().find(|checkpoint| checkpoint.id == head)
                             {
-                                if listed_head.failed
-                                    || (!listed_head.durable
-                                        && checkpoint_millis(listed_head) < winner_millis)
+                                if !listed_head.durable
+                                    && checkpoint_millis(listed_head) < winner_millis
                                 {
                                     record.checkpoint_id = Some(winner_id.clone());
                                     changed = true;
@@ -3866,9 +3872,8 @@ impl BotManager {
                             .iter()
                             .find(|checkpoint| checkpoint.id == id)
                             .is_some_and(|checkpoint| {
-                                !checkpoint.failed
-                                    && (!checkpoint.durable
-                                        || checkpoint_millis(checkpoint) >= winner_millis)
+                                checkpoint.is_pending()
+                                    || checkpoint_millis(checkpoint) >= winner_millis
                             });
                         if keep {
                             kept_older.push(id);
@@ -3880,9 +3885,9 @@ impl BotManager {
                     record.older_checkpoint_ids = kept_older;
                 }
                 for checkpoint in &listed {
-                    if (checkpoint.failed
-                        || (checkpoint.durable && checkpoint_millis(checkpoint) < winner_millis))
+                    if (checkpoint.durable || checkpoint.failed)
                         && checkpoint.id != winner_id
+                        && checkpoint_millis(checkpoint) < winner_millis
                         && record.checkpoint_id.as_deref() != Some(checkpoint.id.as_str())
                         && !record.older_checkpoint_ids.contains(&checkpoint.id)
                         && !stale.contains(&checkpoint.id)

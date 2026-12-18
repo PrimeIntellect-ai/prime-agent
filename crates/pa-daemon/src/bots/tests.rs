@@ -48,6 +48,7 @@ pub(crate) struct FakeState {
     pub pause_checkpoints_pending: bool,
     /// Checkpoints that exist but are not durable yet.
     pub pending_checkpoints: std::collections::HashSet<String>,
+    pub failed_checkpoints: std::collections::HashSet<String>,
     /// Checkpoints whose upload finishes the moment their metadata is
     /// queried: the listing still reports them pending, the metadata
     /// query durable — the race between the two calls.
@@ -483,8 +484,9 @@ impl BotPlatform for FakePlatform {
                 })
                 .map(|(id, (_, created_at))| BotCheckpoint {
                     id: id.clone(),
-                    durable: !state.pending_checkpoints.contains(id),
-                    failed: false,
+                    durable: !state.pending_checkpoints.contains(id)
+                        && !state.failed_checkpoints.contains(id),
+                    failed: state.failed_checkpoints.contains(id),
                     has_memory: !state.misreport_memory && state.memory_checkpoints.contains(id),
                     created_at: created_at.clone(),
                 })
@@ -541,7 +543,8 @@ impl BotPlatform for FakePlatform {
                 state.pending_checkpoints.remove(checkpoint_id);
             }
             let durable = state.checkpoints.contains_key(checkpoint_id)
-                && !state.pending_checkpoints.contains(checkpoint_id);
+                && !state.pending_checkpoints.contains(checkpoint_id)
+                && !state.failed_checkpoints.contains(checkpoint_id);
             if !durable {
                 return Ok(None);
             }
@@ -6906,5 +6909,33 @@ async fn wake_waits_out_in_place_restart_of_running_bot_without_abandoning_sandb
         woken.sandbox_id.as_deref(),
         Some(sandbox_id.as_str()),
         "in-place platform restart of a Running bot keeps the same sandbox_id instead of abandoning it"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_newest_checkpoint_keeps_the_paused_sandbox_instead_of_rolling_back() {
+    let (_dir, platform, mut manager) = setup();
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let durable_older = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let paused = manager.pause(&bot).await.unwrap();
+    let sandbox_id = paused.sandbox_id.unwrap();
+    let failed_newer = paused.checkpoint_id.unwrap();
+    assert_ne!(durable_older, failed_newer);
+
+    // Newest pause checkpoint failed while the paused sandbox still holds the latest state.
+    platform.state().failed_checkpoints.insert(failed_newer);
+    platform.state().resume_refused = true;
+
+    let err = manager.ensure_running(&bot).await.unwrap_err();
+    assert!(
+        err.to_string().contains("resume"),
+        "expected resume refusal error, got: {err:#}"
+    );
+    assert!(
+        platform.state().sandboxes.contains_key(&sandbox_id),
+        "paused sandbox must remain intact when newest checkpoint failed"
     );
 }
