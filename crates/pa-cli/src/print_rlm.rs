@@ -637,8 +637,9 @@ fn deliver_row(node: &Arc<InlineSessionNode>, row: Value) -> anyhow::Result<()> 
 /// abort any running turn, dispose the kernel with a final namespace
 /// snapshot, and join the driver task. No child kernel may outlive the
 /// print process.
-async fn dispose_child(child: &Arc<InlineChild>) {
+async fn dispose_child(child: &Arc<InlineChild>, remove_worktrees: bool) {
     let mut pending = vec![Arc::clone(child)];
+    let mut worktrees = Vec::new();
     while let Some(current) = pending.pop() {
         {
             let _delivery_guard = current.node.delivery_gate.lock().unwrap();
@@ -654,7 +655,23 @@ async fn dispose_child(child: &Arc<InlineChild>) {
         if let Some(driver) = current.driver.lock().await.take() {
             let _ = driver.await;
         }
+        if remove_worktrees {
+            if let Some(wt) = current.worktree.lock().await.take() {
+                worktrees.push(wt);
+            }
+        }
         pending.extend(std::mem::take(&mut *current.node.children.lock().await));
+    }
+    if !worktrees.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for wt in worktrees {
+                pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                    &wt.repo_root,
+                    &wt.worktree_root,
+                );
+            }
+        })
+        .await;
     }
 }
 
@@ -668,7 +685,7 @@ pub(crate) async fn dispose_inline_subagents(root: &Arc<InlineSessionNode>) {
     root.activity.notify_waiters();
     let children = std::mem::take(&mut *root.children.lock().await);
     for child in children {
-        dispose_child(&child).await;
+        dispose_child(&child, false).await;
     }
 }
 
@@ -870,9 +887,18 @@ impl RlmSubagentHost for InlineHost {
             if let Some(board_path) = &node.board_path {
                 child_manager.set_ephemeral_board_path(board_path.clone());
             }
-            child_manager
-                .append_session_info(&name)
-                .map_err(anyhow::Error::from)?;
+            if let Err(error) = child_manager.append_session_info(&name) {
+                if let Some(wt) = provisioned_worktree {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                            &wt.repo_root,
+                            &wt.worktree_root,
+                        );
+                    })
+                    .await;
+                }
+                return Err(anyhow::Error::from(error));
+            }
             let child_node = Arc::new(InlineSessionNode {
                 session_id: child_manager.get_session_id().to_string(),
                 session_file: child_manager
@@ -1036,16 +1062,7 @@ impl RlmSubagentHost for InlineHost {
             let was_running = !child.state.lock().await.settled;
             // Cancel the child and its subtree: runs abort, kernels get
             // their final snapshots, drivers join.
-            dispose_child(&child).await;
-            if let Some(wt) = child.worktree.lock().await.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    pa_core::session_engine::rlm_worktree::remove_child_worktree(
-                        &wt.repo_root,
-                        &wt.worktree_root,
-                    );
-                })
-                .await;
-            }
+            dispose_child(&child, true).await;
             let unsettled = child_is_unsettled(&child).await;
             let entry = {
                 let mut state = child.state.lock().await;

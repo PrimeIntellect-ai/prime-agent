@@ -41,7 +41,7 @@ fn init_repo(dir: &Path) -> PathBuf {
 }
 
 async fn mock_supervisor(
-    _keep_dir: tempfile::TempDir,
+    keep_dir: tempfile::TempDir,
     socket: PathBuf,
     seen_tx: mpsc::UnboundedSender<Value>,
     fail_create: Arc<AtomicBool>,
@@ -49,7 +49,7 @@ async fn mock_supervisor(
     let listener = bind_transport(&socket).await.unwrap();
     let seq = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
-        let _dir = _keep_dir;
+        let _dir = keep_dir;
         loop {
             let Ok(stream) = listener.accept().await else {
                 return;
@@ -224,18 +224,48 @@ async fn worktree_spawn_provisions_exposes_handle_and_cleans_up_on_delete_and_fa
         "delete_subagent must remove the child worktree"
     );
     assert!(wt_root2.is_dir(), "other child worktree stays intact");
-    sessions
-        .delete_subagent("wt-worker-2".to_string())
-        .await
-        .unwrap();
-    assert!(!wt_root2.exists());
+    let nested_dir = agent_dir.join("session-artifacts/child-file-2/sub-nested");
+    let nested_wt =
+        pa_core::session_engine::rlm_worktree::provision_child_worktree(&repo, &nested_dir)
+            .expect("provision nested descendant worktree");
+    assert!(nested_wt.worktree_root.is_dir());
+    {
+        let children = sessions.inner.children.lock().await.clone();
+        for rec in children {
+            let mut g = rec.lock().await;
+            if g.rlm_child_id == handle2.rlm_child_id {
+                g.run.apply(super::run_state::RunEvent::PromptAdmitted);
+                g.run.apply(super::run_state::RunEvent::IdleRead {
+                    final_turn_error: None,
+                });
+            }
+        }
+    }
+    assert_eq!(
+        sessions
+            .delete_inactive_subagent(&handle2.rlm_child_id)
+            .await
+            .unwrap(),
+        "deleted"
+    );
+    assert!(
+        !wt_root2.exists(),
+        "delete_inactive_subagent must remove child worktree"
+    );
+    assert!(
+        !nested_wt.worktree_root.exists(),
+        "delete_inactive_subagent must remove nested descendant worktrees"
+    );
 
     fail_create.store(true, Ordering::SeqCst);
     let err = sessions
         .spawn(spawn_req("wt-fail", None, true))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("simulated create failure"));
+    assert!(
+        format!("{err:#}").contains("simulated create failure"),
+        "expected simulated create failure in error chain, got: {err:#}"
+    );
     let failed_cmd = seen_rx.recv().await.unwrap();
     let failed_wt = PathBuf::from(failed_cmd["runtimeMetadata"]["worktree"].as_str().unwrap());
     assert!(

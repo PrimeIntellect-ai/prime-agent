@@ -35,12 +35,8 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
 fn ensure_private_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)
         .with_context(|| format!("create private worktree parent dir {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("set 0700 permissions on {}", path.display()))?;
-    }
+    crate::platform::perms::restrict_dir(path)
+        .with_context(|| format!("restrict permissions on {}", path.display()))?;
     Ok(())
 }
 
@@ -133,6 +129,51 @@ pub fn detect_child_worktree(child_session_dir: &Path) -> Option<ProvisionedWork
         child_cwd: worktree_root.clone(),
         worktree_root,
     })
+}
+
+/// Best-effort removal of any nested descendant subagent worktrees created under
+/// `<agent_dir>/session-artifacts/<session_id>/sub-*` when a parent subagent is
+/// explicitly deleted.
+pub fn remove_descendant_worktrees(agent_dir: &Path, root_session_id: Option<&str>) {
+    let Some(root_id) = root_session_id.filter(|id| !id.trim().is_empty()) else {
+        return;
+    };
+    let artifacts_root = agent_dir.join("session-artifacts");
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_id.to_string());
+    queue.push_back(root_id.to_string());
+
+    while let Some(session_id) = queue.pop_front() {
+        let children_dir = artifacts_root.join(&session_id);
+        let Ok(entries) = std::fs::read_dir(&children_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child_dir = entry.path();
+            if !child_dir.is_dir() {
+                continue;
+            }
+            if !entry.file_name().to_string_lossy().starts_with("sub-") {
+                continue;
+            }
+            if let Ok(files) = std::fs::read_dir(&child_dir) {
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                        if let Some(header) = crate::session::manager::read_session_header(&path) {
+                            if visited.insert(header.id.clone()) {
+                                queue.push_back(header.id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(wt) = detect_child_worktree(&child_dir) {
+                remove_child_worktree(&wt.repo_root, &wt.worktree_root);
+            }
+        }
+    }
 }
 
 /// Best-effort removal of a provisioned child git worktree and its git metadata.

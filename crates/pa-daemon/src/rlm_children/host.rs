@@ -772,21 +772,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }));
             }
             this.finish_retirement(&record).await;
-            let (entry, worktree_to_remove) = {
-                let mut record = record.lock().await;
-                let entry = SupervisorChildSessions::entry(&record);
-                let worktree = record.worktree.take();
-                (entry, worktree)
+            let entry = {
+                let record = record.lock().await;
+                SupervisorChildSessions::entry(&record)
             };
-            if let Some(wt) = worktree_to_remove {
-                let _ = tokio::task::spawn_blocking(move || {
-                    pa_core::session_engine::rlm_worktree::remove_child_worktree(
-                        &wt.repo_root,
-                        &wt.worktree_root,
-                    );
-                })
-                .await;
-            }
+            this.cleanup_deleted_child_worktrees(&record).await;
             Ok(RlmDeleteSubagentResult {
                 subagent: entry,
                 outcome: Some("deleted"),
