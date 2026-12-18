@@ -32,12 +32,13 @@ pub(crate) use queue::{
     announce_waiting_inbox, checkpoint_queue_recovery, clear_withdrawn_progress_note,
     consume_shown_inbox_items_locked, continues_session_work, deliver_inbox_arrival_row_locked,
     enqueue_priority, gather_delivery_batch, inbox_wake_delivers_agent_message,
-    parse_custom_message, parse_prompt_images, queue_lanes, queued_completion_delivery_rows,
-    refresh_inbox_wake_rows, remove_keyed, restore_queue_snapshot, restored_turn_policy,
-    row_wakes_a_cell, steering_cuts_run, store_and_announce, withdraw_bash_completion_notice,
-    QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR,
-    INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY,
-    QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
+    parse_custom_message, parse_prompt_images, priority_index, queue_lanes,
+    queued_completion_delivery_rows, refresh_inbox_wake_rows, remove_keyed, restore_queue_snapshot,
+    restored_turn_policy, row_wakes_a_cell, steering_cuts_run, store_and_announce,
+    withdraw_bash_completion_notice, QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy,
+    TurnSettle, TurnWaiter, ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY,
+    INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED,
+    QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 // The turn-stop rule's unit test reads the kernel-notice marker directly.
 #[cfg(test)]

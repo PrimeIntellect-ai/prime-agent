@@ -424,10 +424,7 @@ pub(crate) fn move_waiting_messages(from: &SessionInbox, to: &SessionInbox, from
         let origin = format!("{from_session}/{}", message.id);
         if !already_moved.contains(&origin) {
             let mut meta = message.meta;
-            if !meta.is_object() {
-                meta = serde_json::json!({});
-            }
-            meta["movedFrom"] = serde_json::json!(origin);
+            meta.insert("movedFrom".to_string(), serde_json::json!(origin));
             to.push(
                 InboxNotice {
                     class,
@@ -443,7 +440,7 @@ pub(crate) fn move_waiting_messages(from: &SessionInbox, to: &SessionInbox, from
     // A memory-only successor (its journal write failed) keeps the
     // outgoing records: a crash must not lose what it cannot persist.
     if to.persistence_error().is_none() {
-        from.withdraw_ids(&moved);
+        from.remove_where(|message| moved.contains(&message.id));
     }
 }
 

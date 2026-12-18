@@ -166,16 +166,10 @@ impl Worker {
                 wake_on_follow_up = core.follow_up.iter().any(|item| {
                     item.queue_key.as_deref() == Some(crate::worker::INBOX_ARRIVAL_QUEUE_KEY)
                 });
-                let ids = inbox
-                    .waiting_messages()
-                    .into_iter()
-                    .filter(|message| {
+                withdrawn_texts = inbox
+                    .remove_where(|message| {
                         message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
                     })
-                    .map(|message| message.id)
-                    .collect();
-                withdrawn_texts = inbox
-                    .withdraw_ids(&ids)
                     .into_iter()
                     .map(|message| message.text)
                     .collect();

@@ -122,14 +122,12 @@ impl QueueHooks {
                 &live,
                 crate::util::now_ms(),
             );
-            let Some(fields) =
-                pa_core::session_engine::inbox::heartbeat_notice_fields(&live.id, &row)
-            else {
+            let Some(fields) = pa_core::session_engine::inbox::heartbeat_notice_fields(&row) else {
                 return (None, false);
             };
             // One waiting fire per job: the newest replaces the older (the
             // arrival row's covers drop the withdrawn one).
-            inbox.withdraw_heartbeat(&live.id);
+            inbox.remove_where(|message| message.is_heartbeat_fire(&live.id));
             // TS cron fires resume the suspension before admission
             // (`resumeIfIdle: true`): a fire on a post-abort/post-compact
             // session is a resume site (the runner refuses suspended lanes).
@@ -255,7 +253,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
                     admission_id: None,
                     images: Vec::new(),
                     queue_key: queue_key.clone(),
-                    done: Some(done_tx),
+                    done: Some(crate::worker::TurnWaiter::Settled(done_tx)),
                     queue_visible: true,
                     policy: crate::worker::TurnPolicy::Injected,
                     forced_batch: false,
@@ -450,7 +448,11 @@ impl ScheduledJobs {
         // The fire waiting in the inbox goes too, and the wake rows that
         // announced it follow.
         if let Some(router) = self.hooks.inbox_router.get() {
-            router.withdraw(|_, inbox| !inbox.withdraw_heartbeat(&job.id).is_empty());
+            router.withdraw(|_, inbox| {
+                !inbox
+                    .remove_where(|message| message.is_heartbeat_fire(&job.id))
+                    .is_empty()
+            });
         }
         // Same settle as the other withdrawals: the verdict and snapshot must not keep the
         // withdrawn fire's busy=true (a revive would replay the deleted heartbeat's prompt).

@@ -2,8 +2,8 @@
 //! and the abort family.
 use super::{
     clear_withdrawn_progress_note, json, persist_custom_row, response_failure, response_success,
-    KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, TurnSettle, VecDeque,
-    Worker, PROMPT_ABORTED_BEFORE_DELIVERY, SIDE_QUESTION_SETTLE_TIMEOUT,
+    KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, VecDeque, Worker,
+    PROMPT_ABORTED_BEFORE_DELIVERY, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 
 use serde_json::Value;
@@ -351,9 +351,7 @@ impl Worker {
                             self.prompt_admissions.clear(id);
                         }
                         if let Some(done) = item.done {
-                            let _ = done.send(TurnSettle::Withdrawn(
-                                PROMPT_ABORTED_BEFORE_DELIVERY.to_string(),
-                            ));
+                            done.withdraw(PROMPT_ABORTED_BEFORE_DELIVERY);
                         }
                     }
                 }
@@ -960,7 +958,12 @@ impl Worker {
                 return response_failure(None, command, &error.to_string(), None);
             }
         }
-        let summary = self.summary_locked(&core, inputs);
+        let mut summary = self.summary_locked(&core, inputs);
+        let rename_sequence = self
+            .roster_delta_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        summary.roster_delta_sequence = Some(rename_sequence);
         // TS #2529 `applyStateSessionName`: a rename that changed an
         // existing name leaves the renamed session a displayed transcript
         // notice (" by parent" when the rename arrived from the parent

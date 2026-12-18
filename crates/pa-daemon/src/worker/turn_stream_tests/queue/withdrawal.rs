@@ -88,9 +88,12 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                     false,
                     pa_core::session_engine::inbox::InboxNotice {
                         class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
-                        sender: Some("fixture command".to_string()),
+                        sender: None,
                         text: "[bash-done pid:4321 exit:0]".to_string(),
-                        meta: json!({ "pid": 4321, "command": "fixture command", "exitCode": 0 }),
+                        meta: serde_json::from_value(
+                            json!({ "pid": 4321, "command": "fixture command", "exitCode": 0 }),
+                        )
+                        .unwrap(),
                     },
                     Lane::Steering,
                     Duration::ZERO,
@@ -98,7 +101,9 @@ async fn queue_withdrawals_clear_only_the_last_idle_notes() {
                 )
                 .unwrap();
                 assert_eq!(
-                    inbox.drain().len(),
+                    inbox
+                        .read(&pa_core::session_engine::inbox::InboxReadFilter::default())
+                        .len(),
                     1,
                     "{command}/{state}: the read drained the waiting message"
                 );

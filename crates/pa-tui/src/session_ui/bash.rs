@@ -475,7 +475,7 @@ impl SessionUi {
         let id = format!("user-bash-{}", self.user_bash_counter);
         let card =
             crate::bash_card::BashExecutionCard::new_running(&id, command, exclude_from_context);
-        if self.turn_active {
+        if self.run_busy() {
             view.pending_bash.push(card);
         } else {
             view.push_entry(ChatEntry::BashExecution(Box::new(card)));

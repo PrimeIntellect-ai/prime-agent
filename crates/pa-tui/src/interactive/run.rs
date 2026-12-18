@@ -187,6 +187,29 @@ async fn settled_sequence(
         .ok_or_else(|| anyhow::anyhow!("get_rlm_children carried no eventSequence"))
 }
 
+/// The steps after folding a batch of daemon frames.
+async fn after_client_events(session: &mut SessionUi, view: &mut AgentView, was_active: bool) {
+    // A settled turn or compaction refreshes the tray's context usage.
+    let compaction_settled = std::mem::take(&mut session.compaction_settled);
+    if compaction_settled || (was_active && !session.run_busy()) {
+        session.refresh_stats().await;
+        session.rebuild_tray(view);
+    }
+    // A `session_binding` supersede notice: the session lives under a new active id, so re-attach
+    // to it — the transcript rebuilds from the snapshot (silent, no banner). A failed re-attach
+    // changes nothing (the old one detaches only after a new attach succeeds); the next supersede
+    // notice or submit-path retry re-attaches once a worker can serve the session.
+    if let Some(current) = session.pending_rebind.take() {
+        match session
+            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
+            .await
+        {
+            Ok(()) => session.rebuild_view(view, &crate::session_ui::RebuildKind::Rebind),
+            Err(error) => session.note(&format!("session rebind failed: {error:#}"), view),
+        }
+    }
+}
+
 async fn run_interactive_surface(
     options: InteractiveOptions,
     ui: UiMode,
@@ -921,7 +944,7 @@ async fn run_interactive_surface(
                 // daemon drops it from the lanes before the turn starts); a submit whose round
                 // trip is still armed holds the barrier too (the async submit resolves off the
                 // render path).
-                if session.turn_active
+                if session.run_busy()
                     || !view.queued.is_empty()
                     || view.queued.starting.is_some()
                     || session.prompt_submits_in_flight() > 0
@@ -1347,7 +1370,7 @@ async fn run_interactive_surface(
                 render_deadline = Some(next);
             }
         }
-        let was_active = session.turn_active;
+        let was_active = session.run_busy();
         // The quiet tick's arming state, snapshotted before the select: the arm future reads these
         // locals instead of borrowing the surface.
         let autocomplete_pending = view.editor.has_pending_autocomplete();
@@ -1395,32 +1418,7 @@ async fn run_interactive_surface(
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    // A settled turn or compaction refreshes the tray's context usage.
-                    let compaction_settled = std::mem::take(&mut session.compaction_settled);
-                    if compaction_settled || (was_active && !session.turn_active) {
-                        session.refresh_stats().await;
-                        session.rebuild_tray(&mut view);
-                    }
-                    // A `session_binding` supersede notice: the session lives under a new active
-                    // id, so re-attach to it — the transcript rebuilds from the snapshot (silent,
-                    // no banner). A failed re-attach changes nothing (the old one detaches only
-                    // after a new attach succeeds); the next supersede notice or submit-path retry
-                    // re-attaches once a worker can serve the session.
-                    if let Some(current) = session.pending_rebind.take() {
-                        match session
-                            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
-                            .await
-                        {
-                            Ok(()) => session.rebuild_view(
-                                &mut view,
-                                &crate::session_ui::RebuildKind::Rebind,
-                            ),
-                            Err(error) => session.note(
-                                &format!("session rebind failed: {error:#}"),
-                                &mut view,
-                            ),
-                        }
-                    }
+                    after_client_events(&mut session, &mut view, was_active).await;
                 } else {
                     // The closed stream parks its arm; a recovery already in flight owns the run,
                     // otherwise the loss is a daemon hiccup.
@@ -1573,6 +1571,13 @@ async fn run_interactive_surface(
             }
             maybe_prompt = prompt_rx.recv() => {
                 if let Some(note) = maybe_prompt {
+                    // The daemon answers a prompt it started after that run's `agent_start`, and
+                    // the reader queued every frame before the answer: fold them first, so the
+                    // outcome lands on the run it started.
+                    while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
+                        session.apply_client_event(event, &mut view);
+                    }
+                    after_client_events(&mut session, &mut view, was_active).await;
                     // Protocol corruption stays fatal exactly like the inline submit's ladder.
                     session.apply_prompt_outcome(note, &mut view).await?;
                 }
@@ -1799,7 +1804,7 @@ async fn run_interactive_surface(
 
         // Spinner animation: the wall clock drives the phase, not the render rate — the frame gate
         // below caps renders, and only a phase change dirties the frame.
-        let animating = session.turn_active
+        let animating = session.run_busy()
             || view.retry.is_some()
             || view.compaction.is_some()
             || matches!(view.overlay, Some(crate::view::Overlay::ShareLoader(_)));
@@ -1947,7 +1952,7 @@ async fn run_interactive_surface(
     // must never hold the exit path open. The handoff still emits the event but does not wait for
     // the flush.
     let exit_reason = session.exit_reason();
-    let turn_active_at_exit = session.turn_active;
+    let turn_active_at_exit = session.run_busy();
     if let Some(telemetry) = session.telemetry.clone() {
         let exit_event = async move {
             let () = telemetry

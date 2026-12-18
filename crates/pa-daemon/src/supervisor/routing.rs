@@ -872,17 +872,27 @@ impl Supervisor {
             DaemonCommand::Rename { name, .. } | DaemonCommand::SetSessionName { name, .. } => {
                 match self.live_session_name_scope(&resident.worker_id, name.trim().to_string()) {
                     Ok(scope) => self
-                        .with_session_name_reservation(
-                            &scope,
-                            self.route_command_ready_ordered(
-                                &resident,
-                                worker_command,
-                                payload,
-                                timeout,
-                                admission,
-                                enqueue_done,
-                            ),
-                        )
+                        .with_session_name_reservation(&scope, async {
+                            let reply = self
+                                .route_command_ready_ordered(
+                                    &resident,
+                                    worker_command,
+                                    payload,
+                                    timeout,
+                                    admission,
+                                    enqueue_done,
+                                )
+                                .await?;
+                            let response = reply.typed()?;
+                            if response.success {
+                                self.apply_live_rename_summary(
+                                    &resident.worker_id,
+                                    &response,
+                                    name,
+                                );
+                            }
+                            Ok(WorkerReply::Typed(response))
+                        })
                         .await
                         .unwrap_or_else(|error| Err(anyhow!(error))),
                     Err(error) => Err(anyhow!(error)),
@@ -935,6 +945,7 @@ impl Supervisor {
                     | DaemonCommand::Kill { .. }
                     | DaemonCommand::Rename { .. }
                     | DaemonCommand::SetSessionName { .. }
+                    | DaemonCommand::RenameSavedSession { .. }
                     | DaemonCommand::CronAdd {
                         promote_owned_session: Some(true),
                         ..
@@ -1092,6 +1103,17 @@ impl Supervisor {
                             ));
                         }
                     }
+                }
+                if let DaemonCommand::RenameSavedSession {
+                    session_path, name, ..
+                } = command
+                {
+                    self.apply_rename_saved_session_roster_update(
+                        &resident.worker_id,
+                        session_path,
+                        name.trim(),
+                        &mut response,
+                    );
                 }
                 if let DaemonCommand::Rename { name, .. }
                 | DaemonCommand::SetSessionName { name, .. } = command

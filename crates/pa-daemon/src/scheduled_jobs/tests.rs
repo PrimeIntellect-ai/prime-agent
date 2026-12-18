@@ -382,7 +382,9 @@ async fn settles_classify_ran_failed_or_skipped() {
                     .or_else(|| core.follow_up.pop_front())
             };
             if let Some(item) = popped {
-                let done = item.done.expect("a fire settles through done");
+                let Some(crate::worker::TurnWaiter::Settled(done)) = item.done else {
+                    panic!("a fire settles through done");
+                };
                 let _ = done.send(settle.clone());
                 break;
             }
@@ -700,8 +702,8 @@ async fn a_routed_heartbeat_fire_lands_in_the_inbox() {
     let (count, _, classes) = inbox.count();
     assert_eq!(count, 1, "one waiting fire per job");
     assert_eq!(classes["heartbeat"], 1);
-    let messages = inbox.drain();
-    assert_eq!(messages[0].sender.as_deref(), Some(steer.id.as_str()));
+    let messages = inbox.read(&pa_core::session_engine::inbox::InboxReadFilter::default());
+    assert!(messages[0].is_heartbeat_fire(&steer.id));
     assert!(messages[0].text.contains("[heartbeat: every 10s run#0]"));
     assert!(messages[0].text.contains("steer the new mission"));
     assert_eq!(messages[0].meta["jobId"], steer.id);

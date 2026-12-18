@@ -51,9 +51,9 @@ fn steering_rows(worker: &Worker) -> Vec<String> {
 fn notice(class: &'static str, text: &str, exit_code: i64) -> InboxNotice {
     InboxNotice {
         class,
-        sender: Some("sender".to_string()),
+        sender: None,
         text: text.to_string(),
-        meta: json!({ "exitCode": exit_code }),
+        meta: serde_json::from_value(json!({ "exitCode": exit_code })).unwrap(),
     }
 }
 
@@ -205,13 +205,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
     }
     {
         let mut core = worker.core.lock().unwrap();
-        inbox.withdraw_ids(
-            &inbox
-                .waiting_messages()
-                .iter()
-                .map(|message| message.id.clone())
-                .collect::<std::collections::BTreeSet<_>>(),
-        );
+        inbox.remove_where(|_| true);
         refresh_inbox_wake_rows(&mut core, &inbox);
         assert!(
             !steering_cuts_run(&core, Some(&inbox)),
@@ -272,9 +266,7 @@ async fn a_background_wake_never_cuts_the_running_turn() {
             .expect("the row's own agent message")
             .id
             .clone();
-        let mut withdraw = std::collections::BTreeSet::new();
-        withdraw.insert(own);
-        inbox.withdraw_ids(&withdraw);
+        inbox.remove_where(|message| message.id == own);
         refresh_inbox_wake_rows(&mut core, &inbox);
         assert!(
             !steering_cuts_run(&core, Some(&inbox)),
@@ -434,7 +426,7 @@ async fn a_delivery_consumes_what_it_shows_and_leaves_counted_items_waiting() {
             .lines()
             .last()
             .unwrap()
-            .contains("\"kind\":\"withdrawn\""),
+            .contains("\"kind\":\"removed\""),
         "{journal}"
     );
 
@@ -519,7 +511,7 @@ async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arriva
             class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
             sender: Some("peer".to_string()),
             text: "urgent".to_string(),
-            meta: json!({}),
+            meta: serde_json::Map::new(),
         },
     );
     {

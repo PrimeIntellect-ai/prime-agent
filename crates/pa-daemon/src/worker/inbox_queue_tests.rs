@@ -78,16 +78,17 @@ fn notice(class: &'static str, text: &str) -> InboxNotice {
         class,
         sender: Some(format!("sender-{class}")),
         text: text.to_string(),
-        meta: json!({ "text": text }),
+        meta: serde_json::from_value(json!({ "text": text })).unwrap(),
     }
 }
 
 fn bash_done(pid: u32, command: &str) -> InboxNotice {
     InboxNotice {
         class: INBOX_CLASS_BASH_DONE,
-        sender: Some(command.to_string()),
+        sender: None,
         text: format!("[bash-done pid:{pid} exit:0]"),
-        meta: json!({ "pid": pid, "command": command, "exitCode": 0 }),
+        meta: serde_json::from_value(json!({ "pid": pid, "command": command, "exitCode": 0 }))
+            .unwrap(),
     }
 }
 
@@ -299,9 +300,8 @@ async fn reads_and_withdrawals_trim_the_wake_rows() {
     fx.router().remind();
     assert_eq!(rows(&fx.worker).len(), 2, "arrival and reminder rows");
 
-    let read = fx
-        .inbox
-        .withdraw_ids(&[waiting_ids(&fx.inbox)[1].clone()].into());
+    let second = waiting_ids(&fx.inbox)[1].clone();
+    let read = fx.inbox.remove_where(|message| message.id == second);
     assert_eq!(read.len(), 1);
     fx.router().refresh_after_read();
     let rows_after_read = rows(&fx.worker);
@@ -422,7 +422,7 @@ async fn a_minted_child_notice_routes_into_the_inbox() {
     let waiting = fx.inbox.waiting_messages();
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].class, "child-failed");
-    assert_eq!(waiting[0].sender.as_deref(), Some("lane"));
+    assert_eq!(waiting[0].key(), Some("lane"));
     let rows = rows(&fx.worker);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].lane, Lane::FollowUp);
@@ -619,9 +619,9 @@ async fn a_new_session_takes_the_waiting_heartbeat_fire_with_its_job() {
         .route(
             InboxNotice {
                 class: pa_types::inbox_notice::INBOX_CLASS_HEARTBEAT,
-                sender: Some("hb-1".to_string()),
+                sender: None,
                 text: "[heartbeat] check the run".to_string(),
-                meta: json!({ "jobId": "hb-1" }),
+                meta: serde_json::from_value(json!({ "jobId": "hb-1" })).unwrap(),
             },
             Lane::Steering,
         )
@@ -984,9 +984,9 @@ async fn a_turn_running_at_a_replacement_accepts_no_row_after_the_mail_moves() {
 fn cell_done(cell_id: &str) -> InboxNotice {
     InboxNotice {
         class: pa_types::inbox_notice::INBOX_CLASS_CELL_DONE,
-        sender: Some(cell_id.to_string()),
+        sender: None,
         text: format!("[cell-done id:{cell_id} status:ok duration:1.0s]"),
-        meta: json!({ "cellId": cell_id, "status": "ok" }),
+        meta: serde_json::from_value(json!({ "cellId": cell_id, "status": "ok" })).unwrap(),
     }
 }
 
@@ -1277,7 +1277,7 @@ async fn a_pulled_batch_stays_summary_only_through_the_success_hold() {
         class: INBOX_CLASS_BASH_DONE,
         sender: None,
         text: text.to_string(),
-        meta: json!({ "command": command, "exitCode": 0 }),
+        meta: serde_json::from_value(json!({ "command": command, "exitCode": 0 })).unwrap(),
     };
     let hold = std::time::Duration::from_secs(30);
     let mut core = fx.worker.core.lock().unwrap();
@@ -1389,7 +1389,12 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
         inline, DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
         "the spill added no direct rows"
     );
-    assert_eq!(fx.inbox.drain().len(), 100);
+    assert_eq!(
+        fx.inbox
+            .read(&pa_core::session_engine::inbox::InboxReadFilter::default())
+            .len(),
+        100
+    );
 
     for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
         let reply = fx.worker.handle_worker_deliver_message(&json!({

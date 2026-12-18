@@ -772,6 +772,9 @@ async fn run_stream(
         if let Some(error) = stream_error {
             return Err(error);
         }
+        if let Some(error) = decoder.finish() {
+            return Err(ProviderError::Message(error.message().to_string()));
+        }
 
         if options
             .base
@@ -1433,6 +1436,94 @@ mod tests {
         assert_eq!(output.stop_reason, StopReason::Stop);
         assert_eq!(output.usage.input, 10);
         assert_eq!(output.usage.output, 5);
+    }
+
+    #[tokio::test]
+    async fn mutated_metadata_prelude_length_at_eof_errors_the_stream() {
+        use crate::providers::bedrock::eventstream::test_support::frame;
+        let mut body = frame("messageStart", br#"{"role":"assistant"}"#);
+        body.extend(frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        let mut metadata = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":10,"outputTokens":5}}"#,
+        );
+        metadata[3] ^= 0x04;
+        body.extend(metadata);
+
+        let url = converse_stream_endpoint(body).await;
+        let model = Model {
+            base_url: url,
+            ..test_model("test-model")
+        };
+        let options = BedrockOptions {
+            bearer_token: Some("token".into()),
+            ..Default::default()
+        };
+        let (writer, _reader) = create_assistant_message_event_stream();
+        let mut output = crate::event_stream::initial_assistant_message(
+            API_BEDROCK_CONVERSE_STREAM,
+            "bedrock",
+            &model.id,
+        );
+        let error = run_stream(
+            &model,
+            &Context::default(),
+            Some(&options),
+            &mut output,
+            &writer,
+            Some(crate::providers::bedrock::h2::BedrockTransport::H2Cleartext),
+        )
+        .await
+        .expect_err("mutated prelude length must fail the stream, not report clean stop");
+        assert!(
+            error
+                .to_string()
+                .to_lowercase()
+                .contains("prelude checksum"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_trailing_metadata_frame_at_eof_errors_the_stream() {
+        use crate::providers::bedrock::eventstream::test_support::frame;
+        let mut body = frame("messageStart", br#"{"role":"assistant"}"#);
+        body.extend(frame("messageStop", br#"{"stopReason":"end_turn"}"#));
+        let metadata = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":10,"outputTokens":5}}"#,
+        );
+        body.extend(&metadata[..metadata.len() - 4]);
+
+        let url = converse_stream_endpoint(body).await;
+        let model = Model {
+            base_url: url,
+            ..test_model("test-model")
+        };
+        let options = BedrockOptions {
+            bearer_token: Some("token".into()),
+            ..Default::default()
+        };
+        let (writer, _reader) = create_assistant_message_event_stream();
+        let mut output = crate::event_stream::initial_assistant_message(
+            API_BEDROCK_CONVERSE_STREAM,
+            "bedrock",
+            &model.id,
+        );
+        let error = run_stream(
+            &model,
+            &Context::default(),
+            Some(&options),
+            &mut output,
+            &writer,
+            Some(crate::providers::bedrock::h2::BedrockTransport::H2Cleartext),
+        )
+        .await
+        .expect_err("truncated trailing frame at EOF must fail the stream");
+        assert!(
+            error.to_string().to_lowercase().contains("truncated"),
+            "unexpected error: {error}"
+        );
     }
 
     fn test_model(id: &str) -> Model {

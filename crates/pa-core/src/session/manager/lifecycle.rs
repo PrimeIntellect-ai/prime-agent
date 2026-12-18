@@ -229,11 +229,19 @@ impl SessionManager {
         let mut forked = Self::persisted(target_cwd, session_dir);
         // A fresh unique id + header: the fork's git context comes from the
         // TARGET cwd, and the source rides along as `parentSession`.
+        let fork_origin_log = super::header::header_fork_origin_log(&source_header)
+            .map_or_else(|| source_path.display().to_string(), str::to_string);
         forked.new_session(&NewSessionOptions {
             id: None,
             parent_session: Some(source_path.display().to_string()),
             rlm_depth: Some(rlm_depth),
         });
+        if let Some(FileEntry::Header { header }) = forked.file_entries.first_mut() {
+            header.rest.insert(
+                super::header::FORK_ORIGIN_LOG_HEADER_KEY.to_string(),
+                serde_json::Value::String(fork_origin_log),
+            );
+        }
         let branch = forked_branch_entries(entries);
         // The copied rows' assistant entries keep the append path durable
         // from the first new entry: one predicate for the durable-append rule.
@@ -467,7 +475,18 @@ impl SessionManager {
                         .unwrap_or(0),
                 ),
                 git,
-                rest: pa_types::JsonMap::new(),
+                rest: previous_header
+                    .as_ref()
+                    .and_then(super::header::header_fork_origin_log)
+                    .map(|origin| {
+                        let mut map = pa_types::JsonMap::new();
+                        map.insert(
+                            super::header::FORK_ORIGIN_LOG_HEADER_KEY.to_string(),
+                            serde_json::Value::String(origin.to_string()),
+                        );
+                        map
+                    })
+                    .unwrap_or_default(),
             },
         };
         let rest = std::mem::take(&mut self.file_entries);
