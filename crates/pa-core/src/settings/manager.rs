@@ -650,7 +650,7 @@ impl SettingsManager {
     /// Service tier a fresh session records as its preference.
     /// An unrecognized setting value falls back to the same `default`.
     #[must_use]
-    pub fn get_default_service_tier(&self) -> pa_types::ai::ServiceTier {
+    pub fn get_configured_default_service_tier(&self) -> Option<pa_types::ai::ServiceTier> {
         use pa_types::ai::ServiceTier;
         self.merged
             .default_service_tier
@@ -663,7 +663,12 @@ impl SettingsManager {
                 "default" => Some(ServiceTier::Default),
                 _ => None,
             })
-            .unwrap_or(ServiceTier::Default)
+    }
+
+    #[must_use]
+    pub fn get_default_service_tier(&self) -> pa_types::ai::ServiceTier {
+        self.get_configured_default_service_tier()
+            .unwrap_or(pa_types::ai::ServiceTier::Default)
     }
 
     #[must_use]

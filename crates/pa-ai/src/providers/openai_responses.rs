@@ -104,8 +104,9 @@ fn resolve_request_service_tier(
     model: &Model,
     options: &OpenAIResponsesOptions,
 ) -> Option<ServiceTier> {
-    // GitHub Copilot rejects the service_tier FIELD itself (400) for every value.
-    if model.provider == "github-copilot" {
+    // Only native OpenAI Responses endpoints accept OpenAI's service_tier field;
+    // GitHub Copilot and custom openai-responses providers may reject the field (400).
+    if model.provider != "openai" {
         return None;
     }
     options.service_tier.or(options.base.service_tier)
@@ -709,5 +710,36 @@ mod tests {
             resolve_request_service_tier(&openai_model, &override_opts),
             Some(ServiceTier::Flex)
         );
+    }
+
+    #[test]
+    fn custom_openai_responses_provider_omits_service_tier_for_all_tiers() {
+        let custom_model: Model = serde_json::from_value(json!({
+            "id": "custom-1", "name": "Custom", "provider": "custom-responses-gateway",
+            "api": "openai-responses", "baseUrl": "https://example.invalid/v1",
+            "reasoning": false, "input": ["text"], "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        for tier in [
+            None,
+            Some(ServiceTier::Default),
+            Some(ServiceTier::Priority),
+            Some(ServiceTier::Flex),
+            Some(ServiceTier::Auto),
+        ] {
+            let mut options = OpenAIResponsesOptions::default();
+            options.base.service_tier = tier;
+            let body = build_params(&custom_model, &context, &options);
+            assert!(
+                body.get("service_tier").is_none(),
+                "custom openai-responses provider must omit service_tier for {tier:?}: {body}"
+            );
+        }
     }
 }
