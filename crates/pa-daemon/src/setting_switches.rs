@@ -45,8 +45,6 @@ pub(crate) fn service_tier_wire_name(tier: ServiceTier) -> &'static str {
     }
 }
 
-/// A tier the current model does not support degrades to `default`; an
-/// unset preference passes through, and `None` on the wire reads as `auto`.
 pub(crate) fn effective_service_tier(
     tier: Option<ServiceTier>,
     engine: &dyn crate::engine::SessionEngine,

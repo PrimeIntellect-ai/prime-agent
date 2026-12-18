@@ -14,8 +14,6 @@ use pa_types::ai::{Model, ModelInput, ModelThinkingLevel};
 pub struct ResolvedImageModel {
     pub model: Model,
     pub thinking_level: ModelThinkingLevel,
-    /// Session service tier clamped for the routed model (a tier the model
-    /// does not support serves `default`).
     pub service_tier: Option<ServiceTier>,
 }
 
@@ -93,8 +91,6 @@ pub fn resolve_image_model_override(
     }))
 }
 
-/// The session tier a routed image model serves with: a tier the model does
-/// not support falls back to the default tier.
 #[must_use]
 pub fn image_route_service_tier(
     image_model: &Model,

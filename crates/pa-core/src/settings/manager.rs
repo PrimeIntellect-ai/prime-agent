@@ -660,8 +660,6 @@ impl SettingsManager {
         self.save_global(&["defaultServiceTier"])
     }
 
-    /// Service tier a fresh session records as its preference.
-    /// An unrecognized setting value falls back to the same `default`.
     #[must_use]
     pub fn get_configured_default_service_tier(&self) -> Option<pa_types::ai::ServiceTier> {
         use pa_types::ai::ServiceTier;
