@@ -93,17 +93,13 @@ pub fn resolve_image_model_override(
     }))
 }
 
-/// The session tier a routed image model serves with: fast mode falls back
-/// to the default tier on a model without it.
 #[must_use]
 pub fn image_route_service_tier(
     image_model: &Model,
     service_tier: Option<ServiceTier>,
 ) -> Option<ServiceTier> {
     match service_tier {
-        Some(ServiceTier::Priority) if !supports_fast_mode(image_model) => {
-            Some(ServiceTier::Default)
-        }
+        Some(ServiceTier::Priority) if !supports_fast_mode(image_model) => None,
         other => other,
     }
 }
@@ -172,7 +168,7 @@ mod tests {
         assert_eq!(resolved.model.id, "claude-haiku-4-5");
         // Thinking level and tier clamp to what the routed model supports.
         assert_eq!(resolved.thinking_level, ModelThinkingLevel::High);
-        assert_eq!(resolved.service_tier, Some(ServiceTier::Default));
+        assert_eq!(resolved.service_tier, None);
     }
 
     #[test]
