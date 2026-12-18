@@ -273,18 +273,16 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let mut session_manager = config
         .session_manager
         .unwrap_or_else(|| SessionManager::in_memory(&cwd));
-    let conversation_log = {
-        let session = &session_manager;
-        session
-            .get_session_file()
-            .map(|path| path.display().to_string())
-            .or_else(|| {
-                config
-                    .conversation_log_path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-            })
-    };
+    let active_conversation_log = session_manager
+        .get_session_file()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| config.conversation_log_path.clone());
+    let prompt_conversation_log_path = active_conversation_log.as_deref().map(|active| {
+        crate::session::manager::resolve_fork_origin_log_path(active, session_manager.get_header())
+    });
+    let conversation_log = prompt_conversation_log_path
+        .as_ref()
+        .map(|path| path.display().to_string());
     let (settings, trace_consent) =
         crate::agent_traces::ContinuousTraceUpload::load_settings(&cwd, &config.agent_dir);
     // Resolve the kernel shell once, before any side effects: an invalid
@@ -764,6 +762,23 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     };
     // Skill problems report once, when a root session starts fresh: a
     // revived session or a child of the same cwd would repeat them.
+    if let (Some(active_log), Some(origin_log)) = (
+        active_conversation_log.as_deref(),
+        prompt_conversation_log_path.as_deref(),
+    ) {
+        if active_log != origin_log {
+            let has_notice = {
+                let session = wiring.session.lock().await;
+                super::fork_notice::has_notice_on_active_branch(&session, active_log)
+            };
+            if !has_notice {
+                boot_notice_rows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(super::fork_notice::notice_message(active_log, origin_log));
+            }
+        }
+    }
     if !skill_problems.is_empty()
         && existing_messages.is_empty()
         && config.rlm_depth.unwrap_or(0) == 0
