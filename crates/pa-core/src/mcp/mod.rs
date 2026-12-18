@@ -414,13 +414,6 @@ impl McpManager {
         Arc::clone(&self.auth_storage)
     }
 
-    /// The durable connection-record store the login flow persists into.
-    pub(crate) fn connection_store_handle(
-        &self,
-    ) -> Arc<std::sync::Mutex<connection_store::McpConnectionStore>> {
-        Arc::clone(&self.connection_store)
-    }
-
     /// Remove a connection record by server id (used by CLI logout to stay in sync
     /// with `auth.json`).
     ///

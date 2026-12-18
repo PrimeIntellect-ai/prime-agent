@@ -727,6 +727,7 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
                 ),
             ),
             on_late_sent_agent_message: None,
+            spin_detector: None,
         },
     );
     let tool_desc = tool.description.as_str();

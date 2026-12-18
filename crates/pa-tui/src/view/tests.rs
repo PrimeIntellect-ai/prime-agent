@@ -75,7 +75,6 @@ fn injected_terminal_links_are_not_clickable() {
             ..Default::default()
         })),
         ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
-            direction: crate::custom_message::AgentMessageDirection::Received,
             counterpart: "lane".to_string(),
             message: format!("{injected}\n{nested}"),
             expanded_only: false,
@@ -1141,7 +1140,6 @@ fn thinking_tool_assistant() -> ChatEntry {
 
 fn agent_message_row() -> ChatEntry {
     ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
-        direction: crate::custom_message::AgentMessageDirection::Received,
         counterpart: "lane".to_string(),
         message: "hi".to_string(),
         expanded_only: false,
@@ -1170,7 +1168,6 @@ fn bash_leading_space_tracks_visible_agent_message_across_detail_modes() {
         text: "[inbox] 1 new".to_string(),
     }));
     let expanded_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
-        direction: crate::custom_message::AgentMessageDirection::Received,
         counterpart: "worker".to_string(),
         message: "done".to_string(),
         expanded_only: true,
@@ -1300,7 +1297,6 @@ fn paused_bash_cursor_tracks_leading_blank_on_prepend_and_drop() {
 #[test]
 fn inbox_entries_hide_in_overview_and_render_with_geometry_parity_when_expanded() {
     let agent_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
-        direction: crate::custom_message::AgentMessageDirection::Received,
         counterpart: "worker-a".to_string(),
         message: "finished build\nall green".to_string(),
         expanded_only: true,

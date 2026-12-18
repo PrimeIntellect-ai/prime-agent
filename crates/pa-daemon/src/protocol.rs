@@ -358,6 +358,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "acp_mcp_servers",
                 "abort_and_send_queued",
                 "background_cell_abort",
+                "awaited_bash_abort",
                 "agent_roster",
                 "direct_peer_transport",
             ]

@@ -74,29 +74,16 @@ pub fn notice_content(result: &RestoreResult) -> String {
     lines.join("\n")
 }
 
-/// The next-turn notice row: display true, structured restore facts in `details`
-/// (preserving `details.restored` for existing consumers); the row rides the next
-/// admitted turn ahead of its prompt.
+/// The next-turn notice row: display true, `details.restored` for the TUI; the row
+/// rides the next admitted turn ahead of its prompt.
 #[must_use]
 pub fn notice_message(result: &RestoreResult) -> CustomMessage {
-    let failed_names: Vec<&str> = result
-        .failed
-        .iter()
-        .map(|skip| skip.name.as_str())
-        .collect();
     CustomMessage {
         custom_type: IPYTHON_STATE_RESTORED_CUSTOM_TYPE.to_string(),
         content: pa_types::ai::UserContent::Text(notice_content(result)),
         display: true,
         details: Some(serde_json::json!({
             "restored": !result.restored.is_empty(),
-            "kernelRestarted": true,
-            "restoredCount": result.restored.len(),
-            "failedCount": result.failed.len(),
-            "restoredNames": result.restored,
-            "failedNames": failed_names,
-            "cwdReset": true,
-            "envReset": true,
         })),
         timestamp: now_millis(),
         rest: serde_json::Map::default(),
@@ -131,13 +118,6 @@ mod tests {
             message.details,
             Some(serde_json::json!({
                 "restored": true,
-                "kernelRestarted": true,
-                "restoredCount": 2,
-                "failedCount": 0,
-                "restoredNames": ["data", "helper"],
-                "failedNames": [],
-                "cwdReset": true,
-                "envReset": true,
             }))
         );
         let pa_types::ai::UserContent::Text(content) = &message.content else {
@@ -156,13 +136,6 @@ mod tests {
             message.details,
             Some(serde_json::json!({
                 "restored": false,
-                "kernelRestarted": true,
-                "restoredCount": 0,
-                "failedCount": 0,
-                "restoredNames": [],
-                "failedNames": [],
-                "cwdReset": true,
-                "envReset": true,
             }))
         );
         let pa_types::ai::UserContent::Text(content) = &message.content else {
@@ -175,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_leads_with_counts_and_cwd_env_reset_before_names_and_sets_structured_details() {
+    fn notice_leads_with_counts_and_cwd_env_reset_before_names() {
         let message = notice_message(&restore(
             vec!["alpha", "beta"],
             vec![("sock", "cannot pickle")],
@@ -200,19 +173,6 @@ mod tests {
         assert!(
             content.contains("check existing state or files before repeating any external action"),
             "recovery hint must warn against repeating external actions:\n{content}"
-        );
-        assert_eq!(
-            message.details,
-            Some(serde_json::json!({
-                "restored": true,
-                "kernelRestarted": true,
-                "restoredCount": 2,
-                "failedCount": 1,
-                "restoredNames": ["alpha", "beta"],
-                "failedNames": ["sock"],
-                "cwdReset": true,
-                "envReset": true,
-            }))
         );
     }
 

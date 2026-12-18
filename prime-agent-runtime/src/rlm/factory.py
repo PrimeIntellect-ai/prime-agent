@@ -7167,18 +7167,11 @@ def _shed_factory_frame_to_cap(
         if floored_size <= cap:
             excess = size - cap
             # Removing k items from a non-singleton JSON array reduces the
-            # serialized length by exactly len(json.dumps(removed)) when the
-            # list is unaliased; verify against the floored measurement.
-            unaliased = size - len(json.dumps(orig_events[:-1])) == floored_size
+            # serialized length by exactly len(json.dumps(removed)).
             lo, hi = 1, len(orig_events) - 1
             while lo < hi:
                 mid = (lo + hi) // 2
-                if unaliased:
-                    fits = len(json.dumps(orig_events[:mid])) >= excess
-                else:
-                    events[:] = orig_events[mid:]
-                    fits = len(json.dumps(frame)) <= cap
-                if fits:
+                if len(json.dumps(orig_events[:mid])) >= excess:
                     hi = mid
                 else:
                     lo = mid + 1
@@ -7191,13 +7184,11 @@ def _shed_factory_frame_to_cap(
         return False
 
     tails: list[tuple[list[Any], list[Any]]] = []
-    seen_tail_ids: set[int] = set()
     for row in runs:
         if not isinstance(row, dict):
             continue
         tail = row.get("events")
-        if isinstance(tail, list) and len(tail) > 1 and id(tail) not in seen_tail_ids:
-            seen_tail_ids.add(id(tail))
+        if isinstance(tail, list) and len(tail) > 1:
             tails.append((tail, list(tail)))
 
     if tails:
@@ -7207,20 +7198,11 @@ def _shed_factory_frame_to_cap(
         if floored_size <= cap:
             excess = size - cap
             total_steps = sum(len(orig) - 1 for _, orig in tails)
-            all_chunks = [orig[:-1] for _, orig in tails]
-            expected_full_drop = len(json.dumps(all_chunks)) - 2 * len(all_chunks)
-            unaliased = size - expected_full_drop == floored_size
             lo, hi = 1, total_steps
             while lo < hi:
                 mid = (lo + hi) // 2
-                if unaliased:
-                    chunks = _dropped_tail_chunks(tails, mid)
-                    saved = len(json.dumps(chunks)) - 2 * len(chunks)
-                    fits = saved >= excess
-                else:
-                    _apply_tail_pops(tails, mid)
-                    fits = len(json.dumps(frame)) <= cap
-                if fits:
+                chunks = _dropped_tail_chunks(tails, mid)
+                if len(json.dumps(chunks)) - 2 * len(chunks) >= excess:
                     hi = mid
                 else:
                     lo = mid + 1

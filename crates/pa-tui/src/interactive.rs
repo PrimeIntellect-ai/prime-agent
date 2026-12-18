@@ -496,6 +496,9 @@ pub struct InteractiveOutcome {
     /// A startup attach failed on a session that is truly gone: the run hands off to the
     /// agents view and this notice seeds the view's status line.
     pub agents_view_notice: Option<String>,
+    /// The startup attach was refused because its session no longer runs (stopped or
+    /// deleted), unlike a transient timeout or other refusal.
+    pub attach_target_gone: bool,
     /// How many first-draw windows this run served from an adopted cross-view layout handoff
     /// (`view::handoff`): the re-entry's frames are byte-identical either way, so a zero here
     /// is the re-render and a nonzero is the reuse.

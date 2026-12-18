@@ -290,18 +290,18 @@ def _copy_tree(
     root: Path,
     limit: int,
     total: int,
-    seen_dirs: set[Path],
     staging_root: Path,
 ) -> int:
     """Copy an artifact directory, refusing symlinks that escape `root`.
 
     `total` threads through every recursive call so nested subdirectories share
-    one size cap. Real directories are visited before symlinks and tracked in
-    `seen_dirs`, preventing both symlink cycles and directory-alias expansion
-    bombs without ever dropping a real directory behind an earlier symlink.
-    `staging_root` is skipped when publishing a parent of the temp directory.
+    one size cap. Directory symlinks are never followed: every directory they
+    may point at is inside `root` and staged once at its real path, so skipping
+    them rules out cycles and alias expansion bombs. File symlinks inside
+    `root` are dereferenced. `staging_root` is skipped when publishing a parent
+    of the temp directory.
     """
-    for entry in sorted(source.iterdir(), key=lambda item: (item.is_symlink(), item.name)):
+    for entry in sorted(source.iterdir()):
         if _is_excluded(entry.name):
             continue
         resolved = entry.resolve()
@@ -312,17 +312,12 @@ def _copy_tree(
                 raise ArtifactError(
                     f"refusing to stage {entry}: the symlink escapes the artifact root {root}"
                 )
-            if _resolved_is_excluded(resolved, root):
+            if _resolved_is_excluded(resolved, root) or entry.is_dir():
                 continue
         target = destination / entry.name
         if entry.is_dir():
-            if resolved in seen_dirs:
-                continue
-            seen_dirs.add(resolved)
             target.mkdir()
-            total = _copy_tree(
-                entry, target, root, limit, total, seen_dirs, staging_root
-            )
+            total = _copy_tree(entry, target, root, limit, total, staging_root)
         elif entry.is_file():
             total = _charge(total, entry, limit)
             shutil.copy2(entry, target)
@@ -510,7 +505,7 @@ def _stage_artifact(source: Path, staging: Path, title: str, limit: int) -> None
         if _is_excluded(source.name) or _is_excluded(root.name):
             raise ArtifactError(f"refusing to publish excluded directory {source.name}")
         staging_root = staging.resolve()
-        _copy_tree(source, staging, root, limit, 0, {root}, staging_root)
+        _copy_tree(source, staging, root, limit, 0, staging_root)
         index = staging / "index.html"
         if not index.exists():
             index.write_text(_directory_viewer(staging, title), encoding="utf-8")
@@ -594,7 +589,7 @@ async def publish(
                 repo_id,
                 "--type",
                 "space",
-                "--sdk",
+                "--space-sdk",
                 "static",
                 "--private" if private else "--public",
                 "--exist-ok",
