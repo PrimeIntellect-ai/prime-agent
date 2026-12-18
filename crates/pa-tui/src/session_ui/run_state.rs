@@ -8,7 +8,11 @@ use super::{AgentView, SessionUi, WorkingState};
 pub(crate) enum RunState {
     Idle,
     /// A prompt was submitted on an idle session and its run has not started yet.
-    Submitted,
+    /// `since_generation` records the first submission generation of this idle-to-submitted
+    /// window so a delayed `Admitted` ack from an earlier window cannot corrupt this one.
+    Submitted {
+        since_generation: u64,
+    },
     /// The daemon accepted a submitted prompt without starting its run (a parked runner answers
     /// at once; a started run's `agent_start` arrives before its ack): a later submit's failure
     /// keeps the state.
@@ -19,10 +23,14 @@ pub(crate) enum RunState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunEvent {
-    Submitted,
-    /// The daemon accepted a submit; an ack that arrives after its run started or ended changes
-    /// nothing.
-    Admitted,
+    Submitted {
+        generation: u64,
+    },
+    /// The daemon accepted a submit; an ack from an older window or after its run started or ended
+    /// changes nothing.
+    Admitted {
+        generation: u64,
+    },
     /// A submit failed or its outcome is unknown; a run the daemon did start still arrives as
     /// `Started`. `others_in_flight` keeps the state while another submit can still start it.
     SubmitFailed {
@@ -43,40 +51,52 @@ impl RunState {
         use RunState::{Admitted, Idle, Running, Submitted};
         match (self, event) {
             (
-                Idle | Submitted | Admitted | Running,
+                Idle | Submitted { .. } | Admitted | Running,
                 RunEvent::Started | RunEvent::Attached { streaming: true },
             ) => Running,
             (
-                Idle | Submitted | Admitted | Running,
+                Idle | Submitted { .. } | Admitted | Running,
                 RunEvent::Ended | RunEvent::Attached { streaming: false },
             )
-            | (Submitted | Admitted, RunEvent::Interrupted)
+            | (Submitted { .. } | Admitted, RunEvent::Interrupted)
             | (
-                Submitted,
+                Submitted { .. },
                 RunEvent::SubmitFailed {
                     others_in_flight: false,
                 },
             ) => Idle,
-            (Idle, RunEvent::Submitted) => Submitted,
-            (Submitted, RunEvent::Admitted) => Admitted,
-            (Idle, RunEvent::Interrupted | RunEvent::SubmitFailed { .. } | RunEvent::Admitted)
+            (Idle, RunEvent::Submitted { generation }) => Submitted {
+                since_generation: generation,
+            },
+            (Submitted { since_generation }, RunEvent::Admitted { generation })
+                if generation >= since_generation =>
+            {
+                Admitted
+            }
+            (
+                Idle,
+                RunEvent::Interrupted | RunEvent::SubmitFailed { .. } | RunEvent::Admitted { .. },
+            )
             | (
-                Submitted,
-                RunEvent::Submitted
+                Submitted { .. },
+                RunEvent::Submitted { .. }
+                | RunEvent::Admitted { .. }
                 | RunEvent::SubmitFailed {
                     others_in_flight: true,
                 },
             )
             | (
                 Admitted,
-                RunEvent::Submitted | RunEvent::SubmitFailed { .. } | RunEvent::Admitted,
+                RunEvent::Submitted { .. }
+                | RunEvent::SubmitFailed { .. }
+                | RunEvent::Admitted { .. },
             )
             | (
                 Running,
-                RunEvent::Submitted
+                RunEvent::Submitted { .. }
                 | RunEvent::Interrupted
                 | RunEvent::SubmitFailed { .. }
-                | RunEvent::Admitted,
+                | RunEvent::Admitted { .. },
             ) => self,
         }
     }
@@ -86,7 +106,7 @@ impl SessionUi {
     pub(crate) fn run_busy(&self) -> bool {
         match self.run_state {
             RunState::Idle => false,
-            RunState::Submitted | RunState::Admitted | RunState::Running => true,
+            RunState::Submitted { .. } | RunState::Admitted | RunState::Running => true,
         }
     }
 
@@ -112,7 +132,7 @@ impl SessionUi {
                 Self::flush_pending_bash(view);
                 return;
             }
-            RunState::Submitted | RunState::Admitted | RunState::Running => {}
+            RunState::Submitted { .. } | RunState::Admitted | RunState::Running => {}
         }
         let since = match event {
             RunEvent::Started => Instant::now(),
@@ -120,11 +140,11 @@ impl SessionUi {
                 .loader_anchor_ms
                 .and_then(Self::loader_anchor_instant)
                 .unwrap_or_else(Instant::now),
-            RunEvent::Submitted => match was {
+            RunEvent::Submitted { .. } => match was {
                 RunState::Idle => Instant::now(),
-                RunState::Submitted | RunState::Admitted | RunState::Running => return,
+                RunState::Submitted { .. } | RunState::Admitted | RunState::Running => return,
             },
-            RunEvent::Admitted
+            RunEvent::Admitted { .. }
             | RunEvent::SubmitFailed { .. }
             | RunEvent::Interrupted
             | RunEvent::Ended => return,
@@ -149,6 +169,14 @@ mod tests {
         others_in_flight: false,
     };
 
+    fn submitted(generation: u64) -> RunEvent {
+        RunEvent::Submitted { generation }
+    }
+
+    fn admitted(generation: u64) -> RunEvent {
+        RunEvent::Admitted { generation }
+    }
+
     fn after(events: &[RunEvent]) -> RunState {
         events
             .iter()
@@ -162,8 +190,8 @@ mod tests {
         // it (the daemon will still start it, and `Started` follows).
         assert_eq!(
             after(&[
-                RunEvent::Submitted,
-                RunEvent::Admitted,
+                submitted(1),
+                admitted(1),
                 RunEvent::SubmitFailed {
                     others_in_flight: false,
                 },
@@ -172,20 +200,81 @@ mod tests {
             "admission outranks another submit's failure"
         );
     }
+
+    #[test]
+    fn stale_admission_from_prior_submission_does_not_wedge_newer_submit() {
+        assert_eq!(
+            after(&[
+                submitted(1),
+                RunEvent::Started,
+                RunEvent::Ended,
+                submitted(2),
+                admitted(1),
+                FAILED,
+            ]),
+            RunState::Idle,
+            "delayed ack from a finished run must not move a newer submit into Admitted"
+        );
+        assert_eq!(
+            after(&[
+                submitted(1),
+                RunEvent::Interrupted,
+                submitted(2),
+                admitted(1),
+                FAILED,
+            ]),
+            RunState::Idle,
+            "delayed ack from an interrupted submit must not wedge a newer failed submit"
+        );
+        assert_eq!(
+            after(&[
+                RunEvent::Started,
+                submitted(1),
+                RunEvent::Ended,
+                submitted(2),
+                admitted(1),
+                FAILED,
+            ]),
+            RunState::Idle,
+            "delayed ack from a prompt queued during a prior run must not wedge a newer failed submit"
+        );
+    }
+
+    #[test]
+    fn active_window_admission_survives_sibling_submit_failure() {
+        assert_eq!(
+            after(&[submitted(1), submitted(2), admitted(1), FAILED]),
+            RunState::Admitted,
+            "genuine admission for an active-window submit keeps Admitted when a sibling submit fails"
+        );
+        assert_eq!(
+            after(&[
+                submitted(1),
+                submitted(2),
+                RunEvent::SubmitFailed {
+                    others_in_flight: true,
+                },
+                admitted(2),
+            ]),
+            RunState::Admitted,
+            "second submit in the same window can still transition Submitted to Admitted"
+        );
+    }
+
     #[test]
     fn a_failed_or_lost_submit_never_strands_the_loader() {
         assert_eq!(
-            after(&[RunEvent::Submitted, FAILED]),
+            after(&[submitted(1), FAILED]),
             RunState::Idle,
             "a refused, unreachable or unanswered submit returns to idle"
         );
         assert_eq!(
-            after(&[RunEvent::Submitted, FAILED, RunEvent::Started]),
+            after(&[submitted(1), FAILED, RunEvent::Started]),
             RunState::Running,
             "a run the daemon started anyway still shows"
         );
         assert_eq!(
-            after(&[RunEvent::Started, RunEvent::Submitted, FAILED]),
+            after(&[RunEvent::Started, submitted(1), FAILED]),
             RunState::Running,
             "a queued prompt's failure never ends the live run"
         );
@@ -193,45 +282,34 @@ mod tests {
             others_in_flight: true,
         };
         assert_eq!(
-            after(&[RunEvent::Submitted, RunEvent::Submitted, other_pending]),
-            RunState::Submitted,
+            after(&[submitted(1), submitted(2), other_pending]),
+            RunState::Submitted {
+                since_generation: 1,
+            },
             "a failed submit keeps the state while another submit is still in flight"
         );
         assert_eq!(
-            after(&[
-                RunEvent::Submitted,
-                RunEvent::Admitted,
-                RunEvent::Submitted,
-                FAILED
-            ]),
+            after(&[submitted(1), admitted(1), submitted(2), FAILED]),
             RunState::Admitted,
             "a later submit's failure keeps an admitted prompt whose run has not started"
         );
         assert_eq!(
-            after(&[RunEvent::Started, RunEvent::Ended, RunEvent::Admitted]),
+            after(&[RunEvent::Started, RunEvent::Ended, admitted(1)]),
             RunState::Idle,
             "an ack that arrives after its run ended changes nothing"
         );
         assert_eq!(
-            after(&[RunEvent::Submitted, RunEvent::Interrupted]),
+            after(&[submitted(1), RunEvent::Interrupted]),
             RunState::Idle,
             "an abort before the run starts clears the loader"
         );
         assert_eq!(
-            after(&[
-                RunEvent::Submitted,
-                RunEvent::Interrupted,
-                RunEvent::Started
-            ]),
+            after(&[submitted(1), RunEvent::Interrupted, RunEvent::Started]),
             RunState::Running,
             "a prompt the daemon had already picked up still shows its run"
         );
         assert_eq!(
-            after(&[
-                RunEvent::Submitted,
-                RunEvent::Admitted,
-                RunEvent::Interrupted
-            ]),
+            after(&[submitted(1), admitted(1), RunEvent::Interrupted]),
             RunState::Idle,
             "an abort withdraws an admitted prompt before its run starts"
         );
