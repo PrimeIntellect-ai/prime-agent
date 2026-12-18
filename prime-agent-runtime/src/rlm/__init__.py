@@ -387,8 +387,7 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")
-    worktree = spec.get("worktree")
-    if worktree is not None and not isinstance(worktree, bool):
+    if "worktree" in spec and not isinstance(spec["worktree"], bool):
         raise TypeError(f"specs[{index}] worktree must be bool")
 
 

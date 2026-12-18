@@ -955,6 +955,15 @@ class SpawnWorktreeTest(unittest.TestCase):
                 asyncio.run(
                     rlm_module.spawn_many([{"prompt": "task", "name": "w3", "worktree": 1}])
                 )
+            with self.assertRaisesRegex(TypeError, r"specs\[1\] worktree must be bool"):
+                asyncio.run(
+                    rlm_module.spawn_many(
+                        [
+                            {"prompt": "task 0", "name": "w-ok"},
+                            {"prompt": "task 1", "name": "w-none", "worktree": None},
+                        ]
+                    )
+                )
         host_request.assert_not_awaited()
 
     def test_spawn_many_with_worktree_returns_disjoint_worktrees_in_order(self) -> None:
