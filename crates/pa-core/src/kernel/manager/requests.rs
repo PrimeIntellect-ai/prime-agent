@@ -1107,4 +1107,54 @@ for line in sys.stdin:
         );
         assert_eq!(buffer.finish(16), oracle(&frame, 16));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_utf8_on_kernel_stdout_fails_active_execution_instead_of_hanging() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let python = dir.path().join("bad-utf8-kernel");
+        std::fs::write(
+            &python,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+sys.stdout.buffer.write((json.dumps({"event": "ready", "protocol": 3}) + "\n").encode("utf-8"))
+sys.stdout.buffer.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") == "execute":
+        sys.stdout.buffer.write(b"\xff\xfeinvalid-utf8\n")
+        sys.stdout.buffer.flush()
+"#,
+        )
+        .expect("write fake kernel");
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake kernel");
+
+        let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
+            python: Some(python),
+            cwd: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        manager
+            .start(KernelStartOptions::default())
+            .await
+            .expect("ready handshake");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.execute("1 + 1", ExecuteOptions::default()),
+        )
+        .await
+        .expect("invalid UTF-8 on kernel stdout must fail the active execution, not hang");
+        let err = outcome.expect_err("protocol failure must return Err");
+        assert!(
+            err.to_string().contains("invalid UTF-8"),
+            "unexpected error: {err:#}"
+        );
+        manager.kill();
+    }
 }
