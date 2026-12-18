@@ -11,10 +11,6 @@ fn normalized_log_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
-}
-
 #[must_use]
 pub fn notice_message(active_log: &Path, origin_log: &Path) -> CustomMessage {
     let active = normalized_log_path(active_log);
@@ -76,7 +72,7 @@ pub fn has_notice_on_active_branch(session: &SessionManager, active_log: &Path) 
     if !in_memory_branch.is_empty() {
         return branch_has_notice(&in_memory_branch, &active);
     }
-    if !is_regular_file(active_log) {
+    if !active_log.is_file() {
         return false;
     }
     let session_dir = active_log.parent().unwrap_or_else(|| Path::new("."));

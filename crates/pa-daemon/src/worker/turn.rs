@@ -644,9 +644,9 @@ impl TurnRunner {
                         | EngineEvent::DoneAborted
                 );
                 // The turn boundary releases RLM child prompt tasks waiting on
-                // it, also when the abort gate below swallows the frame. Call
-                // before locking SessionCore so on_turn_done() never blocks on
-                // self.runtime while holding the core mutex.
+                // it, also when the abort gate below swallows the frame. It
+                // needs no core state, so it runs before SessionCore is locked
+                // to keep the core lock's scope narrow.
                 if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
                     engine.on_turn_done();
                 }
