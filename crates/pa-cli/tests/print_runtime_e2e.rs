@@ -724,6 +724,36 @@ fn print_mode_stale_overflow_recovers_before_the_next_prompt_after_a_resume() {
 #[test]
 fn print_mode_json_streams_the_harness_digest_pair() {
     let home = isolated_home();
+    let mut harness_state = pa_core::refinement::empty_harness_state();
+    harness_state
+        .entries
+        .get_mut(&pa_core::refinement::RefinementKind::Memory)
+        .unwrap()
+        .insert(
+            "stream_seed".to_string(),
+            pa_core::refinement::HarnessEntry {
+                id: "stream_seed".to_string(),
+                kind: pa_core::refinement::RefinementKind::Memory,
+                title: "Stream seed".to_string(),
+                content: "Saved memory for print-mode digest streaming test.".to_string(),
+                path: "general".to_string(),
+                scope: Some(pa_core::refinement::HarnessScope::Global),
+                reference: serde_json::Map::default(),
+                arguments: serde_json::Map::default(),
+                metadata: serde_json::Map::default(),
+                source: "agent".to_string(),
+                created_at: "2026-09-07T00:00:00.000Z".to_string(),
+                updated_at: "2026-09-07T00:00:00.000Z".to_string(),
+                version: 1,
+            },
+        );
+    pa_core::refinement::save_harness_state(
+        &pa_core::refinement::get_global_harness_state_dir(
+            &home.path().join(".prime").join("agent"),
+        ),
+        &harness_state,
+    )
+    .unwrap();
     let script = serde_json::json!({ "responses": ["json answer"] });
     let (stdout, stderr, code) = run_in_home(home.path(), &["--mode", "json", "-p", "hi"], &script);
     assert_eq!(code, 0, "stderr: {stderr}");

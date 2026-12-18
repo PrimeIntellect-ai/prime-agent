@@ -1673,7 +1673,7 @@ fn rpc_disc_4594_startup_resume_answers_get_state() {
         "the saved file is resumed, not a fresh session: {state}"
     );
     assert_eq!(
-        state["data"]["messageCount"], 3,
+        state["data"]["messageCount"], 2,
         "the saved file's completed turn is loaded: {state}"
     );
     drop(client.stdin.take());
@@ -1730,7 +1730,7 @@ fn rpc_disc_4594_startup_continue_answers_get_state() {
         "--continue picked the only saved session: {state}"
     );
     assert_eq!(
-        state["data"]["messageCount"], 3,
+        state["data"]["messageCount"], 2,
         "the saved file's completed turn is loaded: {state}"
     );
     drop(client.stdin.take());

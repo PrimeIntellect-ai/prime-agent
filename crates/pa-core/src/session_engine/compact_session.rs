@@ -536,7 +536,11 @@ pub(crate) async fn summarize_attempt(
         .map(|inputs| {
             let render =
                 super::harness_digest::HarnessDigestInputs::render_with_fingerprint(inputs);
-            (Some(render.digest), Some(render.state_fingerprint))
+            if render.is_empty {
+                (None, None)
+            } else {
+                (Some(render.digest), Some(render.state_fingerprint))
+            }
         })
         .unwrap_or_default();
     super::compaction_trace::trace(

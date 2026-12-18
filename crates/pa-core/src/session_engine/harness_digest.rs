@@ -64,6 +64,7 @@ pub fn digest_query_terms(
 pub struct HarnessDigestRender {
     pub digest: String,
     pub state_fingerprint: String,
+    pub is_empty: bool,
 }
 
 /// The rendered digest body (the `<harness_state>` content): merged global +
@@ -104,9 +105,15 @@ fn render_digest_with_fingerprint(
         },
     );
     let state_fingerprint = harness_digest_fingerprint(&merged, render_flags);
+    let is_empty = merged
+        .entries
+        .values()
+        .all(std::collections::BTreeMap::is_empty)
+        && merged.refinements.is_empty();
     HarnessDigestRender {
         digest,
         state_fingerprint,
+        is_empty,
     }
 }
 
@@ -475,6 +482,9 @@ impl super::AgentSession {
                     latest.as_mut().unwrap().state_fingerprint = typed.state_fingerprint;
                 }
             }
+        }
+        if fresh.is_empty && latest.is_none() {
+            return None;
         }
         let fresh_matches = match latest {
             Some(latest) => match latest.state_fingerprint.as_deref() {
