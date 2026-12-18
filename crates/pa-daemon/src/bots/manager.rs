@@ -2440,7 +2440,8 @@ impl BotManager {
             .ok()?;
         let mut newest: Option<&BotCheckpoint> = None;
         for checkpoint in &listed {
-            if newest.is_none_or(|found| checkpoint_millis(checkpoint) > checkpoint_millis(found)) {
+            if newest.is_none_or(|found| checkpoint_millis(checkpoint) >= checkpoint_millis(found))
+            {
                 newest = Some(checkpoint);
             }
         }
@@ -2585,7 +2586,7 @@ impl BotManager {
             .as_deref()
             .and_then(|head| listed.iter().find(|checkpoint| checkpoint.id == head))
             .is_some_and(|head| {
-                head.is_pending() && checkpoint_millis(head) > checkpoint_millis(newest)
+                !head.durable && checkpoint_millis(head) >= checkpoint_millis(newest)
             });
         if head_pending_newer {
             if !record.older_checkpoint_ids.contains(&newest.id) {
