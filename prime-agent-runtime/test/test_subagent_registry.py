@@ -901,3 +901,105 @@ class RlmSpawnManyTest(unittest.TestCase):
 
         observed = asyncio.run(scenario())
         self.assertEqual(observed, ["worker-0", "worker-1"])
+
+
+class SpawnWorktreeTest(unittest.TestCase):
+    def test_spawn_worktree_true_forwards_kwarg_and_parses_handle_path(self) -> None:
+        recorded: list[tuple[str, dict | None]] = []
+
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            recorded.append((request_type, payload))
+            return {
+                "rlm_child_id": "sub-wt-1",
+                "name": "worker-wt",
+                "session_dir": "/tmp/sub-wt-1",
+                "model": "p/m",
+                "worktree": "/tmp/sub-wt-1/worktree",
+            }
+
+        with patch.object(rlm_module, "host_request", host_request):
+            handle = asyncio.run(
+                rlm_module.spawn("edit code", name="worker-wt", worktree=True)
+            )
+
+        self.assertEqual(recorded[0][0], "rlm.run")
+        self.assertEqual(recorded[0][1]["kwargs"], {"name": "worker-wt", "worktree": True})
+        self.assertEqual(handle.worktree, Path("/tmp/sub-wt-1/worktree"))
+
+    def test_spawn_omits_worktree_when_false_or_omitted(self) -> None:
+        recorded: list[dict] = []
+
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            recorded.append(payload["kwargs"])
+            return {
+                "rlm_child_id": "sub-1",
+                "name": payload["kwargs"]["name"],
+                "session_dir": "/tmp/sub-1",
+                "model": "p/m",
+            }
+
+        with patch.object(rlm_module, "host_request", host_request):
+            h1 = asyncio.run(rlm_module.spawn("task", name="w1"))
+            h2 = asyncio.run(rlm_module.spawn("task", name="w2", worktree=False))
+
+        self.assertEqual(recorded, [{"name": "w1"}, {"name": "w2"}])
+        self.assertIsNone(h1.worktree)
+        self.assertIsNone(h2.worktree)
+
+    def test_spawn_and_spawn_many_reject_non_bool_worktree(self) -> None:
+        host_request = AsyncMock()
+        with patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(TypeError, "worktree must be bool"):
+                asyncio.run(rlm_module.spawn("task", name="w1", worktree="yes"))  # type: ignore[arg-type]
+            with self.assertRaisesRegex(TypeError, r"specs\[0\] worktree must be bool"):
+                asyncio.run(
+                    rlm_module.spawn_many([{"prompt": "task", "name": "w3", "worktree": 1}])
+                )
+        host_request.assert_not_awaited()
+
+    def test_spawn_many_with_worktree_returns_disjoint_worktrees_in_order(self) -> None:
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            name = payload["kwargs"]["name"]
+            self.assertTrue(payload["kwargs"].get("worktree"))
+            return {
+                "rlm_child_id": f"id-{name}",
+                "name": name,
+                "session_dir": f"/tmp/{name}",
+                "model": "p/m",
+                "worktree": f"/tmp/{name}/worktree",
+            }
+
+        specs = [
+            {"prompt": "edit a", "name": "w-a", "worktree": True},
+            {"prompt": "edit b", "name": "w-b", "worktree": True},
+        ]
+        with patch.object(rlm_module, "host_request", host_request):
+            handles = asyncio.run(rlm_module.spawn_many(specs, max_concurrency=2))
+
+        self.assertEqual([h.name for h in handles], ["w-a", "w-b"])
+        self.assertEqual(
+            [h.worktree for h in handles],
+            [Path("/tmp/w-a/worktree"), Path("/tmp/w-b/worktree")],
+        )
+
+    def test_list_subagents_parses_worktree_path(self) -> None:
+        async def host_request(request_type: str, payload: dict | None = None) -> dict:
+            return {
+                "subagents": [
+                    {
+                        "rlm_child_id": "sub-wt",
+                        "active_session_id": "live-1",
+                        "session_id": "s-1",
+                        "session_name": "wt-child",
+                        "session_dir": "/tmp/sub-wt",
+                        "status": "completed",
+                        "worktree": "/tmp/sub-wt/worktree",
+                    }
+                ]
+            }
+
+        with patch.object(rlm_module, "host_request", host_request):
+            entries = asyncio.run(rlm_module.list_subagents())
+
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].worktree, Path("/tmp/sub-wt/worktree"))

@@ -37,6 +37,7 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    worktree: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class RLMSubagent:
     replied_since_task: bool | None = None
     progress_note: str | None = None
     label: str | None = None
+    worktree: Path | None = None
     last_activity_at: float | None = None
     activity_stale_ms: float | None = None
 
@@ -183,11 +185,15 @@ def _spawn_handle_from_payload(payload: Any) -> RLMSpawnHandle:
     model = payload.get("model")
     if not all(isinstance(value, str) and value for value in (child_id, name, session_dir, model)):
         raise RuntimeError("rlm.spawn returned an invalid spawn handle")
+    worktree = payload.get("worktree")
+    if worktree is not None and not isinstance(worktree, str):
+        raise RuntimeError("rlm.spawn returned an invalid worktree")
     return RLMSpawnHandle(
         rlm_child_id=child_id,
         name=name,
         session_dir=Path(session_dir),
         model=model,
+        worktree=Path(worktree) if worktree else None,
     )
 
 
@@ -283,6 +289,7 @@ async def spawn(
     subagent_effort: str | None = None,
     cwd: str | None = None,
     kind: str | None = None,
+    worktree: bool = False,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -306,6 +313,7 @@ async def spawn(
         subagent_effort=subagent_effort,
         cwd=cwd,
         kind=kind,
+        worktree=worktree,
     )
 
 
@@ -320,6 +328,7 @@ async def _spawn(
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
     kind: str | None = None,
+    worktree: bool = False,
 ) -> RLMSpawnHandle:
     """``spawn`` plus the factory executor's run tag (``{runId, specId,
     stateId}``), which the host records on the child's ledger spawn edge,
@@ -327,6 +336,8 @@ async def _spawn(
     checks against."""
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
+    if not isinstance(worktree, bool):
+        raise TypeError(f"worktree must be bool, got {type(worktree).__name__}")
     kwargs: dict[str, Any] = {"name": name}
     if model is not None:
         kwargs["model"] = model
@@ -342,6 +353,8 @@ async def _spawn(
         kwargs["factoryContract"] = factory_contract
     if kind is not None:
         kwargs["kind"] = kind
+    if worktree:
+        kwargs["worktree"] = True
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
     payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
     return _spawn_handle_from_payload(payload)
@@ -357,6 +370,7 @@ _SPAWN_MANY_KWARGS = frozenset(
         "subagent_effort",
         "cwd",
         "kind",
+        "worktree",
     }
 )
 
@@ -373,6 +387,9 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")
+    worktree = spec.get("worktree")
+    if worktree is not None and not isinstance(worktree, bool):
+        raise TypeError(f"specs[{index}] worktree must be bool")
 
 
 async def spawn_many(
@@ -588,6 +605,11 @@ def _subagent_from_payload(payload: Any, operation: str = "rlm.list_subagents") 
         replied_since_task=_optional_bool_field(payload, "replied_since_task", operation),
         progress_note=_optional_str_field(payload, "progress_note", operation),
         label=_optional_str_field(payload, "label", operation),
+        worktree=(
+            Path(wt)
+            if (wt := _optional_str_field(payload, "worktree", operation))
+            else None
+        ),
         last_activity_at=_optional_int_field(payload, "last_activity_at", operation),
         activity_stale_ms=_optional_int_field(payload, "activity_stale_ms", operation),
     )
@@ -1174,10 +1196,21 @@ class _RLMNamespace:
         name: str,
         model: str | None = None,
         thinking: str | None = None,
+        subagent_effort: str | None = None,
         cwd: str | None = None,
         kind: str | None = None,
+        worktree: bool = False,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+        return await spawn(
+            prompt,
+            name=name,
+            model=model,
+            thinking=thinking,
+            subagent_effort=subagent_effort,
+            cwd=cwd,
+            kind=kind,
+            worktree=worktree,
+        )
 
     async def create_session(
         self,

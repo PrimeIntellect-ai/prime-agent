@@ -250,29 +250,42 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     })
                     .flatten();
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
-                // Every spawned child — a decision child included —
-                // presents the subagent runtime identity; the decision
-                // flag rides the create command's `decisionChild` key
-                // (the admission projects it onto the ledger edge).
+                let provisioned_worktree = if request.worktree {
+                    let cwd_for_wt = cwd.clone();
+                    let child_dir_for_wt = child_dir.clone();
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            pa_core::session_engine::rlm_worktree::provision_child_worktree(
+                                &cwd_for_wt,
+                                &child_dir_for_wt,
+                            )
+                        })
+                        .await
+                        .context("worktree provisioning task join failed")??,
+                    )
+                } else {
+                    None
+                };
+                let child_cwd = provisioned_worktree
+                    .as_ref()
+                    .map_or_else(|| cwd.clone(), |wt| wt.child_cwd.clone());
                 let mut runtime_metadata = json!({
-                    // The refine child: its engine refuses harness writes and
-                    // spawns, and its settle hands the proposal to the parent.
                     "kind": if request.kind == RlmSpawnKind::Refine { "refine" } else { "subagent" },
                     "rlmChildId": child_id,
                     "parentActiveSessionId": this.parent_active_session_id,
                     "rlmDepth": identity.rlm_depth + 1,
                     "createdAt": now_ms(),
                 });
-                // The admission's ledger spawn record reads the run tag back.
+                if let Some(wt) = &provisioned_worktree {
+                    runtime_metadata["worktree"] = json!(wt.worktree_root.to_string_lossy());
+                }
                 if let Some(factory) = &request.factory {
                     runtime_metadata["factory"] = json!(factory);
-                    // The child's create reads its output contract here,
-                    // and a respawn replays it with the rest.
                     if let Some(contract) = &factory.contract {
                         runtime_metadata["factoryContract"] = contract.clone();
                     }
                 }
-                let created = this
+                let created = match this
                     .create_child(
                         &child_id,
                         Some(&name),
@@ -282,25 +295,39 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         thinking,
                         subagent_effort,
                         request.kind,
-                        &cwd.to_string_lossy(),
+                        &child_cwd.to_string_lossy(),
                         &child_dir,
                         request.spawned_by_request_id.as_deref(),
                         Some(runtime_metadata),
                         &identity,
-                        // TS runs `rlm.spawn` children in-process
-                        // inside the parent worker, so they share its
-                        // env; the Rust child is a separate worker
-                        // process, so the spawn forwards the parent
-                        // worker's env (filtered) instead.
                         Some(pa_types::daemon::launch_env::collect_process_launch_env()),
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(error) => {
+                        if let Some(wt) = provisioned_worktree {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                                    &wt.repo_root,
+                                    &wt.worktree_root,
+                                );
+                            })
+                            .await;
+                        }
+                        return Err(error);
+                    }
+                };
+                let worktree_root_str = provisioned_worktree
+                    .as_ref()
+                    .map(|wt| wt.worktree_root.to_string_lossy().into_owned());
                 let record = ChildRecord {
                     rlm_child_id: child_id.clone(),
                     session_name: created.session_name.clone().unwrap_or_else(|| name.clone()),
                     active_session_id: created.active_session_id.clone(),
                     session_id: created.session_id.clone(),
                     session_dir: created.session_dir.clone(),
+                    worktree: provisioned_worktree,
                     model: model.clone(),
                     label: rlm_child_label(&request.prompt),
                     started_at_ms: now_ms(),
@@ -332,10 +359,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 this.children.lock().await.push(Arc::clone(&record));
                 this.refresh_running().await;
                 this.emit_child_update(&record).await;
-                anyhow::Ok((record, created, model))
+                anyhow::Ok((record, created, model, worktree_root_str))
             }
             .await;
-            let (record, created, model) = admission?;
+            let (record, created, model, worktree_root_str) = admission?;
             // The handle returns at registration. A positive collect can
             // release this child before the parent turn boundary.
             let watcher_this = Arc::clone(&this);
@@ -489,6 +516,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 name,
                 session_dir: created.session_dir,
                 model,
+                worktree: worktree_root_str,
             })
         })
     }
@@ -666,6 +694,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                                     replied_since_task: None,
                                     progress_note: None,
                                     label: None,
+                                    worktree: deleted.worktree.clone(),
                                     last_activity_at: Some(deleted.started_at_ms),
                                     activity_stale_ms: None,
                                 },
@@ -743,10 +772,21 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }));
             }
             this.finish_retirement(&record).await;
-            let entry = {
-                let record = record.lock().await;
-                SupervisorChildSessions::entry(&record)
+            let (entry, worktree_to_remove) = {
+                let mut record = record.lock().await;
+                let entry = SupervisorChildSessions::entry(&record);
+                let worktree = record.worktree.take();
+                (entry, worktree)
             };
+            if let Some(wt) = worktree_to_remove {
+                let _ = tokio::task::spawn_blocking(move || {
+                    pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                        &wt.repo_root,
+                        &wt.worktree_root,
+                    );
+                })
+                .await;
+            }
             Ok(RlmDeleteSubagentResult {
                 subagent: entry,
                 outcome: Some("deleted"),

@@ -550,6 +550,7 @@ async fn an_rlm_spawn_child_inherits_the_parent_worker_env() {
             subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })

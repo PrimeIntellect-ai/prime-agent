@@ -442,6 +442,7 @@ async fn parent_child_agent_message_round_trip_end_to_end() {
             subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -778,6 +779,7 @@ async fn family_edges_never_cross_families_end_to_end() {
                 subagent_effort: None,
                 cwd: None,
                 kind: RlmSpawnKind::Subagent,
+                worktree: false,
                 spawned_by_request_id: None,
                 factory: None,
             })
@@ -924,6 +926,7 @@ async fn family_edges_never_cross_families_end_to_end() {
             subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1248,6 +1251,7 @@ async fn parent_renames_a_child_end_to_end() {
             subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1647,6 +1651,7 @@ async fn passivated_child_recent_messages_reads_its_file_end_to_end() {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -1822,6 +1827,7 @@ async fn family_members_read_each_others_transcripts_end_to_end() {
                     subagent_effort: None,
                     kind: RlmSpawnKind::Subagent,
                     cwd: None,
+                    worktree: false,
                     spawned_by_request_id: None,
                     factory: None,
                 })
@@ -2097,6 +2103,7 @@ async fn swarm_board_is_shared_between_parent_and_child_workers() {
             subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })

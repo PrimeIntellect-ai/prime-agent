@@ -142,6 +142,7 @@ impl AgentSessionEngine {
                 subagent_effort: None,
                 kind: RlmSpawnKind::Refine,
                 cwd: None,
+                worktree: false,
                 spawned_by_request_id: None,
                 factory: None,
             })
