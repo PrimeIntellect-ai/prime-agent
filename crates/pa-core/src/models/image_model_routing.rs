@@ -100,7 +100,10 @@ pub fn image_route_service_tier(
     image_model: &Model,
     service_tier: Option<ServiceTier>,
 ) -> Option<ServiceTier> {
-    clamp_service_tier(Some(image_model), service_tier)
+    match clamp_service_tier(Some(image_model), service_tier) {
+        None | Some(ServiceTier::Default) => None,
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +170,7 @@ mod tests {
         assert_eq!(resolved.model.id, "claude-haiku-4-5");
         // Thinking level and tier clamp to what the routed model supports.
         assert_eq!(resolved.thinking_level, ModelThinkingLevel::High);
-        assert_eq!(resolved.service_tier, Some(ServiceTier::Default));
+        assert_eq!(resolved.service_tier, None);
     }
 
     #[test]
@@ -244,12 +247,12 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_flex_and_scale_tiers_clamp_to_default() {
+    fn unsupported_flex_and_scale_tiers_are_omitted() {
         let image_model = model("claude-haiku-4-5", true);
         for tier in [ServiceTier::Flex, ServiceTier::Scale, ServiceTier::Auto] {
             assert_eq!(
                 image_route_service_tier(&image_model, Some(tier)),
-                Some(ServiceTier::Default),
+                None,
                 "{tier:?}"
             );
         }

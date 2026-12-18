@@ -793,7 +793,7 @@ mod tests {
         );
         assert_eq!(
             *backup_seen_tier.lock().unwrap(),
-            Some(pa_types::ai::ServiceTier::Default),
+            None,
             "priority tier must clamp to default for a backup image candidate without fast mode"
         );
         let backup_start =

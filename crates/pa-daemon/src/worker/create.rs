@@ -507,7 +507,7 @@ impl Worker {
                 }
             };
             (
-                settings.get_default_service_tier(),
+                settings.get_configured_default_service_tier(),
                 queue_mode(settings.get_steering_mode()),
                 queue_mode(settings.get_follow_up_mode()),
                 settings.get_compaction_enabled(),
@@ -515,7 +515,7 @@ impl Worker {
         };
         // The ACTIVE tier clamps to the model's support; the stored preference
         // keeps the requested tier, so an ineligible model shows the degraded tier.
-        let configured_tier = restored_tier.unwrap_or(Some(service_tier));
+        let configured_tier = restored_tier.unwrap_or(service_tier);
         let clamped_tier =
             crate::setting_switches::effective_service_tier(configured_tier, self.engine.as_ref());
         self.engine.configure_service_tier(clamped_tier);
@@ -877,7 +877,7 @@ fn append_creation_prefix(
     }
     if fresh || !has_service_tier_entry {
         let settings = pa_core::settings::SettingsManager::create(cwd, agent_dir);
-        let service_tier = settings.get_default_service_tier();
+        let service_tier = settings.get_configured_default_service_tier();
         store.append_entry(
             "service_tier_change",
             json!({ "serviceTier": service_tier }),
