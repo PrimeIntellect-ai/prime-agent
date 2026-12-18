@@ -959,8 +959,22 @@ fn map_responses_stop_reason(status: Option<&str>) -> StopReason {
     }
 }
 
-/// Largest compact-JSON form of an unrecognized error event kept in a diagnostic, in bytes.
+/// Largest compact-JSON form of a redacted error event kept in a diagnostic, in bytes.
 const RESPONSES_ERROR_RAW_SNIPPET_BYTES: usize = 512;
+
+/// Explicit allowlist of safe scalar metadata keys retained when an `error` SSE
+/// event carries no recognizable `code`, `message`, or `type`. Unrecognized
+/// fields and their values are omitted so raw upstream headers/payloads never
+/// leak into RPC error diagnostics.
+const RESPONSES_ERROR_SAFE_FIELDS: &[&str] = &[
+    "type",
+    "code",
+    "message",
+    "param",
+    "status",
+    "event_id",
+    "sequence_number",
+];
 
 struct ResponsesErrorDetails {
     code: Option<String>,
@@ -1000,11 +1014,42 @@ fn responses_error_details(event: &Value) -> ResponsesErrorDetails {
     }
 }
 
-/// Compact JSON form of the raw error event, bounded to
-/// [`RESPONSES_ERROR_RAW_SNIPPET_BYTES`] so an unrecognized shape still leaves a diagnosable
-/// trace without unbounded payload capture.
-fn responses_error_raw_snippet(event: &Value) -> Option<String> {
-    let compact = serde_json::to_string(event).ok()?;
+fn redact_responses_error_object(
+    object: &serde_json::Map<String, Value>,
+    allow_nested_error: bool,
+) -> serde_json::Map<String, Value> {
+    let mut redacted = serde_json::Map::new();
+    for &key in RESPONSES_ERROR_SAFE_FIELDS {
+        if let Some(value) = object.get(key) {
+            if matches!(
+                value,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+            ) {
+                redacted.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    if allow_nested_error {
+        if let Some(Value::Object(nested)) = object.get("error") {
+            redacted.insert(
+                "error".to_string(),
+                Value::Object(redact_responses_error_object(nested, false)),
+            );
+        }
+    }
+    redacted
+}
+
+/// Compact JSON form of the redacted error event, keeping only allowlisted
+/// metadata fields and bounded to [`RESPONSES_ERROR_RAW_SNIPPET_BYTES`] so an
+/// unrecognized shape still leaves a diagnosable trace without leaking raw
+/// unknown fields.
+fn responses_error_redacted_snippet(event: &Value) -> Option<String> {
+    let redacted = match event.as_object() {
+        Some(object) => Value::Object(redact_responses_error_object(object, true)),
+        None => Value::Object(serde_json::Map::new()),
+    };
+    let compact = serde_json::to_string(&redacted).ok()?;
     if compact.len() <= RESPONSES_ERROR_RAW_SNIPPET_BYTES {
         return Some(compact);
     }
@@ -1017,11 +1062,11 @@ fn responses_error_raw_snippet(event: &Value) -> Option<String> {
 
 /// Build the stream failure for an `error` SSE event, preserving valid provider code/message
 /// values and never rendering a blank diagnostic: an event with no recognizable code, message,
-/// or type falls back to a bounded snippet of the raw event.
+/// or type falls back to a bounded, allowlist-redacted snippet.
 fn responses_error_stream_failure(event: &Value) -> StreamFailureError {
     use std::fmt::Write as _;
     let details = responses_error_details(event);
-    let raw_snippet = responses_error_raw_snippet(event);
+    let raw_snippet = responses_error_redacted_snippet(event);
     let provider_error_type = details.code.clone().or_else(|| details.error_type.clone());
     let mut message = match (&details.code, &details.message) {
         (Some(code), Some(text)) => format!("Error Code {code}: {text}"),
@@ -1264,19 +1309,77 @@ mod tests {
     fn error_event_raw_fallback_is_bounded_to_512_bytes() {
         let failure = error_event_stream_failure(&json!({
             "type": "error",
-            "detail": "x".repeat(4096)
+            "event_id": "x".repeat(4096)
         }));
         let snippet = failure
             .info
             .raw
             .as_deref()
-            .expect("the raw fallback is retained");
+            .expect("the redacted fallback is retained");
         assert!(
             snippet.len() <= RESPONSES_ERROR_RAW_SNIPPET_BYTES + '\u{2026}'.len_utf8(),
             "the snippet stays bounded: {} bytes",
             snippet.len()
         );
         assert!(snippet.ends_with('\u{2026}'), "{snippet}");
+    }
+
+    #[test]
+    fn error_event_fallback_redacts_unrecognized_fields() {
+        let opaque_top = "SYNTHETIC_TOP_OPAQUE_MARKER_4551";
+        let opaque_nested = "SYNTHETIC_NESTED_OPAQUE_MARKER_4551";
+        let failure = error_event_stream_failure(&json!({
+            "type": "error",
+            "event_id": "evt_safe_4551",
+            "sequence_number": 7,
+            "unrecognized_header": opaque_top,
+            "error": {
+                "status": 502,
+                "opaque_payload": opaque_nested,
+            }
+        }));
+        assert!(
+            failure
+                .message
+                .starts_with("Error event with no code or message: "),
+            "diagnostic must stay nonblank: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("evt_safe_4551"),
+            "allowlisted event_id retained: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("\"sequence_number\":7"),
+            "allowlisted sequence_number retained: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("\"status\":502"),
+            "allowlisted nested status retained: {}",
+            failure.message
+        );
+        let raw = failure
+            .info
+            .raw
+            .as_deref()
+            .expect("redacted raw fallback present");
+        for (label, forbidden) in [
+            ("top-level value", opaque_top),
+            ("nested value", opaque_nested),
+            ("top-level key", "unrecognized_header"),
+            ("nested key", "opaque_payload"),
+        ] {
+            assert!(
+                !failure.message.contains(forbidden),
+                "message leaked unrecognized {label}"
+            );
+            assert!(
+                !raw.contains(forbidden),
+                "info.raw leaked unrecognized {label}"
+            );
+        }
     }
 
     #[test]
