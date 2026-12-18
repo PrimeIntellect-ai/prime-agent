@@ -2,8 +2,8 @@
 //! user-typed items only (operator decision 2026-10-16): internal prompts are a separate channel,
 //! shown only as the strip's condensed row.
 use super::{
-    anyhow, AgentView, DaemonCommand, Duration, Map, QueueBrowseDirection, QueueLane, Result,
-    SessionUi, Value, UI_REQUEST_TIMEOUT_MS,
+    anyhow, image_marker_ids, AgentView, DaemonCommand, Duration, Map, QueueBrowseDirection,
+    QueueLane, Result, SessionUi, Value, UI_REQUEST_TIMEOUT_MS,
 };
 
 impl SessionUi {
@@ -173,8 +173,8 @@ impl SessionUi {
 
     /// Move the selected parked message, with the editor's edits, into the prompt stash: the
     /// daemon deletes it from the queue first, and the browse ends on the parked draft. Nothing is
-    /// deleted when the edit is empty or the stash already holds a draft; a failed delete keeps the
-    /// edit in the editor.
+    /// deleted when the edit is empty, the stash already holds a draft, or the edit references
+    /// images this view does not hold; a failed delete keeps the edit in the editor.
     pub(crate) async fn stash_queue_selection(&mut self, view: &mut AgentView) -> Result<()> {
         let Some(selected) = self.queue_selection.selected().cloned() else {
             return Ok(());
@@ -185,6 +185,15 @@ impl SessionUi {
         };
         if self.prompt_stash_holds_draft() {
             self.note("Prompt stash already has a draft", view);
+            return Ok(());
+        }
+        // The delete drops the daemon's copy of the attachments: only images this view holds can
+        // travel with the stashed draft.
+        if image_marker_ids(&draft.text)
+            .iter()
+            .any(|id| !self.pasted_images.contains_key(id))
+        {
+            self.note("Queued prompt has images this view cannot stash", view);
             return Ok(());
         }
         let status = self

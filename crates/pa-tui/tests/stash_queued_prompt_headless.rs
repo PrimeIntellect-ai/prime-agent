@@ -1,5 +1,5 @@
-//! Headless e2e for the queue-browse stash key when the daemon refuses the delete: the parked
-//! message was consumed under the browse, so nothing is stashed and the edit stays in the editor.
+//! Headless e2e for the queue-browse stash key's refusals: nothing leaves the queue unless the
+//! stash can hold the whole edit, and a refused delete keeps the edit in the editor.
 #![cfg(unix)]
 
 mod support;
@@ -7,7 +7,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use pa_tui::interactive::{HeadlessPlan, HeadlessStep, InteractiveOptions, SessionSelection};
+use pa_tui::interactive::{
+    HeadlessPlan, HeadlessStep, InteractiveOptions, InteractiveOutcome, SessionSelection,
+};
 use serde_json::{json, Value};
 
 use support::{
@@ -19,39 +21,27 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> HeadlessStep {
     HeadlessStep::Key(KeyEvent::new(code, modifiers))
 }
 
-#[test]
-fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
+/// Browse into the one parked follow-up `parked` and run `steps` against a daemon that refuses
+/// every queue mutation as already consumed (the queue empties with the refusal). Returns the run
+/// and the mutations the daemon saw.
+fn run_browse(parked: &str, steps: Vec<HeadlessStep>) -> (InteractiveOutcome, Vec<Value>) {
     let mutations: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen = Arc::clone(&mutations);
+    let parked = parked.to_string();
+    let mut plan_steps = vec![
+        HeadlessStep::WaitRender {
+            needle: format!("Follow-up: {parked}"),
+            timeout_ms: 5_000,
+        },
+        key(KeyCode::Up, KeyModifiers::ALT),
+        HeadlessStep::WaitRender {
+            needle: "enter steers".to_string(),
+            timeout_ms: 5_000,
+        },
+    ];
+    plan_steps.extend(steps);
     let plan = HeadlessPlan {
-        steps: vec![
-            HeadlessStep::WaitRender {
-                needle: "Follow-up: parked prompt".to_string(),
-                timeout_ms: 5_000,
-            },
-            key(KeyCode::Up, KeyModifiers::ALT),
-            HeadlessStep::WaitRender {
-                needle: "enter steers".to_string(),
-                timeout_ms: 5_000,
-            },
-            HeadlessStep::Type(" edited".to_string()),
-            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
-            HeadlessStep::WaitRender {
-                needle: "Queue changed; edit kept in the editor".to_string(),
-                timeout_ms: 5_000,
-            },
-            // The consumed message's queue update ends the browse; the kept edit then stashes
-            // through the plain key, which proves the refused stash left the stash empty.
-            HeadlessStep::WaitGone {
-                needle: "enter steers".to_string(),
-                timeout_ms: 5_000,
-            },
-            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
-            HeadlessStep::WaitRender {
-                needle: "Stashed prompt".to_string(),
-                timeout_ms: 5_000,
-            },
-        ],
+        steps: plan_steps,
         width: 100,
         height: 30,
     };
@@ -74,7 +64,7 @@ fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
                             response["data"]["snapshot"]["state"]["sessionActions"] = json!({
                                 "queuedCount": 1,
                                 "steering": [],
-                                "followUps": ["parked prompt"],
+                                "followUps": [parked],
                             });
                             write_json(writer, &response);
                         }
@@ -105,7 +95,34 @@ fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
             }
         },
     );
+    let mutations = mutations.lock().expect("mutations").clone();
+    (outcome, mutations)
+}
 
+#[test]
+fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
+    let (outcome, mutations) = run_browse(
+        "parked prompt",
+        vec![
+            HeadlessStep::Type(" edited".to_string()),
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            HeadlessStep::WaitRender {
+                needle: "Queue changed; edit kept in the editor".to_string(),
+                timeout_ms: 5_000,
+            },
+            // The consumed message's queue update ends the browse; the kept edit then stashes
+            // through the plain key, which proves the refused stash left the stash empty.
+            HeadlessStep::WaitGone {
+                needle: "enter steers".to_string(),
+                timeout_ms: 5_000,
+            },
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            HeadlessStep::WaitRender {
+                needle: "Stashed prompt".to_string(),
+                timeout_ms: 5_000,
+            },
+        ],
+    );
     let refused = outcome
         .frames
         .iter()
@@ -115,8 +132,46 @@ fn a_refused_queue_stash_keeps_the_edit_and_leaves_the_stash_empty() {
         refused.contains("parked prompt edited"),
         "the edit stays in the editor:\n{refused}"
     );
-    let mutations = mutations.lock().expect("mutations");
     assert_eq!(mutations.len(), 1, "one delete was sent: {mutations:?}");
     assert_eq!(mutations[0]["mutation"], json!({ "type": "delete" }));
     assert_eq!(mutations[0]["expectedText"], "parked prompt");
+}
+
+/// A parked prompt whose image this view never pasted (queued by another client or an earlier
+/// process) stays queued: the delete would drop the only copy of the attachment.
+#[test]
+fn a_queued_prompt_with_unheld_images_is_not_stashed() {
+    let (outcome, mutations) = run_browse(
+        "look at [image #1]",
+        vec![
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            HeadlessStep::WaitRender {
+                needle: "Queued prompt has images this view cannot stash".to_string(),
+                timeout_ms: 5_000,
+            },
+            // Enter steers the parked prompt as-is; the daemon's consumed answer drains the queue.
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            HeadlessStep::WaitRender {
+                needle: "Queue changed; edit kept in the editor".to_string(),
+                timeout_ms: 5_000,
+            },
+        ],
+    );
+    assert_eq!(
+        mutations
+            .iter()
+            .map(|mutation| mutation["mutation"]["type"].clone())
+            .collect::<Vec<_>>(),
+        [json!("replace")],
+        "the stash key sent no delete"
+    );
+    let refused = outcome
+        .frames
+        .iter()
+        .find(|frame| frame.contains("Queued prompt has images this view cannot stash"))
+        .expect("the refusal status rendered");
+    assert!(
+        refused.contains("enter steers"),
+        "the browse stays on the parked prompt:\n{refused}"
+    );
 }
