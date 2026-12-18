@@ -34,6 +34,10 @@ impl SupervisorChildSessionsInner {
             session_id: record.session_id.clone(),
             session_name: record.session_name.clone(),
             session_dir: record.session_dir.clone(),
+            worktree: record
+                .worktree
+                .as_ref()
+                .map(|wt| wt.worktree_root.to_string_lossy().into_owned()),
             started_at_ms: record.started_at_ms,
             status: record.roster_status(),
             factory: record.factory,
@@ -554,6 +558,9 @@ fn ledger_child_records(
                 .parent()
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            worktree: child
+                .parent()
+                .and_then(pa_core::session_engine::rlm_worktree::detect_child_worktree),
             model: display
                 .as_ref()
                 .and_then(|display| display.model.as_ref())

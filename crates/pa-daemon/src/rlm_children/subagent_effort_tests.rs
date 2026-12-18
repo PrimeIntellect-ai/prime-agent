@@ -122,6 +122,7 @@ fn spawn_request(name: &str, subagent_effort: Option<SubagentEffort>) -> RlmSpaw
         subagent_effort,
         kind: RlmSpawnKind::Subagent,
         cwd: None,
+        worktree: false,
         spawned_by_request_id: None,
         factory: None,
     }

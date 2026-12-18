@@ -502,6 +502,7 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
             subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })

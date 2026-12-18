@@ -261,6 +261,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
+        worktree: false,
         spawned_by_request_id: None,
         factory: None,
     }
@@ -881,6 +882,7 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
+        worktree: false,
         spawned_by_request_id: None,
         factory: None,
     };
@@ -1142,6 +1144,7 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
         subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
+        worktree: false,
         spawned_by_request_id: None,
         factory: None,
     };

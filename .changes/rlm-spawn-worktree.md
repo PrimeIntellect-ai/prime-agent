@@ -1,0 +1,1 @@
+- Add opt-in `worktree=True` on `rlm.spawn` and `rlm.spawn_many` to isolate parallel coding subagents in detached git worktrees at `HEAD` (exposed via `handle.worktree` and cleaned up on `rlm.delete_subagent`).

@@ -163,6 +163,7 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
+        worktree: false,
         spawned_by_request_id: None,
         factory: None,
     }
