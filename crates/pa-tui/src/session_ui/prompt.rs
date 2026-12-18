@@ -726,7 +726,7 @@ impl SessionUi {
         // The turn state at submit time gates the telemetry; an earlier submit
         // still in flight counts as active here.
         let turn_was_active = self.run_busy() || self.prompt_in_flight > 0;
-        self.apply_run_event(RunEvent::Submitted, view);
+        self.apply_run_event(RunEvent::Submitted { generation }, view);
         self.prompt_in_flight += 1;
         let _ = self.prompt_orders.send(PromptOrder {
             client: self.client.clone(),
@@ -872,7 +872,12 @@ impl SessionUi {
                         });
                     }
                 }
-                self.apply_run_event(RunEvent::Admitted, view);
+                self.apply_run_event(
+                    RunEvent::Admitted {
+                        generation: note.generation,
+                    },
+                    view,
+                );
                 // TS `onSubmit`'s finally: the current submit's admitted prompt
                 // restores the stash head it captured, if that is still the head.
                 if note.generation == self.input_submission_generation {
