@@ -16,7 +16,7 @@ System runtime events (command/subagent completions, inbox summaries) arrive in 
 - `rlm.end_turn()`: async; returns turn to user once Ok (other calls in the same message run first; background work keeps running and wakes via notices; raises if unsupported).
 - `rlm.inbox.read(sender=None, inbox_class=None, since_ms=None, before_ms=None, key=None) -> list[RLMInboxMessage]`: drains matching waiting inbox messages oldest-first (daemon-backed sessions; filters by exact `sender`, `inbox_class`, `key` with `inbox_class`, `[since_ms, before_ms)`). Assign the result; read messages leave the inbox.
 - `rlm.inbox.count() -> RLMInboxCount`: waiting count, oldest arrival, and per-class counts without draining.
-- Types: `RLMInboxMessage(inbox_class, sender, key, text, timestamp_ms, meta)`; `RLMInboxCount(count, oldest_ms, by_class)`.
+- Types: `RLMInboxMessage(id, inbox_class, sender, key, text, arrived_at_ms, meta)`; `RLMInboxCount(count, oldest_arrived_at_ms, classes)`.
 
 ## Subagents
 
@@ -30,7 +30,7 @@ Recursive agent tree from depth 0. Persistent subagents message their nuclear fa
 - `rlm.list_subagents() -> list[RLMSubagent]`
 - `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
 - `rlm.rename(new_name: str, *, session_id=None) -> str`: rename self or direct child (handle/row/session_id, never name); sibling-unique.
-- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: non-steering snapshots (`status`, `settled`, `answer`, `error`, optional `tool_uses`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, `board_posts`); `timeout_ms=0` is non-blocking; `wait_any=True` returns on first settle.
+- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: non-steering snapshots (`status`, `settled`, `answer_preview`, `answer_text`, `error`, optional `tool_uses`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, `board_posts`); `timeout_ms=0` is non-blocking; `wait_any=True` returns on first settle.
 - `rlm.progress_note(message: str) -> dict`: <=512-char in-flight progress to parent (~1/10s throttle).
 - Types: `RLMSpawnHandle(rlm_child_id, name, session_dir, model)`; `RLMCreateSessionHandle(active_session_id, session_id, name, session_file, model)`; `RLMSubagent(rlm_child_id, active_session_id, session_id, session_name, session_dir, status, + live activity)`; `RLMModel(provider, id, name, selector)`.
 

@@ -139,6 +139,7 @@ pub(crate) struct CompactionAttempt {
     details: CompactionDetails,
     first_kept_entry: String,
     semantic_compaction: Option<super::semantic_edges::SemanticCompaction>,
+    has_prior_harness_digest: bool,
 }
 
 pub(crate) struct PreparedCompaction {
@@ -238,6 +239,7 @@ pub(crate) fn prepare_attempt(
     file_op_messages.extend(turn_prefix_messages.iter().cloned());
     let details: CompactionDetails =
         details_for(&file_op_messages, &entries, prev_compaction_index);
+    let has_prior_harness_digest = branch_has_prior_harness_digest(&entries);
     Ok(CompactionAttempt {
         session_id: session.get_session_id().to_string(),
         prefix_leaf,
@@ -250,6 +252,7 @@ pub(crate) fn prepare_attempt(
         details,
         first_kept_entry,
         semantic_compaction,
+        has_prior_harness_digest,
     })
 }
 
@@ -536,11 +539,7 @@ pub(crate) async fn summarize_attempt(
         .map(|inputs| {
             let render =
                 super::harness_digest::HarnessDigestInputs::render_with_fingerprint(inputs);
-            if render.is_empty {
-                (None, None)
-            } else {
-                (Some(render.digest), Some(render.state_fingerprint))
-            }
+            select_compaction_harness_snapshot(render, attempt.has_prior_harness_digest)
         })
         .unwrap_or_default();
     super::compaction_trace::trace(
@@ -605,4 +604,114 @@ pub(crate) fn commit_attempt(
 #[must_use]
 pub fn rebuilt_context_after_compaction(session: &SessionManager) -> Vec<AgentMessage> {
     session.active_context().messages
+}
+
+fn branch_has_prior_harness_digest(entries: &[FileEntry]) -> bool {
+    entries.iter().any(|entry| match entry {
+        FileEntry::CustomMessage { payload, .. } => {
+            payload.custom_type == super::headless::HARNESS_DIGEST_CUSTOM_TYPE
+        }
+        FileEntry::Compaction { payload, .. } => payload.harness_digest.is_some(),
+        _ => false,
+    })
+}
+
+fn select_compaction_harness_snapshot(
+    render: super::harness_digest::HarnessDigestRender,
+    has_prior_harness_digest: bool,
+) -> (Option<String>, Option<String>) {
+    if render.is_empty && !has_prior_harness_digest {
+        (None, None)
+    } else {
+        (Some(render.digest), Some(render.state_fingerprint))
+    }
+}
+
+#[cfg(test)]
+mod harness_snapshot_tests {
+    use super::{branch_has_prior_harness_digest, select_compaction_harness_snapshot};
+    use crate::session_engine::harness_digest::HarnessDigestRender;
+    use pa_types::ai::{UserContent, UserMessage};
+    use pa_types::session::{
+        AgentMessage, CompactionEntry, CustomMessageEntry, EntryBase, FileEntry,
+    };
+
+    fn entry_base(id: &str, parent_id: Option<&str>, ts: &str) -> EntryBase {
+        EntryBase {
+            id: Some(id.to_string()),
+            parent_id: parent_id.map(str::to_string),
+            timestamp: Some(ts.to_string()),
+            rest: serde_json::Map::default(),
+        }
+    }
+
+    #[test]
+    fn empty_harness_omits_snapshot_when_no_prior_digest_exists() {
+        let render = HarnessDigestRender {
+            digest: "empty".to_string(),
+            state_fingerprint: "fp-empty".to_string(),
+            is_empty: true,
+        };
+        assert_eq!(
+            select_compaction_harness_snapshot(render, false),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn cleared_harness_keeps_snapshot_and_supersedes_prior_digest_in_context() {
+        let prior_digest = FileEntry::CustomMessage {
+            base: entry_base("d1", None, "2026-12-18T00:00:00.000Z"),
+            payload: CustomMessageEntry {
+                custom_type: super::super::headless::HARNESS_DIGEST_CUSTOM_TYPE.to_string(),
+                content: UserContent::Text("stale memory".to_string()),
+                display: true,
+                details: None,
+            },
+        };
+        let kept_user = FileEntry::Message {
+            base: entry_base("u1", Some("d1"), "2026-12-18T00:00:01.000Z"),
+            message: AgentMessage::User(UserMessage {
+                content: UserContent::Text("keep me".to_string()),
+                timestamp: 1,
+                rest: serde_json::Map::default(),
+            }),
+        };
+        let before = vec![prior_digest.clone(), kept_user.clone()];
+        assert!(branch_has_prior_harness_digest(&before));
+
+        let render = HarnessDigestRender {
+            digest: "cleared harness".to_string(),
+            state_fingerprint: "fp-empty".to_string(),
+            is_empty: true,
+        };
+        let (digest, fp) = select_compaction_harness_snapshot(render, true);
+        assert_eq!(digest.as_deref(), Some("cleared harness"));
+        assert_eq!(fp.as_deref(), Some("fp-empty"));
+
+        let compaction = FileEntry::Compaction {
+            base: entry_base("c1", Some("u1"), "2026-12-18T00:00:02.000Z"),
+            payload: CompactionEntry {
+                summary: "summary".to_string(),
+                first_kept_entry_id: "u1".to_string(),
+                tokens_before: 100,
+                details: None,
+                from_hook: None,
+                custom_instructions: None,
+                usage: None,
+                harness_digest: digest,
+                harness_state_fingerprint: fp,
+            },
+        };
+        let entries = vec![prior_digest, kept_user, compaction];
+        let rebuilt = crate::session::build_session_context(&entries, Some("c1"));
+        assert!(
+            !rebuilt.messages.iter().any(|message| matches!(
+                message,
+                AgentMessage::Custom(custom)
+                    if custom.custom_type == super::super::headless::HARNESS_DIGEST_CUSTOM_TYPE
+            )),
+            "compaction snapshot must supersede stale pre-compaction digest row"
+        );
+    }
 }
