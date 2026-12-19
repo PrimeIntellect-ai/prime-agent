@@ -305,3 +305,30 @@ fn prepare_compaction_boundary_fallback_and_prior_summary_guard() {
         Err(CompactSkip::TooShort)
     );
 }
+
+/// When a prior compaction retained `first_kept_entry_id` and new summarizable
+/// entries have arrived since, `prepare_compaction` must advance past that
+/// boundary even when the chars/4 estimate stays below `keep_recent_tokens` —
+/// preventing an infinite compaction loop stuck on the same `firstKeptEntryId`.
+#[test]
+fn prepare_compaction_advances_stuck_first_kept_entry_id_after_new_turns() {
+    let entries = vec![
+        raw_user_entry("m1", "retained turn one"),
+        raw_assistant_text_entry("a1", "reply one"),
+        raw_compaction_entry("c1", "m1", "prior summary"),
+        raw_user_entry("m2", "new turn two"),
+        raw_assistant_text_entry("a2", "reply two"),
+    ];
+    let preparation = prepare_compaction(&entries, 20_000).expect("must prepare");
+    assert_eq!(preparation.boundary_start, 0);
+    assert!(
+        preparation.cut.first_kept_entry_index > 0,
+        "first_kept_entry_index must advance past the prior compaction's boundary, got {}",
+        preparation.cut.first_kept_entry_index
+    );
+    assert_ne!(
+        entries[preparation.cut.first_kept_entry_index].id(),
+        Some("m1"),
+        "firstKeptEntryId must not remain stuck on m1"
+    );
+}
