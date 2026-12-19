@@ -42,7 +42,8 @@ async def run(path: str, old_str: str, new_str: str) -> str:
         )
     match_index = content.index(old_str)
     start_line = content.count("\n", 0, match_index) + 1
-    filepath.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
+    updated = content.replace(old_str, new_str, 1)
+    _write_checked_text(filepath, updated, path)
     _record_written(filepath)
     resolved_path = str(filepath.resolve())
     _emit_diff(resolved_path, old_str, new_str, start_line)
@@ -56,6 +57,16 @@ def _check_before_edit(filepath: Path, display_path: str) -> None:
     except ImportError:
         return
     check_before_edit(filepath, display_path=display_path)
+
+
+def _write_checked_text(filepath: Path, updated: str, display_path: str) -> None:
+    """Validate protected settings keys against disk and write ``updated``."""
+    try:
+        from rlm.file_guard import write_checked_text
+    except ImportError:
+        filepath.write_text(updated, encoding="utf-8")
+        return
+    write_checked_text(filepath, updated, display_path=display_path)
 
 
 def _record_written(filepath: Path) -> None:
