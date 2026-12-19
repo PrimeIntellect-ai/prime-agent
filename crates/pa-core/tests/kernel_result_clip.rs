@@ -40,6 +40,7 @@ async fn result_clipping_counts_characters_and_preserves_follow_up_cells() {
         host_handlers: HostRequestHandlers::new(),
         python_skills: Vec::new(),
         snapshot: None,
+        snapshot_mac_key: None,
         bootstrap_code: None,
         stderr_log_path: None,
         on_background_work_settled: None,
