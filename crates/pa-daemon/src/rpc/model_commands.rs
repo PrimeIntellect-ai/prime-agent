@@ -176,6 +176,35 @@ pub(crate) async fn set_thinking_level(
     Ok(ResponseData::Absent)
 }
 
+pub(crate) async fn set_subagent_effort(
+    state: &Arc<RpcState>,
+    payload: &Value,
+) -> Result<ResponseData, String> {
+    let _ops = state.model_ops.lock().await;
+    let level = payload
+        .get("level")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Invalid subagent effort: expected a string".to_string())?;
+    let Some(parsed) = pa_types::ai::subagent_effort_from_str(level) else {
+        return Err(format!(
+            "Invalid subagent effort \"{level}\". Valid values: {}",
+            pa_types::ai::SUBAGENT_EFFORT_LEVELS.join(", ")
+        ));
+    };
+    let cwd = {
+        let handle = state.session.handle_mut().await;
+        handle.engine.set_subagent_effort(Some(parsed)).await;
+        let persistence = handle.engine.session.shared_persistence();
+        let manager = persistence.lock().await;
+        manager.get_cwd().to_path_buf()
+    };
+    let mut settings = pa_core::settings::SettingsManager::create(&cwd, &state.agent_dir);
+    settings
+        .set_default_subagent_effort(parsed)
+        .map_err(|error| error.to_string())?;
+    Ok(ResponseData::Absent)
+}
+
 /// Apply one thinking level (the shared `set`/`cycle` tail): the durable row and the settings
 /// default ride an effective change, and the `thinking_level_changed` session event follows.
 async fn apply_thinking_level(

@@ -588,6 +588,26 @@ impl SessionEngine for AgentSessionEngine {
         Some(self.effective_thinking().wire_name().to_string())
     }
 
+    fn switch_subagent_effort(&self, effort: pa_types::ai::SubagentEffort) -> bool {
+        if self.refine_child.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        *self.subagent_effort.write().expect("subagent effort lock") = Some(effort);
+        if let Some(children) = &self.children {
+            children.set_subagent_effort(Some(effort));
+        }
+        let session = self.session.blocking_lock();
+        if let Some(core) = session.as_deref() {
+            self.runtime
+                .block_on(core.set_subagent_effort(Some(effort)));
+        }
+        true
+    }
+
+    fn effective_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        *self.subagent_effort.read().expect("subagent effort lock")
+    }
+
     /// The built session's assembled prompt (the export embeds it).
     fn export_system_prompt(
         &self,
