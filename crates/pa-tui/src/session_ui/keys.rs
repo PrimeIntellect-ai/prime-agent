@@ -701,18 +701,12 @@ impl SessionUi {
         // Stash with a draft, restore with an empty editor; the manual stash
         // returns only on this key, never on a chat open or switch landing.
         if view.editor.keybindings().matches(&id, "app.prompt.stash") {
-            // A queue browse parks the real draft; leave the browse first so the stash acts on the
-            // user's own draft (the disarmed browse cannot turn the next Enter into a delete).
-            if self.queue_selection.has_draft() {
-                let draft = self.queue_selection.reset();
-                view.editor.set_text(&draft);
-                self.dirty = true;
-            } else if self.queue_selection.is_browsing() {
-                self.queue_selection.reset();
-                self.dirty = true;
+            // Under a queue browse the key moves the edited parked message into the stash.
+            if self.queue_selection.is_browsing() {
+                self.stash_queue_selection(view).await?;
+            } else {
+                self.handle_prompt_stash(view);
             }
-            self.sync_queue_selection(view);
-            self.handle_prompt_stash(view);
             return Ok(());
         }
         // The `/new` flow; fires with a draft too (no editor-text gate).

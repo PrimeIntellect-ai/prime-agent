@@ -200,7 +200,7 @@ impl SessionUi {
     /// The editor draft plus the pasted images its markers still reference;
     /// `None` for a whitespace-only draft. The auto capture paths stash a
     /// restore-on-open head; the manual `app.prompt.stash` capture does not.
-    fn snapshot_prompt_stash(
+    pub(super) fn snapshot_prompt_stash(
         &self,
         view: &AgentView,
         restore_on_open: bool,
@@ -331,6 +331,16 @@ impl SessionUi {
         true
     }
 
+    /// Whether the session's stash already holds a draft (the manual key never clobbers one).
+    pub(super) fn prompt_stash_holds_draft(&self) -> bool {
+        self.prompt_stash
+            .lock()
+            .expect("prompt stash store poisoned")
+            .for_session(&self.stash_session_id)
+            .stash
+            .is_some()
+    }
+
     /// The `app.prompt.stash` action (default ctrl+s): with a draft the key stashes it and clears
     /// the editor; with an empty editor it restores the stashed draft. A session that already holds
     /// a draft keeps it — the manual key never clobbers one.
@@ -341,14 +351,7 @@ impl SessionUi {
             }
             return;
         }
-        let holds_draft = {
-            let mut store = self
-                .prompt_stash
-                .lock()
-                .expect("prompt stash store poisoned");
-            store.for_session(&self.stash_session_id).stash.is_some()
-        };
-        if holds_draft {
+        if self.prompt_stash_holds_draft() {
             self.note("Prompt stash already has a draft", view);
             return;
         }
