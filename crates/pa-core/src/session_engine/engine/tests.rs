@@ -1309,6 +1309,91 @@ async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
 }
 
 #[tokio::test]
+async fn update_model_facts_and_set_subagent_effort_serialize_prompt_rebuilds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let agent_dir = tmp.path().join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let registry_model = |id: &str, input| pa_types::ai::Model {
+        id: id.to_string(),
+        name: id.to_string(),
+        api: "test".to_string(),
+        provider: "test".to_string(),
+        base_url: "http://localhost".to_string(),
+        reasoning: false,
+        thinking_level_map: None,
+        input,
+        cost: pa_types::ai::ModelCost {
+            input: 0.0.into(),
+            output: 0.0.into(),
+            cache_read: 0.0.into(),
+            cache_write: 0.0.into(),
+        },
+        context_window: 100_000,
+        max_tokens: 100,
+        max_tokens_explicit: false,
+        featured: None,
+        serving: None,
+        headers: None,
+        compat: None,
+    };
+    let text_model = registry_model("text", vec![pa_types::ai::ModelInput::Text]);
+    let vision_model = registry_model(
+        "vision",
+        vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image,
+        ],
+    );
+    let agent_model =
+        crate::session_engine::provider_adapter::json_round_trip(&text_model).unwrap();
+    let provider = Arc::new(ScriptedProvider::new(agent_model));
+    let engine = Arc::new(
+        create_session(SessionEngineConfig {
+            cwd,
+            agent_dir,
+            model: crate::session_engine::provider_adapter::json_round_trip(&text_model),
+            model_info: Some(text_model.clone()),
+            stream_fn: Some(provider.stream_fn()),
+            daemonless: true,
+            prewarm_ipython_kernel: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+
+    let guard = engine.system_prompt_inputs.lock().await;
+    let model_task = {
+        let engine = Arc::clone(&engine);
+        let vision_model = vision_model.clone();
+        tokio::spawn(async move {
+            engine.update_model_facts(&vision_model).await;
+        })
+    };
+    let effort_task = {
+        let engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            engine
+                .set_subagent_effort(Some(pa_types::ai::SubagentEffort::High))
+                .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    assert!(!model_task.is_finished());
+    assert!(!effort_task.is_finished());
+    drop(guard);
+
+    model_task.await.unwrap();
+    effort_task.await.unwrap();
+
+    let prompt = engine.system_prompt().await;
+    assert!(prompt.contains("this model can see images"));
+    assert!(prompt.contains("# Subagent effort: high"));
+}
+
+#[tokio::test]
 async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_log() {
     type CapturedContext = (Option<String>, Vec<serde_json::Value>);
 

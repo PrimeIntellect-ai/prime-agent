@@ -145,7 +145,7 @@ pub struct SessionEngine {
     pub skill_diagnostics: Vec<crate::skills::ResourceDiagnostic>,
     pub prompt_templates: Vec<PromptTemplate>,
     pub agents_files: Vec<crate::resources::ContextFile>,
-    system_prompt_inputs: SystemPromptInputs,
+    system_prompt_inputs: tokio::sync::Mutex<SystemPromptInputs>,
     /// The same instance the kernel `goal.*` host handlers reach, so `/goal`
     /// and `goal.complete()` observe one state machine.
     pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
@@ -205,7 +205,7 @@ struct SystemPromptInputs {
     /// Explicit delegation effort (`subagentEffort`): the prompt layer that
     /// states how readily this session spawns subagents. `None` adds no
     /// layer at all.
-    subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
     agent_dir: PathBuf,
 }
 
@@ -233,10 +233,7 @@ impl SystemPromptInputs {
                 daemonless: self.daemonless,
                 cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
-                subagent_effort: *self
-                    .subagent_effort
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                subagent_effort: self.subagent_effort,
             },
         );
         (system_prompt, model_prompts.errors)
@@ -718,7 +715,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // budget arms only where a completion lane exists.
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
-        subagent_effort: std::sync::RwLock::new(config.subagent_effort),
+        subagent_effort: config.subagent_effort,
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);
@@ -1139,7 +1136,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         skill_diagnostics: resources.skill_diagnostics,
         prompt_templates: resources.prompts,
         agents_files: resources.agents_files,
-        system_prompt_inputs,
+        system_prompt_inputs: tokio::sync::Mutex::new(system_prompt_inputs),
         goal_driver,
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
@@ -1164,7 +1161,8 @@ impl SessionEngine {
             provider: model.provider.clone(),
             input: model.input.clone(),
         };
-        let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
+        let inputs = self.system_prompt_inputs.lock().await;
+        let (system_prompt, _) = inputs.build(&model_info);
         self.session.agent().set_system_prompt(system_prompt).await;
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
@@ -1177,13 +1175,10 @@ impl SessionEngine {
     /// from `system_prompt_inputs` so segment order (before appended guidance)
     /// and future model-switch rebuilds stay consistent.
     pub async fn set_subagent_effort(&self, effort: Option<pa_types::ai::SubagentEffort>) {
-        *self
-            .system_prompt_inputs
-            .subagent_effort
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = effort;
+        let mut inputs = self.system_prompt_inputs.lock().await;
+        inputs.subagent_effort = effort;
         if let Some(model_info) = self.turn_boundary.current_model_info() {
-            let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
+            let (system_prompt, _) = inputs.build(&model_info);
             self.session.agent().set_system_prompt(system_prompt).await;
         }
     }
