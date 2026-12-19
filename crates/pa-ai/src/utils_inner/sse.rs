@@ -77,13 +77,13 @@ impl DecoderState {
     fn decode_line(
         &mut self,
         line: &str,
-        pending_buffer_bytes: usize,
         max_bytes: usize,
     ) -> Result<Option<ServerSentEvent>, SseDecodeError> {
         if line.is_empty() {
             return Ok(self.flush());
         }
-        let mut added = line.len();
+        let mut prev_event_len = 0usize;
+        let mut added_field_len = 0usize;
         let parsed = if line.starts_with(':') {
             None
         } else {
@@ -99,22 +99,25 @@ impl DecoderState {
                 None => (line, ""),
             };
             if field_name == "event" {
-                let prev = self.event.as_ref().map_or(0, String::len);
-                added = added.saturating_add(value.len()).saturating_sub(prev);
+                prev_event_len = self.event.as_ref().map_or(0, String::len);
+                added_field_len = value.len();
                 Some((true, value))
             } else if field_name == "data" {
-                added = added.saturating_add(value.len());
+                added_field_len = value.len();
                 Some((false, value))
             } else {
                 None
             }
         };
-        let next_state_bytes = self.buffered_bytes.saturating_add(added);
-        let total = next_state_bytes.saturating_add(pending_buffer_bytes);
-        if total > max_bytes {
+        let next_state_bytes = self
+            .buffered_bytes
+            .saturating_sub(prev_event_len)
+            .saturating_add(line.len())
+            .saturating_add(added_field_len);
+        if next_state_bytes > max_bytes {
             self.clear();
             return Err(SseDecodeError {
-                buffered_bytes: total,
+                buffered_bytes: next_state_bytes,
                 max_bytes,
             });
         }
@@ -163,6 +166,19 @@ impl SseDecoder {
         }
     }
 
+    fn check_line_budget(&mut self, content_len: usize) -> Result<(), SseDecodeError> {
+        let total = self.state.buffered_bytes.saturating_add(content_len);
+        if total > self.max_bytes {
+            self.state.clear();
+            self.buffer.clear();
+            return Err(SseDecodeError {
+                buffered_bytes: total,
+                max_bytes: self.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
     /// Push a decoded UTF-8 chunk into the SSE decoder and return any complete
     /// events.
     ///
@@ -171,96 +187,88 @@ impl SseDecoder {
     /// Returns [`SseDecodeError`] if the buffered partial line plus in-progress
     /// event state exceeds `max_bytes`.
     pub fn push_text(&mut self, text: &str) -> Result<Vec<ServerSentEvent>, SseDecodeError> {
+        // The retained tail is one partial line, already scanned: resume at the
+        // new chunk, one byte early when the tail ends in a held `\r` that this
+        // chunk's first byte may complete as CRLF.
+        #[cfg(test)]
+        {
+            let mut resume = self.buffer.len();
+            if self.buffer.ends_with('\r') {
+                resume -= 1;
+            }
+            self.resume_index.set(resume);
+        }
+
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let mut events = Vec::new();
         let mut remaining = text;
 
-        // Process large chunks incrementally when a single chunk contains line
-        // breaks so normal streams with many events never hit the single-event
-        // byte cap.
-        let mut first_pass = true;
-        while !remaining.is_empty() || first_pass {
-            first_pass = false;
-            let room = self
-                .max_bytes
-                .saturating_sub(self.state.buffered_bytes)
-                .saturating_sub(self.buffer.len());
-            let slice_len = if remaining.len() <= room {
-                remaining.len()
-            } else if let Some(pos) = remaining.as_bytes()
-                [..=room.min(remaining.len().saturating_sub(1))]
-                .iter()
-                .rposition(|b| matches!(b, b'\n' | b'\r'))
-            {
-                pos + 1
-            } else {
-                let total = self
-                    .state
-                    .buffered_bytes
-                    .saturating_add(self.buffer.len())
-                    .saturating_add(remaining.len());
-                self.state.clear();
-                self.buffer.clear();
-                return Err(SseDecodeError {
-                    buffered_bytes: total,
-                    max_bytes: self.max_bytes,
-                });
-            };
-            let piece = &remaining[..slice_len];
-            remaining = &remaining[slice_len..];
-
-            // The retained tail is one partial line, already scanned: resume at the
-            // new chunk, one byte early when the tail ends in a held `\r` that this
-            // chunk's first byte may complete as CRLF.
-            let mut index = self.buffer.len();
-            if self.buffer.ends_with('\r') {
-                index -= 1;
+        // Resolve a chunk-final `\r` held from the previous chunk BEFORE
+        // budgeting `text`: if the next byte is not `\n`, the `\r` completes
+        // the prior line (and may flush the current event) immediately.
+        if self.buffer.ends_with('\r') {
+            self.buffer.pop();
+            if let Some(after_lf) = remaining.strip_prefix('\n') {
+                remaining = after_lf;
             }
-            #[cfg(test)]
-            self.resume_index.set(index);
-            self.buffer.push_str(piece);
-            let mut line_start = 0;
-            let bytes = self.buffer.as_bytes();
-            while index < bytes.len() {
-                let break_len = match bytes[index] {
-                    b'\r' if bytes.get(index + 1) == Some(&b'\n') => 2,
-                    // A chunk-final `\r` may be the first half of a CRLF that the
-                    // next chunk completes. Ending the line here would make that
-                    // `\n` a false blank line, which dispatches the event early and
-                    // splits one response into two.
-                    b'\r' if bytes.get(index + 1).is_none() => break,
-                    b'\r' | b'\n' => 1,
-                    _ => {
-                        index += 1;
-                        continue;
-                    }
-                };
-                let pending_after_line = bytes.len().saturating_sub(index + break_len);
-                let line = &self.buffer[line_start..index];
-                match self
-                    .state
-                    .decode_line(line, pending_after_line, self.max_bytes)
-                {
-                    Ok(Some(event)) => events.push(event),
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.buffer.clear();
-                        return Err(error);
-                    }
-                }
-                index += break_len;
-                line_start = index;
-            }
-            self.buffer.drain(..line_start);
-            let buffered = self.state.buffered_bytes.saturating_add(self.buffer.len());
-            if buffered > self.max_bytes {
-                self.state.clear();
-                self.buffer.clear();
-                return Err(SseDecodeError {
-                    buffered_bytes: buffered,
-                    max_bytes: self.max_bytes,
-                });
+            let line = std::mem::take(&mut self.buffer);
+            if let Some(event) = self.state.decode_line(&line, self.max_bytes)? {
+                events.push(event);
             }
         }
+
+        let bytes = remaining.as_bytes();
+        let mut line_start = 0usize;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let break_len = match bytes[index] {
+                b'\r' if bytes.get(index + 1) == Some(&b'\n') => 2,
+                // A chunk-final `\r` may be the first half of a CRLF that the
+                // next chunk completes. Hold it with the tail line without
+                // counting the terminator byte against `max_bytes`.
+                b'\r' if bytes.get(index + 1).is_none() => break,
+                b'\r' | b'\n' => 1,
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let segment = &remaining[line_start..index];
+            let decoded = if self.buffer.is_empty() {
+                self.state.decode_line(segment, self.max_bytes)
+            } else {
+                let full_len = self.buffer.len().saturating_add(segment.len());
+                self.check_line_budget(full_len)?;
+                self.buffer.push_str(segment);
+                let line = std::mem::take(&mut self.buffer);
+                self.state.decode_line(&line, self.max_bytes)
+            };
+            match decoded {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => {}
+                Err(error) => {
+                    self.buffer.clear();
+                    return Err(error);
+                }
+            }
+            index += break_len;
+            line_start = index;
+        }
+
+        let tail = &remaining[line_start..];
+        if !tail.is_empty() {
+            // Exclude a trailing held `\r` terminator from the content byte
+            // budget so a line filling `max_bytes` followed by split `\r\n`
+            // never trips an off-by-one overflow.
+            let tail_content_len = tail.len() - usize::from(tail.ends_with('\r'));
+            let content_len = self.buffer.len().saturating_add(tail_content_len);
+            self.check_line_budget(content_len)?;
+            self.buffer.push_str(tail);
+        }
+
         Ok(events)
     }
 
@@ -277,7 +285,7 @@ impl SseDecoder {
             if line.ends_with('\r') {
                 line.pop();
             }
-            if let Some(event) = self.state.decode_line(&line, 0, self.max_bytes)? {
+            if let Some(event) = self.state.decode_line(&line, self.max_bytes)? {
                 events.push(event);
             }
         }
@@ -382,7 +390,6 @@ mod tests {
             }]
         );
 
-        // Multi-line data joins with `\n`; comments and unknown fields are skipped.
         let mut decoder = SseDecoder::new();
         let events = decoder
             .push_text("data: line1\r\ndata: line2\r\n\r\n: keep-alive\ndata: x\nid: 3\n\n")
@@ -453,5 +460,62 @@ mod tests {
         let events = decoder.push_text(&chunk).unwrap();
         assert_eq!(events.len(), 20);
         assert!(events.iter().all(|event| event.data == "ok"));
+    }
+
+    #[test]
+    fn multi_event_chunk_near_max_bytes_does_not_charge_later_events() {
+        // Each event uses 46 bytes (26 raw + 20 data), well under 64 bytes,
+        // while the combined chunk is 56 bytes (28 + 28) — previously rejected
+        // because pending bytes of event 2 were charged against event 1.
+        let mut decoder = SseDecoder::with_max_bytes(64);
+        let chunk = "data: 12345678901234567890\n\ndata: abcdefghijabcdefghij\n\n";
+        let events = decoder.push_text(chunk).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "12345678901234567890");
+        assert_eq!(events[1].data, "abcdefghijabcdefghij");
+    }
+
+    #[test]
+    fn shorter_replacement_event_field_frees_previous_event_bytes() {
+        // Retained bytes after `event: a*20` (27 raw + 20 event = 47),
+        // replaced by `event:` (47 - 20 + 6 = 33), then `data: 1234567890`
+        // (33 + 16 + 10 = 59 <= 64).
+        let mut decoder = SseDecoder::with_max_bytes(64);
+        assert!(decoder
+            .push_text("event: aaaaaaaaaaaaaaaaaaaa\n")
+            .unwrap()
+            .is_empty());
+        assert!(decoder.push_text("event:\n").unwrap().is_empty());
+        assert!(decoder.push_text("data: 1234567890\n").unwrap().is_empty());
+        let events = decoder.push_text("\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.as_deref(), Some(""));
+        assert_eq!(events[0].data, "1234567890");
+    }
+
+    #[test]
+    fn held_carriage_return_at_exact_cap_and_before_flush_succeeds() {
+        // Line content is 20 bytes (`data: 12345678901234`), matching the 20-byte
+        // raw line budget with a chunk-final `\r` terminator held back.
+        let mut decoder = SseDecoder::with_max_bytes(34);
+        assert!(decoder
+            .push_text("data: 12345678901234\r")
+            .unwrap()
+            .is_empty());
+        let events = decoder.push_text("\n\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "12345678901234");
+
+        // Held `\r` at the end of a blank line flushes the event when the next
+        // chunk starts with non-`\n`, freeing the budget for the next event.
+        let mut decoder = SseDecoder::with_max_bytes(34);
+        assert!(decoder
+            .push_text("data: 12345678901234\r\n\r")
+            .unwrap()
+            .is_empty());
+        let events = decoder.push_text("data: nextevent12345\n\n").unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].data, "12345678901234");
+        assert_eq!(events[1].data, "nextevent12345");
     }
 }
