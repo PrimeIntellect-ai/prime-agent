@@ -383,3 +383,349 @@ async fn wire_caller_content_type_override_wins() {
         "the wire head: {head}"
     );
 }
+
+fn minimal_sse_done() -> String {
+    let mut sse = [
+        r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        r#"event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#,
+        r#"event: content_block_stop
+data: {"type":"content_block_stop","index":0}"#,
+        r#"event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        r#"event: message_stop
+data: {"type":"message_stop"}"#,
+    ]
+    .join("\n\n");
+    sse.push_str("\n\n");
+    sse
+}
+
+struct CapturedRequest {
+    head: String,
+    body: serde_json::Value,
+}
+
+async fn serve_requests(
+    responses: Vec<(u16, &'static str, String)>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Receiver<Vec<CapturedRequest>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut captured = Vec::with_capacity(responses.len());
+        for (status, content_type, resp_body) in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading request headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end - 4]).to_string();
+            let content_length = wire_header_values(&head, "content-length")
+                .into_iter()
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading request body");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&raw[header_end..header_end + content_length]).unwrap();
+            captured.push(CapturedRequest { head, body });
+            let status_text = if status == 200 { "OK" } else { "Bad Request" };
+            let reply = format!(
+                "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+        let _ = tx.send(captured);
+    });
+    (addr, rx)
+}
+
+fn binding_test_model(addr: std::net::SocketAddr, provider: &str, id: &str) -> Model {
+    serde_json::from_value(json!({
+        "id": id,
+        "name": id,
+        "api": "anthropic-messages",
+        "provider": provider,
+        "baseUrl": format!("http://{addr}"),
+        "reasoning": true,
+        "input": ["text"],
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": 200_000,
+        "maxTokens": 64_000
+    }))
+    .unwrap()
+}
+
+fn context_with_signed_thinking(model_id: &str) -> Context {
+    use crate::types::{
+        AssistantMessage, Message, TextContent, Usage, UserMessage, UserMessageContent,
+    };
+    Context {
+        system_prompt: None,
+        messages: vec![
+            Message::User(UserMessage {
+                content: UserMessageContent::Text("after compaction".into()),
+                timestamp: 1,
+                rest: Map::default(),
+            }),
+            Message::Assistant(AssistantMessage {
+                content: vec![
+                    AssistantContent::Thinking(ThinkingContent {
+                        thinking: "prior thought".into(),
+                        thinking_signature: Some("sig_prior".into()),
+                        redacted: None,
+                        rest: Map::default(),
+                    }),
+                    AssistantContent::Text(TextContent {
+                        text: "prior answer".into(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    }),
+                ],
+                api: "anthropic-messages".into(),
+                provider: "anthropic".into(),
+                model: model_id.into(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                stop_reason_raw: None,
+                error_message: None,
+                timestamp: 2,
+                rest: Map::default(),
+            }),
+            Message::User(UserMessage {
+                content: UserMessageContent::Text("continue".into()),
+                timestamp: 3,
+                rest: Map::default(),
+            }),
+        ],
+        tools: None,
+    }
+}
+
+#[tokio::test]
+async fn fable_5_2_sends_block_binding_and_beta_proactively() {
+    let (addr, rx) = serve_requests(vec![(200, "text/event-stream", minimal_sse_done())]).await;
+    let model = binding_test_model(addr, "anthropic", "fable-5.2");
+    let options = AnthropicOptions {
+        base: StreamOptions {
+            api_key: Some("sk-ant-api-test".into()),
+            ..Default::default()
+        },
+        thinking_enabled: Some(true),
+        ..Default::default()
+    };
+    let result = stream_anthropic(
+        &model,
+        &context_with_signed_thinking(&model.id),
+        Some(&options),
+    )
+    .result()
+    .await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0].body["thinking"],
+        json!({
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": { "prefix_mismatch_behavior": "drop_block" }
+        })
+    );
+    let betas = wire_header_values(&reqs[0].head, "anthropic-beta");
+    assert!(
+        betas
+            .iter()
+            .any(|v| v.contains("thinking-binding-controls-2026-08-01")),
+        "missing beta header in: {}",
+        reqs[0].head
+    );
+}
+
+#[tokio::test]
+async fn non_claude_anthropic_compatible_model_omits_block_binding() {
+    let (addr, rx) = serve_requests(vec![(200, "text/event-stream", minimal_sse_done())]).await;
+    let model = binding_test_model(addr, "xiaomi", "mimo-v2.6-pro");
+    let options = AnthropicOptions {
+        base: StreamOptions {
+            api_key: Some("sk-test".into()),
+            ..Default::default()
+        },
+        thinking_enabled: Some(true),
+        ..Default::default()
+    };
+    let result = stream_anthropic(
+        &model,
+        &context_with_signed_thinking(&model.id),
+        Some(&options),
+    )
+    .result()
+    .await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body["thinking"].get("block_binding"), None);
+    let betas = wire_header_values(&reqs[0].head, "anthropic-beta");
+    assert!(
+        !betas
+            .iter()
+            .any(|v| v.contains("thinking-binding-controls-2026-08-01")),
+        "unexpected beta header in: {}",
+        reqs[0].head
+    );
+}
+
+#[tokio::test]
+async fn claude_model_retries_with_block_binding_on_bound_conversation_400() {
+    let err_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header."
+        }
+    })
+    .to_string();
+    let (addr, rx) = serve_requests(vec![
+        (400, "application/json", err_400),
+        (200, "text/event-stream", minimal_sse_done()),
+    ])
+    .await;
+    let model = binding_test_model(addr, "anthropic", "claude-fable-5.3");
+    let options = AnthropicOptions {
+        base: StreamOptions {
+            api_key: Some("sk-ant-api-test".into()),
+            ..Default::default()
+        },
+        thinking_enabled: Some(true),
+        ..Default::default()
+    };
+    let result = stream_anthropic(
+        &model,
+        &context_with_signed_thinking(&model.id),
+        Some(&options),
+    )
+    .result()
+    .await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].body["thinking"].get("block_binding"), None);
+    assert_eq!(
+        reqs[1].body["thinking"]["block_binding"],
+        json!({ "prefix_mismatch_behavior": "drop_block" })
+    );
+    assert!(
+        wire_header_values(&reqs[1].head, "anthropic-beta")
+            .iter()
+            .any(|v| v.contains("thinking-binding-controls-2026-08-01")),
+        "missing beta on retry: {}",
+        reqs[1].head
+    );
+}
+
+#[tokio::test]
+async fn proactive_block_binding_falls_back_when_endpoint_rejects_beta() {
+    let err_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unexpected value(s) `thinking-binding-controls-2026-08-01` for the `anthropic-beta` header."
+        }
+    })
+    .to_string();
+    let (addr, rx) = serve_requests(vec![
+        (400, "application/json", err_400),
+        (200, "text/event-stream", minimal_sse_done()),
+    ])
+    .await;
+    let model = binding_test_model(addr, "anthropic", "fable-5.2");
+    let options = AnthropicOptions {
+        base: StreamOptions {
+            api_key: Some("sk-ant-api-test".into()),
+            ..Default::default()
+        },
+        thinking_enabled: Some(true),
+        ..Default::default()
+    };
+    let result = stream_anthropic(
+        &model,
+        &context_with_signed_thinking(&model.id),
+        Some(&options),
+    )
+    .result()
+    .await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].body["thinking"].get("block_binding").is_some());
+    assert_eq!(reqs[1].body["thinking"].get("block_binding"), None);
+    assert!(
+        !wire_header_values(&reqs[1].head, "anthropic-beta")
+            .iter()
+            .any(|v| v.contains("thinking-binding-controls-2026-08-01")),
+        "unexpected beta on fallback: {}",
+        reqs[1].head
+    );
+}
+
+#[tokio::test]
+async fn disabled_thinking_retries_by_stripping_mismatched_thinking_blocks() {
+    let err_400 = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+        }
+    })
+    .to_string();
+    let (addr, rx) = serve_requests(vec![
+        (400, "application/json", err_400),
+        (200, "text/event-stream", minimal_sse_done()),
+    ])
+    .await;
+    let model = binding_test_model(addr, "anthropic", "claude-opus-5-6");
+    let options = AnthropicOptions {
+        base: StreamOptions {
+            api_key: Some("sk-ant-api-test".into()),
+            ..Default::default()
+        },
+        thinking_enabled: Some(false),
+        ..Default::default()
+    };
+    let result = stream_anthropic(
+        &model,
+        &context_with_signed_thinking(&model.id),
+        Some(&options),
+    )
+    .result()
+    .await;
+    assert_eq!(result.stop_reason, StopReason::Stop);
+    let reqs = rx.await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[1].body["messages"][1]["content"],
+        json!([{"type": "text", "text": "prior answer"}])
+    );
+}
