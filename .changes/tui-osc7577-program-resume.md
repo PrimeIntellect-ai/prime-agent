@@ -1,1 +1,0 @@
-- Let Rex restore the active saved chat or agents view after a terminal restart. Quitting Prime Agent intentionally clears the restore command.

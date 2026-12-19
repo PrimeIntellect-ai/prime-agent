@@ -1,1 +1,0 @@
-- Switched the `continuous.yml` Linux GNU build container from Docker Hub to `mirror.gcr.io/library/ubuntu` with the same pinned multi-arch 22.04 digest used by `release.yml`, avoiding anonymous Docker Hub pull rate limits.

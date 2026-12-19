@@ -1,2 +1,0 @@
-- The artifact skill creates Spaces with `--space-sdk static`, so publishing works with `hf` 1.21 and later.
-- Escape in `/resume` now exits the picker when the chat that opened it was stopped or deleted, instead of repeating the "no longer running" notice.

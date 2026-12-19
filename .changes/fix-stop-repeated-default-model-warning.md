@@ -1,1 +1,0 @@
-- Fixed stale default-model fallback warning reappearing after switching models.

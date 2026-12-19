@@ -1,1 +1,0 @@
-- Kept billed usage on compactions and branch summaries whose provider reports token buckets or cost but a zero `totalTokens` (#4500); they now bill through the same rule as `ModelUsage::new` instead of dropping the usage.
