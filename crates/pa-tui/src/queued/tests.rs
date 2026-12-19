@@ -400,6 +400,7 @@ fn keys() -> QueueBrowseKeys {
         move_earlier: "ctrl+alt+up".to_string(),
         move_later: "ctrl+alt+down".to_string(),
         follow_up: "alt+enter".to_string(),
+        stash: "ctrl+s".to_string(),
     }
 }
 
@@ -668,7 +669,7 @@ fn browse_header_quotes_lane_index_and_keys() {
     };
     assert_eq!(
         browse_header_text(&selected, &keys()),
-        "steering 1 \u{00b7} alt+up/alt+down browse \u{00b7} ctrl+alt+up/ctrl+alt+down reorder \u{00b7} enter steers \u{00b7} alt+enter queues \u{00b7} empty deletes"
+        "steering 1 \u{00b7} alt+up/alt+down browse \u{00b7} ctrl+alt+up/ctrl+alt+down reorder \u{00b7} enter steers \u{00b7} alt+enter queues \u{00b7} ctrl+s stashes \u{00b7} empty deletes"
     );
 }
 
