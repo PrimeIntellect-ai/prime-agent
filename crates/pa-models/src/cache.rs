@@ -566,13 +566,12 @@ impl<T: Clone + Send + Sync + 'static> Drop for SettleOnDrop<'_, T> {
 async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> RefreshResult<T> {
     loop {
         let notified = inflight.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(result) = inflight.result.get() {
             return result.clone();
         }
         notified.await;
-        if let Some(result) = inflight.result.get() {
-            return result.clone();
-        }
     }
 }
 
@@ -747,5 +746,27 @@ mod tests {
                 ParseOrigin::Disk,
             ]
         );
+    }
+
+    #[test]
+    fn await_inflight_registers_enabled_waiter_and_wakes_on_notify_waiters() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let inflight = Arc::new(InFlight::<String>::new());
+        let mut wait = Box::pin(await_inflight(Arc::clone(&inflight)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending));
+
+        let _ = inflight
+            .result
+            .set(RefreshResult::ok(Some("fresh".to_string())));
+        inflight.notify.notify_waiters();
+
+        match Pin::new(&mut wait).poll(&mut cx) {
+            Poll::Ready(res) => assert_eq!(res.value.as_deref(), Some("fresh")),
+            Poll::Pending => panic!("expected await_inflight to resolve after notify_waiters"),
+        }
     }
 }

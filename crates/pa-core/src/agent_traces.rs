@@ -234,6 +234,8 @@ impl TraceUploadCancel {
     pub async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
@@ -740,4 +742,23 @@ pub fn log_agent_trace_outcome(
             crate::session::manager::format_iso_now()
         ),
     );
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::TraceUploadCancel;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn trace_upload_cancel_wait_wakes_on_cancel_after_registration() {
+        let cancel = TraceUploadCancel::new();
+        let mut wait = Box::pin(cancel.wait());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+
+        cancel.cancel();
+        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
+    }
 }

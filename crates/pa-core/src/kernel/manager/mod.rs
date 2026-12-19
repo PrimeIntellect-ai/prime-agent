@@ -301,10 +301,13 @@ impl MemoSlot {
 
     async fn wait(&self) -> anyhow::Result<()> {
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.done.load(Ordering::SeqCst) {
                 return self.outcome();
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 
