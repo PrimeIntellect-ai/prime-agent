@@ -57,14 +57,16 @@ pub fn overview_for_prompt(state: &HarnessState) -> String {
             let arguments_text =
                 if entry.kind == RefinementKind::Skill && !entry.arguments.is_empty() {
                     let serialized = serde_json::to_string(&entry.arguments).unwrap_or_default();
-                    format!(" args={}", &serialized[..serialized.len().min(240)])
+                    let truncated: String = serialized.chars().take(240).collect();
+                    format!(" args={truncated}")
                 } else {
                     String::new()
                 };
             let reference_text =
                 if entry.kind == RefinementKind::Skill && !entry.reference.is_empty() {
                     let serialized = serde_json::to_string(&entry.reference).unwrap_or_default();
-                    format!(" ref={}", &serialized[..serialized.len().min(240)])
+                    let truncated: String = serialized.chars().take(240).collect();
+                    format!(" ref={truncated}")
                 } else {
                     String::new()
                 };
@@ -744,5 +746,41 @@ mod tests {
             headers: None,
             compat: None,
         }
+    }
+
+    #[test]
+    fn overview_for_prompt_truncates_multibyte_utf8_skill_fields_without_panicking() {
+        let mut state = crate::refinement::empty_harness_state();
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("query".to_string(), serde_json::json!("🚀é".repeat(180)));
+        let mut reference = serde_json::Map::new();
+        reference.insert("type".to_string(), serde_json::json!("python"));
+        reference.insert("note".to_string(), serde_json::json!("日本語".repeat(150)));
+        state
+            .entries
+            .get_mut(&RefinementKind::Skill)
+            .unwrap()
+            .insert(
+                "utf8_skill".to_string(),
+                crate::refinement::HarnessEntry {
+                    id: "utf8_skill".to_string(),
+                    kind: RefinementKind::Skill,
+                    title: "UTF-8 skill".to_string(),
+                    content: "Handles multi-byte payloads.".to_string(),
+                    path: "general".to_string(),
+                    scope: Some(HarnessScope::Global),
+                    reference,
+                    arguments,
+                    metadata: serde_json::Map::default(),
+                    source: "agent".to_string(),
+                    created_at: "2026-12-19T00:00:00.000Z".to_string(),
+                    updated_at: "2026-12-19T00:00:00.000Z".to_string(),
+                    version: 1,
+                },
+            );
+        let overview = overview_for_prompt(&state);
+        assert!(overview.contains("utf8_skill"));
+        assert!(overview.contains("args="));
+        assert!(overview.contains("ref="));
     }
 }
