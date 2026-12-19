@@ -213,6 +213,16 @@ pub(crate) fn build_params(
         }
     }
 
+    // A gateway's own top-level `provider` object. `providerBody` wins over the
+    // OpenRouter-shaped `openRouterRouting` when both are configured.
+    if let Some(provider_body) = compat
+        .provider_body
+        .as_ref()
+        .filter(|body| !body.is_empty())
+    {
+        params.insert("provider".into(), Value::Object(provider_body.clone()));
+    }
+
     if model.base_url.contains("ai-gateway.vercel.sh") {
         if let Some(crate::types::CompatKind::OpenAiCompletions(compat)) = model.compat_kind() {
             if let Some(routing) = &compat.as_ref().vercel_gateway_routing {
@@ -551,6 +561,51 @@ mod tests {
             !gateway.contains_key("service_tier"),
             "gateways never receive the field"
         );
+    }
+
+    /// A configured `providerBody` reaches the wire as the top-level `provider` object, for gateways
+    /// such as Zenmux that route per request (`{"routing":{"type":"priority","primary_factor":"price"}}`).
+    #[test]
+    fn forwards_the_verbatim_provider_body() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash",
+            "api": "openai-completions", "provider": "zenmux",
+            "baseUrl": "https://zenmux.ai/api/v1", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000, "maxTokens": 16_384,
+            "compat": {
+                "providerBody": {
+                    "routing": { "type": "priority", "primary_factor": "price" }
+                }
+            }
+        }))
+        .expect("the model with providerBody parses");
+        let params = reasoning_params_for(&model, ModelThinkingLevel::Off);
+        assert_eq!(
+            params.get("provider"),
+            Some(&json!({
+                "routing": { "type": "priority", "primary_factor": "price" }
+            }))
+        );
+    }
+
+    /// `providerBody` replaces the OpenRouter-shaped `openRouterRouting` when both are configured.
+    #[test]
+    fn the_provider_body_wins_over_open_router_routing() {
+        let model = serde_json::from_value::<Model>(json!({
+            "id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash",
+            "api": "openai-completions", "provider": "openrouter",
+            "baseUrl": "https://openrouter.ai/api/v1", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000, "maxTokens": 16_384,
+            "compat": {
+                "openRouterRouting": { "order": ["a"] },
+                "providerBody": { "sort": "price" }
+            }
+        }))
+        .expect("the model with both routing settings parses");
+        let params = reasoning_params_for(&model, ModelThinkingLevel::Off);
+        assert_eq!(params.get("provider"), Some(&json!({ "sort": "price" })));
     }
 
     /// A compiled fallback catalog entry, straight from `models_generated` (the conservative

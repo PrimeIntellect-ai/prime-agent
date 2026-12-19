@@ -299,7 +299,10 @@ pub fn merge_compat(base: Option<&ModelCompat>, over: Option<ModelCompat>) -> Op
     let mut merged = base.map(|compat| compat.raw.clone()).unwrap_or_default();
     for (key, value) in over.raw {
         // Routing sub-objects merge instead of replacing.
-        if matches!(key.as_str(), "openRouterRouting" | "vercelGatewayRouting") {
+        if matches!(
+            key.as_str(),
+            "openRouterRouting" | "providerBody" | "vercelGatewayRouting"
+        ) {
             if let (Some(existing), Some(incoming)) = (
                 merged.get(&key).and_then(|v| v.as_object()).cloned(),
                 value.as_object(),
@@ -758,5 +761,23 @@ mod tests {
         let base = compat_from_value(Some(&serde_json::json!({ "supportsStore": false }))).unwrap();
         assert_eq!(merge_compat(Some(&base), None), Some(base));
         assert_eq!(merge_compat(None, None), None);
+    }
+
+    #[test]
+    fn merge_compat_merges_provider_body_keys() {
+        let base = compat_from_value(Some(&serde_json::json!({
+            "providerBody": { "routing": { "type": "priority", "primary_factor": "price" } }
+        })));
+        let over = compat_from_value(Some(&serde_json::json!({
+            "providerBody": { "only": ["b"] }
+        })));
+        let merged = merge_compat(base.as_ref(), over).expect("merged compat");
+        assert_eq!(
+            merged.raw.get("providerBody"),
+            Some(&serde_json::json!({
+                "routing": { "type": "priority", "primary_factor": "price" },
+                "only": ["b"]
+            }))
+        );
     }
 }

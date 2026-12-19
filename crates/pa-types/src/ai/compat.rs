@@ -28,6 +28,10 @@ pub struct OpenAiCompletionsCompat {
     pub thinking_format: Option<ThinkingFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_router_routing: Option<OpenRouterRouting>,
+    /// Verbatim top-level `provider` object for gateways with their own per-request routing.
+    /// Zenmux uses `{"routing":{"type":"priority","primary_factor":"price"}}` here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_body: Option<JsonMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vercel_gateway_routing: Option<VercelGatewayRouting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
