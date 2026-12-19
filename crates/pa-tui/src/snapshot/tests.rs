@@ -1879,12 +1879,14 @@ fn decodes_compaction_events() {
         })),
         Some(TurnUpdate::CompactionSummaryDelta {
             delta: "The session covered the goal.".to_string(),
+            reset: false,
         })
     );
     assert_eq!(
         event_to_update(&json!({ "type": "compaction_summary_delta" })),
         Some(TurnUpdate::CompactionSummaryDelta {
             delta: String::new(),
+            reset: false,
         })
     );
 }

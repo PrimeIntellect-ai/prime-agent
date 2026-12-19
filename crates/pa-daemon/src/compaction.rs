@@ -298,6 +298,10 @@ pub(crate) fn compaction_summary_delta_event(delta: &str) -> Value {
     json!({ "type": "compaction_summary_delta", "delta": delta })
 }
 
+pub(crate) fn compaction_summary_reset_event() -> Value {
+    json!({ "type": "compaction_summary_delta", "delta": "", "reset": true })
+}
+
 /// The client-facing `CompactionResult` of a successful compaction (TS `_performCompaction`'s
 /// return): summary, firstKeptEntryId, tokensBefore, and the entry's file-op `details` verbatim.
 /// `usage` never rides the wire result.

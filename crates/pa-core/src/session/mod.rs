@@ -299,7 +299,25 @@ pub struct SessionContext {
 
 /// Walk the parent chain from the leaf, reconstructing the model context
 /// (summary-first when a compaction is on the path).
+#[must_use]
 pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> SessionContext {
+    build_session_context_with_cutoff(entries, leaf_id, None)
+}
+
+#[must_use]
+pub fn build_session_context_prefix(
+    entries: &[FileEntry],
+    leaf_id: Option<&str>,
+    end_entry_index: usize,
+) -> Vec<AgentMessage> {
+    build_session_context_with_cutoff(entries, leaf_id, Some(end_entry_index)).messages
+}
+
+fn build_session_context_with_cutoff(
+    entries: &[FileEntry],
+    leaf_id: Option<&str>,
+    cutoff_entry_index: Option<usize>,
+) -> SessionContext {
     let by_id: HashMap<String, usize> = entries
         .iter()
         .enumerate()
@@ -449,7 +467,7 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             _ => unreachable!("compaction index checked above"),
         };
         let first_kept_id = payload.first_kept_entry_id.clone();
-        let mut retained: Vec<AgentMessage> = Vec::new();
+        let mut retained: Vec<(usize, AgentMessage)> = Vec::new();
         let mut found_first_kept = false;
         for &index in &path[..path.partition_point(|&i| i < compaction_index)] {
             if Some(entries[index].id().unwrap_or_default().to_string())
@@ -458,7 +476,11 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
                 found_first_kept = true;
             }
             if found_first_kept {
-                append_message(&entries[index], &mut retained, keep_digest_entry_id);
+                let mut slot = Vec::new();
+                append_message(&entries[index], &mut slot, keep_digest_entry_id);
+                for message in slot {
+                    retained.push((index, message));
+                }
             }
         }
         let summary_harness_digest = if summary_yields_snapshot {
@@ -480,12 +502,23 @@ pub fn build_session_context(entries: &[FileEntry], leaf_id: Option<&str>) -> Se
             harness_state_fingerprint: summary_harness_state_fingerprint,
             timestamp: timestamp_to_millis(entries[compaction_index].timestamp()),
         }));
-        messages.extend(retained);
+        messages.extend(
+            retained
+                .into_iter()
+                .filter(|(index, _)| cutoff_entry_index.is_none_or(|end| *index < end))
+                .map(|(_, message)| message),
+        );
         for &index in &path[path.partition_point(|&i| i <= compaction_index)..] {
+            if cutoff_entry_index.is_some_and(|end| index >= end) {
+                break;
+            }
             append_message(&entries[index], &mut messages, keep_digest_entry_id);
         }
     } else {
         for &index in &path {
+            if cutoff_entry_index.is_some_and(|end| index >= end) {
+                break;
+            }
             append_message(&entries[index], &mut messages, keep_digest_entry_id);
         }
     }
