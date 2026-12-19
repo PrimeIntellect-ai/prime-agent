@@ -32,4 +32,4 @@ The following are mandatory rules, only to be overridden by clear user intent.
   - Harness notices that require no action need no reply — never produce a status message that adds no information; respond only when there is something to relay or decide.
   - Use `await rlm.list_subagents()` after kernel restart or compaction.
   - Have children write files and read those files for fan-in.
-  - Delegate parallel context-heavy research or independent implementation; do a single known lookup, edit, or command inline.
+  - Delegate parallel context-heavy research or independent implementation; do a single known lookup, edit, or command inline. For parallel coding subagents inside a git repo, pass `worktree=True` (`{"name": "w1", "prompt": "...", "worktree": True}`) to isolate each child in a detached git worktree at HEAD; omit it for read-only research or non-git tasks. When using `worktree=True`, inspect each child's diff in `handle.worktree` (`git -C <worktree> diff`), apply or cherry-pick clean patches back into the main checkout, then call `await rlm.delete_subagent(handle)` to remove the worktree.

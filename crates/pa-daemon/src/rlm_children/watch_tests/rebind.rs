@@ -106,6 +106,7 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
         active_session_id: "child-old".to_string(),
         session_id: Some("dur-child-1".to_string()),
         session_dir: child_dir.to_string_lossy().to_string(),
+        worktree: None,
         model: "p/m".to_string(),
         label: "builder".to_string(),
         started_at_ms: 1,

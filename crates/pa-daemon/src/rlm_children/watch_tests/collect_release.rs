@@ -100,6 +100,7 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             subagent_effort: None,
             kind: pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent,
             cwd: None,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })
@@ -114,6 +115,7 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
             subagent_effort: None,
             kind: pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent,
             cwd: None,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         })

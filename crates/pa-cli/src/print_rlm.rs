@@ -162,6 +162,8 @@ pub(crate) struct InlineChild {
     /// never outlives the child.
     retry_cancel: Arc<PrintRetryCancel>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    worktree: Mutex<Option<pa_core::session_engine::rlm_worktree::ProvisionedWorktree>>,
+    worktree_root: Option<String>,
     state: Mutex<InlineChildState>,
 }
 
@@ -635,8 +637,9 @@ fn deliver_row(node: &Arc<InlineSessionNode>, row: Value) -> anyhow::Result<()> 
 /// abort any running turn, dispose the kernel with a final namespace
 /// snapshot, and join the driver task. No child kernel may outlive the
 /// print process.
-async fn dispose_child(child: &Arc<InlineChild>) {
+async fn dispose_child(child: &Arc<InlineChild>, remove_worktrees: bool) {
     let mut pending = vec![Arc::clone(child)];
+    let mut worktrees = Vec::new();
     while let Some(current) = pending.pop() {
         {
             let _delivery_guard = current.node.delivery_gate.lock().unwrap();
@@ -652,7 +655,23 @@ async fn dispose_child(child: &Arc<InlineChild>) {
         if let Some(driver) = current.driver.lock().await.take() {
             let _ = driver.await;
         }
+        if remove_worktrees {
+            if let Some(wt) = current.worktree.lock().await.take() {
+                worktrees.push(wt);
+            }
+        }
         pending.extend(std::mem::take(&mut *current.node.children.lock().await));
+    }
+    if !worktrees.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for wt in worktrees.into_iter().rev() {
+                pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                    &wt.repo_root,
+                    &wt.worktree_root,
+                );
+            }
+        })
+        .await;
     }
 }
 
@@ -666,7 +685,7 @@ pub(crate) async fn dispose_inline_subagents(root: &Arc<InlineSessionNode>) {
     root.activity.notify_waiters();
     let children = std::mem::take(&mut *root.children.lock().await);
     for child in children {
-        dispose_child(&child).await;
+        dispose_child(&child, false).await;
     }
 }
 
@@ -823,6 +842,33 @@ impl RlmSubagentHost for InlineHost {
                     .as_deref(),
                 &child_id,
             )?;
+            let provisioned_worktree = if request.worktree {
+                let cwd_for_wt = config.cwd.clone();
+                let child_dir_for_wt = child_dir.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        pa_core::session_engine::rlm_worktree::provision_child_worktree(
+                            &cwd_for_wt,
+                            &child_dir_for_wt,
+                        )
+                    })
+                    .await
+                    .map_err(|err| anyhow::anyhow!("worktree provisioning join failed: {err}"))??,
+                )
+            } else {
+                None
+            };
+            let recipe = if let Some(wt) = &provisioned_worktree {
+                let mut options = recipe.options.clone();
+                options.config.cwd.clone_from(&wt.child_cwd);
+                Arc::new(PrintRecipe {
+                    options,
+                    faux: recipe.faux.clone(),
+                })
+            } else {
+                recipe
+            };
+            let config = &recipe.options.config;
             let mut child_manager = if let Some(parent_file) = &node.session_file {
                 let mut manager =
                     pa_core::session::manager::SessionManager::persisted(&config.cwd, &child_dir);
@@ -841,9 +887,18 @@ impl RlmSubagentHost for InlineHost {
             if let Some(board_path) = &node.board_path {
                 child_manager.set_ephemeral_board_path(board_path.clone());
             }
-            child_manager
-                .append_session_info(&name)
-                .map_err(anyhow::Error::from)?;
+            if let Err(error) = child_manager.append_session_info(&name) {
+                if let Some(wt) = provisioned_worktree {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                            &wt.repo_root,
+                            &wt.worktree_root,
+                        );
+                    })
+                    .await;
+                }
+                return Err(anyhow::Error::from(error));
+            }
             let child_node = Arc::new(InlineSessionNode {
                 session_id: child_manager.get_session_id().to_string(),
                 session_file: child_manager
@@ -881,7 +936,7 @@ impl RlmSubagentHost for InlineHost {
                     .as_ref()
                     .and_then(|factory| factory.contract.clone()),
             };
-            let headless = crate::print_runtime::build_engine(
+            let headless = match crate::print_runtime::build_engine(
                 &recipe.options,
                 recipe.faux.as_ref(),
                 Some(child_manager),
@@ -889,7 +944,24 @@ impl RlmSubagentHost for InlineHost {
                 &HeadlessEmbedding::Child(Box::new(overrides)),
             )
             .await
-            .map_err(anyhow::Error::msg)?;
+            {
+                Ok(headless) => headless,
+                Err(error) => {
+                    if let Some(wt) = provisioned_worktree {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                                &wt.repo_root,
+                                &wt.worktree_root,
+                            );
+                        })
+                        .await;
+                    }
+                    return Err(anyhow::Error::msg(error));
+                }
+            };
+            let worktree_root_str = provisioned_worktree
+                .as_ref()
+                .map(|wt| wt.worktree_root.to_string_lossy().into_owned());
             let engine = Arc::new(headless.engine);
             let _ = child_node.engine.set(Arc::downgrade(&engine));
             let child = Arc::new(InlineChild {
@@ -901,6 +973,8 @@ impl RlmSubagentHost for InlineHost {
                 api_key: headless.api_key,
                 retry_cancel: Arc::new(PrintRetryCancel::new()),
                 driver: Mutex::new(None),
+                worktree: Mutex::new(provisioned_worktree),
+                worktree_root: worktree_root_str.clone(),
                 state: Mutex::new(InlineChildState {
                     status: "running",
                     settled: false,
@@ -918,6 +992,15 @@ impl RlmSubagentHost for InlineHost {
             if node.is_disposed() {
                 drop(children);
                 engine.dispose_kernel().await;
+                if let Some(wt) = child.worktree.lock().await.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                            &wt.repo_root,
+                            &wt.worktree_root,
+                        );
+                    })
+                    .await;
+                }
                 anyhow::bail!("Cannot spawn from a disposed inline session");
             }
             children.push(Arc::clone(&child));
@@ -946,6 +1029,7 @@ impl RlmSubagentHost for InlineHost {
                 name,
                 session_dir: child_node.session_dir.clone(),
                 model: selector,
+                worktree: worktree_root_str,
             })
         })
     }
@@ -978,7 +1062,7 @@ impl RlmSubagentHost for InlineHost {
             let was_running = !child.state.lock().await.settled;
             // Cancel the child and its subtree: runs abort, kernels get
             // their final snapshots, drivers join.
-            dispose_child(&child).await;
+            dispose_child(&child, true).await;
             let unsettled = child_is_unsettled(&child).await;
             let entry = {
                 let mut state = child.state.lock().await;
@@ -1186,6 +1270,7 @@ fn roster_entry(
         replied_since_task: Some(state.replied_since_task),
         progress_note: None,
         label: None,
+        worktree: child.worktree_root.clone(),
         last_activity_at: Some(state.started_at_ms),
         activity_stale_ms: None,
     }
@@ -1402,6 +1487,7 @@ mod tests {
             subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
+            worktree: false,
             spawned_by_request_id: None,
             factory: None,
         });
@@ -1453,6 +1539,7 @@ mod tests {
                 subagent_effort: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
+                worktree: false,
                 spawned_by_request_id: None,
                 factory: None,
             })

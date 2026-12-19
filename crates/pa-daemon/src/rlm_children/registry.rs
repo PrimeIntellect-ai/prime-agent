@@ -34,6 +34,10 @@ impl SupervisorChildSessionsInner {
             session_id: record.session_id.clone(),
             session_name: record.session_name.clone(),
             session_dir: record.session_dir.clone(),
+            worktree: record
+                .worktree
+                .as_ref()
+                .map(|wt| wt.worktree_root.to_string_lossy().into_owned()),
             started_at_ms: record.started_at_ms,
             status: record.roster_status(),
             factory: record.factory,
@@ -226,6 +230,7 @@ impl SupervisorChildSessionsInner {
                     }));
             }
             self.finish_retirement(record).await;
+            self.cleanup_deleted_child_worktrees(record).await;
             return Ok("deleted");
         }
         if self
@@ -242,6 +247,29 @@ impl SupervisorChildSessionsInner {
 
     /// A child whose session is already gone is a completed no-op; every
     /// other close failure is kept (walk all children, rethrow the first error).
+    pub(super) async fn cleanup_deleted_child_worktrees(&self, record: &Arc<Mutex<ChildRecord>>) {
+        let (worktree, session_id) = {
+            let mut record = record.lock().await;
+            (record.worktree.take(), record.session_id.clone())
+        };
+        let agent_dir = self.agent_dir.clone();
+        if worktree.is_some() || session_id.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                pa_core::session_engine::rlm_worktree::remove_descendant_worktrees(
+                    &agent_dir,
+                    session_id.as_deref(),
+                );
+                if let Some(wt) = worktree {
+                    pa_core::session_engine::rlm_worktree::remove_child_worktree(
+                        &wt.repo_root,
+                        &wt.worktree_root,
+                    );
+                }
+            })
+            .await;
+        }
+    }
+
     pub(super) async fn close_children_inner(&self, reason: ChildCloseReason) -> Result<()> {
         let children = self.children.lock().await.clone();
         let mut close_error = None;
@@ -554,6 +582,9 @@ fn ledger_child_records(
                 .parent()
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            worktree: child
+                .parent()
+                .and_then(pa_core::session_engine::rlm_worktree::detect_child_worktree),
             model: display
                 .as_ref()
                 .and_then(|display| display.model.as_ref())
