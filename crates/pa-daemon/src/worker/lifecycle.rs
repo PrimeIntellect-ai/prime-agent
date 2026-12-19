@@ -202,6 +202,8 @@ impl Worker {
             // the two still wakes this waiter (`notify_waiters` reaches
             // registered futures).
             let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let core = self.core.lock().unwrap();
                 if !core.busy && !core.compacting {
@@ -722,6 +724,8 @@ impl Worker {
             // that settles between the read and the await still wakes
             // this waiter.
             let settled = children.settle_notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             if !children.any_running().await {
                 // A settle funnel queues its terminal-notice follow-up BEFORE it
                 // marks the run settled, so one more idle wait drains the owed
@@ -940,6 +944,8 @@ impl Worker {
                 return;
             };
             let settled = children.settle_notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
             let idle = self.idle_notify.notified();
             tokio::pin!(idle);
             idle.as_mut().enable();
@@ -1902,6 +1908,45 @@ mod tests {
         assert!(
             engine.refine_child(),
             "the replacement rebind dropped the refinement-child lane"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_session_work_settled_registers_notify_before_first_await() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = WorkerConfig {
+            socket_path: dir.path().join("w.sock"),
+            supervisor_socket_path: std::path::PathBuf::new(),
+            token: "t".to_string(),
+            worker_instance_id: String::new(),
+            active_session_id: "settled-wakeup".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: Some(true),
+            script: None,
+        };
+        let worker = Worker::new(config, None);
+        worker.core.lock().unwrap().busy = true;
+
+        let mut wait = Box::pin(worker.await_session_work_settled());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            Pin::new(&mut wait).poll(&mut cx),
+            Poll::Pending,
+            "first poll registers the enabled Notified waiter while busy"
+        );
+
+        worker.core.lock().unwrap().busy = false;
+        worker.idle_notify.notify_waiters();
+
+        assert_eq!(
+            Pin::new(&mut wait).poll(&mut cx),
+            Poll::Ready(()),
+            "enabled waiter must observe notify_waiters() without missing the wakeup"
         );
     }
 }
