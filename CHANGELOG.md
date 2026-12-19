@@ -2,6 +2,10 @@
 
 Release notes for Prime Agent. Historical TypeScript release notes are recorded in the [TypeScript changelog](https://github.com/PrimeIntellect-ai/prime-agent/blob/v0.9.8/packages/coding-agent/CHANGELOG.md).
 
+## [0.10.10] - 2026-12-19
+
+- Update the default Prime Inference launch model to `PrimeIntellect/INTELLECT-4`.
+
 ## [0.10.9] - 2026-12-19
 
 - Updated `serde`, `serde_core`, and `serde_derive` off yanked `1.0.229` in `Cargo.lock`.

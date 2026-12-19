@@ -1,1 +1,0 @@
-- Update the default Prime Inference launch model to `PrimeIntellect/INTELLECT-4`.
