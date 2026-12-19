@@ -106,27 +106,27 @@ fn session_model(
     settings: &SettingsManager,
     agent_dir: &std::path::Path,
 ) -> anyhow::Result<pa_types::ai::Model> {
-    let registry = pa_core::models::ModelRegistry::create(
+    let mut registry = pa_core::models::ModelRegistry::create(
         pa_core::auth::AuthStorage::create(agent_dir),
         agent_dir.join("models.json"),
     );
-    let all = registry.get_all();
     if let Some(selector) = selector {
-        let resolved = pa_core::models::resolve_cli_model(None, selector, all);
+        let resolved = pa_core::models::resolve_cli_model(None, selector, registry.get_all());
         return resolved
             .model
             .ok_or_else(|| anyhow::anyhow!(resolved.error.unwrap_or_default()));
     }
     let available: Vec<pa_types::ai::Model> =
         registry.get_available().into_iter().cloned().collect();
+    let live_models = registry.live_prime_inference_models();
     pa_core::models::find_startup_model(&pa_core::models::InitialModelOptions {
         cli_provider: None,
         cli_model: None,
         default_provider: settings.get_default_provider(),
         default_model_id: settings.get_default_model(),
-        all_models: all,
+        all_models: registry.get_all(),
         available_models: &available,
-        live_models: &[],
+        live_models: &live_models,
     })
     .ok_or_else(|| anyhow::anyhow!("No models available."))
 }
@@ -317,5 +317,49 @@ mod tests {
             assemble_breakdown(dir.path(), agent_dir.path(), Some("no-such-model-anywhere"))
                 .unwrap_err();
         assert!(error.to_string().contains("not found"), "{error}");
+    }
+
+    #[test]
+    fn session_model_uses_live_prime_inference_models_when_default_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
+        let pi_key = "sk-pi-prompt-live-test";
+        std::fs::write(
+            agent_dir.path().join("auth.json"),
+            serde_json::json!({
+                "prime-inference": {"type": "api_key", "key": pi_key},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let models_dir = agent_dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let live_entries = vec![
+            serde_json::json!({
+                "id": "google/gemini-4-neon",
+                "display_name": "Gemini 4 Neon",
+                "pricing": {"input_usd_per_mtok": 1.25, "output_usd_per_mtok": 10.0},
+            }),
+            serde_json::json!({
+                "id": "z-ai/glm-5.3",
+                "display_name": "GLM 5.3",
+                "pricing": {"input_usd_per_mtok": 1.0, "output_usd_per_mtok": 1.0},
+            }),
+        ];
+        let snapshot = serde_json::json!({
+            "url": format!("{}/models", pa_core::models::PRIME_INFERENCE_BASE_URL),
+            "scope": pa_models::prime_inference::scope_key(pi_key, ""),
+            "fetchedAt": 1_000_000_000_000u64,
+            "payload": {"data": live_entries},
+        });
+        std::fs::write(
+            models_dir.join("prime-inference-models-cache.json"),
+            snapshot.to_string(),
+        )
+        .unwrap();
+        let settings = SettingsManager::create(dir.path(), agent_dir.path());
+        let resolved = session_model(None, &settings, agent_dir.path()).unwrap();
+        assert_eq!(resolved.provider, "prime-inference");
+        assert_eq!(resolved.id, "google/gemini-4-neon");
     }
 }

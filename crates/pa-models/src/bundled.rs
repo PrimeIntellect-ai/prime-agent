@@ -181,7 +181,7 @@ mod tests {
                 .iter()
                 .filter(|m| m.provider == "prime-inference")
                 .count(),
-            110
+            crate::transports::prime_inference_offline_entries().len()
         );
     }
 

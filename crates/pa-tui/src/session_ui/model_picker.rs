@@ -6,7 +6,10 @@ use super::{
     DaemonCommand, Duration, KeyEvent, Map, ModelPicker, ModelPickerAction, ModelPickerOptions,
     Overlay, Result, SessionUi, SetModelOutcome, StatusKind, UI_REQUEST_TIMEOUT_MS,
 };
-use crate::provider_auth::{PRIME_INFERENCE_DEFAULT_MODEL_ID, PRIME_INFERENCE_PROVIDER_ID};
+use crate::provider_auth::{
+    PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID, PRIME_INFERENCE_DEFAULT_MODEL_ID,
+    PRIME_INFERENCE_PROVIDER_ID,
+};
 use serde_json::Value;
 
 /// How long a fetched model catalog stays fresh; a `/model` open past it
@@ -288,10 +291,11 @@ impl SessionUi {
         }
     }
 
-    /// Reads the daemon's current catalog snapshot. When `z-ai/glm-5.3` is unlisted in the
-    /// snapshot (a switch to an unlisted default fails with `"Model not found"`), skips
-    /// `set_model` and syncs the footer from `get_state`. When `z-ai/glm-5.3` is listed or
-    /// `get_model_catalog` fails, applies the canonical default via [`Self::apply_model_selection`].
+    /// Reads the daemon's current catalog snapshot. When neither the default nor the
+    /// compiled fallback Prime Inference model is listed in the snapshot (a switch to
+    /// an unlisted model fails with `"Model not found"`), skips `set_model` and syncs
+    /// the footer from `get_state`. When one is listed or `get_model_catalog` fails,
+    /// applies the preferred default via [`Self::apply_model_selection`].
     pub(crate) async fn apply_prime_inference_default_model(&mut self, view: &mut AgentView) {
         let catalog = self
             .bounded_request(
@@ -314,17 +318,19 @@ impl SessionUi {
         };
         let update = parse_model_catalog_update(&value);
         self.apply_model_catalog(update, view);
-        let has_default = self.model_catalog.iter().any(|model| {
-            model.provider == PRIME_INFERENCE_PROVIDER_ID
-                && model.id == PRIME_INFERENCE_DEFAULT_MODEL_ID
+        let preferred_id = [
+            PRIME_INFERENCE_DEFAULT_MODEL_ID,
+            PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID,
+        ]
+        .into_iter()
+        .find(|candidate| {
+            self.model_catalog.iter().any(|model| {
+                model.provider == PRIME_INFERENCE_PROVIDER_ID && model.id == *candidate
+            })
         });
-        if has_default {
-            self.apply_model_selection(
-                PRIME_INFERENCE_PROVIDER_ID,
-                PRIME_INFERENCE_DEFAULT_MODEL_ID,
-                view,
-            )
-            .await;
+        if let Some(model_id) = preferred_id {
+            self.apply_model_selection(PRIME_INFERENCE_PROVIDER_ID, model_id, view)
+                .await;
             return;
         }
         let state = self
@@ -654,7 +660,7 @@ mod tests {
             let sent = commands.lock().unwrap();
             assert!(
                 !sent.iter().any(|(kind, _)| kind == "set_model"),
-                "no set_model switch should be sent when z-ai/glm-5.3 is absent: {sent:?}"
+                "no set_model switch should be sent when {PRIME_INFERENCE_DEFAULT_MODEL_ID} is absent: {sent:?}"
             );
             assert!(
                 sent.iter().any(|(kind, _)| kind == "get_model_catalog")

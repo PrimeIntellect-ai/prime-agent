@@ -6,6 +6,12 @@
 pub mod subagent_effort;
 pub mod thinking_levels;
 
+/// Preferred default Prime Inference launch model ID (`prime-inference/PrimeIntellect/INTELLECT-4`).
+pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "PrimeIntellect/INTELLECT-4";
+
+/// Compiled offline fallback Prime Inference model ID used when the live catalog is unavailable.
+pub const PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID: &str = "z-ai/glm-5.3";
+
 pub use subagent_effort::{
     inherited_subagent_effort, subagent_effort_from_str, SubagentEffort, SUBAGENT_EFFORT_LEVELS,
 };
