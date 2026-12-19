@@ -1861,8 +1861,12 @@ mod tests {
         let compiled = transports::compiled_models();
         let mut live = transports::prime_inference_offline_entries();
         live.truncate(3);
+        let prime_count = compiled
+            .iter()
+            .filter(|model| model.provider == "prime-inference")
+            .count();
         let merged = merge_prime_inference_models(compiled, Some(&live));
-        assert_eq!(merged.len(), compiled.len() - 110 + 3);
+        assert_eq!(merged.len(), compiled.len() - prime_count + 3);
         let kept = merge_prime_inference_models(compiled, None);
         assert_eq!(kept.len(), compiled.len());
     }
