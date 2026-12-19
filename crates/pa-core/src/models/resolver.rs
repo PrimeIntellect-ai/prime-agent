@@ -160,6 +160,16 @@ pub fn build_fallback_model(
             .iter()
             .copied()
             .find(|model| model.id == default_id)
+            .or_else(|| {
+                (provider == "prime-inference")
+                    .then(|| {
+                        provider_models
+                            .iter()
+                            .copied()
+                            .find(|model| model.id == PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID)
+                    })
+                    .flatten()
+            })
             .unwrap_or(provider_models[0])
             .clone()
     };
@@ -625,7 +635,7 @@ fn first_live_served_model<'a>(
 #[must_use]
 pub fn find_startup_model(options: &InitialModelOptions<'_>) -> Option<Model> {
     find_initial_model(options)
-        .or_else(|| find_preferred_default_model(options.all_models, &[]))
+        .or_else(|| find_preferred_default_model(options.all_models, options.live_models))
         .or_else(|| first_fallback_model(options.all_models))
 }
 
@@ -1177,5 +1187,32 @@ mod tests {
         let initial = find_initial_model(&options).expect("initial model resolves");
         assert_eq!(initial.provider, "prime-inference");
         assert_eq!(initial.id, "PrimeIntellect/INTELLECT-4");
+    }
+
+    #[test]
+    fn fallback_model_prefers_compiled_fallback_when_default_absent() {
+        let mut first = model("prime-inference", "acme/small-model", "Small");
+        first.context_window = 8_192;
+        let mut compiled_fallback = model("prime-inference", "z-ai/glm-5.3", "GLM 5.3");
+        compiled_fallback.context_window = 200_000;
+        let mut default_model = model(
+            "prime-inference",
+            "PrimeIntellect/INTELLECT-4",
+            "INTELLECT-4",
+        );
+        default_model.context_window = 1_048_576;
+
+        let without_default = vec![first.clone(), compiled_fallback.clone()];
+        let rebuilt = build_fallback_model("prime-inference", "custom/public-id", &without_default)
+            .expect("fallback model resolves");
+        assert_eq!(rebuilt.id, "custom/public-id");
+        assert_eq!(rebuilt.context_window, 200_000);
+
+        let with_default = vec![first, compiled_fallback, default_model];
+        let rebuilt_default =
+            build_fallback_model("prime-inference", "custom/public-id", &with_default)
+                .expect("fallback model resolves");
+        assert_eq!(rebuilt_default.id, "custom/public-id");
+        assert_eq!(rebuilt_default.context_window, 1_048_576);
     }
 }
