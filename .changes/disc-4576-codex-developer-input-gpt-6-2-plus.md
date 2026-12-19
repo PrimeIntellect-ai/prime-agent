@@ -1,1 +1,0 @@
-- Generalized `uses_developer_input_for_system_prompt` in `openai-codex-responses` from a `gpt-6.2` prefix check to a numeric GPT `>= 6.2` version check so `gpt-6.3-astra` and later models place reusable system prompts in `input[0]` (`role: "developer"`) and preserve prompt cache reuse across appended turns.

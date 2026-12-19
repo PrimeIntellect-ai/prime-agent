@@ -1,1 +1,0 @@
-- Validated Bedrock EventStream 12-byte prelude CRC and frame length bounds before waiting for `total_len` bytes, and failed the stream at HTTP EOF when undecoded trailing bytes remain.

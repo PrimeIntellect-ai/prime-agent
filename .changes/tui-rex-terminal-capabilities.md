@@ -1,1 +1,0 @@
-- Recognized the Rex terminal (`TERM_PROGRAM=rex` and `TERM=xterm-rex`) for OSC 8 hyperlinks and direct Kitty keyboard protocol enablement.

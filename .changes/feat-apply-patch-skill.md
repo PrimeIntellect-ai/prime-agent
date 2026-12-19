@@ -1,1 +1,0 @@
-- Added the built-in `apply-patch` Python RLM skill (`await apply_patch(patch)`) for atomic multi-hunk and multi-file V4A patches with whole-patch preflight validation, 4-tier unambiguous fuzzy matching, automatic missing parent directory creation, and protected-settings enforcement.
