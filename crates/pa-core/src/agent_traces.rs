@@ -747,18 +747,35 @@ pub fn log_agent_trace_outcome(
 #[cfg(test)]
 mod cancel_tests {
     use super::TraceUploadCancel;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
+    use std::sync::Arc;
 
-    #[test]
-    fn trace_upload_cancel_wait_wakes_on_cancel_after_registration() {
-        let cancel = TraceUploadCancel::new();
-        let mut wait = Box::pin(cancel.wait());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trace_upload_cancel_wait_never_loses_wakeup_under_concurrent_cancel() {
+        for _ in 0..500 {
+            let cancel = TraceUploadCancel::new();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
 
-        cancel.cancel();
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
+            let waiter_cancel = cancel.clone();
+            let waiter_barrier = Arc::clone(&barrier);
+            let waiter = tokio::spawn(async move {
+                waiter_barrier.wait().await;
+                waiter_cancel.wait().await;
+            });
+
+            let notifier_cancel = cancel.clone();
+            let notifier_barrier = Arc::clone(&barrier);
+            let notifier = tokio::spawn(async move {
+                notifier_barrier.wait().await;
+                notifier_cancel.cancel();
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let (w, n) = tokio::join!(waiter, notifier);
+                w.unwrap();
+                n.unwrap();
+            })
+            .await
+            .expect("TraceUploadCancel::wait must not lose a concurrent cancel wakeup");
+        }
     }
 }

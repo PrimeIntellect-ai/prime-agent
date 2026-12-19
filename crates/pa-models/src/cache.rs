@@ -748,25 +748,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn await_inflight_registers_enabled_waiter_and_wakes_on_notify_waiters() {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::{Context, Poll, Waker};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn await_inflight_never_loses_wakeup_under_concurrent_settle() {
+        for iteration in 0..500 {
+            let inflight = Arc::new(InFlight::<usize>::new());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
 
-        let inflight = Arc::new(InFlight::<String>::new());
-        let mut wait = Box::pin(await_inflight(Arc::clone(&inflight)));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending));
+            let waiter_inflight = Arc::clone(&inflight);
+            let waiter_barrier = Arc::clone(&barrier);
+            let waiter = tokio::spawn(async move {
+                waiter_barrier.wait().await;
+                await_inflight(waiter_inflight).await
+            });
 
-        let _ = inflight
-            .result
-            .set(RefreshResult::ok(Some("fresh".to_string())));
-        inflight.notify.notify_waiters();
+            let notifier_inflight = Arc::clone(&inflight);
+            let notifier_barrier = Arc::clone(&barrier);
+            let notifier = tokio::spawn(async move {
+                notifier_barrier.wait().await;
+                let _ = notifier_inflight
+                    .result
+                    .set(RefreshResult::ok(Some(iteration)));
+                notifier_inflight.notify.notify_waiters();
+            });
 
-        match Pin::new(&mut wait).poll(&mut cx) {
-            Poll::Ready(res) => assert_eq!(res.value.as_deref(), Some("fresh")),
-            Poll::Pending => panic!("expected await_inflight to resolve after notify_waiters"),
+            let (res, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let (w, n) = tokio::join!(waiter, notifier);
+                (w.unwrap(), n.unwrap())
+            })
+            .await
+            .expect("await_inflight must not lose a concurrent notify_waiters wakeup");
+            assert_eq!(res.value, Some(iteration));
         }
     }
 }
