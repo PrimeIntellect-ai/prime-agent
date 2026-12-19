@@ -57,9 +57,12 @@ const MAX_HANDLED_HOST_REQUEST_IDS: usize = 1024;
 
 pub type KernelBootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One live background `bash()` handle: its pid, the cell that created
+/// it, and whether an awaited `BashSnapshot` still holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelBashActivity {
     pub pid: i32,
+    pub cell: Option<String>,
     pub awaited_snapshot: bool,
 }
 
@@ -426,6 +429,7 @@ struct Guarded {
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
     kernel_stderr: String,
+    /// Live background `bash()` handles by activity id.
     background_bash_handles: HashMap<String, KernelBashActivity>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
     /// Late agent-message handlers keyed by request id, insertion-ordered with eviction.
@@ -731,6 +735,36 @@ impl ReplKernelManager {
     #[must_use]
     pub fn background_bash_handle_count(&self) -> usize {
         lock(&self.inner.guarded).background_bash_handles.len()
+    }
+
+    /// The cell that created the live background `bash()` handle with
+    /// this pid. The kernel admits a handle's completion notice before it
+    /// releases the handle, so the notice route can still read it.
+    #[must_use]
+    pub fn background_bash_handle_cell(&self, pid: i64) -> Option<String> {
+        lock(&self.inner.guarded)
+            .background_bash_handles
+            .values()
+            .find(|activity| i64::from(activity.pid) == pid)
+            .and_then(|activity| activity.cell.clone())
+    }
+
+    /// Whether a live background `bash()` handle was created by one of
+    /// these cells.
+    #[must_use]
+    pub fn has_background_bash_handle_from(
+        &self,
+        cells: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        lock(&self.inner.guarded)
+            .background_bash_handles
+            .values()
+            .any(|activity| {
+                activity
+                    .cell
+                    .as_ref()
+                    .is_some_and(|cell| cells.contains(cell))
+            })
     }
 
     #[must_use]
