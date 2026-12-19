@@ -5,6 +5,16 @@ check:
 	cargo test --workspace
 	cargo build --release --workspace
 
+# Quick local dev loop: build and run the debug prime-agent binary.
+# Pass flags with `make run ARGS="--print 'hello'"`. The workspace
+# .cargo/config.toml sets DO_NOT_TRACK=1 and refuses the account kernel
+# venv for cargo-run binaries; set PRIME_AGENT_KERNEL_VENV to a scratch
+# dir (or PRIME_AGENT_KERNEL_PYTHON to a prepared Python) for the first
+# kernel bootstrap, which needs network once. Interactive mode spawns a
+# detached dev daemon; stop it with `prime-agent shutdown --force`.
+run:
+	cargo run -p pa-cli --bin prime-agent -- $(ARGS)
+
 
 # Supply-chain gates — local mirrors of the
 # ci.yml workflow jobs. They fail loudly when the tool is missing instead of
@@ -199,7 +209,7 @@ shard-gates:
 	python3 scripts/test_ci_test_shard.py
 	python3 scripts/test_ci_pr_crates.py
 
-.PHONY: check deny windows-cross actionlint glibc-gate release-dry-run continuous-dry-run audit-build package catalog-assets catalog-assets-fixture catalog-assets-gates fold-gates restamp-gates shard-gates perf
+.PHONY: check run deny windows-cross actionlint glibc-gate release-dry-run continuous-dry-run audit-build package catalog-assets catalog-assets-fixture catalog-assets-gates fold-gates restamp-gates shard-gates perf
 
 # Offline packaging contract tests for updaters shipped since Prime Agent 0.6.
 legacy-upgrade-gates:
