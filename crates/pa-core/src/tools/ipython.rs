@@ -1050,7 +1050,7 @@ mod tests {
             if expects_warning {
                 assert!(text.contains(SPIN_WARNING_MESSAGE), "text: {text:?}");
             } else {
-                assert!(!text.contains("harness warning>"), "text: {text:?}");
+                assert!(!text.contains(SPIN_WARNING_MESSAGE), "text: {text:?}");
             }
         }
 
