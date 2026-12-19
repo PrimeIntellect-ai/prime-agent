@@ -1,0 +1,1 @@
+- Improved transcript scroll-follow behavior in the TUI.
