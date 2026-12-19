@@ -279,13 +279,19 @@ pub struct LoadSkillsFromDirResult {
 /// - a directory containing SKILL.md is a skill root; no further recursion
 /// - otherwise direct .md children of the root count as skills
 /// - recurse into subdirectories looking for SKILL.md
+const MAX_DISCOVERY_DEPTH: usize = 32;
+
 #[must_use]
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult {
     let state = DiscoveryState {
         root: dir.to_path_buf(),
         lines: Vec::new(),
     };
-    load_skills_from_dir_internal(dir, source, true, state)
+    let mut visited = std::collections::HashSet::new();
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        visited.insert(canonical);
+    }
+    load_skills_from_dir_internal(dir, source, true, state, &mut visited, 0)
 }
 
 fn load_skills_from_dir_internal(
@@ -293,6 +299,8 @@ fn load_skills_from_dir_internal(
     source: &str,
     include_root_files: bool,
     mut state: DiscoveryState,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
 ) -> LoadSkillsFromDirResult {
     let mut result = LoadSkillsFromDirResult {
         skills: Vec::new(),
@@ -345,7 +353,23 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
-            let sub = load_skills_from_dir_internal(&path, source, false, state.clone());
+            if depth >= MAX_DISCOVERY_DEPTH {
+                continue;
+            }
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !visited.insert(canonical) {
+                continue;
+            }
+            let sub = load_skills_from_dir_internal(
+                &path,
+                source,
+                false,
+                state.clone(),
+                visited,
+                depth + 1,
+            );
             result.skills.extend(sub.skills);
             result.diagnostics.extend(sub.diagnostics);
             continue;
@@ -472,5 +496,57 @@ mod tests {
         write_skill(&dir.path().join("group/visible-demo"), "visible-demo");
 
         assert_eq!(skill_names(dir.path()), vec!["visible-demo"]);
+    }
+}
+
+#[cfg(test)]
+mod discovery_bounds_tests {
+    use super::{load_skills_from_dir, MAX_DISCOVERY_DEPTH};
+
+    #[cfg(unix)]
+    #[test]
+    fn load_skills_from_dir_breaks_cyclic_symlinks_and_keeps_valid_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid-skill");
+        std::fs::create_dir(&valid).unwrap();
+        std::fs::write(
+            valid.join("SKILL.md"),
+            "---
+name: valid-skill
+description: Valid skill
+---
+body
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop-b")).unwrap();
+
+        let result = load_skills_from_dir(dir.path(), "user");
+        assert_eq!(result.skills.len(), 1);
+        assert_eq!(result.skills[0].name, "valid-skill");
+    }
+
+    #[test]
+    fn load_skills_from_dir_stops_past_max_discovery_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = dir.path().to_path_buf();
+        for i in 0..=(MAX_DISCOVERY_DEPTH + 4) {
+            cursor = cursor.join(format!("d{i}"));
+            std::fs::create_dir(&cursor).unwrap();
+        }
+        std::fs::write(
+            cursor.join("SKILL.md"),
+            "---
+name: too-deep
+description: Too deep
+---
+body
+",
+        )
+        .unwrap();
+
+        let result = load_skills_from_dir(dir.path(), "user");
+        assert!(result.skills.is_empty());
     }
 }

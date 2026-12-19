@@ -213,9 +213,20 @@ impl FileKind {
 
 /// Collect all files of a kind under `dir`, honoring ignore rules and
 /// skipping dotfiles and `node_modules`.
+const MAX_DISCOVERY_DEPTH: usize = 32;
+
+fn seed_visited(dir: &Path) -> std::collections::HashSet<PathBuf> {
+    let mut visited = std::collections::HashSet::new();
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        visited.insert(canonical);
+    }
+    visited
+}
+
 pub(crate) fn collect_files(dir: &Path, kind: FileKind) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
-    collect_files_inner(dir, kind, true, &mut matcher, dir)
+    let mut visited = seed_visited(dir);
+    collect_files_inner(dir, kind, true, &mut matcher, dir, &mut visited, 0)
 }
 
 fn collect_files_inner(
@@ -224,6 +235,8 @@ fn collect_files_inner(
     skip_node_modules: bool,
     matcher: &mut IgnoreMatcher,
     root: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if !dir.exists() {
@@ -243,12 +256,23 @@ fn collect_files_inner(
             continue;
         }
         if is_dir {
+            if depth >= MAX_DISCOVERY_DEPTH {
+                continue;
+            }
+            let Ok(canonical) = std::fs::canonicalize(&entry.path) else {
+                continue;
+            };
+            if !visited.insert(canonical) {
+                continue;
+            }
             files.extend(collect_files_inner(
                 &entry.path,
                 kind,
                 skip_node_modules,
                 matcher,
                 root,
+                visited,
+                depth + 1,
             ));
         } else if is_file && kind.matches(&entry.name) {
             files.push(entry.path);
@@ -261,7 +285,8 @@ fn collect_files_inner(
 /// the directory stops the scan there.
 pub(crate) fn collect_skill_entries(dir: &Path, mode: SkillDiscoveryMode) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
-    collect_skill_entries_inner(dir, mode, &mut matcher, dir)
+    let mut visited = seed_visited(dir);
+    collect_skill_entries_inner(dir, mode, &mut matcher, dir, &mut visited, 0)
 }
 
 fn collect_skill_entries_inner(
@@ -269,6 +294,8 @@ fn collect_skill_entries_inner(
     mode: SkillDiscoveryMode,
     matcher: &mut IgnoreMatcher,
     root: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
 ) -> Vec<PathBuf> {
     let mut entries = Vec::new();
     if !dir.exists() {
@@ -312,11 +339,22 @@ fn collect_skill_entries_inner(
         if matcher.ignores(&rel_path, true) {
             continue;
         }
+        if depth >= MAX_DISCOVERY_DEPTH {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(&entry.path) else {
+            continue;
+        };
+        if !visited.insert(canonical) {
+            continue;
+        }
         entries.extend(collect_skill_entries_inner(
             &entry.path,
             mode,
             matcher,
             root,
+            visited,
+            depth + 1,
         ));
     }
     entries
@@ -437,4 +475,60 @@ pub(crate) fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBu
         dir = parent.to_path_buf();
     }
     dirs
+}
+
+#[cfg(test)]
+mod discovery_bounds_tests {
+    use super::{
+        collect_files, collect_skill_entries, FileKind, SkillDiscoveryMode, MAX_DISCOVERY_DEPTH,
+    };
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_files_and_skills_break_cyclic_directory_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("good.md"), "# ok").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(
+            dir.path().join("sub/SKILL.md"),
+            "---
+name: sub
+description: ok
+---
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop_a")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop_b")).unwrap();
+
+        let files = collect_files(dir.path(), FileKind::Markdown);
+        assert!(files.iter().any(|p| p.ends_with("good.md")));
+        assert!(files.iter().any(|p| p.ends_with("sub/SKILL.md")));
+
+        let skills = collect_skill_entries(dir.path(), SkillDiscoveryMode::Pi);
+        assert!(skills.iter().any(|p| p.ends_with("sub/SKILL.md")));
+    }
+
+    #[test]
+    fn collect_files_and_skills_stop_past_max_discovery_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = dir.path().to_path_buf();
+        for i in 0..=(MAX_DISCOVERY_DEPTH + 4) {
+            cursor = cursor.join(format!("d{i}"));
+            std::fs::create_dir(&cursor).unwrap();
+        }
+        std::fs::write(cursor.join("too_deep.md"), "# deep").unwrap();
+        std::fs::write(
+            cursor.join("SKILL.md"),
+            "---
+name: deep
+description: deep
+---
+",
+        )
+        .unwrap();
+
+        assert!(collect_files(dir.path(), FileKind::Markdown).is_empty());
+        assert!(collect_skill_entries(dir.path(), SkillDiscoveryMode::Pi).is_empty());
+    }
 }
