@@ -28,11 +28,11 @@ pub struct EventStreamDecoder {
     poisoned: Option<EventStreamDecodeError>,
 }
 
-/// Unrecoverable event-stream framing corruption: the AWS `EventStream` spec terminates the stream
-/// when either checksum mismatches, so the decoder reports the failure instead of resyncing.
 /// AWS `EventStream` maximum frame size (24 MiB).
 const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
+/// Unrecoverable event-stream framing corruption: the AWS `EventStream` spec terminates the stream
+/// when either checksum mismatches, so the decoder reports the failure instead of resyncing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventStreamDecodeError {
     /// The prelude CRC did not match the first 8 prelude bytes.

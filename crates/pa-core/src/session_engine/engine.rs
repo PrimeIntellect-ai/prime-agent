@@ -760,8 +760,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         let has_service_tier_entry = session.has_service_tier();
         (messages, has_thinking_entry, has_service_tier_entry)
     };
-    // Skill problems report once, when a root session starts fresh: a
-    // revived session or a child of the same cwd would repeat them.
     if let (Some(active_log), Some(origin_log)) = (
         active_conversation_log.as_deref(),
         prompt_conversation_log_path.as_deref(),
@@ -779,6 +777,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             }
         }
     }
+    // Skill problems report once, when a root session starts fresh: a
+    // revived session or a child of the same cwd would repeat them.
     if !skill_problems.is_empty()
         && existing_messages.is_empty()
         && config.rlm_depth.unwrap_or(0) == 0
