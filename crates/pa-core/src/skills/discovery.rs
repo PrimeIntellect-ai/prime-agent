@@ -538,7 +538,7 @@ mod tests {
 
 #[cfg(test)]
 mod discovery_bounds_tests {
-    use super::{load_skills_from_dir, MAX_DISCOVERY_DEPTH};
+    use super::{load_skills_from_dir, MAX_ALIAS_REVISITS, MAX_DISCOVERY_DEPTH};
 
     #[cfg(unix)]
     #[test]
@@ -585,5 +585,53 @@ body
 
         let result = load_skills_from_dir(dir.path(), "user");
         assert!(result.skills.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_revisit_budget_caps_repeated_aliases_without_starving_unique_skills() {
+        let workspace = tempfile::tempdir().unwrap();
+        let shared = workspace.path().join("shared-skill");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(
+            shared.join("SKILL.md"),
+            "---
+name: shared-skill
+description: Shared
+---
+body
+",
+        )
+        .unwrap();
+
+        let root = workspace.path().join("scan");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..(MAX_ALIAS_REVISITS + 10) {
+            std::os::unix::fs::symlink(&shared, root.join(format!("a-{i:04}"))).unwrap();
+        }
+        let unique = root.join("z-unique");
+        std::fs::create_dir(&unique).unwrap();
+        std::fs::write(
+            unique.join("SKILL.md"),
+            "---
+name: z-unique
+description: Unique
+---
+body
+",
+        )
+        .unwrap();
+
+        let result = load_skills_from_dir(&root, "user");
+        assert!(
+            result.skills.iter().any(|skill| skill.name == "z-unique"),
+            "exhausting alias_revisits must never starve unique skills"
+        );
+        let shared_count = result
+            .skills
+            .iter()
+            .filter(|skill| skill.name == "shared-skill")
+            .count();
+        assert_eq!(shared_count, MAX_ALIAS_REVISITS + 1);
     }
 }

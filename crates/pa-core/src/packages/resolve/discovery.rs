@@ -507,7 +507,8 @@ pub(crate) fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBu
 #[cfg(test)]
 mod discovery_bounds_tests {
     use super::{
-        collect_files, collect_skill_entries, FileKind, SkillDiscoveryMode, MAX_DISCOVERY_DEPTH,
+        collect_files, collect_skill_entries, FileKind, SkillDiscoveryMode, MAX_ALIAS_REVISITS,
+        MAX_DISCOVERY_DEPTH,
     };
 
     #[cfg(unix)]
@@ -609,5 +610,35 @@ description: deep
 
         assert!(collect_files(dir.path(), FileKind::Markdown).is_empty());
         assert!(collect_skill_entries(dir.path(), SkillDiscoveryMode::Pi).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_revisit_budget_caps_repeated_aliases_without_starving_unique_dirs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let shared = workspace.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("dup.md"), "# dup").unwrap();
+
+        let root = workspace.path().join("scan");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..(MAX_ALIAS_REVISITS + 10) {
+            std::os::unix::fs::symlink(&shared, root.join(format!("a_{i:04}"))).unwrap();
+        }
+        let unique = root.join("z_unique");
+        std::fs::create_dir(&unique).unwrap();
+        std::fs::write(unique.join("unique.md"), "# unique").unwrap();
+
+        let files = collect_files(&root, FileKind::Markdown);
+        assert!(
+            files.iter().any(|p| p.ends_with("z_unique/unique.md")),
+            "exhausting alias_revisits must never starve unique directories"
+        );
+        let dup_count = files.iter().filter(|p| p.ends_with("dup.md")).count();
+        assert_eq!(
+            dup_count,
+            MAX_ALIAS_REVISITS + 1,
+            "shared target is visited once as unique plus MAX_ALIAS_REVISITS alias revisits"
+        );
     }
 }
