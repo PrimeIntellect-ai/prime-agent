@@ -586,12 +586,14 @@ impl SessionEngine for AgentSessionEngine {
         if self.refine_child.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
+        let _build = self.session_build.blocking_lock();
+        let _reload_serialized = self.reload_lock.blocking_lock();
         *self.subagent_effort.write().expect("subagent effort lock") = Some(effort);
         if let Some(children) = &self.children {
             children.set_subagent_effort(Some(effort));
         }
-        let session = self.session.blocking_lock();
-        if let Some(core) = session.as_deref() {
+        let core = self.session.blocking_lock().clone();
+        if let Some(core) = core {
             self.runtime
                 .block_on(core.set_subagent_effort(Some(effort)));
         }
@@ -2172,8 +2174,12 @@ mod semantic_edges_export_tests {
 #[cfg(test)]
 mod subagent_effort_resolution_tests {
     use super::resolve_session_subagent_effort;
+    use crate::agent_engine::{AgentEngineConfig, AgentSessionEngine};
+    use crate::engine::SessionEngine as _;
     use pa_core::settings::{Settings, SettingsManager};
     use pa_types::ai::SubagentEffort;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn settings_with_default(effort: Option<SubagentEffort>) -> SettingsManager {
         SettingsManager::in_memory(&Settings {
@@ -2205,5 +2211,92 @@ mod subagent_effort_resolution_tests {
             resolve_session_subagent_effort(Some(SubagentEffort::High), true, &settings),
             None
         );
+    }
+
+    #[test]
+    fn switch_subagent_effort_serializes_with_session_build_and_reload_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let engine = Arc::new(
+            AgentSessionEngine::new(AgentEngineConfig {
+                cwd: dir.path().to_path_buf(),
+                agent_dir,
+                provider: None,
+                model: None,
+                api_key: None,
+                thinking: None,
+                session_dir: None,
+                session_file: None,
+                faux_script: None,
+                supervisor_link: None,
+                telemetry_disabled: Some(true),
+                cron_store: None,
+                queued_steering_probe: None,
+            })
+            .expect("engine"),
+        );
+
+        std::thread::scope(|scope| {
+            let build_guard = engine.session_build.blocking_lock();
+            let switch_engine = Arc::clone(&engine);
+            let handle =
+                scope.spawn(move || switch_engine.switch_subagent_effort(SubagentEffort::High));
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(
+                engine.effective_subagent_effort(),
+                None,
+                "switch_subagent_effort must wait for session_build before updating effort"
+            );
+            drop(build_guard);
+            assert!(handle.join().unwrap());
+            assert_eq!(
+                engine.effective_subagent_effort(),
+                Some(SubagentEffort::High)
+            );
+        });
+
+        std::thread::scope(|scope| {
+            let reload_guard = engine.reload_lock.blocking_lock();
+            let switch_engine = Arc::clone(&engine);
+            let handle =
+                scope.spawn(move || switch_engine.switch_subagent_effort(SubagentEffort::Low));
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(
+                engine.effective_subagent_effort(),
+                Some(SubagentEffort::High),
+                "switch_subagent_effort must wait for reload_lock before updating effort"
+            );
+            drop(reload_guard);
+            assert!(handle.join().unwrap());
+            assert_eq!(
+                engine.effective_subagent_effort(),
+                Some(SubagentEffort::Low)
+            );
+        });
+
+        std::thread::scope(|scope| {
+            let session_guard = engine.session.blocking_lock();
+            let switch_engine = Arc::clone(&engine);
+            let handle =
+                scope.spawn(move || switch_engine.switch_subagent_effort(SubagentEffort::Medium));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while engine.effective_subagent_effort() != Some(SubagentEffort::Medium) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let build_held = engine.session_build.try_lock().is_err();
+            let reload_held = engine.reload_lock.try_lock().is_err();
+            drop(session_guard);
+            assert!(handle.join().unwrap());
+            assert!(
+                build_held,
+                "session_build must remain held across live-core lookup"
+            );
+            assert!(
+                reload_held,
+                "reload_lock must remain held across live-core lookup"
+            );
+        });
     }
 }
