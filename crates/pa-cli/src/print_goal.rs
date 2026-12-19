@@ -1320,7 +1320,8 @@ mod tests {
         )
         .await;
         let (counter, subscription) = agent_run_counter(&bed.engine).await;
-        let owns = bed.prompt("crossing turn").await;
+        let crossing = format!("crossing turn {}", "x".repeat(28_000));
+        let owns = bed.prompt(&crossing).await;
         subscription.unsubscribe().await;
         let runs = counter.load(Ordering::SeqCst);
         // The crossing turn and the held continuation: two runs (the held turn's
