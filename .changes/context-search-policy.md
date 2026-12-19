@@ -1,0 +1,1 @@
+- Added `contextSearchPolicy` setting to support Claude-style context file discovery.
