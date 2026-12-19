@@ -280,34 +280,44 @@ pub struct LoadSkillsFromDirResult {
 /// - otherwise direct .md children of the root count as skills
 /// - recurse into subdirectories looking for SKILL.md
 const MAX_DISCOVERY_DEPTH: usize = 32;
-const MAX_DISCOVERY_DIRS: usize = 4096;
+const MAX_ALIAS_REVISITS: usize = 256;
 
 struct SkillWalkBudget {
     ancestors: std::collections::HashSet<PathBuf>,
-    dirs_visited: usize,
+    seen: std::collections::HashSet<PathBuf>,
+    alias_revisits: usize,
 }
 
 impl SkillWalkBudget {
     fn new(root: &Path) -> Self {
         let mut ancestors = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         if let Ok(canonical) = std::fs::canonicalize(root) {
-            ancestors.insert(canonical);
+            ancestors.insert(canonical.clone());
+            seen.insert(canonical);
         }
         Self {
             ancestors,
-            dirs_visited: 0,
+            seen,
+            alias_revisits: 0,
         }
     }
 
     fn enter(&mut self, path: &Path, depth: usize) -> Option<PathBuf> {
-        if depth >= MAX_DISCOVERY_DEPTH || self.dirs_visited >= MAX_DISCOVERY_DIRS {
+        if depth >= MAX_DISCOVERY_DEPTH {
             return None;
         }
         let canonical = std::fs::canonicalize(path).ok()?;
-        if !self.ancestors.insert(canonical.clone()) {
+        if self.ancestors.contains(&canonical) {
             return None;
         }
-        self.dirs_visited += 1;
+        if !self.seen.insert(canonical.clone()) {
+            if self.alias_revisits >= MAX_ALIAS_REVISITS {
+                return None;
+            }
+            self.alias_revisits += 1;
+        }
+        self.ancestors.insert(canonical.clone());
         Some(canonical)
     }
 
