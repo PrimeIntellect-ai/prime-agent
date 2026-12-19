@@ -280,6 +280,41 @@ pub struct LoadSkillsFromDirResult {
 /// - otherwise direct .md children of the root count as skills
 /// - recurse into subdirectories looking for SKILL.md
 const MAX_DISCOVERY_DEPTH: usize = 32;
+const MAX_DISCOVERY_DIRS: usize = 4096;
+
+struct SkillWalkBudget {
+    ancestors: std::collections::HashSet<PathBuf>,
+    dirs_visited: usize,
+}
+
+impl SkillWalkBudget {
+    fn new(root: &Path) -> Self {
+        let mut ancestors = std::collections::HashSet::new();
+        if let Ok(canonical) = std::fs::canonicalize(root) {
+            ancestors.insert(canonical);
+        }
+        Self {
+            ancestors,
+            dirs_visited: 0,
+        }
+    }
+
+    fn enter(&mut self, path: &Path, depth: usize) -> Option<PathBuf> {
+        if depth >= MAX_DISCOVERY_DEPTH || self.dirs_visited >= MAX_DISCOVERY_DIRS {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if !self.ancestors.insert(canonical.clone()) {
+            return None;
+        }
+        self.dirs_visited += 1;
+        Some(canonical)
+    }
+
+    fn leave(&mut self, canonical: &Path) {
+        self.ancestors.remove(canonical);
+    }
+}
 
 #[must_use]
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult {
@@ -287,11 +322,8 @@ pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult
         root: dir.to_path_buf(),
         lines: Vec::new(),
     };
-    let mut visited = std::collections::HashSet::new();
-    if let Ok(canonical) = std::fs::canonicalize(dir) {
-        visited.insert(canonical);
-    }
-    load_skills_from_dir_internal(dir, source, true, state, &mut visited, 0)
+    let mut budget = SkillWalkBudget::new(dir);
+    load_skills_from_dir_internal(dir, source, true, state, &mut budget, 0)
 }
 
 fn load_skills_from_dir_internal(
@@ -299,7 +331,7 @@ fn load_skills_from_dir_internal(
     source: &str,
     include_root_files: bool,
     mut state: DiscoveryState,
-    visited: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut SkillWalkBudget,
     depth: usize,
 ) -> LoadSkillsFromDirResult {
     let mut result = LoadSkillsFromDirResult {
@@ -353,23 +385,18 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
-            if depth >= MAX_DISCOVERY_DEPTH {
-                continue;
-            }
-            let Ok(canonical) = std::fs::canonicalize(&path) else {
+            let Some(canonical) = budget.enter(&path, depth) else {
                 continue;
             };
-            if !visited.insert(canonical) {
-                continue;
-            }
             let sub = load_skills_from_dir_internal(
                 &path,
                 source,
                 false,
                 state.clone(),
-                visited,
+                budget,
                 depth + 1,
             );
+            budget.leave(&canonical);
             result.skills.extend(sub.skills);
             result.diagnostics.extend(sub.diagnostics);
             continue;

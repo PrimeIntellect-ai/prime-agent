@@ -214,19 +214,46 @@ impl FileKind {
 /// Collect all files of a kind under `dir`, honoring ignore rules and
 /// skipping dotfiles and `node_modules`.
 const MAX_DISCOVERY_DEPTH: usize = 32;
+const MAX_DISCOVERY_DIRS: usize = 4096;
 
-fn seed_visited(dir: &Path) -> std::collections::HashSet<PathBuf> {
-    let mut visited = std::collections::HashSet::new();
-    if let Ok(canonical) = std::fs::canonicalize(dir) {
-        visited.insert(canonical);
+struct WalkBudget {
+    ancestors: std::collections::HashSet<PathBuf>,
+    dirs_visited: usize,
+}
+
+impl WalkBudget {
+    fn new(root: &Path) -> Self {
+        let mut ancestors = std::collections::HashSet::new();
+        if let Ok(canonical) = std::fs::canonicalize(root) {
+            ancestors.insert(canonical);
+        }
+        Self {
+            ancestors,
+            dirs_visited: 0,
+        }
     }
-    visited
+
+    fn enter(&mut self, path: &Path, depth: usize) -> Option<PathBuf> {
+        if depth >= MAX_DISCOVERY_DEPTH || self.dirs_visited >= MAX_DISCOVERY_DIRS {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if !self.ancestors.insert(canonical.clone()) {
+            return None;
+        }
+        self.dirs_visited += 1;
+        Some(canonical)
+    }
+
+    fn leave(&mut self, canonical: &Path) {
+        self.ancestors.remove(canonical);
+    }
 }
 
 pub(crate) fn collect_files(dir: &Path, kind: FileKind) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
-    let mut visited = seed_visited(dir);
-    collect_files_inner(dir, kind, true, &mut matcher, dir, &mut visited, 0)
+    let mut budget = WalkBudget::new(dir);
+    collect_files_inner(dir, kind, true, &mut matcher, dir, &mut budget, 0)
 }
 
 fn collect_files_inner(
@@ -235,7 +262,7 @@ fn collect_files_inner(
     skip_node_modules: bool,
     matcher: &mut IgnoreMatcher,
     root: &Path,
-    visited: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut WalkBudget,
     depth: usize,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -256,24 +283,19 @@ fn collect_files_inner(
             continue;
         }
         if is_dir {
-            if depth >= MAX_DISCOVERY_DEPTH {
-                continue;
-            }
-            let Ok(canonical) = std::fs::canonicalize(&entry.path) else {
+            let Some(canonical) = budget.enter(&entry.path, depth) else {
                 continue;
             };
-            if !visited.insert(canonical) {
-                continue;
-            }
             files.extend(collect_files_inner(
                 &entry.path,
                 kind,
                 skip_node_modules,
                 matcher,
                 root,
-                visited,
+                budget,
                 depth + 1,
             ));
+            budget.leave(&canonical);
         } else if is_file && kind.matches(&entry.name) {
             files.push(entry.path);
         }
@@ -285,8 +307,8 @@ fn collect_files_inner(
 /// the directory stops the scan there.
 pub(crate) fn collect_skill_entries(dir: &Path, mode: SkillDiscoveryMode) -> Vec<PathBuf> {
     let mut matcher = IgnoreMatcher::new();
-    let mut visited = seed_visited(dir);
-    collect_skill_entries_inner(dir, mode, &mut matcher, dir, &mut visited, 0)
+    let mut budget = WalkBudget::new(dir);
+    collect_skill_entries_inner(dir, mode, &mut matcher, dir, &mut budget, 0)
 }
 
 fn collect_skill_entries_inner(
@@ -294,7 +316,7 @@ fn collect_skill_entries_inner(
     mode: SkillDiscoveryMode,
     matcher: &mut IgnoreMatcher,
     root: &Path,
-    visited: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut WalkBudget,
     depth: usize,
 ) -> Vec<PathBuf> {
     let mut entries = Vec::new();
@@ -339,23 +361,18 @@ fn collect_skill_entries_inner(
         if matcher.ignores(&rel_path, true) {
             continue;
         }
-        if depth >= MAX_DISCOVERY_DEPTH {
-            continue;
-        }
-        let Ok(canonical) = std::fs::canonicalize(&entry.path) else {
+        let Some(canonical) = budget.enter(&entry.path, depth) else {
             continue;
         };
-        if !visited.insert(canonical) {
-            continue;
-        }
         entries.extend(collect_skill_entries_inner(
             &entry.path,
             mode,
             matcher,
             root,
-            visited,
+            budget,
             depth + 1,
         ));
+        budget.leave(&canonical);
     }
     entries
 }
@@ -502,11 +519,63 @@ description: ok
         std::os::unix::fs::symlink(dir.path(), dir.path().join("loop_b")).unwrap();
 
         let files = collect_files(dir.path(), FileKind::Markdown);
+        assert_eq!(
+            files.len(),
+            2,
+            "cyclic symlinks must not produce duplicate entries: {files:?}"
+        );
         assert!(files.iter().any(|p| p.ends_with("good.md")));
         assert!(files.iter().any(|p| p.ends_with("sub/SKILL.md")));
 
         let skills = collect_skill_entries(dir.path(), SkillDiscoveryMode::Pi);
+        assert_eq!(
+            skills.len(),
+            2,
+            "expected only root good.md and sub/SKILL.md with zero cycle duplicates: {skills:?}"
+        );
         assert!(skills.iter().any(|p| p.ends_with("sub/SKILL.md")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_cyclic_sibling_symlink_aliases_preserve_unignored_resources() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target = workspace.path().join("shared_target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("note.md"), "# note").unwrap();
+        std::fs::write(
+            target.join("SKILL.md"),
+            "---
+name: shared
+description: ok
+---
+",
+        )
+        .unwrap();
+
+        let root = workspace.path().join("scan");
+        std::fs::create_dir(&root).unwrap();
+        // Ignore the alphabetically first alias's contents; the second alias must still be discovered.
+        std::fs::write(
+            root.join(".gitignore"),
+            "a_alias/*.md
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, root.join("a_alias")).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("z_alias")).unwrap();
+
+        let files = collect_files(&root, FileKind::Markdown);
+        assert!(
+            files.iter().any(|p| p.ends_with("z_alias/note.md")),
+            "second non-cyclic alias must not be hidden by ignored first alias: {files:?}"
+        );
+
+        let skills = collect_skill_entries(&root, SkillDiscoveryMode::Pi);
+        assert!(
+            skills.iter().any(|p| p.ends_with("z_alias/SKILL.md")),
+            "second non-cyclic alias skill must not be hidden by ignored first alias: {skills:?}"
+        );
     }
 
     #[test]
