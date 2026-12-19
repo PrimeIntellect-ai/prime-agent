@@ -1,4 +1,4 @@
-//! Browser launch for OAuth login URLs: the platform opener (the TS
+//! Browser launch for OAuth login URLs: `BROWSER`, then the platform opener (the TS
 //! login dialog's command table — darwin `open`, Windows
 //! `rundll32 url.dll,FileProtocolHandler`, otherwise `xdg-open`).
 
@@ -32,13 +32,22 @@ fn opener(url: &str) -> (String, Vec<String>) {
 /// the caller also shows the URL itself, so a failed launch never fails
 /// the login.
 pub fn open_in_browser(url: &str) {
-    let (program, args) = opener(url);
-    let _ = Command::new(program)
+    let (program, args) =
+        pa_types::platform::browser::configured_opener(url).unwrap_or_else(|| {
+            let (program, args) = opener(url);
+            (std::path::PathBuf::from(program), args)
+        });
+    if let Ok(mut child) = Command::new(program)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 #[cfg(test)]
