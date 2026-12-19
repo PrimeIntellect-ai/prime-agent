@@ -5,7 +5,9 @@ use pa_types::ai::Model;
 
 use super::prime_inference::{is_private_prime_inference_model, private_prime_inference_models};
 
-pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
+pub use pa_types::ai::{
+    PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID, PRIME_INFERENCE_DEFAULT_MODEL_ID,
+};
 
 pub fn default_model_per_provider(provider: &str) -> Option<&'static str> {
     Some(match provider {
@@ -194,9 +196,9 @@ pub fn first_fallback_model(models: &[Model]) -> Option<Model> {
         .cloned()
 }
 
-/// Preferred default: prime-inference glm-5.3 first, then live prime-inference
-/// models present in `available_models` (excluding `claude-fable-*`), then
-/// per-provider defaults.
+/// Preferred default: prime-inference INTELLECT-4 first, then live
+/// prime-inference models present in `available_models` (excluding
+/// `claude-fable-*`), then per-provider defaults.
 #[must_use]
 pub fn find_preferred_default_model(
     available_models: &[Model],
@@ -207,8 +209,8 @@ pub fn find_preferred_default_model(
     }) {
         return Some(model.clone());
     }
-    // The compiled Prime Inference default (glm-5.3) may be absent from
-    // the live endpoint — a serving gap, not a user choice. Any fallback-
+    // The compiled Prime Inference default or fallback may be absent
+    // from the live endpoint — a serving gap, not a user choice. Any fallback-
     // eligible live Prime Inference model present in `available_models` (never
     // Fable) beats another provider's default: routing a Prime Inference
     // install to a provider it may have no credentials for (the Nova 2 Lite
@@ -225,6 +227,12 @@ pub fn find_preferred_default_model(
         })
     {
         return Some(configured.clone());
+    }
+    if let Some(model) = available_models.iter().find(|model| {
+        model.provider == "prime-inference"
+            && model.id == PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID
+    }) {
+        return Some(model.clone());
     }
     available_models
         .iter()
@@ -536,7 +544,7 @@ pub struct InitialModelOptions<'a> {
 ///    an unresolved flagged model resolves to `None`, the caller's error)
 /// 2. The saved settings default, rebuilt from the provider template when the
 ///    saved id is missing from the catalog
-/// 3. The featured default (prime-inference glm-5.3, then per-provider ids)
+/// 3. The featured default (prime-inference INTELLECT-4, then per-provider ids)
 /// 4. The first available model.
 #[must_use]
 pub fn find_initial_model(options: &InitialModelOptions<'_>) -> Option<Model> {
@@ -1131,5 +1139,43 @@ mod tests {
             (resolved.provider.as_str(), resolved.id.as_str()),
             ("prime-inference", "z-ai/glm-5.3")
         );
+    }
+
+    #[test]
+    fn preferred_default_selects_intellect_4_over_other_prime_inference_models() {
+        let available = vec![
+            model("anthropic", "claude-opus-4-7", "Opus"),
+            model("prime-inference", "z-ai/glm-5.3", "GLM 5.3"),
+            model(
+                "prime-inference",
+                "PrimeIntellect/INTELLECT-4",
+                "INTELLECT-4",
+            ),
+        ];
+        let live = vec![
+            model("prime-inference", "z-ai/glm-5.3", "GLM 5.3"),
+            model(
+                "prime-inference",
+                "PrimeIntellect/INTELLECT-4",
+                "INTELLECT-4",
+            ),
+        ];
+        let preferred =
+            find_preferred_default_model(&available, &live).expect("preferred default resolves");
+        assert_eq!(preferred.provider, "prime-inference");
+        assert_eq!(preferred.id, "PrimeIntellect/INTELLECT-4");
+
+        let options = InitialModelOptions {
+            cli_provider: None,
+            cli_model: None,
+            default_provider: None,
+            default_model_id: None,
+            all_models: &available,
+            available_models: &available,
+            live_models: &live,
+        };
+        let initial = find_initial_model(&options).expect("initial model resolves");
+        assert_eq!(initial.provider, "prime-inference");
+        assert_eq!(initial.id, "PrimeIntellect/INTELLECT-4");
     }
 }

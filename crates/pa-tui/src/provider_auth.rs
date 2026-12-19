@@ -119,9 +119,12 @@ impl std::fmt::Debug for ProviderAuthCommandsHandle {
 
 /// The Prime Inference provider's id (pa-core's `PRIME_INFERENCE_PROVIDER_ID`).
 pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
-/// The Prime Inference default model's id: the model the onboarding flow
-/// applies after the sign-in when the home has no current model.
-pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
+/// The Prime Inference default model's id (the model the onboarding flow
+/// applies after the sign-in when the home has no current model) and the
+/// compiled offline fallback's id, carried from `pa_types::ai`.
+pub use pa_types::ai::{
+    PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID, PRIME_INFERENCE_DEFAULT_MODEL_ID,
+};
 
 /// The Codex Subscription provider's id (the wire identifier pa-core's
 /// auth exports; carried here because the TUI does not link the session engine).

@@ -464,7 +464,7 @@ async fn revived_session_restores_its_pinned_model_not_the_startup_default() {
 
     let cold = engine.resolve_registry_model().expect("cold resolution");
     assert_eq!(cold.provider, "prime-inference");
-    assert_eq!(cold.id, "z-ai/glm-5.3");
+    assert_eq!(cold.id, "PrimeIntellect/INTELLECT-4");
     assert_eq!(
         server.request_count(),
         0,
@@ -499,12 +499,12 @@ async fn revived_session_fallback_is_on_the_record() {
     engine.restore_session_model(&path, None).await;
     assert_eq!(
         engine.model_fallback_message().as_deref(),
-        Some("Could not restore model prime-inference/internal/glm-5.3-fast. Using prime-inference/z-ai/glm-5.3"),
+        Some("Could not restore model prime-inference/internal/glm-5.3-fast. Using prime-inference/PrimeIntellect/INTELLECT-4"),
         "the fallback is published, never silent"
     );
     let resolved = engine.resolve_registry_model().expect("startup chain");
     assert_eq!(resolved.provider, "prime-inference");
-    assert_eq!(resolved.id, "z-ai/glm-5.3");
+    assert_eq!(resolved.id, "PrimeIntellect/INTELLECT-4");
 }
 
 #[tokio::test]
@@ -543,7 +543,7 @@ async fn fresh_session_without_a_saved_model_keeps_the_startup_chain() {
     engine.restore_session_model(&path, None).await;
     assert!(engine.model_fallback_message().is_none());
     let resolved = engine.resolve_registry_model().expect("startup chain");
-    assert_eq!(resolved.id, "z-ai/glm-5.3");
+    assert_eq!(resolved.id, "PrimeIntellect/INTELLECT-4");
 }
 
 #[tokio::test]
@@ -578,7 +578,7 @@ async fn a_restore_decision_is_scoped_to_its_session_file() {
     other.rewrite().unwrap();
     engine.set_session_file(other_path);
     let moved = engine.resolve_registry_model().expect("moved resolution");
-    assert_eq!(moved.id, "z-ai/glm-5.3");
+    assert_eq!(moved.id, "PrimeIntellect/INTELLECT-4");
     assert!(
         engine.model_fallback_message().is_none(),
         "the old file's decision does not leak into the moved-to session"
@@ -1321,12 +1321,12 @@ async fn a_fresh_create_falls_back_with_a_recorded_message() {
             .await;
         let data = state.data.expect("state data");
         assert_eq!(
-            data["model"]["id"], "z-ai/glm-5.3",
+            data["model"]["id"], "PrimeIntellect/INTELLECT-4",
             "the fallback is the featured default: {data}"
         );
         assert_eq!(
             summary["modelFallbackMessage"],
-            "Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/z-ai/glm-5.3",
+            "Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/PrimeIntellect/INTELLECT-4",
             "the fallback is on the record (noSession={no_session}): {summary}"
         );
         let attached = worker
@@ -1475,6 +1475,6 @@ fn unauthenticated_startup_chain_prefers_default_over_first_catalog_entry() {
         .expect("resolved unauthenticated startup model");
     assert_eq!(
         (resolved.provider.as_str(), resolved.id.as_str()),
-        ("prime-inference", "z-ai/glm-5.3")
+        ("prime-inference", "PrimeIntellect/INTELLECT-4")
     );
 }

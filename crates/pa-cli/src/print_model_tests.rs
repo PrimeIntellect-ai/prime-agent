@@ -317,7 +317,7 @@ async fn print_model_provider_flag_never_picks_live_prime_inference_model() {
     assert_eq!(scoped.id, "claude-opus-4-7");
 
     // (b) Without `--provider`, the live Prime Inference preference still wins
-    // when the compiled default (glm-5.3) is unserved, while skipping
+    // when the compiled default (INTELLECT-4) is unserved, while skipping
     // `claude-fable-*` even when it sorts first in the live catalog.
     config.provider = None;
     let expected_live = live
