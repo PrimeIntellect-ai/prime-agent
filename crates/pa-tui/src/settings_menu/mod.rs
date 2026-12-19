@@ -29,6 +29,8 @@ fn thinking_description(level: &str) -> &'static str {
 pub enum SettingsSubmenu {
     /// "Thinking Level" (the session's available levels).
     Thinking { levels: Vec<String> },
+    /// "Subagent Effort" (off, low, medium, high).
+    SubagentEffort,
     /// "Theme" (the registered themes; selection previews).
     Theme { themes: Vec<String> },
     /// "Warnings" (the single warning toggle as its own list).
@@ -349,6 +351,17 @@ pub fn settings_menu_rows(current: &SettingsCurrentValues) -> Vec<SettingsMenuRo
             }),
         },
         SettingsMenuRow {
+            id: "subagent-effort",
+            label: "Subagent effort",
+            description: "How readily this session delegates subtasks to subagents",
+            current: current
+                .subagent_effort
+                .clone()
+                .unwrap_or_else(|| "off".to_string()),
+            values: None,
+            submenu: Some(SettingsSubmenu::SubagentEffort),
+        },
+        SettingsMenuRow {
             id: "theme",
             label: "Theme",
             description: "Color theme for the interface",
@@ -391,6 +404,7 @@ pub struct SettingsCurrentValues {
     pub warnings_anthropic_extra_usage: bool,
     pub thinking_level: Option<String>,
     pub available_thinking_levels: Vec<String>,
+    pub subagent_effort: Option<String>,
     pub theme: String,
     pub available_themes: Vec<String>,
 }
@@ -561,6 +575,10 @@ impl SettingsMenu {
                     .iter()
                     .position(|tier| *tier == row.current)
                     .unwrap_or(0),
+                SettingsSubmenu::SubagentEffort => pa_types::ai::SUBAGENT_EFFORT_LEVELS
+                    .iter()
+                    .position(|level| *level == row.current)
+                    .unwrap_or(0),
                 _ => 0,
             };
             self.sub = Some(SubmenuState {
@@ -607,6 +625,7 @@ impl SettingsMenu {
     ) -> SettingsMenuAction {
         let options = match &sub.kind {
             SettingsSubmenu::Thinking { levels } => levels.len(),
+            SettingsSubmenu::SubagentEffort => pa_types::ai::SUBAGENT_EFFORT_LEVELS.len(),
             SettingsSubmenu::Theme { themes } => themes.len(),
             SettingsSubmenu::Warnings => 1,
             SettingsSubmenu::ServiceTier => SERVICE_TIER_CHOICES.len(),
@@ -664,6 +683,13 @@ impl SettingsMenu {
                     .map(|tier| SettingsMenuAction::Change {
                         id: row_id,
                         value: tier.to_string(),
+                    }),
+                SettingsSubmenu::SubagentEffort => pa_types::ai::SUBAGENT_EFFORT_LEVELS
+                    .get(sub.selected)
+                    .copied()
+                    .map(|level| SettingsMenuAction::Change {
+                        id: row_id,
+                        value: level.to_string(),
                     }),
             };
             // A value select closes the submenu and updates the row's displayed value.
@@ -860,6 +886,17 @@ impl SettingsMenu {
                     levels
                         .iter()
                         .map(|level| (level.clone(), Some(thinking_description(level))))
+                        .collect(),
+                ),
+                SettingsSubmenu::SubagentEffort => (
+                    "Subagent Effort",
+                    "How readily this session delegates subtasks to subagents",
+                    pa_types::ai::SUBAGENT_EFFORT_LEVELS
+                        .iter()
+                        .map(|level| (
+                            (*level).to_string(),
+                            Some(crate::effort_picker::subagent_level_description(level)),
+                        ))
                         .collect(),
                 ),
                 SettingsSubmenu::Theme { themes } => (

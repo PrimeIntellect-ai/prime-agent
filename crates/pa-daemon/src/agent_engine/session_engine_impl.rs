@@ -10,6 +10,25 @@ use super::{
     TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
 };
 
+impl AgentSessionEngine {
+    async fn switch_subagent_effort_async(&self, effort: pa_types::ai::SubagentEffort) -> bool {
+        if self.refine_child.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let _build = self.session_build.lock().await;
+        let _reload_serialized = self.reload_lock.lock().await;
+        *self.subagent_effort.write().expect("subagent effort lock") = Some(effort);
+        if let Some(children) = &self.children {
+            children.set_subagent_effort(Some(effort));
+        }
+        let core = self.session.lock().await.clone();
+        if let Some(core) = core {
+            core.set_subagent_effort(Some(effort)).await;
+        }
+        true
+    }
+}
+
 impl SessionEngine for AgentSessionEngine {
     /// Withdraw the queued minted goal-context turns so a state change leaves nothing stale to run.
     fn purge_queued_goal_contexts(&self) {
@@ -586,6 +605,15 @@ impl SessionEngine for AgentSessionEngine {
 
     fn effective_thinking_level(&self) -> Option<String> {
         Some(self.effective_thinking().wire_name().to_string())
+    }
+
+    fn switch_subagent_effort(&self, effort: pa_types::ai::SubagentEffort) -> bool {
+        self.runtime
+            .block_on(self.switch_subagent_effort_async(effort))
+    }
+
+    fn effective_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        *self.subagent_effort.read().expect("subagent effort lock")
     }
 
     /// The built session's assembled prompt (the export embeds it).
@@ -2132,14 +2160,23 @@ mod semantic_edges_export_tests {
 #[cfg(test)]
 mod subagent_effort_resolution_tests {
     use super::resolve_session_subagent_effort;
+    use crate::agent_engine::{AgentEngineConfig, AgentSessionEngine};
+    use crate::engine::SessionEngine as _;
     use pa_core::settings::{Settings, SettingsManager};
     use pa_types::ai::SubagentEffort;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
 
     fn settings_with_default(effort: Option<SubagentEffort>) -> SettingsManager {
         SettingsManager::in_memory(&Settings {
             default_subagent_effort: effort,
             ..Settings::default()
         })
+    }
+
+    fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
+        Pin::new(fut).poll(&mut Context::from_waker(Waker::noop()))
     }
 
     #[test]
@@ -2164,6 +2201,96 @@ mod subagent_effort_resolution_tests {
         assert_eq!(
             resolve_session_subagent_effort(Some(SubagentEffort::High), true, &settings),
             None
+        );
+    }
+
+    #[test]
+    fn switch_subagent_effort_serializes_with_session_build_and_reload_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let engine = AgentSessionEngine::new(AgentEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir,
+            provider: None,
+            model: None,
+            api_key: None,
+            thinking: None,
+            session_dir: None,
+            session_file: None,
+            faux_script: None,
+            supervisor_link: None,
+            telemetry_disabled: Some(true),
+            cron_store: None,
+            queued_steering_probe: None,
+        })
+        .expect("engine");
+
+        let build_guard = engine.session_build.try_lock().unwrap();
+        let mut switch = Box::pin(engine.switch_subagent_effort_async(SubagentEffort::High));
+        assert!(
+            poll_once(&mut switch).is_pending(),
+            "switch_subagent_effort must wait for session_build"
+        );
+        assert_eq!(
+            engine.effective_subagent_effort(),
+            None,
+            "switch_subagent_effort must wait for session_build before updating effort"
+        );
+        drop(build_guard);
+        assert_eq!(poll_once(&mut switch), Poll::Ready(true));
+        assert_eq!(
+            engine.effective_subagent_effort(),
+            Some(SubagentEffort::High)
+        );
+
+        let reload_guard = engine.reload_lock.try_lock().unwrap();
+        let mut switch = Box::pin(engine.switch_subagent_effort_async(SubagentEffort::Low));
+        assert!(
+            poll_once(&mut switch).is_pending(),
+            "switch_subagent_effort must wait for reload_lock"
+        );
+        assert!(
+            engine.session_build.try_lock().is_err(),
+            "session_build must be held while waiting on reload_lock"
+        );
+        assert_eq!(
+            engine.effective_subagent_effort(),
+            Some(SubagentEffort::High),
+            "switch_subagent_effort must wait for reload_lock before updating effort"
+        );
+        drop(reload_guard);
+        assert_eq!(poll_once(&mut switch), Poll::Ready(true));
+        assert_eq!(
+            engine.effective_subagent_effort(),
+            Some(SubagentEffort::Low)
+        );
+
+        let session_guard = engine.session.try_lock().unwrap();
+        let mut switch = Box::pin(engine.switch_subagent_effort_async(SubagentEffort::Medium));
+        assert!(
+            poll_once(&mut switch).is_pending(),
+            "switch_subagent_effort must wait for session lookup"
+        );
+        assert_eq!(
+            engine.effective_subagent_effort(),
+            Some(SubagentEffort::Medium)
+        );
+        assert!(
+            engine.session_build.try_lock().is_err(),
+            "session_build must remain held across live-core lookup"
+        );
+        assert!(
+            engine.reload_lock.try_lock().is_err(),
+            "reload_lock must remain held across live-core lookup"
+        );
+        drop(session_guard);
+        assert_eq!(poll_once(&mut switch), Poll::Ready(true));
+
+        assert!(engine.switch_subagent_effort(SubagentEffort::Off));
+        assert_eq!(
+            engine.effective_subagent_effort(),
+            Some(SubagentEffort::Off)
         );
     }
 }

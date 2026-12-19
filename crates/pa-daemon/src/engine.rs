@@ -401,6 +401,14 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
+    fn switch_subagent_effort(&self, _effort: pa_types::ai::SubagentEffort) -> bool {
+        false
+    }
+
+    fn effective_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        None
+    }
+
     /// The resolved model's supported thinking levels as wire names;
     /// `None` records `["off"]` for the caller.
     fn supported_thinking_levels(&self) -> Option<Vec<String>> {

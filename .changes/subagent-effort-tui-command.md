@@ -1,0 +1,1 @@
+- Add `/subagent-effort [off|low|medium|high]` TUI command, `set_subagent_effort` daemon/RPC handler, `/settings` Agents-tab entry, and `subagent_effort` documentation on `rlm.spawn` in `core.md`.

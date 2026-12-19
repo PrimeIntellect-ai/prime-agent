@@ -90,6 +90,7 @@ fn tabs_partition_the_settings_rows() {
                     "tree-filter-mode",
                     "harness-refinements",
                     "web-search-provider",
+                    "subagent-effort",
                 ]
             ),
         ]

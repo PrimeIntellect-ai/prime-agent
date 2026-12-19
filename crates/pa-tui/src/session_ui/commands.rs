@@ -246,6 +246,35 @@ impl SessionUi {
                     }
                 }
             }
+            "subagent-effort" => {
+                let Some(state) = self.connection_state(view).await else {
+                    return Ok(());
+                };
+                let current = state
+                    .get("subagentEffort")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                match effort_picker::subagent_effort_command(current.as_deref(), &resolved.args) {
+                    effort_picker::EffortCommandOutcome::Open(picker) => {
+                        view.overlay = Some(Overlay::ChoicePicker(picker));
+                        self.track_feature_outcome("subagent-effort", "initiated", None);
+                    }
+                    effort_picker::EffortCommandOutcome::Unsupported => {}
+                    effort_picker::EffortCommandOutcome::Unknown { requested, levels } => {
+                        view.push_entry(ChatEntry::Status {
+                            text: format!(
+                                "\u{26a0} Error: Unknown subagent effort '{requested}'. Available: {}",
+                                levels.join(", ")
+                            ),
+                            kind: StatusKind::Error,
+                        });
+                        self.dirty = true;
+                    }
+                    effort_picker::EffortCommandOutcome::Apply { level } => {
+                        self.apply_subagent_effort(&level, view).await;
+                    }
+                }
+            }
             "tree" => {
                 if resolved.args.is_empty() {
                     self.track_feature_outcome("tree", "initiated", None);

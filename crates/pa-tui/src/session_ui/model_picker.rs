@@ -444,6 +444,32 @@ impl SessionUi {
         }
     }
 
+    pub(super) async fn apply_subagent_effort(&mut self, level: &str, view: &mut AgentView) {
+        let switched = self
+            .bounded_request(
+                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+                DaemonCommand::SetSubagentEffort {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    level: level.to_string(),
+                    rest: Map::default(),
+                },
+            )
+            .await;
+        match switched {
+            Ok(_) => {
+                self.note(&format!("Subagent effort: {level}"), view);
+            }
+            Err(error) => {
+                view.push_entry(ChatEntry::Status {
+                    text: format!("\u{26a0} Error: {error:#}"),
+                    kind: StatusKind::Error,
+                });
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Refresh the chrome model label after a live switch: the state's model wins, a state that
     /// omits it falls back to the picked model — the switch already succeeded, so the label must
     /// move; the provider follows the same ladder.
