@@ -254,6 +254,9 @@ impl SessionUi {
             "effort" => {
                 self.run_effort_command(resolved.args.clone());
             }
+            "subagent-effort" => {
+                self.run_subagent_effort_command(resolved.args.clone(), view);
+            }
             "tree" => {
                 if resolved.args.is_empty() {
                     self.track_feature_outcome("tree", "initiated", None);

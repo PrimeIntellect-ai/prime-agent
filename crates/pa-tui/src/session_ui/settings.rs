@@ -238,6 +238,10 @@ impl SessionUi {
                 .get("thinkingLevel")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            subagent_effort: state
+                .get("subagentEffort")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             available_thinking_levels: state
                 .get("availableThinkingLevels")
                 .and_then(Value::as_array)
@@ -664,6 +668,9 @@ impl SessionUi {
             }
             "thinking" => {
                 self.apply_thinking_level(value);
+            }
+            "subagent-effort" => {
+                self.apply_subagent_effort(value);
             }
             "theme" => {
                 // Submenu is closed regardless of whether persistence succeeds.

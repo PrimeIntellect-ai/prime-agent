@@ -5,7 +5,7 @@
 //! which dispatches on the picker's purpose; the picker owns only list state.
 
 use crate::config_selector::{ConfigSelector, SelectorAction, SelectorKind, SelectorRow};
-use crate::effort_picker::level_description;
+use crate::effort_picker::{level_description, subagent_level_description};
 use crate::keybindings::KeybindingsManager;
 use crate::theme::Theme;
 use crate::Line;
@@ -15,6 +15,8 @@ use crate::Line;
 pub(crate) enum ChoicePurpose {
     /// `/effort`: the row key is a thinking level.
     Effort,
+    /// `/subagent-effort`: the row key is a subagent effort tier.
+    SubagentEffort,
 }
 
 /// One key press while the picker is open.
@@ -49,6 +51,22 @@ impl ChoicePicker {
         Self::new(ChoicePurpose::Effort, rows, current)
     }
 
+    /// The `/subagent-effort` picker: one row per tier with its description.
+    #[must_use]
+    pub fn subagent_effort(levels: &[String], current: Option<&str>) -> Self {
+        let rows = levels
+            .iter()
+            .map(|level| {
+                (
+                    level.clone(),
+                    level.clone(),
+                    subagent_level_description(level),
+                )
+            })
+            .collect();
+        Self::new(ChoicePurpose::SubagentEffort, rows, current)
+    }
+
     fn new(
         purpose: ChoicePurpose,
         rows: Vec<(String, String, &str)>,
@@ -56,6 +74,7 @@ impl ChoicePicker {
     ) -> Self {
         let kind = match purpose {
             ChoicePurpose::Effort => SelectorKind::Effort,
+            ChoicePurpose::SubagentEffort => SelectorKind::SubagentEffort,
         };
         let keys: Vec<String> = rows.iter().map(|(key, _, _)| key.clone()).collect();
         let rows = rows

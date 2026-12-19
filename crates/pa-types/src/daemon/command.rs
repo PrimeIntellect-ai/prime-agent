@@ -1000,6 +1000,15 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    SetSubagentEffort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default)]
+        level: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     SetServiceTier {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

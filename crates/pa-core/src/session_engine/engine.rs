@@ -205,7 +205,7 @@ struct SystemPromptInputs {
     /// Explicit delegation effort (`subagentEffort`): the prompt layer that
     /// states how readily this session spawns subagents. `None` adds no
     /// layer at all.
-    subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
     agent_dir: PathBuf,
 }
 
@@ -233,7 +233,10 @@ impl SystemPromptInputs {
                 daemonless: self.daemonless,
                 cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
-                subagent_effort: self.subagent_effort,
+                subagent_effort: *self
+                    .subagent_effort
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             },
         );
         (system_prompt, model_prompts.errors)
@@ -715,7 +718,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // budget arms only where a completion lane exists.
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
-        subagent_effort: config.subagent_effort,
+        subagent_effort: std::sync::RwLock::new(config.subagent_effort),
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);
@@ -1168,6 +1171,21 @@ impl SessionEngine {
             model_info,
             (model.context_window > 0).then_some(model.context_window),
         );
+    }
+
+    /// Update the live session's subagent effort and rebuild its system prompt
+    /// from `system_prompt_inputs` so segment order (before appended guidance)
+    /// and future model-switch rebuilds stay consistent.
+    pub async fn set_subagent_effort(&self, effort: Option<pa_types::ai::SubagentEffort>) {
+        *self
+            .system_prompt_inputs
+            .subagent_effort
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = effort;
+        if let Some(model_info) = self.turn_boundary.current_model_info() {
+            let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
+            self.session.agent().set_system_prompt(system_prompt).await;
+        }
     }
 
     /// The system prompt the session's next run sends.

@@ -261,6 +261,8 @@ pub struct AgentConnectionState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Value>,
     pub thinking_level: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<String>,
     pub service_tier: String,
     pub available_thinking_levels: Vec<String>,
     pub is_streaming: bool,

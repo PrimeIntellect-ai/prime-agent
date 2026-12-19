@@ -117,6 +117,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "set_model",
     "cycle_model",
     "set_thinking_level",
+    "set_subagent_effort",
     "cycle_thinking_level",
     "set_service_tier",
     "set_transport",
@@ -795,6 +796,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::SetThinkingLevel {
             active_session_id, ..
         }
+        | DaemonCommand::SetSubagentEffort {
+            active_session_id, ..
+        }
         | DaemonCommand::SetServiceTier {
             active_session_id, ..
         }
@@ -1043,6 +1047,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
+        DaemonCommand::SetSubagentEffort { .. } => "set_subagent_effort",
         DaemonCommand::SetServiceTier { .. } => "set_service_tier",
         DaemonCommand::CycleThinkingLevel { .. } => "cycle_thinking_level",
         DaemonCommand::SetTransport { .. } => "set_transport",

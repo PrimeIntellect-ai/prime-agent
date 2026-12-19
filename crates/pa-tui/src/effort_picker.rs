@@ -19,6 +19,19 @@ pub fn level_description(level: &str) -> &'static str {
 }
 
 /// The outcome of dispatching `/effort [level]`.
+/// Short descriptions for each `/subagent-effort` tier.
+#[must_use]
+pub fn subagent_level_description(level: &str) -> &'static str {
+    match level {
+        "off" => "Default (no subagent prompt override)",
+        "low" => "Work directly; spawn 1-2 workers for isolated subtasks",
+        "medium" => "Fan out 2+ independent subtasks in parallel",
+        "high" => "Decompose multi-part tasks into 2-4 parallel workers",
+        _ => "",
+    }
+}
+
+/// The outcome of dispatching `/effort <level>`.
 #[derive(Debug)]
 pub(crate) enum EffortCommandOutcome {
     /// Open the picker over the session's levels.
@@ -54,6 +67,22 @@ pub(crate) fn effort_command(
             requested,
             levels: levels.to_vec(),
         };
+    }
+    EffortCommandOutcome::Apply { level: requested }
+}
+
+pub(crate) fn subagent_effort_command(current: Option<&str>, arg: &str) -> EffortCommandOutcome {
+    let levels: Vec<String> = pa_types::ai::SUBAGENT_EFFORT_LEVELS
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let requested = arg.trim().to_lowercase();
+    if requested.is_empty() {
+        let selected = current.unwrap_or("off");
+        return EffortCommandOutcome::Open(ChoicePicker::subagent_effort(&levels, Some(selected)));
+    }
+    if !levels.iter().any(|level| level == &requested) {
+        return EffortCommandOutcome::Unknown { requested, levels };
     }
     EffortCommandOutcome::Apply { level: requested }
 }
@@ -102,6 +131,28 @@ mod tests {
             EffortCommandOutcome::Unknown { requested, levels } => {
                 assert_eq!(requested, "sideways");
                 assert_eq!(levels, available);
+            }
+            outcome => panic!("expected unknown, got {outcome:?}"),
+        }
+    }
+
+    #[test]
+    fn subagent_effort_command_opens_picker_with_off_default_and_validates_args() {
+        let EffortCommandOutcome::Open(picker) = subagent_effort_command(None, "") else {
+            panic!("expected subagent effort picker to open");
+        };
+        assert_eq!(picker.checked("off"), Some(true));
+        assert_eq!(picker.checked("high"), Some(false));
+
+        match subagent_effort_command(Some("low"), " HIGH ") {
+            EffortCommandOutcome::Apply { level } => assert_eq!(level, "high"),
+            outcome => panic!("expected apply, got {outcome:?}"),
+        }
+
+        match subagent_effort_command(None, "max") {
+            EffortCommandOutcome::Unknown { requested, levels } => {
+                assert_eq!(requested, "max");
+                assert_eq!(levels, vec!["off", "low", "medium", "high"]);
             }
             outcome => panic!("expected unknown, got {outcome:?}"),
         }

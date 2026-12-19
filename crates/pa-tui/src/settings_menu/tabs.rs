@@ -60,6 +60,7 @@ const TAB_LAYOUT: &[TabLayout] = &[
             "tree-filter-mode",
             "harness-refinements",
             "web-search-provider",
+            "subagent-effort",
         ],
     },
 ];
