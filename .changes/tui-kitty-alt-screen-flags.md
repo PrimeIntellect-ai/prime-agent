@@ -1,0 +1,1 @@
+- Moved Kitty keyboard protocol flags to the alternate screen on first draw.
