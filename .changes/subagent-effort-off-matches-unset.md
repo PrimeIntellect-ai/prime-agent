@@ -1,0 +1,1 @@
+- Make `subagentEffort = "off"` match unset (`None`) by emitting no `# Subagent effort` prompt override instead of forbidding subagent spawning.

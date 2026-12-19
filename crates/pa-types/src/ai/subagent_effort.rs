@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 pub const SUBAGENT_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
 /// Explicit delegation effort for one session: how readily it spawns
-/// subagents. `None` at every surface (settings, CLI flag, spawn override)
-/// keeps the session without the knob entirely.
+/// subagents. `None` and `SubagentEffort::Off` emit no subagent-effort prompt
+/// override (keeping the default unset prompt byte-for-byte identical).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubagentEffort {
