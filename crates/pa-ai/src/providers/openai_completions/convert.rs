@@ -262,8 +262,10 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                 {
                     assistant_msg.insert("reasoning_content".into(), json!(""));
                 }
-                if !replay_reasoning_details.is_empty()
-                    && assistant_msg.get("content") == Some(&Value::Null)
+                // A null content is rejected outright by strict OpenAI-compatible
+                // servers (ollama: "invalid message content type: <nil>"), and the
+                // spec only allows content to be absent alongside tool_calls.
+                if assistant_msg.get("content") == Some(&Value::Null)
                     && !assistant_msg.contains_key("tool_calls")
                 {
                     assistant_msg.insert("content".into(), json!(""));
@@ -651,7 +653,8 @@ mod tests {
             assert_eq!(
                 replay,
                 vec![json!({
-                    "role": "assistant", "content": null, field: "Unfinished reasoning."
+                    // "" not null: strict servers reject a null content with no tool_calls.
+                    "role": "assistant", "content": "", field: "Unfinished reasoning."
                 })]
             );
         }
