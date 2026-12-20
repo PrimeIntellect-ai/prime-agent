@@ -39,6 +39,9 @@ pub struct McpConnectionRecord {
     /// Opaque one-time ownership nonce for a pending login attempt.
     #[serde(rename = "attemptId", default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    /// Installed from a pasted static token rather than an OAuth login.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_token: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +266,7 @@ pub fn new_pending_record(
         tool_count: None,
         last_error: None,
         attempt_id: None,
+        static_token: false,
     }
 }
 
@@ -288,6 +292,7 @@ mod tests {
             tool_count: Some(3),
             last_error: None,
             attempt_id: None,
+            static_token: false,
         };
         let mut records = HashMap::new();
         records.insert(record.connection_id.clone(), record);

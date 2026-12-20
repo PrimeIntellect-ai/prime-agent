@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::catalog_schema::VerificationStatus;
-use super::catalog_schema::{AuthStrategy, ClientRegistration, McpServiceEntry, SetupStatus};
+use super::catalog_schema::{
+    AuthStrategy, ClientRegistration, McpServiceEntry, McpSetupField, SetupFieldKind, SetupStatus,
+};
 use super::connection_store::McpConnectionRecord;
 use super::local_catalog::load_local_service_catalog;
 
@@ -126,8 +128,36 @@ impl McpServiceDescriptor {
     }
 
     /// The durable pin for an installed connection whose source vanished: pinned to the endpoint
-    /// the credential was verified against (`pinned_from_record` is its own trust state).
+    /// the credential was verified against (`pinned_from_record` is its own trust state). A
+    /// static-token record pins as a pasteable token service so its pasted credential stays usable.
     pub fn pinned_from_record(record: &McpConnectionRecord) -> Self {
+        let (auth_strategy, setup) = if record.static_token {
+            let token_field = McpSetupField {
+                id: "token".to_string(),
+                label: "Token".to_string(),
+                description: None,
+                required: true,
+                kind: Some(SetupFieldKind::BearerToken),
+                credential_set: None,
+            };
+            (
+                AuthStrategy::ApiKey,
+                DescriptorSetup {
+                    status: SetupStatus::RequiresSetup,
+                    reason: None,
+                    fields: vec![token_field],
+                },
+            )
+        } else {
+            (
+                AuthStrategy::Oauth,
+                DescriptorSetup {
+                    status: SetupStatus::Ready,
+                    reason: None,
+                    fields: Vec::new(),
+                },
+            )
+        };
         McpServiceDescriptor {
             service_id: record.service_id.clone(),
             label: record.label.clone(),
@@ -141,14 +171,10 @@ impl McpServiceDescriptor {
             transport: DescriptorTransport::Http {
                 url: record.endpoint.clone(),
             },
-            auth_strategy: AuthStrategy::Oauth,
+            auth_strategy,
             client_registration: Some(ClientRegistration::Unknown),
             reviewed_scopes: Vec::new(),
-            setup: DescriptorSetup {
-                status: SetupStatus::Ready,
-                reason: None,
-                fields: Vec::new(),
-            },
+            setup,
             metadata_reviewed: false,
             legacy_builtin: false,
             local_source: false,
