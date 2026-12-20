@@ -668,38 +668,22 @@ fn a_valid_unterminated_final_line_folds_into_the_snapshot() {
 
 #[test]
 fn zero_usage_states_are_capped_by_count_not_only_the_usage_budget() {
-    let dir = test_dir();
-    // Zero-usage sessions: a timestamped user message each (no assistant usage block, so
-    // only the count cap can evict; the message also passes the modified_ms > 0 store guard).
+    // Zero-usage states never touch the usage budget: only the count cap evicts, LRU-first.
+    let generation =
+        SessionInfoGeneration::from_metadata(&fs::metadata(std::env::temp_dir()).unwrap());
+    let path = |index: usize| PathBuf::from(format!("zero-{index}.jsonl"));
+    let mut cache = SessionInfoScanCache::default();
     for index in 0..(SESSION_SCAN_MAX_CACHED_STATES + 8) {
-        let path = dir.join(format!("zero-{index}.jsonl"));
-        append_rows(
-            &path,
-            &[
-                json!({"type":"session","id":format!("z{index}"),"timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
-                json!({"type":"message","id":format!("zm{index}"),"timestamp":"2026-09-23T00:00:00.000Z","message":{"role":"user","content":"n","timestamp":1_790_110_000_000_u64}}),
-            ],
-        );
-        let info = read_session_info(&path).unwrap();
-        assert_eq!(info.message_count, 1);
+        cache.store_state(&path(index), SessionScanState::fresh(generation));
     }
-    // The cache really populated past the cap and stayed capped: LRU-first eviction
-    // dropped the earliest-written files, the latest stay resident.
-    let cache = super::session_info_cache().lock().unwrap();
-    assert_eq!(
-        super::SESSION_SCAN_MAX_CACHED_STATES,
-        cache.states.len(),
-        "the state count must sit exactly at the cap, got {}",
-        cache.states.len()
-    );
+    assert_eq!(cache.states.len(), SESSION_SCAN_MAX_CACHED_STATES);
     assert_eq!(cache.order.len(), cache.states.len());
     assert_eq!(cache.ordinal_by_path.len(), cache.states.len());
-    assert!(!cache.states.contains_key(&dir.join("zero-0.jsonl")));
-    assert!(!cache.states.contains_key(&dir.join("zero-7.jsonl")));
-    assert!(cache.states.contains_key(&dir.join(format!(
-        "zero-{}.jsonl",
-        super::SESSION_SCAN_MAX_CACHED_STATES + 7
-    ))));
+    assert!(!cache.states.contains_key(&path(7)));
+    assert!(cache.states.contains_key(&path(8)));
+    assert!(cache
+        .states
+        .contains_key(&path(SESSION_SCAN_MAX_CACHED_STATES + 7)));
 }
 
 #[test]

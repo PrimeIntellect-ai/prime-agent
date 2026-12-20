@@ -214,14 +214,12 @@ pub(crate) fn capture_saved_session_delete(
 /// The post-delete tombstone append (phase 2 — only a SUCCESSFUL removal
 /// tombstones, or a failed delete would hide a live transcript).
 pub(crate) fn tombstone_saved_session_delete_captured(
-    agent_dir: &Path,
-    sessions_dir: &Path,
+    ledger: &crate::rlm_ledger::RlmSpawnLedger,
     capture: &SavedDeleteCapture,
 ) {
     let SavedDeleteCapture::Child { canonical_path } = capture else {
         return;
     };
-    let ledger = crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, sessions_dir, |_| {});
     if let Err(error) = ledger.tombstone_child_path(
         canonical_path,
         crate::rlm_ledger::RlmLedgerDeleteReason::User,
@@ -715,29 +713,56 @@ impl Supervisor {
                 false,
             );
         }
-        let sessions_dir = self.sessions_dir_path();
+        let ledger = match self.rlm_spawn_ledger_for(None).await {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                return (
+                    vec![response_line(&response_failure(
+                        Some(command_id),
+                        type_name,
+                        &error.to_string(),
+                        None,
+                    ))],
+                    false,
+                );
+            }
+        };
         // Phase 1 while the file is alive; the tombstone waits for the
-        // removal to SUCCEED (see `capture_saved_session_delete`).
-        let capture = capture_saved_session_delete(
-            session_path,
-            roster_entry
-                .as_ref()
-                .and_then(|entry| entry.summary.get("runtimeKind"))
-                .and_then(Value::as_str),
-        );
+        // removal to SUCCEED (see `capture_saved_session_delete`). An
+        // unreadable capture is the unknown-kind one: the tombstone pass
+        // finds no edge at a top-level path.
+        let known_runtime_kind = roster_entry
+            .as_ref()
+            .and_then(|entry| entry.summary.get("runtimeKind"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let capture = {
+            let session_path = session_path.clone();
+            tokio::task::spawn_blocking(move || {
+                capture_saved_session_delete(&session_path, known_runtime_kind.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| SavedDeleteCapture::Child {
+                canonical_path: canonical.clone(),
+            })
+        };
         // The delete unlinks the transcript and its descendants' artifacts:
         // their spend must be in the usage ledger first.
         let moved = self.reconcile_usage(Path::new(session_path)).await;
-        let result = delete_session_file(Path::new(session_path));
+        let path = PathBuf::from(session_path);
+        let result = tokio::task::spawn_blocking(move || {
+            let result = delete_session_file(&path);
+            if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                tombstone_saved_session_delete_captured(&ledger, &capture);
+            }
+            result
+        })
+        .await
+        .unwrap_or_else(|error| json!({ "ok": false, "error": error.to_string() }));
         let removed = result.get("ok").and_then(Value::as_bool) == Some(true);
         if removed {
             // A deleted session file can carry passive scheduled rows: the catalog must rescan.
             self.invalidate_passive_catalog();
-            tombstone_saved_session_delete_captured(
-                &self.options.agent_dir,
-                sessions_dir.as_deref().unwrap_or(&self.options.agent_dir),
-                &capture,
-            );
             // The deleted file's binding dies with it: a stale id for the
             // session can never rebind again. `canonical` was resolved while
             // the file still existed - the same key the table stores.
@@ -1011,11 +1036,12 @@ impl Worker {
             self.cancel_deleted_session_jobs(deleted);
         });
         if result.get("ok").and_then(Value::as_bool) == Some(true) {
-            tombstone_saved_session_delete_captured(
+            let ledger = crate::rlm_ledger::RlmSpawnLedger::new(
                 &self.config.agent_dir,
                 &sessions_dir,
-                &capture,
+                |_| {},
             );
+            tombstone_saved_session_delete_captured(&ledger, &capture);
             self.scheduled.wake().await;
         }
         response_success(None, "delete_saved_session", Some(result))
@@ -1036,7 +1062,8 @@ mod tombstone_usage_tests {
         known_runtime_kind: Option<&str>,
     ) {
         let capture = capture_saved_session_delete(session_path, known_runtime_kind);
-        tombstone_saved_session_delete_captured(agent_dir, sessions_dir, &capture);
+        let ledger = crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, sessions_dir, |_| {});
+        tombstone_saved_session_delete_captured(&ledger, &capture);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1128,7 +1155,7 @@ mod tombstone_usage_tests {
         std::os::unix::fs::symlink(&child, &link).unwrap();
         let capture = capture_saved_session_delete(&link.to_string_lossy(), Some("subagent"));
         std::fs::remove_file(&link).unwrap();
-        tombstone_saved_session_delete_captured(&agent_dir, &sessions_dir, &capture);
+        tombstone_saved_session_delete_captured(&ledger, &capture);
         let edges = ledger.edges(true).unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(
@@ -1177,7 +1204,7 @@ mod tombstone_usage_tests {
                 panic!("an unreadable non-regular path is never positively top-level")
             }
         }
-        tombstone_saved_session_delete_captured(&agent_dir, &sessions_dir, &capture);
+        tombstone_saved_session_delete_captured(&ledger, &capture);
         let edges = ledger.edges(true).unwrap();
         assert_eq!(
             edges[0].deleted,

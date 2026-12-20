@@ -57,20 +57,29 @@ fn bounded_header_gate(file: &mut fs::File) -> HeaderGate {
 
 /// One file's roster row: `None` when the file produces none. One open serves
 /// the gate and the fold, pinning both to the same inode (a rename racing two
-/// handles could judge one file and fold another). A fold the sidecar did not
-/// cover backfills it, so the next cold process loads this row cheaply.
+/// handles could judge one file and fold another).
 fn roster_session_info(path: &Path) -> Option<SessionInfo> {
     let mut file = fs::File::open(path).ok()?;
     match bounded_header_gate(&mut file) {
         HeaderGate::NotAHeader => None,
-        HeaderGate::Header | HeaderGate::Unjudged => {
-            let (info, sidecar_behind) = read_session_info_from(&mut file, path)?;
-            if sidecar_behind {
-                persist_info_sidecar(path);
-            }
-            Some(info)
-        }
+        HeaderGate::Header | HeaderGate::Unjudged => backfilled_session_info(&mut file, path),
     }
+}
+
+/// The supervisor's catalog-side read (the roster scan, the passive RLM walk,
+/// the usage reconcile): a fold the sidecar did not cover backfills it, so the
+/// next cold process loads this file's row cheaply.
+pub(crate) fn read_session_info_backfilled(path: &Path) -> Option<SessionInfo> {
+    let mut file = fs::File::open(path).ok()?;
+    backfilled_session_info(&mut file, path)
+}
+
+fn backfilled_session_info(file: &mut fs::File, path: &Path) -> Option<SessionInfo> {
+    let (info, sidecar_behind) = read_session_info_from(file, path)?;
+    if sidecar_behind {
+        persist_info_sidecar(path);
+    }
+    Some(info)
 }
 
 /// One walk over the store: the folded rows, the files after the walk, and

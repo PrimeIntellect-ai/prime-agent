@@ -349,7 +349,12 @@ impl Supervisor {
                 ))];
             }
         };
-        let passive = match crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots) {
+        let walk = tokio::task::spawn_blocking(move || {
+            crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        let passive = match walk {
             Ok(children) => children,
             Err(error) => {
                 self.log_line(&format!(
