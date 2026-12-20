@@ -102,9 +102,6 @@ pub(crate) struct SupervisorPauseEntry {
     requested_active_session_id: String,
     /// The client's raw lease key (the dedupe key).
     lease_key: String,
-    /// A release is in flight: the lease stays visible to disconnect
-    /// cleanup but no longer answers an acquire's dedupe.
-    releasing: bool,
 }
 
 impl Supervisor {
@@ -162,6 +159,8 @@ impl Supervisor {
         }
         let owner_connection = connection.connection_id().to_string();
         let owner_client = effective_client_id.to_string();
+        let gate = self.input_pauses.worker_gate(&resident.worker_id);
+        let _serial = gate.lock().await;
         // The identical-lease dedupe (TS `existing`): the same connection,
         // worker, session, and lease key answers the recorded pause id.
         {
@@ -171,7 +170,6 @@ impl Supervisor {
                     && entry.worker_id == resident.worker_id
                     && entry.active_session_id == resolved
                     && entry.lease_key == *lease_key
-                    && !entry.releasing
                 {
                     return Self::pause_success(command_id, type_name, pause_id);
                 }
@@ -228,7 +226,6 @@ impl Supervisor {
                 active_session_id: resolved,
                 requested_active_session_id: active_session_id.clone(),
                 lease_key: lease_key.clone(),
-                releasing: false,
             },
         );
         if invalidated {
@@ -263,12 +260,11 @@ impl Supervisor {
         else {
             return Self::pause_failure(command_id, type_name, "invalid command");
         };
-        // The table lock is never held across the worker round-trip; the
-        // lease stays visible to disconnect cleanup until the release
-        // succeeds, marked so an acquire never dedupes onto it.
-        let entry = {
-            let mut pauses = self.input_pauses.leases.lock().await;
-            let Some(entry) = pauses.get_mut(pause_id) else {
+        // The table lock is never held across the worker round-trip: the
+        // worker's gate orders this release with that worker's acquires.
+        let worker_id = {
+            let pauses = self.input_pauses.leases.lock().await;
+            let Some(entry) = pauses.get(pause_id) else {
                 return Self::pause_plain_success(command_id, type_name);
             };
             if entry.owner_connection_id != connection.connection_id() {
@@ -287,8 +283,13 @@ impl Supervisor {
                     &format!("Session input pause belongs to another session: {pause_id}"),
                 );
             }
-            entry.releasing = true;
-            entry.clone()
+            entry.worker_id.clone()
+        };
+        let gate = self.input_pauses.worker_gate(&worker_id);
+        let _serial = gate.lock().await;
+        // A release that held the gate first may have dropped the lease.
+        let Some(entry) = self.input_pauses.leases.lock().await.get(pause_id).cloned() else {
+            return Self::pause_plain_success(command_id, type_name);
         };
         // A worker that left the registry takes its lease with it (the TS
         // gone-worker cleanup deletes the entry).
@@ -311,14 +312,9 @@ impl Supervisor {
                 &mut enqueue_done,
             )
             .await;
-        let released = matches!(&response, Ok(response) if response.success);
-        let mut pauses = self.input_pauses.leases.lock().await;
-        if released {
-            pauses.remove(pause_id);
-        } else if let Some(entry) = pauses.get_mut(pause_id) {
-            entry.releasing = false;
+        if matches!(&response, Ok(response) if response.success) {
+            self.input_pauses.leases.lock().await.remove(pause_id);
         }
-        drop(pauses);
         let mut response = match response {
             Ok(response) => response,
             Err(error) => return Self::pause_failure(command_id, type_name, &error.to_string()),
@@ -450,6 +446,22 @@ impl Supervisor {
 #[derive(Debug, Default)]
 pub(crate) struct SupervisorPauseTable {
     pub(crate) leases: tokio::sync::Mutex<HashMap<String, SupervisorPauseEntry>>,
+    /// One gate per worker, held across an acquire's or a release's worker
+    /// round-trip: one worker's pause operations run in order, and a slow
+    /// worker never blocks another worker's.
+    worker_gates: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl SupervisorPauseTable {
+    fn worker_gate(&self, worker_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.worker_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(worker_id.to_string())
+                .or_default(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -469,7 +481,6 @@ mod tests {
             active_session_id: worker_id.to_string(),
             requested_active_session_id: worker_id.to_string(),
             lease_key: "key".to_string(),
-            releasing: false,
         }
     }
 
@@ -564,8 +575,13 @@ mod tests {
             .await
             .expect("the slow release reaches the worker");
         assert!(
-            supervisor.input_pauses.leases.lock().await["p-slow"].releasing,
-            "an in-flight release stays visible but never answers an acquire's dedupe"
+            supervisor
+                .input_pauses
+                .leases
+                .lock()
+                .await
+                .contains_key("p-slow"),
+            "an in-flight release stays visible to disconnect cleanup"
         );
         let (lines, _) = tokio::time::timeout(
             Duration::from_secs(2),
@@ -586,7 +602,7 @@ mod tests {
         assert_eq!(lines[0]["success"], json!(false));
         let leases = supervisor.input_pauses.leases.lock().await;
         assert!(
-            leases.get("p-slow").is_some_and(|lease| !lease.releasing),
+            leases.contains_key("p-slow"),
             "a refused release keeps its lease"
         );
         assert!(!leases.contains_key("p-gone"));
