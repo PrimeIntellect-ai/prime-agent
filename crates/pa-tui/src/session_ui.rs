@@ -29,6 +29,7 @@ pub(crate) use apply::CompactionAbortNote;
 use auth::{McpAuthIntent, PendingModelSignIn, SetModelOutcome};
 pub(crate) use bash::BashActivityUpdate;
 use bash::{ResyncBash, SideBashRun};
+pub(crate) use commands::SessionNameNote;
 pub(crate) use factory::FactoryUpdate;
 use heartbeats::paused_heartbeat_count;
 pub(crate) use heartbeats::HeartbeatsUpdate;
@@ -400,6 +401,9 @@ pub(crate) struct SessionUi {
     pub(crate) goal_view: GoalView,
     notes: mpsc::UnboundedSender<String>,
     compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
+    session_name_notes: mpsc::UnboundedSender<SessionNameNote>,
+    /// The latest `/name` submission: an older reply never applies.
+    session_name_epoch: u64,
     /// The ordered inbox the single submit worker drains: one in-flight request at a time keeps the
     /// wire in submit order while the key path stays free of the round trip; the worker owns its
     /// outcome sender.
