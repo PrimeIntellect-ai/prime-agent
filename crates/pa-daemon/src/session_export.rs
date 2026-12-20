@@ -120,18 +120,35 @@ impl ExportCommands {
 
     /// `export_jsonl`: the current branch re-chained linearly into a JSONL
     /// file; the response carries the resolved path (TS `{ path }`).
-    pub(crate) fn export_jsonl(&self, payload: &Value) -> DaemonResponse {
+    pub(crate) async fn export_jsonl(&self, payload: &Value) -> DaemonResponse {
         let output_path = payload
             .get("outputPath")
             .and_then(Value::as_str)
             .map(str::to_string);
-        match self.export_jsonl_impl(output_path.as_deref()) {
+        match self.export_jsonl_impl(output_path.as_deref()).await {
             Ok(path) => response_success(None, "export_jsonl", Some(json!({ "path": path }))),
             Err(error) => response_failure(None, "export_jsonl", &format!("{error:#}"), None),
         }
     }
 
-    fn export_jsonl_impl(&self, output_path: Option<&str>) -> Result<String> {
+    async fn export_jsonl_impl(&self, output_path: Option<&str>) -> Result<String> {
+        let (source, file_path, body) = self.jsonl_export_body(output_path)?;
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            pa_core::export_html::ensure_distinct_export_output(&source, &file_path)?;
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            std::fs::write(&file_path, body)
+                .with_context(|| format!("writing {}", file_path.display()))?;
+            Ok(file_path.to_string_lossy().into_owned())
+        })
+        .await?
+    }
+
+    /// The export body built under the core lock, with the source session
+    /// path and the resolved output path; the file IO runs after the lock drops.
+    fn jsonl_export_body(&self, output_path: Option<&str>) -> Result<(PathBuf, PathBuf, String)> {
         let core = self.core.lock().unwrap();
         let store = core
             .store
@@ -158,11 +175,6 @@ impl ExportCommands {
                 pa_core::session::manager::format_iso_now().replace([':', '.'], "-")
             )),
         };
-        pa_core::export_html::ensure_distinct_export_output(&store.path, &file_path)?;
-        if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         let header = json!({
             "type": "session",
             "version": pa_core::session::CURRENT_SESSION_VERSION,
@@ -185,10 +197,11 @@ impl ExportCommands {
             previous = value.get("id").and_then(Value::as_str).map(str::to_string);
             lines.push(serde_json::to_string(&value)?);
         }
-        let body = format!("{}\n", lines.join("\n"));
-        std::fs::write(&file_path, body)
-            .with_context(|| format!("writing {}", file_path.display()))?;
-        Ok(file_path.to_string_lossy().into_owned())
+        Ok((
+            store.path.clone(),
+            file_path,
+            format!("{}\n", lines.join("\n")),
+        ))
     }
 }
 
@@ -272,7 +285,7 @@ mod tests {
         let core = Arc::new(Mutex::new(core_with_session(dir.path())));
         let engine: Arc<dyn SessionEngine> = Arc::new(crate::engine::ScriptedEngine::default());
         let exports = ExportCommands::new(engine, core, dir.path().join("agent"));
-        let response = exports.export_jsonl(&json!({}));
+        let response = exports.export_jsonl(&json!({})).await;
         assert!(response.success, "export failed: {:?}", response.error);
         let path = response
             .data

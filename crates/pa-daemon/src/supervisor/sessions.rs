@@ -220,6 +220,8 @@ impl Supervisor {
         let scan = tokio::task::spawn_blocking(move || {
             let persistent_shells =
                 crate::persistent_shells::live_shell_rows_by_session(&agent_dir);
+            // One registry per listing resolves every row's context window.
+            let models = crate::state_getters::worker_model_registry(&agent_dir);
             // The factory is opt-in: while it stays off, no row counts stored specs.
             let factory_lane = crate::factory_activity::factory_lane_enabled(&agent_dir);
             let mut factory_specs = std::collections::HashMap::new();
@@ -240,7 +242,8 @@ impl Supervisor {
                     Ok(sessions) => moved.extend(sessions),
                     Err(error) => eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}"),
                 }
-                let row = saved_session_row(info, &persistent_shells, &factory_specs, &usage);
+                let row =
+                    saved_session_row(info, &persistent_shells, &factory_specs, &usage, &models);
                 let mut item = json!({
                     "id": scan_command_id,
                     "type": "session_list_item",
@@ -286,9 +289,10 @@ impl Supervisor {
                 factory_specs,
                 factory_lane,
                 moved,
+                models,
             )
         });
-        let (page, file_total, persistent_shells, mut factory_specs, factory_lane, moved) =
+        let (page, file_total, persistent_shells, mut factory_specs, factory_lane, moved, models) =
             match scan.await {
                 Ok(scanned) => scanned,
                 Err(error) => {
@@ -345,7 +349,12 @@ impl Supervisor {
                 ))];
             }
         };
-        let passive = match crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots) {
+        let walk = tokio::task::spawn_blocking(move || {
+            crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        let passive = match walk {
             Ok(children) => children,
             Err(error) => {
                 self.log_line(&format!(
@@ -375,8 +384,13 @@ impl Supervisor {
             }
         }
         for info in &merged {
-            let row =
-                saved_session_row(info, &persistent_shells, &factory_specs, &self.usage_ledger);
+            let row = saved_session_row(
+                info,
+                &persistent_shells,
+                &factory_specs,
+                &self.usage_ledger,
+                &models,
+            );
             let mut item = json!({
                 "id": command_id,
                 "type": "session_list_item",
@@ -411,7 +425,13 @@ impl Supervisor {
         let sessions: Vec<Value> = infos
             .iter()
             .map(|info| {
-                saved_session_row(info, &persistent_shells, &factory_specs, &self.usage_ledger)
+                saved_session_row(
+                    info,
+                    &persistent_shells,
+                    &factory_specs,
+                    &self.usage_ledger,
+                    &models,
+                )
             })
             .collect();
         let mut data = json!({ "sessions": sessions, "remaining": remaining });
@@ -1135,6 +1155,7 @@ pub(super) fn saved_session_row(
     persistent_shells: &std::collections::HashMap<String, Vec<Value>>,
     factory_specs: &std::collections::HashMap<String, usize>,
     usage: &crate::usage_ledger::UsageLedger,
+    models: &pa_core::models::ModelRegistry,
 ) -> Value {
     let mut row = json!({
         "path": info.path.to_string_lossy(),
@@ -1159,6 +1180,14 @@ pub(super) fn saved_session_row(
             "model".to_string(),
             json!({ "provider": provider, "modelId": model_id }),
         );
+        if let Some(window) =
+            crate::context_tree_children::context_window_of(models, provider, model_id)
+        {
+            object.insert("contextWindow".to_string(), json!(window));
+        }
+    }
+    if let Some(tokens) = info.context_tokens {
+        object.insert("contextTokens".to_string(), json!(tokens));
     }
     usage.stamp(object, &info.path);
     // The persisted thinking level rides the catalog row too: the TUI merges it into

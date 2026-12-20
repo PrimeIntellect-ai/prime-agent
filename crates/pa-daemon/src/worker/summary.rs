@@ -401,14 +401,8 @@ impl ModelDetails {
     fn read(engine: &dyn SessionEngine, scope: ModelDetailScope) -> Self {
         loop {
             let identity = engine.model_identity();
-            let model = engine.model_metadata();
-            let (available_thinking_levels, model_context_window) = match scope {
-                ModelDetailScope::Summary => (None, engine.model_context_window()),
-                ModelDetailScope::Connection => (
-                    engine.supported_thinking_levels(),
-                    engine.model_context_window(),
-                ),
-            };
+            let (model, model_context_window, available_thinking_levels) =
+                engine.model_details(matches!(scope, ModelDetailScope::Connection));
             // Warm the engine's cached effective level while no core guard is
             // held: an uncached level may also resolve the model registry.
             let _ = engine.effective_thinking_level();

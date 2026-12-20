@@ -126,13 +126,9 @@ impl Worker {
         let total_usage = match session_file {
             Some(file) => {
                 let agent_dir = self.config.agent_dir.clone();
+                // The spawn ledger the context walk reads.
+                let spawns = self.context_tree.spawn_ledger(&agent_dir);
                 tokio::task::spawn_blocking(move || {
-                    // The spawn ledger the context walk reads.
-                    let spawns = std::sync::Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
-                        &agent_dir,
-                        &agent_dir.join("sessions"),
-                        |_| {},
-                    ));
                     crate::usage_ledger::UsageLedger::new(&agent_dir, spawns)
                         .spend(&file)
                         .total

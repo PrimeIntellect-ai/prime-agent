@@ -610,6 +610,7 @@ async fn subagent_session_stays_a_distinct_store_entry() {
         keybindings: pa_tui::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
     let plan = pa_tui::agents_view::AgentsHeadlessPlan {

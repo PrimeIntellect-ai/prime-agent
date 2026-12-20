@@ -26,26 +26,8 @@ pub struct LoadSkillsResult {
 /// Agent-side config dir name.
 pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
-fn normalize_path(input: &str) -> PathBuf {
-    let trimmed = input.trim();
-    if trimmed == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    if let Some(rest) = trimmed.strip_prefix('~') {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(trimmed)
-}
-
-fn home_dir() -> PathBuf {
-    pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
 fn resolve_skill_path(path: &str, cwd: &Path) -> PathBuf {
-    let normalized = normalize_path(path);
+    let normalized = pa_types::platform::expand_tilde(path.trim());
     if normalized.is_absolute() {
         normalized
     } else {

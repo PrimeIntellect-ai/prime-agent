@@ -612,8 +612,8 @@ impl LibraryView {
     }
 
     /// One key press on the activity pages' picker keyset: the arrows walk
-    /// the rows (or scroll the open drill-in), Enter drills into a machine
-    /// or opens a run, and Esc backs out of the drill-in before it closes
+    /// the rows (or scroll the open drill-in), Enter/→ drill into a machine
+    /// or open a run, and ←/Esc back out of the drill-in before they close
     /// the page.
     #[must_use]
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> LibraryViewAction {
@@ -637,7 +637,7 @@ impl LibraryView {
             self.move_selection(delta);
             return LibraryViewAction::None;
         }
-        if kb.matches(key, "tui.select.confirm") {
+        if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
             // Enter acts on the selected row, so the mount's anchoring
             // ends with the act — the same release an arrow's move
             // grants. The overview cadence keeps folding behind an
@@ -692,6 +692,9 @@ impl LibraryView {
                 }
                 None => {}
             }
+        }
+        if kb.matches(key, "app.modal.back") {
+            return LibraryViewAction::Close;
         }
         LibraryViewAction::None
     }
@@ -1112,7 +1115,7 @@ impl LibraryView {
         tail.push(vec![Span::raw("")]);
         tail.push(vec![
             Span::raw("  "),
-            theme.fg_span(ThemeColor::Dim, list_hint(kb, "move", "close")),
+            theme.fg_span(ThemeColor::Dim, list_hint(kb)),
         ]);
         // The window follows the selection: the header and the tail stay
         // pinned, and the body keeps the selected row's whole rendered
@@ -1158,20 +1161,17 @@ impl LibraryView {
     }
 }
 
-/// The page's key hint: the arrows, Enter, and Esc, with the middle action
-/// named by the mode (move on the list, scroll on the drill-in) and the
-/// close named by it too (close on the list, back out of the drill-in).
-fn list_hint(kb: &KeybindingsManager, middle: &str, close: &str) -> String {
+/// The list's key hint: the arrows, the open keys, and the close keys.
+fn list_hint(kb: &KeybindingsManager) -> String {
     let key = |binding: &str, fallback: &str| {
         kb.first_key(binding)
             .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
     };
+    let (open, close) = super::drill_keys(kb);
     format!(
-        "{}/{} {middle} · {} open · {} {close}",
+        "{}/{} move · {open} open · {close} close",
         key("tui.select.up", "\u{2191}"),
         key("tui.select.down", "\u{2193}"),
-        key("tui.select.confirm", "Enter"),
-        key("tui.select.cancel", "Esc"),
     )
 }
 

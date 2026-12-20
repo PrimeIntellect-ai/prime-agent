@@ -543,6 +543,7 @@ pub async fn install_static_token(
         &inputs.label,
         &inputs.endpoint,
     );
+    record.static_token = true;
     match outcome {
         Ok(tool_count) => {
             record.status = RecordStatus::Connected;

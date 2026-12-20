@@ -520,7 +520,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
+            false,
             &rollups,
             &crate::agents_view_forest::ActivityCounts::default(),
             None,

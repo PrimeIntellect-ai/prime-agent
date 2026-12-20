@@ -7,6 +7,15 @@ use super::{
     StatusKind, SubmitBehavior, Value, UI_REQUEST_TIMEOUT_MS,
 };
 
+/// One landed `/name` reply, tagged with the session it renamed.
+pub(crate) struct SessionNameNote {
+    active_session_id: String,
+    /// The `/name` submission this reply answers.
+    epoch: u64,
+    name: String,
+    outcome: Result<(), String>,
+}
+
 impl SessionUi {
     /// Slash-command dispatch: builtin client commands without a UI report unavailability, session
     /// commands forward to the session, unknown commands get the suggestion error or pass through
@@ -778,7 +787,7 @@ impl SessionUi {
                     }
                     return Ok(());
                 }
-                self.set_session_name(name, view).await;
+                self.spawn_set_session_name(name);
             }
             "fast" => {
                 if !resolved.args.is_empty() {
@@ -851,35 +860,84 @@ impl SessionUi {
         Ok(())
     }
 
-    /// Rename the active session through the daemon's `SetSessionName` seam —
-    /// the one path the `/name` and `/new --name` arms share. On success the
-    /// local name, the chrome's chat title, and the `Session name set:` row
-    /// update; on failure the error row reports and the caller learns the
-    /// rename did not land.
+    /// The `SetSessionName` request for the active session: the one wire
+    /// shape the `/name` and `/new --name` arms share.
+    fn set_session_name_command(&self, name: &str) -> DaemonCommand {
+        DaemonCommand::SetSessionName {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            name: name.to_string(),
+            worker_token: None,
+            rest: Map::default(),
+        }
+    }
+
+    /// `/new --name`: the rename is awaited, so the caller learns whether it
+    /// landed before the prompt goes out.
     async fn set_session_name(&mut self, name: &str, view: &mut AgentView) -> bool {
-        match self
+        let outcome = self
             .bounded_request(
                 Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetSessionName {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    name: name.to_string(),
-                    worker_token: None,
-                    rest: Map::default(),
-                },
+                self.set_session_name_command(name),
             )
             .await
+            .map(drop)
+            .map_err(|error| format!("{error:#}"));
+        let renamed = outcome.is_ok();
+        self.apply_session_name_outcome(name, outcome, view);
+        renamed
+    }
+
+    /// `/name`: the rename runs off the UI loop; its reply folds back
+    /// through [`Self::apply_session_name_note`].
+    fn spawn_set_session_name(&mut self, name: &str) {
+        self.session_name_epoch += 1;
+        let epoch = self.session_name_epoch;
+        let client = self.client.clone();
+        let request = self.set_session_name_command(name);
+        let notes = self.session_name_notes.clone();
+        let active_session_id = self.active_session_id.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let outcome = client
+                .request_ok(request)
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:#}"));
+            let _ = notes.send(SessionNameNote {
+                active_session_id,
+                epoch,
+                name,
+                outcome,
+            });
+        });
+    }
+
+    /// Fold a landed `/name` reply; a reply for a session this view no
+    /// longer shows, or one a newer `/name` superseded, drops.
+    pub(crate) fn apply_session_name_note(&mut self, note: SessionNameNote, view: &mut AgentView) {
+        if note.active_session_id != self.active_session_id || note.epoch != self.session_name_epoch
         {
-            Ok(_) => {
+            return;
+        }
+        self.apply_session_name_outcome(&note.name, note.outcome, view);
+    }
+
+    /// On success the local name, the chrome's chat title, and the
+    /// `Session name set:` row update; on failure the error row reports.
+    fn apply_session_name_outcome(
+        &mut self,
+        name: &str,
+        outcome: Result<(), String>,
+        view: &mut AgentView,
+    ) {
+        match outcome {
+            Ok(()) => {
                 self.session_name = Some(name.to_string());
                 view.chrome.chat_name = self.session_display();
                 self.plain_row(&format!("Session name set: {name}"), view);
-                true
             }
-            Err(error) => {
-                self.error_row(&format!("{error:#}"), view);
-                false
-            }
+            Err(error) => self.error_row(&error, view),
         }
     }
 
@@ -983,5 +1041,73 @@ impl SessionUi {
                 None
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn name_renames_off_the_ui_loop_and_drops_stale_replies() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("name.sock");
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &[],
+                move |kind, _| {
+                    if kind == "set_session_name" {
+                        held.recv().unwrap();
+                    }
+                    None
+                },
+            )
+            .await;
+            let (notes_tx, mut notes_rx) = mpsc::unbounded_channel();
+            session.session_name_notes = notes_tx;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            // The daemon holds its reply; the slash dispatch returns anyway.
+            session
+                .handle_slash("/name renamed", SubmitBehavior::Steer, &mut view)
+                .await
+                .unwrap();
+            assert_eq!(session.session_name, None);
+
+            release.send(()).unwrap();
+            let note = notes_rx.recv().await.unwrap();
+            session.apply_session_name_note(note, &mut view);
+            assert_eq!(session.session_name.as_deref(), Some("renamed"));
+            assert!(view.chat.iter().any(|row| matches!(
+                row,
+                ChatEntry::Status { text, .. } if text == "Session name set: renamed"
+            )));
+
+            let epoch = session.session_name_epoch;
+            for (active_session_id, epoch) in [("another-session", epoch), ("s1", epoch - 1)] {
+                session.apply_session_name_note(
+                    SessionNameNote {
+                        active_session_id: active_session_id.to_string(),
+                        epoch,
+                        name: "stale".to_string(),
+                        outcome: Ok(()),
+                    },
+                    &mut view,
+                );
+            }
+            assert_eq!(session.session_name.as_deref(), Some("renamed"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the /name round trip completes within ten seconds");
     }
 }

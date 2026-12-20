@@ -67,9 +67,11 @@ fn parse_deleted_usage(
     if cost.is_nan() || cost.is_sign_negative() {
         bail!("malformed RLM ledger line {line_no}: invalid delete usage");
     }
+    // Delete snapshots never carried the cache-read split.
     Ok(crate::session_usage::SessionUsageSummary {
         input_tokens,
         output_tokens,
+        cache_read_tokens: 0,
         cost,
     })
 }
@@ -173,11 +175,12 @@ pub(super) fn parse_ledger_line(line: &str, index: usize) -> Result<Option<Ledge
 }
 
 /// The replayed edge set: replay order plus a key index for record joins.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct ReplayState {
     pub(super) edges: Vec<RlmLedgerEdge>,
+    /// Each edge's child path, canonicalized when its spawn record folded.
+    pub(super) canonical_children: Vec<PathBuf>,
     pub(super) index: HashMap<String, usize>,
-    pub(super) artifact_index: OnceLock<Mutex<ArtifactIndex>>,
     /// Live edges by the durable session id (file-name stem) of their
     /// recorded parent: the family walk's entry into the replay.
     pub(super) children_by_parent_id: HashMap<String, Vec<usize>>,
@@ -185,11 +188,8 @@ pub(super) struct ReplayState {
     pub(super) spawn_tree: OnceLock<Arc<super::SpawnTree>>,
 }
 
-pub(super) fn edge_key(child_id: &str, child: &str) -> String {
-    format!(
-        "{child_id}\u{0}{}",
-        canonical_session_path(Path::new(child)).to_string_lossy()
-    )
+pub(super) fn edge_key(child_id: &str, canonical_child: &Path) -> String {
+    format!("{child_id}\u{0}{}", canonical_child.to_string_lossy())
 }
 
 /// One `live_edges` liveness pass: a recorded path that stats resolves
@@ -320,10 +320,29 @@ fn artifact_session_index(agent_dir: &Path) -> ArtifactIndex {
     index
 }
 
+/// The cached replay and how far into the ledger file it has folded: a
+/// grown file folds only its new complete lines; a replaced or truncated
+/// one replays from scratch.
 #[derive(Debug)]
 pub(super) struct ReplaySnapshot {
     pub(super) identity: FileIdentity,
     pub(super) state: Arc<ReplayState>,
+    /// Byte offset just past the last complete line folded.
+    pub(super) offset: u64,
+    /// Lines (blank ones included) and records folded so far.
+    pub(super) lines: usize,
+    pub(super) records: usize,
+    /// Canonical paths of the recorded paths folded so far.
+    pub(super) canonical: HashMap<String, PathBuf>,
+}
+
+impl ReplaySnapshot {
+    pub(super) fn canonical(&mut self, recorded: &str) -> PathBuf {
+        self.canonical
+            .entry(recorded.to_string())
+            .or_insert_with(|| canonical_session_path(Path::new(recorded)))
+            .clone()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -332,6 +351,27 @@ pub(super) struct FileIdentity {
     mtime: Option<std::time::SystemTime>,
     #[cfg(unix)]
     ino: Option<u64>,
+}
+
+impl FileIdentity {
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Whether both snapshots name the same file (not a replacement); only
+    /// unix carries the inode to tell.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.ino == other.ino
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = other;
+            true
+        }
+    }
 }
 
 /// Resolve a path lexically (`.`/`..` folded) against the current dir.

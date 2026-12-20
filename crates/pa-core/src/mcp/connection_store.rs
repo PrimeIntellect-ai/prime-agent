@@ -39,6 +39,9 @@ pub struct McpConnectionRecord {
     /// Opaque one-time ownership nonce for a pending login attempt.
     #[serde(rename = "attemptId", default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    /// Installed from a pasted static token rather than an OAuth login.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub static_token: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,11 +118,13 @@ impl McpConnectionStore {
     }
 
     /// Re-read the latest on-disk state (another process may have written).
+    /// An unreadable or unsupported file serves no records; mutations refuse
+    /// to overwrite it (see `with_disk_state`).
     pub fn load(&mut self) {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        self.records = read_records(&self.path);
+        self.records = read_records(&self.path).unwrap_or_default();
     }
 
     /// All records, sorted by connectionId (deterministic order).
@@ -191,7 +196,7 @@ impl McpConnectionStore {
             std::time::Duration::from_secs(10),
         )
         .map_err(|error| anyhow::anyhow!("connection store lock: {error}"))?;
-        let mut records = read_records(&self.path);
+        let mut records = read_records(&self.path)?;
         change(&mut records);
         write_records(&self.path, &records)?;
         drop(lock);
@@ -200,16 +205,18 @@ impl McpConnectionStore {
     }
 }
 
-/// Read and sanitize the file's records (missing file = empty).
-fn read_records(path: &Path) -> HashMap<String, McpConnectionRecord> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return HashMap::new();
+/// Read and sanitize the file's records. A missing file is empty; an unreadable,
+/// unparsable, or other-version file is an error so no write replaces it.
+fn read_records(path: &Path) -> Result<HashMap<String, McpConnectionRecord>, anyhow::Error> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => anyhow::bail!("connection store unreadable: {error}"),
     };
-    let Ok(file) = serde_json::from_str::<ConnectionsFile>(&content) else {
-        return HashMap::new();
-    };
+    let file = serde_json::from_str::<ConnectionsFile>(&content)
+        .map_err(|error| anyhow::anyhow!("connection store unparsable: {error}"))?;
     if file.version != FILE_VERSION {
-        return HashMap::new();
+        anyhow::bail!("connection store has unsupported version {}", file.version);
     }
     let mut records = HashMap::new();
     for (id, record) in file.connections {
@@ -217,7 +224,7 @@ fn read_records(path: &Path) -> HashMap<String, McpConnectionRecord> {
             records.insert(id, record);
         }
     }
-    records
+    Ok(records)
 }
 
 /// Write the file atomically (temp + rename, mode 0600).
@@ -259,6 +266,7 @@ pub fn new_pending_record(
         tool_count: None,
         last_error: None,
         attempt_id: None,
+        static_token: false,
     }
 }
 
@@ -284,6 +292,7 @@ mod tests {
             tool_count: Some(3),
             last_error: None,
             attempt_id: None,
+            static_token: false,
         };
         let mut records = HashMap::new();
         records.insert(record.connection_id.clone(), record);
@@ -300,5 +309,20 @@ mod tests {
             "the registry write must flush the temp file before the rename"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    /// An unsupported-version or corrupt file is never replaced by an empty map
+    /// on the next mutation: the write refuses and the file stays intact.
+    #[test]
+    fn unreadable_file_is_not_wiped_by_a_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.json");
+        for content in [r#"{"version":2,"connections":{}}"#, "{not json"] {
+            std::fs::write(&path, content).unwrap();
+            let mut store = McpConnectionStore::open(&path);
+            assert!(store.records().is_empty());
+            assert!(store.remove("c1").is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
     }
 }

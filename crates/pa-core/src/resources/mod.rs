@@ -3,10 +3,10 @@
 //! sources, resolved from configured packages, settings, auto-discovery,
 //! and bundled skills through the package manager. Theme loading lives in pa-tui.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::skills::diagnostics::ResourceDiagnostic;
+use crate::skills::diagnostics::{ResourceCollision, ResourceDiagnostic};
 use crate::skills::{
     load_prompt_templates, load_skills, LoadPromptTemplatesOptions, LoadSkillsOptions,
     PromptTemplate, Skill, SkillKind, SourceScope,
@@ -235,7 +235,7 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
             include_defaults: false,
         })
     };
-    resources.prompts = dedupe_prompts(all_prompts)
+    resources.prompts = dedupe_prompts(all_prompts, &mut resources.skill_diagnostics)
         .into_iter()
         .map(|mut prompt| {
             if let Some(source_info) =
@@ -309,12 +309,27 @@ fn is_local_path(path: &str) -> bool {
         || trimmed.starts_with("https://"))
 }
 
-/// Later same-name templates win? No: TS dedupe keeps the FIRST of each name.
-fn dedupe_prompts(prompts: Vec<PromptTemplate>) -> Vec<PromptTemplate> {
-    let mut seen = HashSet::new();
+/// First template of each name wins; each dropped duplicate is a collision.
+fn dedupe_prompts(
+    prompts: Vec<PromptTemplate>,
+    diagnostics: &mut Vec<ResourceDiagnostic>,
+) -> Vec<PromptTemplate> {
+    let mut winners: HashMap<String, String> = HashMap::new();
     let mut out = Vec::new();
     for prompt in prompts {
-        if seen.insert(prompt.name.clone()) {
+        if let Some(winner_path) = winners.get(&prompt.name) {
+            diagnostics.push(ResourceDiagnostic::Collision {
+                message: format!("name \"/{}\" collision", prompt.name),
+                path: prompt.file_path.clone(),
+                collision: ResourceCollision {
+                    resource_type: "prompt",
+                    name: prompt.name.clone(),
+                    winner_path: winner_path.clone(),
+                    loser_path: prompt.file_path.clone(),
+                },
+            });
+        } else {
+            winners.insert(prompt.name.clone(), prompt.file_path.clone());
             out.push(prompt);
         }
     }
@@ -638,6 +653,38 @@ mod tests {
             .skill_diagnostics
             .iter()
             .any(|d| matches!(d, ResourceDiagnostic::Collision { .. })));
+    }
+
+    #[test]
+    fn duplicate_prompt_names_report_a_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
+        let agent_dir = tmp.path().join("agent");
+        let cwd = tmp.path().join("proj");
+        let project_prompts = cwd.join(".prime").join("agent").join("prompts");
+        fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+        fs::create_dir_all(&project_prompts).unwrap();
+        fs::write(agent_dir.join("prompts").join("fix.md"), "User fix").unwrap();
+        fs::write(project_prompts.join("fix.md"), "Project fix").unwrap();
+
+        let resources = load_resources(ResourceLoaderOptions::new(&cwd, &agent_dir)).unwrap();
+        assert_eq!(
+            resources.prompts.iter().filter(|p| p.name == "fix").count(),
+            1
+        );
+        let collision = resources
+            .skill_diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                ResourceDiagnostic::Collision { collision, .. }
+                    if collision.resource_type == "prompt" =>
+                {
+                    Some(collision)
+                }
+                _ => None,
+            })
+            .expect("the dropped prompt is reported");
+        assert_eq!(collision.name, "fix");
     }
 
     /// A skill directory: `SKILL.md` with `frontmatter`, plus a Python

@@ -1,0 +1,1 @@
+- `Ctrl+O` in the agents view now cycles the row detail: `concise`, `details` (each session's input, output, cached, and total tokens plus a context bar), and `all` (also the spawn programs of open subagent lists). The level is saved as `agentsViewDetail`, separately from the chat's detail level.

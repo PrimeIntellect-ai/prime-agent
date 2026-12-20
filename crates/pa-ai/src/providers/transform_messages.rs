@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Map;
 
+use crate::providers::tool_result_metadata::ToolResultMetadata;
 use crate::types::{
     AssistantContent, AssistantMessage, Message, Model, ModelExt, StopReason, TextContent,
     ToolCall, ToolResultMessage, UserMessage, UserMessageContent, UserOrToolContent,
@@ -173,12 +174,15 @@ type Normalizer<'a> = dyn Fn(&str, &Model, &AssistantMessage) -> Option<String> 
 /// Tool-call ID normalization plus synthetic tool results for unanswered calls, dropping errored
 /// assistant turns (TS `transformMessages`). Unnamed tool calls already stored in a session (written
 /// before the stream dropped them) are stripped here, and their results go with them as orphans, so
-/// a session poisoned by one replays again.
+/// a session poisoned by one replays again. With `in_band_tool_result_metadata`, each tool result
+/// that carries execution metadata gets its [`ToolResultMetadata::tag`] appended to its text;
+/// providers that send the metadata out of band pass `false`.
 // Long by design: mirrors the provider's stream shape.
 #[allow(clippy::too_many_lines)]
 pub fn transform_messages_with_normalizer(
     messages: &[Message],
     model: &Model,
+    in_band_tool_result_metadata: bool,
     normalize_tool_call_id: &Normalizer<'_>,
 ) -> Vec<Message> {
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
@@ -192,15 +196,16 @@ pub fn transform_messages_with_normalizer(
         .map(|msg| match msg {
             Message::User(_) => Some(msg.clone()),
             Message::ToolResult(tool_result) => {
+                let mut result = tool_result.clone();
                 if let Some(normalized) = tool_call_id_map.get(&tool_result.tool_call_id) {
-                    if normalized != &tool_result.tool_call_id {
-                        return Some(Message::ToolResult(ToolResultMessage {
-                            tool_call_id: normalized.clone(),
-                            ..tool_result.clone()
-                        }));
+                    result.tool_call_id.clone_from(normalized);
+                }
+                if in_band_tool_result_metadata {
+                    if let Some(metadata) = ToolResultMetadata::from_message(tool_result) {
+                        metadata.append_tag(&mut result.content);
                     }
                 }
-                Some(msg.clone())
+                Some(Message::ToolResult(result))
             }
             Message::Assistant(assistant) => {
                 let is_same_model = assistant.provider == model.provider
@@ -446,7 +451,7 @@ mod tests {
             user("again"),
         ];
         let transformed =
-            transform_messages_with_normalizer(&messages, &test_model(), &|_, _, _| None);
+            transform_messages_with_normalizer(&messages, &test_model(), true, &|_, _, _| None);
         // tool call assistant, synthetic result, then the user message
         assert_eq!(transformed.len(), 4);
         assert!(matches!(&transformed[0], crate::types::Message::User(_)));
@@ -469,7 +474,7 @@ mod tests {
         assistant.stop_reason = StopReason::Error;
         let messages = vec![user("hi"), Message::Assistant(assistant)];
         let transformed =
-            transform_messages_with_normalizer(&messages, &test_model(), &|_, _, _| None);
+            transform_messages_with_normalizer(&messages, &test_model(), true, &|_, _, _| None);
         assert_eq!(transformed.len(), 1);
     }
 
@@ -497,7 +502,7 @@ mod tests {
             }),
         ];
         let transformed =
-            transform_messages_with_normalizer(&messages, &test_model(), &|_, _, _| None);
+            transform_messages_with_normalizer(&messages, &test_model(), true, &|_, _, _| None);
         assert_eq!(transformed.len(), 2);
     }
 
@@ -569,7 +574,7 @@ mod tests {
             user("again"),
         ];
         let transformed =
-            transform_messages_with_normalizer(&messages, &test_model(), &|_, _, _| None);
+            transform_messages_with_normalizer(&messages, &test_model(), true, &|_, _, _| None);
         let expected = vec![
             user("hi"),
             Message::Assistant(assistant(vec![text("probing")], StopReason::ToolUse)),
@@ -595,7 +600,7 @@ mod tests {
             user("again"),
         ];
         let transformed =
-            transform_messages_with_normalizer(&messages, &test_model(), &|_, _, _| None);
+            transform_messages_with_normalizer(&messages, &test_model(), true, &|_, _, _| None);
         let expected = vec![
             user("hi"),
             Message::Assistant(assistant(vec![named], StopReason::ToolUse)),

@@ -10,6 +10,7 @@ mod child_states;
 mod click_surface;
 mod cost_aggregates;
 mod delete_stop;
+mod detail_mode;
 mod drill_down;
 mod edge_jumps;
 mod empty_sessions;
@@ -53,6 +54,7 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     let row = |title: &str| AgentsViewRow {
@@ -69,7 +71,9 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
         expanded: false,
         parent_identity: None,
         kind: RowKind::Agent,
-        has_spawn_code: false,
+        tokens: None,
+        context_tokens: None,
+        context_window: None,
     };
     mode.rows = vec![row("holder"), row(title)];
     (mode, 1)
@@ -163,6 +167,7 @@ fn mode_with_parent_and_child() -> AgentsViewMode {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = vec![
@@ -195,6 +200,7 @@ fn mode_with_anchor(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> Age
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = roster;
@@ -222,6 +228,7 @@ fn mode_with_origin(origin: Option<&str>, roster: Vec<serde_json::Value>) -> Age
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = roster;
@@ -256,6 +263,7 @@ fn scoped_mode(anchor: Option<&str>, roster: Vec<serde_json::Value>) -> AgentsVi
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = roster;
@@ -290,6 +298,7 @@ fn mode_with_user_bindings(bindings: &[(&str, &str)]) -> AgentsViewMode {
         keybindings: crate::keybindings::KeybindingsManager::with_user_bindings(cfg),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = vec![
@@ -320,6 +329,7 @@ fn fresh_mode(roster: Vec<serde_json::Value>) -> AgentsViewMode {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = roster;
@@ -364,6 +374,7 @@ fn agents_view_loads_custom_theme_from_theme_context() {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     assert_eq!(
@@ -393,6 +404,7 @@ fn agents_view_surfaces_warning_for_unknown_theme_without_clobbering_status() {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
 

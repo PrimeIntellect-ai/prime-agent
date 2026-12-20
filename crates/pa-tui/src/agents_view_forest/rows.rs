@@ -5,7 +5,7 @@ use serde_json::Value;
 use super::lineage::{depth_consistent_parent, is_subagent_descendant};
 use super::{
     session_model, session_title, ActivityCounts, AgentsViewRow, AgentsViewScope, Rollup, RowKind,
-    SessionActivity, SUMMARY_ROW_PREFIX,
+    RowTokens, SessionActivity, SUMMARY_ROW_PREFIX,
 };
 use crate::agents_view_state::{
     is_unnamed_empty, now_ms, relative_age, section_rank, summary_for_record, Section,
@@ -28,6 +28,9 @@ struct BaseRow {
     total_cost: f64,
     /// Every descendant's spend: the total minus the own spend.
     descendant_cost: f64,
+    /// The token splits of the same two spends.
+    total_tokens: Option<RowTokens>,
+    descendant_tokens: Option<RowTokens>,
     descendant_count: usize,
     running_subagent_count: usize,
     /// The session's own shells and factory counts (never subtree-aggregated).
@@ -43,7 +46,7 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
     records: &[UnifiedRecord],
     scope: Option<&AgentsViewScope>,
     expanded: &HashSet<String, S>,
-    program_shown: &HashSet<String, S>,
+    show_programs: bool,
     rollups: &HashMap<String, Rollup, S>,
     activity: &ActivityCounts,
     anchor: Option<&str>,
@@ -147,6 +150,11 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
             descendant_cost: (summary_cost(&summary, "totalUsage")
                 - summary_cost(&summary, "usage"))
             .max(0.0),
+            total_tokens: summary.get("totalUsage").map(RowTokens::of),
+            descendant_tokens: summary.get("totalUsage").and_then(|total| {
+                let own = summary.get("usage").map(RowTokens::of).unwrap_or_default();
+                Some(RowTokens::of(total).saturating_sub(own)).filter(|tokens| tokens.total > 0)
+            }),
             descendant_count: rollup.descendant_count,
             running_subagent_count: 0,
             activity,
@@ -250,7 +258,7 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
         base: &base,
         children_by_parent: &children_by_parent,
         expanded,
-        program_shown,
+        show_programs,
         anchor,
     };
     let mut rows: Vec<AgentsViewRow> = Vec::new();
@@ -264,8 +272,8 @@ struct RowForest<'a, S: std::hash::BuildHasher + Default> {
     base: &'a [BaseRow],
     children_by_parent: &'a HashMap<usize, Vec<usize>>,
     expanded: &'a HashSet<String, S>,
-    /// The parents whose spawn programs render inside their open list.
-    program_shown: &'a HashSet<String, S>,
+    /// The spawn programs render inside every open list (the `all` row mode).
+    show_programs: bool,
     anchor: Option<&'a str>,
 }
 
@@ -300,11 +308,7 @@ impl<S: std::hash::BuildHasher + Default> RowForest<'_, S> {
             return;
         }
         let is_expanded = self.expanded.contains(&row.identity);
-        let mut summary_row = merged_summary_row(row, depth + 1, is_expanded);
-        summary_row.has_spawn_code = children
-            .iter()
-            .any(|child| spawn_code(&self.base[*child].summary).is_some());
-        rows.push(summary_row);
+        rows.push(merged_summary_row(row, depth + 1, is_expanded));
         if !is_expanded {
             return;
         }
@@ -319,8 +323,7 @@ impl<S: std::hash::BuildHasher + Default> RowForest<'_, S> {
         let ordered: Vec<usize> = running_kids.into_iter().chain(other_kids).collect();
         // While the program shows, each spawn cell's code renders once above the children it
         // launched; hidden keeps the flat running-first order.
-        let groups: Vec<(Option<&str>, Vec<usize>)> = if self.program_shown.contains(&row.identity)
-        {
+        let groups: Vec<(Option<&str>, Vec<usize>)> = if self.show_programs {
             let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
             for child in ordered {
                 let code = spawn_code(&self.base[child].summary);
@@ -371,7 +374,9 @@ fn agents_row(row: &BaseRow, depth: usize, parent_identity: Option<&str>) -> Age
         descendant_count: row.descendant_count,
         running_subagent_count: row.running_subagent_count,
         expanded: false,
-        has_spawn_code: false,
+        tokens: row.total_tokens,
+        context_tokens: row.summary.get("contextTokens").and_then(Value::as_u64),
+        context_window: row.summary.get("contextWindow").and_then(Value::as_u64),
     }
 }
 
@@ -401,7 +406,9 @@ fn merged_summary_row(parent: &BaseRow, depth: usize, expanded: bool) -> AgentsV
         descendant_count: 0,
         running_subagent_count: running,
         expanded,
-        has_spawn_code: false,
+        tokens: parent.descendant_tokens,
+        context_tokens: None,
+        context_window: None,
     }
 }
 
@@ -423,7 +430,9 @@ fn activity_rows(parent: &BaseRow, depth: usize) -> Vec<AgentsViewRow> {
         descendant_count: 0,
         running_subagent_count: 0,
         expanded: false,
-        has_spawn_code: false,
+        tokens: None,
+        context_tokens: None,
+        context_window: None,
     };
     let SessionActivity { shells, factory } = parent.activity;
     let mut rows = Vec::new();
@@ -485,7 +494,9 @@ fn spawn_code_rows(
         descendant_count: 0,
         running_subagent_count: 0,
         expanded: false,
-        has_spawn_code: false,
+        tokens: None,
+        context_tokens: None,
+        context_window: None,
     };
     // Strip the trailing whitespace editors leave, then split into lines — the cap reads the
     // first lines and counts the rest from the one iterator, with no intermediate collection.

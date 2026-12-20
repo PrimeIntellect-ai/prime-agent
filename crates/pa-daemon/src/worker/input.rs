@@ -3,9 +3,9 @@
 use super::{
     admit_inbox_notice, enqueue_priority, json, oneshot, parse_custom_message, parse_prompt_images,
     priority_index, response_success, sender_is_child_of, AgentFamilyRelationship,
-    AgentMessagePromptPayload, Lane, QueueCheckpoint, QueuePriority, QueuedItem, TurnPolicy,
-    TurnWaiter, Worker, AGENT_MESSAGE_SOURCE, DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION,
-    QUEUED_INPUT_SUSPENDED,
+    AgentMessagePromptPayload, Lane, QueueCheckpoint, QueuePriority, QueuedItem, SessionCore,
+    TurnPolicy, TurnWaiter, Worker, AGENT_MESSAGE_SOURCE,
+    DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION, QUEUED_INPUT_SUSPENDED,
 };
 
 use serde_json::Value;
@@ -491,7 +491,7 @@ impl Worker {
             );
         }
         let (id, queued, snapshot, target) = {
-            let (mut core, inputs) = self.summary_inputs();
+            let mut core = self.core.lock().unwrap();
             let pending = core.steering.len() + core.follow_up.len();
             if let Err(error) =
                 pa_core::session_engine::agent_messaging::assert_agent_message_queue_capacity(
@@ -525,21 +525,7 @@ impl Worker {
             }
             let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
             let queued = core.busy;
-            let summary = self.summary_locked(&core, inputs);
-            // The receiving session's endpoint: the receipt's `target`
-            // and the delivered row's `details.target` share the one
-            // shape.
-            let mut target = json!({
-                "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
-                "sessionId": summary.session_id,
-                "runtimeKind": summary
-                    .runtime_kind
-                    .clone()
-                    .unwrap_or_else(|| "top-level".to_string()),
-            });
-            if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
-                target["sessionName"] = json!(name);
-            }
+            let target = delivery_target(&core);
             // The queued turn carries the `agent_message` row so the transcript renders
             // the collapsed card, while the row's `content` IS the rendered prompt —
             // the model context stays byte-identical to the plain-prompt delivery.
@@ -611,23 +597,8 @@ impl Worker {
             from_relationship,
             lane,
         } = delivery;
-        let (id, target) = {
-            let (core, inputs) = self.summary_inputs();
-            let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
-            let summary = self.summary_locked(&core, inputs);
-            let mut target = json!({
-                "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
-                "sessionId": summary.session_id,
-                "runtimeKind": summary
-                    .runtime_kind
-                    .clone()
-                    .unwrap_or_else(|| "top-level".to_string()),
-            });
-            if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
-                target["sessionName"] = json!(name);
-            }
-            (id, target)
-        };
+        let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
+        let target = delivery_target(&self.core.lock().unwrap());
         // The provenance the targeted reads filter on: the sender
         // name, the message id, and the family relationship.
         let mut meta = serde_json::Map::new();
@@ -663,6 +634,26 @@ impl Worker {
         let receipt = agent_message_receipt(&id, &target, message, lane, queued, sender);
         response_success(None, "worker_deliver_message", Some(receipt))
     }
+}
+
+/// The receiving session's endpoint: the receipt's `target` and the
+/// delivered row's `details.target` share the one shape.
+fn delivery_target(core: &SessionCore) -> Value {
+    let store = core.store.as_ref();
+    let mut target = json!({
+        "activeSessionId": core.active_session_id,
+        "sessionId": store
+            .map(crate::session_store::SessionFile::session_id)
+            .unwrap_or_default(),
+        "runtimeKind": core.runtime_kind,
+    });
+    if let Some(name) = store
+        .and_then(|store| store.session_name())
+        .filter(|name| !name.is_empty())
+    {
+        target["sessionName"] = json!(name);
+    }
+    target
 }
 
 pub(crate) struct InboxAgentDelivery<'a> {

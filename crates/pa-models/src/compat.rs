@@ -23,6 +23,7 @@ const OPENAI_COMPLETIONS_KEYS: &[&str] = &[
     "vercelGatewayRouting",
     "supportsStrictMode",
     "supportsLongCacheRetention",
+    "supportsToolResultMetadata",
 ];
 
 const OPENAI_RESPONSES_KEYS: &[&str] = &["sendSessionIdHeader", "supportsLongCacheRetention"];

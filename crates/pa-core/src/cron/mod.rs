@@ -353,7 +353,7 @@ pub fn parse_heartbeat_command(input: &str) -> anyhow::Result<ParsedHeartbeatCom
 
 fn consume_delivery_option(text: &str) -> anyhow::Result<(Option<DeliveryMode>, String)> {
     let mut rest = text.trim().to_string();
-    let lower = rest.to_lowercase();
+    let lower = rest.to_ascii_lowercase();
     if lower == "--deliver" || lower.ends_with(" --deliver") {
         return Err(anyhow::anyhow!(
             "Heartbeat delivery mode must be \"steer\" or \"follow_up\""
@@ -420,7 +420,8 @@ fn split_first_token(value: &str) -> (&str, &str) {
 }
 
 fn consume_trailing_delivery_flag(text: &str) -> anyhow::Result<Option<(DeliveryMode, String)>> {
-    let lower = text.to_lowercase();
+    // ASCII lowercasing keeps byte offsets identical, so `lower` indexes slice `text`.
+    let lower = text.to_ascii_lowercase();
     if let Some(index) = lower.rfind(" --deliver ") {
         let token = text[index + " --deliver ".len()..].trim();
         if !token.is_empty() && !token.contains(char::is_whitespace) {
@@ -626,6 +627,9 @@ struct CronFields {
     day_of_month: BTreeSet<u32>,
     month: BTreeSet<u32>,
     day_of_week: BTreeSet<u32>,
+    /// Both day fields restricted (neither starts with `*`): a day matches
+    /// either field, as in standard cron.
+    days_either: bool,
 }
 
 fn next_cron_run_after(expression: &str, after_millis: u64) -> anyhow::Result<u64> {
@@ -655,6 +659,7 @@ fn parse_cron_expression(expression: &str) -> anyhow::Result<CronFields> {
         day_of_month: parse_cron_field(parts[2], 1, 31)?,
         month: parse_cron_field(parts[3], 1, 12)?,
         day_of_week: parse_cron_field(parts[4], 0, 7)?,
+        days_either: !parts[2].starts_with('*') && !parts[4].starts_with('*'),
     })
 }
 
@@ -713,11 +718,16 @@ fn parse_cron_number(value: Option<&str>, min: u32, max: u32) -> anyhow::Result<
 /// UTC civil-time matching for the five-field cron expression.
 fn matches_cron_fields(timestamp_ms: u64, fields: &CronFields) -> bool {
     let (minute, hour, day, month, weekday) = civil_time(timestamp_ms);
-    let day_matches =
+    let weekday_matches =
         fields.day_of_week.contains(&weekday) || (weekday == 0 && fields.day_of_week.contains(&7));
+    let month_day_matches = fields.day_of_month.contains(&day);
+    let day_matches = if fields.days_either {
+        month_day_matches || weekday_matches
+    } else {
+        month_day_matches && weekday_matches
+    };
     fields.minute.contains(&minute)
         && fields.hour.contains(&hour)
-        && fields.day_of_month.contains(&day)
         && fields.month.contains(&month)
         && day_matches
 }
@@ -806,7 +816,7 @@ fn parse_time_with_offset(time: &str) -> Option<(i64, i64)> {
         (stripped, 0i64)
     } else if let Some(index) = time
         .rfind('+')
-        .or_else(|| time[1..].rfind('-').map(|i| i + 1))
+        .or_else(|| time.rfind('-').filter(|&index| index > 0))
     {
         let offset = parse_offset(&time[index..])?;
         (&time[..index], offset)
@@ -857,6 +867,9 @@ fn parse_offset(text: &str) -> Option<i64> {
     let parts: Vec<&str> = rest.split(':').collect();
     let hours: i64 = parts.first()?.parse().ok()?;
     let minutes: i64 = parts.get(1).map_or(Some(0), |p| p.parse::<i64>().ok())?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
     Some(sign * (hours * 60 + minutes) * 60_000)
 }
 
@@ -1033,6 +1046,55 @@ mod tests {
         };
         assert_eq!(delivery_mode, Some(DeliveryMode::FollowUp));
         assert!(parse_heartbeat_command("/heartbeat --every 10m").is_err());
+        // Non-ASCII text whose Unicode lowercase changes byte length.
+        let Set {
+            instruction,
+            delivery_mode,
+            ..
+        } = parse_heartbeat_command("/heartbeat \u{130}stanbul check --steer").unwrap()
+        else {
+            panic!("expected set");
+        };
+        assert_eq!(instruction, "\u{130}stanbul check");
+        assert_eq!(delivery_mode, Some(DeliveryMode::Steer));
+        let Set {
+            instruction,
+            delivery_mode,
+            ..
+        } = parse_heartbeat_command("/heartbeat \u{212a} ping --deliver follow_up").unwrap()
+        else {
+            panic!("expected set");
+        };
+        assert_eq!(instruction, "\u{212a} ping");
+        assert_eq!(delivery_mode, Some(DeliveryMode::FollowUp));
+    }
+
+    #[test]
+    fn malformed_one_shot_times_reject_without_panicking() {
+        for schedule in [
+            "at 2027-01-01T",
+            "at 2027-01-01T\u{e9}",
+            "at 2100-01-01T00:00:00+9999999999999:00",
+            "at 2100-01-01T00:00:00+24:00",
+            "at 2100-01-01T00:00:00-01:60",
+        ] {
+            assert!(
+                parse_agent_cron_schedule(schedule, BASE).is_err(),
+                "{schedule}"
+            );
+        }
+        let (_, next) = parse_agent_cron_schedule("at 2100-01-01T01:30:00+01:30", BASE).unwrap();
+        assert_eq!(next, 4_102_444_800_000);
+    }
+
+    #[test]
+    fn restricted_day_of_month_and_weekday_match_either() {
+        let fields = parse_cron_expression("0 0 1 * 1").unwrap();
+        assert!(matches_cron_fields(1_698_796_800_000, &fields)); // Wed 2023-11-01
+        assert!(matches_cron_fields(1_699_228_800_000, &fields)); // Mon 2023-11-06
+        assert!(!matches_cron_fields(1_699_315_200_000, &fields)); // Tue 2023-11-07
+        let fields = parse_cron_expression("0 0 * * 1").unwrap();
+        assert!(!matches_cron_fields(1_698_796_800_000, &fields));
     }
 
     #[test]

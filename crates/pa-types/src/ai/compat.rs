@@ -40,6 +40,10 @@ pub struct OpenAiCompletionsCompat {
     pub send_session_affinity_headers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_long_cache_retention: Option<bool>,
+    /// The endpoint accepts tool-result execution metadata as a `metadata` field on `tool`
+    /// messages (default: a `<tool_metadata/>` tag in the content).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_result_metadata: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

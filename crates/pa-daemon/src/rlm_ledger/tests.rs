@@ -364,6 +364,98 @@ fn a_respawned_child_id_on_a_new_path_is_live_and_the_old_one_is_not() {
     assert!(ledger.edge_is_live("sub-1", &b.to_string_lossy()));
 }
 
+/// The cached replay folds only appended lines (ours and other writers'),
+/// holds a torn tail until its newline, and replays whole after a
+/// truncation or a replacement; every state equals a fresh replay.
+#[test]
+fn the_cached_replay_folds_appends_and_replays_a_truncated_or_replaced_file() {
+    let dir = temp_dir("incremental");
+    let ledger = ledger_for(&dir);
+    let parent = dir.join("p.jsonl");
+    fs::write(&parent, "{}").unwrap();
+    let spawn = |n: usize| {
+        let child = dir.join(format!("c{n}.jsonl"));
+        fs::write(&child, "{}").unwrap();
+        ledger
+            .append_spawn(&RlmSpawnInput {
+                child_id: format!("sub-{n}"),
+                parent: parent.to_string_lossy().into(),
+                child: child.to_string_lossy().into(),
+                depth: 1,
+                name: format!("w{n}"),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
+                subagent_effort: None,
+            })
+            .unwrap();
+        child
+    };
+    let path = ledger.ledger_path().to_path_buf();
+    let assert_fresh_parity = || {
+        assert_eq!(
+            ledger.edges(true).unwrap(),
+            ledger_for(&dir).edges(true).unwrap()
+        );
+        let offset = ledger.cache.lock().unwrap().as_ref().unwrap().offset;
+        let len = fs::metadata(&path).unwrap().len();
+        let content = fs::read(&path).unwrap();
+        let complete = content
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |at| at + 1);
+        assert_eq!(
+            offset, complete as u64,
+            "folded through the last complete line of {len}"
+        );
+    };
+
+    let first = spawn(1);
+    spawn(2);
+    assert_fresh_parity();
+    let before = ledger.replay_cached().unwrap();
+    assert!(Arc::ptr_eq(&before, &ledger.replay_cached().unwrap()));
+
+    ledger
+        .append_delete(
+            "sub-1",
+            &first.to_string_lossy(),
+            RlmLedgerDeleteReason::User,
+        )
+        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"v": 1, "op": "rename", "at": "t", "childId": "sub-2",
+               "child": canonical_session_path(&dir.join("c2.jsonl")).to_string_lossy(),
+               "name": "renamed"})
+    )
+    .unwrap();
+    write!(file, "{{\"v\":1,\"op\":\"spa").unwrap();
+    drop(file);
+    assert_fresh_parity();
+    let edges = ledger.edges(true).unwrap();
+    assert_eq!(edges[0].deleted, Some(RlmLedgerDeleteReason::User));
+    assert_eq!(edges[1].name, "renamed");
+
+    spawn(3);
+    assert_fresh_parity();
+    assert_eq!(ledger.edges(false).unwrap().len(), 2);
+
+    let content = fs::read_to_string(&path).unwrap();
+    let kept = content.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+    fs::write(&path, kept).unwrap();
+    assert_fresh_parity();
+    assert_eq!(ledger.edges(true).unwrap().len(), 1);
+
+    let replacement = dir.join("replacement.jsonl");
+    fs::write(&replacement, content).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_fresh_parity();
+    assert_eq!(ledger.edges(true).unwrap().len(), 3);
+}
+
 #[test]
 fn dead_child_or_parent_drops_from_live_edges() {
     let dir = temp_dir("live");
@@ -643,13 +735,14 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
         "the moved child resolves through its session id"
     );
 
-    let state = ledger.replay_of_parent(&parent).unwrap();
+    let state = ledger.replay_cached().unwrap();
     let mut resolver = LivePathResolver::new(
         agent_dir.clone(),
         sessions_dir.clone(),
-        &state.artifact_index,
+        &ledger.artifact_index,
     );
-    let scoped = resolve_live_edges(&state, &mut resolver).unwrap();
+    let scoped =
+        parent_live_edges(&state, &canonical_session_path(&parent), &mut resolver).unwrap();
     assert_eq!(scoped.len(), 2, "{scoped:?}");
     assert_eq!(
         resolver.resolved.len(),
@@ -658,13 +751,12 @@ fn live_edges_of_parent_bounds_the_liveness_work() {
         resolver.resolved.keys().collect::<Vec<_>>()
     );
     assert!(
-        state.artifact_index.get().is_none(),
+        ledger.artifact_index.get().is_none(),
         "no foreign miss walks the artifacts tree"
     );
-    let full = ledger.replay_cached().unwrap();
-    let mut unscoped = LivePathResolver::new(agent_dir, sessions_dir, &full.artifact_index);
-    assert_eq!(resolve_live_edges(&full, &mut unscoped).unwrap().len(), 2);
-    assert!(full.artifact_index.get().is_some());
+    let mut unscoped = LivePathResolver::new(agent_dir, sessions_dir, &ledger.artifact_index);
+    assert_eq!(resolve_live_edges(&state, &mut unscoped).unwrap().len(), 2);
+    assert!(ledger.artifact_index.get().is_some());
     assert_eq!(unscoped.resolved.len(), 103);
 }
 

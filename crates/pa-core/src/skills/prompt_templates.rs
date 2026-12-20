@@ -59,69 +59,55 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
 pub fn substitute_args(content: &str, args: &[String]) -> String {
     let all_args = args.join(" ");
     let mut out = String::with_capacity(content.len());
-    let bytes: Vec<char> = content.chars().collect();
+    let chars: Vec<char> = content.chars().collect();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != '$' {
-            out.push(bytes[i]);
+    while i < chars.len() {
+        if chars[i] != '$' {
+            out.push(chars[i]);
             i += 1;
             continue;
         }
-        // $ at end of string.
-        if i + 1 >= bytes.len() {
-            out.push('$');
-            break;
-        }
-        let next = bytes[i + 1];
-        // ${@:N[:L]}
-        if next == '{' {
-            if let Some(close) = bytes[i + 2..].iter().position(|c| *c == '}') {
-                let inner: String = bytes[i + 2..i + 2 + close].iter().collect();
-                if let Some(rest) = inner.strip_prefix("@:") {
-                    let mut parts = rest.splitn(2, ':');
-                    let start = parts.next().unwrap_or("0").parse::<usize>().unwrap_or(1);
-                    let start = start.saturating_sub1_or_zero();
-                    let length = parts.next().and_then(|l| l.parse::<usize>().ok());
-                    let slice: Vec<&str> = match length {
-                        Some(length) => args
-                            .iter()
-                            .skip(start)
-                            .take(length)
-                            .map(String::as_str)
-                            .collect(),
-                        None => args.iter().skip(start).map(String::as_str).collect(),
-                    };
+        let rest = &chars[i + 1..];
+        // ${@:N[:L]} with digit-only N and L; anything else stays literal.
+        if rest.first() == Some(&'{') {
+            if let Some(close) = rest.iter().position(|c| *c == '}') {
+                let inner: String = rest[1..close].iter().collect();
+                if let Some((start, length)) = inner.strip_prefix("@:").and_then(parse_arg_slice) {
+                    let slice: Vec<&str> = args
+                        .iter()
+                        .skip(start.saturating_sub(1))
+                        .take(length.unwrap_or(usize::MAX))
+                        .map(String::as_str)
+                        .collect();
                     out.push_str(&slice.join(" "));
-                    i += 2 + close + 1;
+                    i += 1 + close + 1;
                     continue;
                 }
             }
-            out.push('$');
-            i += 1;
-            continue;
         }
-        // ARGUMENTS
-        if content[i..].starts_with("$ARGUMENTS") {
+        if rest.starts_with(&['A', 'R', 'G', 'U', 'M', 'E', 'N', 'T', 'S']) {
             out.push_str(&all_args);
             i += "$ARGUMENTS".len();
             continue;
         }
-        if next == '@' {
+        if rest.first() == Some(&'@') {
             out.push_str(&all_args);
             i += 2;
             continue;
         }
-        if next.is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let number: String = bytes[i + 1..j].iter().collect();
-            let index: usize = number.parse().unwrap_or(0);
-            if let Some(value) = args.get(index.saturating_sub(1)) {
+        let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            // `$0` and out-of-range positions expand to nothing (TS `args[n - 1] ?? ""`).
+            let number: String = rest[..digits].iter().collect();
+            if let Some(value) = number
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|index| args.get(index))
+            {
                 out.push_str(value);
             }
-            i = j;
+            i += 1 + digits;
             continue;
         }
         out.push('$');
@@ -130,16 +116,15 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
     out
 }
 
-trait SaturatingSub1OrZero {
-    fn saturating_sub1_or_zero(self) -> usize;
-}
-impl SaturatingSub1OrZero for usize {
-    fn saturating_sub1_or_zero(self) -> usize {
-        if self == 0 {
-            0
-        } else {
-            self - 1
-        }
+/// `N[:L]` of a `${@:N:L}` slice, digits only (TS `(\d+)(?::(\d+))?`).
+fn parse_arg_slice(spec: &str) -> Option<(usize, Option<usize>)> {
+    let number = |digits: &str| {
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digits.parse::<usize>().unwrap_or(usize::MAX))
+    };
+    match spec.split_once(':') {
+        Some((start, length)) => Some((number(start)?, Some(number(length)?))),
+        None => Some((number(spec)?, None)),
     }
 }
 
@@ -147,10 +132,10 @@ fn load_template_from_file(file_path: &Path, source_info: SourceInfo) -> Option<
     let raw_content = std::fs::read_to_string(file_path).ok()?;
     let (frontmatter, body) = parse_frontmatter(&raw_content);
     let frontmatter = frontmatter.unwrap_or_else(|_| serde_json::Map::new().into());
-    let name = file_path
-        .file_name()?
-        .to_string_lossy()
-        .trim_end_matches(".md")
+    let file_name = file_path.file_name()?.to_string_lossy();
+    let name = file_name
+        .strip_suffix(".md")
+        .unwrap_or(&file_name)
         .to_string();
 
     let mut description = frontmatter
@@ -216,23 +201,8 @@ pub struct LoadPromptTemplatesOptions {
     pub include_defaults: bool,
 }
 
-fn normalize_path(input: &str) -> PathBuf {
-    let trimmed = input.trim();
-    let home = || pa_types::platform::home_dir().unwrap_or_default();
-    if trimmed == "~" {
-        return home();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home().join(rest);
-    }
-    if let Some(rest) = trimmed.strip_prefix('~') {
-        return home().join(rest);
-    }
-    PathBuf::from(trimmed)
-}
-
 fn resolve_prompt_path(path: &str, cwd: &Path) -> PathBuf {
-    let normalized = normalize_path(path);
+    let normalized = pa_types::platform::expand_tilde(path.trim());
     if normalized.is_absolute() {
         normalized
     } else {
@@ -355,6 +325,18 @@ mod tests {
         assert_eq!(substitute_args("plain text", &args), "plain text");
         // TS regex greedily matches $10 as positional 10 (missing -> empty).
         assert_eq!(substitute_args("cost is $10", &args), "cost is ");
+        assert_eq!(substitute_args("[$0]", &args), "[]");
+        assert_eq!(substitute_args("[$99999999999999999999999]", &args), "[]");
+        assert_eq!(
+            substitute_args("${@:abc} ${@:} ${@:2:x}", &args),
+            "${@:abc} ${@:} ${@:2:x}"
+        );
+        assert_eq!(substitute_args("${@:0}", &args), "one two three");
+        // Non-ASCII text before a placeholder.
+        assert_eq!(
+            substitute_args("Café $1 é$ARGUMENTS", &args),
+            "Café one éone two three"
+        );
     }
 
     #[test]
