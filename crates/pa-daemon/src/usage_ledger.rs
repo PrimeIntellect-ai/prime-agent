@@ -102,11 +102,10 @@ struct FoldState {
     shards: HashMap<String, Shard>,
     /// `total(s) = own(s) + Σ total(child)`, kept current on every append.
     totals: HashMap<String, Usage>,
-    /// Per session, how many more ids its shard held than its transcript
-    /// counted usage rows at the last full transcript read (negative when the
-    /// transcript repeats an id). While the surplus stays at least this high,
-    /// the transcript grew by no more rows than the shard did.
-    covered_surplus: HashMap<String, i64>,
+    /// Per session, the transcript's usage-row count at its last full read:
+    /// that read appended every row the shard lacked, so an unchanged count
+    /// needs no new read even when the shard holds ids the transcript lacks.
+    read_rows: HashMap<String, u64>,
 }
 
 /// One session's spend: its own model calls, and its own plus every
@@ -237,8 +236,8 @@ impl UsageLedger {
 
     /// Bring a session's shard up to its transcript: append every usage row
     /// the shard lacks. The info sidecar's usage-row counter guards the full
-    /// transcript read: it runs only when the transcript outgrew the shard
-    /// since the last read (before any read: when the counts differ). A
+    /// transcript read: it runs when the counts differ, unless the transcript
+    /// count is unchanged since the last full read. A
     /// session whose transcript is gone and whose shard is empty imports the
     /// own usage an older build captured on its tombstone, once. Returns the
     /// sessions whose totals moved.
@@ -329,16 +328,12 @@ impl UsageLedger {
             );
         };
         let counted = crate::session_scan::read_session_info_backfilled(&session_file)
-            .map(|info| info.usage_rows as i64);
+            .map(|info| info.usage_rows);
         {
             let mut state = self.lock();
-            let recorded = self.shard(&mut state.shards, session_id).ids.len() as i64;
+            let recorded = self.shard(&mut state.shards, session_id).ids.len() as u64;
             let covered = counted.is_some_and(|counted| {
-                let surplus = recorded - counted;
-                state
-                    .covered_surplus
-                    .get(session_id)
-                    .map_or(surplus == 0, |floor| surplus >= *floor)
+                counted == recorded || state.read_rows.get(session_id) == Some(&counted)
             });
             if covered {
                 return Ok(Vec::new());
@@ -351,10 +346,7 @@ impl UsageLedger {
         let tree = self.tree(&mut state);
         let moved = self.append_locked(&mut state, &tree, session_id, rows)?;
         if let Some(counted) = counted {
-            let recorded = self.shard(&mut state.shards, session_id).ids.len() as i64;
-            state
-                .covered_surplus
-                .insert(session_id.to_string(), recorded - counted);
+            state.read_rows.insert(session_id.to_string(), counted);
         }
         Ok(moved)
     }
@@ -587,12 +579,11 @@ mod tests {
     }
 
     /// A shard id the transcript never carries (a report of a row that never
-    /// persisted) is a standing surplus: the transcript is read again only
-    /// once it grows by more rows than the shard did, and that read brings
-    /// every row the shard lacks. The read backfills the transcript's info
-    /// sidecar.
+    /// persisted) does not re-read an unchanged transcript; any transcript
+    /// growth reads it again, even when a shard-only report keeps the counts
+    /// apart. The read backfills the transcript's info sidecar.
     #[test]
-    fn a_covered_shard_rereads_the_transcript_only_once_it_outgrows_the_shard() {
+    fn a_shard_ahead_of_its_transcript_rereads_only_a_grown_transcript() {
         let home = home();
         append_turn(&home.child, "c1", 1.0);
         append_turn(&home.child, "c2", 2.0);
@@ -602,16 +593,18 @@ mod tests {
         #[cfg(unix)]
         assert!(home.child.with_extension("info-cache.json").is_file());
 
-        // The shard and the transcript each grew by one: no read, so c3
-        // waits for one.
-        append_turn(&home.child, "c3", 8.0);
-        ledger.record("child", "lost-2", usage(16.0)).unwrap();
+        // Same row count, new row id: only a read would import `c2x`.
+        let text = fs::read_to_string(&home.child)
+            .unwrap()
+            .replace(r#""id":"c2""#, r#""id":"c2x""#);
+        fs::write(&home.child, text).unwrap();
         assert!(ledger.reconcile(&home.child).unwrap().is_empty());
 
-        append_turn(&home.child, "c4", 32.0);
+        append_turn(&home.child, "c3", 8.0);
+        ledger.record("child", "lost-2", usage(16.0)).unwrap();
         assert!(!ledger.reconcile(&home.child).unwrap().is_empty());
         assert!(ledger.reconcile(&home.child).unwrap().is_empty());
-        assert!((ledger.spend(&home.child).own.cost.total.as_f64() - 63.0).abs() < 1e-9);
+        assert!((ledger.spend(&home.child).own.cost.total.as_f64() - 33.0).abs() < 1e-9);
     }
 
     /// A legacy family (transcripts from before the ledger): a transcript with

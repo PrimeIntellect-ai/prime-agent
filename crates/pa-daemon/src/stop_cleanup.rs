@@ -323,10 +323,20 @@ impl Supervisor {
     /// there - a plain kill, an untouched subagent, a top-level session.
     async fn tombstoned_child_at(self: &Arc<Self>, session_file: &str) -> Option<String> {
         let ledger = self.rlm_spawn_ledger_for(None).await.ok()?;
-        ledger
-            .tombstoned_child_id_at(Path::new(session_file))
-            .ok()
-            .flatten()
+        let path = crate::lease::canonical_session_path(Path::new(session_file));
+        tokio::task::spawn_blocking(move || {
+            let edges = ledger.edges(true).ok()?;
+            edges
+                .iter()
+                .find(|edge| {
+                    edge.deleted.is_some()
+                        && crate::lease::canonical_session_path(Path::new(&edge.child)) == path
+                })
+                .map(|edge| edge.child_id.clone())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The ephemeral stop's schedule cancel: a client-owned worker's schedules die with

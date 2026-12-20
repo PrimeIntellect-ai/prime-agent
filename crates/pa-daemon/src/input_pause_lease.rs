@@ -258,10 +258,10 @@ impl Supervisor {
         else {
             return Self::pause_failure(command_id, type_name, "invalid command");
         };
-        // The lease leaves the table before the worker round-trip, so the
-        // table lock is never held across it; a failed release restores it.
+        // The table lock is never held across the worker round-trip; the
+        // lease stays visible (to disconnect cleanup too) until it succeeds.
         let entry = {
-            let mut pauses = self.input_pauses.leases.lock().await;
+            let pauses = self.input_pauses.leases.lock().await;
             let Some(entry) = pauses.get(pause_id).cloned() else {
                 return Self::pause_plain_success(command_id, type_name);
             };
@@ -281,12 +281,12 @@ impl Supervisor {
                     &format!("Session input pause belongs to another session: {pause_id}"),
                 );
             }
-            pauses.remove(pause_id);
             entry
         };
         // A worker that left the registry takes its lease with it (the TS
         // gone-worker cleanup deletes the entry).
         let Some(resident) = self.registry.get(&entry.worker_id).await else {
+            self.input_pauses.leases.lock().await.remove(pause_id);
             return Self::pause_plain_success(command_id, type_name);
         };
         let payload = json!({
@@ -304,12 +304,8 @@ impl Supervisor {
                 &mut enqueue_done,
             )
             .await;
-        if !matches!(&response, Ok(response) if response.success) {
-            self.input_pauses
-                .leases
-                .lock()
-                .await
-                .insert(pause_id.clone(), entry);
+        if matches!(&response, Ok(response) if response.success) {
+            self.input_pauses.leases.lock().await.remove(pause_id);
         }
         let mut response = match response {
             Ok(response) => response,

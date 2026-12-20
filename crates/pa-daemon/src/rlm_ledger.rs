@@ -510,8 +510,8 @@ impl RlmSpawnLedger {
     pub fn append_rename_by_child_path(&self, child: &str, name: &str) -> Result<()> {
         let target = canonical_session_path(Path::new(child));
         let state = self.replay_cached()?;
-        for (edge, edge_child) in state.edges.iter().zip(&state.canonical_children) {
-            if edge.deleted.is_none() && *edge_child == target {
+        for edge in &state.edges {
+            if edge.deleted.is_none() && canonical_session_path(Path::new(&edge.child)) == target {
                 self.append_record(&json!({
                     "v": 1,
                     "op": "rename",
@@ -563,34 +563,13 @@ impl RlmSpawnLedger {
         let matching: Vec<RlmLedgerEdge> = state
             .edges
             .iter()
-            .zip(&state.canonical_children)
-            .filter(|(_, edge_child)| **edge_child == target)
-            .map(|(edge, _)| edge.clone())
+            .filter(|edge| canonical_session_path(Path::new(&edge.child)) == target)
+            .cloned()
             .collect();
         for edge in &matching {
             self.append_delete(&edge.child_id, &edge.child, reason)?;
         }
         Ok(matching)
-    }
-
-    /// The child id of a tombstoned edge at one child session path: `None`
-    /// when nothing is tombstoned there.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the ledger replay fails (an oversized ledger).
-    pub(crate) fn tombstoned_child_id_at(&self, child: &Path) -> Result<Option<String>> {
-        self.seed_once()?;
-        let target = canonical_session_path(child);
-        let state = self.replay_cached()?;
-        Ok(state
-            .edges
-            .iter()
-            .zip(&state.canonical_children)
-            .find(|(edge, edge_child)| {
-                edge.deleted.is_some() && !edge.refine_child && **edge_child == target
-            })
-            .map(|(edge, _)| edge.child_id.clone()))
     }
 
     /// Every recorded spawn as a tree of durable session ids, cached with
