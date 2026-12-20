@@ -14,8 +14,8 @@ CWD = '/tmp/model-usage-billing-fixture'
 USAGE = {'input': 10, 'output': 2, 'cacheRead': 0, 'cacheWrite': 0,
          'totalTokens': 12, 'cost': {'input': 0.01, 'output': 0.02,
          'cacheRead': 0, 'cacheWrite': 0, 'total': 0.03}}
-SINGLE = {'inputTokens': 10, 'outputTokens': 2, 'cost': 0.03}
-DOUBLE = {'inputTokens': 20, 'outputTokens': 4, 'cost': 0.06}
+SINGLE = {'inputTokens': 10, 'outputTokens': 2, 'cacheReadTokens': 0, 'cost': 0.03}
+DOUBLE = {'inputTokens': 20, 'outputTokens': 4, 'cacheReadTokens': 0, 'cost': 0.06}
 KINDS = ('baseline', 'model_usage', 'compaction')
 
 

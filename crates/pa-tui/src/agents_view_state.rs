@@ -297,8 +297,12 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
             enrich(&mut merged, "firstMessage", saved);
             enrich(&mut merged, "usage", saved);
             enrich(&mut merged, "totalUsage", saved);
-            enrich(&mut merged, "contextTokens", saved);
-            enrich(&mut merged, "contextWindow", saved);
+            // A live summary that knows its window owns the context: no tokens there means a
+            // compaction left nothing measured, not a gap the catalog fills.
+            if merged.get("contextWindow").is_none_or(Value::is_null) {
+                enrich(&mut merged, "contextTokens", saved);
+                enrich(&mut merged, "contextWindow", saved);
+            }
             enrich(&mut merged, "sessionFile", saved);
             enrich(&mut merged, "parentSessionPath", saved);
             enrich(&mut merged, "created", saved);
@@ -966,6 +970,26 @@ mod tests {
         let summary = summary_for_record(&records[0]);
         assert_eq!(summary["firstMessage"], "fix the bug");
         assert_eq!(summary["sessionName"], "Bug fix");
+    }
+
+    /// The saved context fills a live row that never published one, never a live row whose
+    /// compaction left its context unmeasured.
+    #[test]
+    fn saved_context_fills_only_live_rows_without_their_own() {
+        let saved = vec![json!({
+            "id": "s1", "path": "/x/s1.jsonl", "contextTokens": 150_000, "contextWindow": 200_000,
+        })];
+        let live = |summary: Value| {
+            let records =
+                reconcile_unified_sessions(&[roster_entry("s1", "idle", &summary)], &saved, None);
+            summary_for_record(&records[0])
+        };
+        let base = json!({ "sessionId": "s1", "lifecycle": "live", "sessionFile": "/x/s1.jsonl" });
+        let seeded = live(base.clone());
+        assert_eq!(seeded["contextTokens"], 150_000);
+        let mut compacted = base;
+        compacted["contextWindow"] = json!(200_000);
+        assert!(live(compacted).get("contextTokens").is_none());
     }
 
     #[test]
