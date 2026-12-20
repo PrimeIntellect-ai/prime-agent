@@ -154,30 +154,19 @@ impl SessionUi {
         Ok(())
     }
 
-    /// The open-time kernel-bash fold: the first list response lands synchronously with the attach,
-    /// so the dock's bash rows ride the first content frame; a failed fetch leaves the cleared
+    /// The open-time kernel-bash fold: the attach's list response lands with the attach, so the
+    /// dock's bash rows ride the first content frame; a failed fetch (`None`) leaves the cleared
     /// registry.
-    pub(super) async fn fetch_bash_activities(&mut self) {
+    pub(super) fn fold_bash_activities(&mut self, data: Option<Value>) {
         if !self.kernel_bash_supported() {
             return;
         }
         // Advance the epoch so a poll still in flight from before the attach
         // never overwrites this fold: the epoch check drops it at fold time.
         self.bash_list_epoch += 1;
-        let Ok(data) = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::ListKernelBash {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
-            )
-            .await
-        else {
-            return;
-        };
-        self.bash_activities = data;
+        if let Some(data) = data {
+            self.bash_activities = data;
+        }
     }
 
     /// Whether the daemon advertises the kernel-bash registry. The 2s poll keys on the same

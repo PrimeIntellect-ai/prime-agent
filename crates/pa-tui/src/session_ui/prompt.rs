@@ -421,7 +421,7 @@ impl SessionUi {
             }
             if self.active_side_question_id.is_some() {
                 view.editor.set_text(text);
-                self.start_side_question(text, view).await?;
+                self.start_side_question(text, view);
                 return Ok(());
             }
             if !collect_marked_images(&self.pasted_images, text).is_empty() {
@@ -434,7 +434,7 @@ impl SessionUi {
                 return Ok(());
             }
             view.editor.add_to_history(text);
-            self.start_side_question(text, view).await?;
+            self.start_side_question(text, view);
             return Ok(());
         }
         if text.starts_with('/') {
@@ -489,18 +489,14 @@ impl SessionUi {
     }
 
     /// Start a side question: the answered turns seed the follow-up's context.
-    pub(super) async fn start_side_question(
-        &mut self,
-        question: &str,
-        view: &mut AgentView,
-    ) -> Result<()> {
+    pub(super) fn start_side_question(&mut self, question: &str, view: &mut AgentView) {
         if self.active_side_question_id.is_some() {
             self.note_as(
                 "Wait for the current side question to finish or cancel it first.",
                 StatusKind::Warning,
                 view,
             );
-            return Ok(());
+            return;
         }
         let previous_turns: Vec<serde_json::Value> = view
             .side_pane
@@ -538,34 +534,36 @@ impl SessionUi {
         self.dirty = true;
         let previous_turns =
             (!previous_turns.is_empty()).then_some(serde_json::Value::Array(previous_turns));
-        let started = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::StartSideQuestion {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    side_question_id: id.clone(),
-                    question: question.to_string(),
-                    previous_turns,
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        if let Err(error) = started {
-            self.active_side_question_id = None;
-            if let Some(pane) = view.side_pane.as_mut() {
-                pane.upsert(crate::side_question::SideQuestionTurn {
-                    id,
-                    question: question.to_string(),
-                    answer: String::new(),
-                    status: "error".to_string(),
-                    error_message: Some(format!("{error:#}")),
-                    local: false,
-                });
+        let client = self.client.clone();
+        let request = DaemonCommand::StartSideQuestion {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            side_question_id: id.clone(),
+            question: question.to_string(),
+            previous_turns,
+            rest: Map::default(),
+        };
+        let question = question.to_string();
+        self.run_off_loop("Starting the side question…", async move {
+            let started = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                let Err(error) = started else {
+                    return;
+                };
+                ui.active_side_question_id = None;
+                if let Some(pane) = view.side_pane.as_mut() {
+                    pane.upsert(crate::side_question::SideQuestionTurn {
+                        id,
+                        question,
+                        answer: String::new(),
+                        status: "error".to_string(),
+                        error_message: Some(format!("{error:#}")),
+                        local: false,
+                    });
+                }
+                ui.dirty = true;
             }
-            self.dirty = true;
-        }
-        Ok(())
+        });
     }
 
     /// Close the pane; the active run aborts fire-and-forget (the daemon's

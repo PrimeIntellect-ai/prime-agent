@@ -6,6 +6,11 @@
 use anyhow::Result;
 
 pub trait ClientSettings: Send + Sync {
+    /// Re-read the settings files so `/reload` picks up external edits;
+    /// implementations that cache parsed settings replace the cached copy.
+    /// Runs off the UI thread.
+    fn reload_settings(&self) {}
+
     /// Master harness refinement switch, enabled by default.
     fn harness_refinements(&self) -> bool {
         true

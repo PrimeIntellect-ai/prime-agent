@@ -298,11 +298,7 @@ impl SessionUi {
 
     /// One key press while the `/effort` picker is open: Esc/Ctrl+C close it
     /// without applying; Enter applies the picked row.
-    async fn handle_choice_picker_key(
-        &mut self,
-        key: KeyEvent,
-        view: &mut AgentView,
-    ) -> Result<()> {
+    fn handle_choice_picker_key(&mut self, key: KeyEvent, view: &mut AgentView) -> Result<()> {
         let Some(id) = key_event_to_id(&key) else {
             return Ok(());
         };
@@ -323,7 +319,7 @@ impl SessionUi {
                 self.dirty = true;
                 match purpose {
                     ChoicePurpose::Effort => {
-                        self.apply_thinking_level(&key, view).await;
+                        self.apply_thinking_level(&key);
                     }
                 }
             }
@@ -379,10 +375,8 @@ impl SessionUi {
         // The open overlay owns the frame: its keys go before the editor, viewport keys, and
         // Ctrl+C. The onboarding pane drives its own input loop, and the reload box takes no keys.
         match view.overlay {
-            Some(Overlay::ModelPicker(_)) => return self.handle_model_picker_key(key, view).await,
-            Some(Overlay::ChoicePicker(_)) => {
-                return self.handle_choice_picker_key(key, view).await
-            }
+            Some(Overlay::ModelPicker(_)) => return self.handle_model_picker_key(key, view),
+            Some(Overlay::ChoicePicker(_)) => return self.handle_choice_picker_key(key, view),
             Some(Overlay::Mcp(_)) => return self.handle_mcp_view_key(key, view),
             Some(Overlay::Factory { .. }) => return self.handle_factory_view_key(key, view).await,
             Some(Overlay::Library(_)) => {
@@ -395,9 +389,18 @@ impl SessionUi {
             Some(Overlay::Bash(_)) => return self.handle_bash_view_key(key, view),
             Some(Overlay::Goal(_)) => return self.handle_goal_panel_key(key, view),
             Some(Overlay::Info(_)) => return self.handle_info_panel_key(key, view),
-            Some(Overlay::Tree(_)) => return self.handle_tree_selector_key(key, view).await,
-            Some(Overlay::Fork(_)) => return self.handle_fork_selector_key(key, view).await,
-            Some(Overlay::Confirm { .. }) => return self.handle_confirm_key(key, view).await,
+            Some(Overlay::Tree(_)) => {
+                self.handle_tree_selector_key(key, view);
+                return Ok(());
+            }
+            Some(Overlay::Fork(_)) => {
+                self.handle_fork_selector_key(key, view);
+                return Ok(());
+            }
+            Some(Overlay::Confirm { .. }) => {
+                self.handle_confirm_key(key, view);
+                return Ok(());
+            }
             Some(Overlay::ProviderAuth(_)) => {
                 return self.handle_provider_auth_key(key, view).await;
             }
@@ -547,7 +550,7 @@ impl SessionUi {
             if let Some(action) = self.take_escape_repeat_action() {
                 if action == "tree" {
                     self.escape_tree_shortcut_spent = true;
-                    self.open_tree_selector(view, None).await?;
+                    self.open_tree_selector(None);
                 } else {
                     view.editor.set_text("");
                 }
@@ -631,7 +634,7 @@ impl SessionUi {
             // A completion request parked by this same press must not materialize
             // a dropdown over the picker on the next idle tick.
             view.editor.cancel_autocomplete();
-            self.open_model_picker(view, "").await?;
+            self.open_model_picker("");
             // The picker opens over the user's own text (a draft or browsed
             // message), so its apply must keep it.
             self.picker_restored_draft = true;
@@ -644,8 +647,7 @@ impl SessionUi {
             .keybindings()
             .matches(&id, "app.model.cycleForward")
         {
-            self.cycle_model(pa_types::daemon::CycleDirection::Forward, view)
-                .await;
+            self.cycle_model(pa_types::daemon::CycleDirection::Forward);
             return Ok(());
         }
         if view
@@ -653,8 +655,7 @@ impl SessionUi {
             .keybindings()
             .matches(&id, "app.model.cycleBackward")
         {
-            self.cycle_model(pa_types::daemon::CycleDirection::Backward, view)
-                .await;
+            self.cycle_model(pa_types::daemon::CycleDirection::Backward);
             return Ok(());
         }
         if view.editor.keybindings().matches(&id, "app.tools.expand") {
@@ -711,8 +712,7 @@ impl SessionUi {
         }
         // The `/new` flow; fires with a draft too (no editor-text gate).
         if view.editor.keybindings().matches(&id, "app.session.new") {
-            self.start_new_session(view).await?;
-            self.dirty = true;
+            self.start_new_session(|_, _| {});
             return Ok(());
         }
         // Open the agents view; fires with a draft too — the draft is stashed
@@ -750,13 +750,11 @@ impl SessionUi {
         if view.editor.get_text().trim().is_empty() {
             let kb = view.editor.keybindings();
             if kb.matches(&id, "app.session.tree") {
-                self.open_tree_selector(view, None).await?;
-                self.dirty = true;
+                self.open_tree_selector(None);
                 return Ok(());
             }
             if kb.matches(&id, "app.session.fork") {
-                self.open_fork_selector(view).await?;
-                self.dirty = true;
+                self.open_fork_selector();
                 return Ok(());
             }
         }
@@ -838,12 +836,7 @@ impl SessionUi {
                 }
                 match command.as_str() {
                     "model" => {
-                        self.open_model_picker(view, partial.trim()).await?;
-                        // Belt-and-braces (the picker always mounts here); keeps the
-                        // failed-open contract symmetric with the mcp arm.
-                        if !matches!(view.overlay, Some(Overlay::ModelPicker(_))) {
-                            self.picker_restored_draft = false;
-                        }
+                        self.open_model_picker(partial.trim());
                         self.track_menu_opened("model", "tab");
                         self.dirty = true;
                         return Ok(());

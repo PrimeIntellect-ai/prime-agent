@@ -15,10 +15,10 @@ use pa_core::cron::store::{
     SessionBinding,
 };
 use pa_core::cron::{
-    is_heartbeat_cron_job, normalize_heartbeat_delivery_mode, normalize_heartbeat_schedule,
-    should_defer_heartbeat_cron_job, AgentCronJob, DeliveryMode, HeartbeatSessionActivity,
-    JobStatus,
+    is_heartbeat_cron_job, normalize_heartbeat_delivery_mode, should_defer_heartbeat_cron_job,
+    AgentCronJob, DeliveryMode, HeartbeatSessionActivity, JobStatus,
 };
+use pa_types::heartbeat::normalize_heartbeat_schedule;
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::{admit_inbox_notice_locked_with_route, Lane, QueuedItem, SessionCore, Worker};

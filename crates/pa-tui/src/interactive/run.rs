@@ -255,6 +255,9 @@ async fn run_interactive_surface(
     let (commands_tx, mut commands_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CommandCatalogUpdate>();
     let (page_tx, mut page_rx) = mpsc::unbounded_channel::<crate::session_ui::TranscriptPageNote>();
+    // Off-loop slash commands report their landed daemon work here; the loop folds it.
+    let (command_tx, mut command_rx) =
+        mpsc::unbounded_channel::<crate::session_ui::CommandOutcome>();
     // The double-Ctrl+C force-quit guard: the terminal reader observes the pair while this loop is
     // wedged in a daemon request; a std-thread watchdog enforces the exit deadline without the
     // runtime.
@@ -370,6 +373,7 @@ async fn run_interactive_surface(
         let factory_tx = factory_tx.clone();
         let library_tx = library_tx.clone();
         let commands_tx = commands_tx.clone();
+        let command_tx = command_tx.clone();
         let page_tx = page_tx.clone();
         let waits_through_update_restart = !matches!(route, SessionOpenRoute::Cli);
         tokio::spawn(async move {
@@ -399,6 +403,7 @@ async fn run_interactive_surface(
                     let factory_tx = factory_tx.clone();
                     let library_tx = library_tx.clone();
                     let commands_tx = commands_tx.clone();
+                    let command_tx = command_tx.clone();
                     let page_tx = page_tx.clone();
                     async move {
                         let (client, events) = match first {
@@ -427,6 +432,7 @@ async fn run_interactive_surface(
                                 factory: factory_tx,
                                 library: library_tx,
                                 commands: commands_tx,
+                                command_outcomes: command_tx,
                             },
                             page_tx,
                         )
@@ -948,6 +954,7 @@ async fn run_interactive_surface(
                     || !view.queued.is_empty()
                     || view.queued.starting.is_some()
                     || session.prompt_submits_in_flight() > 0
+                    || session.command_in_flight()
                 {
                     if wait_idle_deadline.is_none() {
                         wait_idle_deadline =
@@ -1060,6 +1067,31 @@ async fn run_interactive_surface(
                     } else {
                         inputs_pending = false;
                     }
+                }
+            } else if session.command_in_flight()
+                && matches!(
+                    pending.front(),
+                    Some(
+                        UiInput::Key(_)
+                            | UiInput::Paste(_)
+                            | UiInput::Submit(_)
+                            | UiInput::Mouse(_)
+                            | UiInput::ScrollTop
+                    )
+                )
+            {
+                // An off-loop command holds the user's input queue until it folds: input replays
+                // in order against the state the command leaves (a wheel turn behind `/model`
+                // lands on the picker, not the transcript), while the frame, daemon events, and
+                // the command's cancel keys stay live.
+                let cancelled = match pending.front() {
+                    Some(UiInput::Key(key)) => session.cancel_command_on_key(key, &view),
+                    _ => false,
+                };
+                if cancelled {
+                    pending.pop_front();
+                } else {
+                    inputs_pending = false;
                 }
             } else if let Some(input) = pending.pop_front() {
                 // Timing markers observe the previous frame without dirtying the view or
@@ -1541,7 +1573,7 @@ async fn run_interactive_surface(
             }
             maybe_auth_panel = auth_panel_rx.recv() => {
                 if let Some(request) = maybe_auth_panel {
-                    session.apply_auth_panel_request(request, &mut view).await;
+                    session.apply_auth_panel_request(request, &mut view);
                 }
             }
             maybe_heartbeats = heartbeats_rx.recv() => {
@@ -1567,6 +1599,11 @@ async fn run_interactive_surface(
             maybe_commands = commands_rx.recv() => {
                 if let Some(update) = maybe_commands {
                     session.apply_command_catalog(update, &mut view);
+                }
+            }
+            maybe_command = command_rx.recv() => {
+                if let Some(outcome) = maybe_command {
+                    session.apply_command_outcome(outcome, &mut view);
                 }
             }
             maybe_prompt = prompt_rx.recv() => {
