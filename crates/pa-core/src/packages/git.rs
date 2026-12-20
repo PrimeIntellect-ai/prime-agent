@@ -49,22 +49,27 @@ pub fn install_git(
 ) -> Result<()> {
     let target_dir = git_install_path(source, scope, cwd, agent_dir);
     if target_dir.exists() {
-        return Ok(());
-    }
-    if let Some(git_root) = git_install_root(scope, cwd, agent_dir) {
-        npm::ensure_gitignore(&git_root)?;
-    }
-    if let Some(parent) = target_dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    run_command(
-        "git",
-        &["clone", &source.repo, &target_dir.display().to_string()],
-        None,
-    )?;
-    if let Some(git_ref) = source.r#ref.as_deref() {
+        // An existing checkout moves to a newly requested ref.
+        let Some(git_ref) = source.r#ref.as_deref() else {
+            return Ok(());
+        };
+        run_command("git", &["fetch", "--tags", "origin"], Some(&target_dir))?;
         run_command("git", &["checkout", git_ref], Some(&target_dir))?;
+    } else {
+        if let Some(git_root) = git_install_root(scope, cwd, agent_dir) {
+            npm::ensure_gitignore(&git_root)?;
+        }
+        if let Some(parent) = target_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        run_command(
+            "git",
+            &["clone", &source.repo, &target_dir.display().to_string()],
+            None,
+        )?;
+        if let Some(git_ref) = source.r#ref.as_deref() {
+            run_command("git", &["checkout", git_ref], Some(&target_dir))?;
+        }
     }
     let package_json = target_dir.join("package.json");
     if package_json.exists() {

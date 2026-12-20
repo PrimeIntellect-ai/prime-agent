@@ -118,9 +118,13 @@ fn installed_npm_matches_pinned_version(source: &NpmSource, installed_path: &Pat
         return false;
     };
     let (_, pinned_version) = super::super::source::parse_npm_spec(&source.spec);
-    match pinned_version {
-        Some(pinned) if parse_package_version(&pinned).is_some() => {
-            compare_package_versions(&installed_version, &pinned) == Some(Ordering::Equal)
+    // npm reads `=1.2.3` as the exact version `1.2.3`.
+    match pinned_version
+        .as_deref()
+        .map(|pinned| pinned.trim_start_matches('='))
+    {
+        Some(pinned) if parse_package_version(pinned).is_some() => {
+            compare_package_versions(&installed_version, pinned) == Some(Ordering::Equal)
         }
         _ => true,
     }
