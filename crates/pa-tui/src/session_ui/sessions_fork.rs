@@ -347,7 +347,7 @@ impl SessionUi {
                 Ok(Some(forked)) => {
                     ui.fold_fork(forked, replaced_file.as_deref(), view, |ui, view| {
                         ui.note("Cloned to new session", view);
-                    })
+                    });
                 }
                 Ok(None) => ui.note("Nothing to clone yet", view),
                 Err(error) => ui.error_row(&format!("{error:#}"), view),
