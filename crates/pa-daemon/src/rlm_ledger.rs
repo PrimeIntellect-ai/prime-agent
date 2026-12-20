@@ -829,11 +829,11 @@ impl RlmSpawnLedger {
     /// whole file's read bounds; a torn final line waits for its newline,
     /// and one bad or unknown line skips that record only.
     fn fold_appended(&self, snapshot: &mut ReplaySnapshot, identity: FileIdentity) -> Result<()> {
+        let mut file = File::open(&self.path)
+            .with_context(|| format!("open RLM ledger {}", self.path.display()))?;
+        file.seek(SeekFrom::Start(snapshot.offset))?;
         let mut bytes = Vec::new();
-        if let Ok(mut file) = File::open(&self.path) {
-            file.seek(SeekFrom::Start(snapshot.offset))?;
-            file.read_to_end(&mut bytes)?;
-        }
+        file.read_to_end(&mut bytes)?;
         if snapshot.offset + bytes.len() as u64 > RLM_LEDGER_MAX_BYTES {
             bail!(
                 "RLM ledger {} exceeds {RLM_LEDGER_MAX_BYTES} bytes; refusing to read",

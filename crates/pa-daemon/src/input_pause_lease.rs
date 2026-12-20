@@ -102,6 +102,9 @@ pub(crate) struct SupervisorPauseEntry {
     requested_active_session_id: String,
     /// The client's raw lease key (the dedupe key).
     lease_key: String,
+    /// A release is in flight: the lease stays visible to disconnect
+    /// cleanup but no longer answers an acquire's dedupe.
+    releasing: bool,
 }
 
 impl Supervisor {
@@ -168,6 +171,7 @@ impl Supervisor {
                     && entry.worker_id == resident.worker_id
                     && entry.active_session_id == resolved
                     && entry.lease_key == *lease_key
+                    && !entry.releasing
                 {
                     return Self::pause_success(command_id, type_name, pause_id);
                 }
@@ -224,6 +228,7 @@ impl Supervisor {
                 active_session_id: resolved,
                 requested_active_session_id: active_session_id.clone(),
                 lease_key: lease_key.clone(),
+                releasing: false,
             },
         );
         if invalidated {
@@ -259,10 +264,11 @@ impl Supervisor {
             return Self::pause_failure(command_id, type_name, "invalid command");
         };
         // The table lock is never held across the worker round-trip; the
-        // lease stays visible (to disconnect cleanup too) until it succeeds.
+        // lease stays visible to disconnect cleanup until the release
+        // succeeds, marked so an acquire never dedupes onto it.
         let entry = {
-            let pauses = self.input_pauses.leases.lock().await;
-            let Some(entry) = pauses.get(pause_id).cloned() else {
+            let mut pauses = self.input_pauses.leases.lock().await;
+            let Some(entry) = pauses.get_mut(pause_id) else {
                 return Self::pause_plain_success(command_id, type_name);
             };
             if entry.owner_connection_id != connection.connection_id() {
@@ -281,7 +287,8 @@ impl Supervisor {
                     &format!("Session input pause belongs to another session: {pause_id}"),
                 );
             }
-            entry
+            entry.releasing = true;
+            entry.clone()
         };
         // A worker that left the registry takes its lease with it (the TS
         // gone-worker cleanup deletes the entry).
@@ -304,9 +311,14 @@ impl Supervisor {
                 &mut enqueue_done,
             )
             .await;
-        if matches!(&response, Ok(response) if response.success) {
-            self.input_pauses.leases.lock().await.remove(pause_id);
+        let released = matches!(&response, Ok(response) if response.success);
+        let mut pauses = self.input_pauses.leases.lock().await;
+        if released {
+            pauses.remove(pause_id);
+        } else if let Some(entry) = pauses.get_mut(pause_id) {
+            entry.releasing = false;
         }
+        drop(pauses);
         let mut response = match response {
             Ok(response) => response,
             Err(error) => return Self::pause_failure(command_id, type_name, &error.to_string()),
@@ -457,6 +469,7 @@ mod tests {
             active_session_id: worker_id.to_string(),
             requested_active_session_id: worker_id.to_string(),
             lease_key: "key".to_string(),
+            releasing: false,
         }
     }
 
@@ -550,6 +563,10 @@ mod tests {
         routed_rx
             .await
             .expect("the slow release reaches the worker");
+        assert!(
+            supervisor.input_pauses.leases.lock().await["p-slow"].releasing,
+            "an in-flight release stays visible but never answers an acquire's dedupe"
+        );
         let (lines, _) = tokio::time::timeout(
             Duration::from_secs(2),
             supervisor.handle_release_session_input_pause(
@@ -569,7 +586,7 @@ mod tests {
         assert_eq!(lines[0]["success"], json!(false));
         let leases = supervisor.input_pauses.leases.lock().await;
         assert!(
-            leases.contains_key("p-slow"),
+            leases.get("p-slow").is_some_and(|lease| !lease.releasing),
             "a refused release keeps its lease"
         );
         assert!(!leases.contains_key("p-gone"));
