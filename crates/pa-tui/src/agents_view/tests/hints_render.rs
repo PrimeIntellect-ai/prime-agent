@@ -17,6 +17,11 @@ fn hints_render_the_effective_bindings() {
         "\u{2191}/\u{2193} navigate   Enter/\u{2192} open   Ctrl+X stop   Space reply   Ctrl+T new   Ctrl+O details   Home/End first/last   Ctrl+R rename"
     );
     assert!(!hints.contains("Ctrl+N"), "the default new hint is gone");
+    // A narrow bar drops whole trailing slots.
+    assert_eq!(
+        flat(&mode_with_parent_and_child().render_hints(80, None)),
+        "\u{2191}/\u{2193} navigate   Enter/\u{2192} open   Ctrl+X stop   Space reply   Ctrl+N new"
+    );
     let mode = mode_with_user_bindings(&[("app.agents.delete", "ctrl+k")]);
     let hints = flat(&mode.render_hints(200, None));
     assert!(hints.contains("Ctrl+K stop"), "{hints}");

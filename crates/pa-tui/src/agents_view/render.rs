@@ -1033,7 +1033,19 @@ impl AgentsViewMode {
         if let Some(back) = first("app.agents.back").filter(|_| !searching && self.scope_active) {
             segments.push(format!("{back} parent"));
         }
-        let hints = segments.join("   ");
+        // A narrow bar drops whole trailing slots, never half a slot.
+        let mut hints = String::new();
+        for segment in segments {
+            let next = if hints.is_empty() {
+                segment
+            } else {
+                format!("{hints}   {segment}")
+            };
+            if !hints.is_empty() && str_width(&next) > width {
+                break;
+            }
+            hints = next;
+        }
         truncate_line(&vec![theme.fg(ThemeColor::Muted, hints)], width)
     }
 }
