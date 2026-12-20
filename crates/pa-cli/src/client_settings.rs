@@ -57,6 +57,17 @@ impl CliClientSettings {
         f(cached.get_or_insert_with(|| self.read_manager()))
     }
 
+    /// A setter through the shared copy. A failed write may leave the rejected value in the
+    /// copy, so the copy drops and the next read starts from the files.
+    fn write_setting<R>(&self, f: impl FnOnce(&mut SettingsManager) -> Result<R>) -> Result<R> {
+        let mut cached = self.manager.lock().unwrap_or_else(PoisonError::into_inner);
+        let written = f(cached.get_or_insert_with(|| self.read_manager()));
+        if written.is_err() {
+            *cached = None;
+        }
+        written
+    }
+
     fn resolve_theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
         let mut paths = self.cli_theme_paths.clone();
         if !self.no_themes {
@@ -88,7 +99,7 @@ macro_rules! setting {
         }
 
         fn $set(&self, value: $ty) -> Result<()> {
-            self.with_manager(|manager| manager.$setter(value))
+            self.write_setting(|manager| manager.$setter(value))
         }
     };
 }
@@ -100,7 +111,7 @@ macro_rules! str_setting {
         }
 
         fn $set(&self, value: &str) -> Result<()> {
-            self.with_manager(|manager| manager.$setter(value))
+            self.write_setting(|manager| manager.$setter(value))
         }
     };
 }
@@ -116,7 +127,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn set_harness_refinements(&self, enabled: bool) -> Result<()> {
-        self.with_manager(|manager| manager.set_harness_refinements(enabled))?;
+        self.write_setting(|manager| manager.set_harness_refinements(enabled))?;
         // Adoption bookkeeping stays off the UI input/paint path.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let settings = self.clone();
@@ -137,7 +148,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn set_compaction_threshold_percent(&self, percent: f64) -> Result<()> {
-        self.with_manager(|manager| manager.set_compaction_threshold_percent(percent))?;
+        self.write_setting(|manager| manager.set_compaction_threshold_percent(percent))?;
         let settings = self.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -165,7 +176,7 @@ impl ClientSettings for CliClientSettings {
             serde_json::Value::String(provider.to_string()),
         )
         .map_err(|error| anyhow::anyhow!("Invalid web search provider \"{provider}\": {error}"))?;
-        self.with_manager(|manager| manager.set_web_search_provider(parsed))?;
+        self.write_setting(|manager| manager.set_web_search_provider(parsed))?;
         let settings = self.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -242,7 +253,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn set_theme(&self, theme: &str) -> Result<()> {
-        self.with_manager(|manager| manager.set_theme(theme.to_string()))
+        self.write_setting(|manager| manager.set_theme(theme.to_string()))
     }
 
     fn default_service_tier(&self) -> String {
@@ -259,7 +270,7 @@ impl ClientSettings for CliClientSettings {
         let parsed: pa_types::ai::ServiceTier =
             serde_json::from_value(serde_json::Value::String(tier.to_string()))
                 .map_err(|error| anyhow::anyhow!("Invalid service tier \"{tier}\": {error}"))?;
-        self.with_manager(|manager| manager.set_default_service_tier(parsed))
+        self.write_setting(|manager| manager.set_default_service_tier(parsed))
     }
 
     setting!(
@@ -408,7 +419,7 @@ impl ClientSettings for CliClientSettings {
             "nightly" => pa_core::settings::UpdateChannel::Nightly,
             _ => anyhow::bail!("unknown update channel: {channel}"),
         };
-        self.with_manager(|manager| manager.set_update_channel(channel))
+        self.write_setting(|manager| manager.set_update_channel(channel))
     }
 
     fn effective_update_channel(&self, version: &str) -> String {
@@ -434,7 +445,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn set_telemetry_enabled(&self, enabled: bool) -> Result<String> {
-        self.with_manager(|manager| {
+        self.write_setting(|manager| {
             pa_core::session_engine::telemetry::set_telemetry_enabled_text(
                 manager,
                 &self.agent_dir,
@@ -456,7 +467,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn set_telemetry_notice_shown(&self) -> Result<()> {
-        self.with_manager(|manager| manager.set_telemetry_notice_shown(true))
+        self.write_setting(|manager| manager.set_telemetry_notice_shown(true))
     }
 }
 

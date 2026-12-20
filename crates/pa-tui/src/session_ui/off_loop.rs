@@ -91,22 +91,30 @@ impl SessionUi {
         }
     }
 
-    /// A key pressed while an off-loop command runs: a cancel key (Esc, Ctrl+C) sends an
-    /// abortable command's abort and is consumed; every other key stays queued.
-    pub(crate) fn cancel_command_on_key(&mut self, key: &KeyEvent, view: &AgentView) -> bool {
-        let Some(abort) = self.command_run.as_ref().and_then(|run| run.abort.clone()) else {
+    /// Whether `key` cancels the in-flight command: a cancel key (Esc, Ctrl+C) while the command
+    /// carries an abort.
+    pub(crate) fn cancels_command(&self, key: &KeyEvent, view: &AgentView) -> bool {
+        if self
+            .command_run
+            .as_ref()
+            .is_none_or(|run| run.abort.is_none())
+        {
             return false;
-        };
+        }
         let Some(id) = key_event_to_id(key) else {
             return false;
         };
         let keybindings = view.editor.keybindings();
-        if !["app.input.clear", "app.interrupt", "app.clear"]
+        ["app.input.clear", "app.interrupt", "app.clear"]
             .into_iter()
             .any(|action| keybindings.matches(&id, action))
-        {
-            return false;
-        }
+    }
+
+    /// Send the in-flight command's abort; its own reply reports the cancellation.
+    pub(crate) fn cancel_command(&self) {
+        let Some(abort) = self.command_run.as_ref().and_then(|run| run.abort.clone()) else {
+            return;
+        };
         let client = self.client.clone();
         let notes = self.notes.clone();
         tokio::spawn(async move {
@@ -114,6 +122,5 @@ impl SessionUi {
                 let _ = notes.send(format!("the cancel request failed: {error:#}"));
             }
         });
-        true
     }
 }

@@ -153,7 +153,7 @@ pub fn parse_heartbeat_command(input: &str) -> anyhow::Result<ParsedHeartbeatCom
 
 fn consume_delivery_option(text: &str) -> anyhow::Result<(Option<DeliveryMode>, String)> {
     let mut rest = text.trim().to_string();
-    let lower = rest.to_lowercase();
+    let lower = rest.to_ascii_lowercase();
     if lower == "--deliver" || lower.ends_with(" --deliver") {
         return Err(anyhow::anyhow!(
             "Heartbeat delivery mode must be \"steer\" or \"follow_up\""
@@ -220,7 +220,8 @@ fn split_first_token(value: &str) -> (&str, &str) {
 }
 
 fn consume_trailing_delivery_flag(text: &str) -> anyhow::Result<Option<(DeliveryMode, String)>> {
-    let lower = text.to_lowercase();
+    // ASCII lowering keeps byte offsets aligned with `text` for the slices below.
+    let lower = text.to_ascii_lowercase();
     if let Some(index) = lower.rfind(" --deliver ") {
         let token = text[index + " --deliver ".len()..].trim();
         if !token.is_empty() && !token.contains(char::is_whitespace) {
@@ -277,6 +278,7 @@ fn consume_every_option(text: &str) -> anyhow::Result<Option<(String, String)>> 
             None => String::new(),
         },
     };
+    let rest = rest.trim_start();
     let (interval, remainder): (String, String) = if let Some(stripped) = rest.strip_prefix('"') {
         match stripped.find('"') {
             Some(index) => (
@@ -294,7 +296,7 @@ fn consume_every_option(text: &str) -> anyhow::Result<Option<(String, String)>> 
             None => (stripped.to_string(), String::new()),
         }
     } else {
-        let (token, rest) = split_first_token(&rest);
+        let (token, rest) = split_first_token(rest);
         (token.to_string(), rest.to_string())
     };
     if interval.is_empty() {
@@ -304,9 +306,11 @@ fn consume_every_option(text: &str) -> anyhow::Result<Option<(String, String)>> 
 }
 
 fn consume_leading_every_schedule(text: &str) -> Option<(String, String)> {
-    let lower = text.to_lowercase();
+    // ASCII lowering keeps byte offsets aligned with `text` for the slice below.
+    let lower = text.to_ascii_lowercase();
     for prefix in ["every ", "each "] {
         if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest = rest.trim_start();
             let first_token = rest.split_whitespace().next()?;
             let Some((_, unit)) = split_amount_unit(first_token) else {
                 continue;
@@ -315,8 +319,7 @@ fn consume_leading_every_schedule(text: &str) -> Option<(String, String)> {
                 continue;
             }
             {
-                let consumed = prefix.len() + first_token.len();
-                let consumed = consumed.min(text.len());
+                let consumed = text.len() - rest.len() + first_token.len();
                 let remainder = text[consumed..].trim();
                 // Strip a standalone "--" separator, never a flag.
                 let remainder = remainder
@@ -418,5 +421,38 @@ mod tests {
         };
         assert_eq!(delivery_mode, Some(DeliveryMode::FollowUp));
         assert!(parse_heartbeat_command("/heartbeat --every 10m").is_err());
+    }
+
+    /// Extra or Unicode whitespace and non-ASCII text never shift the parsed slices.
+    #[test]
+    fn heartbeat_parsing_tolerates_spacing_and_unicode() {
+        let set = |input: &str| match parse_heartbeat_command(input).unwrap() {
+            ParsedHeartbeatCommand::Set {
+                schedule,
+                instruction,
+                delivery_mode,
+            } => (schedule, instruction, delivery_mode),
+            other => panic!("expected set, got {other:?}"),
+        };
+        assert_eq!(
+            set("/heartbeat --every  10m ping"),
+            ("every 10m".to_string(), "ping".to_string(), None)
+        );
+        assert_eq!(
+            set("/heartbeat every   2h sweep logs"),
+            ("every 2h".to_string(), "sweep logs".to_string(), None)
+        );
+        assert_eq!(
+            set("/heartbeat every \u{2003}2h sweep logs"),
+            ("every 2h".to_string(), "sweep logs".to_string(), None)
+        );
+        assert_eq!(
+            set("/heartbeat İstanbul check --follow-up"),
+            (
+                DEFAULT_HEARTBEAT_SCHEDULE.to_string(),
+                "İstanbul check".to_string(),
+                Some(DeliveryMode::FollowUp)
+            )
+        );
     }
 }

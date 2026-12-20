@@ -245,10 +245,11 @@ impl SessionUi {
                 view.overlay = None;
                 let client = self.client.clone();
                 let active_session_id = self.active_session_id.clone();
+                let replaced_file = self.session_file.clone();
                 self.run_off_loop("Forking…", async move {
                     let forked = fork_request(&client, active_session_id, entry_id, None).await;
                     move |ui: &mut SessionUi, view: &mut AgentView| {
-                        ui.fold_fork(forked, view, |_, _| {});
+                        ui.fold_fork(forked, replaced_file.as_deref(), view, |_, _| {});
                     }
                 });
             }
@@ -261,9 +262,15 @@ impl SessionUi {
     }
 
     /// Fold a fork reply: the worker copied the path into a new session and switched to it, so
-    /// the transcript rebuilds; `then` runs after the fork's own note.
-    fn fold_fork<F>(&mut self, forked: Result<Value>, view: &mut AgentView, then: F)
-    where
+    /// the transcript rebuilds; `then` runs after the fork's own note. `replaced_file` is the
+    /// saved file the fork started from.
+    fn fold_fork<F>(
+        &mut self,
+        forked: Result<Value>,
+        replaced_file: Option<&str>,
+        view: &mut AgentView,
+        then: F,
+    ) where
         F: FnOnce(&mut SessionUi, &mut AgentView) + Send + 'static,
     {
         let data = match forked {
@@ -276,9 +283,7 @@ impl SessionUi {
         if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
             return;
         }
-        // The replacement's roster delta supplies its new saved file.
-        self.session_file = None;
-        self.resume_changed = true;
+        self.forget_replaced_session_file(replaced_file);
         let selected_text = data
             .get("selectedText")
             .and_then(Value::as_str)
@@ -291,12 +296,23 @@ impl SessionUi {
         });
     }
 
+    /// A whole-session replacement (fork, import) landed: the replacement's roster delta supplies
+    /// its new saved file. The delta can fold while the request is in flight, so only a target
+    /// still naming the replaced file clears.
+    pub(super) fn forget_replaced_session_file(&mut self, replaced_file: Option<&str>) {
+        if self.session_file.as_deref() == replaced_file {
+            self.session_file = None;
+            self.resume_changed = true;
+        }
+    }
+
     /// `/clone`: fork at the current leaf, off the UI loop. The client tracks no live leaf (its
     /// transcript window keeps the attach-time one), so the connection state's `leafId` names it —
     /// one state read instead of the whole session tree.
     pub(super) fn handle_clone_command(&mut self) {
         let client = self.client.clone();
         let active_session_id = self.active_session_id.clone();
+        let replaced_file = self.session_file.clone();
         self.run_off_loop("Cloning…", async move {
             let leaf = super::ui_request(
                 &client,
@@ -328,9 +344,11 @@ impl SessionUi {
                 Err(error) => Err(error),
             };
             move |ui: &mut SessionUi, view: &mut AgentView| match forked {
-                Ok(Some(forked)) => ui.fold_fork(forked, view, |ui, view| {
-                    ui.note("Cloned to new session", view);
-                }),
+                Ok(Some(forked)) => {
+                    ui.fold_fork(forked, replaced_file.as_deref(), view, |ui, view| {
+                        ui.note("Cloned to new session", view);
+                    })
+                }
                 Ok(None) => ui.note("Nothing to clone yet", view),
                 Err(error) => ui.error_row(&format!("{error:#}"), view),
             }
@@ -739,11 +757,12 @@ mod tests {
             assert!(session.command_in_flight());
             let typed = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
             assert!(
-                !session.cancel_command_on_key(&typed, &view),
+                !session.cancels_command(&typed, &view),
                 "a typed key stays queued behind the command"
             );
             let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-            assert!(session.cancel_command_on_key(&esc, &view));
+            assert!(session.cancels_command(&esc, &view));
+            session.cancel_command();
 
             let outcome = outcomes.recv().await.unwrap();
             session.apply_command_outcome(outcome, &mut view);
@@ -786,7 +805,7 @@ mod tests {
             let mut view = view();
             session.open_fork_selector();
             let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-            assert!(!session.cancel_command_on_key(&esc, &view));
+            assert!(!session.cancels_command(&esc, &view));
             let outcome = outcomes.recv().await.unwrap();
             session.apply_command_outcome(outcome, &mut view);
             assert!(!session.command_in_flight());

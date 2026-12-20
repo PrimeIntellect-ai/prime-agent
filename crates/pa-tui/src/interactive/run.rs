@@ -970,7 +970,10 @@ async fn run_interactive_surface(
                     pending.pop_front();
                 }
             } else if let Some((text, timeout_ms)) = match pending.front() {
-                Some(UiInput::SubmitAndSettle { text, timeout_ms }) => {
+                // A submit queued behind an off-loop command waits for it like typed input.
+                Some(UiInput::SubmitAndSettle { text, timeout_ms })
+                    if !session.command_in_flight() =>
+                {
                     Some((text.clone(), *timeout_ms))
                 }
                 _ => None,
@@ -1077,19 +1080,21 @@ async fn run_interactive_surface(
                             | UiInput::Submit(_)
                             | UiInput::Mouse(_)
                             | UiInput::ScrollTop
+                            | UiInput::SubmitAndSettle { .. }
                     )
                 )
             {
                 // An off-loop command holds the user's input queue until it folds: input replays
                 // in order against the state the command leaves (a wheel turn behind `/model`
                 // lands on the picker, not the transcript), while the frame, daemon events, and
-                // the command's cancel keys stay live.
-                let cancelled = match pending.front() {
-                    Some(UiInput::Key(key)) => session.cancel_command_on_key(key, &view),
-                    _ => false,
-                };
-                if cancelled {
-                    pending.pop_front();
+                // the command's cancel keys stay live. A cancel key anywhere in the held queue
+                // cancels: input typed before it must not keep a slow command alive.
+                let cancel = pending.iter().position(
+                    |input| matches!(input, UiInput::Key(key) if session.cancels_command(key, &view)),
+                );
+                if let Some(index) = cancel {
+                    pending.remove(index);
+                    session.cancel_command();
                 } else {
                     inputs_pending = false;
                 }

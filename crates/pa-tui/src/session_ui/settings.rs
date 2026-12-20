@@ -115,10 +115,11 @@ impl SessionUi {
             cwd_override,
             rest: Map::default(),
         };
+        let replaced_file = self.session_file.clone();
         self.run_off_loop("Importing the session…", async move {
             let response = client.request(request).await;
             move |ui: &mut SessionUi, view: &mut AgentView| {
-                ui.fold_import(response, input_path, view);
+                ui.fold_import(response, input_path, replaced_file.as_deref(), view);
             }
         });
     }
@@ -127,6 +128,7 @@ impl SessionUi {
         &mut self,
         response: Result<pa_types::daemon::DaemonResponse>,
         input_path: String,
+        replaced_file: Option<&str>,
         view: &mut AgentView,
     ) {
         let response = match response {
@@ -189,9 +191,7 @@ impl SessionUi {
             self.note("Import cancelled", view);
             return;
         }
-        // The replacement's roster delta supplies its new saved file.
-        self.session_file = None;
-        self.resume_changed = true;
+        self.forget_replaced_session_file(replaced_file);
         self.spawn_transcript_rebuild(view, move |ui, _| {
             let client = ui.client.clone();
             let request = ui.session_stats_command();

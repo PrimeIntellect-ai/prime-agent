@@ -101,25 +101,6 @@ impl AttachRequest {
             )
             .await;
         }
-        // The subagent summary follows the fresh session's family; a failed subscription
-        // degrades to no counts.
-        let roster = client
-            .request(DaemonCommand::RosterSubscribe {
-                id: None,
-                rest: Map::default(),
-            })
-            .await
-            .ok()
-            .filter(|response| response.success)
-            .and_then(|response| {
-                response
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("roster"))
-                    .and_then(Value::as_array)
-                    .cloned()
-            })
-            .unwrap_or_default();
         // A first-content-frame attach fetches the dock's heartbeat and kernel-bash rows
         // BEFORE it folds (the operator's 2026-09-26 zero-shift ruling); a failed fetch
         // leaves the cleared registry.
@@ -152,6 +133,27 @@ impl AttachRequest {
         } else {
             (None, None)
         };
+        // The subagent summary follows the fresh session's family; a failed subscription
+        // degrades to no counts. The snapshot is the last request: it folds right behind its
+        // reply, so roster pushes cannot pile up between the snapshot and the fold while the
+        // dock fetches run.
+        let roster = client
+            .request(DaemonCommand::RosterSubscribe {
+                id: None,
+                rest: Map::default(),
+            })
+            .await
+            .ok()
+            .filter(|response| response.success)
+            .and_then(|response| {
+                response
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("roster"))
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
+            .unwrap_or_default();
         Ok(AttachFetch {
             attach,
             roster,
