@@ -171,8 +171,8 @@ impl DetailView {
     }
 
     /// One key on the drill-in: ↑/↓ walk the nodes (or scroll the open
-    /// files), PgUp/PgDn page, Enter opens the node's files, Esc closes the
-    /// files, then leaves.
+    /// files), PgUp/PgDn page, Enter/→ open the node's files (the leaf:
+    /// nothing opens from them), ←/Esc close the files, then leave.
     pub(super) fn handle_key(
         &mut self,
         key: &str,
@@ -181,17 +181,22 @@ impl DetailView {
         error: bool,
     ) -> DetailKey {
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
+        let up = kb.matches(key, "tui.select.up");
+        let down = kb.matches(key, "tui.select.down");
+        let page_up = kb.matches(key, "tui.select.pageUp");
+        let page_down = kb.matches(key, "tui.select.pageDown");
+        // The configured moves keep a rebound ← before the back step.
+        let moves = up || down || page_up || page_down;
+        if key == "ctrl+c"
+            || kb.matches(key, "tui.select.cancel")
+            || (!moves && kb.matches(key, "app.modal.back"))
+        {
             if self.files_open {
                 self.files_open = false;
                 return DetailKey::Handled;
             }
             return DetailKey::Leave;
         }
-        let up = kb.matches(key, "tui.select.up");
-        let down = kb.matches(key, "tui.select.down");
-        let page_up = kb.matches(key, "tui.select.pageUp");
-        let page_down = kb.matches(key, "tui.select.pageDown");
         if self.files_open {
             let total = self.files_document(&theme, self.last_width.get()).len();
             let visible = Self::visible_rows(viewport_rows, error, total);
@@ -208,7 +213,7 @@ impl DetailView {
                 as usize;
             return DetailKey::Handled;
         }
-        if kb.matches(key, "tui.select.confirm") {
+        if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
             self.files_open = true;
             self.files_scroll = 0;
             return DetailKey::Handled;
@@ -299,14 +304,11 @@ impl DetailView {
             key("tui.select.pageUp", "PgUp"),
             key("tui.select.pageDown", "PgDn")
         );
-        let esc = key("tui.select.cancel", "Esc");
+        let (open, back) = super::super::drill_keys(kb);
         if self.files_open {
-            format!("{arrows} scroll · {pages} page · {esc} back to the diagram")
+            format!("{arrows} scroll · {pages} page · {back} back to the diagram")
         } else {
-            format!(
-                "{arrows} node · {pages} scroll · {} files · {esc} back",
-                key("tui.select.confirm", "Enter")
-            )
+            format!("{arrows} node · {pages} scroll · {open} files · {back} back")
         }
     }
 }

@@ -300,6 +300,27 @@ impl FactoryCounts {
     }
 }
 
+/// The drill keys every factory page advertises: `Enter/→` open one level
+/// deeper and `←/Esc` step back one. An override that empties
+/// `app.modal.open` or `app.modal.back` drops that key (a hint never
+/// advertises a key the handler does not take).
+fn drill_keys(kb: &KeybindingsManager) -> (String, String) {
+    let key = |binding: &str, fallback: &str| {
+        kb.first_key(binding)
+            .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
+    };
+    let bound = |binding: &str| kb.first_key(binding).map(|key| format_key_text(&key));
+    let open = match bound("app.modal.open") {
+        Some(open) => format!("{}/{open}", key("tui.select.confirm", "Enter")),
+        None => key("tui.select.confirm", "Enter"),
+    };
+    let back = match bound("app.modal.back") {
+        Some(back) => format!("{back}/{}", key("tui.select.cancel", "Esc")),
+        None => key("tui.select.cancel", "Esc"),
+    };
+    (open, back)
+}
+
 /// The malformed-lane error line (one message for the mount and the
 /// fold): a reply without the runs list is a malformed lane, never
 /// zero runs.
@@ -476,7 +497,7 @@ pub struct FactoryView {
     error: Option<String>,
     viewport_rows: usize,
     /// The open node view (the shared inspection surface): mounted by
-    /// Enter on a state row, closed by Esc back to the diagram.
+    /// Enter/→ on a state row, closed by ←/Esc back to the diagram.
     pub node: Option<node::NodeView>,
 }
 
@@ -651,19 +672,20 @@ impl FactoryView {
     }
 
     /// One key press. Navigation never acts on a run: the arrows (the
-    /// `tui.select.up`/`down` bindings) walk the rows. Enter inspects the
-    /// selected state; →/o open its session (inert on a header). ←/Esc/ctrl+c
-    /// close the page. The stop rides the agents view's two-press grammar on
+    /// `tui.select.up`/`down` bindings) walk the rows. Enter/→ open the
+    /// selected state's node view and `o` jumps straight to its session
+    /// (both inert on a header). ←/Esc/ctrl+c close the page. The stop
+    /// rides the agents view's two-press grammar on
     /// `app.agents.delete`: the first press arms the selected row, a
     /// second press on it stops (the run on a header, the child on a
     /// state), and any other key only disarms. `r` resumes a paused run.
     #[must_use]
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> FactoryViewAction {
-        // The open node view owns the keys first: the instance walk and
-        // the scroll ride it; `o` jumps into the selected instance's
-        // child session; Esc steps back to the diagram.
+        // The open node view owns the keys first: the instance walk, the
+        // scroll, and `f` (the files) ride it; Enter/→/o open the selected
+        // instance's child session; ←/Esc step back.
         if let Some(node) = self.node.as_mut() {
-            // Esc steps back through the node view's own ladder: the
+            // ←/Esc step back through the node view's own ladder: the
             // files document closes first, then the view itself (back
             // to the diagram); ctrl+c leaves the node view outright.
             if key == "ctrl+c" {
@@ -692,13 +714,20 @@ impl FactoryView {
                 }
                 return FactoryViewAction::None;
             }
-            if key == "left" {
+            if kb.matches(key, "app.modal.back") {
                 if !node.step_back() {
                     self.node = None;
                 }
                 return FactoryViewAction::None;
             }
-            if key == "o" || key == "right" {
+            // The files document is the ladder's leaf: nothing opens from it.
+            if node.files_open() {
+                return FactoryViewAction::None;
+            }
+            if kb.matches(key, "tui.select.confirm")
+                || kb.matches(key, "app.modal.open")
+                || key == "o"
+            {
                 return node
                     .selected_child()
                     .map_or(FactoryViewAction::None, |child_id| {
@@ -740,14 +769,14 @@ impl FactoryView {
             self.move_selection(1);
             return FactoryViewAction::None;
         }
-        if kb.matches(key, "tui.select.confirm") {
+        if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
             return self.open_node_selected();
         }
-        // The horizontal arrows are fallbacks after the configured
-        // bindings, so a rebound Left/Right keeps its configured action.
+        if kb.matches(key, "app.modal.back") {
+            return FactoryViewAction::Close;
+        }
         match key {
-            "left" => FactoryViewAction::Close,
-            "right" | "o" => self.open_selected(),
+            "o" => self.open_selected(),
             "r" => match self.selected_run() {
                 Some(run) if Self::available_actions(run).contains(&FactoryAction::Resume) => {
                     FactoryViewAction::Resume {
@@ -988,15 +1017,16 @@ impl FactoryView {
                 ThemeColor::Warning,
             );
         }
+        let (open, back) = drill_keys(kb);
         let mut parts = vec![
             format!(
                 "{}/{} node",
                 key("tui.select.up", "\u{2191}"),
                 key("tui.select.down", "\u{2193}"),
             ),
-            format!("{} node view", key("tui.select.confirm", "Enter")),
-            "o/\u{2192} open session".to_string(),
-            "\u{2190} back".to_string(),
+            format!("{open} node view"),
+            "o open session".to_string(),
+            format!("{back} back"),
         ];
         if self
             .selected
