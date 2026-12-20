@@ -45,9 +45,10 @@ fn is_alias(id: &str) -> bool {
     if id.ends_with("-latest") {
         return true;
     }
-    id.len() < 9
-        || !id[id.len() - 9..].starts_with('-')
-        || id[id.len() - 8..].parse::<u32>().is_err()
+    let bytes = id.as_bytes();
+    bytes.len() < 9
+        || bytes[bytes.len() - 9] != b'-'
+        || !bytes[bytes.len() - 8..].iter().all(u8::is_ascii_digit)
 }
 
 /// Exact reference match: canonical provider/id, provider/id split, or an
@@ -103,6 +104,9 @@ pub fn find_exact_model_reference_match<'a>(
 }
 
 fn fuzzy_match_model<'a>(pattern: &str, available_models: &'a [Model]) -> Option<&'a Model> {
+    if pattern.trim().is_empty() {
+        return None;
+    }
     let normalized = pattern.to_lowercase();
     let matches: Vec<&Model> = available_models
         .iter()
@@ -717,6 +721,21 @@ mod tests {
         // Aliases beat dated versions in fuzzy matching.
         let fuzzy = fuzzy_match_model("claude-sonnet", &catalog);
         assert_eq!(fuzzy.map(|m| m.id.as_str()), Some("claude-sonnet-4-5"));
+        // An empty pattern matches nothing instead of every model.
+        assert!(fuzzy_match_model(" ", &catalog).is_none());
+        assert!(resolve_cli_model(None, ":high", &catalog).error.is_some());
+    }
+
+    #[test]
+    fn alias_detection_handles_multibyte_ids() {
+        assert!(is_alias("éabcdefgh"));
+        assert!(is_alias("model-2025092é"));
+        assert!(!is_alias("claude-sonnet-4-5-20250929"));
+        let catalog = vec![model("custom", "éabcdefgh", "Accented")];
+        assert_eq!(
+            fuzzy_match_model("abc", &catalog).map(|m| m.id.as_str()),
+            Some("éabcdefgh")
+        );
     }
 
     #[test]

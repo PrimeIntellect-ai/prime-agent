@@ -3,7 +3,7 @@
 //! per-request fields, `settings.imageModel`, the catalog, and the auth
 //! probe; the resolver returns the image-capable model or an actionable error.
 
-use pa_types::ai::{clamp_thinking_level, supports_fast_mode, ServiceTier};
+use pa_types::ai::{clamp_service_tier, clamp_thinking_level, ServiceTier};
 
 use super::resolver::find_exact_model_reference_match;
 use pa_types::ai::{Model, ModelInput, ModelThinkingLevel};
@@ -14,8 +14,8 @@ use pa_types::ai::{Model, ModelInput, ModelThinkingLevel};
 pub struct ResolvedImageModel {
     pub model: Model,
     pub thinking_level: ModelThinkingLevel,
-    /// Session service tier clamped for the routed model (a `priority`
-    /// request on a model without fast mode serves `default`).
+    /// Session service tier clamped for the routed model (a tier the model
+    /// does not support serves `default`).
     pub service_tier: Option<ServiceTier>,
 }
 
@@ -93,19 +93,14 @@ pub fn resolve_image_model_override(
     }))
 }
 
-/// The session tier a routed image model serves with: fast mode falls back
-/// to the default tier on a model without it.
+/// The session tier a routed image model serves with: a tier the model does
+/// not support falls back to the default tier.
 #[must_use]
 pub fn image_route_service_tier(
     image_model: &Model,
     service_tier: Option<ServiceTier>,
 ) -> Option<ServiceTier> {
-    match service_tier {
-        Some(ServiceTier::Priority) if !supports_fast_mode(image_model) => {
-            Some(ServiceTier::Default)
-        }
-        other => other,
-    }
+    clamp_service_tier(Some(image_model), service_tier)
 }
 
 #[cfg(test)]
@@ -246,5 +241,17 @@ mod tests {
         let inputs = inputs(&session, Some("openai/gpt-5.4"), &available, false);
         let resolved = resolve_image_model_override(&inputs).unwrap().unwrap();
         assert_eq!(resolved.service_tier, Some(ServiceTier::Priority));
+    }
+
+    #[test]
+    fn unsupported_flex_and_scale_tiers_clamp_to_default() {
+        let image_model = model("claude-haiku-4-5", true);
+        for tier in [ServiceTier::Flex, ServiceTier::Scale, ServiceTier::Auto] {
+            assert_eq!(
+                image_route_service_tier(&image_model, Some(tier)),
+                Some(ServiceTier::Default),
+                "{tier:?}"
+            );
+        }
     }
 }
