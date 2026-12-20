@@ -30,6 +30,11 @@ pub struct SessionInfo {
     pub usage: Option<crate::session_usage::SessionUsageSummary>,
     /// How many rows carry usage: the usage ledger's cheap completeness check.
     pub usage_rows: u64,
+    /// The context size of the last valid assistant reply in file order
+    /// (`None` after a compaction until a new reply lands). Unlike the live
+    /// summary it ignores branch navigation and trailing estimates, which
+    /// matches the live value for a session that ended on a reply.
+    pub context_tokens: Option<u64>,
 }
 
 /// The scan's read-buffer size: one 64 KiB fill reads the typical session in
@@ -188,6 +193,7 @@ pub(super) struct SessionScanAccumulator {
     pub(super) first_message: String,
     last_activity_ms: Option<u64>,
     usage_scan: crate::session_usage::UsageScan,
+    context_tokens: Option<u64>,
 }
 
 /// One cached scan state (TS `SessionScanState`): the generation the state
@@ -237,6 +243,7 @@ impl SessionScanState {
                 first_message: self.acc.first_message.clone(),
                 last_activity_ms: self.acc.last_activity_ms,
                 usage_scan: self.acc.usage_scan.clone(),
+                context_tokens: self.acc.context_tokens,
             },
             offset: self.offset,
             tail: self.tail,
@@ -323,6 +330,8 @@ pub(super) struct SessionInfoMessage<'a> {
     pub(super) model: Option<&'a serde_json::value::RawValue>,
     #[serde(default, borrow)]
     pub(super) timestamp: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow)]
+    stop_reason: Option<&'a serde_json::value::RawValue>,
     /// The lenient scan-side shape ([`crate::session_usage::ScanUsage`]):
     /// a partial persisted block must not reject the row.
     #[serde(default)]
@@ -559,6 +568,7 @@ impl SessionScanState {
             },
             usage,
             usage_rows,
+            context_tokens: acc.context_tokens,
         })
     }
 }
@@ -649,13 +659,23 @@ pub(super) fn fold_scan_entry(acc: &mut SessionScanAccumulator, raw: &str) -> Op
             if let Some(message) = entry.message {
                 let role = raw_string(message.role);
                 let role = role.as_deref();
-                acc.usage_scan
-                    .fold_message(&entry.id, role, message.usage.map(Usage::from));
+                let usage = message.usage.map(Usage::from);
+                acc.usage_scan.fold_message(&entry.id, role, usage);
                 if role == Some("assistant") {
                     if let (Some(provider), Some(model_id)) =
                         (raw_string(message.provider), raw_string(message.model))
                     {
                         acc.model = Some((provider.to_string(), model_id.to_string()));
+                    }
+                    // Aborted and failed replies carry no trustworthy context size.
+                    let stop_reason = raw_string(message.stop_reason);
+                    if !matches!(stop_reason.as_deref(), Some("aborted" | "error")) {
+                        let tokens = usage.map_or(0, |usage| {
+                            pa_core::session_engine::compaction::calculate_context_tokens(&usage)
+                        });
+                        if tokens > 0 {
+                            acc.context_tokens = Some(tokens);
+                        }
                     }
                 }
                 if matches!(role, Some("user" | "assistant")) {
@@ -672,9 +692,14 @@ pub(super) fn fold_scan_entry(acc: &mut SessionScanAccumulator, raw: &str) -> Op
                 }
             }
         }
-        type_ => acc
-            .usage_scan
-            .fold_billed_row(crate::session_usage::billed_line(type_, trimmed)),
+        type_ => {
+            // Usage recorded before a compaction no longer measures the context.
+            if type_ == "compaction" {
+                acc.context_tokens = None;
+            }
+            acc.usage_scan
+                .fold_billed_row(crate::session_usage::billed_line(type_, trimmed));
+        }
     }
     Some(())
 }

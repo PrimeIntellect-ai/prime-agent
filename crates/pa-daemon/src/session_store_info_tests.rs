@@ -20,6 +20,7 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
     let mut first_message = String::new();
     let mut usage_scan = crate::session_usage::UsageScan::default();
     let mut last_activity_ms: Option<u64> = None;
+    let mut context_tokens: Option<u64> = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -96,6 +97,16 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
                         ) {
                             model = Some((provider.to_string(), model_id.to_string()));
                         }
+                        let tokens = pa_types::usage::valid_assistant_usage(message)
+                            .and_then(|usage| scan_usage(&usage))
+                            .map_or(0, |usage| {
+                                pa_core::session_engine::compaction::calculate_context_tokens(
+                                    &usage,
+                                )
+                            });
+                        if tokens > 0 {
+                            context_tokens = Some(tokens);
+                        }
                     }
                     if matches!(role, Some("user" | "assistant")) {
                         if let Some(timestamp) = message.get("timestamp").and_then(Value::as_u64) {
@@ -110,7 +121,12 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
                     }
                 }
             }
-            _ => usage_scan.fold_billed_row(crate::session_usage::billed_store_row(&entry)),
+            type_ => {
+                if type_ == "compaction" {
+                    context_tokens = None;
+                }
+                usage_scan.fold_billed_row(crate::session_usage::billed_store_row(&entry));
+            }
         }
     }
     let header = header?;
@@ -150,6 +166,7 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
         },
         usage: usage_scan.summary(),
         usage_rows: usage_scan.usage_rows(),
+        context_tokens,
     })
 }
 
@@ -398,6 +415,40 @@ fn multi_round_appends_match_the_legacy_fold() {
     }
     let final_info = read_session_info(&path).unwrap();
     assert_eq!(final_info.message_count, 250);
+}
+
+/// The context size follows the last valid assistant reply: aborted and
+/// failed replies are skipped, a compaction resets it, and each grown-file
+/// resume agrees with the full fold.
+#[test]
+fn context_tokens_follow_the_last_valid_reply_and_reset_on_compaction() {
+    let dir = test_dir();
+    let path = dir.join("context.jsonl");
+    let assistant = |id: &str, total: u64, stop: &str| {
+        json!({"type":"message","id":id,"timestamp":"2026-09-23T00:00:00.000Z","message":{
+            "role":"assistant","content":"a","stopReason":stop,"timestamp":1_790_110_000_000_u64,
+            "usage":{"input":10,"output":5,"cacheRead":total - 15,"cacheWrite":0,"totalTokens":total}}})
+    };
+    append_rows(
+        &path,
+        &[json!({"type":"session","id":"c","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"})],
+    );
+    let steps = [
+        (assistant("a1", 1_000, "stop"), Some(1_000)),
+        (assistant("a2", 5_000, "aborted"), Some(1_000)),
+        (assistant("a3", 6_000, "error"), Some(1_000)),
+        (
+            json!({"type":"compaction","id":"k","timestamp":"2026-09-23T00:00:00.000Z","summary":"s","firstKeptEntryId":"a1","tokensBefore":1_000}),
+            None,
+        ),
+        (assistant("a4", 300, "toolUse"), Some(300)),
+    ];
+    for (row, expected) in steps {
+        append_rows(&path, &[row]);
+        assert_eq!(read_session_info(&path).unwrap().context_tokens, expected);
+        assert_fold_matches(&path);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

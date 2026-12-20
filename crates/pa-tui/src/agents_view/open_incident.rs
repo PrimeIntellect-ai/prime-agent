@@ -37,48 +37,6 @@ impl AgentsViewMode {
         }
     }
 
-    /// The selected row's program target summary line: the agent row itself for a top-level
-    /// selection, its parent for a summary line or a nested child.
-    pub(super) fn program_target(&self) -> Option<&AgentsViewRow> {
-        let row = self.rows.get(self.selected)?;
-        let target = match row.kind {
-            RowKind::Agent => row.identity.as_str(),
-            RowKind::SubagentSummary
-            | RowKind::Subagent
-            | RowKind::Shells
-            | RowKind::FactoryRuns => row.parent_identity.as_deref()?,
-            // Unreachable (code rows are not selectable), exhaustive by
-            // the match rule; a shell row has no subagents.
-            RowKind::Code | RowKind::PersistentShell => return None,
-        };
-        self.rows.iter().find(|row| {
-            row.kind == RowKind::SubagentSummary && row.parent_identity.as_deref() == Some(target)
-        })
-    }
-
-    /// Show or hide the spawn program of the selected row's target. The list expands with it,
-    /// and a target with no recorded program reports instead of toggling.
-    pub(super) fn cycle_program_for_selected(&mut self) {
-        // No target summary line, or a line whose children carry no code, is the same report.
-        let target = match self.program_target() {
-            Some(summary) if summary.has_spawn_code => summary.parent_identity.clone(),
-            _ => None,
-        };
-        let Some(target) = target else {
-            self.set_status("No program recorded for these subagents");
-            return;
-        };
-        // The program only renders inside the expanded list, so reveal the expansion too,
-        // toggle the program, and re-sync the selection (the rebuild can re-order rows).
-        self.expanded_parents.insert(target.clone());
-        if !self.program_shown_parents.remove(&target) {
-            self.program_shown_parents.insert(target);
-            self.actions.push("program_shown");
-        }
-        // The selection re-resolves onto its row through the rebuild (the rebuild re-syncs it).
-        self.rebuild_rows();
-    }
-
     /// Toggle the selected parent's subagent list (the operator's 2026-09-28 one-line merge):
     /// alt+right and open both land here; the target is the parent for a summary line, the row
     /// itself otherwise.
@@ -90,11 +48,7 @@ impl AgentsViewMode {
         let Some(target) = target else {
             return;
         };
-        if self.expanded_parents.remove(&target) {
-            // Collapsing also hides the spawn program: the program only renders inside the
-            // open list.
-            self.program_shown_parents.remove(&target);
-        } else {
+        if !self.expanded_parents.remove(&target) {
             self.expanded_parents.insert(target);
         }
         self.rebuild_rows();

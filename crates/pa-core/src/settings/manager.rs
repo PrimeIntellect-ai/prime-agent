@@ -270,6 +270,18 @@ impl SettingsManager {
         .to_string()
     }
 
+    /// `agentsViewDetail`: the agents-view row mode; an unset or invalid
+    /// value falls back to `concise`.
+    #[must_use]
+    pub fn get_agents_view_detail(&self) -> String {
+        match self.settings().agents_view_detail.as_deref() {
+            Some("details") => "details",
+            Some("all") => "all",
+            _ => "concise",
+        }
+        .to_string()
+    }
+
     #[must_use]
     pub fn get_branch_summary_skip_prompt(&self) -> bool {
         self.settings()
@@ -1394,6 +1406,18 @@ mod tests {
             "overview",
             "an invalid value falls back to the startup default"
         );
+    }
+
+    #[test]
+    fn agents_view_detail_persists_apart_from_chat_detail() {
+        let mut manager = SettingsManager::in_memory(&Settings::default());
+        assert_eq!(manager.get_agents_view_detail(), "concise");
+        manager.set_agents_view_detail("all").unwrap();
+        manager.reload().unwrap();
+        assert_eq!(manager.get_agents_view_detail(), "all");
+        assert_eq!(manager.get_chat_detail(), "overview");
+        manager.set_agents_view_detail("verbose").unwrap();
+        assert_eq!(manager.get_agents_view_detail(), "concise");
     }
 
     #[test]

@@ -835,6 +835,7 @@ async fn an_abandoned_updates_failed_relaunch_arms_supervision_again() {
 #[tokio::test]
 async fn saved_session_rows_count_the_sessions_stored_factory_specs() {
     let ledger = test_usage_ledger();
+    let models = test_models();
     let root = std::env::temp_dir().join(format!("pa-saved-fs-{}", uuid::Uuid::new_v4()));
     let sessions = root.join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
@@ -847,7 +848,7 @@ async fn saved_session_rows_count_the_sessions_stored_factory_specs() {
     let specs = super::sessions::stored_factory_specs(vec![info.clone()])
         .await
         .unwrap();
-    assert!(saved_session_row(&info, &shells, &specs, &ledger)
+    assert!(saved_session_row(&info, &shells, &specs, &ledger, &models)
         .get("factorySpecs")
         .is_none());
     let harness = pa_core::refinement::get_local_harness_state_dir(
@@ -859,7 +860,7 @@ async fn saved_session_rows_count_the_sessions_stored_factory_specs() {
         .await
         .unwrap();
     assert_eq!(
-        saved_session_row(&info, &shells, &specs, &ledger)["factorySpecs"],
+        saved_session_row(&info, &shells, &specs, &ledger, &models)["factorySpecs"],
         json!(2)
     );
     #[cfg(unix)]
@@ -872,7 +873,7 @@ async fn saved_session_rows_count_the_sessions_stored_factory_specs() {
         .await
         .expect("asynchronous factory spec read");
         assert_eq!(
-            saved_session_row(&info, &shells, &specs, &ledger)["factorySpecs"],
+            saved_session_row(&info, &shells, &specs, &ledger, &models)["factorySpecs"],
             json!(2)
         );
     }
@@ -1002,6 +1003,7 @@ async fn a_saved_session_listing_skips_stored_factory_specs_while_the_factory_is
 #[test]
 fn saved_session_rows_carry_the_persisted_thinking_level() {
     let ledger = test_usage_ledger();
+    let models = test_models();
     let dir = std::env::temp_dir().join(format!("pa-saved-tl-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut session = crate::session_store::SessionFile::create("/tmp", None, 0);
@@ -1021,6 +1023,7 @@ fn saved_session_rows_carry_the_persisted_thinking_level() {
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &ledger,
+        &models,
     );
     assert_eq!(row["thinkingLevel"], json!("high"));
     assert_eq!(row["model"], json!({ "provider": "p", "modelId": "m" }));
@@ -1039,7 +1042,8 @@ fn saved_session_rows_carry_the_persisted_thinking_level() {
         &draft_info,
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
-        &ledger
+        &ledger,
+        &models
     )
     .get("thinkingLevel")
     .is_none());
@@ -1050,6 +1054,7 @@ fn saved_session_rows_carry_the_persisted_thinking_level() {
 #[test]
 fn saved_session_rows_publish_the_own_usage_summary() {
     let ledger = test_usage_ledger();
+    let models = test_models();
     let dir = std::env::temp_dir().join(format!("pa-saved-usage-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut session = crate::session_store::SessionFile::create("/tmp", None, 0);
@@ -1073,15 +1078,16 @@ fn saved_session_rows_publish_the_own_usage_summary() {
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
         &ledger,
+        &models,
     );
     assert_eq!(
         row["usage"],
-        json!({ "inputTokens": 105, "outputTokens": 10, "cost": 0.25 })
+        json!({ "inputTokens": 105, "outputTokens": 10, "cacheReadTokens": 5, "cost": 0.25 })
     );
     let summary = saved_session_summary(&info, &ledger);
     assert_eq!(
         summary["usage"],
-        json!({ "inputTokens": 105, "outputTokens": 10, "cost": 0.25 })
+        json!({ "inputTokens": 105, "outputTokens": 10, "cacheReadTokens": 5, "cost": 0.25 })
     );
     // A draft with no billable work stays bare on both surfaces.
     let mut draft = crate::session_store::SessionFile::create("/tmp", None, 0);
@@ -1093,7 +1099,8 @@ fn saved_session_rows_publish_the_own_usage_summary() {
         &draft_info,
         &std::collections::HashMap::new(),
         &std::collections::HashMap::new(),
-        &ledger
+        &ledger,
+        &models
     )
     .get("usage")
     .is_none());
@@ -1110,6 +1117,7 @@ fn saved_session_rows_publish_the_own_usage_summary() {
 #[test]
 fn saved_session_rows_match_the_catalog_row_golden() {
     let ledger = test_usage_ledger();
+    let models = test_models();
     let dir = std::env::temp_dir().join(format!("pa-saved-golden-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut session =
@@ -1148,7 +1156,8 @@ fn saved_session_rows_match_the_catalog_row_golden() {
             &info,
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
-            &ledger
+            &ledger,
+            &models
         ),
         json!({
             "path": path.to_string_lossy(),
@@ -1163,8 +1172,10 @@ fn saved_session_rows_match_the_catalog_row_golden() {
             "name": "golden name",
             "parentSessionPath": "/s/parent.jsonl",
             "model": { "provider": "p", "modelId": "m" },
-            "usage": { "inputTokens": 105, "outputTokens": 10, "cost": 0.25 },
-            "totalUsage": { "inputTokens": 105, "outputTokens": 10, "cost": 0.25 },
+            "contextWindow": 200_000,
+            "contextTokens": 115,
+            "usage": { "inputTokens": 105, "outputTokens": 10, "cacheReadTokens": 5, "cost": 0.25 },
+            "totalUsage": { "inputTokens": 105, "outputTokens": 10, "cacheReadTokens": 5, "cost": 0.25 },
             "thinkingLevel": "high"
         })
     );
@@ -3028,6 +3039,22 @@ async fn supervisor_catalog_skip_warning_writes_to_daemon_log_once_per_fresh_fet
 }
 
 /// A usage ledger over a fresh temp agent dir (the saved-row builders stamp from it).
+/// A registry whose one custom model (`p/m`) has a 200k context window.
+fn test_models() -> pa_core::models::ModelRegistry {
+    let agent_dir = std::env::temp_dir().join(format!("pa-models-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({ "providers": { "p": {
+            "baseUrl": "http://localhost:9", "apiKey": "test-key", "api": "openai-completions",
+            "models": [{ "id": "m", "name": "M", "contextWindow": 200_000, "maxTokens": 100 }]
+        } } })
+        .to_string(),
+    )
+    .unwrap();
+    crate::state_getters::worker_model_registry(&agent_dir)
+}
+
 fn test_usage_ledger() -> crate::usage_ledger::UsageLedger {
     let agent_dir = std::env::temp_dir().join(format!("pa-usage-{}", uuid::Uuid::new_v4()));
     let spawns = Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
