@@ -211,6 +211,13 @@ pub fn transform_messages_with_normalizer(
                 let is_same_model = assistant.provider == model.provider
                     && assistant.api == model.api
                     && assistant.model == model.id;
+                let preserve_reasoning = is_same_model
+                    || crate::providers::google_shared::is_compatible_native_gemini_switch(
+                        &assistant.provider,
+                        &assistant.api,
+                        &assistant.model,
+                        model,
+                    );
 
                 let transformed_content: Vec<AssistantContent> = assistant
                     .content
@@ -219,19 +226,19 @@ pub fn transform_messages_with_normalizer(
                         AssistantContent::Thinking(thinking) => {
                             let redacted = thinking.redacted.unwrap_or(false);
                             if redacted {
-                                return if is_same_model {
+                                return if preserve_reasoning {
                                     vec![block.clone()]
                                 } else {
                                     vec![]
                                 };
                             }
-                            if is_same_model && thinking.thinking_signature.is_some() {
+                            if preserve_reasoning && thinking.thinking_signature.is_some() {
                                 return vec![block.clone()];
                             }
                             if thinking.thinking.trim().is_empty() {
                                 return vec![];
                             }
-                            if is_same_model {
+                            if preserve_reasoning {
                                 return vec![block.clone()];
                             }
                             vec![AssistantContent::Text(TextContent {
@@ -248,10 +255,10 @@ pub fn transform_messages_with_normalizer(
                         }
                         AssistantContent::ToolCall(tool_call) => {
                             let mut normalized: ToolCall = tool_call.clone();
-                            if !is_same_model && tool_call.thought_signature.is_some() {
+                            if !preserve_reasoning && tool_call.thought_signature.is_some() {
                                 normalized.thought_signature = None;
                             }
-                            if !is_same_model {
+                            if !preserve_reasoning {
                                 if let Some(normalizer) =
                                     normalize_tool_call_id(&tool_call.id, model, assistant)
                                 {

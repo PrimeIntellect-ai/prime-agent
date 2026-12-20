@@ -1,0 +1,1 @@
+- Preserve native Gemini `thoughtSignature` metadata, signed empty parts, and `thought: true` summary markers when switching between compatible native Gemini models on the same provider and Google API while keeping strict cross-provider, cross-API, and non-Gemini isolation.
