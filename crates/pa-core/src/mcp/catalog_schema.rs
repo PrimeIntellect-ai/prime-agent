@@ -300,8 +300,8 @@ pub enum OauthKind {
 /// A bounded echo of an entry id in errors: never reprint untrusted long
 /// (possibly secret-ish) input.
 fn safe_entry_id(entry_id: &str) -> String {
-    if entry_id.len() > 64 {
-        format!("{}\u{2026}", &entry_id[..64])
+    if entry_id.chars().count() > 64 {
+        format!("{}\u{2026}", entry_id.chars().take(64).collect::<String>())
     } else {
         entry_id.to_string()
     }
@@ -723,6 +723,21 @@ mod tests {
         assert!(
             parse_plugins_catalog(doc.to_string().as_bytes()).is_err(),
             "auth unknown key rejects"
+        );
+    }
+
+    /// A long id whose 64th byte falls inside a multibyte char rejects the
+    /// file instead of panicking while echoing the id.
+    #[test]
+    fn long_multibyte_server_id_rejects_without_panicking() {
+        let server = format!("{}\u{e9}{}", "a".repeat(63), "b".repeat(10));
+        let doc =
+            serde_json::json!({ "version": 2, "counts": {}, "entries": [valid_entry(&server)] });
+        let error = parse_plugins_catalog(doc.to_string().as_bytes()).expect_err("bad id rejects");
+        assert!(error.contains("server id must match"), "{error}");
+        assert!(
+            error.contains(&format!("{}\u{e9}\u{2026}", "a".repeat(63))),
+            "{error}"
         );
     }
 
