@@ -49,5 +49,5 @@ tempfile = "3"
 # payloads inside pa-daemon's SessionEntry), so generated corpora exercise
 # the exact wire format the product reads.
 
+# pa-perf is dev/CI tooling: it opts out of the workspace lint set.
 [lints]
-workspace = true

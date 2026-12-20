@@ -58,6 +58,7 @@ These rules mirror the repo standards in AGENTS.md - update both whenever either
 ## Lint discipline
 
 - Zero-warning posture: the merge gates run clippy at `-D warnings`, so any new warning is a merge blocker. Flag new warnings and any suppression added to hide one.
+- The toolchain is pinned: `rust-toolchain.toml` must match the `dtolnay/rust-toolchain` SHA in `.github/workflows/`. Flag a change that bumps one without the other, and lint churn that only a newer, non-pinned compiler reports.
 - Every inline `#[allow(...)]` or lint exception states its reason in a comment next to it; flag unexplained or broad exceptions. Advisory ignores in `deny.toml` need a reason and a review date.
 - New lint families land whole-site: enabling a family requires fixing every current site in the same change. Flag partial enablements.
 

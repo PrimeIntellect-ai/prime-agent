@@ -1,0 +1,4 @@
+# Matches the compiler CI pins via the dtolnay/rust-toolchain SHA in .github/workflows/; bump both together.
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]
