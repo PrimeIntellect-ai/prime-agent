@@ -110,7 +110,7 @@ pub struct ModelDefinition {
     pub base_url: Option<String>,
     pub reasoning: Option<bool>,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
-    pub input: Option<Vec<String>>,
+    pub input: Option<Vec<ModelInput>>,
     pub cost: Option<ModelCostConfig>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
@@ -124,7 +124,7 @@ pub struct ModelOverride {
     pub name: Option<String>,
     pub reasoning: Option<bool>,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
-    pub input: Option<Vec<String>>,
+    pub input: Option<Vec<ModelInput>>,
     pub cost: Option<ModelCostConfig>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
@@ -269,22 +269,6 @@ fn cost_from_config(config: &ModelCostConfig) -> ModelCost {
     }
 }
 
-fn model_inputs(values: Option<&Vec<String>>) -> Vec<ModelInput> {
-    values.map_or_else(
-        || vec![ModelInput::Text],
-        |items| {
-            items
-                .iter()
-                .map(|item| match item.as_str() {
-                    "image" => ModelInput::Image,
-                    "video" => ModelInput::Video,
-                    _ => ModelInput::Text,
-                })
-                .collect()
-        },
-    )
-}
-
 fn compat_from_value(value: Option<&serde_json::Value>) -> Option<ModelCompat> {
     let value = value?;
     serde_json::from_value(value.clone()).ok()
@@ -343,7 +327,7 @@ pub fn apply_model_override(model: &Model, over: &ModelOverride) -> Model {
         }
     }
     if let Some(input) = &over.input {
-        result.input = model_inputs(Some(input));
+        result.input.clone_from(input);
     }
     if let Some(window) = over.context_window {
         result.context_window = window;
@@ -466,7 +450,10 @@ pub fn load_custom_models(
                     )
                     .ok()
                 }),
-                input: model_inputs(model_def.input.as_ref()),
+                input: model_def
+                    .input
+                    .clone()
+                    .unwrap_or_else(|| vec![ModelInput::Text]),
                 cost: model_def.cost.as_ref().map_or_else(
                     || cost_from_config(&ModelCostConfig::default()),
                     cost_from_config,
@@ -600,6 +587,23 @@ mod tests {
             result.models[0].input,
             vec![ModelInput::Text, ModelInput::Image, ModelInput::Video]
         );
+    }
+
+    #[test]
+    fn an_unknown_input_token_is_a_config_error() {
+        let result = load_custom_models(
+            r#"{ "providers": { "intercept": {
+                "baseUrl": "http://localhost:8000/v1",
+                "apiKey": "none",
+                "api": "openai-completions",
+                "models": [ { "id": "qwen", "input": ["text", "images"] } ]
+            } } }"#,
+            &|_| false,
+            &|_| None,
+        );
+        let error = result.error.expect("unknown input is rejected");
+        assert!(error.contains("images"), "{error}");
+        assert!(result.models.is_empty());
     }
 
     /// A custom model that omits `maxTokens` defaults to 16384 and stays

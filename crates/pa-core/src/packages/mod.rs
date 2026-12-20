@@ -46,7 +46,7 @@ pub(crate) fn is_offline_mode_enabled() -> bool {
 pub(crate) fn package_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("PI_PACKAGE_DIR") {
         if !env_dir.is_empty() {
-            return expand_tilde(&env_dir);
+            return pa_types::platform::expand_tilde(&env_dir);
         }
     }
     std::env::current_exe()
@@ -88,20 +88,6 @@ pub fn readme_path() -> PathBuf {
         }
     }
     packaged
-}
-
-fn expand_tilde(path: &str) -> PathBuf {
-    if path == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(path)
-}
-
-fn home_dir() -> PathBuf {
-    pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// The compile-time workspace root (source-checkout layout): pa-core lives

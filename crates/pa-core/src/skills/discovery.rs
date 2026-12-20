@@ -317,14 +317,15 @@ fn load_skills_from_dir_internal(
         let is_file = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
         names.push((path, is_file, false));
     }
-    // SKILL.md in this directory: stop after loading it.
+    // A loadable SKILL.md in this directory: stop after loading it. An ignored
+    // or non-file SKILL.md falls through to the subdirectory walk.
     if let Some((path, is_file, _)) = names.first() {
         if *is_file && !state.ignores(path, false) {
             let (skill, file_diagnostics) = load_skill_from_file(path, source);
             result.skills.extend(skill);
             result.diagnostics.extend(file_diagnostics);
+            return result;
         }
-        return result;
     }
 
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -393,6 +394,17 @@ mod tests {
         write_skill(&group.join("shown"), "shown");
 
         assert_eq!(skill_names(dir.path()), vec!["shown"]);
+    }
+
+    #[test]
+    fn ignored_skill_md_still_discovers_nested_skills() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let group = dir.path().join("group");
+        write_skill(&group, "group");
+        std::fs::write(group.join(".gitignore"), "/SKILL.md\n").expect("write .gitignore");
+        write_skill(&group.join("nested"), "nested");
+
+        assert_eq!(skill_names(dir.path()), vec!["nested"]);
     }
 
     #[test]

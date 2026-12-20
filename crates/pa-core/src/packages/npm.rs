@@ -36,7 +36,10 @@ pub fn git_dependency_install_args(configured: Option<&Vec<String>>) -> Vec<Stri
 /// layout). The caller caches per npm-command identity.
 pub fn discover_global_npm_root(command: &str, args: &[String]) -> Result<PathBuf> {
     let mut full_args = args.to_vec();
-    if command == "bun" {
+    if Path::new(command)
+        .file_stem()
+        .is_some_and(|stem| stem == "bun")
+    {
         full_args.extend(["pm".to_string(), "bin".to_string(), "-g".to_string()]);
         let bin_dir = run_command_capture(
             command,
@@ -139,7 +142,7 @@ pub fn ensure_npm_project(install_root: &Path) -> Result<()> {
     ensure_gitignore(install_root)?;
     let package_json = install_root.join("package.json");
     if !package_json.exists() {
-        let manifest = serde_json::json!({ "name": "pi-extensions", "private": true });
+        let manifest = serde_json::json!({ "name": "prime-agent-extensions", "private": true });
         std::fs::write(&package_json, serde_json::to_string_pretty(&manifest)?)?;
     }
     Ok(())
@@ -204,6 +207,20 @@ mod tests {
         assert_eq!(
             npm_install_root(SourceScope::User, cwd, global_root),
             PathBuf::from("/usr/lib")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bun_path_uses_the_bun_global_layout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bun = dir.path().join("bun");
+        std::fs::write(&bun, "#!/bin/sh\necho /opt/bun/bin\n").unwrap();
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            discover_global_npm_root(&bun.display().to_string(), &[]).unwrap(),
+            PathBuf::from("/opt/bun/install/global/node_modules")
         );
     }
 

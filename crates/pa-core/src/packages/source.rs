@@ -378,8 +378,8 @@ pub fn parse_source(source: &str) -> ParsedSource {
 
 /// Lexical absolutization (node `path.resolve`): joins onto the base and
 /// collapses `.`/`..` without touching the filesystem.
-pub fn lexical_resolve(base: &Path, input: &str) -> PathBuf {
-    let path = Path::new(input);
+pub fn lexical_resolve(base: &Path, input: impl AsRef<Path>) -> PathBuf {
+    let path = input.as_ref();
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {

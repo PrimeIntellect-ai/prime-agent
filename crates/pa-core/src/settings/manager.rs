@@ -121,10 +121,11 @@ impl SettingsManager {
         &self.project
     }
 
-    /// Project package entries remain available for an explicit removal, but
-    /// never participate in session resource resolution or update checks.
+    /// Project package entries as stored on disk, for explicit installs and
+    /// removals; they never participate in session resource resolution or
+    /// update checks.
     #[must_use]
-    pub(crate) fn project_packages_for_removal(&self) -> Vec<serde_json::Value> {
+    pub(crate) fn stored_project_packages(&self) -> Vec<serde_json::Value> {
         self.project_raw
             .as_ref()
             .and_then(|value| value.get("packages"))

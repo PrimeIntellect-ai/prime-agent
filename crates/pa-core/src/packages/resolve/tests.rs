@@ -440,6 +440,29 @@ fn skill_directories_respect_gitignore() {
 }
 
 #[test]
+fn nested_gitignore_patterns_match_at_any_depth_below_their_directory() {
+    let mut fixture = Fixture::new();
+    let skills_dir = fixture.agent_dir.join("skills");
+    write(&skills_dir.join("team").join(".gitignore"), "venv\n/top\n");
+    let deep = skill_md(&skills_dir.join("team/nested/venv"), "deep-skill", "Deep");
+    let rooted = skill_md(&skills_dir.join("team/top"), "rooted-skill", "Rooted");
+    let unrooted = skill_md(&skills_dir.join("team/nested/top"), "kept-skill", "Kept");
+
+    fixture.set_user_array("skills", serde_json::json!(["skills"]));
+
+    let result = fixture.manager.resolve().unwrap();
+    assert!(!result.skills.iter().any(|r| r.path == deep && r.enabled()));
+    assert!(!result
+        .skills
+        .iter()
+        .any(|r| r.path == rooted && r.enabled()));
+    assert!(result
+        .skills
+        .iter()
+        .any(|r| r.path == unrooted && r.enabled()));
+}
+
+#[test]
 fn parent_gitignore_does_not_apply_to_auto_discovery() {
     let mut fixture = Fixture::new();
     write(&fixture.temp_dir.join(".gitignore"), ".prime/agent\n");

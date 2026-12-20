@@ -129,24 +129,11 @@ pub(crate) fn merge_paths(primary: &[String], additional: &[String], cwd: &Path)
 /// Resolve a resource path: tilde expansion, then cwd-relative
 /// absolutization.
 fn resolve_resource_path(input: &str, cwd: &Path) -> PathBuf {
-    let trimmed = input.trim();
-    if trimmed == "~" {
-        return home_dir();
+    let expanded = pa_types::platform::expand_tilde(input.trim());
+    if expanded.is_absolute() {
+        return expanded;
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    if let Some(rest) = trimmed.strip_prefix('~') {
-        return home_dir().join(rest);
-    }
-    if Path::new(trimmed).is_absolute() {
-        return PathBuf::from(trimmed);
-    }
-    cwd.join(trimmed)
-}
-
-fn home_dir() -> PathBuf {
-    pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    cwd.join(expanded)
 }
 
 /// The full resolve step of resource loading: package-manager resolution,
