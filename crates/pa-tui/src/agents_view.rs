@@ -20,7 +20,8 @@ use crate::agents_view_forest::{
 use crate::agents_view_state::truncate_text;
 use crate::agents_view_state::{
     build_layout, filter_by_session_ids, filter_empty_sessions, filter_unified_sessions,
-    parse_search_query, reconcile_unified_sessions, section_title, RowLayout, Section,
+    parse_search_query, reconcile_unified_sessions, section_title, AgentsDetailMode, RowLayout,
+    Section,
 };
 
 /// The scope a scoped view opened on (TS `AgentsViewScopeKey` plus the display name): lists this
@@ -65,7 +66,6 @@ mod status;
 use status::Status;
 pub(crate) use status::StatusTone;
 
-#[derive(Debug)]
 pub struct AgentsViewOptions {
     pub socket_path: PathBuf,
     pub cwd: PathBuf,
@@ -106,6 +106,9 @@ pub struct AgentsViewOptions {
     /// config from (the session's cwd removed, or the view's cwd when the saved
     /// directory no longer exists).
     pub create_config: serde_json::Value,
+    /// The settings store the row mode (`agentsViewDetail`) opens at and persists to; `None`
+    /// opens concise and saves nothing.
+    pub client_settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
 }
 
 /// The open action the run ended with (TS `AgentsViewRunResult`'s
@@ -190,7 +193,7 @@ pub struct AgentsViewOutcome {
     pub status_message: Option<String>,
     /// The panel the opened session mounts (an activity line's or a persistent shell row's open).
     pub panel: Option<SessionPanel>,
-    /// The view actions this run performed (`program_shown`, `renamed`): the composition root
+    /// The view actions this run performed (`detail_cycled`, `renamed`): the composition root
     /// emits the `tui agents action` adoption events at the run's end.
     pub actions: Vec<&'static str>,
     pub incident_notice_state: crate::incident_notices::IncidentNoticeState,
@@ -380,6 +383,9 @@ enum SelectionEdge {
 struct AgentsViewMode {
     options: AgentsViewOptions,
     theme: Theme,
+    /// The row mode: concise rows, rows with their token and context metrics, or those plus the
+    /// spawn programs in open subagent lists.
+    detail_mode: AgentsDetailMode,
     /// The daemon advertises the factory lane: `app.agents.factory` opens
     /// the factory page through the selected session.
     factory_supported: bool,
@@ -431,9 +437,6 @@ struct AgentsViewMode {
     /// the scope.
     scope_dropped: bool,
     expanded_parents: std::collections::HashSet<String>,
-    /// Parent row identities whose spawn programs render inside their open list. Unlike TS,
-    /// it never carries across view runs: a shown program without its expansion is meaningless.
-    program_shown_parents: std::collections::HashSet<String>,
     /// Session ids to expand on the next rebuild (consumed once).
     pending_ancestors: Option<Vec<String>>,
     selected_identity: Option<String>,
@@ -492,7 +495,7 @@ struct AgentsViewMode {
     /// The left press a release may fire: the pressed row and whether it turned into a drag —
     /// a dragged release never opens.
     pressed_click: Option<PressedMouseClick>,
-    /// The view actions this run performed (`program_shown`, `renamed`), reported on the outcome
+    /// The view actions this run performed (`detail_cycled`, `renamed`), reported on the outcome
     /// for the composition root's adoption events.
     actions: Vec<&'static str>,
     /// The daemon's heartbeat catalog (the dock's source, TS
@@ -573,9 +576,16 @@ impl AgentsViewMode {
             .is_some_and(|anchor| !anchor.is_empty() && Some(anchor) != scope_root);
         // The first run starts fresh; later runs continue the carried state.
         let incident_notice_state = options.incident_notice_state.take().unwrap_or_default();
+        let detail_mode = options
+            .client_settings
+            .as_ref()
+            .map_or(AgentsDetailMode::Concise, |settings| {
+                AgentsDetailMode::from_wire_name(&settings.agents_view_detail())
+            });
         AgentsViewMode {
             options,
             theme,
+            detail_mode,
             keybindings,
             last_height: 0,
             roster: Vec::new(),
@@ -597,7 +607,6 @@ impl AgentsViewMode {
             scope_active: false,
             scope_dropped: false,
             expanded_parents: std::collections::HashSet::default(),
-            program_shown_parents: std::collections::HashSet::default(),
             pending_ancestors,
             selected_identity,
             selected_key,

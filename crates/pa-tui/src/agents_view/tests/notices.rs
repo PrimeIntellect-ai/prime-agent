@@ -24,6 +24,7 @@ fn mode_with_notice(notice: &str) -> AgentsViewMode {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.rebuild_rows();

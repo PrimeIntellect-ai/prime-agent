@@ -112,6 +112,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut updated: Option<AgentCronJob> = None;
         let mut matched = false;
+        let mut resume_error: Option<anyhow::Error> = None;
         let jobs: Vec<AgentCronJob> = self
             .try_read_jobs()?
             .into_iter()
@@ -159,11 +160,16 @@ impl AgentCronJobStore {
                         next.next_run_at = None;
                     }
                     Some(RlmHeartbeatStatusUpdate::Resume) => {
-                        next.status = JobStatus::Active;
-                        next.next_run_at = next_run_at_for_schedule(&next.schedule, now)
-                            .ok()
-                            .flatten()
-                            .map(iso_from_millis);
+                        match next_run_at_for_schedule(&next.schedule, now) {
+                            Ok(next_run_at) => {
+                                next.status = JobStatus::Active;
+                                next.next_run_at = next_run_at.map(iso_from_millis);
+                            }
+                            Err(error) => {
+                                resume_error = Some(error);
+                                return job;
+                            }
+                        }
                     }
                     None => {}
                 }
@@ -172,6 +178,9 @@ impl AgentCronJobStore {
                 next
             })
             .collect();
+        if let Some(error) = resume_error {
+            return Err(error);
+        }
         if matched {
             if let Some(updated_job) = &updated {
                 self.write_jobs(&jobs)?;
@@ -316,6 +325,41 @@ mod tests {
         assert_eq!(cancelled.len(), 1);
         assert_eq!(second.status, JobStatus::Active);
         assert_eq!(cancelled[0].status, JobStatus::Cancelled);
+    }
+
+    /// Resuming a heartbeat whose schedule has no run within a year fails like `/heartbeat` resume
+    /// instead of reactivating it with no next run.
+    #[test]
+    fn resume_without_a_next_run_is_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let jan_1_2028 = 1_830_297_600_000;
+        let mar_1_2028 = 1_835_481_600_000;
+        let mut rlm_input = input("leap day", "0 0 29 2 *", jan_1_2028);
+        rlm_input.source = Some("rlm_heartbeat".to_string());
+        let job = store.create_rlm_heartbeat(&rlm_input).unwrap();
+        let update = |status, now| RlmHeartbeatUpdate {
+            status: Some(status),
+            now: Some(now),
+            ..Default::default()
+        };
+        store
+            .update_rlm_heartbeat(
+                "live-1",
+                &job.id,
+                &update(RlmHeartbeatStatusUpdate::Pause, jan_1_2028 + 1),
+            )
+            .unwrap();
+        let error = store
+            .update_rlm_heartbeat(
+                "live-1",
+                &job.id,
+                &update(RlmHeartbeatStatusUpdate::Resume, mar_1_2028),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("did not match within one year"));
+        let stored = store.try_list_rlm_heartbeats("live-1", true).unwrap();
+        assert_eq!(stored[0].status, JobStatus::Paused);
     }
 
     /// A fire rolls `nextRunAt` (claim) and bumps the run count (record): both are catalog

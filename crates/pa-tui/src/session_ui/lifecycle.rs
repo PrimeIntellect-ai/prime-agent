@@ -7,9 +7,9 @@ use super::{
     CompactionAbortNote, CompactionReason, CompactionState, Context, DaemonClient, DaemonCommand,
     DockFold, Duration, GoalView, HashSet, InteractiveOptions, LoaderTokenTracker, Map,
     ModelCatalogUpdate, Overlay, PromptOrder, PromptSubmitNote, ReattachOutcome, RebuildKind,
-    RecoveryKind, ReloadNote, Result, ResyncBash, RunEvent, RunState, SessionSelection, SessionUi,
-    ShareNote, TranscriptPageNote, UpdateNote, Value, EXIT_DETACH_TIMEOUT_MS,
-    EXIT_STATS_TIMEOUT_MS, UI_REQUEST_TIMEOUT_MS,
+    RecoveryKind, ReloadNote, Result, ResyncBash, RunEvent, RunState, SessionNameNote,
+    SessionSelection, SessionUi, ShareNote, TranscriptPageNote, UpdateNote, Value,
+    EXIT_DETACH_TIMEOUT_MS, EXIT_STATS_TIMEOUT_MS, UI_REQUEST_TIMEOUT_MS,
 };
 
 /// An attach's daemon replies, fetched before the session folds any of them.
@@ -171,6 +171,7 @@ impl SessionUi {
         options: &InteractiveOptions,
         notes: mpsc::UnboundedSender<String>,
         compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
+        session_name_notes: mpsc::UnboundedSender<SessionNameNote>,
         prompt_notes: mpsc::UnboundedSender<PromptSubmitNote>,
         share_notes: mpsc::UnboundedSender<ShareNote>,
         reload_notes: mpsc::UnboundedSender<ReloadNote>,
@@ -336,6 +337,8 @@ impl SessionUi {
             goal_view: GoalView::new(),
             notes,
             compaction_abort_notes,
+            session_name_notes,
+            session_name_epoch: 0,
             prompt_orders: orders_tx,
             input_submission_generation: 0,
             prompt_in_flight: 0,
@@ -1090,6 +1093,7 @@ mod backfill_tests {
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
             ActivityUpdates {
                 heartbeats: mpsc::unbounded_channel().0,
                 bash: mpsc::unbounded_channel().0,
@@ -1791,6 +1795,7 @@ mod backfill_tests {
         let mut session = SessionUi::open(
             client,
             &options,
+            mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,

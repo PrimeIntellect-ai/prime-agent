@@ -244,17 +244,9 @@ pub async fn mcp_login(
                     ManualOutcome::Code(CallbackCode { code, state })
                 }
                 Err(error) => {
-                    // A validation error on a real paste is a genuine failure the caller surfaces;
-                    // a cancelled surface is not.
-                    let genuine = error.to_string().contains("state mismatch")
-                        || error.to_string().contains("authorization code");
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     callback.cancel().await;
-                    if genuine {
-                        ManualOutcome::Failed(error)
-                    } else {
-                        ManualOutcome::Cancelled
-                    }
+                    ManualOutcome::Failed(error)
                 }
             }
         })

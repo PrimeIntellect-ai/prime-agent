@@ -122,53 +122,6 @@ fn new_key_in_a_scoped_view_creates_under_the_scope_root() {
     );
 }
 
-/// The `app.agents.program` key (default ctrl+o): the parent expands its list with the
-/// program's capped, padded rows; the code rows never take the selection.
-#[test]
-fn program_key_shows_and_hides_the_spawn_program() {
-    let mut mode = mode_with_parent_and_child();
-    // The child spawned from a 12-line cell: the program block caps at 10 lines and counts the
-    // remainder (the trailing newline strips).
-    mode.roster[1]["summary"]["spawnCode"] = serde_json::json!(
-        "line0\nline1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\n"
-    );
-    mode.rebuild_rows();
-    mode.handle_key("ctrl+o");
-    let after_summary: Vec<(RowKind, String)> = mode.rows[2..]
-        .iter()
-        .map(|row| (row.kind, row.title.clone()))
-        .collect();
-    let mut expected = vec![(RowKind::Code, String::new())];
-    for index in 0..10 {
-        expected.push((RowKind::Code, format!("line{index}")));
-    }
-    expected.push((RowKind::Code, "\u{2026} +2 more lines".to_string()));
-    expected.push((RowKind::Code, String::new()));
-    expected.push((RowKind::Subagent, "worker one".to_string()));
-    assert_eq!(
-        after_summary, expected,
-        "the program rows precede the child"
-    );
-    mode.handle_key("down");
-    assert_eq!(mode.rows[mode.selected].kind, RowKind::SubagentSummary);
-    mode.handle_key("down");
-    assert_eq!(
-        mode.rows[mode.selected].title, "worker one",
-        "the code rows are not selectable"
-    );
-    mode.handle_key("ctrl+o");
-    assert_eq!(mode.rows.len(), 3);
-    assert!(mode.rows[1].expanded);
-    assert!(mode.rows.iter().all(|row| row.kind != RowKind::Code));
-    let mut mode = mode_with_parent_and_child();
-    mode.selected = 0;
-    mode.handle_key("ctrl+o");
-    assert_eq!(
-        mode.status_text(),
-        Some("No program recorded for these subagents")
-    );
-}
-
 /// TS `enterRenameMode`/`confirmRename` (the `app.agents.rename` key,
 /// default ctrl+r): the composer owns the prompt and the key routing —
 /// the header and the save/cancel hint render, the prefill is the

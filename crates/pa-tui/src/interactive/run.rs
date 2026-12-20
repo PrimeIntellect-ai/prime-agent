@@ -226,6 +226,8 @@ async fn run_interactive_surface(
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<String>();
     let (compaction_abort_tx, mut compaction_abort_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CompactionAbortNote>();
+    let (session_name_tx, mut session_name_rx) =
+        mpsc::unbounded_channel::<crate::session_ui::SessionNameNote>();
     let (prompt_tx, mut prompt_rx) =
         mpsc::unbounded_channel::<crate::session_ui::PromptSubmitNote>();
     let (share_tx, mut share_rx) = mpsc::unbounded_channel::<crate::session_ui::ShareNote>();
@@ -361,6 +363,7 @@ async fn run_interactive_surface(
         let options = options.clone();
         let notes_tx = notes_tx.clone();
         let compaction_abort_tx = compaction_abort_tx.clone();
+        let session_name_tx = session_name_tx.clone();
         let prompt_tx = prompt_tx.clone();
         let share_tx = share_tx.clone();
         let reload_tx = reload_tx.clone();
@@ -391,6 +394,7 @@ async fn run_interactive_surface(
                     let options = options.clone();
                     let notes_tx = notes_tx.clone();
                     let compaction_abort_tx = compaction_abort_tx.clone();
+                    let session_name_tx = session_name_tx.clone();
                     let prompt_tx = prompt_tx.clone();
                     let share_tx = share_tx.clone();
                     let reload_tx = reload_tx.clone();
@@ -419,6 +423,7 @@ async fn run_interactive_surface(
                             &options,
                             notes_tx,
                             compaction_abort_tx,
+                            session_name_tx,
                             prompt_tx,
                             share_tx,
                             reload_tx,
@@ -1563,6 +1568,11 @@ async fn run_interactive_surface(
             maybe_compaction_abort = compaction_abort_rx.recv() => {
                 if let Some(outcome) = maybe_compaction_abort {
                     session.apply_compaction_abort_outcome(outcome, &mut view);
+                }
+            }
+            maybe_session_name = session_name_rx.recv() => {
+                if let Some(note) = maybe_session_name {
+                    session.apply_session_name_note(note, &mut view);
                 }
             }
             maybe_share = share_rx.recv() => {

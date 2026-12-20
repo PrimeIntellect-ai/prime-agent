@@ -175,10 +175,12 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
             .collect()
     };
 
-    let transformed =
-        transform_messages_with_normalizer(&context.messages, model, &|id, _model, _source| {
-            Some(normalize_tool_call_id(id))
-        });
+    let transformed = transform_messages_with_normalizer(
+        &context.messages,
+        model,
+        true,
+        &|id, _model, _source| Some(normalize_tool_call_id(id)),
+    );
 
     for msg in &transformed {
         match msg {

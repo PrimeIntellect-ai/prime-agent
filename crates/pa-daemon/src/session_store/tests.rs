@@ -702,6 +702,7 @@ fn scan_folds_the_saved_row_usage_summary() {
         Some(crate::session_usage::SessionUsageSummary {
             input_tokens: 170,
             output_tokens: 15,
+            cache_read_tokens: 20,
             cost: 0.625
         })
     );
@@ -732,6 +733,7 @@ fn scan_keeps_messages_with_partial_usage_objects() {
         Some(crate::session_usage::SessionUsageSummary {
             input_tokens: 5,
             output_tokens: 1,
+            cache_read_tokens: 0,
             cost: 0.0
         })
     );
@@ -1073,6 +1075,7 @@ fn listing_and_frozen_usage_agree_on_duplicate_attribution_ids() {
     let expected = Some(crate::session_usage::SessionUsageSummary {
         input_tokens: 100,
         output_tokens: 10,
+        cache_read_tokens: 0,
         cost: 8.0,
     });
     assert_eq!(read_session_info(&path).unwrap().usage, expected);

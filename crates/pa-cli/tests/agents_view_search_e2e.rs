@@ -230,6 +230,7 @@ async fn search_matches_names_ids_and_cwd_never_transcripts() {
         keybindings: pa_tui::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
     let plan = AgentsHeadlessPlan {
@@ -380,6 +381,7 @@ async fn ranked_hits_sort_by_relevance_then_recency() {
         keybindings: pa_tui::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
     let plan = AgentsHeadlessPlan {
@@ -463,6 +465,7 @@ async fn ctrl_g_searches_message_text() {
         keybindings: pa_tui::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
     let plan = AgentsHeadlessPlan {

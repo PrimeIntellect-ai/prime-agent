@@ -5,11 +5,11 @@
 //! template with params and bound inputs substituted), its inputs, its
 //! answer, and the entry's settle outputs — Markdown rendered with the
 //! same colored renderer the machine view's files view uses, never plain
-//! text. Enter toggles the node's TEMPLATE FILES document (today's files
-//! view, byte-for-byte the same colored rendering); `o` jumps into the
-//! selected instance's child session through the standard session open
-//! (the same chat UI every row opens); Esc steps back (files → document
-//! → diagram).
+//! text. `f` opens the node's TEMPLATE FILES document (today's files
+//! view, byte-for-byte the same colored rendering); Enter/→/o jump into
+//! the selected instance's child session through the standard session
+//! open (the same chat UI every row opens); ←/Esc step back (files →
+//! document → diagram).
 
 use serde_json::Value;
 use std::cell::Cell;
@@ -631,15 +631,13 @@ impl NodeView {
         false
     }
 
+    /// Whether the template-files document is open (the ladder's leaf).
+    pub fn files_open(&self) -> bool {
+        self.files_open
+    }
+
     /// One key press. Returns `true` when the view handled it.
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager, viewport_rows: usize) -> bool {
-        if kb.matches(key, "tui.select.confirm") {
-            // Enter toggles the template-files document (the machine
-            // view's own files surface, colored as today).
-            self.files_open = !self.files_open;
-            self.files_scroll = 0;
-            return true;
-        }
         let up = kb.matches(key, "tui.select.up");
         let down = kb.matches(key, "tui.select.down");
         let page_up = kb.matches(key, "tui.select.pageUp");
@@ -704,6 +702,13 @@ impl NodeView {
             } else {
                 self.scroll.saturating_add(visible).min(max_scroll)
             };
+            return true;
+        }
+        if key == "f" {
+            // `f` opens the template-files document (the machine view's
+            // own files surface, colored as today).
+            self.files_open = true;
+            self.files_scroll = 0;
             return true;
         }
         false
@@ -1013,16 +1018,12 @@ impl NodeView {
             key("tui.select.pageUp", "PgUp"),
             key("tui.select.pageDown", "PgDn")
         );
-        let esc = key("tui.select.cancel", "Esc");
+        let (open, back) = super::drill_keys(kb);
         if self.files_open {
-            return format!(
-                "{arrows}/{pages} scroll · {}/{esc} back to node document",
-                key("tui.select.confirm", "Enter")
-            );
+            return format!("{arrows}/{pages} scroll · {back} back to node document");
         }
         format!(
-            "{arrows} instance · {pages} scroll · {} files · o open session · {esc} back",
-            key("tui.select.confirm", "Enter")
+            "{arrows} instance · {pages} scroll · {open}/o open session · f files · {back} back"
         )
     }
 }
@@ -1134,7 +1135,7 @@ mod tests {
                 files: vec![("prompt.md".to_string(), "# file row\n".repeat(100))],
                 state_files: vec![("worker".to_string(), vec!["prompt.md".to_string()])],
             });
-            assert!(node.handle_key("enter", &kb, 12));
+            assert!(node.handle_key("f", &kb, 12));
             node.render(&theme, 80, &kb, 12);
             node.files_scroll = node.files_document(&theme, 80).len() - visible_rows(12, false);
             if refresh {
@@ -1289,7 +1290,7 @@ mod tests {
         });
         let kb = KeybindingsManager::new();
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        assert!(node.handle_key("enter", &kb, 20));
+        assert!(node.handle_key("f", &kb, 20));
         let files_rows = node.render(&theme, 160, &kb, 20);
         let hint = files_rows
             .last()

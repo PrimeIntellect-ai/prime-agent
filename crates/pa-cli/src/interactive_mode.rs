@@ -358,6 +358,7 @@ async fn run_agents_view_flow(
                 .as_ref()
                 .is_some_and(|settings| settings.show_hardware_cursor()),
             incident_notice_state: incident_notice_state.take(),
+            client_settings: base.client_settings.clone(),
             // The base a saved reply's resume derives from.
             create_config: base.create_config(),
         };

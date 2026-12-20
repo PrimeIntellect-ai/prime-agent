@@ -56,6 +56,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "allowedModels",
     "treeFilterMode",
     "chatDetail",
+    "agentsViewDetail",
     "thinkingBudgets",
     "editorPaddingX",
     "autocompleteMaxVisible",

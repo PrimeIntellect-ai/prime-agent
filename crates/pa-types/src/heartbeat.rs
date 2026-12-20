@@ -447,6 +447,14 @@ mod tests {
             ("every 2h".to_string(), "sweep logs".to_string(), None)
         );
         assert_eq!(
+            set("/heartbeat \u{212a} ping --deliver follow_up"),
+            (
+                DEFAULT_HEARTBEAT_SCHEDULE.to_string(),
+                "\u{212a} ping".to_string(),
+                Some(DeliveryMode::FollowUp)
+            )
+        );
+        assert_eq!(
             set("/heartbeat İstanbul check --follow-up"),
             (
                 DEFAULT_HEARTBEAT_SCHEDULE.to_string(),

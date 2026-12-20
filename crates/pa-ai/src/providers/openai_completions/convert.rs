@@ -6,6 +6,7 @@ use crate::models::{calculate_cost, CostOverrides};
 use crate::providers::openai_completions::{
     decode_reasoning_details, decode_tool_call_extra_content, ResolvedCompat,
 };
+use crate::providers::tool_result_metadata::ToolResultMetadata;
 use crate::providers::transform_messages::transform_messages_with_normalizer;
 use crate::types::{
     AssistantContent, Context, MessageExt, Model, ModelInput, StopReason, TextContent,
@@ -21,10 +22,12 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
     use crate::types::Message;
     let mut params: Vec<Value> = Vec::new();
 
-    let transformed =
-        transform_messages_with_normalizer(&context.messages, model, &|id, model, _| {
-            Some(normalize_tool_call_id(id, model))
-        });
+    let transformed = transform_messages_with_normalizer(
+        &context.messages,
+        model,
+        !compat.supports_tool_result_metadata,
+        &|id, model, _| Some(normalize_tool_call_id(id, model)),
+    );
 
     if let Some(system_prompt) = &context.system_prompt {
         let use_developer_role = model.reasoning && compat.supports_developer_role;
@@ -331,6 +334,11 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                     tool_result_msg.insert("tool_call_id".into(), json!(tool_msg.tool_call_id));
                     if compat.requires_tool_result_name && !tool_msg.tool_name.is_empty() {
                         tool_result_msg.insert("name".into(), json!(tool_msg.tool_name));
+                    }
+                    if compat.supports_tool_result_metadata {
+                        if let Some(metadata) = ToolResultMetadata::from_message(tool_msg) {
+                            tool_result_msg.insert("metadata".into(), metadata.to_json());
+                        }
                     }
                     params.push(Value::Object(tool_result_msg));
 
@@ -812,6 +820,53 @@ mod tests {
             assert_eq!(params.last(), Some(&expected));
             assert!(!Value::Array(params).to_string().contains("video_url"));
         }
+    }
+
+    /// Tool-result execution metadata rides the content as a tag by default, and a `metadata`
+    /// field beside clean content when the endpoint declares `supportsToolResultMetadata`.
+    #[test]
+    fn tool_result_execution_metadata_is_in_band_unless_declared_out_of_band() {
+        let mut model = model("intercept", 0.0, 0.0);
+        let mut context = video_context(&model, "toolResult");
+        let crate::types::Message::ToolResult(result) = &mut context.messages[1] else {
+            unreachable!();
+        };
+        result.content.truncate(1);
+        result.details = Some(json!({"status": "ok", "durationMs": 42, "kernelRestarted": true}));
+
+        let in_band = convert_messages(
+            &model,
+            &context,
+            &crate::providers::openai_completions::get_compat(&model),
+        );
+        assert_eq!(
+            in_band.last(),
+            Some(&json!({
+                "role": "tool", "tool_call_id": "call_1",
+                "content": "Watch clip\n<tool_metadata status=\"ok\" duration=\"42ms\" lines=\"1\" kernel_restarted=\"true\"/>",
+            }))
+        );
+
+        model.compat = Some(crate::types::ModelCompat::from_kind(
+            crate::types::CompatKind::OpenAiCompletions(Box::new(
+                crate::types::OpenAiCompletionsCompat {
+                    supports_tool_result_metadata: Some(true),
+                    ..Default::default()
+                },
+            )),
+        ));
+        let out_of_band = convert_messages(
+            &model,
+            &context,
+            &crate::providers::openai_completions::get_compat(&model),
+        );
+        assert_eq!(
+            out_of_band.last(),
+            Some(&json!({
+                "role": "tool", "tool_call_id": "call_1", "content": "Watch clip",
+                "metadata": {"status": "ok", "duration_ms": 42, "lines": 1, "kernel_restarted": true},
+            }))
+        );
     }
 
     /// Discussion #4454: `OpenRouter` documents `cached_tokens` (reads) and `cache_write_tokens`

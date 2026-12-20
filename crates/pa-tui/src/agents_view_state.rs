@@ -297,6 +297,12 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
             enrich(&mut merged, "firstMessage", saved);
             enrich(&mut merged, "usage", saved);
             enrich(&mut merged, "totalUsage", saved);
+            // A live summary that knows its window owns the context: no tokens there means a
+            // compaction left nothing measured, not a gap the catalog fills.
+            if merged.get("contextWindow").is_none_or(Value::is_null) {
+                enrich(&mut merged, "contextTokens", saved);
+                enrich(&mut merged, "contextWindow", saved);
+            }
             enrich(&mut merged, "sessionFile", saved);
             enrich(&mut merged, "parentSessionPath", saved);
             enrich(&mut merged, "created", saved);
@@ -357,8 +363,9 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
         }
         // The saved catalog row carries the session's spend (`usage` own,
         // `totalUsage` with subagents): without them an inactive row renders
-        // a $0.00 Cost cell and the empty filter drops a spent session.
-        for field in ["usage", "totalUsage"] {
+        // a $0.00 Cost cell and the empty filter drops a spent session. The
+        // context fields feed the detail mode's context bar.
+        for field in ["usage", "totalUsage", "contextTokens", "contextWindow"] {
             if let Some(value) = saved.get(field).filter(|value| !value.is_null()) {
                 summary[field] = value.clone();
             }
@@ -618,6 +625,213 @@ pub struct RowLayout {
     pub name_width: usize,
     pub model_width: usize,
     pub details: HashMap<String, String>,
+    /// The concise columns' end: name, model, cost, and age with their gaps.
+    pub content_width: usize,
+    /// The detail mode's metrics columns; `None` in the concise mode.
+    pub metrics: Option<MetricsLayout>,
+}
+
+/// The agents-view row mode (`agentsViewDetail`): concise rows; `details` adds each row's token
+/// and context metrics; `all` also shows the spawn programs in open subagent lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsDetailMode {
+    Concise,
+    Details,
+    All,
+}
+
+impl AgentsDetailMode {
+    /// The persisted name; anything unknown reads as concise.
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Self {
+        match name {
+            "details" => Self::Details,
+            "all" => Self::All,
+            _ => Self::Concise,
+        }
+    }
+
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Concise => "concise",
+            Self::Details => "details",
+            Self::All => "all",
+        }
+    }
+
+    /// The cycle order: concise, details, all, concise.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Concise => Self::Details,
+            Self::Details => Self::All,
+            Self::All => Self::Concise,
+        }
+    }
+}
+
+/// One detail-mode column after Age, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsColumn {
+    In,
+    Out,
+    Cached,
+    Total,
+    Context,
+}
+
+impl MetricsColumn {
+    const ALL: [Self; 5] = [
+        Self::In,
+        Self::Out,
+        Self::Cached,
+        Self::Total,
+        Self::Context,
+    ];
+    /// The order narrowing panes drop the columns in.
+    const DROP_ORDER: [Self; 5] = [
+        Self::Cached,
+        Self::Out,
+        Self::In,
+        Self::Total,
+        Self::Context,
+    ];
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::In => "In",
+            Self::Out => "Out",
+            Self::Cached => "Cached",
+            Self::Total => "Total",
+            Self::Context => "Context",
+        }
+    }
+}
+
+/// The detail mode's visible columns after Age with their widths (cells right-aligned).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsLayout {
+    pub columns: Vec<(MetricsColumn, usize)>,
+}
+
+/// The narrowest the name and model columns get to keep the Context column on screen.
+const NAME_COLUMN_MIN_CELLS: usize = 28;
+const MODEL_COLUMN_MIN_CELLS: usize = 16;
+
+/// The context ratio as a whole percent of the window.
+pub(crate) fn context_percent(tokens: u64, window: u64) -> u64 {
+    (tokens.saturating_mul(100) + window / 2) / window
+}
+
+/// One row's cell text for a detail column: `–` without billable work, `—` for a cache split or
+/// a context the daemon did not report, `128k/200k (64%)` for a known context window. Summary
+/// rows bill their descendants' tokens and carry no context.
+pub(crate) fn metrics_cell(
+    row: &crate::agents_view_forest::AgentsViewRow,
+    column: MetricsColumn,
+) -> String {
+    let count = crate::chrome::format_token_count;
+    if column == MetricsColumn::Context {
+        if !has_metrics_line(row) {
+            return String::new();
+        }
+        let window = row.context_window.filter(|window| *window > 0);
+        return match (row.context_tokens, window) {
+            (Some(tokens), Some(window)) => format!(
+                "{}/{} ({}%)",
+                count(tokens),
+                count(window),
+                context_percent(tokens, window)
+            ),
+            (Some(tokens), None) => count(tokens),
+            (None, _) => "\u{2014}".to_string(),
+        };
+    }
+    let Some(tokens) = row.tokens else {
+        return if has_metrics_line(row) {
+            "\u{2013}".to_string()
+        } else {
+            String::new()
+        };
+    };
+    match column {
+        MetricsColumn::In => count(tokens.input),
+        MetricsColumn::Out => count(tokens.output),
+        MetricsColumn::Cached => tokens.cached.map_or_else(|| "\u{2014}".to_string(), count),
+        MetricsColumn::Total | MetricsColumn::Context => count(tokens.total),
+    }
+}
+
+/// The rows that carry their own metrics: agent and nested subagent rows.
+pub(crate) fn has_metrics_line(row: &crate::agents_view_forest::AgentsViewRow) -> bool {
+    matches!(
+        row.kind,
+        crate::agents_view_forest::RowKind::Agent | crate::agents_view_forest::RowKind::Subagent
+    )
+}
+
+impl RowLayout {
+    /// Add the detail mode's columns after Age. A narrowing pane drops them one at a time
+    /// (Cached, Out, In, Total); before Context goes too, the name and then the model column
+    /// narrow to keep it.
+    pub fn add_metrics(&mut self, rows: &[crate::agents_view_forest::AgentsViewRow], width: usize) {
+        use crate::agents_view_forest::RowKind;
+        let metric_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| has_metrics_line(row) || row.kind == RowKind::SubagentSummary)
+            .collect();
+        let mut columns: Vec<(MetricsColumn, usize)> = MetricsColumn::ALL
+            .iter()
+            .map(|column| {
+                let cells = metric_rows
+                    .iter()
+                    .map(|row| str_width(&metrics_cell(row, *column)));
+                (*column, cells.fold(str_width(column.heading()), usize::max))
+            })
+            .collect();
+        let needed = |columns: &[(MetricsColumn, usize)]| -> usize {
+            columns.iter().map(|(_, cell_width)| cell_width + 2).sum()
+        };
+        let mut drops = MetricsColumn::DROP_ORDER.iter();
+        while self.content_width + needed(&columns) > width && columns.len() > 1 {
+            let Some(drop) = drops.next() else { break };
+            columns.retain(|(column, _)| column != drop);
+        }
+        let overflow = (self.content_width + needed(&columns)).saturating_sub(width);
+        let name_slack = self.name_width.saturating_sub(NAME_COLUMN_MIN_CELLS);
+        let model_slack = self.model_width.saturating_sub(MODEL_COLUMN_MIN_CELLS);
+        if overflow > name_slack + model_slack {
+            return;
+        }
+        if overflow > 0 {
+            let details_legend = self
+                .legend
+                .get(self.name_width + 2 + self.model_width + 2..self.content_width)
+                .unwrap_or_default()
+                .to_string();
+            let from_name = overflow.min(name_slack);
+            self.name_width -= from_name;
+            self.model_width -= overflow - from_name;
+            self.content_width -= overflow;
+            self.legend = format!(
+                "{}  {}  {details_legend}",
+                table_cell("Session", self.name_width),
+                table_cell("Model", self.model_width)
+            );
+        }
+        let mut legend = self
+            .legend
+            .get(..self.content_width)
+            .unwrap_or(&self.legend)
+            .to_string();
+        for (column, cell_width) in &columns {
+            legend.push_str("  ");
+            legend.push_str(&pad_start(column.heading(), *cell_width));
+        }
+        self.legend = table_cell(&legend, width);
+        self.metrics = Some(MetricsLayout { columns });
+    }
 }
 
 fn table_cell(value: &str, width: usize) -> String {
@@ -649,7 +863,7 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn pad_start(value: &str, width: usize) -> String {
+pub(crate) fn pad_start(value: &str, width: usize) -> String {
     format!(
         "{}{value}",
         " ".repeat(width.saturating_sub(str_width(value)))
@@ -719,6 +933,8 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         name_width,
         model_width,
         details,
+        content_width: name_width + 2 + model_width + 2 + details_width,
+        metrics: None,
     }
 }
 
@@ -754,6 +970,26 @@ mod tests {
         let summary = summary_for_record(&records[0]);
         assert_eq!(summary["firstMessage"], "fix the bug");
         assert_eq!(summary["sessionName"], "Bug fix");
+    }
+
+    /// The saved context fills a live row that never published one, never a live row whose
+    /// compaction left its context unmeasured.
+    #[test]
+    fn saved_context_fills_only_live_rows_without_their_own() {
+        let saved = vec![json!({
+            "id": "s1", "path": "/x/s1.jsonl", "contextTokens": 150_000, "contextWindow": 200_000,
+        })];
+        let live = |summary: Value| {
+            let records =
+                reconcile_unified_sessions(&[roster_entry("s1", "idle", &summary)], &saved, None);
+            summary_for_record(&records[0])
+        };
+        let base = json!({ "sessionId": "s1", "lifecycle": "live", "sessionFile": "/x/s1.jsonl" });
+        let seeded = live(base.clone());
+        assert_eq!(seeded["contextTokens"], 150_000);
+        let mut compacted = base;
+        compacted["contextWindow"] = json!(200_000);
+        assert!(live(compacted).get("contextTokens").is_none());
     }
 
     #[test]
@@ -893,7 +1129,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
@@ -1085,7 +1321,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
@@ -1117,7 +1353,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
@@ -1187,7 +1423,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,

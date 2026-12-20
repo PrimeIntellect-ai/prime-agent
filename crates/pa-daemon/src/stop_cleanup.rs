@@ -275,8 +275,11 @@ impl Supervisor {
             }
         };
         let live = self.live_session_files().await;
+        let root = PathBuf::from(&root_session_file);
         let (cancelled, archive_error) =
-            finalize_archived_stop(&ledger, Path::new(&root_session_file), &live);
+            tokio::task::spawn_blocking(move || finalize_archived_stop(&ledger, &root, &live))
+                .await
+                .unwrap_or_else(|error| (0, Some(error.into())));
         if cancelled > 0 {
             self.log_line(&format!(
                 "stop finalize: cancelled {cancelled} scheduled job(s) of {root_session_file}"
@@ -304,7 +307,13 @@ impl Supervisor {
             // must be in the usage ledger first.
             let moved = self.reconcile_usage(Path::new(&root_session_file)).await;
             self.push_spend(&moved);
-            crate::saved_session_commands::remove_session_artifacts(Path::new(&root_session_file));
+            let root = PathBuf::from(&root_session_file);
+            drop(
+                tokio::task::spawn_blocking(move || {
+                    crate::saved_session_commands::remove_session_artifacts(&root);
+                })
+                .await,
+            );
         }
         settled
     }
@@ -315,14 +324,19 @@ impl Supervisor {
     async fn tombstoned_child_at(self: &Arc<Self>, session_file: &str) -> Option<String> {
         let ledger = self.rlm_spawn_ledger_for(None).await.ok()?;
         let path = crate::lease::canonical_session_path(Path::new(session_file));
-        let edges = ledger.edges(true).ok()?;
-        edges
-            .iter()
-            .find(|edge| {
-                edge.deleted.is_some()
-                    && crate::lease::canonical_session_path(Path::new(&edge.child)) == path
-            })
-            .map(|edge| edge.child_id.clone())
+        tokio::task::spawn_blocking(move || {
+            let edges = ledger.edges(true).ok()?;
+            edges
+                .iter()
+                .find(|edge| {
+                    edge.deleted.is_some()
+                        && crate::lease::canonical_session_path(Path::new(&edge.child)) == path
+                })
+                .map(|edge| edge.child_id.clone())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The ephemeral stop's schedule cancel: a client-owned worker's schedules die with
@@ -348,8 +362,12 @@ impl Supervisor {
                 .to_string_lossy()
                 .to_string(),
         );
-        let cancelled =
-            cancel_scheduled_jobs_for_tree(&ledger, Path::new(&root_session_file), &live);
+        let root = PathBuf::from(&root_session_file);
+        let cancelled = tokio::task::spawn_blocking(move || {
+            cancel_scheduled_jobs_for_tree(&ledger, &root, &live)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
         let cancelled = match cancelled {
             Ok(count) => count,
             Err(error) => {

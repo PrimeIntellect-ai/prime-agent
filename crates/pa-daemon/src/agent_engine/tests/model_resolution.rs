@@ -327,6 +327,25 @@ fn restore_test_engine(
     .expect("engine")
 }
 
+/// One resolve serves the summary's model details exactly as the separate reads do.
+#[test]
+fn model_details_match_the_separate_model_reads() {
+    let dir = crate::test_support::restricted_temp_dir();
+    write_thinking_pair_models_json(&dir.path().join("agent"), "http://127.0.0.1:9");
+    let engine = restore_test_engine(dir.path(), Some("battery"), Some("mock-reason"));
+    let details = engine.model_details(true);
+    assert_eq!(details.1, Some(128_000));
+    assert_eq!(
+        details,
+        (
+            engine.model_metadata(),
+            engine.model_context_window(),
+            engine.supported_thinking_levels(),
+        )
+    );
+    assert_eq!(engine.model_details(false).2, None);
+}
+
 #[test]
 fn the_startup_chain_refuses_models_outside_the_allowlist() {
     let dir = crate::test_support::restricted_temp_dir();

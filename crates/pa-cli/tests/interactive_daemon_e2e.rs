@@ -3061,7 +3061,11 @@ async fn tui_renames_session_through_slash_command() {
         steps: vec![
             // Set through the alias: /rename resolves to /name.
             pa_tui::interactive::HeadlessStep::Submit("/rename my session".to_string()),
-            pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
+            // The rename replies off the UI loop: wait for its row, not the turn.
+            pa_tui::interactive::HeadlessStep::WaitRender {
+                needle: "Session name set: my session".to_string(),
+                timeout_ms: 30_000,
+            },
             pa_tui::interactive::HeadlessStep::Submit("/name".to_string()),
             pa_tui::interactive::HeadlessStep::WaitIdle { timeout_ms: 30_000 },
         ],

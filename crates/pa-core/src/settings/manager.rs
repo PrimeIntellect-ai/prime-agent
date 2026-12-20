@@ -121,10 +121,11 @@ impl SettingsManager {
         &self.project
     }
 
-    /// Project package entries remain available for an explicit removal, but
-    /// never participate in session resource resolution or update checks.
+    /// Project package entries as stored on disk, for explicit installs and
+    /// removals; they never participate in session resource resolution or
+    /// update checks.
     #[must_use]
-    pub(crate) fn project_packages_for_removal(&self) -> Vec<serde_json::Value> {
+    pub(crate) fn stored_project_packages(&self) -> Vec<serde_json::Value> {
         self.project_raw
             .as_ref()
             .and_then(|value| value.get("packages"))
@@ -266,6 +267,18 @@ impl SettingsManager {
             Some("details") => "details",
             Some("all") => "all",
             _ => "overview",
+        }
+        .to_string()
+    }
+
+    /// `agentsViewDetail`: the agents-view row mode; an unset or invalid
+    /// value falls back to `concise`.
+    #[must_use]
+    pub fn get_agents_view_detail(&self) -> String {
+        match self.settings().agents_view_detail.as_deref() {
+            Some("details") => "details",
+            Some("all") => "all",
+            _ => "concise",
         }
         .to_string()
     }
@@ -1394,6 +1407,18 @@ mod tests {
             "overview",
             "an invalid value falls back to the startup default"
         );
+    }
+
+    #[test]
+    fn agents_view_detail_persists_apart_from_chat_detail() {
+        let mut manager = SettingsManager::in_memory(&Settings::default());
+        assert_eq!(manager.get_agents_view_detail(), "concise");
+        manager.set_agents_view_detail("all").unwrap();
+        manager.reload().unwrap();
+        assert_eq!(manager.get_agents_view_detail(), "all");
+        assert_eq!(manager.get_chat_detail(), "overview");
+        manager.set_agents_view_detail("verbose").unwrap();
+        assert_eq!(manager.get_agents_view_detail(), "concise");
     }
 
     #[test]

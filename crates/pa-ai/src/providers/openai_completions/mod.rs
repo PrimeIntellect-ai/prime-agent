@@ -111,6 +111,9 @@ pub struct ResolvedCompat {
     pub cache_control_format: Option<crate::types::CacheControlFormat>,
     pub send_session_affinity_headers: bool,
     pub supports_long_cache_retention: bool,
+    /// Send each tool result's execution metadata as a `metadata` field on its `tool` message
+    /// instead of a `<tool_metadata/>` tag in its content.
+    pub supports_tool_result_metadata: bool,
     pub zai_tool_stream: bool,
     pub open_router_routing: Option<crate::types::OpenRouterRouting>,
     pub vercel_gateway_routing: Option<pa_types::ai::VercelGatewayRouting>,
@@ -192,6 +195,7 @@ pub fn detect_compat(model: &Model) -> ResolvedCompat {
         cache_control_format,
         send_session_affinity_headers: false,
         supports_long_cache_retention: !(is_cloudflare_workers_ai || is_cloudflare_ai_gateway),
+        supports_tool_result_metadata: false,
     }
 }
 
@@ -251,6 +255,9 @@ pub fn get_compat(model: &Model) -> ResolvedCompat {
         supports_long_cache_retention: compat
             .supports_long_cache_retention
             .unwrap_or(detected.supports_long_cache_retention),
+        supports_tool_result_metadata: compat
+            .supports_tool_result_metadata
+            .unwrap_or(detected.supports_tool_result_metadata),
     }
 }
 
