@@ -354,6 +354,12 @@ impl ClientSettings for CliClientSettings {
         get_chat_detail,
         set_chat_detail
     );
+    str_setting!(
+        agents_view_detail,
+        set_agents_view_detail,
+        get_agents_view_detail,
+        set_agents_view_detail
+    );
     setting!(
         factory_enabled,
         set_factory_enabled,

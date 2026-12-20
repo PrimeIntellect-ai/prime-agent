@@ -20,7 +20,8 @@ use crate::agents_view_forest::{
 use crate::agents_view_state::truncate_text;
 use crate::agents_view_state::{
     build_layout, filter_by_session_ids, filter_empty_sessions, filter_unified_sessions,
-    parse_search_query, reconcile_unified_sessions, section_title, RowLayout, Section,
+    parse_search_query, reconcile_unified_sessions, section_title, AgentsDetailMode,
+    MetricsPlacement, RowLayout, Section,
 };
 
 /// The scope a scoped view opened on (TS `AgentsViewScopeKey` plus the display name): lists this
@@ -65,7 +66,6 @@ mod status;
 use status::Status;
 pub(crate) use status::StatusTone;
 
-#[derive(Debug)]
 pub struct AgentsViewOptions {
     pub socket_path: PathBuf,
     pub cwd: PathBuf,
@@ -106,6 +106,9 @@ pub struct AgentsViewOptions {
     /// config from (the session's cwd removed, or the view's cwd when the saved
     /// directory no longer exists).
     pub create_config: serde_json::Value,
+    /// The settings store the row mode (`agentsViewDetail`) opens at and persists to; `None`
+    /// opens concise and saves nothing.
+    pub client_settings: Option<std::sync::Arc<dyn crate::client_settings::ClientSettings>>,
 }
 
 /// The open action the run ended with (TS `AgentsViewRunResult`'s
@@ -380,6 +383,11 @@ enum SelectionEdge {
 struct AgentsViewMode {
     options: AgentsViewOptions,
     theme: Theme,
+    /// The row mode: concise rows, or rows with their token and context metrics.
+    detail_mode: AgentsDetailMode,
+    /// The last list render placed the metrics on a second line under each session row: the
+    /// page keys then move by half as many rows.
+    metrics_sub_line: bool,
     /// The daemon advertises the factory lane: `app.agents.factory` opens
     /// the factory page through the selected session.
     factory_supported: bool,
@@ -573,9 +581,17 @@ impl AgentsViewMode {
             .is_some_and(|anchor| !anchor.is_empty() && Some(anchor) != scope_root);
         // The first run starts fresh; later runs continue the carried state.
         let incident_notice_state = options.incident_notice_state.take().unwrap_or_default();
+        let detail_mode = options
+            .client_settings
+            .as_ref()
+            .map_or(AgentsDetailMode::Concise, |settings| {
+                AgentsDetailMode::from_wire_name(&settings.agents_view_detail())
+            });
         AgentsViewMode {
             options,
             theme,
+            detail_mode,
+            metrics_sub_line: false,
             keybindings,
             last_height: 0,
             roster: Vec::new(),

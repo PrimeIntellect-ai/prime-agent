@@ -292,6 +292,7 @@ fn a_scoped_reopen_expands_a_nested_anchor_outside_the_carried_branch() {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = vec![
@@ -331,6 +332,7 @@ fn returning_mode(
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     })
 }

@@ -1,0 +1,1 @@
+- The agents view has a detail mode: press `Tab` to show each session's input, output, cached, and total tokens and its context usage as a thin bar. The mode is saved as `agentsViewDetail`, separately from the chat's detail level.

@@ -52,6 +52,48 @@ pub struct AgentsViewRow {
     /// The row's children carry a spawn program: true only on the summary row whose children
     /// carry code, computed where the children are known.
     pub has_spawn_code: bool,
+    /// The token split of the spend the Cost cell bills; `None` without billable work.
+    pub tokens: Option<RowTokens>,
+    /// The session's own context size and its model's window (never rolled up).
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+}
+
+/// One row's token split for the detail mode: `cached` is the cache-read part of the published
+/// input, `input` the rest (fresh input and cache writes), so `input + cached + output == total`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RowTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+    pub total: u64,
+}
+
+impl RowTokens {
+    /// The split of one published usage summary (`usage` or `totalUsage`).
+    fn of(usage: &Value) -> Self {
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let (input, output, cached) = (
+            count("inputTokens"),
+            count("outputTokens"),
+            count("cacheReadTokens"),
+        );
+        Self {
+            input: input.saturating_sub(cached),
+            output,
+            cached,
+            total: input.saturating_add(output),
+        }
+    }
+
+    fn saturating_sub(self, other: Self) -> Self {
+        Self {
+            input: self.input.saturating_sub(other.input),
+            output: self.output.saturating_sub(other.output),
+            cached: self.cached.saturating_sub(other.cached),
+            total: self.total.saturating_sub(other.total),
+        }
+    }
 }
 
 /// The list row shapes (TS `AgentsViewRowKind`, plus the activity lines and persistent shells).

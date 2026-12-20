@@ -67,9 +67,11 @@ fn parse_deleted_usage(
     if cost.is_nan() || cost.is_sign_negative() {
         bail!("malformed RLM ledger line {line_no}: invalid delete usage");
     }
+    // Delete snapshots never carried the cache-read split.
     Ok(crate::session_usage::SessionUsageSummary {
         input_tokens,
         output_tokens,
+        cache_read_tokens: 0,
         cost,
     })
 }

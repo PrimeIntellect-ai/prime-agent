@@ -297,6 +297,8 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
             enrich(&mut merged, "firstMessage", saved);
             enrich(&mut merged, "usage", saved);
             enrich(&mut merged, "totalUsage", saved);
+            enrich(&mut merged, "contextTokens", saved);
+            enrich(&mut merged, "contextWindow", saved);
             enrich(&mut merged, "sessionFile", saved);
             enrich(&mut merged, "parentSessionPath", saved);
             enrich(&mut merged, "created", saved);
@@ -357,8 +359,9 @@ pub fn summary_for_record(record: &UnifiedRecord) -> Value {
         }
         // The saved catalog row carries the session's spend (`usage` own,
         // `totalUsage` with subagents): without them an inactive row renders
-        // a $0.00 Cost cell and the empty filter drops a spent session.
-        for field in ["usage", "totalUsage"] {
+        // a $0.00 Cost cell and the empty filter drops a spent session. The
+        // context fields feed the detail mode's context bar.
+        for field in ["usage", "totalUsage", "contextTokens", "contextWindow"] {
             if let Some(value) = saved.get(field).filter(|value| !value.is_null()) {
                 summary[field] = value.clone();
             }
@@ -618,6 +621,177 @@ pub struct RowLayout {
     pub name_width: usize,
     pub model_width: usize,
     pub details: HashMap<String, String>,
+    /// The concise columns' end: name, model, cost, and age with their gaps.
+    pub content_width: usize,
+    /// The detail mode's metrics columns; `None` in the concise mode.
+    pub metrics: Option<MetricsLayout>,
+}
+
+/// The agents-view row mode (`agentsViewDetail`): concise rows, or rows with their token and
+/// context metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsDetailMode {
+    Concise,
+    Detail,
+}
+
+impl AgentsDetailMode {
+    /// The persisted name; anything but `detail` reads as concise.
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Self {
+        if name == "detail" {
+            Self::Detail
+        } else {
+            Self::Concise
+        }
+    }
+
+    #[must_use]
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Concise => "concise",
+            Self::Detail => "detail",
+        }
+    }
+
+    #[must_use]
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Concise => Self::Detail,
+            Self::Detail => Self::Concise,
+        }
+    }
+}
+
+/// Where the detail mode renders a row's metrics: extra columns after Age when the pane is wide
+/// enough, else a dim second line under each agent row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricsPlacement {
+    Inline,
+    SubLine,
+}
+
+/// The detail mode's columns: the In/Out/Cached/Total cell widths (numbers right-aligned) and
+/// the context cell's bar width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsLayout {
+    pub placement: MetricsPlacement,
+    pub token_widths: [usize; 4],
+    pub bar_width: usize,
+}
+
+/// The inline metrics headings, in cell order.
+const TOKEN_HEADINGS: [&str; 4] = ["In", "Out", "Cached", "Total"];
+/// The sub-line's labels, in cell order.
+pub(crate) const TOKEN_LABELS: [&str; 4] = ["in", "out", "cached", "total"];
+/// The context bar's cells, and its narrow form when the sub-line runs out of room.
+const CONTEXT_BAR_CELLS: usize = 10;
+const CONTEXT_BAR_NARROW_CELLS: usize = 6;
+/// The percent after the bar: a space and up to `100%`.
+const CONTEXT_PERCENT_CELLS: usize = 5;
+
+impl MetricsLayout {
+    /// The context cell's width: the bar and its percent.
+    #[must_use]
+    pub fn context_width(&self) -> usize {
+        self.bar_width + CONTEXT_PERCENT_CELLS
+    }
+}
+
+/// One row's In/Out/Cached/Total cell texts; `–` without billable work.
+pub(crate) fn token_cells(row: &crate::agents_view_forest::AgentsViewRow) -> [String; 4] {
+    match row.tokens {
+        Some(tokens) => [tokens.input, tokens.output, tokens.cached, tokens.total]
+            .map(crate::chrome::format_token_count),
+        None => std::array::from_fn(|_| "\u{2013}".to_string()),
+    }
+}
+
+/// The rows whose metrics render: agent rows (a sub-line or full inline cells) and subagent
+/// summary rows (their descendants' tokens inline).
+pub(crate) fn has_metrics_line(row: &crate::agents_view_forest::AgentsViewRow) -> bool {
+    matches!(
+        row.kind,
+        crate::agents_view_forest::RowKind::Agent | crate::agents_view_forest::RowKind::Subagent
+    )
+}
+
+/// The sub-line's token text width at `widths`: `in N · out N · cached N · total N`.
+pub(crate) fn sub_line_tokens_width(widths: &[usize; 4]) -> usize {
+    TOKEN_LABELS
+        .iter()
+        .zip(widths)
+        .map(|(label, width)| str_width(label) + 1 + width)
+        .sum::<usize>()
+        + 3 * str_width(" \u{b7} ")
+}
+
+/// The sub-line's left indent: the row's title column.
+pub(crate) fn sub_line_indent(depth: usize) -> usize {
+    4 * depth + 2
+}
+
+impl RowLayout {
+    /// Add the detail mode's metrics: inline columns after Age when the full name column and
+    /// every metric fit in `width`, else a second line under each agent row.
+    pub fn add_metrics(&mut self, rows: &[crate::agents_view_forest::AgentsViewRow], width: usize) {
+        use crate::agents_view_forest::RowKind;
+        let metric_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| has_metrics_line(row) || row.kind == RowKind::SubagentSummary)
+            .collect();
+        let mut value_widths = [1usize; 4];
+        for row in &metric_rows {
+            for (width, cell) in value_widths.iter_mut().zip(token_cells(row)) {
+                *width = (*width).max(str_width(&cell));
+            }
+        }
+        let mut inline_widths = value_widths;
+        for (width, heading) in inline_widths.iter_mut().zip(TOKEN_HEADINGS) {
+            *width = (*width).max(str_width(heading));
+        }
+        let inline = MetricsLayout {
+            placement: MetricsPlacement::Inline,
+            token_widths: inline_widths,
+            bar_width: CONTEXT_BAR_CELLS,
+        };
+        let inline_width =
+            inline_widths.iter().map(|width| width + 2).sum::<usize>() + inline.context_width();
+        if self.name_width == SESSION_NAME_COLUMN_MAX_CELLS
+            && self.content_width + 2 + inline_width <= width
+        {
+            let mut legend = self.legend.trim_end().to_string();
+            for (heading, cell_width) in TOKEN_HEADINGS.iter().zip(inline_widths) {
+                legend.push_str("  ");
+                legend.push_str(&pad_start(heading, cell_width));
+            }
+            legend.push_str("  ");
+            legend.push_str(&pad_start("Context", inline.context_width()));
+            self.legend = table_cell(&legend, width);
+            self.metrics = Some(inline);
+            return;
+        }
+        // The widest sub-line (the deepest row's indent plus the token text) decides whether
+        // the full bar still fits before the concise columns' end.
+        let tokens_width = sub_line_tokens_width(&value_widths);
+        let widest = metric_rows
+            .iter()
+            .filter(|row| has_metrics_line(row))
+            .map(|row| sub_line_indent(row.depth) + tokens_width)
+            .max()
+            .unwrap_or(0);
+        let end = self.content_width.min(width);
+        let bar_width = if widest + 2 + CONTEXT_BAR_CELLS + CONTEXT_PERCENT_CELLS <= end {
+            CONTEXT_BAR_CELLS
+        } else {
+            CONTEXT_BAR_NARROW_CELLS
+        };
+        self.metrics = Some(MetricsLayout {
+            placement: MetricsPlacement::SubLine,
+            token_widths: value_widths,
+            bar_width,
+        });
+    }
 }
 
 fn table_cell(value: &str, width: usize) -> String {
@@ -649,7 +823,7 @@ pub(crate) fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn pad_start(value: &str, width: usize) -> String {
+pub(crate) fn pad_start(value: &str, width: usize) -> String {
     format!(
         "{}{value}",
         " ".repeat(width.saturating_sub(str_width(value)))
@@ -719,6 +893,8 @@ pub fn build_layout(rows: &[crate::agents_view_forest::AgentsViewRow], width: us
         name_width,
         model_width,
         details,
+        content_width: name_width + 2 + model_width + 2 + details_width,
+        metrics: None,
     }
 }
 

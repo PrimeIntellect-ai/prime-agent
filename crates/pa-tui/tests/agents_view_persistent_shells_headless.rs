@@ -214,7 +214,7 @@ async fn ctrl_x_on_a_shell_row_stops_it_and_its_finished_row_leaves_the_list() {
         AgentsStep::WaitSettle { timeout_ms: 2500 },
         wait_render("$ orphan-watch"),
         AgentsStep::Key("home".to_string()),
-        wait_render("open   Ctrl+X stop"),
+        wait_render("open   Tab details   Ctrl+X stop"),
         AgentsStep::Key("ctrl+x".to_string()),
         wait_render("Press Ctrl+X again to stop"),
         AgentsStep::Key("ctrl+x".to_string()),

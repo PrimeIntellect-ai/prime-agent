@@ -14,16 +14,18 @@ pub(crate) use pa_core::session::billed_row::{billed_line, BilledRow, ScanUsage}
 use pa_core::session_engine::compaction_exec::{add_assistant_usage, subtract_assistant_usage};
 
 /// The token/cost summary the rows publish: `inputTokens` folds cache reads
-/// and writes into the input total; `cost` is the provider-billed total.
+/// and writes into the input total, `cacheReadTokens` is the cache-read part
+/// of it; `cost` is the provider-billed total.
 ///
 /// `Eq` is manual: `cost` is the f64 under `JsNumber`, and JSON numbers are
 /// always finite (a NaN never round-trips `serde_json`), so equality is
 /// total.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUsageSummary {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cache_read_tokens: u64,
     pub cost: f64,
 }
 
@@ -42,6 +44,7 @@ pub fn session_usage_summary_from(usage: &Usage) -> Option<SessionUsageSummary> 
     Some(SessionUsageSummary {
         input_tokens,
         output_tokens: usage.output,
+        cache_read_tokens: usage.cache_read,
         cost: usage.cost.total.as_f64(),
     })
 }
@@ -617,6 +620,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: 150,
                 output_tokens: 15,
+                cache_read_tokens: 0,
                 cost: 1.5
             })
         );
@@ -642,6 +646,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: 40,
                 output_tokens: 4,
+                cache_read_tokens: 0,
                 cost: 0.4
             })
         );
@@ -652,6 +657,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: 40,
                 output_tokens: 4,
+                cache_read_tokens: 0,
                 cost: 0.7 - 0.3
             })
         );
@@ -693,13 +699,15 @@ mod tests {
             // Another custom row's data bills nothing, whatever it holds.
             model_usage_row("goal_state", 33, 9.0),
         ]);
-        // 100 + 200 + 5 + 50 + 30 input tokens; 10 + 20 + 5 + 3 output. The
-        // cost sums in the fold's order: the billed rows accumulate first.
+        // 100 + 200 + 5 + 50 + 30 input tokens (the 5 cache reads stay in the
+        // input total and also report on their own); 10 + 20 + 5 + 3 output.
+        // The cost sums in the fold's order: the billed rows accumulate first.
         assert_eq!(
             summary,
             Some(SessionUsageSummary {
                 input_tokens: 385,
                 output_tokens: 38,
+                cache_read_tokens: 5,
                 cost: 1.0 + (0.3 + 0.1 + 0.05)
             })
         );
@@ -779,6 +787,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: 5,
                 output_tokens: 1,
+                cache_read_tokens: 0,
                 cost: 0.0
             })
         );
@@ -803,6 +812,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: u64::MAX,
                 output_tokens: 2,
+                cache_read_tokens: 0,
                 cost: 0.0
             })
         );
@@ -851,6 +861,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: 100,
                 output_tokens: 10,
+                cache_read_tokens: 0,
                 cost: 1.0
             })
         );
@@ -873,6 +884,7 @@ mod tests {
             Some(SessionUsageSummary {
                 input_tokens: 1_505_509,
                 output_tokens: 14_472,
+                cache_read_tokens: 0,
                 cost: 0.0
             })
         );

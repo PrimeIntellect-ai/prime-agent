@@ -486,7 +486,23 @@ impl AgentsViewMode {
     /// The selection page step: the page keys move by the terminal rows minus the fixed frame
     /// chrome (splash, search prompt, hints), floored at 4 rows.
     pub(super) fn page_step(&self) -> usize {
-        self.last_height.saturating_sub(9).max(4).max(1)
+        let step = self.last_height.saturating_sub(9).max(4).max(1);
+        // Rows with a metrics line take two lines each.
+        if self.metrics_sub_line {
+            (step / 2).max(2)
+        } else {
+            step
+        }
+    }
+
+    /// Flip the row mode and save it as the global `agentsViewDetail` setting, so the next view
+    /// opens in it. A failed save lands only in the settings store's diagnostics.
+    fn toggle_detail_mode(&mut self) {
+        self.detail_mode = self.detail_mode.toggled();
+        self.actions.push("detail_toggled");
+        if let Some(settings) = &self.options.client_settings {
+            let _ = settings.set_agents_view_detail(self.detail_mode.wire_name());
+        }
     }
 
     /// Handle one key id. Every action dispatches through the effective keybindings in TS
@@ -554,6 +570,12 @@ impl AgentsViewMode {
         // message text; the typed query stays.
         if self.keybindings.matches(key, "app.agents.searchContent") {
             self.toggle_content_search();
+            return;
+        }
+        // `app.agents.detail` (default tab): switch the rows between concise and detail and
+        // save the mode; the query and the selection stay.
+        if self.keybindings.matches(key, "app.agents.detail") {
+            self.toggle_detail_mode();
             return;
         }
         // `app.agents.rename` (default ctrl+r, empty editor only, before the delete arm):

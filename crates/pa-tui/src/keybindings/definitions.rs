@@ -408,6 +408,14 @@ pub const APP_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
         ),
     ),
     (
+        "app.agents.detail",
+        def!(
+            &["tab"],
+            "Toggle concise and detail modes in the agents view",
+            scope "agents"
+        ),
+    ),
+    (
         "app.tree.foldOrUp",
         def!(&["ctrl+left", "alt+left"], "Fold tree branch or move up"),
     ),
