@@ -966,11 +966,11 @@ fn node_errors_keep_the_footer_within_short_viewports() {
 /// A node view on `collect` with its one instance's child mounted, as the
 /// session UI mounts it on `OpenNode`.
 fn collect_node() -> node::NodeView {
-    let instance = json!({"index": 0, "entry": 0, "status": "done", "child": "child-1"});
+    let instance = || json!({"index": 0, "entry": 0, "status": "done", "child": "child-1"});
     let reply = json!({
-        "state": {"instances": [instance.clone()]},
+        "state": {"instances": [instance()]},
         "entry": {"index": 0, "status": "done"},
-        "instance": instance,
+        "instance": instance(),
     });
     node::NodeView::parse_reply("run-abc12345", "collect", &reply).expect("the reply parses")
 }
