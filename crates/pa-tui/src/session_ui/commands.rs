@@ -10,6 +10,8 @@ use super::{
 /// One landed `/name` reply, tagged with the session it renamed.
 pub(crate) struct SessionNameNote {
     active_session_id: String,
+    /// The `/name` submission this reply answers.
+    epoch: u64,
     name: String,
     outcome: Result<(), String>,
 }
@@ -888,7 +890,9 @@ impl SessionUi {
 
     /// `/name`: the rename runs off the UI loop; its reply folds back
     /// through [`Self::apply_session_name_note`].
-    fn spawn_set_session_name(&self, name: &str) {
+    fn spawn_set_session_name(&mut self, name: &str) {
+        self.session_name_epoch += 1;
+        let epoch = self.session_name_epoch;
         let client = self.client.clone();
         let request = self.set_session_name_command(name);
         let notes = self.session_name_notes.clone();
@@ -902,6 +906,7 @@ impl SessionUi {
                 .map_err(|error| format!("{error:#}"));
             let _ = notes.send(SessionNameNote {
                 active_session_id,
+                epoch,
                 name,
                 outcome,
             });
@@ -909,9 +914,10 @@ impl SessionUi {
     }
 
     /// Fold a landed `/name` reply; a reply for a session this view no
-    /// longer shows drops.
+    /// longer shows, or one a newer `/name` superseded, drops.
     pub(crate) fn apply_session_name_note(&mut self, note: SessionNameNote, view: &mut AgentView) {
-        if note.active_session_id != self.active_session_id {
+        if note.active_session_id != self.active_session_id || note.epoch != self.session_name_epoch
+        {
             return;
         }
         self.apply_session_name_outcome(&note.name, note.outcome, view);
@@ -1084,14 +1090,18 @@ mod tests {
                 ChatEntry::Status { text, .. } if text == "Session name set: renamed"
             )));
 
-            session.apply_session_name_note(
-                SessionNameNote {
-                    active_session_id: "another-session".to_string(),
-                    name: "stale".to_string(),
-                    outcome: Ok(()),
-                },
-                &mut view,
-            );
+            let epoch = session.session_name_epoch;
+            for (active_session_id, epoch) in [("another-session", epoch), ("s1", epoch - 1)] {
+                session.apply_session_name_note(
+                    SessionNameNote {
+                        active_session_id: active_session_id.to_string(),
+                        epoch,
+                        name: "stale".to_string(),
+                        outcome: Ok(()),
+                    },
+                    &mut view,
+                );
+            }
             assert_eq!(session.session_name.as_deref(), Some("renamed"));
 
             drop(session);

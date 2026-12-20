@@ -185,6 +185,7 @@ impl SessionUi {
             notes,
             compaction_abort_notes,
             session_name_notes,
+            session_name_epoch: 0,
             prompt_orders: orders_tx,
             input_submission_generation: 0,
             prompt_in_flight: 0,

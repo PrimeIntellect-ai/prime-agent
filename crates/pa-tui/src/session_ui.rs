@@ -402,6 +402,8 @@ pub(crate) struct SessionUi {
     notes: mpsc::UnboundedSender<String>,
     compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
     session_name_notes: mpsc::UnboundedSender<SessionNameNote>,
+    /// The latest `/name` submission: an older reply never applies.
+    session_name_epoch: u64,
     /// The ordered inbox the single submit worker drains: one in-flight request at a time keeps the
     /// wire in submit order while the key path stays free of the round trip; the worker owns its
     /// outcome sender.
