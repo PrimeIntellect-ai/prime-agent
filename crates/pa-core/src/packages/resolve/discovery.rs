@@ -506,9 +506,10 @@ pub(crate) fn collect_ancestor_agents_skill_dirs(start_dir: &Path) -> Vec<PathBu
 
 #[cfg(test)]
 mod discovery_bounds_tests {
+    #[cfg(unix)]
+    use super::MAX_ALIAS_REVISITS;
     use super::{
-        collect_files, collect_skill_entries, FileKind, SkillDiscoveryMode, MAX_ALIAS_REVISITS,
-        MAX_DISCOVERY_DEPTH,
+        collect_files, collect_skill_entries, FileKind, SkillDiscoveryMode, MAX_DISCOVERY_DEPTH,
     };
 
     #[cfg(unix)]

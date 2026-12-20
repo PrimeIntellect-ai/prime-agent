@@ -538,7 +538,9 @@ mod tests {
 
 #[cfg(test)]
 mod discovery_bounds_tests {
-    use super::{load_skills_from_dir, MAX_ALIAS_REVISITS, MAX_DISCOVERY_DEPTH};
+    #[cfg(unix)]
+    use super::MAX_ALIAS_REVISITS;
+    use super::{load_skills_from_dir, MAX_DISCOVERY_DEPTH};
 
     #[cfg(unix)]
     #[test]
