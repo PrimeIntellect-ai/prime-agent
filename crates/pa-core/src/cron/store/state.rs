@@ -219,6 +219,14 @@ pub(crate) fn roll_next_run(job: &mut AgentCronJob, after: u64) {
     }
 }
 
+/// A recurring job whose claim could not roll its schedule is Active with no next run; settling
+/// its dispatch rolls again so the schedule error pauses it.
+pub(crate) fn settle_unrolled_schedule(job: &mut AgentCronJob, now: u64) {
+    if job.status == JobStatus::Active && job.next_run_at.is_none() {
+        roll_next_run(job, now);
+    }
+}
+
 pub(crate) fn claim_due_in_state(
     state: &mut CronJobsState,
     due_at: u64,
@@ -240,7 +248,7 @@ pub(crate) fn claim_due_in_state(
         }
         let scheduled_for = job.next_run_at.clone().unwrap_or_default();
         // A schedule error keeps the job Active so this due run still dispatches; settling the
-        // dispatch (`record_dispatch_result`) pauses it with the error.
+        // dispatch (`settle_unrolled_schedule`) pauses it with the error.
         job.next_run_at = next_run_at_for_schedule(&job.schedule, claimed_at)
             .ok()
             .flatten()
@@ -311,6 +319,7 @@ pub(crate) fn recover_interrupted_in_state(
             };
             job.last_error = Some("Interrupted before scheduled operation completion".to_string());
             job.updated_at = iso_from_millis(now);
+            settle_unrolled_schedule(&mut job, now);
             recovered.push(job.clone());
             job
         })

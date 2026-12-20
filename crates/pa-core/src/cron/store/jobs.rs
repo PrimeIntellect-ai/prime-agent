@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::state::{
     claim_due_in_state, compare_optional_iso, normalize_optional_label,
-    recover_interrupted_in_state, resolve_path, roll_next_run,
+    recover_interrupted_in_state, resolve_path, roll_next_run, settle_unrolled_schedule,
 };
 use super::{
     iso_from_millis, now_millis, AgentCronDispatch, AgentCronJobStore, CancelJobsFilter,
@@ -399,10 +399,7 @@ impl AgentCronJobStore {
                         job.last_error.clone_from(&result.error);
                         job.run_count += 1;
                         job.updated_at.clone_from(&now_iso);
-                        if job.status == JobStatus::Active && job.next_run_at.is_none() {
-                            // The claim could not roll this recurring schedule.
-                            roll_next_run(&mut job, now);
-                        }
+                        settle_unrolled_schedule(&mut job, now);
                     }
                     updated = Some(job.clone());
                     job
@@ -636,6 +633,28 @@ mod tests {
         assert_eq!(settled.status, JobStatus::Paused);
         assert_eq!(settled.next_run_at, None);
         assert!(settled
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("did not match within one year")));
+    }
+
+    /// An interrupted leap-day dispatch settles the same way on recovery.
+    #[test]
+    fn recovering_an_unrollable_dispatch_pauses_the_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let jan_1_2028 = 1_830_297_600_000;
+        let feb_29_2028 = 1_835_395_200_000;
+        store
+            .create(&input("leap day", "0 0 29 2 *", jan_1_2028))
+            .unwrap();
+        assert_eq!(store.claim_due(feb_29_2028, feb_29_2028).unwrap().len(), 1);
+        let recovered = store
+            .recover_interrupted_dispatches(feb_29_2028 + 1_000)
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status, JobStatus::Paused);
+        assert!(recovered[0]
             .last_error
             .as_deref()
             .is_some_and(|error| error.contains("did not match within one year")));
