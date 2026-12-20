@@ -972,51 +972,31 @@ impl AgentsViewMode {
             (Some(only), None) | (None, Some(only)) => Some(only),
             (None, None) => None,
         };
+        // The slots run most-used first, so a narrow bar keeps the everyday keys.
+        let searching = !self.query.is_empty();
+        // The multi-key slots render every configured key (dispatch takes the whole set).
+        let all = |id: &str| Some(self.keybindings.key_text(id)).filter(|keys| !keys.is_empty());
         let mut segments = Vec::new();
         if let Some(keys) = pair("tui.select.up", "tui.select.down") {
             segments.push(format!("{keys} navigate"));
         }
-        // The jump slot shows the first effective key of each edge binding (the full key sets
-        // would overflow the hint).
-        if let (Some(top), Some(bottom)) = (first("tui.select.top"), first("tui.select.bottom")) {
-            segments.push(format!("{top}/{bottom} first/last"));
-        }
         if let Some(keys) = pair("tui.select.confirm", "app.agents.open") {
             segments.push(format!("{keys} {right_action}"));
         }
-        // The rename, stop-or-delete, and parent hints only show with an empty search
-        // and a target.
-        if self.query.is_empty() {
-            // The multi-key slots render every configured key (dispatch
-            // takes the whole set).
-            let all =
-                |id: &str| Some(self.keybindings.key_text(id)).filter(|keys| !keys.is_empty());
-            if let Some(keys) = all("app.agents.rename").filter(|_| self.rename_target().is_some())
-            {
-                segments.push(format!("{keys} rename"));
+        // The rename, stop-or-delete, reply, machines, and parent slots only show with an
+        // empty search and a target (their keys are search text otherwise).
+        if let Some(pending) = self.delete_arm_target().filter(|_| !searching) {
+            if let Some(keys) = all("app.agents.delete") {
+                let word = if pending.stop { "stop" } else { "delete" };
+                segments.push(format!("{keys} {word}"));
             }
-            // The reply slot (the operator's completeness directive: TS shows none,
-            // so the space arm would be undiscoverable): only while the selected row
-            // is replyable.
-            if let Some(keys) = all("app.agents.reply").filter(|_| self.reply_target().is_some()) {
-                segments.push(format!("{keys} reply"));
-            }
-            if let Some(pending) = self.delete_arm_target() {
-                if let Some(keys) = all("app.agents.delete") {
-                    let word = if pending.stop { "stop" } else { "delete" };
-                    segments.push(format!("{keys} {word}"));
-                }
-            }
-            if self.factory_supported {
-                if let Some(keys) = all("app.agents.factory") {
-                    segments.push(format!("{keys} machines"));
-                }
-            }
-            if self.scope_active {
-                if let Some(back) = first("app.agents.back") {
-                    segments.push(format!("{back} parent"));
-                }
-            }
+        }
+        // The reply slot (the operator's completeness directive: TS shows none, so the space
+        // arm would be undiscoverable): only while the selected row is replyable.
+        if let Some(keys) =
+            all("app.agents.reply").filter(|_| !searching && self.reply_target().is_some())
+        {
+            segments.push(format!("{keys} reply"));
         }
         if let Some(new) = first("app.agents.new") {
             segments.push(format!("{new} new"));
@@ -1034,6 +1014,24 @@ impl AgentsViewMode {
         // The row-mode slot names the level the key switches to.
         if let Some(key) = first("app.agents.detail") {
             segments.push(format!("{key} {}", self.detail_mode.next().wire_name()));
+        }
+        // The jump slot shows the first effective key of each edge binding (the full key sets
+        // would overflow the hint).
+        if let (Some(top), Some(bottom)) = (first("tui.select.top"), first("tui.select.bottom")) {
+            segments.push(format!("{top}/{bottom} first/last"));
+        }
+        if let Some(keys) =
+            all("app.agents.rename").filter(|_| !searching && self.rename_target().is_some())
+        {
+            segments.push(format!("{keys} rename"));
+        }
+        if let Some(keys) =
+            all("app.agents.factory").filter(|_| !searching && self.factory_supported)
+        {
+            segments.push(format!("{keys} machines"));
+        }
+        if let Some(back) = first("app.agents.back").filter(|_| !searching && self.scope_active) {
+            segments.push(format!("{back} parent"));
         }
         let hints = segments.join("   ");
         truncate_line(&vec![theme.fg(ThemeColor::Muted, hints)], width)

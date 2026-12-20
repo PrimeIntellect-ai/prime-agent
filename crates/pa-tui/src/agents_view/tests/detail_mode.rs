@@ -207,10 +207,10 @@ fn ctrl_o_cycles_and_saves_the_mode_apart_from_the_chat_detail() {
         AgentsDetailMode::Details,
         "opens at the saved mode"
     );
-    assert!(flat(&mode.render_hints(200, None)).ends_with("Ctrl+O all"));
+    assert!(flat(&mode.render_hints(200, None)).contains("Ctrl+O all"));
     mode.handle_key("ctrl+o");
     assert_eq!(mode.detail_mode, AgentsDetailMode::All);
-    assert!(flat(&mode.render_hints(200, None)).ends_with("Ctrl+O concise"));
+    assert!(flat(&mode.render_hints(200, None)).contains("Ctrl+O concise"));
     mode.handle_key("ctrl+o");
     assert_eq!(mode.detail_mode, AgentsDetailMode::Concise);
     // Tab stays unbound in the view.
