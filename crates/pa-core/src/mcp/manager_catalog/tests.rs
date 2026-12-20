@@ -313,6 +313,56 @@ fn vanished_sources_pin_from_the_record_and_stay_manageable() {
     assert!(!is_pasteable_token_service(pinned));
 }
 
+/// A paste-installed static-token connection whose source vanished keeps its token-ness: the
+/// pasted credential still authorizes the pinned endpoint, so it stays Connected and dispatchable.
+#[test]
+fn vanished_static_token_connections_stay_connected() {
+    let agent_dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = "https://vanished-paste.example/mcp";
+    let mut manager = manager_with_remote(agent_dir.path().to_path_buf(), Vec::new());
+    let mut record = new_pending_record("paste-gone", "paste-gone", "Paste Gone", endpoint);
+    record.status = RecordStatus::Connected;
+    record.verified_at = Some(now_ms());
+    record.static_token = true;
+    manager
+        .connection_store
+        .lock()
+        .unwrap()
+        .upsert(&record)
+        .map_err(|_| ())
+        .unwrap();
+    {
+        let storage = manager.auth_storage_handle();
+        let mut auth = futures::executor::block_on(storage.lock());
+        auth.set(
+            "mcp:paste-gone",
+            AuthCredential::McpStaticToken {
+                bearer: "pasted-token".to_string(),
+                endpoint: Some(endpoint.to_string()),
+            },
+        );
+    }
+    manager.refresh();
+    let pinned = manager
+        .service_descriptor("paste-gone")
+        .expect("pinned from the record");
+    assert!(pinned.pinned_from_record);
+    assert!(is_pasteable_token_service(pinned));
+    let view = manager
+        .service_catalog_views()
+        .into_iter()
+        .find(|view| view.service_id == "paste-gone")
+        .expect("row for the pinned connection");
+    assert_eq!(view.connection_status.as_str(), "connected");
+    let roster = manager.connection_roster();
+    let entry = roster
+        .iter()
+        .find(|entry| entry.server == "paste-gone")
+        .expect("roster row");
+    assert!(entry.connected);
+    assert!(entry.generic, "the kernel still dispatches it");
+}
+
 /// The pinned-definition hint needs PROOF: a record whose service is missing from a VALIDATED
 /// remote snapshot is genuinely gone,.
 #[test]
@@ -513,6 +563,17 @@ async fn paste_flow_installs_a_bearer_token_service_end_to_end() {
         "the token is pinned to the endpoint"
     );
     assert_eq!(install.tool_count, Some(3));
+    assert!(
+        manager
+            .lock()
+            .unwrap()
+            .connection_store
+            .lock()
+            .unwrap()
+            .get("paste-service")
+            .is_some_and(|record| record.static_token),
+        "the record remembers it was paste-installed"
+    );
     let probed = log.lock().unwrap().clone();
     assert_eq!(
         probed,

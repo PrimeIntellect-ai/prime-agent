@@ -120,6 +120,29 @@ pub fn query_param(query: &str, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
+/// Read one callback request head, accumulating until the closing blank line
+/// (a request split across reads stays complete), bounded at 8 KiB.
+pub async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut head = Vec::with_capacity(1024);
+    let mut buffer = [0u8; 8192];
+    loop {
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&head).to_string());
+        }
+        if head.len() >= buffer.len() {
+            // An oversized head: parse what arrived; the route checks
+            // reject it.
+            return Some(String::from_utf8_lossy(&head).to_string());
+        }
+        let read = stream.read(&mut buffer).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        head.extend_from_slice(&buffer[..read]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::query_param;

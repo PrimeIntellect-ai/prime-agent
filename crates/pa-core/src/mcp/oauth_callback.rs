@@ -7,8 +7,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
-use pa_ai::oauth::query_param;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use pa_ai::oauth::{query_param, read_request_head};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 /// `PI_OAUTH_CALLBACK_HOST` (default `127.0.0.1`).
@@ -167,10 +167,15 @@ impl CallbackServer {
     /// Wait for the browser callback to settle.
     pub async fn wait_for_code(&self) -> CallbackResult {
         loop {
+            // Register before checking the slot: `notify_waiters` stores no
+            // permit, so a settle between the check and the await would be lost.
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(result) = self.shared.result.lock().await.take() {
                 return result;
             }
-            self.shared.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -296,17 +301,6 @@ async fn serve_callback(
             .await;
         }
     }
-}
-
-/// Read one request head (until the connection goes quiet); the callback
-/// browser request carries no body worth parsing.
-async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
-    let mut buffer = [0u8; 8192];
-    let read = stream.read(&mut buffer).await.ok()?;
-    if read == 0 {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&buffer[..read]).to_string())
 }
 
 async fn write_response(

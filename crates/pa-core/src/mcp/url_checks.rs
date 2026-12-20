@@ -35,7 +35,9 @@ pub(crate) fn is_literal_private_or_loopback_host(hostname: &str) -> bool {
                 if words[..7].iter().all(|word| word == &0) && words[7] == 1 {
                     return true;
                 }
-                if words[..6].iter().all(|word| word == &0) && words[5] == 0xffff {
+                // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses
+                // classify by their embedded IPv4 address.
+                if words[..5].iter().all(|word| word == &0) && matches!(words[5], 0 | 0xffff) {
                     let v4 = [
                         words[6] >> 8,
                         words[6] & 0xff,
@@ -151,8 +153,11 @@ mod tests {
             "[fc00::1]",
             "[fd12::1]",
             "[::ffff:127.0.0.1]",
-            "999.1.1.1", // malformed quads refuse
-            "[zz::1]",   // malformed v6 refuses
+            "[::ffff:7f00:1]",   // url crate's serialization of ::ffff:127.0.0.1
+            "[::ffff:a9fe:101]", // 169.254.1.1
+            "[::7f00:1]",        // IPv4-compatible 127.0.0.1
+            "999.1.1.1",         // malformed quads refuse
+            "[zz::1]",           // malformed v6 refuses
         ] {
             assert!(
                 is_literal_private_or_loopback_host(host),
@@ -171,6 +176,7 @@ mod tests {
             "172.32.1.2",
             "[2606:4700::6810:85e5]",
             "[2001:db8::1]",
+            "[::ffff:808:808]", // 8.8.8.8
         ] {
             assert!(
                 !is_literal_private_or_loopback_host(host),
