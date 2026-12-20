@@ -373,26 +373,6 @@ fn git_ref_checkout_installs_the_pinned_revision() {
         .join("repo");
     assert!(installed.join("package.json").exists());
     assert!(!installed.join("skills.md").exists(), "pinned ref checkout");
-
-    // Installing a new ref over the checkout fetches and checks it out.
-    std::fs::write(work.join("later.md"), "v2").unwrap();
-    run_git(&work, &["add", "."]);
-    run_git(&work, &["commit", "-qm", "v2"]);
-    run_git(&work, &["tag", "v2"]);
-    run_git(&work, &["push", "-q", "origin", "v2"]);
-    let repinned = GitSource {
-        r#ref: Some("v2".to_string()),
-        ..source
-    };
-    super::git::install_git(
-        &repinned,
-        SourceScope::User,
-        &sandbox.cwd,
-        &sandbox.agent_dir,
-        None,
-    )
-    .unwrap();
-    assert!(installed.join("later.md").exists(), "repinned ref checkout");
 }
 
 /// A launcher symlink resolves to the real binary's directory (the

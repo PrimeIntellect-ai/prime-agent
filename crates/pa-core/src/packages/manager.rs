@@ -340,7 +340,7 @@ impl PackageManager {
         Ok(self.remove_source_from_settings(source, scope))
     }
 
-    /// Add a source to settings, or repin the configured entry of the same
+    /// Add a source to settings, or repin the configured npm entry of the same
     /// package (keeping its filters); false when settings already hold it.
     pub fn add_source_to_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
         let mut packages: Vec<serde_json::Value> =
@@ -351,8 +351,9 @@ impl PackageManager {
             .position(|existing| self.package_sources_match(existing, source, scope));
         match existing {
             None => packages.push(serde_json::Value::String(normalized)),
-            // Local entries match by resolved path; their spelling is the user's.
-            Some(_) if matches!(parse_source(source), ParsedSource::Local(_)) => return false,
+            // Only an npm install applies a new spec over an existing install
+            // (an existing git checkout is kept as is), so only npm entries repin.
+            Some(_) if !matches!(parse_source(source), ParsedSource::Npm(_)) => return false,
             Some(index) => {
                 let entry = &mut packages[index];
                 if split_entry(entry).0 == normalized {
@@ -882,16 +883,21 @@ mod tests {
         let (dir, mut manager) = setup();
         std::fs::write(
             dir.path().join("agent").join("settings.json"),
-            r#"{"packages": [{"source": "npm:pkg@1.0.0", "skills": ["skills/*.md"]}]}"#,
+            r#"{"packages": [{"source": "npm:pkg@1.0.0", "skills": ["skills/*.md"]}, "git:github.com/user/repo@v1"]}"#,
         )
         .unwrap();
         manager.settings.reload().unwrap();
         assert!(manager.add_source_to_settings("npm:pkg@2.0.0", UserOrProject::User));
+        assert!(!manager.add_source_to_settings("npm:pkg@2.0.0", UserOrProject::User));
+        // The git checkout is not moved by an install, so its entry keeps its ref.
+        assert!(!manager.add_source_to_settings("git:github.com/user/repo@v2", UserOrProject::User));
         assert_eq!(
             read_settings(&dir)["packages"],
-            serde_json::json!([{"source": "npm:pkg@2.0.0", "skills": ["skills/*.md"]}])
+            serde_json::json!([
+                {"source": "npm:pkg@2.0.0", "skills": ["skills/*.md"]},
+                "git:github.com/user/repo@v1"
+            ])
         );
-        assert!(!manager.add_source_to_settings("npm:pkg@2.0.0", UserOrProject::User));
     }
 
     #[test]
