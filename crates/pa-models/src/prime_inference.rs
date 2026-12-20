@@ -157,6 +157,7 @@ pub struct PrimeInferenceCredentials {
     pub team_id: Option<String>,
 }
 
+/// Private ids: `internal/*`, `dev/*`, or any id containing `:`.
 #[must_use]
 pub fn is_private_prime_inference_model_id(model_id: &str) -> bool {
     let normalized = model_id.to_ascii_lowercase();

@@ -336,6 +336,13 @@ impl PackageManager {
     ///
     /// Error when the removal fails; settings are only updated when it succeeds.
     pub fn remove_and_persist(&mut self, source: &str, scope: UserOrProject) -> Result<bool> {
+        let configured = self
+            .configured_entries(scope)
+            .iter()
+            .any(|existing| self.package_sources_match(existing, source, scope));
+        if !configured {
+            return Ok(false);
+        }
         self.remove(source, scope)?;
         Ok(self.remove_source_from_settings(source, scope))
     }
@@ -343,8 +350,7 @@ impl PackageManager {
     /// Add a source to settings, or repin the configured npm entry of the same
     /// package (keeping its filters); false when settings already hold it.
     pub fn add_source_to_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
-        let mut packages: Vec<serde_json::Value> =
-            self.packages_for_scope(scope).unwrap_or_default();
+        let mut packages = self.configured_entries(scope);
         let normalized = self.normalize_package_source_for_settings(source, scope);
         let existing = packages
             .iter()
@@ -373,10 +379,7 @@ impl PackageManager {
 
     /// Drop a source from settings; true when a matching entry was removed.
     pub fn remove_source_from_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
-        let current: Vec<serde_json::Value> = match scope {
-            UserOrProject::User => self.packages_for_scope(scope).unwrap_or_default(),
-            UserOrProject::Project => self.settings.project_packages_for_removal(),
-        };
+        let current = self.configured_entries(scope);
         let next: Vec<serde_json::Value> = current
             .iter()
             .filter(|existing| !self.package_sources_match(existing, source, scope))
@@ -444,6 +447,15 @@ impl PackageManager {
         match scope {
             UserOrProject::User => self.settings.set_packages(packages),
             UserOrProject::Project => self.settings.set_project_packages(packages),
+        }
+    }
+
+    /// The package entries stored in a scope's settings file. Project entries
+    /// never load into the effective settings, so they come from the raw file.
+    fn configured_entries(&self, scope: UserOrProject) -> Vec<serde_json::Value> {
+        match scope {
+            UserOrProject::User => self.packages_for_scope(scope).unwrap_or_default(),
+            UserOrProject::Project => self.settings.stored_project_packages(),
         }
     }
 
@@ -897,6 +909,32 @@ mod tests {
                 {"source": "npm:pkg@2.0.0", "skills": ["skills/*.md"]},
                 "git:github.com/user/repo@v1"
             ])
+        );
+    }
+
+    #[test]
+    fn project_installs_keep_the_stored_project_entries() {
+        let (dir, mut manager) = setup();
+        let project_settings = dir
+            .path()
+            .join("cwd")
+            .join(crate::settings::CONFIG_DIR_NAME)
+            .join("settings.json");
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &project_settings,
+            r#"{"packages": ["npm:pkg@1.0.0", "git:github.com/user/repo"]}"#,
+        )
+        .unwrap();
+        manager.settings.reload().unwrap();
+        assert!(manager.add_source_to_settings("npm:pkg@2.0.0", UserOrProject::Project));
+        assert!(!manager.add_source_to_settings("git:github.com/user/repo", UserOrProject::Project));
+        assert!(manager.add_source_to_settings("npm:other", UserOrProject::Project));
+        let project: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&project_settings).unwrap()).unwrap();
+        assert_eq!(
+            project["packages"],
+            serde_json::json!(["npm:pkg@2.0.0", "git:github.com/user/repo", "npm:other"])
         );
     }
 

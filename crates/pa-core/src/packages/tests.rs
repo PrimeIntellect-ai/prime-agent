@@ -375,6 +375,90 @@ fn git_ref_checkout_installs_the_pinned_revision() {
     assert!(!installed.join("skills.md").exists(), "pinned ref checkout");
 }
 
+fn local_git_source(bare: &Path, git_ref: Option<&str>) -> GitSource {
+    GitSource {
+        repo: bare.display().to_string(),
+        host: "localhost".to_string(),
+        path: "fixtures/repo".to_string(),
+        r#ref: git_ref.map(str::to_string),
+        pinned: git_ref.is_some(),
+    }
+}
+
+#[test]
+fn failed_git_ref_checkout_leaves_nothing_installed() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("git-bad-ref");
+    let (bare, _work) = make_bare_repo(&sandbox.root);
+    let source = local_git_source(&bare, Some("no-such-ref"));
+    for _ in 0..2 {
+        let install = super::git::install_git(
+            &source,
+            SourceScope::User,
+            &sandbox.cwd,
+            &sandbox.agent_dir,
+            None,
+        );
+        assert!(install.is_err(), "a retry must not accept the failed clone");
+    }
+    assert!(!sandbox
+        .agent_dir
+        .join("git")
+        .join("localhost")
+        .join("fixtures")
+        .join("repo")
+        .exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_update_reinstalls_missing_dependencies_at_an_unchanged_head() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("git-missing-deps");
+    let (bare, _work) = make_bare_repo(&sandbox.root);
+    let source = local_git_source(&bare, None);
+    // Stands in for npm: `sh -c 'mkdir node_modules' sh install`.
+    let npm_command: Vec<String> = ["sh", "-c", "mkdir node_modules", "sh"]
+        .map(str::to_string)
+        .to_vec();
+    let installed = sandbox
+        .agent_dir
+        .join("git")
+        .join("localhost")
+        .join("fixtures")
+        .join("repo");
+    super::git::install_git(
+        &source,
+        SourceScope::User,
+        &sandbox.cwd,
+        &sandbox.agent_dir,
+        Some(&npm_command),
+    )
+    .unwrap();
+    // A dependency install that failed after an update's clean leaves none.
+    std::fs::remove_dir_all(installed.join("node_modules")).unwrap();
+    super::git::update_git(
+        &source,
+        SourceScope::User,
+        &sandbox.cwd,
+        &sandbox.agent_dir,
+        Some(&npm_command),
+    )
+    .unwrap();
+    assert!(installed.join("node_modules").is_dir());
+}
+
+#[test]
+fn removing_an_unconfigured_npm_source_uninstalls_nothing() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("npm-remove-unconfigured");
+    let mut manager = sandbox.manager();
+    assert!(!manager
+        .remove_and_persist("npm:fake-pkg", UserOrProject::User)
+        .unwrap());
+    assert!(!sandbox.log().contains("uninstall"), "{}", sandbox.log());
+}
+
 /// A launcher symlink resolves to the real binary's directory (the
 /// Homebrew formula's `bin` link): the shipped payload sits beside the
 /// real file, and a plain path stays untouched.
