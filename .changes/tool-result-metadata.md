@@ -1,0 +1,1 @@
+- Models now see each tool result's execution status, duration, and output line count as a `<tool_metadata/>` tag; OpenAI-compatible endpoints that set `supportsToolResultMetadata` receive it as a `metadata` field on the tool message instead.
