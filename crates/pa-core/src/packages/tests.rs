@@ -412,39 +412,44 @@ fn failed_git_ref_checkout_leaves_nothing_installed() {
 
 #[cfg(unix)]
 #[test]
-fn git_update_reinstalls_missing_dependencies_at_an_unchanged_head() {
+fn git_update_retries_a_failed_dependency_install_at_an_unchanged_head() {
     let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
     let sandbox = Sandbox::new("git-missing-deps");
     let (bare, _work) = make_bare_repo(&sandbox.root);
     let source = local_git_source(&bare, None);
-    // Stands in for npm: `sh -c 'mkdir node_modules' sh install`.
-    let npm_command: Vec<String> = ["sh", "-c", "mkdir node_modules", "sh"]
-        .map(str::to_string)
-        .to_vec();
+    // Stand-ins for npm (`sh -c <script> sh install`): one succeeds, one
+    // fails after creating a partial node_modules.
+    let npm =
+        |script: &str| -> Vec<String> { ["sh", "-c", script, "sh"].map(str::to_string).to_vec() };
+    let (good, bad) = (npm("mkdir node_modules"), npm("mkdir node_modules; exit 1"));
     let installed = sandbox
         .agent_dir
         .join("git")
         .join("localhost")
         .join("fixtures")
         .join("repo");
+    let update = |command: &Vec<String>| {
+        super::git::update_git(
+            &source,
+            SourceScope::User,
+            &sandbox.cwd,
+            &sandbox.agent_dir,
+            Some(command),
+        )
+    };
     super::git::install_git(
         &source,
         SourceScope::User,
         &sandbox.cwd,
         &sandbox.agent_dir,
-        Some(&npm_command),
+        Some(&good),
     )
     .unwrap();
-    // A dependency install that failed after an update's clean leaves none.
+    // An update's clean wipes node_modules before its dependency install.
     std::fs::remove_dir_all(installed.join("node_modules")).unwrap();
-    super::git::update_git(
-        &source,
-        SourceScope::User,
-        &sandbox.cwd,
-        &sandbox.agent_dir,
-        Some(&npm_command),
-    )
-    .unwrap();
+    assert!(update(&bad).is_err());
+    assert!(!installed.join("node_modules").exists());
+    update(&good).unwrap();
     assert!(installed.join("node_modules").is_dir());
 }
 

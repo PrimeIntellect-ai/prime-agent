@@ -212,8 +212,13 @@ pub fn update_git(
         return Ok(());
     }
     // Also reached at an unchanged HEAD without node_modules: the clean above
-    // wipes them, so a failed dependency install is retried here.
-    install_dependencies(&target_dir, npm_command)
+    // wipes them, so a failed dependency install is retried here. A failed
+    // install drops its partial node_modules so the retry is not skipped.
+    let result = install_dependencies(&target_dir, npm_command);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(target_dir.join("node_modules"));
+    }
+    result
 }
 
 /// True when the remote head differs from the local HEAD (network probe).
