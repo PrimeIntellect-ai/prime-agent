@@ -44,6 +44,12 @@ impl PackageManager {
                 .concat();
                 bail!(Self::build_no_matching_package_message(source, &configured));
             }
+            if update_sources
+                .iter()
+                .all(|(configured, _)| is_pinned(configured))
+            {
+                bail!("{source} is pinned; change the pin to update");
+            }
         }
 
         self.update_configured_sources(update_sources)
@@ -259,6 +265,15 @@ impl PackageManager {
             }
         }
         format!("No matching package found for {source}")
+    }
+}
+
+/// Pinned packages (an npm version or a git ref) never update.
+fn is_pinned(source: &str) -> bool {
+    match parse_source(source) {
+        ParsedSource::Npm(parsed) => parsed.pinned,
+        ParsedSource::Git(parsed) => parsed.pinned,
+        ParsedSource::Local(_) => false,
     }
 }
 

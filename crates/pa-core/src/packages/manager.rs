@@ -92,7 +92,7 @@ pub struct PackageManager {
     agent_dir: PathBuf,
     settings: SettingsManager,
     progress: Option<ProgressCallback>,
-    global_npm_root: Option<PathBuf>,
+    global_npm_root: std::sync::OnceLock<PathBuf>,
     /// `None` disables built-in skills entirely.
     bundled_skills_dir: Option<PathBuf>,
     extra_builtin_skill_overrides: Vec<String>,
@@ -125,7 +125,7 @@ impl PackageManager {
             agent_dir: options.agent_dir,
             settings: options.settings,
             progress: None,
-            global_npm_root: None,
+            global_npm_root: std::sync::OnceLock::new(),
             bundled_skills_dir,
             extra_builtin_skill_overrides: options.extra_builtin_skill_overrides,
         }
@@ -340,19 +340,33 @@ impl PackageManager {
         Ok(self.remove_source_from_settings(source, scope))
     }
 
-    /// Add a source to settings; false when an equivalent one is configured.
+    /// Add a source to settings, or repin the configured entry of the same
+    /// package (keeping its filters); false when settings already hold it.
     pub fn add_source_to_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
-        let current: Vec<serde_json::Value> = self.packages_for_scope(scope).unwrap_or_default();
+        let mut packages: Vec<serde_json::Value> =
+            self.packages_for_scope(scope).unwrap_or_default();
         let normalized = self.normalize_package_source_for_settings(source, scope);
-        let exists = current
+        let existing = packages
             .iter()
-            .any(|existing| self.package_sources_match(existing, source, scope));
-        if exists {
-            return false;
+            .position(|existing| self.package_sources_match(existing, source, scope));
+        match existing {
+            None => packages.push(serde_json::Value::String(normalized)),
+            // Local entries match by resolved path; their spelling is the user's.
+            Some(_) if matches!(parse_source(source), ParsedSource::Local(_)) => return false,
+            Some(index) => {
+                let entry = &mut packages[index];
+                if split_entry(entry).0 == normalized {
+                    return false;
+                }
+                match entry {
+                    serde_json::Value::Object(filtered) => {
+                        filtered.insert("source".to_string(), normalized.into());
+                    }
+                    _ => *entry = serde_json::Value::String(normalized),
+                }
+            }
         }
-        let mut next = current;
-        next.push(serde_json::Value::String(normalized));
-        self.set_packages_for_scope(scope, next);
+        self.set_packages_for_scope(scope, packages);
         true
     }
 
@@ -502,28 +516,21 @@ impl PackageManager {
     }
 
     pub(super) fn resolve_path(&self, input: &str) -> PathBuf {
-        let trimmed = input.trim();
-        if let Some(path) = expand_tilde(trimmed) {
-            return path;
-        }
-        super::source::lexical_resolve(&self.cwd, trimmed)
+        Self::resolve_path_from_base(input, &self.cwd)
     }
 
     pub(super) fn resolve_path_from_base(input: &str, base: &Path) -> PathBuf {
-        let trimmed = input.trim();
-        if let Some(path) = expand_tilde(trimmed) {
-            return path;
-        }
-        super::source::lexical_resolve(base, trimmed)
+        super::source::lexical_resolve(base, pa_types::platform::expand_tilde(input.trim()))
     }
 
+    /// `npm root -g` for the configured npm command, discovered once per manager.
     pub(super) fn global_npm_root(&self) -> Result<PathBuf> {
-        if let Some(root) = &self.global_npm_root {
+        if let Some(root) = self.global_npm_root.get() {
             return Ok(root.clone());
         }
         let (program, args) = npm::npm_command(self.settings.settings().npm_command.as_ref());
         let root = npm::discover_global_npm_root(&program, &args)?;
-        Ok(root)
+        Ok(self.global_npm_root.get_or_init(|| root).clone())
     }
 
     pub(super) fn install_npm(
@@ -650,17 +657,6 @@ pub(super) fn split_entry(entry: &serde_json::Value) -> (String, bool) {
     }
 }
 
-/// Expand `~`/`~/` against the home directory (a tilde path is absolute).
-fn expand_tilde(input: &str) -> Option<PathBuf> {
-    let home = pa_types::platform::home_dir()?;
-    if input == "~" {
-        return Some(home);
-    }
-    input
-        .strip_prefix("~/")
-        .map(|rest| home.join(rest))
-        .or_else(|| input.strip_prefix('~').map(|rest| home.join(rest)))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,6 +875,32 @@ mod tests {
         assert!(manager
             .remove_source_from_settings(&agent_local.display().to_string(), UserOrProject::User));
         assert!(manager.list_configured_packages().is_empty());
+    }
+
+    #[test]
+    fn readding_a_package_repins_its_entry_and_keeps_filters() {
+        let (dir, mut manager) = setup();
+        std::fs::write(
+            dir.path().join("agent").join("settings.json"),
+            r#"{"packages": [{"source": "npm:pkg@1.0.0", "skills": ["skills/*.md"]}]}"#,
+        )
+        .unwrap();
+        manager.settings.reload().unwrap();
+        assert!(manager.add_source_to_settings("npm:pkg@2.0.0", UserOrProject::User));
+        assert_eq!(
+            read_settings(&dir)["packages"],
+            serde_json::json!([{"source": "npm:pkg@2.0.0", "skills": ["skills/*.md"]}])
+        );
+        assert!(!manager.add_source_to_settings("npm:pkg@2.0.0", UserOrProject::User));
+    }
+
+    #[test]
+    fn only_a_home_prefix_tilde_expands() {
+        let base = Path::new("/work/base");
+        assert_eq!(
+            PackageManager::resolve_path_from_base("~otheruser/pkg", base),
+            base.join("~otheruser").join("pkg")
+        );
     }
 
     #[test]

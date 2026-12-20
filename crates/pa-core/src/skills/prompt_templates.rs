@@ -201,23 +201,8 @@ pub struct LoadPromptTemplatesOptions {
     pub include_defaults: bool,
 }
 
-fn normalize_path(input: &str) -> PathBuf {
-    let trimmed = input.trim();
-    let home = || pa_types::platform::home_dir().unwrap_or_default();
-    if trimmed == "~" {
-        return home();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home().join(rest);
-    }
-    if let Some(rest) = trimmed.strip_prefix('~') {
-        return home().join(rest);
-    }
-    PathBuf::from(trimmed)
-}
-
 fn resolve_prompt_path(path: &str, cwd: &Path) -> PathBuf {
-    let normalized = normalize_path(path);
+    let normalized = pa_types::platform::expand_tilde(path.trim());
     if normalized.is_absolute() {
         normalized
     } else {

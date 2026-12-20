@@ -170,12 +170,17 @@ fn prefix_ignore_pattern(line: &str, prefix: &str) -> Option<String> {
     } else if let Some(rest) = pattern.strip_prefix("\\!") {
         pattern = rest;
     }
-    if let Some(rest) = pattern.strip_prefix('/') {
-        pattern = rest;
+    let rooted = pattern.starts_with('/');
+    if rooted {
+        pattern = &pattern[1..];
     }
 
+    // A pattern without an inner '/' matches at any depth below its file.
+    let anywhere = !rooted && !pattern.trim_end_matches('/').contains('/');
     let prefixed = if prefix.is_empty() {
         pattern.to_string()
+    } else if anywhere {
+        format!("{prefix}**/{pattern}")
     } else {
         format!("{prefix}{pattern}")
     };

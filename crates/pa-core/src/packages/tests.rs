@@ -165,8 +165,11 @@ fn npm_install_list_remove_flow() {
         .expect("shim installs into its global root");
     assert!(installed.join("package.json").exists());
 
-    assert!(!manager.add_source_to_settings("npm:fake-pkg@2.0.0", UserOrProject::User));
-    assert_eq!(manager.list_configured_packages().len(), 1);
+    // A new pin replaces the configured entry instead of being dropped.
+    assert!(manager.add_source_to_settings("npm:fake-pkg@2.0.0", UserOrProject::User));
+    let configured = manager.list_configured_packages();
+    assert_eq!(configured.len(), 1);
+    assert_eq!(configured[0].source, "npm:fake-pkg@2.0.0");
 
     assert!(manager
         .remove_and_persist("npm:fake-pkg", UserOrProject::User)
@@ -175,6 +178,32 @@ fn npm_install_list_remove_flow() {
     let log = sandbox.log();
     assert!(log.contains("npm install -g fake-pkg\n"), "{log}");
     assert!(log.contains("npm uninstall -g fake-pkg\n"), "{log}");
+    assert_eq!(
+        log.matches("npm root -g\n").count(),
+        1,
+        "cached root: {log}"
+    );
+}
+
+#[test]
+fn resolve_reinstalls_only_an_unsatisfied_exact_pin() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("npm-resolve-pins");
+    let mut manager = sandbox.manager();
+    let installs = |sandbox: &Sandbox| sandbox.log().matches("npm install").count();
+    for (spec, reinstalls) in [
+        ("npm:fake-pkg@^1.0.0", false),
+        ("npm:fake-pkg@next", false),
+        ("npm:fake-pkg@1.0.0", false),
+        ("npm:fake-pkg@2.0.0", true),
+    ] {
+        manager
+            .install_and_persist(spec, UserOrProject::User)
+            .unwrap();
+        let before = installs(&sandbox);
+        manager.resolve().unwrap();
+        assert_eq!(installs(&sandbox) > before, reinstalls, "{spec}");
+    }
 }
 
 #[test]
@@ -213,6 +242,21 @@ fn npm_update_reinstalls_moved_versions() {
         sandbox.log().contains("npm install -g fake-pkg@latest\n"),
         "{}",
         sandbox.log()
+    );
+}
+
+#[test]
+fn updating_a_pinned_source_explains_the_pin() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("npm-update-pinned");
+    let mut manager = sandbox.manager();
+    manager
+        .install_and_persist("npm:fake-pkg@1.0.0", UserOrProject::User)
+        .unwrap();
+    let error = manager.update(Some("npm:fake-pkg")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "npm:fake-pkg is pinned; change the pin to update"
     );
 }
 
