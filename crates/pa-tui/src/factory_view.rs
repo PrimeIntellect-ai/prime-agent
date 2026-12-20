@@ -48,7 +48,7 @@ pub use library::{
     MALFORMED_OVERVIEW_REPLY_ERROR,
 };
 
-use blocks::{block_diagram, DiagramOverlay, OverlayChild, OverlayNode};
+use blocks::{block_diagram, DiagramOverlay, LayerNav, OverlayChild, OverlayNode};
 use diagram::{
     node_glyph, run_state_color, FactoryEdge, FactoryNodeState, FactoryState, FactoryTransition,
     FactoryUsage,
@@ -559,9 +559,6 @@ impl FactoryView {
         view
     }
 
-    /// The selectable rows in display order, flattened across panels:
-    /// each run's header, then its states whose node has a session
-    /// ([`FactoryNodeState::latest_child`]).
     /// The focused run: the selected row's run, else the first (the run
     /// view is the single-run detail; the machines list is the multi-run
     /// surface).
@@ -573,10 +570,6 @@ impl FactoryView {
             .or_else(|| self.runs.first().map(|run| run.run_id.as_str()));
         let id = run_id?;
         self.runs.iter().find(|run| run.run_id == id)
-    }
-
-    fn rows(&self) -> Vec<FactoryRow> {
-        self.focused_run().map(Self::run_rows).unwrap_or_default()
     }
 
     /// One run's walk rows: its header, then every state in declared
@@ -761,12 +754,8 @@ impl FactoryView {
         if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             return FactoryViewAction::Close;
         }
-        if kb.matches(key, "tui.select.up") {
-            self.move_selection(-1);
-            return FactoryViewAction::None;
-        }
-        if kb.matches(key, "tui.select.down") {
-            self.move_selection(1);
+        if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
+            self.step_layer(kb.matches(key, "tui.select.down"));
             return FactoryViewAction::None;
         }
         if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
@@ -776,6 +765,10 @@ impl FactoryView {
             return FactoryViewAction::Close;
         }
         match key {
+            "tab" | "shift+tab" => {
+                self.cycle_branch(key == "tab");
+                FactoryViewAction::None
+            }
             "o" => self.open_selected(),
             "r" => match self.selected_run() {
                 Some(run) if Self::available_actions(run).contains(&FactoryAction::Resume) => {
@@ -789,19 +782,58 @@ impl FactoryView {
         }
     }
 
-    /// One arrow step over the flattened rows; both ends clamp.
-    fn move_selection(&mut self, delta: isize) {
-        let rows = self.rows();
-        if rows.is_empty() {
-            return;
-        }
-        let current = self
+    /// The focused run's selected state index and the run's diagram layout
+    /// (the painted one: the same overlay sizes the same boxes).
+    fn selected_layout(&self) -> Option<(&FactoryRunSnapshot, Option<usize>, LayerNav)> {
+        let run = self.focused_run()?;
+        let state = self
             .selected
             .as_ref()
-            .and_then(|selected| rows.iter().position(|row| row == selected))
-            .unwrap_or(0);
-        let next = (current as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
-        self.selected = Some(rows[next].clone());
+            .and_then(|row| row.state_id.as_deref())
+            .and_then(|id| run.states.iter().position(|state| state.id == id));
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let overlay = Self::overlay_for(run);
+        let nav = block_diagram(&theme, &run.states, &run.transitions, None, Some(&overlay)).nav;
+        Some((run, state, nav))
+    }
+
+    /// ↑/↓: a state steps one diagram layer (never sideways across its
+    /// parallel siblings); ↓ from the header enters the first layer and ↑
+    /// from the first layer returns to it. The last layer clamps.
+    fn step_layer(&mut self, down: bool) {
+        let target = self
+            .selected_layout()
+            .and_then(|(run, state, nav)| match state {
+                None if down => nav.first().map(|next| Self::state_row(run, next)),
+                None => None,
+                Some(state) => match nav.step(state, down) {
+                    Some(next) => Some(Self::state_row(run, next)),
+                    None if !down => Some(FactoryRow::header(&run.run_id)),
+                    None => None,
+                },
+            });
+        if target.is_some() {
+            self.selected = target;
+        }
+    }
+
+    /// Tab/Shift+Tab: the selected state's layer cycles through its
+    /// parallel states, wrapping; inert on a header.
+    fn cycle_branch(&mut self, forward: bool) {
+        let target = self.selected_layout().and_then(|(run, state, nav)| {
+            nav.cycle(state?, forward)
+                .map(|next| Self::state_row(run, next))
+        });
+        if target.is_some() {
+            self.selected = target;
+        }
+    }
+
+    fn state_row(run: &FactoryRunSnapshot, state: usize) -> FactoryRow {
+        FactoryRow {
+            run_id: run.run_id.clone(),
+            state_id: Some(run.states[state].id.clone()),
+        }
     }
 
     /// Enter on a state row: open the node view (the shared inspection
@@ -1018,16 +1050,22 @@ impl FactoryView {
             );
         }
         let (open, back) = drill_keys(kb);
-        let mut parts = vec![
-            format!(
-                "{}/{} node",
-                key("tui.select.up", "\u{2191}"),
-                key("tui.select.down", "\u{2193}"),
-            ),
+        let mut parts = vec![format!(
+            "{}/{} node",
+            key("tui.select.up", "\u{2191}"),
+            key("tui.select.down", "\u{2193}"),
+        )];
+        if self
+            .selected_layout()
+            .is_some_and(|(_, _, nav)| nav.has_parallel())
+        {
+            parts.push("Tab/Shift+Tab branch".to_string());
+        }
+        parts.extend([
             format!("{open} node view"),
             "o open session".to_string(),
             format!("{back} back"),
-        ];
+        ]);
         if self
             .selected
             .as_ref()

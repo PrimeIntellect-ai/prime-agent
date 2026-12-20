@@ -1060,6 +1060,75 @@ fn the_run_ladder_follows_rebound_and_unbound_modal_keys() {
     );
 }
 
+/// Two parallel two-state branches between `start` and `end`: the layers
+/// are `start`, `a1 b1`, `a2 b2`, `end`.
+fn branching_machine() -> serde_json::Value {
+    let ids = ["start", "a1", "b1", "a2", "b2", "end"];
+    let edges = [
+        ("start", "a1"),
+        ("start", "b1"),
+        ("a1", "a2"),
+        ("b1", "b2"),
+        ("a2", "end"),
+        ("b2", "end"),
+    ];
+    json!({
+        "states": ids.map(|id| json!({"id": id, "entry": id == "start"})),
+        "transitions": edges.map(|(from, to)| json!({"from": from, "to": to, "on": "settled"})),
+        "order": ids,
+    })
+}
+
+/// ↑/↓ step one diagram layer and stay in the branch they walk (never
+/// sideways across parallel states); Tab/Shift+Tab cycle a layer's
+/// parallel states, wrapping both ways, and are inert on the header.
+#[test]
+fn up_down_step_layers_and_tab_cycles_parallel_branches() {
+    let mut snapshot = scripted_snapshot();
+    snapshot["machine"] = branching_machine();
+    snapshot["nodes"] = json!([]);
+    snapshot["activeNodes"] = json!([]);
+    snapshot["lastFired"] = json!([]);
+    let mut view = FactoryView::new(parse_factory_runs(&runs_response(&snapshot)), 80);
+    let mut press = |key: &str| {
+        let _ = view.handle_key(key, &kb());
+        selected_row(&view).1.unwrap_or_default()
+    };
+    assert_eq!(press("tab"), "", "Tab is inert on the header");
+    assert_eq!(press("down"), "start");
+    // Which branch ↓ enters is the closer box; it then stays in it.
+    let branch = press("down");
+    assert!(branch == "a1" || branch == "b1", "{branch}");
+    let (mine, other) = if branch == "a1" {
+        ("a2", "b2")
+    } else {
+        ("b2", "a2")
+    };
+    assert_eq!(press("down"), mine, "↓ stays in the branch");
+    assert_eq!(press("tab"), other);
+    assert_eq!(press("tab"), mine, "Tab wraps forward");
+    assert_eq!(press("shift+tab"), other, "Shift+Tab wraps backward");
+    assert_eq!(press("shift+tab"), mine);
+    assert_eq!(press("tab"), other);
+    assert_eq!(
+        press("up"),
+        format!("{}1", &other[..1]),
+        "↑ stays in the branch"
+    );
+    assert_eq!(press("down"), other);
+    assert_eq!(press("down"), "end");
+    assert_eq!(press("down"), "end", "the last layer clamps");
+    assert_eq!(press("tab"), "end", "a single-state layer does not cycle");
+    let back = press("up");
+    assert!(back == "a2" || back == "b2", "{back}");
+    assert_eq!(press("up"), format!("{}1", &back[..1]));
+    assert_eq!(press("up"), "start");
+    assert_eq!(press("up"), "", "↑ returns to the header");
+    let _ = press("down");
+    let _ = press("down");
+    assert!(view.hint(&kb()).0.contains("Tab/Shift+Tab branch"));
+}
+
 /// The accident this page had: on a live run, repeated navigation —
 /// →→, Enter Enter, on the header or a running state — never stops or
 /// resumes anything (paused, so both run actions are on offer).

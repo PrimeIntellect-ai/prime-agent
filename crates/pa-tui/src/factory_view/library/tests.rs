@@ -1728,6 +1728,55 @@ fn the_machine_ladder_follows_rebound_and_unbound_modal_keys() {
     assert!(text.contains("Enter open · Esc close"), "{text}");
 }
 
+/// The machine diagram walks by layer too: ↑/↓ step one layer and stay in
+/// the branch, Tab/Shift+Tab cycle the layer's parallel states, wrapping.
+#[test]
+fn the_diagram_steps_layers_and_tab_cycles_parallel_branches() {
+    let ids = ["start", "left", "right", "end"];
+    let edges = [
+        ("start", "left"),
+        ("start", "right"),
+        ("left", "end"),
+        ("right", "end"),
+    ];
+    let data = json!({
+        "runId": null,
+        "specId": "fork",
+        "state": null,
+        "machine": {
+            "states": ids.map(|id| json!({"id": id, "entry": id == "start"})),
+            "transitions": edges.map(|(from, to)| json!({"from": from, "to": to})),
+            "order": ids,
+        },
+        "nodes": [],
+    });
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 60);
+    view.apply_machines(vec![machine("fork", "user", "directory")], Vec::new());
+    view.apply_detail("fork", &data);
+    let mut press = |key: &str| {
+        assert_eq!(view.handle_key(key, &kb()), LibraryViewAction::None);
+        let text = plain(&view.render(&theme(), 120, &kb()));
+        ids.into_iter()
+            .find(|id| text.contains(&format!("\u{2503} {id}")))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(press("tab"), "start", "a single-state layer does not cycle");
+    let branch = press("down");
+    let other = if branch == "left" { "right" } else { "left" };
+    assert!(branch == "left" || branch == "right", "{branch}");
+    assert_eq!(press("tab"), other);
+    assert_eq!(press("tab"), branch, "Tab wraps forward");
+    assert_eq!(press("shift+tab"), other, "Shift+Tab wraps backward");
+    assert_eq!(press("down"), "end");
+    assert_eq!(press("down"), "end", "the last layer clamps");
+    let _ = press("up");
+    assert_eq!(press("up"), "start");
+    assert_eq!(press("up"), "start", "the first layer clamps");
+    let text = plain(&view.render(&theme(), 120, &kb()));
+    assert!(text.contains("Tab/Shift+Tab branch"), "{text}");
+}
+
 /// The files page scrolls by the document at the width it draws: on a
 /// narrow terminal, where the Markdown wraps to more rows, paging down
 /// still reaches the file's last line.
