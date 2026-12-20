@@ -1087,11 +1087,25 @@ async fn run_interactive_surface(
                 // An off-loop command holds the user's input queue until it folds: input replays
                 // in order against the state the command leaves (a wheel turn behind `/model`
                 // lands on the picker, not the transcript), while the frame, daemon events, and
-                // the command's cancel keys stay live. A cancel key anywhere in the held queue
-                // cancels: input typed before it must not keep a slow command alive.
-                let cancel = pending.iter().position(
-                    |input| matches!(input, UiInput::Key(key) if session.cancels_command(key, &view)),
-                );
+                // the command's cancel keys stay live. A cancel key anywhere in the held input
+                // (up to a headless barrier) cancels: input typed before it must not keep a slow
+                // command alive.
+                let cancel = pending
+                    .iter()
+                    .take_while(|input| {
+                        !matches!(
+                            input,
+                            UiInput::WaitIdle { .. }
+                                | UiInput::WaitRender { .. }
+                                | UiInput::WaitGone { .. }
+                                | UiInput::SettleIdle
+                                | UiInput::SubmitAndSettle { .. }
+                                | UiInput::HeadlessDone
+                        )
+                    })
+                    .position(
+                        |input| matches!(input, UiInput::Key(key) if session.cancels_command(key, &view)),
+                    );
                 if let Some(index) = cancel {
                     pending.remove(index);
                     session.cancel_command();
