@@ -49,27 +49,31 @@ pub fn install_git(
 ) -> Result<()> {
     let target_dir = git_install_path(source, scope, cwd, agent_dir);
     if target_dir.exists() {
-        // An existing checkout moves to a newly requested ref.
-        let Some(git_ref) = source.r#ref.as_deref() else {
+        let at_ref = source
+            .r#ref
+            .as_deref()
+            .is_none_or(|git_ref| checkout_is_at(&target_dir, git_ref));
+        if at_ref {
             return Ok(());
-        };
-        run_command("git", &["fetch", "--tags", "origin"], Some(&target_dir))?;
+        }
+        // A different ref installs fresh: if the install fails, the missing
+        // checkout makes the next resolve reinstall the configured pin.
+        std::fs::remove_dir_all(&target_dir)?;
+    }
+    if let Some(git_root) = git_install_root(scope, cwd, agent_dir) {
+        npm::ensure_gitignore(&git_root)?;
+    }
+    if let Some(parent) = target_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    run_command(
+        "git",
+        &["clone", &source.repo, &target_dir.display().to_string()],
+        None,
+    )?;
+    if let Some(git_ref) = source.r#ref.as_deref() {
         run_command("git", &["checkout", git_ref], Some(&target_dir))?;
-    } else {
-        if let Some(git_root) = git_install_root(scope, cwd, agent_dir) {
-            npm::ensure_gitignore(&git_root)?;
-        }
-        if let Some(parent) = target_dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        run_command(
-            "git",
-            &["clone", &source.repo, &target_dir.display().to_string()],
-            None,
-        )?;
-        if let Some(git_ref) = source.r#ref.as_deref() {
-            run_command("git", &["checkout", git_ref], Some(&target_dir))?;
-        }
     }
     let package_json = target_dir.join("package.json");
     if package_json.exists() {
@@ -83,6 +87,14 @@ pub fn install_git(
         )?;
     }
     Ok(())
+}
+
+/// Whether the checkout's HEAD is the commit `git_ref` names locally.
+fn checkout_is_at(checkout: &Path, git_ref: &str) -> bool {
+    let rev_parse =
+        |rev: &str| run_command_capture("git", &["rev-parse", rev], Some(checkout), None, &[]).ok();
+    let head = rev_parse("HEAD");
+    head.is_some() && head == rev_parse(&format!("{git_ref}^{{commit}}"))
 }
 
 /// The upstream target a git package updates against: the tracking branch
