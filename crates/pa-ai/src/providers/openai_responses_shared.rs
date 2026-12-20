@@ -228,10 +228,12 @@ pub fn convert_responses_messages(
         format!("{normalized_call_id}|{normalized_item_id}")
     };
 
-    let transformed =
-        transform_messages_with_normalizer(&context.messages, model, &|id, _model, source| {
-            Some(normalize_tool_call_id(id, source))
-        });
+    let transformed = transform_messages_with_normalizer(
+        &context.messages,
+        model,
+        true,
+        &|id, _model, source| Some(normalize_tool_call_id(id, source)),
+    );
 
     let include_system_prompt = options.include_system_prompt;
     if include_system_prompt {
@@ -734,6 +736,29 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn tool_result_execution_metadata_is_appended_in_band() {
+        let model = codex_model();
+        let mut metered = tool_result("call_x");
+        let Message::ToolResult(result) = &mut metered else {
+            unreachable!();
+        };
+        result.details = Some(json!({"status": "error", "durationMs": 125_000}));
+        let items = convert(
+            &model,
+            vec![
+                assistant(vec![tool_call("call_x"), tool_call("call_y")], &model.id),
+                metered,
+                tool_result("call_y"),
+            ],
+        );
+        assert_eq!(
+            items[2]["output"],
+            json!("ok\n<tool_metadata status=\"error\" duration=\"2m 5s\" lines=\"1\"/>")
+        );
+        assert_eq!(items[3]["output"], json!("ok"));
     }
 
     fn test_model(api: &str, provider: &str, id: &str) -> Model {

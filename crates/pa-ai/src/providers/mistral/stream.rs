@@ -254,7 +254,7 @@ async fn run_stream(
 
     let normalizer = MistralToolCallIdNormalizer::default();
     let transformed_messages =
-        transform_messages_with_normalizer(&context.messages, model, &|id, _, _| {
+        transform_messages_with_normalizer(&context.messages, model, true, &|id, _, _| {
             Some(normalizer.normalize(id))
         });
 
