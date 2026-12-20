@@ -515,7 +515,7 @@ impl FactoryView {
             viewport_rows,
             node: None,
         };
-        view.selected = view.rows().into_iter().next();
+        view.selected = view.runs.first().map(|run| FactoryRow::header(&run.run_id));
         view
     }
 
