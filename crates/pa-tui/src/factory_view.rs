@@ -707,19 +707,11 @@ impl FactoryView {
                 }
                 return FactoryViewAction::None;
             }
-            if kb.matches(key, "app.modal.back") {
-                if !node.step_back() {
-                    self.node = None;
-                }
-                return FactoryViewAction::None;
-            }
             // The files document is the ladder's leaf: nothing opens from it.
-            if node.files_open() {
-                return FactoryViewAction::None;
-            }
-            if kb.matches(key, "tui.select.confirm")
-                || kb.matches(key, "app.modal.open")
-                || key == "o"
+            if !node.files_open()
+                && (kb.matches(key, "tui.select.confirm")
+                    || kb.matches(key, "app.modal.open")
+                    || key == "o")
             {
                 return node
                     .selected_child()
@@ -728,6 +720,9 @@ impl FactoryView {
                             child_id: child_id.to_string(),
                         }
                     });
+            }
+            if kb.matches(key, "app.modal.back") && !node.step_back() {
+                self.node = None;
             }
             return FactoryViewAction::None;
         }

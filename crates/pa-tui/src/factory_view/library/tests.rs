@@ -1723,6 +1723,24 @@ fn the_machine_ladder_follows_rebound_and_unbound_modal_keys() {
         assert_eq!(view.handle_key(back, kb), LibraryViewAction::None);
         assert_eq!(view.handle_key(back, kb), LibraryViewAction::Close);
     }
+    // Selection and confirm bindings rebound onto the arrows keep their
+    // configured actions before the open and back steps.
+    let rebound = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(
+            json!({"tui.select.confirm": ["left"], "tui.select.pageDown": ["right"]}),
+        )
+        .unwrap(),
+    );
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 40);
+    view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+    assert_eq!(view.handle_key("left", &rebound), drill_into_rsi());
+    view.apply_detail("rsi", &design_detail());
+    assert_eq!(view.handle_key("right", &rebound), LibraryViewAction::None);
+    let diagram = plain(&view.render(&theme(), 120, &rebound));
+    assert!(!diagram.contains("Write the design."), "→ pages: {diagram}");
+    assert_eq!(view.handle_key("left", &rebound), LibraryViewAction::None);
+    let files = plain(&view.render(&theme(), 120, &rebound));
+    assert!(files.contains("Write the design."), "← opens: {files}");
     let view = LibraryView::new(Vec::new(), Vec::new(), 40);
     let text = plain(&view.render(&theme(), 120, &unbound));
     assert!(text.contains("Enter open · Esc close"), "{text}");

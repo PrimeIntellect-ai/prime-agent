@@ -637,9 +637,6 @@ impl LibraryView {
             self.move_selection(delta);
             return LibraryViewAction::None;
         }
-        if kb.matches(key, "app.modal.back") {
-            return LibraryViewAction::Close;
-        }
         if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
             // Enter acts on the selected row, so the mount's anchoring
             // ends with the act — the same release an arrow's move
@@ -695,6 +692,9 @@ impl LibraryView {
                 }
                 None => {}
             }
+        }
+        if kb.matches(key, "app.modal.back") {
+            return LibraryViewAction::Close;
         }
         LibraryViewAction::None
     }

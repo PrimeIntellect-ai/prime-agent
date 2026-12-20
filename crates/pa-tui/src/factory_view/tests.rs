@@ -1051,6 +1051,15 @@ fn the_run_ladder_follows_rebound_and_unbound_modal_keys() {
         assert_eq!(view.handle_key("left", kb), FactoryViewAction::None);
         assert_eq!(view.handle_key(back, kb), FactoryViewAction::Close);
     }
+    // A confirm rebound onto ← still opens before the back step.
+    let confirm_left = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"tui.select.confirm": ["left"]})).unwrap(),
+    );
+    let mut view = FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
+    let _ = view.handle_key("down", &confirm_left);
+    assert_eq!(view.handle_key("left", &confirm_left), open_collect_node());
+    view.node = Some(collect_node());
+    assert_eq!(view.handle_key("left", &confirm_left), open_collect_child());
     let mut view = FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
     let _ = view.handle_key("down", &unbound);
     let hint = view.hint(&unbound).0;

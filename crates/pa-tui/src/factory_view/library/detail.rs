@@ -186,11 +186,15 @@ impl DetailView {
         let down = kb.matches(key, "tui.select.down");
         let page_up = kb.matches(key, "tui.select.pageUp");
         let page_down = kb.matches(key, "tui.select.pageDown");
-        // The configured moves keep a rebound ← before the back step.
+        // The configured moves and confirm keep a rebound arrow before the
+        // open and back steps.
         let moves = up || down || page_up || page_down;
+        let opens = !self.files_open
+            && (kb.matches(key, "tui.select.confirm")
+                || (!moves && kb.matches(key, "app.modal.open")));
         if key == "ctrl+c"
             || kb.matches(key, "tui.select.cancel")
-            || (!moves && kb.matches(key, "app.modal.back"))
+            || (!moves && !opens && kb.matches(key, "app.modal.back"))
         {
             if self.files_open {
                 self.files_open = false;
@@ -214,7 +218,7 @@ impl DetailView {
                 as usize;
             return DetailKey::Handled;
         }
-        if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
+        if opens {
             self.files_open = true;
             self.files_scroll = 0;
             return DetailKey::Handled;
