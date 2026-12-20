@@ -13,6 +13,9 @@ use crate::backpressure::RouteAdmission;
 use crate::protocol::{response_failure, response_line, response_success};
 use crate::supervisor::{Supervisor, ROUTE_TIMEOUT_MS};
 
+const ACQUISITION_INVALIDATED: &str =
+    "Session input pause acquisition was invalidated before completion";
+
 /// Per-client-connection state the pause leases read: the connection
 /// identity the lease keys embed, the epoch a detach bumps (in-flight
 /// acquires invalidate instead of recording), and the detaching sessions.
@@ -102,6 +105,9 @@ pub(crate) struct SupervisorPauseEntry {
     requested_active_session_id: String,
     /// The client's raw lease key (the dedupe key).
     lease_key: String,
+    /// Releases admitted for this lease that have not finished: while any
+    /// is in flight, an acquire never dedupes onto the lease.
+    releases_in_flight: u32,
 }
 
 impl Supervisor {
@@ -159,10 +165,17 @@ impl Supervisor {
         }
         let owner_connection = connection.connection_id().to_string();
         let owner_client = effective_client_id.to_string();
+        let epoch = connection.pause_epoch();
         let gate = self.input_pauses.worker_gate(&resident.worker_id);
         let _serial = gate.lock().await;
+        // A detach or disconnect while this acquire waited on the gate already
+        // ran its cleanup: pausing the worker now would leave nobody to release it.
+        if connection.pause_epoch() != epoch {
+            return Self::pause_failure(command_id, type_name, ACQUISITION_INVALIDATED);
+        }
         // The identical-lease dedupe (TS `existing`): the same connection,
-        // worker, session, and lease key answers the recorded pause id.
+        // worker, session, and lease key answers the recorded pause id; a
+        // lease with a release in flight is on its way out.
         {
             let pauses = self.input_pauses.leases.lock().await;
             for (pause_id, entry) in pauses.iter() {
@@ -170,12 +183,12 @@ impl Supervisor {
                     && entry.worker_id == resident.worker_id
                     && entry.active_session_id == resolved
                     && entry.lease_key == *lease_key
+                    && entry.releases_in_flight == 0
                 {
                     return Self::pause_success(command_id, type_name, pause_id);
                 }
             }
         }
-        let epoch = connection.pause_epoch();
         let rewritten_lease =
             serde_json::to_string(&json!([owner_connection, owner_client, lease_key]))
                 .expect("lease key serializes");
@@ -226,16 +239,13 @@ impl Supervisor {
                 active_session_id: resolved,
                 requested_active_session_id: active_session_id.clone(),
                 lease_key: lease_key.clone(),
+                releases_in_flight: 0,
             },
         );
         if invalidated {
             // The lease is recorded so the disconnect cleanup releases it,
             // but the client sees the TS invalidation error.
-            return Self::pause_failure(
-                command_id,
-                type_name,
-                "Session input pause acquisition was invalidated before completion",
-            );
+            return Self::pause_failure(command_id, type_name, ACQUISITION_INVALIDATED);
         }
         (vec![response_line(&response)], false)
     }
@@ -261,10 +271,12 @@ impl Supervisor {
             return Self::pause_failure(command_id, type_name, "invalid command");
         };
         // The table lock is never held across the worker round-trip: the
-        // worker's gate orders this release with that worker's acquires.
+        // worker's gate orders this release with that worker's acquires, and
+        // the in-flight count, taken with the lookup, keeps an acquire that
+        // wins the gate from deduping onto the lease.
         let worker_id = {
-            let pauses = self.input_pauses.leases.lock().await;
-            let Some(entry) = pauses.get(pause_id) else {
+            let mut pauses = self.input_pauses.leases.lock().await;
+            let Some(entry) = pauses.get_mut(pause_id) else {
                 return Self::pause_plain_success(command_id, type_name);
             };
             if entry.owner_connection_id != connection.connection_id() {
@@ -283,11 +295,29 @@ impl Supervisor {
                     &format!("Session input pause belongs to another session: {pause_id}"),
                 );
             }
+            entry.releases_in_flight += 1;
             entry.worker_id.clone()
         };
         let gate = self.input_pauses.worker_gate(&worker_id);
         let _serial = gate.lock().await;
-        // A release that held the gate first may have dropped the lease.
+        let (lines, close) = self
+            .release_session_input_pause_gated(pause_id, command_id, type_name, &mut enqueue_done)
+            .await;
+        if let Some(entry) = self.input_pauses.leases.lock().await.get_mut(pause_id) {
+            entry.releases_in_flight -= 1;
+        }
+        (lines, close)
+    }
+
+    /// The release's worker round-trip, under the worker's gate: a release
+    /// that held the gate first may have dropped the lease already.
+    async fn release_session_input_pause_gated(
+        self: &Arc<Self>,
+        pause_id: &str,
+        command_id: &str,
+        type_name: &str,
+        enqueue_done: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> (Vec<Value>, bool) {
         let Some(entry) = self.input_pauses.leases.lock().await.get(pause_id).cloned() else {
             return Self::pause_plain_success(command_id, type_name);
         };
@@ -309,7 +339,7 @@ impl Supervisor {
                 payload,
                 ROUTE_TIMEOUT_MS,
                 RouteAdmission::ClientRequest,
-                &mut enqueue_done,
+                enqueue_done,
             )
             .await;
         if matches!(&response, Ok(response) if response.success) {
@@ -481,6 +511,7 @@ mod tests {
             active_session_id: worker_id.to_string(),
             requested_active_session_id: worker_id.to_string(),
             lease_key: "key".to_string(),
+            releases_in_flight: 0,
         }
     }
 
@@ -574,14 +605,10 @@ mod tests {
         routed_rx
             .await
             .expect("the slow release reaches the worker");
-        assert!(
-            supervisor
-                .input_pauses
-                .leases
-                .lock()
-                .await
-                .contains_key("p-slow"),
-            "an in-flight release stays visible to disconnect cleanup"
+        assert_eq!(
+            supervisor.input_pauses.leases.lock().await["p-slow"].releases_in_flight,
+            1,
+            "an in-flight release stays visible to disconnect cleanup, out of the acquire dedupe"
         );
         let (lines, _) = tokio::time::timeout(
             Duration::from_secs(2),
@@ -602,7 +629,9 @@ mod tests {
         assert_eq!(lines[0]["success"], json!(false));
         let leases = supervisor.input_pauses.leases.lock().await;
         assert!(
-            leases.contains_key("p-slow"),
+            leases
+                .get("p-slow")
+                .is_some_and(|lease| lease.releases_in_flight == 0),
             "a refused release keeps its lease"
         );
         assert!(!leases.contains_key("p-gone"));
