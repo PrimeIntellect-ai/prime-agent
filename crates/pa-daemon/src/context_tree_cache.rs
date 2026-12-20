@@ -6,12 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 
+use crate::rlm_ledger::RlmSpawnLedger;
 use crate::state_getters::empty_usage;
 
 /// The refresh poke window: a read older than this re-arms the background
@@ -36,9 +37,12 @@ pub(crate) struct CachedWalk {
 
 /// The per-worker context-tree cache: the data swap under a std mutex
 /// (never held across an await) plus the single-flight refresh guard.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ContextTreeCache {
     state: Mutex<Option<CachedWalk>>,
+    /// The spawn ledger the walks and the usage reads share: one cached
+    /// replay per worker instead of a full replay per walk.
+    spawns: OnceLock<Arc<RlmSpawnLedger>>,
     refresh: tokio::sync::Mutex<()>,
     /// Child ids invalidated since the last walk stored: an in-flight walk
     /// that started BEFORE a deletion must not republish the child.
@@ -56,6 +60,17 @@ pub(crate) struct ContextTreeCache {
 impl ContextTreeCache {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// The worker's spawn ledger over the default sessions dir.
+    pub(crate) fn spawn_ledger(&self, agent_dir: &Path) -> Arc<RlmSpawnLedger> {
+        Arc::clone(self.spawns.get_or_init(|| {
+            Arc::new(RlmSpawnLedger::new(
+                agent_dir,
+                &agent_dir.join("sessions"),
+                |_| {},
+            ))
+        }))
     }
 
     /// Assemble the `get_context_tree` children from the cache and the fresh
@@ -260,11 +275,13 @@ impl ContextTreeCache {
                 }
                 let snapshots = engine.rlm_child_snapshots().await;
                 let registry_dir = agent_dir.clone();
+                let spawns = cache.spawn_ledger(&agent_dir);
                 let walk_session_id = session_id.clone();
                 let walk_session_file = session_file.clone();
                 let walk = tokio::task::spawn_blocking(move || {
                     walk_children(
                         &registry_dir,
+                        &spawns,
                         &walk_session_id,
                         &snapshots,
                         walk_session_file.as_deref(),
@@ -329,6 +346,7 @@ impl ContextTreeCache {
 /// session's artifact tree, and the session's deleted rows. Blocking pool only.
 fn walk_children(
     agent_dir: &Path,
+    spawns: &Arc<RlmSpawnLedger>,
     session_id: &str,
     snapshots: &[Value],
     session_file: Option<&Path>,
@@ -339,15 +357,7 @@ fn walk_children(
     // through their deleted rows: the ledger keys both by the deleted child's
     // parent session file, so this session's deletions resolve here and each
     // recursion level its own.
-    let sessions_dir = agent_dir.join("sessions");
-    let ledger = crate::context_tree_children::ContextLedger::read(
-        &Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
-            agent_dir,
-            &sessions_dir,
-            |_| {},
-        )),
-        agent_dir,
-    );
+    let ledger = crate::context_tree_children::ContextLedger::read(spawns, agent_dir);
     let mut skip_ids: HashSet<String> = snapshots
         .iter()
         .filter_map(|child| child.get("id").and_then(Value::as_str))
@@ -680,7 +690,11 @@ mod tests {
             state_id: "build".to_string(),
             contract: None,
         };
-        let ledger = crate::rlm_ledger::RlmSpawnLedger::new(&agent_dir, &sessions_dir, |_| {});
+        let ledger = Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
+            &agent_dir,
+            &sessions_dir,
+            |_| {},
+        ));
         for (child_id, file) in [("sub-live", &live_file), ("sub-gone", &gone_file)] {
             ledger
                 .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
@@ -726,7 +740,8 @@ mod tests {
             )
             .unwrap();
 
-        let walk = walk_children(&agent_dir, "01a0root-0000", &[], Some(&root_file)).unwrap();
+        let walk =
+            walk_children(&agent_dir, &ledger, "01a0root-0000", &[], Some(&root_file)).unwrap();
         let live_nodes = walk.live_nodes;
         let persisted = walk.persisted;
         assert!(live_nodes.is_empty());
@@ -774,8 +789,11 @@ mod tests {
         let child = agent_dir.join("session-artifacts/parent/sub-old/child.jsonl");
         write_session(&parent, "parent", 0.5);
         write_session(&child, "child", 0.125);
-        let ledger =
-            crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, &agent_dir.join("sessions"), |_| {});
+        let ledger = Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
+            agent_dir,
+            &agent_dir.join("sessions"),
+            |_| {},
+        ));
         ledger
             .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
                 child_id: "sub-old".into(),
@@ -801,6 +819,7 @@ mod tests {
             "sessionDir": child.parent().unwrap()});
         let walk = walk_children(
             agent_dir,
+            &ledger,
             "parent",
             std::slice::from_ref(&stale),
             Some(&parent),
@@ -850,8 +869,11 @@ mod tests {
         let agent_dir = root.path();
         let parent = agent_dir.join("sessions/parent.jsonl");
         write_session(&parent, "parent", 0.5);
-        let ledger =
-            crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, &agent_dir.join("sessions"), |_| {});
+        let ledger = Arc::new(crate::rlm_ledger::RlmSpawnLedger::new(
+            agent_dir,
+            &agent_dir.join("sessions"),
+            |_| {},
+        ));
         for (id, cost) in [("first", 0.125), ("second", 0.25)] {
             let child = agent_dir.join(format!("session-artifacts/parent/{id}/{id}.jsonl"));
             write_session(&child, id, cost);
@@ -877,7 +899,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let nodes = walk_children(agent_dir, "parent", &[], Some(&parent))
+        let nodes = walk_children(agent_dir, &ledger, "parent", &[], Some(&parent))
             .unwrap()
             .persisted;
         assert_eq!(nodes.len(), 2);

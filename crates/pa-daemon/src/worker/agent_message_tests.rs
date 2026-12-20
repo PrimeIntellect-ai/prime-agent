@@ -86,6 +86,7 @@ async fn deliver_message_answers_the_ts_receipt_shape() {
     );
     assert_eq!(data["target"]["activeSessionId"], "target-session");
     assert_eq!(data["target"]["sessionName"], "target");
+    assert_eq!(data["target"]["runtimeKind"], "top-level");
     assert!(!data["target"]["sessionId"]
         .as_str()
         .unwrap_or_default()

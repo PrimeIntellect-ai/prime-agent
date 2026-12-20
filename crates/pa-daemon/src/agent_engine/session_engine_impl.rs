@@ -557,13 +557,7 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn supported_thinking_levels(&self) -> Option<Vec<String>> {
-        let model = self.resolve_model().ok()?;
-        Some(
-            pa_ai::models::get_supported_thinking_levels(&model)
-                .into_iter()
-                .map(|level| level.wire_name().to_string())
-                .collect(),
-        )
+        self.resolve_model().ok().as_ref().map(thinking_level_names)
     }
 
     fn switch_thinking_level(&self, level: pa_types::ai::ModelThinkingLevel) -> bool {
@@ -646,14 +640,21 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn model_metadata(&self) -> Option<Value> {
-        let model = self.resolve_model().ok()?;
-        Some(json!({
-            "id": model.id,
-            "name": model.name,
-            "api": model.api,
-            "provider": model.provider,
-            "reasoning": model.reasoning,
-        }))
+        self.resolve_model().ok().as_ref().map(model_metadata_value)
+    }
+
+    fn model_details(
+        &self,
+        thinking_levels: bool,
+    ) -> (Option<Value>, Option<u64>, Option<Vec<String>>) {
+        let Ok(model) = self.resolve_model() else {
+            return (None, None, None);
+        };
+        (
+            Some(model_metadata_value(&model)),
+            Some(model.context_window),
+            thinking_levels.then(|| thinking_level_names(&model)),
+        )
     }
 
     fn is_quota_parked(&self) -> bool {
@@ -1679,6 +1680,25 @@ impl SessionEngine for AgentSessionEngine {
             }
         }
     }
+}
+
+/// The connection-state wire data of a resolved model (`{ id, provider, reasoning }`, ...).
+fn model_metadata_value(model: &pa_types::ai::Model) -> Value {
+    json!({
+        "id": model.id,
+        "name": model.name,
+        "api": model.api,
+        "provider": model.provider,
+        "reasoning": model.reasoning,
+    })
+}
+
+/// A resolved model's supported thinking levels as wire names.
+fn thinking_level_names(model: &pa_types::ai::Model) -> Vec<String> {
+    pa_ai::models::get_supported_thinking_levels(model)
+        .into_iter()
+        .map(|level| level.wire_name().to_string())
+        .collect()
 }
 
 /// The daemon-log line for an injected custom row that failed to parse:

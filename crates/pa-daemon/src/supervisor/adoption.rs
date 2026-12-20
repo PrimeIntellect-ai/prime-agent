@@ -797,28 +797,29 @@ impl Supervisor {
         match parent.filter(|parent| !parent.is_empty()) {
             Some(parent) => {
                 let ledger = self.rlm_spawn_ledger_for(None).await?;
-                ledger
-                    .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
-                        child_id: child_id.clone(),
-                        parent: parent.to_string(),
-                        child: child.to_string(),
-                        depth,
-                        name: session_name.clone(),
-                        factory: metadata
-                            .get("factory")
-                            .and_then(|factory| serde_json::from_value(factory.clone()).ok()),
-                        decision_child: config
-                            .as_ref()
-                            .and_then(|config| config.get("decisionChild"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        refine_child,
-                        subagent_effort: config
-                            .as_ref()
-                            .and_then(|config| config.get("subagentEffort"))
-                            .and_then(Value::as_str)
-                            .and_then(pa_types::ai::subagent_effort_from_str),
-                    })
+                let input = crate::rlm_ledger::RlmSpawnInput {
+                    child_id: child_id.clone(),
+                    parent: parent.to_string(),
+                    child: child.to_string(),
+                    depth,
+                    name: session_name.clone(),
+                    factory: metadata
+                        .get("factory")
+                        .and_then(|factory| serde_json::from_value(factory.clone()).ok()),
+                    decision_child: config
+                        .as_ref()
+                        .and_then(|config| config.get("decisionChild"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    refine_child,
+                    subagent_effort: config
+                        .as_ref()
+                        .and_then(|config| config.get("subagentEffort"))
+                        .and_then(Value::as_str)
+                        .and_then(pa_types::ai::subagent_effort_from_str),
+                };
+                tokio::task::spawn_blocking(move || ledger.append_spawn(&input))
+                    .await?
                     .inspect_err(|error| {
                         self.log_line(&format!("failed to append RLM ledger spawn: {error:#}"));
                     })?;
@@ -854,16 +855,19 @@ impl Supervisor {
                 .and_then(Value::as_u64)
                 .unwrap_or_else(crate::util::now_ms),
         };
-        let written =
-            crate::rlm_ledger::write_rlm_subagent_display(&display).inspect_err(|error| {
-                self.log_line(&format!(
-                    "failed to persist RLM subagent display entry: {error:#}"
-                ));
-            })?;
+        let display_child_id = display.child_id.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            crate::rlm_ledger::write_rlm_subagent_display(&display)
+        })
+        .await?
+        .inspect_err(|error| {
+            self.log_line(&format!(
+                "failed to persist RLM subagent display entry: {error:#}"
+            ));
+        })?;
         if !written {
             self.log_line(&format!(
-                "skipped RLM subagent display entry for {}: deleted tombstone exists",
-                display.child_id
+                "skipped RLM subagent display entry for {display_child_id}: deleted tombstone exists"
             ));
         }
         Ok(())

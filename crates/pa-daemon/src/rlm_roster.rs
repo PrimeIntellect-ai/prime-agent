@@ -13,7 +13,8 @@ use crate::rlm_ledger::{
     read_legacy_registry, read_rlm_subagent_display, LegacyRlmSubagentEntry, RlmLedgerEdge,
     RlmSpawnLedger,
 };
-use crate::session_store::{read_session_info, SessionInfo};
+use crate::session_scan::read_session_info_backfilled;
+use crate::session_store::SessionInfo;
 
 /// Hydration metadata fields beyond the edge (prompt, model, node ids):
 /// display-grade, never topology.
@@ -93,7 +94,7 @@ pub fn walk_passive_rlm_children(
                 queue.push(child);
                 continue;
             }
-            let Some(info) = read_session_info(&child) else {
+            let Some(info) = read_session_info_backfilled(&child) else {
                 continue;
             };
             let metadata = rlm_child_metadata(edge, &mut registry_cache);
@@ -230,6 +231,7 @@ pub fn passive_child_info(child: &PassiveRlmChild) -> SessionInfo {
 mod tests {
     use super::*;
     use crate::rlm_ledger::{RlmLedgerDeleteReason, RlmSpawnInput};
+    use crate::session_store::read_session_info;
     use serde_json::json;
     use std::fs;
 
@@ -388,6 +390,12 @@ mod tests {
         assert_eq!(walked[0].edge.depth, 1);
         assert_eq!(walked[1].edge.child_id, "sub-2");
         assert_eq!(walked[1].edge.depth, 2);
+        // Only Unix certifies a fold state, so only Unix has one to persist.
+        #[cfg(unix)]
+        assert!(
+            child.with_extension("info-cache.json").is_file(),
+            "the cold passive read backfills the child's sidecar"
+        );
 
         // A resident child contributes no row but stays a walk root for
         // its own children; a resident parent keys parentActiveSessionId.
