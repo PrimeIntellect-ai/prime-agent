@@ -3,13 +3,10 @@
 //! headless renderer.
 use super::{
     build_layout, mpsc, pad_line, section_title, str_width, truncate_text, AgentsDetailMode,
-    AgentsStep, AgentsViewMode, AgentsViewRow, AgentsViewUiMode, Composer, Duration, Line,
-    MetricsPlacement, Result, RowKind, RowLayout, Section, Theme, ThemeColor, UiInput, Value,
+    AgentsStep, AgentsViewMode, AgentsViewRow, AgentsViewUiMode, Composer, Duration, Line, Result,
+    RowKind, RowLayout, Section, Theme, ThemeColor, UiInput, Value,
 };
-use crate::agents_view_state::{
-    has_metrics_line, pad_start, sub_line_indent, sub_line_tokens_width, token_cells,
-    MetricsLayout, TOKEN_LABELS,
-};
+use crate::agents_view_state::{context_percent, metrics_cell, pad_start, MetricsColumn};
 
 impl AgentsViewMode {
     pub(super) fn render_frame(
@@ -294,9 +291,6 @@ impl AgentsViewMode {
             Heading(Section),
             ShellsHeading(usize),
             Row(usize, &'a AgentsViewRow),
-            /// The detail mode's metrics line under its row (the same row index: both lines
-            /// select, open, and hover as one row).
-            Metrics(usize, &'a AgentsViewRow),
             /// One note line of the selected row's expansion; one item per
             /// line so the viewport clips at line granularity.
             Detail(Line),
@@ -304,7 +298,6 @@ impl AgentsViewMode {
         // The click surface records this render's visible rows; the early exits below leave it
         // empty.
         self.click_rows.clear();
-        self.metrics_sub_line = false;
         if max_rows == 0 {
             return Vec::new();
         }
@@ -324,13 +317,9 @@ impl AgentsViewMode {
             return vec![vec![self.theme.fg(ThemeColor::Dim, text.to_string())]];
         }
         let mut layout = build_layout(&self.rows, width);
-        if self.detail_mode == AgentsDetailMode::Detail {
+        if self.detail_mode != AgentsDetailMode::Concise {
             layout.add_metrics(&self.rows, width);
         }
-        let sub_line = layout
-            .metrics
-            .is_some_and(|metrics| metrics.placement == MetricsPlacement::SubLine);
-        self.metrics_sub_line = sub_line;
         let mut note_details = self
             .rows
             .get(self.selected)
@@ -384,9 +373,6 @@ impl AgentsViewMode {
                     }
                     if include {
                         display.push(DisplayItem::Row(index, row));
-                        if sub_line && has_metrics_line(row) {
-                            display.push(DisplayItem::Metrics(index, row));
-                        }
                         if index == self.selected {
                             if let Some(details) = note_details.take() {
                                 display.extend(details.into_iter().map(DisplayItem::Detail));
@@ -398,9 +384,6 @@ impl AgentsViewMode {
         } else {
             for (index, row) in self.rows.iter().enumerate() {
                 display.push(DisplayItem::Row(index, row));
-                if sub_line && has_metrics_line(row) {
-                    display.push(DisplayItem::Metrics(index, row));
-                }
                 if index == self.selected {
                     if let Some(details) = note_details.take() {
                         display.extend(details.into_iter().map(DisplayItem::Detail));
@@ -426,12 +409,7 @@ impl AgentsViewMode {
             .iter()
             .filter(|item| matches!(item, DisplayItem::Detail(_)))
             .count() as isize;
-        // The selected row's metrics line sits between the row and its notes.
-        let selected_metrics = usize::try_from(selected_display_index + 1)
-            .ok()
-            .and_then(|next| display.get(next))
-            .is_some_and(|item| matches!(item, DisplayItem::Metrics(..)));
-        let block_end = selected_display_index + isize::from(selected_metrics) + detail_count;
+        let block_end = selected_display_index + detail_count;
         let anchor = selected_display_index - (visible_rows / 2) as isize;
         let upper = display.len() as isize - visible_rows as isize;
         let start = anchor.min(upper).max(0) as usize;
@@ -457,10 +435,6 @@ impl AgentsViewMode {
             } else {
                 start
             };
-            // A metrics line never shows at the top without its row.
-            if matches!(display.get(slice_start), Some(DisplayItem::Metrics(..))) {
-                slice_start -= 1;
-            }
             slice_end = (slice_start + content_rows).min(display.len());
             let leading = slice_start > 0 && visible_rows > 1;
             let trailing = slice_end < display.len() && visible_rows > 2;
@@ -476,20 +450,6 @@ impl AgentsViewMode {
         let shift = header_rows + usize::from(show_leading);
         let mut lines: Vec<Line> = Vec::with_capacity(content_rows);
         let mut click_rows: Vec<(usize, usize)> = Vec::new();
-        // The row the mouse rests on (operator directive 2026-09-29): its frame position picks
-        // it, and the band rides every line of that row.
-        let hovered_index = self.hover_row.and_then(|hover| {
-            display[slice_start..slice_end].iter().enumerate().find_map(
-                |(local, item)| match item {
-                    DisplayItem::Row(index, _) | DisplayItem::Metrics(index, _)
-                        if frame_row + local + shift == hover =>
-                    {
-                        Some(*index)
-                    }
-                    _ => None,
-                },
-            )
-        });
         for item in &display[slice_start..slice_end] {
             let local = lines.len();
             match item {
@@ -511,20 +471,16 @@ impl AgentsViewMode {
                     )]);
                 }
                 DisplayItem::Row(index, row) => {
-                    let hovered = hovered_index == Some(*index);
+                    // The row's frame position carries the hover (operator directive
+                    // 2026-09-29): the light band rides the row the mouse rests on.
+                    let frame_position = frame_row + local + shift;
+                    let hovered = self.hover_row == Some(frame_position);
                     lines.push(self.render_row(row, &layout, width, hovered));
                     // Only selectable rows open on a click (a program
                     // row is read-only context).
                     if row.selectable() {
                         click_rows.push((local, *index));
                     }
-                }
-                DisplayItem::Metrics(index, row) => {
-                    let hovered = hovered_index == Some(*index);
-                    if let Some(metrics) = layout.metrics.as_ref() {
-                        lines.push(self.render_metrics_line(row, &layout, metrics, width, hovered));
-                    }
-                    click_rows.push((local, *index));
                 }
                 DisplayItem::Detail(detail) => {
                     lines.push(detail.clone());
@@ -622,7 +578,7 @@ impl AgentsViewMode {
                             .unwrap_or_default(),
                     ),
                 ];
-                self.push_inline_metrics(&mut line, row, layout);
+                self.push_metrics(&mut line, row, layout);
                 // The summary rows always pad to the full width; the finish adds the bands.
                 let line = pad_line(line, width);
                 return finish_session_row(theme, line, selected, hovered, width);
@@ -801,108 +757,31 @@ impl AgentsViewMode {
             .cloned()
             .unwrap_or_default();
         line.push(theme.fg(ThemeColor::Dim, details));
-        self.push_inline_metrics(&mut line, row, layout);
+        self.push_metrics(&mut line, row, layout);
         finish_session_row(theme, line, selected, hovered, width)
     }
 
-    /// The detail mode's inline cells after Age: the row's token split and, on agent rows, its
-    /// context bar. Summary rows bill their descendants' tokens and carry no context.
-    fn push_inline_metrics(&self, line: &mut Line, row: &AgentsViewRow, layout: &RowLayout) {
-        let Some(metrics) = layout
-            .metrics
-            .filter(|metrics| metrics.placement == MetricsPlacement::Inline)
-        else {
+    /// The detail mode's cells after Age, right-aligned in the visible columns: the token
+    /// split dim, the context colored by its share of the window (muted below 70%, warning below
+    /// 90%, error from 90%). A summary row's tokens are its descendants'; it has no context.
+    fn push_metrics(&self, line: &mut Line, row: &AgentsViewRow, layout: &RowLayout) {
+        let Some(metrics) = layout.metrics.as_ref() else {
             return;
         };
-        let agent = has_metrics_line(row);
-        if !agent && row.tokens.is_none() {
-            return;
-        }
-        for (cell, cell_width) in token_cells(row).iter().zip(metrics.token_widths) {
-            line.push(crate::Span::raw("  ".to_string()));
-            line.push(self.theme.fg(ThemeColor::Dim, pad_start(cell, cell_width)));
-        }
-        if agent {
-            line.push(crate::Span::raw("  ".to_string()));
-            line.extend(self.context_spans(row, &metrics));
-        }
-    }
-
-    /// The detail mode's second line under an agent row: `in · out · cached · total` at the
-    /// title column, the context cell right-aligned to the concise columns' end (under
-    /// Cost/Age), clipped to the pane.
-    fn render_metrics_line(
-        &self,
-        row: &AgentsViewRow,
-        layout: &RowLayout,
-        metrics: &MetricsLayout,
-        width: usize,
-        hovered: bool,
-    ) -> Line {
-        let theme = &self.theme;
-        let indent = sub_line_indent(row.depth);
-        let mut line: Line = vec![crate::Span::raw(" ".repeat(indent))];
-        let cells = TOKEN_LABELS
-            .iter()
-            .zip(token_cells(row))
-            .zip(metrics.token_widths);
-        for (position, ((label, cell), cell_width)) in cells.enumerate() {
-            if position > 0 {
-                line.push(theme.fg(ThemeColor::Dim, " \u{b7} ".to_string()));
-            }
-            line.push(theme.fg(ThemeColor::Dim, format!("{label} ")));
-            line.push(theme.fg(ThemeColor::Muted, pad_start(&cell, cell_width)));
-        }
-        let used = indent + sub_line_tokens_width(&metrics.token_widths);
-        let end = layout.content_width.min(width);
-        let gap = end.saturating_sub(used + metrics.context_width()).max(2);
-        line.push(crate::Span::raw(" ".repeat(gap)));
-        line.extend(self.context_spans(row, metrics));
-        let line = crate::width::slice_line_by_column_strict(&line, 0, width, true);
-        let selected = Some(row.identity.as_str())
-            == self.rows.get(self.selected).map(|r| r.identity.as_str());
-        finish_session_row(theme, line, selected, hovered, width)
-    }
-
-    /// The context cell, right-aligned to its width: a thin bar and the percent of the model's
-    /// window (muted below 70%, warning below 90%, error from 90%), the bare size when the
-    /// window is unknown, `—` when no reply measured the context yet.
-    fn context_spans(&self, row: &AgentsViewRow, metrics: &MetricsLayout) -> Vec<crate::Span> {
-        let theme = &self.theme;
-        let width = metrics.context_width();
-        let window = row.context_window.filter(|window| *window > 0);
-        match (row.context_tokens, window) {
-            (Some(tokens), Some(window)) => {
-                let bar = metrics.bar_width as u64;
-                let percent = (tokens.saturating_mul(100) + window / 2) / window;
-                let halves = ((tokens.saturating_mul(2 * bar) + window / 2) / window).min(2 * bar);
-                let color = match percent {
-                    0..70 => ThemeColor::Muted,
-                    70..90 => ThemeColor::Warning,
-                    _ => ThemeColor::Error,
-                };
-                let mut fill = "\u{2501}".repeat((halves / 2) as usize);
-                if halves % 2 == 1 {
-                    fill.push('\u{2578}');
+        for (column, cell_width) in &metrics.columns {
+            let cell = metrics_cell(row, *column);
+            let color = match (row.context_tokens, row.context_window) {
+                (Some(tokens), Some(window)) if *column == MetricsColumn::Context && window > 0 => {
+                    match context_percent(tokens, window) {
+                        0..70 => ThemeColor::Muted,
+                        70..90 => ThemeColor::Warning,
+                        _ => ThemeColor::Error,
+                    }
                 }
-                let track = "\u{2500}".repeat((bar - halves.div_ceil(2)) as usize);
-                vec![
-                    theme.fg(color, fill),
-                    theme.fg(ThemeColor::Dim, track),
-                    theme.fg(
-                        color,
-                        pad_start(&format!("{percent}%"), width - metrics.bar_width),
-                    ),
-                ]
-            }
-            (Some(tokens), None) => vec![theme.fg(
-                ThemeColor::Dim,
-                pad_start(
-                    &format!("ctx {}", crate::chrome::format_token_count(tokens)),
-                    width,
-                ),
-            )],
-            (None, _) => vec![theme.fg(ThemeColor::Dim, pad_start("\u{2014}", width))],
+                _ => ThemeColor::Dim,
+            };
+            line.push(crate::Span::raw("  ".to_string()));
+            line.push(self.theme.fg(color, pad_start(&cell, *cell_width)));
         }
     }
 
@@ -1105,14 +984,7 @@ impl AgentsViewMode {
         if let Some(keys) = pair("tui.select.confirm", "app.agents.open") {
             segments.push(format!("{keys} {right_action}"));
         }
-        if let Some(key) = first("app.agents.detail") {
-            let target = match self.detail_mode {
-                AgentsDetailMode::Concise => "details",
-                AgentsDetailMode::Detail => "concise",
-            };
-            segments.push(format!("{key} {target}"));
-        }
-        // The rename, stop-or-delete, program, and parent hints only show with an empty search
+        // The rename, stop-or-delete, and parent hints only show with an empty search
         // and a target.
         if self.query.is_empty() {
             // The multi-key slots render every configured key (dispatch
@@ -1133,14 +1005,6 @@ impl AgentsViewMode {
                 if let Some(keys) = all("app.agents.delete") {
                     let word = if pending.stop { "stop" } else { "delete" };
                     segments.push(format!("{keys} {word}"));
-                }
-            }
-            if self
-                .program_target()
-                .is_some_and(|summary| summary.has_spawn_code)
-            {
-                if let Some(keys) = all("app.agents.program") {
-                    segments.push(format!("{keys} program"));
                 }
             }
             if self.factory_supported {
@@ -1166,6 +1030,10 @@ impl AgentsViewMode {
                 };
                 segments.push(format!("{keys} search {target}"));
             }
+        }
+        // The row-mode slot names the level the key switches to.
+        if let Some(key) = first("app.agents.detail") {
+            segments.push(format!("{key} {}", self.detail_mode.next().wire_name()));
         }
         let hints = segments.join("   ");
         truncate_line(&vec![theme.fg(ThemeColor::Muted, hints)], width)

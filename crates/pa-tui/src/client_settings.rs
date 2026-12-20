@@ -18,7 +18,7 @@ pub trait ClientSettings: Send + Sync {
         anyhow::bail!("Harness refinement settings are unavailable")
     }
 
-    /// `agentsViewDetail` (`concise`/`detail`; default `concise`): the
+    /// `agentsViewDetail` (`concise`/`details`/`all`; default `concise`): the
     /// agents-view row mode, independent of `chatDetail`.
     fn agents_view_detail(&self) -> String {
         "concise".to_string()

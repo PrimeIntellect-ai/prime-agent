@@ -275,7 +275,8 @@ impl SettingsManager {
     #[must_use]
     pub fn get_agents_view_detail(&self) -> String {
         match self.settings().agents_view_detail.as_deref() {
-            Some("detail") => "detail",
+            Some("details") => "details",
+            Some("all") => "all",
             _ => "concise",
         }
         .to_string()
@@ -1411,9 +1412,9 @@ mod tests {
     fn agents_view_detail_persists_apart_from_chat_detail() {
         let mut manager = SettingsManager::in_memory(&Settings::default());
         assert_eq!(manager.get_agents_view_detail(), "concise");
-        manager.set_agents_view_detail("detail").unwrap();
+        manager.set_agents_view_detail("all").unwrap();
         manager.reload().unwrap();
-        assert_eq!(manager.get_agents_view_detail(), "detail");
+        assert_eq!(manager.get_agents_view_detail(), "all");
         assert_eq!(manager.get_chat_detail(), "overview");
         manager.set_agents_view_detail("verbose").unwrap();
         assert_eq!(manager.get_agents_view_detail(), "concise");

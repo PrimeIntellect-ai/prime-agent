@@ -384,9 +384,9 @@ impl AgentsViewMode {
                 self.toggle_reply();
                 return;
             }
-            // The program toggle — the reply stays armed.
-            if self.keybindings.matches(key, "app.agents.program") {
-                self.cycle_program_for_selected();
+            // The row-mode cycle — the reply stays armed.
+            if self.keybindings.matches(key, "app.agents.detail") {
+                self.cycle_detail_mode();
                 self.composer = Composer::Reply(reply);
                 return;
             }

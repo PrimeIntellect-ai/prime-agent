@@ -46,7 +46,7 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
     records: &[UnifiedRecord],
     scope: Option<&AgentsViewScope>,
     expanded: &HashSet<String, S>,
-    program_shown: &HashSet<String, S>,
+    show_programs: bool,
     rollups: &HashMap<String, Rollup, S>,
     activity: &ActivityCounts,
     anchor: Option<&str>,
@@ -258,7 +258,7 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
         base: &base,
         children_by_parent: &children_by_parent,
         expanded,
-        program_shown,
+        show_programs,
         anchor,
     };
     let mut rows: Vec<AgentsViewRow> = Vec::new();
@@ -272,8 +272,8 @@ struct RowForest<'a, S: std::hash::BuildHasher + Default> {
     base: &'a [BaseRow],
     children_by_parent: &'a HashMap<usize, Vec<usize>>,
     expanded: &'a HashSet<String, S>,
-    /// The parents whose spawn programs render inside their open list.
-    program_shown: &'a HashSet<String, S>,
+    /// The spawn programs render inside every open list (the `all` row mode).
+    show_programs: bool,
     anchor: Option<&'a str>,
 }
 
@@ -308,11 +308,7 @@ impl<S: std::hash::BuildHasher + Default> RowForest<'_, S> {
             return;
         }
         let is_expanded = self.expanded.contains(&row.identity);
-        let mut summary_row = merged_summary_row(row, depth + 1, is_expanded);
-        summary_row.has_spawn_code = children
-            .iter()
-            .any(|child| spawn_code(&self.base[*child].summary).is_some());
-        rows.push(summary_row);
+        rows.push(merged_summary_row(row, depth + 1, is_expanded));
         if !is_expanded {
             return;
         }
@@ -327,8 +323,7 @@ impl<S: std::hash::BuildHasher + Default> RowForest<'_, S> {
         let ordered: Vec<usize> = running_kids.into_iter().chain(other_kids).collect();
         // While the program shows, each spawn cell's code renders once above the children it
         // launched; hidden keeps the flat running-first order.
-        let groups: Vec<(Option<&str>, Vec<usize>)> = if self.program_shown.contains(&row.identity)
-        {
+        let groups: Vec<(Option<&str>, Vec<usize>)> = if self.show_programs {
             let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
             for child in ordered {
                 let code = spawn_code(&self.base[child].summary);
@@ -379,7 +374,6 @@ fn agents_row(row: &BaseRow, depth: usize, parent_identity: Option<&str>) -> Age
         descendant_count: row.descendant_count,
         running_subagent_count: row.running_subagent_count,
         expanded: false,
-        has_spawn_code: false,
         tokens: row.total_tokens,
         context_tokens: row.summary.get("contextTokens").and_then(Value::as_u64),
         context_window: row.summary.get("contextWindow").and_then(Value::as_u64),
@@ -412,7 +406,6 @@ fn merged_summary_row(parent: &BaseRow, depth: usize, expanded: bool) -> AgentsV
         descendant_count: 0,
         running_subagent_count: running,
         expanded,
-        has_spawn_code: false,
         tokens: parent.descendant_tokens,
         context_tokens: None,
         context_window: None,
@@ -437,7 +430,6 @@ fn activity_rows(parent: &BaseRow, depth: usize) -> Vec<AgentsViewRow> {
         descendant_count: 0,
         running_subagent_count: 0,
         expanded: false,
-        has_spawn_code: false,
         tokens: None,
         context_tokens: None,
         context_window: None,
@@ -502,7 +494,6 @@ fn spawn_code_rows(
         descendant_count: 0,
         running_subagent_count: 0,
         expanded: false,
-        has_spawn_code: false,
         tokens: None,
         context_tokens: None,
         context_window: None,

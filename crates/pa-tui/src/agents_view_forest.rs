@@ -49,9 +49,6 @@ pub struct AgentsViewRow {
     pub descendant_count: usize,
     pub running_subagent_count: usize,
     pub expanded: bool,
-    /// The row's children carry a spawn program: true only on the summary row whose children
-    /// carry code, computed where the children are known.
-    pub has_spawn_code: bool,
     /// The token split of the spend the Cost cell bills; `None` without billable work.
     pub tokens: Option<RowTokens>,
     /// The session's own context size and its model's window (never rolled up).
@@ -60,26 +57,25 @@ pub struct AgentsViewRow {
 }
 
 /// One row's token split for the detail mode: `cached` is the cache-read part of the published
-/// input, `input` the rest (fresh input and cache writes), so `input + cached + output == total`.
+/// input (`None` from a daemon that predates the split), `input` the rest (fresh input and cache
+/// writes), so `input + cached + output == total`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RowTokens {
     pub input: u64,
     pub output: u64,
-    pub cached: u64,
+    pub cached: Option<u64>,
     pub total: u64,
 }
 
 impl RowTokens {
     /// The split of one published usage summary (`usage` or `totalUsage`).
     fn of(usage: &Value) -> Self {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let (input, output, cached) = (
-            count("inputTokens"),
-            count("outputTokens"),
-            count("cacheReadTokens"),
-        );
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+        let input = count("inputTokens").unwrap_or(0);
+        let output = count("outputTokens").unwrap_or(0);
+        let cached = count("cacheReadTokens");
         Self {
-            input: input.saturating_sub(cached),
+            input: input.saturating_sub(cached.unwrap_or(0)),
             output,
             cached,
             total: input.saturating_add(output),
@@ -90,7 +86,9 @@ impl RowTokens {
         Self {
             input: self.input.saturating_sub(other.input),
             output: self.output.saturating_sub(other.output),
-            cached: self.cached.saturating_sub(other.cached),
+            cached: self
+                .cached
+                .map(|cached| cached.saturating_sub(other.cached.unwrap_or(0))),
             total: self.total.saturating_sub(other.total),
         }
     }

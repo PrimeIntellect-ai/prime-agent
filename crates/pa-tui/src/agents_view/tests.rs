@@ -71,7 +71,6 @@ fn mode_with_row(title: &str, model: &str) -> (AgentsViewMode, usize) {
         expanded: false,
         parent_identity: None,
         kind: RowKind::Agent,
-        has_spawn_code: false,
         tokens: None,
         context_tokens: None,
         context_window: None,

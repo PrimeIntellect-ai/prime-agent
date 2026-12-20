@@ -380,10 +380,6 @@ pub const APP_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
         def!(&["ctrl+x"], "Stop or delete selected agent", scope "agents"),
     ),
     (
-        "app.agents.program",
-        def!(&["ctrl+o"], "Show the program that spawned subagents", scope "agents"),
-    ),
-    (
         "app.agents.factory",
         def!(
             &["ctrl+f"],
@@ -410,8 +406,8 @@ pub const APP_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     (
         "app.agents.detail",
         def!(
-            &["tab"],
-            "Toggle concise and detail modes in the agents view",
+            &["ctrl+o"],
+            "Cycle agents view detail (concise, details, all)",
             scope "agents"
         ),
     ),

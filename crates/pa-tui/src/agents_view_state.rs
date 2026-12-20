@@ -627,22 +627,23 @@ pub struct RowLayout {
     pub metrics: Option<MetricsLayout>,
 }
 
-/// The agents-view row mode (`agentsViewDetail`): concise rows, or rows with their token and
-/// context metrics.
+/// The agents-view row mode (`agentsViewDetail`): concise rows; `details` adds each row's token
+/// and context metrics; `all` also shows the spawn programs in open subagent lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentsDetailMode {
     Concise,
-    Detail,
+    Details,
+    All,
 }
 
 impl AgentsDetailMode {
-    /// The persisted name; anything but `detail` reads as concise.
+    /// The persisted name; anything unknown reads as concise.
     #[must_use]
     pub fn from_wire_name(name: &str) -> Self {
-        if name == "detail" {
-            Self::Detail
-        } else {
-            Self::Concise
+        match name {
+            "details" => Self::Details,
+            "all" => Self::All,
+            _ => Self::Concise,
         }
     }
 
@@ -650,65 +651,115 @@ impl AgentsDetailMode {
     pub fn wire_name(self) -> &'static str {
         match self {
             Self::Concise => "concise",
-            Self::Detail => "detail",
+            Self::Details => "details",
+            Self::All => "all",
         }
     }
 
+    /// The cycle order: concise, details, all, concise.
     #[must_use]
-    pub fn toggled(self) -> Self {
+    pub fn next(self) -> Self {
         match self {
-            Self::Concise => Self::Detail,
-            Self::Detail => Self::Concise,
+            Self::Concise => Self::Details,
+            Self::Details => Self::All,
+            Self::All => Self::Concise,
         }
     }
 }
 
-/// Where the detail mode renders a row's metrics: extra columns after Age when the pane is wide
-/// enough, else a dim second line under each agent row.
+/// One detail-mode column after Age, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetricsPlacement {
-    Inline,
-    SubLine,
+pub enum MetricsColumn {
+    In,
+    Out,
+    Cached,
+    Total,
+    Context,
 }
 
-/// The detail mode's columns: the In/Out/Cached/Total cell widths (numbers right-aligned) and
-/// the context cell's bar width.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl MetricsColumn {
+    const ALL: [Self; 5] = [
+        Self::In,
+        Self::Out,
+        Self::Cached,
+        Self::Total,
+        Self::Context,
+    ];
+    /// The order narrowing panes drop the columns in.
+    const DROP_ORDER: [Self; 5] = [
+        Self::Cached,
+        Self::Out,
+        Self::In,
+        Self::Total,
+        Self::Context,
+    ];
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::In => "In",
+            Self::Out => "Out",
+            Self::Cached => "Cached",
+            Self::Total => "Total",
+            Self::Context => "Context",
+        }
+    }
+}
+
+/// The detail mode's visible columns after Age with their widths (cells right-aligned).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricsLayout {
-    pub placement: MetricsPlacement,
-    pub token_widths: [usize; 4],
-    pub bar_width: usize,
+    pub columns: Vec<(MetricsColumn, usize)>,
 }
 
-/// The inline metrics headings, in cell order.
-const TOKEN_HEADINGS: [&str; 4] = ["In", "Out", "Cached", "Total"];
-/// The sub-line's labels, in cell order.
-pub(crate) const TOKEN_LABELS: [&str; 4] = ["in", "out", "cached", "total"];
-/// The context bar's cells, and its narrow form when the sub-line runs out of room.
-const CONTEXT_BAR_CELLS: usize = 10;
-const CONTEXT_BAR_NARROW_CELLS: usize = 6;
-/// The percent after the bar: a space and up to `100%`.
-const CONTEXT_PERCENT_CELLS: usize = 5;
+/// The narrowest the name and model columns get to keep the Context column on screen.
+const NAME_COLUMN_MIN_CELLS: usize = 28;
+const MODEL_COLUMN_MIN_CELLS: usize = 16;
 
-impl MetricsLayout {
-    /// The context cell's width: the bar and its percent.
-    #[must_use]
-    pub fn context_width(&self) -> usize {
-        self.bar_width + CONTEXT_PERCENT_CELLS
+/// The context ratio as a whole percent of the window.
+pub(crate) fn context_percent(tokens: u64, window: u64) -> u64 {
+    (tokens.saturating_mul(100) + window / 2) / window
+}
+
+/// One row's cell text for a detail column: `–` without billable work, `—` for a cache split or
+/// a context the daemon did not report, `128k/200k (64%)` for a known context window. Summary
+/// rows bill their descendants' tokens and carry no context.
+pub(crate) fn metrics_cell(
+    row: &crate::agents_view_forest::AgentsViewRow,
+    column: MetricsColumn,
+) -> String {
+    let count = crate::chrome::format_token_count;
+    if column == MetricsColumn::Context {
+        if !has_metrics_line(row) {
+            return String::new();
+        }
+        let window = row.context_window.filter(|window| *window > 0);
+        return match (row.context_tokens, window) {
+            (Some(tokens), Some(window)) => format!(
+                "{}/{} ({}%)",
+                count(tokens),
+                count(window),
+                context_percent(tokens, window)
+            ),
+            (Some(tokens), None) => count(tokens),
+            (None, _) => "\u{2014}".to_string(),
+        };
+    }
+    let Some(tokens) = row.tokens else {
+        return if has_metrics_line(row) {
+            "\u{2013}".to_string()
+        } else {
+            String::new()
+        };
+    };
+    match column {
+        MetricsColumn::In => count(tokens.input),
+        MetricsColumn::Out => count(tokens.output),
+        MetricsColumn::Cached => tokens.cached.map_or_else(|| "\u{2014}".to_string(), count),
+        MetricsColumn::Total | MetricsColumn::Context => count(tokens.total),
     }
 }
 
-/// One row's In/Out/Cached/Total cell texts; `–` without billable work.
-pub(crate) fn token_cells(row: &crate::agents_view_forest::AgentsViewRow) -> [String; 4] {
-    match row.tokens {
-        Some(tokens) => [tokens.input, tokens.output, tokens.cached, tokens.total]
-            .map(crate::chrome::format_token_count),
-        None => std::array::from_fn(|_| "\u{2013}".to_string()),
-    }
-}
-
-/// The rows whose metrics render: agent rows (a sub-line or full inline cells) and subagent
-/// summary rows (their descendants' tokens inline).
+/// The rows that carry their own metrics: agent and nested subagent rows.
 pub(crate) fn has_metrics_line(row: &crate::agents_view_forest::AgentsViewRow) -> bool {
     matches!(
         row.kind,
@@ -716,81 +767,66 @@ pub(crate) fn has_metrics_line(row: &crate::agents_view_forest::AgentsViewRow) -
     )
 }
 
-/// The sub-line's token text width at `widths`: `in N · out N · cached N · total N`.
-pub(crate) fn sub_line_tokens_width(widths: &[usize; 4]) -> usize {
-    TOKEN_LABELS
-        .iter()
-        .zip(widths)
-        .map(|(label, width)| str_width(label) + 1 + width)
-        .sum::<usize>()
-        + 3 * str_width(" \u{b7} ")
-}
-
-/// The sub-line's left indent: the row's title column.
-pub(crate) fn sub_line_indent(depth: usize) -> usize {
-    4 * depth + 2
-}
-
 impl RowLayout {
-    /// Add the detail mode's metrics: inline columns after Age when the full name column and
-    /// every metric fit in `width`, else a second line under each agent row.
+    /// Add the detail mode's columns after Age. A narrowing pane drops them one at a time
+    /// (Cached, Out, In, Total); before Context goes too, the name and then the model column
+    /// narrow to keep it.
     pub fn add_metrics(&mut self, rows: &[crate::agents_view_forest::AgentsViewRow], width: usize) {
         use crate::agents_view_forest::RowKind;
         let metric_rows: Vec<_> = rows
             .iter()
             .filter(|row| has_metrics_line(row) || row.kind == RowKind::SubagentSummary)
             .collect();
-        let mut value_widths = [1usize; 4];
-        for row in &metric_rows {
-            for (width, cell) in value_widths.iter_mut().zip(token_cells(row)) {
-                *width = (*width).max(str_width(&cell));
-            }
-        }
-        let mut inline_widths = value_widths;
-        for (width, heading) in inline_widths.iter_mut().zip(TOKEN_HEADINGS) {
-            *width = (*width).max(str_width(heading));
-        }
-        let inline = MetricsLayout {
-            placement: MetricsPlacement::Inline,
-            token_widths: inline_widths,
-            bar_width: CONTEXT_BAR_CELLS,
+        let mut columns: Vec<(MetricsColumn, usize)> = MetricsColumn::ALL
+            .iter()
+            .map(|column| {
+                let cells = metric_rows
+                    .iter()
+                    .map(|row| str_width(&metrics_cell(row, *column)));
+                (*column, cells.fold(str_width(column.heading()), usize::max))
+            })
+            .collect();
+        let needed = |columns: &[(MetricsColumn, usize)]| -> usize {
+            columns.iter().map(|(_, cell_width)| cell_width + 2).sum()
         };
-        let inline_width =
-            inline_widths.iter().map(|width| width + 2).sum::<usize>() + inline.context_width();
-        if self.name_width == SESSION_NAME_COLUMN_MAX_CELLS
-            && self.content_width + 2 + inline_width <= width
-        {
-            let mut legend = self.legend.trim_end().to_string();
-            for (heading, cell_width) in TOKEN_HEADINGS.iter().zip(inline_widths) {
-                legend.push_str("  ");
-                legend.push_str(&pad_start(heading, cell_width));
-            }
-            legend.push_str("  ");
-            legend.push_str(&pad_start("Context", inline.context_width()));
-            self.legend = table_cell(&legend, width);
-            self.metrics = Some(inline);
+        let mut drops = MetricsColumn::DROP_ORDER.iter();
+        while self.content_width + needed(&columns) > width && columns.len() > 1 {
+            let Some(drop) = drops.next() else { break };
+            columns.retain(|(column, _)| column != drop);
+        }
+        let overflow = (self.content_width + needed(&columns)).saturating_sub(width);
+        let name_slack = self.name_width.saturating_sub(NAME_COLUMN_MIN_CELLS);
+        let model_slack = self.model_width.saturating_sub(MODEL_COLUMN_MIN_CELLS);
+        if overflow > name_slack + model_slack {
             return;
         }
-        // The widest sub-line (the deepest row's indent plus the token text) decides whether
-        // the full bar still fits before the concise columns' end.
-        let tokens_width = sub_line_tokens_width(&value_widths);
-        let widest = metric_rows
-            .iter()
-            .filter(|row| has_metrics_line(row))
-            .map(|row| sub_line_indent(row.depth) + tokens_width)
-            .max()
-            .unwrap_or(0);
-        let end = self.content_width.min(width);
-        let bar_width = if widest + 2 + CONTEXT_BAR_CELLS + CONTEXT_PERCENT_CELLS <= end {
-            CONTEXT_BAR_CELLS
-        } else {
-            CONTEXT_BAR_NARROW_CELLS
-        };
-        self.metrics = Some(MetricsLayout {
-            placement: MetricsPlacement::SubLine,
-            token_widths: value_widths,
-            bar_width,
-        });
+        if overflow > 0 {
+            let details_legend = self
+                .legend
+                .get(self.name_width + 2 + self.model_width + 2..self.content_width)
+                .unwrap_or_default()
+                .to_string();
+            let from_name = overflow.min(name_slack);
+            self.name_width -= from_name;
+            self.model_width -= overflow - from_name;
+            self.content_width -= overflow;
+            self.legend = format!(
+                "{}  {}  {details_legend}",
+                table_cell("Session", self.name_width),
+                table_cell("Model", self.model_width)
+            );
+        }
+        let mut legend = self
+            .legend
+            .get(..self.content_width)
+            .unwrap_or(&self.legend)
+            .to_string();
+        for (column, cell_width) in &columns {
+            legend.push_str("  ");
+            legend.push_str(&pad_start(column.heading(), *cell_width));
+        }
+        self.legend = table_cell(&legend, width);
+        self.metrics = Some(MetricsLayout { columns });
     }
 }
 
@@ -1069,7 +1105,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
@@ -1261,7 +1297,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
@@ -1293,7 +1329,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
@@ -1363,7 +1399,7 @@ mod tests {
             &records,
             None,
             &std::collections::HashSet::default(),
-            &std::collections::HashSet::default(),
+            false,
             &std::collections::HashMap::default(),
             &crate::agents_view_forest::ActivityCounts::default(),
             None,
