@@ -695,7 +695,10 @@ impl FactoryView {
                 .viewport_rows
                 .saturating_sub(usize::from(self.error.is_some()));
             let previous_selector = node.selected_selector();
-            if node.handle_key(key, kb, viewport_rows) {
+            // A configured confirm outranks the view's own keys (`f`, the
+            // scroll) and the back step.
+            let confirm = kb.matches(key, "tui.select.confirm");
+            if !confirm && node.handle_key(key, kb, viewport_rows) {
                 let selected = node.selected_selector();
                 let fetched = node.document_selector();
                 if selected.is_some() && selected != previous_selector && selected != fetched {
@@ -707,12 +710,11 @@ impl FactoryView {
                 }
                 return FactoryViewAction::None;
             }
-            // The files document is the ladder's leaf: nothing opens from it.
-            if !node.files_open()
-                && (kb.matches(key, "tui.select.confirm")
-                    || kb.matches(key, "app.modal.open")
-                    || key == "o")
-            {
+            if confirm || kb.matches(key, "app.modal.open") || key == "o" {
+                // The files document is the ladder's leaf: nothing opens from it.
+                if node.files_open() {
+                    return FactoryViewAction::None;
+                }
                 return node
                     .selected_child()
                     .map_or(FactoryViewAction::None, |child_id| {

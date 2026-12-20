@@ -1060,6 +1060,21 @@ fn the_run_ladder_follows_rebound_and_unbound_modal_keys() {
     assert_eq!(view.handle_key("left", &confirm_left), open_collect_node());
     view.node = Some(collect_node());
     assert_eq!(view.handle_key("left", &confirm_left), open_collect_child());
+    assert_eq!(view.handle_key("f", &confirm_left), FactoryViewAction::None);
+    assert_eq!(
+        view.handle_key("left", &confirm_left),
+        FactoryViewAction::None
+    );
+    assert_eq!(
+        files_open(&view),
+        Some(true),
+        "confirm at the files leaf does nothing"
+    );
+    let confirm_f = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"tui.select.confirm": ["f"]})).unwrap(),
+    );
+    view.node = Some(collect_node());
+    assert_eq!(view.handle_key("f", &confirm_f), open_collect_child());
     let mut view = FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
     let _ = view.handle_key("down", &unbound);
     let hint = view.hint(&unbound).0;

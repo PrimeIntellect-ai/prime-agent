@@ -189,12 +189,11 @@ impl DetailView {
         // The configured moves and confirm keep a rebound arrow before the
         // open and back steps.
         let moves = up || down || page_up || page_down;
-        let opens = !self.files_open
-            && (kb.matches(key, "tui.select.confirm")
-                || (!moves && kb.matches(key, "app.modal.open")));
+        let confirm = kb.matches(key, "tui.select.confirm");
+        let opens = !self.files_open && (confirm || (!moves && kb.matches(key, "app.modal.open")));
         if key == "ctrl+c"
             || kb.matches(key, "tui.select.cancel")
-            || (!moves && !opens && kb.matches(key, "app.modal.back"))
+            || (!moves && !confirm && !opens && kb.matches(key, "app.modal.back"))
         {
             if self.files_open {
                 self.files_open = false;

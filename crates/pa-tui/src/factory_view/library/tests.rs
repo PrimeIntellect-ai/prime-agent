@@ -1741,6 +1741,12 @@ fn the_machine_ladder_follows_rebound_and_unbound_modal_keys() {
     assert_eq!(view.handle_key("left", &rebound), LibraryViewAction::None);
     let files = plain(&view.render(&theme(), 120, &rebound));
     assert!(files.contains("Write the design."), "← opens: {files}");
+    assert_eq!(view.handle_key("left", &rebound), LibraryViewAction::None);
+    let files = plain(&view.render(&theme(), 120, &rebound));
+    assert!(
+        files.contains("Write the design."),
+        "← at the leaf: {files}"
+    );
     let view = LibraryView::new(Vec::new(), Vec::new(), 40);
     let text = plain(&view.render(&theme(), 120, &unbound));
     assert!(text.contains("Enter open · Esc close"), "{text}");
