@@ -51,7 +51,9 @@ pub(crate) async fn run_loop(
             if first_turn {
                 first_turn = false;
             } else {
-                emit(AgentEvent::TurnStart).await?;
+                config
+                    .start_turn(&mut current_context.messages, emit, signal)
+                    .await?;
             }
 
             if !pending_messages.is_empty() {

@@ -51,25 +51,35 @@ impl AgentSessionEngine {
                 }
             }
         }
-        let (aborted, error_message, error_severity) = match outcome {
-            CompactionOutcomeKind::Skipped => (false, Some(message), Some("warning")),
-            // Automatic failures carry no `errorSeverity` on the wire (TS
-            // `_endCompactionUnsuccessfully` passes none for the auto arms).
-            CompactionOutcomeKind::Failed => (false, Some(message), None),
-            // Aborts are user-initiated; the event carries no error message
-            // (the durable row owns the disclosure).
-            CompactionOutcomeKind::Cancelled => (true, None, None),
-        };
-        let event = compaction_end_unsuccessful(
-            reason.wire(),
-            aborted,
-            error_message,
-            error_severity,
-            custom_instructions,
-        );
+        let event = unsuccessful_event(reason, outcome, message, custom_instructions);
         emit(EngineEvent::Compaction {
             entry: Value::Null,
             event,
         })
     }
+}
+
+/// Match the terminal event across the worker and in-process RPC paths.
+pub(crate) fn unsuccessful_event(
+    reason: CompactionOutcomeReason,
+    outcome: CompactionOutcomeKind,
+    message: &str,
+    custom_instructions: Option<&str>,
+) -> Value {
+    let (aborted, error_message, error_severity) = match outcome {
+        CompactionOutcomeKind::Skipped => (false, Some(message), Some("warning")),
+        // Automatic failures carry no `errorSeverity` on the wire (TS
+        // `_endCompactionUnsuccessfully` passes none for the auto arms).
+        CompactionOutcomeKind::Failed => (false, Some(message), None),
+        // Aborts are user-initiated; the event carries no error message
+        // (the durable row owns the disclosure).
+        CompactionOutcomeKind::Cancelled => (true, None, None),
+    };
+    compaction_end_unsuccessful(
+        reason.wire(),
+        aborted,
+        error_message,
+        error_severity,
+        custom_instructions,
+    )
 }

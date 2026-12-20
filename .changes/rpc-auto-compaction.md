@@ -1,0 +1,1 @@
+- Fixed automatic context compaction in RPC sessions so long conversations and tool runs can continue without a manual compact command.

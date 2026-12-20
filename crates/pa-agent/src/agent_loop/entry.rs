@@ -26,10 +26,12 @@ pub async fn run_agent_loop(
         tools: context.tools.clone(),
         messages: context.messages.clone(),
     };
-    current_context.messages.extend(prompts.iter().cloned());
 
     emit(AgentEvent::AgentStart).await?;
-    emit(AgentEvent::TurnStart).await?;
+    config
+        .start_turn(&mut current_context.messages, &emit, signal)
+        .await?;
+    current_context.messages.extend(prompts.iter().cloned());
     for prompt in &prompts {
         emit(AgentEvent::MessageStart {
             message: prompt.clone(),
@@ -82,7 +84,9 @@ pub async fn run_agent_loop_continue(
     let mut current_context = context;
 
     emit(AgentEvent::AgentStart).await?;
-    emit(AgentEvent::TurnStart).await?;
+    config
+        .start_turn(&mut current_context.messages, &emit, signal)
+        .await?;
 
     run_loop(
         &mut current_context,

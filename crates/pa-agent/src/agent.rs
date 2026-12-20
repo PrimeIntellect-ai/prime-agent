@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use crate::abort::{AbortController, AbortSignal};
 use crate::agent_loop::{
     AfterToolCallFn, AgentEventSink, AgentLoopConfig, BeforeToolCallFn, ConvertToLlmFn,
-    GetContinuationMessagesFn, PollMessagesFn, ShouldStopAfterTurnFn, ShouldStopBeforeTurnFn,
-    TransformContextFn,
+    GetContinuationMessagesFn, PollMessagesFn, RefreshContextFn, ShouldStopAfterTurnFn,
+    ShouldStopBeforeTurnFn, TransformContextFn,
 };
 use crate::stream::StreamFn;
 use crate::types::{
@@ -402,6 +402,7 @@ struct AgentInner {
     /// The natural-turn-end continuation hook: settable after construction so the session engine
     /// can install it. A plain mutex: cloned at run-config build, never held across an await.
     get_continuation_messages: Mutex<Option<GetContinuationMessagesFn>>,
+    refresh_context: Mutex<Option<RefreshContextFn>>,
     /// The `MessageEnd` landing transform: settable after construction so
     /// the session engine can install it. A plain mutex: cloned at event
     /// processing entry, never held across an await.
@@ -640,6 +641,9 @@ impl AgentInner {
         config.get_steering_messages = Some(steering);
         config.get_follow_up_messages = Some(follow_up);
         config.get_continuation_messages = continuation;
+        config
+            .refresh_context
+            .clone_from(&self.refresh_context.lock().unwrap());
         config.tool_execution = self.tool_execution;
         config.tool_progress = self.tool_progress;
         config.before_tool_call.clone_from(&self.before_tool_call);
@@ -895,6 +899,7 @@ impl Agent {
             should_stop_after_turn: options.should_stop_after_turn,
             should_stop_before_turn: options.should_stop_before_turn,
             get_continuation_messages: Mutex::new(options.get_continuation_messages),
+            refresh_context: Mutex::new(None),
             message_end_transform: Mutex::new(None),
             model_override: Mutex::new(None),
             session_id: options.session_id,
@@ -1053,6 +1058,16 @@ impl Agent {
     #[must_use]
     pub fn follow_up_mode(&self) -> QueueMode {
         self.inner.follow_up_queue.lock().unwrap().mode
+    }
+
+    /// Install the host's turn-start history refresh for subsequent runs.
+    /// The loop snapshots this hook when a run starts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the refresh context mutex is poisoned.
+    pub fn set_context_refresh_hook(&self, hook: Option<RefreshContextFn>) {
+        *self.inner.refresh_context.lock().unwrap() = hook;
     }
 
     /// Install or replace the natural-turn-end continuation hook: the embedding that owns the

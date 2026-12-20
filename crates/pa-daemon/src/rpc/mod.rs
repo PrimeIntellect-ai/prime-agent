@@ -3,6 +3,7 @@
 //! stdin close settles the running turn, SIGTERM/SIGHUP exit 143/129; the
 //! in-process transport answers daemon-only surfaces with daemon-mode errors.
 
+mod auto_compaction;
 pub mod commands;
 pub mod model_commands;
 pub mod prompt_commands;

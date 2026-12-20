@@ -172,6 +172,7 @@ pub fn kick_queue_pump(
             // Deliver the next queued batch (`continue_run` drains the
             // steering lane first); a delivery failure ends the pump run —
             // the queue stays and the next kick retries.
+            state.arm_auto_compaction(&engine);
             if agent.continue_run().await.is_err() {
                 break;
             }

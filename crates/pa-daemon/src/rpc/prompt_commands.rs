@@ -34,6 +34,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
     let behavior = protocol::command_streaming_behavior(payload);
     let handle = state.session.handle().await;
     let engine = handle.engine.clone();
+    state.arm_auto_compaction(&engine);
     let admission = engine
         .session
         .prompt_with_images(
@@ -72,7 +73,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
 
 /// One durable session-command row as its `message_start`/`message_end`
 /// pair (the loop's event shape for persisted rows).
-async fn write_command_row(state: &RpcState, message: &CustomMessage) {
+pub(super) async fn write_command_row(state: &RpcState, message: &CustomMessage) {
     // The row's loop shape: the `custom` role rides BESIDE the row's
     // own fields (a bare round-trip cannot recover it, the session row
     // type carries no role).
