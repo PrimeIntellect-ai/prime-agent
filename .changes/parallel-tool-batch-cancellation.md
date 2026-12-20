@@ -1,0 +1,1 @@
+- Fixed parallel tool batches continuing to run sibling tools after an execution event fails.

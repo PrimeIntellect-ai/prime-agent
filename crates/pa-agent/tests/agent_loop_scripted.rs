@@ -418,6 +418,89 @@ async fn tool_calls_overlap_only_in_parallel_mode_and_emit_in_order() {
 }
 
 #[tokio::test]
+async fn tool_start_error_cancels_an_already_running_parallel_sibling() {
+    struct GatedTool {
+        started: tokio::sync::Notify,
+        release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        side_effects: AtomicUsize,
+    }
+
+    impl AgentTool for GatedTool {
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        fn description(&self) -> &'static str {
+            "Waits for release before performing a side effect."
+        }
+
+        fn parameters(&self) -> &serde_json::Value {
+            static SCHEMA: OnceLock<serde_json::Value> = OnceLock::new();
+            SCHEMA.get_or_init(|| serde_json::json!({ "type": "object" }))
+        }
+
+        fn execute(
+            self: Arc<Self>,
+            _tool_call_id: String,
+            _params: serde_json::Value,
+            _signal: AbortSignal,
+            _on_update: AgentToolUpdateCallback,
+        ) -> pa_agent::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+            Box::pin(async move {
+                let release = self.release.lock().unwrap().take().unwrap();
+                self.started.notify_one();
+                release.await?;
+                self.side_effects.fetch_add(1, Ordering::SeqCst);
+                Ok(AgentToolResult::text("released"))
+            })
+        }
+    }
+
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let gated = Arc::new(GatedTool {
+        started: tokio::sync::Notify::new(),
+        release: Mutex::new(Some(gate)),
+        side_effects: AtomicUsize::new(0),
+    });
+    let (agent, provider, _) =
+        scripted_agent_with(vec![gated.clone()], Some(ToolExecutionMode::Parallel)).await;
+    provider.push_tool_call_turn(
+        None,
+        vec![
+            ("first", "gated", serde_json::json!({})),
+            ("second", "gated", serde_json::json!({})),
+        ],
+    );
+    let _subscription = agent
+        .subscribe({
+            let gated = Arc::clone(&gated);
+            move |event, _signal| {
+                let gated = Arc::clone(&gated);
+                Box::pin(async move {
+                    if matches!(event, AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == "second")
+                    {
+                        gated.started.notified().await;
+                        anyhow::bail!("second tool start rejected");
+                    }
+                    Ok(())
+                })
+            }
+        })
+        .await;
+
+    let error = tokio::time::timeout(Duration::from_secs(5), agent.prompt("go"))
+        .await
+        .expect("the batch must fail without releasing the first tool")
+        .expect_err("the start listener rejected the second tool");
+    assert_eq!(error.to_string(), "second tool start rejected");
+    assert!(
+        release.is_closed(),
+        "the failed batch returned while the first tool was still running"
+    );
+    assert_eq!(gated.side_effects.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn tool_error_produces_error_tool_result_and_loop_continues() {
     let failing = EchoTool::with_options("bad_tool", 0, true);
     let (agent, provider, _events) = scripted_agent(vec![failing.clone()]).await;
