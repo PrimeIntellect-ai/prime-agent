@@ -184,10 +184,11 @@ fn consume_leading_delivery_flag(text: &str) -> anyhow::Result<Option<(DeliveryM
             .map(String::from)
             .or_else(|| value.strip_prefix(char::is_whitespace).map(String::from))
             .unwrap_or_default();
+        let value = value.trim_start();
         if value.is_empty() {
             anyhow::bail!("Heartbeat delivery mode must be \"steer\" or \"follow_up\"");
         }
-        let (token, remainder) = split_first_token(&value);
+        let (token, remainder) = split_first_token(value);
         let mode = parse_delivery_mode_token(token)?;
         return Ok(Some((mode, remainder.to_string())));
     }
@@ -434,6 +435,14 @@ mod tests {
             } => (schedule, instruction, delivery_mode),
             other => panic!("expected set, got {other:?}"),
         };
+        assert_eq!(
+            set("/heartbeat --deliver  steer ping"),
+            (
+                DEFAULT_HEARTBEAT_SCHEDULE.to_string(),
+                "ping".to_string(),
+                Some(DeliveryMode::Steer)
+            )
+        );
         assert_eq!(
             set("/heartbeat --every  10m ping"),
             ("every 10m".to_string(), "ping".to_string(), None)
