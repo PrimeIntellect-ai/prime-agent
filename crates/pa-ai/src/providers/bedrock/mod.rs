@@ -329,10 +329,15 @@ fn is_gov_cloud_bedrock_target(model: &Model, options: &BedrockOptions) -> bool 
     model_id.starts_with("us-gov.") || model_id.starts_with("arn:aws-us-gov:")
 }
 
-fn build_additional_model_request_fields(model: &Model, options: &BedrockOptions) -> Option<Value> {
-    let reasoning = options.reasoning?;
+fn build_additional_model_request_fields(
+    model: &Model,
+    options: &BedrockOptions,
+) -> Result<Option<Value>, String> {
+    let Some(reasoning) = options.reasoning else {
+        return Ok(None);
+    };
     if !model.reasoning {
-        return None;
+        return Ok(None);
     }
 
     if reasoning == ModelThinkingLevel::Off {
@@ -342,7 +347,7 @@ fn build_additional_model_request_fields(model: &Model, options: &BedrockOptions
             && get_model_match_candidates(&model.id, Some(&model.name))
                 .iter()
                 .any(|candidate| candidate.contains("haiku-5"));
-        return thinks_by_default.then(|| json!({ "thinking": { "type": "disabled" } }));
+        return Ok(thinks_by_default.then(|| json!({ "thinking": { "type": "disabled" } })));
     }
 
     if is_anthropic_claude_model(model) {
@@ -364,10 +369,11 @@ fn build_additional_model_request_fields(model: &Model, options: &BedrockOptions
             if let Some(display) = display {
                 thinking.insert("display".into(), json!(display));
             }
+            let effort = map_thinking_level_to_effort(model, reasoning)?;
             json!({
                 "thinking": Value::Object(thinking),
                 "output_config": {
-                    "effort": map_thinking_level_to_effort(model, reasoning),
+                    "effort": effort,
                 }
             })
         } else {
@@ -415,10 +421,10 @@ fn build_additional_model_request_fields(model: &Model, options: &BedrockOptions
             result["anthropic_beta"] = json!(["interleaved-thinking-2025-05-14"]);
         }
 
-        return Some(result);
+        return Ok(Some(result));
     }
 
-    None
+    Ok(None)
 }
 
 use serde_json::Map;
@@ -552,7 +558,9 @@ async fn run_stream(
     {
         command_input.insert("toolConfig".into(), tool_config);
     }
-    if let Some(fields) = build_additional_model_request_fields(model, &options) {
+    if let Some(fields) =
+        build_additional_model_request_fields(model, &options).map_err(ProviderError::Message)?
+    {
         command_input.insert("additionalModelRequestFields".into(), fields);
     }
     if let Some(metadata) = &options.request_metadata {

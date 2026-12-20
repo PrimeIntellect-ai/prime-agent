@@ -10,7 +10,7 @@ use crate::event_stream::{
 };
 use crate::providers::google::{resolve_simple_thinking, GoogleOptions};
 use crate::providers::google_shared::{
-    convert_messages, convert_tools, get_disabled_thinking_config, API_GOOGLE_VERTEX,
+    convert_messages, convert_tools, try_get_disabled_thinking_config, API_GOOGLE_VERTEX,
 };
 use crate::providers::google_stream::GoogleStreamState;
 use crate::providers::simple_options::build_base_options;
@@ -198,7 +198,11 @@ pub fn stream_google_vertex(
     reader
 }
 
-fn build_params(model: &Model, context: &Context, options: &GoogleVertexOptions) -> Value {
+fn build_params(
+    model: &Model,
+    context: &Context,
+    options: &GoogleVertexOptions,
+) -> Result<Value, String> {
     let contents = convert_messages(model, context);
 
     let mut generation_config = Map::new();
@@ -219,7 +223,10 @@ fn build_params(model: &Model, context: &Context, options: &GoogleVertexOptions)
             }
             generation_config.insert("thinkingConfig".into(), Value::Object(thinking_config));
         } else if model.reasoning && !thinking.enabled {
-            generation_config.insert("thinkingConfig".into(), get_disabled_thinking_config(model));
+            generation_config.insert(
+                "thinkingConfig".into(),
+                try_get_disabled_thinking_config(model)?,
+            );
         }
     }
 
@@ -258,7 +265,7 @@ fn build_params(model: &Model, context: &Context, options: &GoogleVertexOptions)
         }
     }
 
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 // Long by design: mirrors the provider's stream shape.
@@ -281,7 +288,7 @@ async fn run_stream(
         return Err(ProviderError::Aborted);
     }
 
-    let mut params = build_params(model, context, &options);
+    let mut params = build_params(model, context, &options).map_err(ProviderError::Message)?;
     if let Some(on_payload) = &options.base.on_payload {
         if let Some(next) = on_payload(params.clone(), model) {
             params = next;
@@ -426,9 +433,36 @@ pub fn stream_simple_google_vertex(
     options: Option<&SimpleStreamOptions>,
 ) -> AssistantMessageEventStream {
     let base = build_base_options(model, options, None);
+    let thinking = match resolve_simple_thinking(model, options) {
+        Ok(thinking) => thinking,
+        Err(message) => {
+            let (writer, reader) = create_assistant_message_event_stream();
+            let error = AssistantMessage {
+                content: Vec::new(),
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::Error,
+                stop_reason_raw: None,
+                error_message: Some(message),
+                timestamp: now_ms(),
+                rest: Map::default(),
+            };
+            writer.push(AssistantMessageEvent::Error {
+                reason: error_reason(StopReason::Error),
+                error: error.clone(),
+            });
+            writer.end(Some(error));
+            return reader;
+        }
+    };
     let stream_options = GoogleVertexOptions {
         base,
-        thinking: Some(resolve_simple_thinking(model, options)),
+        thinking: Some(thinking),
         tool_choice: None,
         project: None,
         location: None,
@@ -494,7 +528,9 @@ mod tests {
         };
         let base = build_base_options(&gemma4_model(), Some(&simple), None);
         GoogleVertexOptions {
-            thinking: Some(resolve_simple_thinking(&gemma4_model(), Some(&simple))),
+            thinking: Some(
+                resolve_simple_thinking(&gemma4_model(), Some(&simple)).expect("valid thinking"),
+            ),
             base,
             ..GoogleVertexOptions::default()
         }
@@ -508,7 +544,7 @@ mod tests {
 
         // off -> the disabled arm: thinkingLevel MINIMAL, no includeThoughts.
         let opts = vertex_options(ModelThinkingLevel::Off);
-        let params = build_params(&model, &Context::default(), &opts);
+        let params = build_params(&model, &Context::default(), &opts).expect("valid params");
         assert_eq!(
             params["generationConfig"]["thinkingConfig"],
             json!({ "thinkingLevel": "MINIMAL" })
@@ -528,7 +564,7 @@ mod tests {
 
         // high -> includeThoughts + thinkingLevel HIGH, no budget.
         let opts = vertex_options(ModelThinkingLevel::High);
-        let params = build_params(&model, &Context::default(), &opts);
+        let params = build_params(&model, &Context::default(), &opts).expect("valid params");
         assert_eq!(
             params["generationConfig"]["thinkingConfig"],
             json!({ "includeThoughts": true, "thinkingLevel": "HIGH" })
@@ -559,11 +595,14 @@ mod tests {
                 ..SimpleStreamOptions::default()
             };
             let opts = GoogleVertexOptions {
-                thinking: Some(resolve_simple_thinking(&model, Some(&simple))),
+                thinking: Some(
+                    resolve_simple_thinking(&model, Some(&simple)).expect("valid thinking"),
+                ),
                 base: build_base_options(&model, Some(&simple), None),
                 ..GoogleVertexOptions::default()
             };
-            build_params(&model, &Context::default(), &opts)["generationConfig"]["thinkingConfig"]
+            build_params(&model, &Context::default(), &opts).expect("valid params")
+                ["generationConfig"]["thinkingConfig"]
                 .clone()
         });
         assert_eq!(
@@ -583,7 +622,8 @@ mod tests {
             system_prompt: Some("You are terse.".into()),
             ..Context::default()
         };
-        let params = build_params(&gemma4_model(), &context, &GoogleVertexOptions::default());
+        let params = build_params(&gemma4_model(), &context, &GoogleVertexOptions::default())
+            .expect("valid params");
         assert_eq!(
             params["systemInstruction"],
             json!({ "parts": [{ "text": "You are terse." }] })
@@ -607,7 +647,7 @@ mod tests {
             reasoning: Some(ModelThinkingLevel::High),
             ..SimpleStreamOptions::default()
         };
-        let thinking = resolve_simple_thinking(&model, Some(&simple));
+        let thinking = resolve_simple_thinking(&model, Some(&simple)).expect("valid thinking");
         assert!(thinking.enabled);
         assert_eq!(thinking.level, None);
         assert_eq!(thinking.budget_tokens, Some(32768));

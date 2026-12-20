@@ -420,30 +420,37 @@ pub enum BedrockToolChoice {
     Tool { name: String },
 }
 
-pub fn map_thinking_level_to_effort(model: &Model, level: ModelThinkingLevel) -> &'static str {
-    // Clamp to what the model actually supports so callers that bypass clampThinkingLevel can't
-    // send an effort the model lacks.
+pub fn map_thinking_level_to_effort(
+    model: &Model,
+    level: ModelThinkingLevel,
+) -> Result<&'static str, String> {
     let effective = clamp_thinking_level(model, level);
     let mapped = model
         .thinking_level_map
         .as_ref()
         .and_then(|map| map.get(&effective))
         .and_then(std::clone::Clone::clone);
-    match mapped.as_deref() {
-        Some("low") => return "low",
-        Some("medium") => return "medium",
-        Some("high") => return "high",
-        Some("xhigh") => return "xhigh",
-        Some("max") => return "max",
-        _ => {}
+    if let Some(raw) = mapped {
+        return match raw.to_ascii_lowercase().as_str() {
+            "low" => Ok("low"),
+            "medium" => Ok("medium"),
+            "high" => Ok("high"),
+            "xhigh" => Ok("xhigh"),
+            "max" => Ok("max"),
+            _ => Err(format!(
+                "Invalid thinkingLevelMap target '{raw}' for model '{}' level '{}' (supported Bedrock effort values: low, medium, high, xhigh, max)",
+                model.id,
+                effective.wire_name()
+            )),
+        };
     }
-    match effective {
+    Ok(match effective {
         ModelThinkingLevel::Minimal | ModelThinkingLevel::Low => "low",
         ModelThinkingLevel::Medium => "medium",
         ModelThinkingLevel::High | ModelThinkingLevel::Off => "high",
         ModelThinkingLevel::Xhigh => "xhigh",
         ModelThinkingLevel::Max => "max",
-    }
+    })
 }
 
 pub fn map_stop_reason(reason: Option<&str>) -> crate::types::StopReason {
@@ -650,5 +657,53 @@ mod convert_messages_tests {
                 }),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bedrock_thinking_level_map_rejects_unrecognized_target_and_honors_aliases() {
+        let mut model = serde_json::from_value::<Model>(json!({
+            "id": "anthropic.claude-haiku-5-5",
+            "name": "Claude Haiku 5.5",
+            "api": "bedrock-converse-stream",
+            "provider": "amazon-bedrock",
+            "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 200_000,
+            "maxTokens": 8192
+        }))
+        .unwrap();
+        model.thinking_level_map = Some(std::collections::BTreeMap::from([
+            (ModelThinkingLevel::Xhigh, Some("high".to_string())),
+            (ModelThinkingLevel::Max, Some("xhigh".to_string())),
+            (ModelThinkingLevel::Low, Some("LOW".to_string())),
+            (ModelThinkingLevel::High, Some("loow".to_string())),
+        ]));
+        assert_eq!(
+            map_thinking_level_to_effort(&model, ModelThinkingLevel::Xhigh),
+            Ok("high")
+        );
+        assert_eq!(
+            map_thinking_level_to_effort(&model, ModelThinkingLevel::Max),
+            Ok("xhigh")
+        );
+        assert_eq!(
+            map_thinking_level_to_effort(&model, ModelThinkingLevel::Low),
+            Ok("low")
+        );
+        let err = map_thinking_level_to_effort(&model, ModelThinkingLevel::High)
+            .expect_err("unrecognized explicit target must fail");
+        assert!(
+            err.contains("anthropic.claude-haiku-5-5"),
+            "missing model id: {err}"
+        );
+        assert!(err.contains("high"), "missing level key: {err}");
+        assert!(err.contains("loow"), "missing bad value: {err}");
     }
 }
