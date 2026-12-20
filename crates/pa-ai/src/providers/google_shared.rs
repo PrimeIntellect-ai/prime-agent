@@ -131,8 +131,19 @@ fn resolve_thought_signature(
 }
 
 /// Whether this Google API model requires tool-call IDs on function calls.
+pub(crate) const GOOGLE_SERVER_TOOL_CALL_ID_KEY: &str = "googleServerToolCallId";
+
 pub fn requires_tool_call_id(model_id: &str) -> bool {
     model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-")
+}
+
+fn has_google_server_tool_call_id(tool_call: &crate::types::ToolCall) -> bool {
+    !tool_call.id.is_empty()
+        && tool_call
+            .rest
+            .get(GOOGLE_SERVER_TOOL_CALL_ID_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
 }
 
 fn get_gemini_major_version(model_id: &str) -> Option<u64> {
@@ -159,6 +170,8 @@ fn supports_multimodal_function_response(model_id: &str) -> bool {
 pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
     use crate::types::{Message, UserMessageContent, UserOrToolContent};
     let mut contents: Vec<Value> = Vec::new();
+    let mut emitted_tool_call_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let normalize_tool_call_id = |id: &str| -> String {
         if !requires_tool_call_id(&model.id) {
             return id.to_string();
@@ -220,6 +233,8 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                 }
             },
             Message::Assistant(assistant) => {
+                let is_same_provider_and_api =
+                    assistant.provider == model.provider && assistant.api == model.api;
                 let is_same_provider_and_model =
                     assistant.provider == model.provider && assistant.model == model.id;
                 let mut parts: Vec<Value> = Vec::new();
@@ -269,8 +284,12 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                             function_call.insert("name".into(), json!(tool_call.name));
                             function_call
                                 .insert("args".into(), Value::Object(tool_call.arguments.clone()));
-                            if requires_tool_call_id(&model.id) {
+                            if requires_tool_call_id(&model.id)
+                                || (is_same_provider_and_api
+                                    && has_google_server_tool_call_id(tool_call))
+                            {
                                 function_call.insert("id".into(), json!(tool_call.id));
+                                emitted_tool_call_ids.insert(tool_call.id.clone());
                             }
                             let mut part = Map::new();
                             part.insert("functionCall".into(), Value::Object(function_call));
@@ -351,7 +370,9 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                 if has_images && model_supports_multimodal_function_response {
                     function_response.insert("parts".into(), json!(image_content));
                 }
-                if requires_tool_call_id(&model.id) {
+                if requires_tool_call_id(&model.id)
+                    || emitted_tool_call_ids.contains(&tool_result.tool_call_id)
+                {
                     function_response.insert("id".into(), json!(tool_result.tool_call_id));
                 }
                 let function_response_part = json!({
