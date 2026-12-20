@@ -135,14 +135,26 @@ pub fn requires_tool_call_id(model_id: &str) -> bool {
     model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-")
 }
 
-fn get_gemini_major_version(model_id: &str) -> Option<u64> {
-    let lower = model_id.to_lowercase();
+fn get_gemini_version(model_id: &str) -> Option<(u64, u64)> {
+    let lower = model_id.to_ascii_lowercase();
     let stripped = lower.strip_prefix("gemini").map_or(lower.as_str(), |rest| {
         rest.strip_prefix("-live").unwrap_or(rest)
     });
     let digits = stripped.strip_prefix('-')?;
-    let major: String = digits.chars().take_while(char::is_ascii_digit).collect();
-    major.parse().ok()
+    let major_len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let major = digits[..major_len].parse::<u64>().ok()?;
+    let minor = digits[major_len..]
+        .strip_prefix('.')
+        .and_then(|after_dot| {
+            let minor_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            after_dot[..minor_len].parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn get_gemini_major_version(model_id: &str) -> Option<u64> {
+    get_gemini_version(model_id).map(|(major, _)| major)
 }
 
 fn is_thought_compatible_native_gemini_model(model_id: &str) -> bool {
@@ -150,7 +162,7 @@ fn is_thought_compatible_native_gemini_model(model_id: &str) -> bool {
     if !lower.starts_with("gemini-") || lower.contains("embedding") {
         return false;
     }
-    !matches!(get_gemini_major_version(&lower), Some(0 | 1))
+    !matches!(get_gemini_version(&lower), Some(version) if version < (2, 5))
 }
 
 pub(crate) fn is_compatible_native_gemini_switch(
@@ -159,7 +171,8 @@ pub(crate) fn is_compatible_native_gemini_switch(
     assistant_model: &str,
     target: &Model,
 ) -> bool {
-    assistant_provider == target.provider
+    target.reasoning
+        && assistant_provider == target.provider
         && assistant_api == target.api
         && matches!(
             target.api.as_str(),
@@ -902,6 +915,30 @@ mod tests {
             json!("Y2FyY2FsbA==")
         );
         assert_eq!(carbon.provider, hydrogen.provider);
+
+        // Gemini 2.5 <-> Gemini 4 also preserves signatures and thought markers.
+        let flash25 = native_google_model("gemini-2.5-flash", "google", API_GOOGLE_GENERATIVE_AI);
+        let neon_to_25 = convert_messages(
+            &flash25,
+            &Context {
+                system_prompt: None,
+                messages: vec![
+                    signed_assistant_turn(
+                        "gemini-4-neon",
+                        "google",
+                        API_GOOGLE_GENERATIVE_AI,
+                        "bmVv",
+                    ),
+                    ok_tool_result("call_1"),
+                ],
+                tools: None,
+            },
+        );
+        assert_eq!(neon_to_25[0]["parts"][0]["thought"], json!(true));
+        assert_eq!(
+            neon_to_25[0]["parts"][1]["thoughtSignature"],
+            json!("bmVvY2FsbA==")
+        );
     }
 
     #[test]
@@ -913,12 +950,29 @@ mod tests {
             "bmVv",
         );
 
+        let mut non_reasoning_25 =
+            native_google_model("gemini-2.5-flash", "google-a", API_GOOGLE_GENERATIVE_AI);
+        non_reasoning_25.reasoning = false;
+
         let cases = [
             native_google_model("gemini-helium", "google-b", API_GOOGLE_GENERATIVE_AI),
             native_google_model("gemini-helium", "google-a", API_GOOGLE_VERTEX),
             native_google_model("claude-sonnet-4", "google-a", API_GOOGLE_GENERATIVE_AI),
             native_google_model("gemma-4-31b-it", "google-a", API_GOOGLE_GENERATIVE_AI),
             native_google_model("gemini-1.5-flash", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model("gemini-2.0-flash", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model(
+                "gemini-2.0-flash-lite",
+                "google-a",
+                API_GOOGLE_GENERATIVE_AI,
+            ),
+            native_google_model("gemini-2-flash", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model(
+                "gemini-live-2.0-flash",
+                "google-a",
+                API_GOOGLE_GENERATIVE_AI,
+            ),
+            non_reasoning_25,
         ];
         for target in cases {
             let replay = convert_messages(
