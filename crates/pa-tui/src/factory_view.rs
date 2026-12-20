@@ -48,7 +48,7 @@ pub use library::{
     MALFORMED_OVERVIEW_REPLY_ERROR,
 };
 
-use blocks::{block_diagram, DiagramOverlay, OverlayChild, OverlayNode};
+use blocks::{block_diagram, DiagramOverlay, LayerNav, OverlayChild, OverlayNode};
 use diagram::{
     node_glyph, run_state_color, FactoryEdge, FactoryNodeState, FactoryState, FactoryTransition,
     FactoryUsage,
@@ -300,6 +300,27 @@ impl FactoryCounts {
     }
 }
 
+/// The drill keys every factory page advertises: `Enter/→` open one level
+/// deeper and `←/Esc` step back one. An override that empties
+/// `app.modal.open` or `app.modal.back` drops that key (a hint never
+/// advertises a key the handler does not take).
+fn drill_keys(kb: &KeybindingsManager) -> (String, String) {
+    let key = |binding: &str, fallback: &str| {
+        kb.first_key(binding)
+            .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
+    };
+    let bound = |binding: &str| kb.first_key(binding).map(|key| format_key_text(&key));
+    let open = match bound("app.modal.open") {
+        Some(open) => format!("{}/{open}", key("tui.select.confirm", "Enter")),
+        None => key("tui.select.confirm", "Enter"),
+    };
+    let back = match bound("app.modal.back") {
+        Some(back) => format!("{back}/{}", key("tui.select.cancel", "Esc")),
+        None => key("tui.select.cancel", "Esc"),
+    };
+    (open, back)
+}
+
 /// The malformed-lane error line (one message for the mount and the
 /// fold): a reply without the runs list is a malformed lane, never
 /// zero runs.
@@ -476,7 +497,7 @@ pub struct FactoryView {
     error: Option<String>,
     viewport_rows: usize,
     /// The open node view (the shared inspection surface): mounted by
-    /// Enter on a state row, closed by Esc back to the diagram.
+    /// Enter/→ on a state row, closed by ←/Esc back to the diagram.
     pub node: Option<node::NodeView>,
 }
 
@@ -494,7 +515,7 @@ impl FactoryView {
             viewport_rows,
             node: None,
         };
-        view.selected = view.rows().into_iter().next();
+        view.selected = view.runs.first().map(|run| FactoryRow::header(&run.run_id));
         view
     }
 
@@ -538,9 +559,6 @@ impl FactoryView {
         view
     }
 
-    /// The selectable rows in display order, flattened across panels:
-    /// each run's header, then its states whose node has a session
-    /// ([`FactoryNodeState::latest_child`]).
     /// The focused run: the selected row's run, else the first (the run
     /// view is the single-run detail; the machines list is the multi-run
     /// surface).
@@ -552,10 +570,6 @@ impl FactoryView {
             .or_else(|| self.runs.first().map(|run| run.run_id.as_str()));
         let id = run_id?;
         self.runs.iter().find(|run| run.run_id == id)
-    }
-
-    fn rows(&self) -> Vec<FactoryRow> {
-        self.focused_run().map(Self::run_rows).unwrap_or_default()
     }
 
     /// One run's walk rows: its header, then every state in declared
@@ -651,19 +665,20 @@ impl FactoryView {
     }
 
     /// One key press. Navigation never acts on a run: the arrows (the
-    /// `tui.select.up`/`down` bindings) walk the rows. Enter inspects the
-    /// selected state; →/o open its session (inert on a header). ←/Esc/ctrl+c
-    /// close the page. The stop rides the agents view's two-press grammar on
+    /// `tui.select.up`/`down` bindings) walk the rows. Enter/→ open the
+    /// selected state's node view and `o` jumps straight to its session
+    /// (both inert on a header). ←/Esc/ctrl+c close the page. The stop
+    /// rides the agents view's two-press grammar on
     /// `app.agents.delete`: the first press arms the selected row, a
     /// second press on it stops (the run on a header, the child on a
     /// state), and any other key only disarms. `r` resumes a paused run.
     #[must_use]
     pub fn handle_key(&mut self, key: &str, kb: &KeybindingsManager) -> FactoryViewAction {
-        // The open node view owns the keys first: the instance walk and
-        // the scroll ride it; `o` jumps into the selected instance's
-        // child session; Esc steps back to the diagram.
+        // The open node view owns the keys first: the instance walk, the
+        // scroll, and `f` (the files) ride it; Enter/→/o open the selected
+        // instance's child session; ←/Esc step back.
         if let Some(node) = self.node.as_mut() {
-            // Esc steps back through the node view's own ladder: the
+            // ←/Esc step back through the node view's own ladder: the
             // files document closes first, then the view itself (back
             // to the diagram); ctrl+c leaves the node view outright.
             if key == "ctrl+c" {
@@ -680,7 +695,10 @@ impl FactoryView {
                 .viewport_rows
                 .saturating_sub(usize::from(self.error.is_some()));
             let previous_selector = node.selected_selector();
-            if node.handle_key(key, kb, viewport_rows) {
+            // A configured confirm outranks the view's own keys (`f`, the
+            // scroll) and the back step.
+            let confirm = kb.matches(key, "tui.select.confirm");
+            if !confirm && node.handle_key(key, kb, viewport_rows) {
                 let selected = node.selected_selector();
                 let fetched = node.document_selector();
                 if selected.is_some() && selected != previous_selector && selected != fetched {
@@ -692,13 +710,11 @@ impl FactoryView {
                 }
                 return FactoryViewAction::None;
             }
-            if key == "left" {
-                if !node.step_back() {
-                    self.node = None;
+            if confirm || kb.matches(key, "app.modal.open") || key == "o" {
+                // The files document is the ladder's leaf: nothing opens from it.
+                if node.files_open() {
+                    return FactoryViewAction::None;
                 }
-                return FactoryViewAction::None;
-            }
-            if key == "o" || key == "right" {
                 return node
                     .selected_child()
                     .map_or(FactoryViewAction::None, |child_id| {
@@ -706,6 +722,9 @@ impl FactoryView {
                             child_id: child_id.to_string(),
                         }
                     });
+            }
+            if kb.matches(key, "app.modal.back") && !node.step_back() {
+                self.node = None;
             }
             return FactoryViewAction::None;
         }
@@ -732,22 +751,22 @@ impl FactoryView {
         if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
             return FactoryViewAction::Close;
         }
-        if kb.matches(key, "tui.select.up") {
-            self.move_selection(-1);
+        if kb.matches(key, "tui.select.up") || kb.matches(key, "tui.select.down") {
+            self.step_layer(kb.matches(key, "tui.select.down"));
             return FactoryViewAction::None;
         }
-        if kb.matches(key, "tui.select.down") {
-            self.move_selection(1);
-            return FactoryViewAction::None;
-        }
-        if kb.matches(key, "tui.select.confirm") {
+        if kb.matches(key, "tui.select.confirm") || kb.matches(key, "app.modal.open") {
             return self.open_node_selected();
         }
-        // The horizontal arrows are fallbacks after the configured
-        // bindings, so a rebound Left/Right keeps its configured action.
+        if kb.matches(key, "app.modal.back") {
+            return FactoryViewAction::Close;
+        }
         match key {
-            "left" => FactoryViewAction::Close,
-            "right" | "o" => self.open_selected(),
+            "tab" | "shift+tab" => {
+                self.cycle_branch(key == "tab");
+                FactoryViewAction::None
+            }
+            "o" => self.open_selected(),
             "r" => match self.selected_run() {
                 Some(run) if Self::available_actions(run).contains(&FactoryAction::Resume) => {
                     FactoryViewAction::Resume {
@@ -760,19 +779,58 @@ impl FactoryView {
         }
     }
 
-    /// One arrow step over the flattened rows; both ends clamp.
-    fn move_selection(&mut self, delta: isize) {
-        let rows = self.rows();
-        if rows.is_empty() {
-            return;
-        }
-        let current = self
+    /// The focused run's selected state index and the run's diagram layout
+    /// (the painted one: the same overlay sizes the same boxes).
+    fn selected_layout(&self) -> Option<(&FactoryRunSnapshot, Option<usize>, LayerNav)> {
+        let run = self.focused_run()?;
+        let state = self
             .selected
             .as_ref()
-            .and_then(|selected| rows.iter().position(|row| row == selected))
-            .unwrap_or(0);
-        let next = (current as isize + delta).clamp(0, rows.len() as isize - 1) as usize;
-        self.selected = Some(rows[next].clone());
+            .and_then(|row| row.state_id.as_deref())
+            .and_then(|id| run.states.iter().position(|state| state.id == id));
+        let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        let overlay = Self::overlay_for(run);
+        let nav = block_diagram(&theme, &run.states, &run.transitions, None, Some(&overlay)).nav;
+        Some((run, state, nav))
+    }
+
+    /// ↑/↓: a state steps one diagram layer (never sideways across its
+    /// parallel siblings); ↓ from the header enters the first layer and ↑
+    /// from the first layer returns to it. The last layer clamps.
+    fn step_layer(&mut self, down: bool) {
+        let target = self
+            .selected_layout()
+            .and_then(|(run, state, nav)| match state {
+                None if down => nav.first().map(|next| Self::state_row(run, next)),
+                None => None,
+                Some(state) => match nav.step(state, down) {
+                    Some(next) => Some(Self::state_row(run, next)),
+                    None if !down => Some(FactoryRow::header(&run.run_id)),
+                    None => None,
+                },
+            });
+        if target.is_some() {
+            self.selected = target;
+        }
+    }
+
+    /// Tab/Shift+Tab: the selected state's layer cycles through its
+    /// parallel states, wrapping; inert on a header.
+    fn cycle_branch(&mut self, forward: bool) {
+        let target = self.selected_layout().and_then(|(run, state, nav)| {
+            nav.cycle(state?, forward)
+                .map(|next| Self::state_row(run, next))
+        });
+        if target.is_some() {
+            self.selected = target;
+        }
+    }
+
+    fn state_row(run: &FactoryRunSnapshot, state: usize) -> FactoryRow {
+        FactoryRow {
+            run_id: run.run_id.clone(),
+            state_id: Some(run.states[state].id.clone()),
+        }
     }
 
     /// Enter on a state row: open the node view (the shared inspection
@@ -988,16 +1046,23 @@ impl FactoryView {
                 ThemeColor::Warning,
             );
         }
-        let mut parts = vec![
-            format!(
-                "{}/{} node",
-                key("tui.select.up", "\u{2191}"),
-                key("tui.select.down", "\u{2193}"),
-            ),
-            format!("{} node view", key("tui.select.confirm", "Enter")),
-            "o/\u{2192} open session".to_string(),
-            "\u{2190} back".to_string(),
-        ];
+        let (open, back) = drill_keys(kb);
+        let mut parts = vec![format!(
+            "{}/{} node",
+            key("tui.select.up", "\u{2191}"),
+            key("tui.select.down", "\u{2193}"),
+        )];
+        if self
+            .selected_layout()
+            .is_some_and(|(_, _, nav)| nav.has_parallel())
+        {
+            parts.push("Tab/Shift+Tab branch".to_string());
+        }
+        parts.extend([
+            format!("{open} node view"),
+            "o open session".to_string(),
+            format!("{back} back"),
+        ]);
         if self
             .selected
             .as_ref()

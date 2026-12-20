@@ -1584,7 +1584,7 @@ fn the_drill_in_draws_blocks_and_opens_each_nodes_files() {
         "python · intake.intake",
         "│ design",
         "agent · gpt-6-astra",
-        "Enter files",
+        "Enter/→ files",
     ] {
         assert!(text.contains(needle), "missing {needle:?}:\n{text}");
     }
@@ -1629,6 +1629,176 @@ fn the_drill_in_draws_blocks_and_opens_each_nodes_files() {
     assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::None);
     assert!(plain(&view.render(&theme(), 120, &kb())).contains("machines · 1"));
     assert_eq!(view.handle_key("escape", &kb()), LibraryViewAction::Close);
+}
+
+/// A one-node machine whose node carries one file.
+fn design_detail() -> serde_json::Value {
+    json!({
+        "runId": null,
+        "specId": "rsi",
+        "state": null,
+        "machine": {
+            "states": [{"id": "design", "entry": true}],
+            "transitions": [],
+            "order": ["design"],
+        },
+        "nodes": [],
+        "files": [{"path": "prompts/design.md", "text": "Write the design.\n"}],
+        "stateFiles": [{"state": "design", "paths": ["prompts/design.md"]}],
+    })
+}
+
+fn drill_into_rsi() -> LibraryViewAction {
+    LibraryViewAction::DrillIn {
+        name: "rsi".to_string(),
+    }
+}
+
+/// The strict ladder on the machines page: → and Enter open one level
+/// deeper (the list's machine its diagram, a run row its run page, the
+/// diagram's node its files — the leaf) and ← and Esc step back one level
+/// (the files to the diagram, the diagram to the list, the list closes).
+#[test]
+fn the_arrows_walk_the_machine_ladder_one_level_at_a_time() {
+    for (open, back) in [("right", "left"), ("enter", "escape")] {
+        let mut view = LibraryView::new(Vec::new(), Vec::new(), 40);
+        view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+        assert_eq!(view.handle_key(open, &kb()), drill_into_rsi());
+        view.apply_detail("rsi", &design_detail());
+        for key in [open, "right", "enter"] {
+            assert_eq!(view.handle_key(key, &kb()), LibraryViewAction::None);
+            let files = plain(&view.render(&theme(), 120, &kb()));
+            assert!(files.contains("Write the design."), "{key}: {files}");
+        }
+        assert_eq!(view.handle_key(back, &kb()), LibraryViewAction::None);
+        let diagram = plain(&view.render(&theme(), 120, &kb()));
+        assert!(
+            diagram.contains("machine: rsi") && !diagram.contains("Write the design."),
+            "{back} returns to the diagram: {diagram}"
+        );
+        assert_eq!(view.handle_key(back, &kb()), LibraryViewAction::None);
+        assert!(plain(&view.render(&theme(), 120, &kb())).contains("machines · 1"));
+        assert_eq!(view.handle_key(back, &kb()), LibraryViewAction::Close);
+    }
+    let mut view = LibraryView::new(runs(), vec!["sess-1".to_string()], 30);
+    view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+    let _ = view.handle_key("down", &kb());
+    assert_eq!(
+        view.handle_key("right", &kb()),
+        LibraryViewAction::OpenRun {
+            run_id: "run-1".to_string()
+        }
+    );
+}
+
+/// Rebound `app.modal.open`/`app.modal.back` drive the machines ladder on
+/// their configured keys and free the arrows; unbound, only Enter and Esc
+/// remain, and the hint drops the arrows.
+#[test]
+fn the_machine_ladder_follows_rebound_and_unbound_modal_keys() {
+    let rebound = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"app.modal.open": ["l"], "app.modal.back": ["h"]})).unwrap(),
+    );
+    let unbound = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"app.modal.open": [], "app.modal.back": []})).unwrap(),
+    );
+    for (kb, open, back) in [(&rebound, "l", "h"), (&unbound, "enter", "escape")] {
+        let mut view = LibraryView::new(Vec::new(), Vec::new(), 40);
+        view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+        assert_eq!(view.handle_key("right", kb), LibraryViewAction::None);
+        assert_eq!(view.handle_key("left", kb), LibraryViewAction::None);
+        assert_eq!(view.handle_key(open, kb), drill_into_rsi());
+        view.apply_detail("rsi", &design_detail());
+        let files_shown = |view: &LibraryView| {
+            plain(&view.render(&theme(), 120, kb)).contains("Write the design.")
+        };
+        assert_eq!(view.handle_key("right", kb), LibraryViewAction::None);
+        assert!(!files_shown(&view), "→ no longer opens the files");
+        assert_eq!(view.handle_key(open, kb), LibraryViewAction::None);
+        assert!(files_shown(&view));
+        assert_eq!(view.handle_key("left", kb), LibraryViewAction::None);
+        assert!(files_shown(&view), "← no longer steps back");
+        assert_eq!(view.handle_key(back, kb), LibraryViewAction::None);
+        assert!(!files_shown(&view));
+        assert_eq!(view.handle_key(back, kb), LibraryViewAction::None);
+        assert_eq!(view.handle_key(back, kb), LibraryViewAction::Close);
+    }
+    // Selection and confirm bindings rebound onto the arrows keep their
+    // configured actions before the open and back steps.
+    let rebound = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(
+            json!({"tui.select.confirm": ["left"], "tui.select.pageDown": ["right"]}),
+        )
+        .unwrap(),
+    );
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 40);
+    view.apply_machines(vec![machine("rsi", "user", "directory")], Vec::new());
+    assert_eq!(view.handle_key("left", &rebound), drill_into_rsi());
+    view.apply_detail("rsi", &design_detail());
+    assert_eq!(view.handle_key("right", &rebound), LibraryViewAction::None);
+    let diagram = plain(&view.render(&theme(), 120, &rebound));
+    assert!(!diagram.contains("Write the design."), "→ pages: {diagram}");
+    assert_eq!(view.handle_key("left", &rebound), LibraryViewAction::None);
+    let files = plain(&view.render(&theme(), 120, &rebound));
+    assert!(files.contains("Write the design."), "← opens: {files}");
+    assert_eq!(view.handle_key("left", &rebound), LibraryViewAction::None);
+    let files = plain(&view.render(&theme(), 120, &rebound));
+    assert!(
+        files.contains("Write the design."),
+        "← at the leaf: {files}"
+    );
+    let view = LibraryView::new(Vec::new(), Vec::new(), 40);
+    let text = plain(&view.render(&theme(), 120, &unbound));
+    assert!(text.contains("Enter open · Esc close"), "{text}");
+}
+
+/// The machine diagram walks by layer too: ↑/↓ step one layer and stay in
+/// the branch, Tab/Shift+Tab cycle the layer's parallel states, wrapping.
+#[test]
+fn the_diagram_steps_layers_and_tab_cycles_parallel_branches() {
+    let ids = ["start", "left", "right", "end"];
+    let edges = [
+        ("start", "left"),
+        ("start", "right"),
+        ("left", "end"),
+        ("right", "end"),
+    ];
+    let data = json!({
+        "runId": null,
+        "specId": "fork",
+        "state": null,
+        "machine": {
+            "states": ids.map(|id| json!({"id": id, "entry": id == "start"})),
+            "transitions": edges.map(|(from, to)| json!({"from": from, "to": to})),
+            "order": ids,
+        },
+        "nodes": [],
+    });
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 60);
+    view.apply_machines(vec![machine("fork", "user", "directory")], Vec::new());
+    view.apply_detail("fork", &data);
+    let mut press = |key: &str| {
+        assert_eq!(view.handle_key(key, &kb()), LibraryViewAction::None);
+        let text = plain(&view.render(&theme(), 120, &kb()));
+        ids.into_iter()
+            .find(|id| text.contains(&format!("\u{2503} {id}")))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(press("tab"), "start", "a single-state layer does not cycle");
+    let branch = press("down");
+    let other = if branch == "left" { "right" } else { "left" };
+    assert!(branch == "left" || branch == "right", "{branch}");
+    assert_eq!(press("tab"), other);
+    assert_eq!(press("tab"), branch, "Tab wraps forward");
+    assert_eq!(press("shift+tab"), other, "Shift+Tab wraps backward");
+    assert_eq!(press("down"), "end");
+    assert_eq!(press("down"), "end", "the last layer clamps");
+    let _ = press("up");
+    assert_eq!(press("up"), "start");
+    assert_eq!(press("up"), "start", "the first layer clamps");
+    let text = plain(&view.render(&theme(), 120, &kb()));
+    assert!(text.contains("Tab/Shift+Tab branch"), "{text}");
 }
 
 /// The files page scrolls by the document at the width it draws: on a

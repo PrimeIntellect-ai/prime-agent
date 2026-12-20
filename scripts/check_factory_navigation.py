@@ -3,7 +3,7 @@
 machines group opens the machines page, and Enter on the session's run opens
 its run page. There, Right and Enter on the run header are inert, the stop
 key only arms, and Left returns to the machines page, whose Esc closes it.
-Right on a state opens its child session without ending the app, and Left in
+`o` on a state opens its child session without ending the app, and Left in
 the child returns to the run page with the same run and state selected.
 
 A protocol fixture supplies one real-shaped run and its machine; actual input
@@ -154,7 +154,7 @@ def observe(binary, root, observed):
             terminal.send('\x1b[B')
             snap(label + '_run_row_selected', lambda text: RUN_ROW_SELECTED in text)
             terminal.send('\r')
-            snap(label, lambda text: RUN_PAGE in text and '\u2190 back' in text
+            snap(label, lambda text: RUN_PAGE in text and '\u2190/Esc back' in text
                  and 'Ctrl+X stop' in text)
         snap('dock', lambda text: server.attaches > 0 and 'machine' in text
              and any(c.get('type') == 'factory_activity' for c in server.commands))
@@ -182,7 +182,7 @@ def observe(binary, root, observed):
         open_run_page('page_reopened')
         terminal.send('\x1b[B')
         snap('state_selected', lambda text: STATE_SELECTED in text)
-        terminal.send('\x1b[C')
+        terminal.send('o')
         snap('child_opened', lambda text: 'depth 1' in text and server.attach_target() == CHILD)
         # Left on the child's empty editor leaves it: the run page is back on
         # the same run and state.

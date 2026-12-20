@@ -904,13 +904,13 @@ fn the_arrows_walk_headers_and_session_states_across_panels() {
     );
 }
 
-/// Enter opens the selected state's NODE VIEW (the shared inspection
-/// surface); `o` and → open the state's LATEST child session (a retry
+/// Enter and → open the selected state's NODE VIEW (the shared inspection
+/// surface); `o` opens the state's LATEST child session (a retry
 /// overwrites the instance's child; a later entry's child wins); on a
-/// header both open nothing. (The mutation check: Enter falling back to
+/// header all open nothing. (The mutation check: Enter falling back to
 /// the open action fails the `OpenNode` assertion.)
 #[test]
-fn enter_opens_the_node_view_and_o_opens_the_latest_child() {
+fn enter_and_right_open_the_node_view_and_o_opens_the_latest_child() {
     let mut snapshot = scripted_snapshot();
     snapshot["nodes"][1]["instances"] = json!([
         { "index": 0, "entry": 0, "status": "done", "attempt": 2, "child": "child-2-retry", "durationMs": 5, "error": null },
@@ -940,7 +940,7 @@ fn enter_opens_the_node_view_and_o_opens_the_latest_child() {
     let _ = view.handle_key("down", &kb());
     assert_eq!(view.handle_key("enter", &kb()), open_node("reviewing"));
     assert_eq!(view.handle_key("o", &kb()), open("child-5"));
-    assert_eq!(view.handle_key("right", &kb()), open("child-5"));
+    assert_eq!(view.handle_key("right", &kb()), open_node("reviewing"));
     // A state without a child still opens its node view.
     let _ = view.handle_key("down", &kb());
     assert_eq!(view.handle_key("enter", &kb()), open_node("fixing"));
@@ -963,17 +963,194 @@ fn node_errors_keep_the_footer_within_short_viewports() {
     }
 }
 
-#[test]
-fn the_node_view_honors_rebound_confirm_before_literal_shortcuts() {
-    for key in ["right", "left", "o"] {
-        let rebound = KeybindingsManager::with_user_bindings(
-            serde_json::from_value(json!({"tui.select.confirm": [key]})).unwrap(),
-        );
-        let mut view = FactoryView::new(Vec::new(), 40);
-        view.node = Some(node::NodeView::loading("run", "worker"));
-        assert_eq!(view.handle_key(key, &rebound), FactoryViewAction::None);
-        assert!(view.node.as_mut().unwrap().step_back(), "{key} opens files");
+/// A node view on `collect` with its one instance's child mounted, as the
+/// session UI mounts it on `OpenNode`.
+fn collect_node() -> node::NodeView {
+    let instance = || json!({"index": 0, "entry": 0, "status": "done", "child": "child-1"});
+    let reply = json!({
+        "state": {"instances": [instance()]},
+        "entry": {"index": 0, "status": "done"},
+        "instance": instance(),
+    });
+    node::NodeView::parse_reply("run-abc12345", "collect", &reply).expect("the reply parses")
+}
+
+fn open_collect_node() -> FactoryViewAction {
+    FactoryViewAction::OpenNode {
+        run_id: "run-abc12345".to_string(),
+        state_id: "collect".to_string(),
+        selector: None,
     }
+}
+
+fn open_collect_child() -> FactoryViewAction {
+    FactoryViewAction::Open {
+        child_id: "child-1".to_string(),
+    }
+}
+
+fn files_open(view: &FactoryView) -> Option<bool> {
+    view.node.as_ref().map(node::NodeView::files_open)
+}
+
+/// The strict ladder: → and Enter open one level deeper (the run page's
+/// state its node view, the node view its child session) and ← and Esc
+/// step back one level (the node view to the run page, the run page
+/// closes). `f` opens the node's files, the leaf: →, Enter, and `o` open
+/// nothing there. `o` on the run page still jumps straight to the session.
+#[test]
+fn the_arrows_walk_the_run_ladder_one_level_at_a_time() {
+    let mut view = FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
+    let _ = view.handle_key("down", &kb());
+    assert_eq!(view.handle_key("o", &kb()), open_collect_child());
+    for back in ["left", "escape"] {
+        for open in ["right", "enter"] {
+            assert_eq!(view.handle_key(open, &kb()), open_collect_node());
+            view.node = Some(collect_node());
+            for jump in [open, "o"] {
+                assert_eq!(view.handle_key(jump, &kb()), open_collect_child());
+            }
+            assert_eq!(view.handle_key("f", &kb()), FactoryViewAction::None);
+            for leaf in ["right", "enter", "o", "f"] {
+                assert_eq!(view.handle_key(leaf, &kb()), FactoryViewAction::None);
+                assert_eq!(files_open(&view), Some(true), "{leaf} keeps the files");
+            }
+            assert_eq!(view.handle_key(back, &kb()), FactoryViewAction::None);
+            assert_eq!(files_open(&view), Some(false), "{back} returns to the node");
+            assert_eq!(view.handle_key(back, &kb()), FactoryViewAction::None);
+            assert_eq!(files_open(&view), None, "{back} returns to the run page");
+        }
+        assert_eq!(view.handle_key(back, &kb()), FactoryViewAction::Close);
+    }
+}
+
+/// Rebound `app.modal.open`/`app.modal.back` drive the ladder on their
+/// configured keys and free the arrows; unbound, only Enter and Esc
+/// remain, and the hints drop the arrows.
+#[test]
+fn the_run_ladder_follows_rebound_and_unbound_modal_keys() {
+    let rebound = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"app.modal.open": ["l"], "app.modal.back": ["h"]})).unwrap(),
+    );
+    let unbound = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"app.modal.open": [], "app.modal.back": []})).unwrap(),
+    );
+    for (kb, open, back) in [(&rebound, "l", "h"), (&unbound, "enter", "escape")] {
+        let mut view =
+            FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
+        let _ = view.handle_key("down", kb);
+        assert_eq!(view.handle_key("right", kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key(open, kb), open_collect_node());
+        view.node = Some(collect_node());
+        assert_eq!(view.handle_key("right", kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key("left", kb), FactoryViewAction::None);
+        assert_eq!(files_open(&view), Some(false), "← no longer steps back");
+        assert_eq!(view.handle_key(open, kb), open_collect_child());
+        assert_eq!(view.handle_key(back, kb), FactoryViewAction::None);
+        assert_eq!(files_open(&view), None);
+        assert_eq!(view.handle_key("left", kb), FactoryViewAction::None);
+        assert_eq!(view.handle_key(back, kb), FactoryViewAction::Close);
+    }
+    // A confirm rebound onto ← still opens before the back step.
+    let confirm_left = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"tui.select.confirm": ["left"]})).unwrap(),
+    );
+    let mut view = FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
+    let _ = view.handle_key("down", &confirm_left);
+    assert_eq!(view.handle_key("left", &confirm_left), open_collect_node());
+    view.node = Some(collect_node());
+    assert_eq!(view.handle_key("left", &confirm_left), open_collect_child());
+    assert_eq!(view.handle_key("f", &confirm_left), FactoryViewAction::None);
+    assert_eq!(
+        view.handle_key("left", &confirm_left),
+        FactoryViewAction::None
+    );
+    assert_eq!(
+        files_open(&view),
+        Some(true),
+        "confirm at the files leaf does nothing"
+    );
+    let confirm_f = KeybindingsManager::with_user_bindings(
+        serde_json::from_value(json!({"tui.select.confirm": ["f"]})).unwrap(),
+    );
+    view.node = Some(collect_node());
+    assert_eq!(view.handle_key("f", &confirm_f), open_collect_child());
+    let mut view = FactoryView::new(parse_factory_runs(&runs_response(&scripted_snapshot())), 40);
+    let _ = view.handle_key("down", &unbound);
+    let hint = view.hint(&unbound).0;
+    assert!(
+        hint.contains("Enter node view") && hint.contains("Esc back") && !hint.contains('\u{2190}'),
+        "{hint}"
+    );
+}
+
+/// Two parallel two-state branches between `start` and `end`: the layers
+/// are `start`, `a1 b1`, `a2 b2`, `end`.
+fn branching_machine() -> serde_json::Value {
+    let ids = ["start", "a1", "b1", "a2", "b2", "end"];
+    let edges = [
+        ("start", "a1"),
+        ("start", "b1"),
+        ("a1", "a2"),
+        ("b1", "b2"),
+        ("a2", "end"),
+        ("b2", "end"),
+    ];
+    json!({
+        "states": ids.map(|id| json!({"id": id, "entry": id == "start"})),
+        "transitions": edges.map(|(from, to)| json!({"from": from, "to": to, "on": "settled"})),
+        "order": ids,
+    })
+}
+
+/// ↑/↓ step one diagram layer and stay in the branch they walk (never
+/// sideways across parallel states); Tab/Shift+Tab cycle a layer's
+/// parallel states, wrapping both ways, and are inert on the header.
+#[test]
+fn up_down_step_layers_and_tab_cycles_parallel_branches() {
+    let mut snapshot = scripted_snapshot();
+    snapshot["machine"] = branching_machine();
+    snapshot["nodes"] = json!([]);
+    snapshot["activeNodes"] = json!([]);
+    snapshot["lastFired"] = json!([]);
+    let mut view = FactoryView::new(parse_factory_runs(&runs_response(&snapshot)), 80);
+    let mut press = |key: &str| {
+        let _ = view.handle_key(key, &kb());
+        selected_row(&view).1.unwrap_or_default()
+    };
+    assert_eq!(press("tab"), "", "Tab is inert on the header");
+    assert_eq!(press("down"), "start");
+    // Which branch ↓ enters is the closer box; it then stays in it.
+    let branch = press("down");
+    assert!(branch == "a1" || branch == "b1", "{branch}");
+    let (mine, other) = if branch == "a1" {
+        ("a2", "b2")
+    } else {
+        ("b2", "a2")
+    };
+    assert_eq!(press("down"), mine, "↓ stays in the branch");
+    assert_eq!(press("tab"), other);
+    assert_eq!(press("tab"), mine, "Tab wraps forward");
+    assert_eq!(press("shift+tab"), other, "Shift+Tab wraps backward");
+    assert_eq!(press("shift+tab"), mine);
+    assert_eq!(press("tab"), other);
+    assert_eq!(
+        press("up"),
+        format!("{}1", &other[..1]),
+        "↑ stays in the branch"
+    );
+    assert_eq!(press("down"), other);
+    assert_eq!(press("down"), "end");
+    assert_eq!(press("down"), "end", "the last layer clamps");
+    assert_eq!(press("tab"), "end", "a single-state layer does not cycle");
+    let back = press("up");
+    assert!(back == "a2" || back == "b2", "{back}");
+    assert_eq!(press("up"), format!("{}1", &back[..1]));
+    assert_eq!(press("up"), "start");
+    assert_eq!(press("up"), "", "↑ returns to the header");
+    let _ = press("down");
+    let _ = press("down");
+    assert!(view.hint(&kb()).0.contains("Tab/Shift+Tab branch"));
 }
 
 /// The accident this page had: on a live run, repeated navigation —
@@ -2134,7 +2311,7 @@ fn node_panels_show_factory_errors_in_documents_and_files() {
     view.set_error(Some("child session not found".to_string()));
     for files_open in [false, true] {
         if files_open {
-            assert_eq!(view.handle_key("enter", &kb()), FactoryViewAction::None);
+            assert_eq!(view.handle_key("f", &kb()), FactoryViewAction::None);
         }
         let rows = frame_text(&mut view);
         assert!(rows
@@ -2665,7 +2842,7 @@ fn narrow_file_markdown_scroll_uses_the_rendered_width() {
     let page_down = kb
         .first_key("tui.select.pageDown")
         .expect("the page-down binding");
-    assert!(view.handle_key("enter", &kb, 12));
+    assert!(view.handle_key("f", &kb, 12));
     assert!(!view.render(&theme, 80, &kb, 12).is_empty());
     for _ in 0..40 {
         assert!(view.handle_key(&page_down, &kb, 12));
@@ -2688,7 +2865,7 @@ fn narrow_file_markdown_scroll_uses_the_rendered_width() {
 }
 
 #[test]
-fn the_node_view_renders_markdown_and_toggles_the_files() {
+fn the_node_view_renders_markdown_and_opens_the_files() {
     let data = json!({
         "name": "review-loop",
         "state": { "id": "reviewing", "instances": [
@@ -2729,10 +2906,10 @@ fn the_node_view_renders_markdown_and_toggles_the_files() {
             .any(|span| span.content.contains("Design") && span.style == heading_style)
     });
     assert!(heading, "the prompt's heading paints the Markdown style");
-    // Enter toggles the template-files document. Until its separate
-    // fetch lands, the page says loading rather than falsely claiming an
-    // empty library.
-    assert!(view.handle_key("enter", &kb, 40), "Enter is handled");
+    // `f` opens the template-files document. Until its separate fetch
+    // lands, the page says loading rather than falsely claiming an empty
+    // library.
+    assert!(view.handle_key("f", &kb, 40), "f is handled");
     let rows = view.render(&theme, 110, &kb, 40);
     let text = rows
         .iter()
@@ -2832,7 +3009,7 @@ fn node_and_files_errors_clear_only_with_their_matching_success() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!document_text.contains("node request failed"));
-    assert!(view.handle_key("enter", &kb, 30));
+    assert!(view.handle_key("f", &kb, 30));
     let files_text = view
         .render(&theme, 80, &kb, 30)
         .iter()
