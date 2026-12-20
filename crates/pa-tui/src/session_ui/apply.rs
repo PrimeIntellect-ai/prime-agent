@@ -615,7 +615,11 @@ impl SessionUi {
                 // a re-issued turn reports for itself, a cancelled recovery
                 // rests idle, a failed or skipped one settles the outcome.
                 if let Some(outcome) = self.outcome_after_compaction.take() {
-                    if !will_retry {
+                    if will_retry {
+                        // The recovery re-issues the failed turn: the program stays working
+                        // until that run's own frames arrive, never resting idle in between.
+                        self.apply_run_event(RunEvent::Submitted, view);
+                    } else {
                         self.settled = (!aborted).then_some(outcome);
                     }
                 }
