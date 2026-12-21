@@ -236,7 +236,7 @@ impl AgentSessionEngine {
     }
 
     fn release_refine_outcomes_owed(&self, count: usize) {
-        let _ = self.refine_outcomes_owed.fetch_update(
+        let _ = self.refine_outcomes_owed.try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |current| Some(current.saturating_sub(count)),

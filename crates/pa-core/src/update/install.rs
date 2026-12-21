@@ -40,6 +40,10 @@ pub fn current_platform_alias() -> &'static str {
     {
         "win32-x64"
     }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "win32-arm64"
+    }
 }
 
 /// One symlink target under the install root: the release directory name,

@@ -158,91 +158,85 @@ async fn execute_tool_calls_parallel(
     signal: Option<&AbortSignal>,
     emit: &AgentEventSink,
 ) -> anyhow::Result<ExecutedToolCallBatch> {
-    enum TaskOrOutcome {
-        Task(tokio::task::JoinHandle<anyhow::Result<FinalizedToolCallOutcome>>),
-        // Boxed: the finalized outcome holds the tool call's ordered
-        // argument map (insertion-ordered for wire parity), which dwarfs
-        // the join handle and would trip `large_enum_variant`.
-        Outcome(Box<FinalizedToolCallOutcome>),
-    }
+    let mut tasks = tokio::task::JoinSet::new();
+    let result = async {
+        let mut entries = Vec::with_capacity(tool_calls.len());
+        for (index, tool_call) in tool_calls.iter().enumerate() {
+            emit(AgentEvent::ToolExecutionStart {
+                tool_call_id: tool_call.id.clone(),
+                tool_name: tool_call.name.clone(),
+                args: tool_call.arguments.clone(),
+            })
+            .await?;
 
-    let mut entries: Vec<TaskOrOutcome> = Vec::new();
-
-    for tool_call in tool_calls {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: tool_call.arguments.clone(),
-        })
-        .await?;
-
-        let preparation = prepare_tool_call(
-            current_context,
-            assistant_message,
-            tool_call,
-            config,
-            signal,
-        )
-        .await;
-        match preparation {
-            Preparation::Immediate { result, is_error } => {
-                let finalized = FinalizedToolCallOutcome {
-                    tool_call: tool_call.clone(),
-                    result,
-                    is_error,
-                };
-                emit_tool_execution_end(&finalized, emit).await?;
-                entries.push(TaskOrOutcome::Outcome(Box::new(finalized)));
-            }
-            Preparation::Prepared(prepared) => {
-                let sink = Arc::clone(emit);
-                let assistant_message = assistant_message.clone();
-                let context = clone_context(current_context);
-                let config = config.clone();
-                let signal = signal.cloned().unwrap_or_default();
-                let prepared = PreparedToolCall {
-                    tool_call: prepared.tool_call.clone(),
-                    tool: Arc::clone(&prepared.tool),
-                    args: prepared.args.clone(),
-                };
-                let handle = tokio::spawn(async move {
-                    let executed = execute_prepared_tool_call(
-                        &prepared,
-                        config.tool_progress,
-                        Some(&signal),
-                        &sink,
-                    )
-                    .await;
-                    let finalized = finalize_executed_tool_call(
-                        &context,
-                        &assistant_message,
-                        &prepared,
-                        executed,
-                        &config,
-                        Some(&signal),
-                    )
-                    .await?;
-                    emit_tool_execution_end(&finalized, &sink).await?;
-                    Ok(finalized)
-                });
-                entries.push(TaskOrOutcome::Task(handle));
+            let preparation = prepare_tool_call(
+                current_context,
+                assistant_message,
+                tool_call,
+                config,
+                signal,
+            )
+            .await;
+            match preparation {
+                Preparation::Immediate { result, is_error } => {
+                    let finalized = FinalizedToolCallOutcome {
+                        tool_call: tool_call.clone(),
+                        result,
+                        is_error,
+                    };
+                    emit_tool_execution_end(&finalized, emit).await?;
+                    entries.push((index, finalized));
+                }
+                Preparation::Prepared(prepared) => {
+                    let sink = Arc::clone(emit);
+                    let assistant_message = assistant_message.clone();
+                    let context = clone_context(current_context);
+                    let config = config.clone();
+                    let signal = signal.cloned().unwrap_or_default();
+                    tasks.spawn(async move {
+                        let executed = execute_prepared_tool_call(
+                            &prepared,
+                            config.tool_progress,
+                            Some(&signal),
+                            &sink,
+                        )
+                        .await;
+                        let finalized = finalize_executed_tool_call(
+                            &context,
+                            &assistant_message,
+                            &prepared,
+                            executed,
+                            &config,
+                            Some(&signal),
+                        )
+                        .await?;
+                        emit_tool_execution_end(&finalized, &sink).await?;
+                        Ok::<_, anyhow::Error>((index, finalized))
+                    });
+                }
             }
         }
-    }
 
-    // Promise.all semantics: await every entry; results stay in source order.
-    let mut ordered_finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
-    for entry in entries {
-        match entry {
-            TaskOrOutcome::Outcome(finalized) => ordered_finalized_calls.push(*finalized),
-            TaskOrOutcome::Task(handle) => {
-                let finalized = handle.await.map_err(|error| {
-                    anyhow::anyhow!("Parallel tool execution task failed: {error}")
-                })??;
-                ordered_finalized_calls.push(finalized);
-            }
+        while let Some(joined) = tasks.join_next().await {
+            entries.push(joined.map_err(|error| {
+                anyhow::anyhow!("Parallel tool execution task failed: {error}")
+            })??);
         }
+        Ok::<_, anyhow::Error>(entries)
     }
+    .await;
+
+    let mut entries = match result {
+        Ok(entries) => entries,
+        Err(error) => {
+            // Do not return a failed batch while its sibling tool futures are
+            // still running. JoinSet also aborts them if this frame is dropped.
+            tasks.shutdown().await;
+            return Err(error);
+        }
+    };
+    entries.sort_unstable_by_key(|(index, _)| *index);
+    let ordered_finalized_calls: Vec<_> = entries.into_iter().map(|(_, outcome)| outcome).collect();
 
     let mut messages: Vec<ToolResultMessage> = Vec::new();
     for finalized in &ordered_finalized_calls {

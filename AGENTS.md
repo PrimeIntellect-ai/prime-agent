@@ -1,13 +1,13 @@
 # AGENTS.md
 
-Development rules for Prime Agent (Rust) on PrimeIntellect-ai/prime-agent, branch `main`. Every contributor (human or agent) must read this before working on this repo.
+Development rules for Prime Agent (Rust) on SantoroNicola-dev/prime-agent, branch `main`. Every contributor (human or agent) must read this before working on this repo.
 
 ## Repository
 
 - **Never set git identity for commits to this repo's history.** Agents must not set `user.name`/`user.email` (config or `-c`) or `GIT_AUTHOR_NAME`/`GIT_AUTHOR_EMAIL`/ `GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL` for commits that land in this repository. Those commits carry the identity of the ambient git config. If such a commit fails for a missing identity, report it instead of adding config. Allowed: the `*_DATE` variables (the golden corpus pins them for reproducibility), throwaway temp repos created by tests, and the release automation's bot identity.
 - **Never add `Co-authored-by` trailers** — not in commit messages, not in squash suggestions, not as attribution for work merged from branches. A PR's commits carry one identity: the ambient git config's. Fabricated or hand-written trailers (including noreply forms) misattribute commits to unrelated GitHub accounts.
-- The repo is PrimeIntellect-ai/prime-agent; the Rust implementation lives on the `main` branch.
-- PRs go to the org repo with base `main`: `gh pr create --repo PrimeIntellect-ai/prime-agent --base main`.
+- The repo is SantoroNicola-dev/prime-agent; the Rust implementation lives on the `main` branch.
+- PRs go to this repo with base `main`: `gh pr create --repo SantoroNicola-dev/prime-agent --base main`.
 - CI runs on the org's billing: `.github/workflows/continuous.yml` on `main` pushes and `release.yml` on version tags.
 
 ## Style and structure
@@ -48,6 +48,8 @@ Development rules for Prime Agent (Rust) on PrimeIntellect-ai/prime-agent, branc
 - Tests must wait for observable readiness, not fixed sleeps or retry-to-green loops. If a test must be disabled, give a reason at the test. Use isolated ports and temporary paths, and restore shared state. Run focused tests when changing their behavior.
 
 ## Lint discipline
+
+- The toolchain is pinned: `rust-toolchain.toml` selects the same Rust version as the `dtolnay/rust-toolchain` SHA in `.github/workflows/`. Bump both in the same change; a newer local compiler brings lints CI never sees, so do not fix lints that only a non-pinned toolchain reports.
 
 - Zero-warning posture: the merge gates run fmt + clippy + tests at `-D warnings`, so a `warn` lint is a merge blocker. Keep the enabled set deliberate and selective; enable a new lint family only with every current site fixed in the same change.
 - Explain lint exceptions next to the `#[allow(...)]` or workspace configuration; keep exceptions narrow. Advisory ignores in `deny.toml` need a reason and review date.
