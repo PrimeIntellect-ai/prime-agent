@@ -217,14 +217,25 @@ pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<To
 
 /// Turn kernel image attachments into image blocks; non-images are dropped.
 pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
-    attachments
+    let mut blocks = Vec::new();
+    for attachment in attachments
         .iter()
         .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .map(|a| ToolContentBlock::Image {
-            data: a.data.clone(),
-            mime_type: a.mime_type.clone(),
-        })
-        .collect()
+    {
+        if let Some(path) = attachment
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            blocks.push(ToolContentBlock::text(format!("[Image: {path}]")));
+        }
+        blocks.push(ToolContentBlock::Image {
+            data: attachment.data.clone(),
+            mime_type: attachment.mime_type.clone(),
+        });
+    }
+    blocks
 }
 
 /// Turn kernel video attachments into video blocks; non-videos are dropped.
@@ -1071,5 +1082,36 @@ mod tests {
                 .observe("msgs = await rlm.inbox.read()", true),
             SpinAction::None
         );
+    }
+
+    #[test]
+    fn image_blocks_from_attachments_labels_each_image_with_its_source_path() {
+        let attachments = vec![
+            KernelAttachment {
+                mime_type: "image/png".to_string(),
+                data: "AAA=".to_string(),
+                path: Some("/tmp/before.png".to_string()),
+            },
+            KernelAttachment {
+                mime_type: "image/jpeg".to_string(),
+                data: "BBB=".to_string(),
+                path: Some("/tmp/after.jpg".to_string()),
+            },
+            KernelAttachment {
+                mime_type: "image/webp".to_string(),
+                data: "CCC=".to_string(),
+                path: None,
+            },
+        ];
+        let blocks = image_blocks_from_attachments(&attachments);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(
+            blocks[0],
+            ToolContentBlock::text("[Image: /tmp/before.png]")
+        );
+        assert!(matches!(blocks[1], ToolContentBlock::Image { ref data, .. } if data == "AAA="));
+        assert_eq!(blocks[2], ToolContentBlock::text("[Image: /tmp/after.jpg]"));
+        assert!(matches!(blocks[3], ToolContentBlock::Image { ref data, .. } if data == "BBB="));
+        assert!(matches!(blocks[4], ToolContentBlock::Image { ref data, .. } if data == "CCC="));
     }
 }
