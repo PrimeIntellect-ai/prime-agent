@@ -463,6 +463,12 @@ fn set_session_file_never_overwrites_non_empty_unreadable_or_corrupt_file() {
     );
     assert!(manager.flush_now().is_err());
     assert_eq!(
+        manager.materialize_session_file(Some(tmp.path().to_path_buf())),
+        path,
+        "materialize_session_file on a persisted manager must not bypass unreadable refusal"
+    );
+    assert!(manager.flush_now().is_err());
+    assert_eq!(
         std::fs::read(&path).unwrap(),
         corrupt_bytes,
         "non-empty corrupt file must never be replaced with a fresh header"

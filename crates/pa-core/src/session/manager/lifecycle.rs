@@ -461,6 +461,11 @@ impl SessionManager {
         if let Some(session_file) = self.session_file.clone() {
             return session_file;
         }
+        if self.persist {
+            if let Some(unreadable) = self.unreadable_session_file.clone() {
+                return unreadable;
+            }
+        }
         self.unreadable_session_file = None;
         let dir = session_dir
             .or_else(|| {
