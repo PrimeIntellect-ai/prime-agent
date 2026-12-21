@@ -171,6 +171,7 @@ impl Inner {
                 .any(|activity| activity.awaited_snapshot);
             let had_background_work = !g.background_bash_handles.is_empty();
             g.background_bash_handles.clear();
+            // Stale pre-teardown background output must not surface after a restart.
             g.pending_background_output.clear();
             g.pending_background_output_chars = 0;
             g.pending_background_output_truncated = false;
@@ -179,6 +180,8 @@ impl Inner {
         if had_awaited_snapshot {
             self.pending_detached_completions.notify_release();
         }
+        // Teardown kills the handles with the kernel, so owed continuations
+        // waiting on them must hear the settlement once before it is lost.
         if had_background_work {
             self.notify_background_work_settled();
         }
