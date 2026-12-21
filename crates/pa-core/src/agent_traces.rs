@@ -776,7 +776,9 @@ fn record_agent_trace_outbox_failure(
         first_seen_at_ms,
         failure: Some(failure),
     };
-    let _ = write_outbox_record_locked(&entry_path, &record);
+    if write_outbox_record_locked(&entry_path, &record).is_err() {
+        return PersistedFailureOutcome::NotRecorded;
+    }
     let _ = std::fs::remove_file(entry_path.with_extension("pending.json"));
     outcome
 }

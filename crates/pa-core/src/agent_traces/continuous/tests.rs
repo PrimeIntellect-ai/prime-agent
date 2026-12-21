@@ -1816,8 +1816,6 @@ async fn expired_ttl_and_stale_pending_json_markers_and_orphan_locks_are_pruned(
         ),
     )
     .unwrap();
-    let old_lock = old_entry.with_extension("lock");
-    std::fs::write(&old_lock, b"").unwrap();
 
     let covered_path = fixture.write_session("covered.jsonl", "covered");
     record_agent_trace_outbox_upload(
@@ -1852,7 +1850,6 @@ async fn expired_ttl_and_stale_pending_json_markers_and_orphan_locks_are_pruned(
     assert!(not_before.is_none());
     assert_eq!(sink.request_count(), 0);
     assert!(!old_entry.exists());
-    assert!(!old_lock.exists());
     assert!(!covered_pending.exists());
 }
 
@@ -1910,4 +1907,47 @@ fn background_put_timeout_scales_cleanly_for_multimegabyte_bodies() {
         120_000
     );
     assert_eq!(background_put_timeout_ms(5 * 1024 * 1024, 250), 250);
+}
+
+#[tokio::test(start_paused = true)]
+async fn inflight_append_during_413_failure_is_not_dead_lettered_by_old_request() {
+    let fixture = Fixture::new();
+    enable_synthetic_fixture(&fixture);
+    let path = fixture.write_session("inflight-413.jsonl", "inflight-413");
+    let c = controller(&fixture, &path, true);
+    c.persisted(&path);
+
+    let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let sink = Arc::new(ObservedSink {
+        requests,
+        cancelled: Arc::new(tokio::sync::Notify::new()),
+    });
+    let task = tokio::spawn(run_controller(
+        Arc::downgrade(&c),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink,
+        Some("http://synthetic.invalid".into()),
+    ));
+
+    let (_body1, reply1) = observed.recv().await.unwrap();
+    let mut updated = std::fs::read_to_string(&path).unwrap();
+    updated.push_str("{\"type\":\"custom\",\"id\":\"c2\",\"data\":{}}\n");
+    std::fs::write(&path, updated).unwrap();
+    c.persisted(&path);
+
+    reply1
+        .send(response(413, r#"{"error":"too big"}"#))
+        .unwrap();
+
+    let (_body2, reply2) = tokio::time::timeout(MIN_INTERVAL * 2, observed.recv())
+        .await
+        .expect("in-flight append S2 must not be dead-lettered by S1's 413")
+        .unwrap();
+    reply2.send(response(200, "{}")).unwrap();
+    drop(c);
+    task.await.unwrap();
+    assert_eq!(
+        read_agent_trace_outbox_entry(&fixture.agent_dir, &path),
+        TraceUploadSignature::of(&path)
+    );
 }

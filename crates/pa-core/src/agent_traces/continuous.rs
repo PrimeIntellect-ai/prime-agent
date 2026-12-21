@@ -371,24 +371,6 @@ fn prune_entry(entry: &Path, observed: &str, missing_session: Option<&Path>) {
     }
     if let Err(error) = std::fs::remove_file(entry) {
         tracing::debug!(%error, "trace stale marker pruning failed");
-        return;
-    }
-    let pending_sibling = primary.with_extension("pending.json");
-    let has_remaining_marker = primary.exists() || pending_sibling.exists();
-    if !has_remaining_marker {
-        let lock_path = primary.with_extension("lock");
-        if let Ok(lock_file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            if crate::platform::try_lock_exclusive(&lock_file).is_ok() {
-                drop(lock_file);
-                let _ = std::fs::remove_file(&lock_path);
-            }
-        }
-        drop(mutation);
-        let _ = std::fs::remove_file(primary.with_extension("mutation-lock"));
     }
 }
 
@@ -797,7 +779,7 @@ async fn run_controller(
                 PrecheckDecision::DeadLetter => {
                     let mut pending = controller.pending.lock().unwrap();
                     if let Some((current, schedule)) = pending.as_mut() {
-                        if current == &path {
+                        if current == &path && TraceUploadSignature::of(current) == current_sig {
                             schedule.not_before = None;
                             schedule.due = None;
                         }
@@ -809,7 +791,7 @@ async fn run_controller(
                 PrecheckDecision::DeferUntil(next_due) => {
                     let mut pending = controller.pending.lock().unwrap();
                     if let Some((current, schedule)) = pending.as_mut() {
-                        if current == &path {
+                        if current == &path && TraceUploadSignature::of(current) == current_sig {
                             schedule.not_before = Some(next_due);
                             schedule.due = Some(next_due);
                         }
@@ -867,7 +849,7 @@ async fn run_controller(
         let persisted = if cancel.is_cancelled() {
             None
         } else {
-            TraceUploadSignature::of(&path).or(current_sig).map(|sig| {
+            current_sig.map(|sig| {
                 record_agent_trace_outbox_failure(&agent_dir, &path, sig, &result, now_ms())
             })
         };
@@ -1281,7 +1263,9 @@ async fn recover_with_io(
                         }
                         complete = false;
                     }
-                    PersistedFailureOutcome::NotRecorded => {}
+                    PersistedFailureOutcome::NotRecorded => {
+                        complete = false;
+                    }
                 }
             }
         }
