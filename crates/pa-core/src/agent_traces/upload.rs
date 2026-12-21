@@ -200,9 +200,6 @@ pub(super) async fn perform_agent_trace_upload_with_retries(
     .await
     {
         Ok(response) => response,
-        Err(TraceHttpError::Cancelled) if options.require_enabled && !options.enabled() => {
-            return TraceUploadResult::Disabled;
-        }
         Err(error) => {
             return TraceUploadResult::Failed {
                 status_code: None,
