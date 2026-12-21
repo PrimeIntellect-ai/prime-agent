@@ -69,7 +69,7 @@ fn timeparse(timestamp: &str) -> Option<u64> {
     }
     let days = civil_days(year, month, day)?;
     let mut millis = ((days * 86_400) + hour * 3_600 + minute * 60 + second) * 1_000;
-    let mut rest = &timestamp[19..];
+    let mut rest = timestamp.get(19..)?;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digit_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len == 0 {
@@ -99,13 +99,16 @@ fn timeparse(timestamp: &str) -> Option<u64> {
 }
 
 fn parse_offset(offset: &str) -> Option<(i64, i64)> {
+    if !offset.is_ascii() {
+        return None;
+    }
     let (h_str, m_str) = if let Some((h, m)) = offset.split_once(':') {
         if h.len() != 2 || m.len() != 2 {
             return None;
         }
         (h, m)
     } else if offset.len() == 4 {
-        (&offset[..2], &offset[2..])
+        (offset.get(..2)?, offset.get(2..)?)
     } else if offset.len() == 2 {
         (offset, "00")
     } else {
@@ -870,6 +873,9 @@ mod timestamp_tests {
             "2024-01-01T00:00:00+0530Z",
             "2024-01-01T00:00:00+05:3",
             "2024-01-01T00:00:00+-05:00",
+            "2024-01-01T00:00:00+0€",
+            "2024-01-01T00:00:00-😀",
+            "2024-01-01T00:00:00+05:€",
             "2024-01-01T00:00:00garbage",
         ] {
             assert_eq!(timestamp_to_millis(invalid), 0, "invalid={invalid}");
