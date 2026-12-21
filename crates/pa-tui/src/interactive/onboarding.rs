@@ -442,22 +442,18 @@ async fn run_onboarding_flow(
     };
     match login {
         crate::provider_auth::ProviderAuthOutcome::Status(message) => {
-            session
-                .apply_auth_outcome(
-                    crate::provider_auth::ProviderAuthOutcome::Status(message),
-                    crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
-                    view,
-                )
-                .await;
+            session.apply_auth_outcome(
+                crate::provider_auth::ProviderAuthOutcome::Status(message),
+                crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
+                view,
+            );
         }
         outcome => {
-            session
-                .apply_auth_outcome(
-                    outcome,
-                    crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
-                    view,
-                )
-                .await;
+            session.apply_auth_outcome(
+                outcome,
+                crate::provider_auth::PRIME_INFERENCE_PROVIDER_ID,
+                view,
+            );
             return Ok(false);
         }
     }
@@ -581,9 +577,7 @@ async fn run_onboarding_flow(
                             "the provider login task failed".to_string(),
                         )
                     });
-                    session
-                        .apply_auth_outcome(outcome, &provider_id, view)
-                        .await;
+                    session.apply_auth_outcome(outcome, &provider_id, view);
                 }
                 PaneOutcome::Decision(_) => {
                     unreachable!("the key prompt dialog yields no decisions")
@@ -630,9 +624,7 @@ async fn run_onboarding_flow(
                             "the provider login task failed".to_string(),
                         )
                     });
-                    session
-                        .apply_auth_outcome(outcome, &provider_id, view)
-                        .await;
+                    session.apply_auth_outcome(outcome, &provider_id, view);
                 }
                 PaneOutcome::Decision(_) => {
                     unreachable!("the login dialog yields no decisions")

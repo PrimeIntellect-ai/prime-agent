@@ -74,17 +74,13 @@ impl SessionUi {
     }
 
     /// One key press while the confirm panel owns the frame.
-    pub(super) async fn handle_confirm_key(
-        &mut self,
-        key: KeyEvent,
-        view: &mut AgentView,
-    ) -> Result<()> {
+    pub(super) fn handle_confirm_key(&mut self, key: KeyEvent, view: &mut AgentView) {
         let Some(id) = key_event_to_id(&key) else {
-            return Ok(());
+            return;
         };
         let action = {
             let Some(Overlay::Confirm { panel, .. }) = view.overlay.as_mut() else {
-                return Ok(());
+                return;
             };
             panel.handle_key(view.editor.keybindings(), &id)
         };
@@ -95,11 +91,9 @@ impl SessionUi {
                 if let Some(Overlay::Confirm { pending, .. }) = view.overlay.take() {
                     if option == "Yes" {
                         match pending {
-                            PendingConfirm::Import { path } => {
-                                self.run_import(&path, None, view).await?;
-                            }
+                            PendingConfirm::Import { path } => self.run_import(path, None),
                             PendingConfirm::ImportCwdFallback { path, fallback_cwd } => {
-                                self.run_import(&path, Some(&fallback_cwd), view).await?;
+                                self.run_import(path, Some(fallback_cwd));
                             }
                             PendingConfirm::Update => self.spawn_update(view),
                         }
@@ -108,27 +102,42 @@ impl SessionUi {
             }
         }
         self.dirty = true;
-        Ok(())
     }
 
-    /// The import request and its outcomes: the cancelled note, the typed
+    /// The import request off the UI loop, then its outcomes: the cancelled note, the typed
     /// error surfaces, and the successful rebuild + status.
-    async fn run_import(
+    fn run_import(&mut self, input_path: String, cwd_override: Option<String>) {
+        let client = self.client.clone();
+        let request = DaemonCommand::ImportJsonl {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            input_path: input_path.clone(),
+            cwd_override,
+            rest: Map::default(),
+        };
+        let replaced_file = self.session_file.clone();
+        self.run_off_loop("Importing the session…", async move {
+            let response = client.request(request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                ui.fold_import(response, input_path, replaced_file.as_deref(), view);
+            }
+        });
+    }
+
+    fn fold_import(
         &mut self,
-        input_path: &str,
-        cwd_override: Option<&str>,
+        response: Result<pa_types::daemon::DaemonResponse>,
+        input_path: String,
+        replaced_file: Option<&str>,
         view: &mut AgentView,
-    ) -> Result<()> {
-        let response = self
-            .client
-            .request(DaemonCommand::ImportJsonl {
-                id: None,
-                active_session_id: self.active_session_id.clone(),
-                input_path: input_path.to_string(),
-                cwd_override: cwd_override.map(str::to_string),
-                rest: Map::default(),
-            })
-            .await?;
+    ) {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.error_row(&format!("{error:#}"), view);
+                return;
+            }
+        };
         if !response.success {
             let error = response.error.unwrap_or_default();
             match response.error_info {
@@ -160,7 +169,7 @@ impl SessionUi {
                             ),
                         ),
                         pending: PendingConfirm::ImportCwdFallback {
-                            path: input_path.to_string(),
+                            path: input_path,
                             fallback_cwd,
                         },
                     });
@@ -170,7 +179,7 @@ impl SessionUi {
                     self.error_row(&format!("Failed to import session: {error}"), view);
                 }
             }
-            return Ok(());
+            return;
         }
         if response
             .data
@@ -180,19 +189,26 @@ impl SessionUi {
             == Some(true)
         {
             self.note("Import cancelled", view);
-            return Ok(());
+            return;
         }
-        // The replacement's roster delta supplies its new saved file.
-        self.session_file = None;
-        self.resume_changed = true;
-        self.rebuild_transcript(view).await;
-        self.refresh_stats().await;
-        // The transcript rebuild ran before the refresh, so the refreshed context usage rides the
-        // chrome through this tray rebuild — without it the tray keeps the pre-import usage until
-        // the next settled turn.
-        self.rebuild_tray(view);
-        self.note(&format!("Session imported from: {input_path}"), view);
-        Ok(())
+        self.forget_replaced_session_file(replaced_file);
+        self.spawn_transcript_rebuild(view, move |ui, _| {
+            let client = ui.client.clone();
+            let request = ui.session_stats_command();
+            ui.run_off_loop("Importing the session…", async move {
+                let stats = super::ui_request(&client, request).await;
+                move |ui: &mut SessionUi, view: &mut AgentView| {
+                    if let Ok(stats) = stats {
+                        ui.apply_session_stats(&stats);
+                    }
+                    // The transcript rebuild ran before the refresh, so the refreshed context
+                    // usage rides the chrome through this tray rebuild — without it the tray
+                    // keeps the pre-import usage until the next settled turn.
+                    ui.rebuild_tray(view);
+                    ui.note(&format!("Session imported from: {input_path}"), view);
+                }
+            });
+        });
     }
 
     // Settings (/settings)
@@ -647,7 +663,7 @@ impl SessionUi {
                 );
             }
             "thinking" => {
-                self.apply_thinking_level(value, view).await;
+                self.apply_thinking_level(value);
             }
             "theme" => {
                 // Submenu is closed regardless of whether persistence succeeds.
@@ -719,9 +735,9 @@ impl SessionUi {
 
     // Fast mode, depth, and reload (/fast, /rlm-max-depth, /reload)
 
-    /// Toggle the priority service tier. TS serializes toggles through a queue; here the dispatch
-    /// awaits to completion, so toggles cannot interleave.
-    pub(super) async fn handle_fast_command(&mut self, view: &mut AgentView) {
+    /// Toggle the priority service tier. TS serializes toggles through a queue; here the loop
+    /// holds input while the switch runs, so toggles cannot interleave.
+    pub(super) fn handle_fast_command(&mut self, view: &mut AgentView) {
         const UNAVAILABLE: &str = "Fast mode requires GPT-5.4, GPT-5.5, or GPT-5.6 with ChatGPT or OpenAI API key authentication";
         let eligible = self
             .current_model_entry(view)
@@ -743,67 +759,88 @@ impl SessionUi {
                 return;
             }
         };
-        let switched = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetServiceTier {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    service_tier: Some(tier),
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        if let Err(error) = switched {
-            self.error_row(&format!("{error:#}"), view);
-            return;
-        }
-        let state = self.connection_state(view).await;
-        if let Some(state) = state {
-            if let Some(tier) = state.get("serviceTier").and_then(Value::as_str) {
-                self.service_tier = Some(tier.to_string());
+        self.switch_service_tier(tier, |ui: &mut SessionUi, state, view: &mut AgentView| {
+            if let Some(tier) = state
+                .as_ref()
+                .and_then(|state| state.get("serviceTier"))
+                .and_then(Value::as_str)
+            {
+                ui.service_tier = Some(tier.to_string());
             }
-        }
-        // The tray badge and the `/tier` completions follow the applied tier.
-        view.chrome.service_tier.clone_from(&self.service_tier);
-        self.update_model_eligibility_filters(view);
-        let on = self.service_tier.as_deref() == Some("priority");
-        self.note(
-            &format!("Fast mode: {}", if on { "on" } else { "off" }),
-            view,
-        );
+            // The tray badge and the `/tier` completions follow the applied tier.
+            view.chrome.service_tier.clone_from(&ui.service_tier);
+            ui.update_model_eligibility_filters(view);
+            let on = ui.service_tier.as_deref() == Some("priority");
+            ui.note(
+                &format!("Fast mode: {}", if on { "on" } else { "off" }),
+                view,
+            );
+        });
+    }
+
+    /// Switch the session's service tier off the UI loop (`/fast`, `/tier`). The switch answers no
+    /// state, so the same task re-reads the connection state and `then` folds it (`None` when the
+    /// read failed, already noted); a refused switch renders the error row instead.
+    pub(super) fn switch_service_tier<F>(&mut self, tier: pa_types::ai::ServiceTier, then: F)
+    where
+        F: FnOnce(&mut SessionUi, Option<Value>, &mut AgentView) + Send + 'static,
+    {
+        let client = self.client.clone();
+        let switch = DaemonCommand::SetServiceTier {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            service_tier: Some(tier),
+            rest: Map::default(),
+        };
+        let read = DaemonCommand::GetConnectionState {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        };
+        self.run_off_loop("Setting the service tier…", async move {
+            let state = match super::ui_request(&client, switch).await {
+                Ok(_) => Ok(super::ui_request(&client, read).await),
+                Err(error) => Err(error),
+            };
+            move |ui: &mut SessionUi, view: &mut AgentView| match state {
+                Ok(reply) => {
+                    let state = ui.apply_connection_state(reply, view);
+                    then(ui, state, view);
+                }
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
     }
 
     /// A missing argument reports the depth and its source; `<int> [--global]`
     /// sets the per-chat depth immediately and optionally the global default.
-    pub(super) async fn handle_rlm_max_depth_command(&mut self, view: &mut AgentView, args: &str) {
+    pub(super) fn handle_rlm_max_depth_command(&mut self, view: &mut AgentView, args: &str) {
         let tokens: Vec<&str> = if args.is_empty() {
             Vec::new()
         } else {
             args.split_whitespace().collect()
         };
         if tokens.is_empty() {
-            match self
-                .bounded_request(
-                    Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                    DaemonCommand::GetRlmMaxDepthStatus {
-                        id: None,
-                        active_session_id: self.active_session_id.clone(),
-                        rest: Map::default(),
-                    },
-                )
-                .await
-            {
-                Ok(data) => {
-                    let depth = data.get("maxDepth").and_then(Value::as_u64).unwrap_or(0);
-                    let source = data
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    self.plain_row(&format!("RLM max depth: {depth} ({source})"), view);
+            let client = self.client.clone();
+            let request = DaemonCommand::GetRlmMaxDepthStatus {
+                id: None,
+                active_session_id: self.active_session_id.clone(),
+                rest: Map::default(),
+            };
+            self.run_off_loop("Reading the RLM max depth…", async move {
+                let status = super::ui_request(&client, request).await;
+                move |ui: &mut SessionUi, view: &mut AgentView| match status {
+                    Ok(data) => {
+                        let depth = data.get("maxDepth").and_then(Value::as_u64).unwrap_or(0);
+                        let source = data
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        ui.plain_row(&format!("RLM max depth: {depth} ({source})"), view);
+                    }
+                    Err(error) => ui.error_row(&format!("{error:#}"), view),
                 }
-                Err(error) => self.error_row(&format!("{error:#}"), view),
-            }
+            });
             return;
         }
         let global = tokens.get(1) == Some(&"--global");
@@ -825,44 +862,43 @@ impl SessionUi {
             );
             return;
         };
-        match self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetRlmMaxDepth {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    max_depth,
-                    global: Some(global),
-                    rest: Map::default(),
-                },
-            )
-            .await
-        {
-            Ok(data) => {
-                let saved = data
-                    .get("globalSaved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                self.plain_row(
-                    &format!(
-                        "RLM max depth set: {max_depth}{}",
-                        if saved {
-                            " and saved as global default"
-                        } else {
-                            ""
-                        }
-                    ),
-                    view,
-                );
-                if let Some(error) = data.get("globalError").and_then(Value::as_str) {
-                    self.error_row(
-                        &format!("RLM max depth set for this chat, but the global default was not saved: {error}"),
+        let client = self.client.clone();
+        let request = DaemonCommand::SetRlmMaxDepth {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            max_depth,
+            global: Some(global),
+            rest: Map::default(),
+        };
+        self.run_off_loop("Setting the RLM max depth…", async move {
+            let set = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match set {
+                Ok(data) => {
+                    let saved = data
+                        .get("globalSaved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    ui.plain_row(
+                        &format!(
+                            "RLM max depth set: {max_depth}{}",
+                            if saved {
+                                " and saved as global default"
+                            } else {
+                                ""
+                            }
+                        ),
                         view,
                     );
+                    if let Some(error) = data.get("globalError").and_then(Value::as_str) {
+                        ui.error_row(
+                            &format!("RLM max depth set for this chat, but the global default was not saved: {error}"),
+                            view,
+                        );
+                    }
                 }
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
             }
-            Err(error) => self.error_row(&format!("{error:#}"), view),
-        }
+        });
     }
 
     /// The Ctrl+O cycle saves the new level as the global `chatDetail` setting, so every later chat
@@ -906,11 +942,12 @@ impl SessionUi {
             let outcome = match daemon_result {
                 Ok(catalog_warning) => {
                     let theme_context = match client_settings {
-                        Some(settings) => {
-                            tokio::task::spawn_blocking(move || settings.refresh_theme_context())
-                                .await
-                                .unwrap_or_default()
-                        }
+                        Some(settings) => tokio::task::spawn_blocking(move || {
+                            settings.reload_settings();
+                            settings.refresh_theme_context()
+                        })
+                        .await
+                        .unwrap_or_default(),
                         None => crate::theme::ThemeLoadContext::default(),
                     };
                     Ok(ReloadOutcome {

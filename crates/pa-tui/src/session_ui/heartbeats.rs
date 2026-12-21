@@ -57,6 +57,89 @@ impl SessionUi {
         Ok(())
     }
 
+    /// `/heartbeat`: show, pause, resume, stop, or replace this session's own heartbeat through
+    /// the daemon's `heartbeat_get` / `heartbeat_update` / `heartbeat_set`, off the UI loop.
+    pub(super) fn handle_heartbeat_command(&mut self, args: &str, view: &mut AgentView) {
+        use pa_types::heartbeat::{parse_heartbeat_command, ParsedHeartbeatCommand};
+
+        let parsed = match parse_heartbeat_command(args) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                view.editor.set_text(&format!("/heartbeat {args}"));
+                self.error_row(&format!("{error:#}"), view);
+                return;
+            }
+        };
+        let active_session_id = self.active_session_id.clone();
+        let update = |action: &str| DaemonCommand::HeartbeatUpdate {
+            id: None,
+            active_session_id: active_session_id.clone(),
+            action: Value::String(action.to_string()),
+            rest: Map::default(),
+        };
+        let (status, request) = match &parsed {
+            ParsedHeartbeatCommand::Status => (
+                "Reading the heartbeat…",
+                DaemonCommand::HeartbeatGet {
+                    id: None,
+                    active_session_id: active_session_id.clone(),
+                    rest: Map::default(),
+                },
+            ),
+            ParsedHeartbeatCommand::Pause => ("Pausing the heartbeat…", update("pause")),
+            ParsedHeartbeatCommand::Resume => ("Resuming the heartbeat…", update("resume")),
+            ParsedHeartbeatCommand::Clear => ("Stopping the heartbeat…", update("clear")),
+            ParsedHeartbeatCommand::Set {
+                schedule,
+                instruction,
+                delivery_mode,
+            } => (
+                "Setting the heartbeat…",
+                DaemonCommand::HeartbeatSet {
+                    id: None,
+                    active_session_id: active_session_id.clone(),
+                    schedule: schedule.clone(),
+                    prompt: instruction.clone(),
+                    delivery_mode: delivery_mode.and_then(|mode| serde_json::to_value(mode).ok()),
+                    promote_owned_session: None,
+                    rest: Map::default(),
+                },
+            ),
+        };
+        let client = self.client.clone();
+        self.run_off_loop(status, async move {
+            let reply = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                let data = match reply {
+                    Ok(data) => data,
+                    Err(error) => {
+                        ui.error_row(&format!("{error:#}"), view);
+                        return;
+                    }
+                };
+                let job = data
+                    .get("heartbeat")
+                    .and_then(crate::heartbeats_picker::parse_heartbeat_job);
+                let text = match (&parsed, job) {
+                    (_, None) => "No heartbeat is set for this session".to_string(),
+                    (ParsedHeartbeatCommand::Clear, Some(_)) => "Heartbeat stopped".to_string(),
+                    (_, Some(job)) => format!(
+                        "Heartbeat {}: {}, {} delivery: {}",
+                        job.status,
+                        job.schedule_expression,
+                        job.delivery_mode.as_deref().unwrap_or("steer"),
+                        job.prompt
+                    ),
+                };
+                ui.note(&text, view);
+                if parsed != ParsedHeartbeatCommand::Status {
+                    // The activity dock and `/heartbeats` follow the changed job.
+                    ui.spawn_heartbeat_refresh();
+                }
+            }
+        });
+    }
+
     /// Run one heartbeat management request: the daemon owns the job; the updated job (or the
     /// stop's removal) patches the open view locally, and a failure surfaces as the view's error
     /// row.
@@ -134,24 +217,14 @@ impl SessionUi {
         )
     }
 
-    /// The open-time heartbeat-catalog fold: the first list response scopes and sorts into the
-    /// catalog synchronously with the attach, so the dock's heartbeat rows ride the first content
-    /// frame; a failed fetch leaves the cleared catalog.
-    pub(crate) async fn fetch_heartbeat_catalog(&mut self) {
+    /// The open-time heartbeat-catalog fold: the attach's list response scopes and sorts into the
+    /// catalog with the attach, so the dock's heartbeat rows ride the first content frame; a failed
+    /// fetch (`None`) leaves the cleared catalog.
+    pub(super) fn fold_heartbeat_catalog(&mut self, data: Option<Value>) {
         // Advance the epoch so a refresh still in flight from before the attach
         // never overwrites this fold: the epoch check drops it at fold time.
         self.heartbeat_refresh_epoch += 1;
-        let Ok(data) = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::HeartbeatsList {
-                    id: None,
-                    active_session_id: None,
-                    rest: Map::default(),
-                },
-            )
-            .await
-        else {
+        let Some(data) = data else {
             return;
         };
         let mut heartbeats = self.scope_heartbeats(parse_heartbeats(&data));

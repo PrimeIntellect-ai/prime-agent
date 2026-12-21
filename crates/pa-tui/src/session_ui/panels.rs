@@ -3,9 +3,8 @@
 
 use super::{
     key_event_to_id, mpsc, paused_heartbeat_count, picker_viewport_rows, tray_goal_label,
-    AgentView, BashActivityUpdate, CommandCatalogUpdate, DaemonCommand, DockFocusSource,
-    FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction, KeyEvent, Map,
-    Overlay, Result, SessionUi, Value,
+    AgentView, BashActivityUpdate, CommandCatalogUpdate, DockFocusSource, FactoryUpdate, GoalPanel,
+    HeartbeatsUpdate, InfoContent, InfoPanelAction, KeyEvent, Overlay, Result, SessionUi, Value,
 };
 
 pub(crate) struct ActivityUpdates {
@@ -14,32 +13,10 @@ pub(crate) struct ActivityUpdates {
     pub factory: mpsc::UnboundedSender<FactoryUpdate>,
     pub library: mpsc::UnboundedSender<crate::session_ui::LibraryUpdate>,
     pub commands: mpsc::UnboundedSender<CommandCatalogUpdate>,
+    pub command_outcomes: mpsc::UnboundedSender<crate::session_ui::CommandOutcome>,
 }
 
 impl SessionUi {
-    /// Subscribe this client to the live agent roster: the snapshot seeds the subagent summary
-    /// counts, `roster_update` pushes keep them live. A failed subscription degrades to no counts.
-    pub(super) async fn subscribe_roster(&mut self) {
-        let snapshot = self
-            .client
-            .request(DaemonCommand::RosterSubscribe {
-                id: None,
-                rest: Map::default(),
-            })
-            .await;
-        if let Ok(response) = snapshot {
-            if response.success {
-                self.roster = response
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("roster"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-            }
-        }
-    }
-
     /// Apply one roster push: `changed` upserts by agent id, `removed` deletes,
     /// `resync` replaces the whole roster.
     pub(super) fn apply_roster_update(

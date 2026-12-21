@@ -2,9 +2,9 @@
 //! the picker's open/key handling, and the model/thinking-level application
 //! paths.
 use super::{
-    key_event_to_id, streaming_tray_hint, AgentView, ChatEntry, CurrentModel, CycleDirection,
+    effort_picker, key_event_to_id, streaming_tray_hint, AgentView, CurrentModel, CycleDirection,
     DaemonCommand, Duration, KeyEvent, Map, ModelPicker, ModelPickerAction, ModelPickerOptions,
-    Overlay, Result, SessionUi, SetModelOutcome, StatusKind, UI_REQUEST_TIMEOUT_MS,
+    Overlay, Result, SessionUi, SetModelOutcome, UI_REQUEST_TIMEOUT_MS,
 };
 use crate::provider_auth::{
     PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID, PRIME_INFERENCE_DEFAULT_MODEL_ID,
@@ -35,16 +35,30 @@ impl SessionUi {
         )
     }
 
-    /// Open the `/model` picker over the cached catalog, its search prefilled with `search`. A
-    /// refresh fires in the background when the snapshot is stale and lands into the open picker.
-    pub(super) async fn open_model_picker(
-        &mut self,
-        view: &mut AgentView,
-        search: &str,
-    ) -> Result<()> {
+    /// Open the `/model` picker over the cached catalog, its search prefilled with `search`. The
+    /// effort row seeds from the session's live level, read off the UI loop before the picker
+    /// mounts. A catalog refresh fires in the background when the snapshot is stale and lands
+    /// into the open picker.
+    pub(super) fn open_model_picker(&mut self, search: &str) {
+        let client = self.client.clone();
+        let request = DaemonCommand::GetConnectionState {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        };
+        let search = search.to_string();
+        self.run_off_loop("Opening the model picker…", async move {
+            let reply = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                let state = ui.apply_connection_state(reply, view);
+                ui.mount_model_picker(state.as_ref(), &search, view);
+            }
+        });
+    }
+
+    fn mount_model_picker(&mut self, state: Option<&Value>, search: &str, view: &mut AgentView) {
         let current = self.current_model(view);
-        let state = self.connection_state(view).await;
-        let thinking_level = self.picker_initial_thinking_level(current.as_ref(), state.as_ref());
+        let thinking_level = self.picker_initial_thinking_level(current.as_ref(), state);
         let options = ModelPickerOptions {
             models: self.model_catalog.clone(),
             current,
@@ -57,11 +71,11 @@ impl SessionUi {
         let crate::model_picker::ModelCommandOutcome::Open(picker) =
             ModelPicker::open(options, search);
         view.overlay = Some(Overlay::ModelPicker(*picker));
+        self.dirty = true;
         let force = !search.trim().is_empty();
         if self.model_refresh_due(force) {
             self.spawn_model_catalog_refresh();
         }
-        Ok(())
     }
 
     /// The tray override label: the Ctrl+C exit hint while armed, else the streaming follow-up hint
@@ -74,6 +88,9 @@ impl SessionUi {
             );
             return Some(format!("Press {key} again to exit"));
         }
+        if let Some(status) = self.command_status() {
+            return Some(status.to_string());
+        }
         streaming_tray_hint(
             &self.keybindings,
             self.run_busy(),
@@ -81,7 +98,7 @@ impl SessionUi {
         )
     }
 
-    pub(super) async fn handle_model_picker_key(
+    pub(super) fn handle_model_picker_key(
         &mut self,
         key: KeyEvent,
         view: &mut AgentView,
@@ -114,24 +131,29 @@ impl SessionUi {
                 // The daemon is the source of truth: the local snapshot can lag an
                 // external credential change, so the switch is sent first and the typed
                 // refusal routes the sign-in flow.
-                match self
-                    .try_set_model(&applied.provider, &applied.model_id, view)
-                    .await
-                {
-                    SetModelOutcome::Switched => {
-                        // A user-edited effort applies after the switch, the level row only on
-                        // success.
-                        if let Some(level) = &applied.effort {
-                            self.apply_thinking_level(level, view).await;
+                let work = self.model_switch_work(
+                    &applied.provider,
+                    &applied.model_id,
+                    applied.effort.clone(),
+                );
+                let auth = self.provider_auth.clone();
+                self.run_off_loop("Switching the model…", async move {
+                    let switch = work.await;
+                    // The typed refusal mounts the `/login` menu: its rows load with the switch.
+                    let login_rows = match (&switch, auth) {
+                        (ModelSwitch::NeedsSignIn, Some(auth)) => {
+                            Some(auth.0.login_options().await)
+                        }
+                        _ => None,
+                    };
+                    move |ui: &mut SessionUi, view: &mut AgentView| {
+                        // The selection routes to the sign-in flow and applies after the login
+                        // lands.
+                        if let SetModelOutcome::NeedsSignIn = ui.fold_model_switch(switch, view) {
+                            ui.begin_model_sign_in(&applied, login_rows, view);
                         }
                     }
-                    // The typed refusal: the selection routes to the sign-in flow and applies
-                    // after the login lands.
-                    SetModelOutcome::NeedsSignIn => {
-                        self.begin_model_sign_in(&applied, view).await;
-                    }
-                    SetModelOutcome::Failed => {}
-                }
+                });
             }
         }
         self.update_model_eligibility_filters(view);
@@ -222,72 +244,153 @@ impl SessionUi {
             .or(Some(pa_types::ai::ModelThinkingLevel::Medium))
     }
 
-    /// Apply a picked model: the daemon `set_model` command switches the live session, then the
-    /// client refreshes its model label and records the `Model: <id>` status row. The typed
-    /// provider-unauthenticated refusal is the sign-in route; every other failure surfaces as the
-    /// error note.
-    pub(super) async fn try_set_model(
-        &mut self,
+    /// The daemon half of a model switch, runnable off the UI loop: `set_model`, then the picked
+    /// effort, then ONE `get_state` read the fold reuses for the label, the tray effort suffix,
+    /// and the Anthropic warning's session marker (neither setter answers the applied level: the
+    /// daemon clamps it to the new model).
+    fn model_switch_work(
+        &self,
         provider: &str,
         model_id: &str,
-        view: &mut AgentView,
-    ) -> SetModelOutcome {
-        let switched = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetModel {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    provider: provider.to_string(),
-                    model_id: model_id.to_string(),
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        match switched {
-            Ok(_) => {
-                // The create path's runtime config carries the picked model, so `/new`
-                // sessions start on it too.
-                self.model_selection.provider = Some(provider.to_string());
-                self.model_selection.model = Some(model_id.to_string());
-                self.refresh_model_label(provider, model_id, view).await;
-                self.note(&format!("Model: {model_id}"), view);
-                self.maybe_warn_anthropic_subscription_auth_if_subscribed(Some(provider), view)
-                    .await;
-                SetModelOutcome::Switched
-            }
-            Err(error) => {
+        effort: Option<String>,
+    ) -> impl std::future::Future<Output = ModelSwitch> + Send + 'static {
+        let client = self.client.clone();
+        let active_session_id = self.active_session_id.clone();
+        let warning_auth = self.anthropic_warning_auth(Some(provider));
+        let provider = provider.to_string();
+        let model_id = model_id.to_string();
+        async move {
+            let switch = DaemonCommand::SetModel {
+                id: None,
+                active_session_id: active_session_id.clone(),
+                provider: provider.clone(),
+                model_id: model_id.clone(),
+                rest: Map::default(),
+            };
+            if let Err(error) = super::ui_request(&client, switch).await {
                 if crate::daemon_client::rejected_provider_unauthenticated(&error).is_some() {
-                    return SetModelOutcome::NeedsSignIn;
+                    return ModelSwitch::NeedsSignIn;
                 }
-                // The ⚠ Error row with the error tone.
-                view.push_entry(ChatEntry::Status {
-                    text: format!("\u{26a0} Error: {error:#}"),
-                    kind: StatusKind::Error,
-                });
-                self.dirty = true;
-                SetModelOutcome::Failed
+                return ModelSwitch::Failed(error);
+            }
+            let effort = match effort {
+                Some(level) => {
+                    let applied = super::ui_request(
+                        &client,
+                        set_thinking_level_command(active_session_id.clone(), &level),
+                    )
+                    .await
+                    .map(drop);
+                    Some((level, applied))
+                }
+                None => None,
+            };
+            let anthropic_warning = match warning_auth {
+                Some(auth) => auth.0.anthropic_subscription_warning().await,
+                None => None,
+            };
+            let state = super::ui_request(&client, get_state_command(active_session_id)).await;
+            ModelSwitch::Switched {
+                provider,
+                model_id,
+                effort,
+                state,
+                anthropic_warning,
             }
         }
     }
 
-    /// The onboarding default-model apply through the same `try_set_model` path. A refusal after
-    /// the just-completed sign-in keeps the flow moving (never a second sign-in route).
+    /// Fold a landed model switch: the label, the `Model: <id>` row, the Anthropic warning, then
+    /// the picked effort's `Thinking level: <level>` row. The typed provider-unauthenticated
+    /// refusal is the caller's sign-in route; every other failure surfaces as the error row.
+    fn fold_model_switch(&mut self, switch: ModelSwitch, view: &mut AgentView) -> SetModelOutcome {
+        let (provider, model_id, effort, state, anthropic_warning) = match switch {
+            ModelSwitch::Switched {
+                provider,
+                model_id,
+                effort,
+                state,
+                anthropic_warning,
+            } => (provider, model_id, effort, state.ok(), anthropic_warning),
+            ModelSwitch::NeedsSignIn => return SetModelOutcome::NeedsSignIn,
+            ModelSwitch::Failed(error) => {
+                self.error_row(&format!("{error:#}"), view);
+                return SetModelOutcome::Failed;
+            }
+        };
+        // The create path's runtime config carries the picked model, so `/new` sessions start on
+        // it too.
+        self.model_selection.provider = Some(provider.clone());
+        self.model_selection.model = Some(model_id.clone());
+        self.apply_switched_model_label(&provider, &model_id, state.as_ref(), view);
+        self.note(&format!("Model: {model_id}"), view);
+        if let Some(warning) = anthropic_warning {
+            let already_shown = state
+                .as_ref()
+                .is_some_and(super::notes::anthropic_warning_marked);
+            self.fold_anthropic_subscription_warning(warning, already_shown, view);
+        }
+        if let Some((level, applied)) = effort {
+            match applied {
+                Ok(()) => {
+                    // The state read failed: render the requested level, never the previous
+                    // model's stale suffix.
+                    if state.is_none() {
+                        view.chrome.thinking_suffix = pa_types::ai::thinking_level_from_str(&level)
+                            .map(|parsed| parsed.wire_name().to_string());
+                    }
+                    self.note(&format!("Thinking level: {level}"), view);
+                }
+                Err(error) => self.error_row(&format!("{error:#}"), view),
+            }
+        }
+        self.update_model_eligibility_filters(view);
+        SetModelOutcome::Switched
+    }
+
+    /// The onboarding default-model apply through the same switch as the picker, inline (the
+    /// onboarding phase runs before the UI loop). A refusal after the just-completed sign-in keeps
+    /// the flow moving (never a second sign-in route).
     pub(crate) async fn apply_model_selection(
         &mut self,
         provider: &str,
         model_id: &str,
         view: &mut AgentView,
     ) {
-        match self.try_set_model(provider, model_id, view).await {
-            // The switch recorded its own row; failures already rendered theirs.
-            SetModelOutcome::Switched | SetModelOutcome::Failed => {}
-            SetModelOutcome::NeedsSignIn => {
-                self.error_row(
-                    &format!("Authentication completed, but {provider} is still unavailable."),
-                    view,
-                );
+        let switch = self.model_switch_work(provider, model_id, None).await;
+        self.fold_signed_in_model_switch(switch, provider, view);
+    }
+
+    /// The parked sign-in's retry after its login landed: the same switch as the picker, off the
+    /// UI loop, with the parked effort applied only after the switch lands.
+    pub(super) fn retry_model_switch(
+        &mut self,
+        provider: String,
+        model_id: &str,
+        effort: Option<String>,
+    ) {
+        let work = self.model_switch_work(&provider, model_id, effort);
+        self.run_off_loop("Switching the model…", async move {
+            let switch = work.await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                ui.fold_signed_in_model_switch(switch, &provider, view);
             }
+        });
+    }
+
+    /// A switch that follows a completed sign-in: a provider that still refuses gets the
+    /// post-login re-check message, never a second sign-in route.
+    fn fold_signed_in_model_switch(
+        &mut self,
+        switch: ModelSwitch,
+        provider: &str,
+        view: &mut AgentView,
+    ) {
+        if let SetModelOutcome::NeedsSignIn = self.fold_model_switch(switch, view) {
+            self.error_row(
+                &format!("Authentication completed, but {provider} is still unavailable."),
+                view,
+            );
         }
     }
 
@@ -349,26 +452,31 @@ impl SessionUi {
         }
     }
 
-    /// Cycle within the available catalog. A `null` answer means "no other model"; the status names
-    /// the provider (`Model: provider/id`, unlike the picker's `Model: <id>`).
-    pub(super) async fn cycle_model(&mut self, direction: CycleDirection, view: &mut AgentView) {
-        let cycled = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::CycleModel {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    direction: Some(direction),
-                    rest: Map::default(),
-                },
-            )
-            .await;
+    /// Cycle within the available catalog off the UI loop. A `null` answer means "no other model";
+    /// the status names the provider (`Model: provider/id`, unlike the picker's `Model: <id>`).
+    pub(super) fn cycle_model(&mut self, direction: CycleDirection) {
+        let client = self.client.clone();
+        let request = DaemonCommand::CycleModel {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            direction: Some(direction),
+            rest: Map::default(),
+        };
+        self.run_off_loop("Switching the model…", async move {
+            let cycled = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| ui.fold_model_cycle(cycled, view)
+        });
+    }
+
+    /// The cycle answers the switched model with its clamped level, so the label and the tray's
+    /// effort suffix fold straight from the reply.
+    fn fold_model_cycle(&mut self, cycled: Result<Value>, view: &mut AgentView) {
         match cycled {
+            Ok(Value::Null) => {
+                self.note("No other models available to cycle", view);
+                return;
+            }
             Ok(data) => {
-                if data == Value::Null {
-                    self.note("No other models available to cycle", view);
-                    return;
-                }
                 let model = data.get("model");
                 let provider = model
                     .and_then(|model| model.get("provider"))
@@ -380,11 +488,11 @@ impl SessionUi {
                     self.error_row("the cycle answer carried no model", view);
                     return;
                 };
-                let (provider, model_id) = (provider.to_string(), model_id.to_string());
-                self.model_selection.provider = Some(provider.clone());
-                self.model_selection.model = Some(model_id.clone());
-                self.refresh_model_label(&provider, &model_id, view).await;
-                self.note(&format!("Model: {provider}/{model_id}"), view);
+                self.model_selection.provider = Some(provider.to_string());
+                self.model_selection.model = Some(model_id.to_string());
+                let status = format!("Model: {provider}/{model_id}");
+                apply_state_model_label(view, &data, None);
+                self.note(&status, view);
             }
             Err(error) => {
                 self.error_row(&format!("{error:#}"), view);
@@ -393,78 +501,111 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// Apply a thinking level: the daemon `set_thinking_level` command switches the session's
-    /// level, then the client records the `Thinking level: <level>` status row.
-    pub(super) async fn apply_thinking_level(&mut self, level: &str, view: &mut AgentView) {
-        let switched = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetThinkingLevel {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    level: level.to_string(),
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        match switched {
-            Ok(_) => {
-                // The tray's effort suffix follows the level the switch wrote: the daemon clamps
-                // the request and answers no such event, so the client re-reads the state.
-                let state = self
-                    .bounded_request(
-                        Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                        DaemonCommand::GetState {
-                            id: None,
-                            active_session_id: self.active_session_id.clone(),
-                            rest: Map::default(),
-                        },
-                    )
-                    .await;
-                match state {
-                    Ok(data) => {
-                        view.chrome.thinking_suffix = crate::chrome::tray_thinking_suffix(&data);
-                    }
-                    // The switch succeeded; the state read did not: render the requested
-                    // level, never the previous model's stale suffix.
-                    Err(_) => {
-                        view.chrome.thinking_suffix = pa_types::ai::thinking_level_from_str(level)
-                            .map(|parsed| parsed.wire_name().to_string());
-                    }
+    /// `/effort`: read the session's levels off the UI loop, then open the effort picker or apply
+    /// the named level.
+    pub(super) fn run_effort_command(&mut self, args: String) {
+        let client = self.client.clone();
+        let request = DaemonCommand::GetConnectionState {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        };
+        self.run_off_loop("Loading thinking levels…", async move {
+            let reply = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                if let Some(state) = ui.apply_connection_state(reply, view) {
+                    ui.fold_effort_command(&state, &args, view);
                 }
-                self.note(&format!("Thinking level: {level}"), view);
             }
-            Err(error) => {
-                view.push_entry(ChatEntry::Status {
-                    text: format!("\u{26a0} Error: {error:#}"),
-                    kind: StatusKind::Error,
-                });
+        });
+    }
+
+    fn fold_effort_command(&mut self, state: &Value, args: &str, view: &mut AgentView) {
+        let levels: Vec<String> = state
+            .get("availableThinkingLevels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // An "off"-only list is no thinking surface.
+        let levels: Vec<String> = if levels.len() == 1 && levels[0] == "off" {
+            Vec::new()
+        } else {
+            levels
+        };
+        let current = state.get("thinkingLevel").and_then(Value::as_str);
+        match effort_picker::effort_command(&levels, current, args) {
+            effort_picker::EffortCommandOutcome::Open(picker) => {
+                view.overlay = Some(Overlay::ChoicePicker(picker));
+                self.track_feature_outcome("effort", "initiated", None);
                 self.dirty = true;
+            }
+            effort_picker::EffortCommandOutcome::Unsupported => {
+                self.note("Current model does not support thinking", view);
+            }
+            effort_picker::EffortCommandOutcome::Unknown { requested, levels } => {
+                // The ⚠ Error row, not the muted note.
+                self.error_row(
+                    &format!(
+                        "Unknown thinking level '{requested}'. Available: {}",
+                        levels.join(", ")
+                    ),
+                    view,
+                );
+            }
+            effort_picker::EffortCommandOutcome::Apply { level } => {
+                self.apply_thinking_level(&level);
             }
         }
     }
 
-    /// Refresh the chrome model label after a live switch: the state's model wins, a state that
-    /// omits it falls back to the picked model — the switch already succeeded, so the label must
-    /// move; the provider follows the same ladder.
-    async fn refresh_model_label(
+    /// Apply a thinking level off the UI loop: the daemon `set_thinking_level` command switches
+    /// the session's level, then the client records the `Thinking level: <level>` status row.
+    pub(super) fn apply_thinking_level(&mut self, level: &str) {
+        let client = self.client.clone();
+        let switch = set_thinking_level_command(self.active_session_id.clone(), level);
+        let read = get_state_command(self.active_session_id.clone());
+        let level = level.to_string();
+        self.run_off_loop("Setting the thinking level…", async move {
+            // The tray's effort suffix follows the level the switch wrote: the daemon clamps the
+            // request and answers no such event, so the state is re-read.
+            let state = match super::ui_request(&client, switch).await {
+                Ok(_) => Ok(super::ui_request(&client, read).await),
+                Err(error) => Err(error),
+            };
+            move |ui: &mut SessionUi, view: &mut AgentView| match state {
+                Ok(state) => {
+                    view.chrome.thinking_suffix = match state {
+                        Ok(data) => crate::chrome::tray_thinking_suffix(&data),
+                        // The switch succeeded; the state read did not: render the requested
+                        // level, never the previous model's stale suffix.
+                        Err(_) => pa_types::ai::thinking_level_from_str(&level)
+                            .map(|parsed| parsed.wire_name().to_string()),
+                    };
+                    ui.note(&format!("Thinking level: {level}"), view);
+                }
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
+    }
+
+    /// The chrome model label after a live switch: the state's model wins, a state that omits it
+    /// falls back to the picked model — the switch already succeeded, so the label must move; the
+    /// provider follows the same ladder.
+    fn apply_switched_model_label(
         &mut self,
         picked_provider: &str,
         picked_model_id: &str,
+        state: Option<&Value>,
         view: &mut AgentView,
     ) {
-        let state = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetState {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        if let Ok(data) = state {
-            apply_state_model_label(view, &data, Some((picked_provider, picked_model_id)));
+        if let Some(data) = state {
+            apply_state_model_label(view, data, Some((picked_provider, picked_model_id)));
         } else {
             // The picked model's effort is unknown when the read fails: a stale suffix would pair
             // the new model with the old model's level, so the bare id wins.
@@ -473,6 +614,39 @@ impl SessionUi {
             view.chrome.thinking_suffix = None;
         }
         self.dirty = true;
+    }
+}
+
+/// One landed model switch, computed off the UI loop by [`SessionUi::model_switch_work`].
+enum ModelSwitch {
+    Switched {
+        provider: String,
+        model_id: String,
+        /// The picked effort and whether its `set_thinking_level` landed.
+        effort: Option<(String, Result<()>)>,
+        /// The `get_state` read after the switches.
+        state: Result<Value>,
+        /// The subscription warning the Anthropic credential lookup resolved.
+        anthropic_warning: Option<&'static str>,
+    },
+    NeedsSignIn,
+    Failed(anyhow::Error),
+}
+
+fn get_state_command(active_session_id: String) -> DaemonCommand {
+    DaemonCommand::GetState {
+        id: None,
+        active_session_id,
+        rest: Map::default(),
+    }
+}
+
+fn set_thinking_level_command(active_session_id: String, level: &str) -> DaemonCommand {
+    DaemonCommand::SetThinkingLevel {
+        id: None,
+        active_session_id,
+        level: level.to_string(),
+        rest: Map::default(),
     }
 }
 
@@ -611,6 +785,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn onboarding_default_skips_set_model_and_syncs_footer_when_default_absent() {
+        use crate::chat::{ChatEntry, StatusKind};
         use serde_json::json;
         use std::sync::{Arc, Mutex};
 
@@ -776,5 +951,65 @@ mod tests {
         })
         .await
         .expect("onboarding default test completes within ten seconds");
+    }
+
+    /// The switch chain (model, picked effort) reads the state once: the label, the tray effort
+    /// suffix, and the Anthropic marker share the read after both setters.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_switch_with_effort_reads_the_state_once() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("switch-state-once.sock");
+            let commands: Arc<Mutex<Vec<String>>> = Arc::default();
+            let recorded = Arc::clone(&commands);
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                tokio::sync::mpsc::unbounded_channel().0,
+                &[],
+                move |kind, _| {
+                    recorded.lock().unwrap().push(kind.to_string());
+                    (kind == "get_state").then(|| {
+                        json!({
+                            "model": { "provider": "openai", "id": "gpt-5.5", "reasoning": true },
+                            "thinkingLevel": "high",
+                        })
+                    })
+                },
+            )
+            .await;
+            let (outcomes_tx, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+            session.command_outcomes = outcomes_tx;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            commands.lock().unwrap().clear();
+
+            session.retry_model_switch("openai".to_string(), "gpt-5.5", Some("high".to_string()));
+            let outcome = outcomes.recv().await.expect("the switch lands");
+            session.apply_command_outcome(outcome, &mut view);
+
+            let sent: Vec<String> = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|kind| {
+                    ["set_model", "set_thinking_level", "get_state"].contains(&kind.as_str())
+                })
+                .cloned()
+                .collect();
+            assert_eq!(sent, ["set_model", "set_thinking_level", "get_state"]);
+            assert_eq!(view.chrome.model_id.as_deref(), Some("gpt-5.5"));
+            assert_eq!(view.chrome.thinking_suffix.as_deref(), Some("high"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the switch test completes within ten seconds");
     }
 }

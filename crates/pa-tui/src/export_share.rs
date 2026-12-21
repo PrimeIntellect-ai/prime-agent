@@ -63,20 +63,23 @@ pub enum GhAuthStatus {
 
 /// Probe the GitHub CLI with `gh auth status`: a non-zero exit means
 /// not logged in, a spawn failure means not installed. The probe never
-/// opens a window (hidden spawn).
-#[must_use]
-pub fn probe_gh_auth() -> GhAuthStatus {
+/// opens a window (hidden spawn), and a dropped probe kills `gh`
+/// (`kill_on_drop`).
+pub async fn probe_gh_auth() -> GhAuthStatus {
     // No inherited fds: a probe must never hold the terminal the TUI owns
     // (the fd-set audit's rule — no child holds /dev/tty).
-    let mut command = gh_probe_command();
-    command.stdin(std::process::Stdio::null());
-    let Ok(output) = command.args(["auth", "status"]).output() else {
-        return GhAuthStatus::NotInstalled;
-    };
-    if output.status.success() {
-        GhAuthStatus::Ok
-    } else {
-        GhAuthStatus::NotLoggedIn
+    let status = gh_command()
+        .args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    match status {
+        Ok(status) if status.success() => GhAuthStatus::Ok,
+        Ok(_) => GhAuthStatus::NotLoggedIn,
+        Err(_) => GhAuthStatus::NotInstalled,
     }
 }
 
@@ -156,21 +159,6 @@ fn gh_command() -> tokio::process::Command {
     tokio::process::Command::new("gh")
 }
 
-/// The blocking `gh` probe command, hidden on Windows the same way.
-#[cfg(windows)]
-fn gh_probe_command() -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = std::process::Command::new("gh");
-    command.creation_flags(CREATE_NO_WINDOW);
-    command
-}
-
-#[cfg(unix)]
-fn gh_probe_command() -> std::process::Command {
-    std::process::Command::new("gh")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,9 +217,11 @@ mod tests {
         std::env::remove_var("PI_SHARE_VIEWER_URL");
     }
 
-    /// The full gh spawn path against a stub `gh` (the e2e harness uses the
-    /// same stub): the upload file must exist and the printed URL becomes the
-    /// gist + viewer pair. Unix-only (the stub is a shell script).
+    /// The full gh path against a stub `gh` (the e2e harness uses the same
+    /// stub): the auth probe maps the exit status, the upload file must exist,
+    /// and the printed URL becomes the gist + viewer pair. One test owns every
+    /// PATH swap (parallel tests would race on it). Unix-only (the stub is a
+    /// shell script).
     #[cfg(unix)]
     #[tokio::test]
     async fn gist_spawn_against_stub_gh() {
@@ -261,7 +251,7 @@ esac
 
         let previous = std::env::var("PATH").unwrap_or_default();
         std::env::set_var("PATH", format!("{}:{}", dir.path().display(), previous));
-        assert_eq!(probe_gh_auth(), GhAuthStatus::Ok);
+        assert_eq!(probe_gh_auth().await, GhAuthStatus::Ok);
         let child = spawn_gist_create(&upload).expect("spawn gh");
         let outcome = gist_outcome(child).await.expect("gist outcome");
         std::env::set_var("PATH", previous.clone());
@@ -275,5 +265,21 @@ esac
             .expect_err("missing upload must fail");
         std::env::set_var("PATH", previous.clone());
         assert_eq!(error, "gist: upload file missing");
+
+        // A logged-out `gh` exits non-zero from `auth status`.
+        let logged_out = tempfile::TempDir::new().expect("temp dir");
+        std::fs::write(logged_out.path().join("gh"), "#!/bin/bash\nexit 1\n").expect("write stub");
+        std::fs::set_permissions(
+            logged_out.path().join("gh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}", logged_out.path().display(), previous),
+        );
+        let status = probe_gh_auth().await;
+        std::env::set_var("PATH", previous);
+        assert_eq!(status, GhAuthStatus::NotLoggedIn);
     }
 }
