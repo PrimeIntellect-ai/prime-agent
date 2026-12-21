@@ -576,6 +576,7 @@ async fn run_stream(
                         }
                     }
                     "message_delta" => {
+                        let mut stop_reason_error: Option<String> = None;
                         if let Some(delta) = event.get("delta") {
                             if let Some(stop_reason) =
                                 delta.get("stop_reason").and_then(|value| value.as_str())
@@ -587,7 +588,7 @@ async fn run_stream(
                                             output.stop_reason_raw = Some(stop_reason.to_string());
                                         }
                                     }
-                                    Err(message) => return Err(StopReasonError(message)),
+                                    Err(message) => stop_reason_error = Some(message),
                                 }
                             }
                         }
@@ -631,6 +632,9 @@ async fn run_stream(
                             output.usage.total_tokens =
                                 crate::types::usage_total_tokens(&output.usage);
                             recalculate_cost(model, output, cache_write_cost);
+                        }
+                        if let Some(message) = stop_reason_error {
+                            return Err(StopReasonError(message));
                         }
                     }
                     "message_stop" => {
@@ -749,4 +753,101 @@ where
     };
     on_event(event).map_err(ProviderError::Message)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stream_anthropic;
+    use crate::providers::anthropic::AnthropicOptions;
+    use crate::types::{
+        AssistantContent, Context, Message, Model, StopReason, UserMessage, UserMessageContent,
+    };
+    use serde_json::{json, Map};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn run_sse_fixture(stop_reason: &str) -> crate::types::AssistantMessage {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse = format!(
+            concat!(
+                "event: message_start\n",
+                "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":5400,\"output_tokens\":1}}}}}}\n\n",
+                "event: content_block_start\n",
+                "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"partial\"}}}}\n\n",
+                "event: content_block_stop\n",
+                "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                "event: message_delta\n",
+                "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":931}}}}\n\n",
+                "event: message_stop\n",
+                "data: {{\"type\":\"message_stop\"}}\n\n"
+            ),
+            stop_reason
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let model: Model = serde_json::from_value(json!({
+            "id": "claude-haiku-5-5",
+            "name": "Claude Haiku 5.5",
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "baseUrl": format!("http://{addr}"),
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 1, "output": 5, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200_000,
+            "maxTokens": 8192
+        }))
+        .unwrap();
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserMessageContent::Text("go".into()),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+        let mut options = AnthropicOptions::default();
+        options.base.api_key = Some("sk-ant-test".into());
+        let result = stream_anthropic(&model, &context, Some(&options))
+            .result()
+            .await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn model_context_window_exceeded_maps_to_length_and_preserves_final_usage() {
+        let msg = run_sse_fixture("model_context_window_exceeded").await;
+        assert_eq!(msg.stop_reason, StopReason::Length);
+        assert_eq!(msg.usage.input, 5400);
+        assert_eq!(msg.usage.output, 931);
+        assert_eq!(msg.usage.total_tokens, 6331);
+        assert!(msg.content.iter().any(|block| matches!(
+            block,
+            AssistantContent::Text(text) if text.text == "partial"
+        )));
+    }
+
+    #[tokio::test]
+    async fn unknown_stop_reason_still_records_cumulative_message_delta_usage() {
+        let msg = run_sse_fixture("future_unknown_reason").await;
+        assert_eq!(msg.stop_reason, StopReason::Error);
+        assert_eq!(msg.usage.input, 5400);
+        assert_eq!(msg.usage.output, 931);
+        assert_eq!(msg.usage.total_tokens, 6331);
+    }
 }

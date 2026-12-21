@@ -337,7 +337,7 @@ pub fn convert_tools(
 pub(crate) fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
         "end_turn" | "pause_turn" | "stop_sequence" => Ok(StopReason::Stop),
-        "max_tokens" => Ok(StopReason::Length),
+        "max_tokens" | "model_context_window_exceeded" => Ok(StopReason::Length),
         "tool_use" => Ok(StopReason::ToolUse),
         "refusal" | "sensitive" => Ok(StopReason::Error),
         other => Err(format!("Unhandled stop reason: {other}")),
@@ -510,5 +510,21 @@ mod tests {
                 ]})
             );
         }
+    }
+
+    #[test]
+    fn map_stop_reason_maps_model_context_window_exceeded_to_length() {
+        use super::map_stop_reason;
+        use crate::types::StopReason;
+
+        assert_eq!(map_stop_reason("end_turn"), Ok(StopReason::Stop));
+        assert_eq!(map_stop_reason("max_tokens"), Ok(StopReason::Length));
+        assert_eq!(
+            map_stop_reason("model_context_window_exceeded"),
+            Ok(StopReason::Length)
+        );
+        assert_eq!(map_stop_reason("tool_use"), Ok(StopReason::ToolUse));
+        assert_eq!(map_stop_reason("refusal"), Ok(StopReason::Error));
+        assert!(map_stop_reason("future_unknown").is_err());
     }
 }
