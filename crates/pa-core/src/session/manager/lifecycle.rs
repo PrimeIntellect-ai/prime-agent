@@ -328,8 +328,9 @@ impl SessionManager {
                 None => match super::repair::try_load_entries_from_file(&path, self.persist) {
                     super::repair::LoadEntriesOutcome::Loaded(entries) => entries,
                     super::repair::LoadEntriesOutcome::Unreadable => {
+                        // Preserve the unreadable file untouched on disk and keep
+                        // the fresh non-colliding path created by new_session.
                         self.new_session(&NewSessionOptions::default());
-                        self.session_file = None;
                         self.flushed = false;
                         return;
                     }
