@@ -323,8 +323,19 @@ impl SessionManager {
         self.session_file = Some(session_file);
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
             let path = self.session_file.clone().unwrap();
-            let mut entries =
-                preloaded_entries.unwrap_or_else(|| load_entries_from_file(&path, self.persist));
+            let mut entries = match preloaded_entries {
+                Some(entries) => entries,
+                None => match super::repair::try_load_entries_from_file(&path, self.persist) {
+                    super::repair::LoadEntriesOutcome::Loaded(entries) => entries,
+                    super::repair::LoadEntriesOutcome::Unreadable => {
+                        self.new_session(&NewSessionOptions::default());
+                        self.session_file = None;
+                        self.persist = false;
+                        self.flushed = false;
+                        return;
+                    }
+                },
+            };
             self.refresh_has_assistant_entry(&entries);
 
             if entries.is_empty() {

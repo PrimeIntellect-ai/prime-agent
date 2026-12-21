@@ -397,3 +397,59 @@ fn open_treats_a_path_shaped_header_id_as_corrupted() {
         );
     }
 }
+
+#[test]
+fn set_session_file_preserves_existing_transcript_with_interior_invalid_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("preserve.jsonl");
+    let header = r#"{"type":"session","version":3,"id":"orig-sess-1","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#;
+    let custom = r#"{"type":"custom","id":"c0000001","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","customType":"note","data":{"note":"keep"}}"#;
+    let mut original = Vec::new();
+    original.extend_from_slice(header.as_bytes());
+    original.push(b'\n');
+    original.extend_from_slice(br#"{"type":"custom","id":"bad00001","data":{"raw":""#);
+    original.push(0xff);
+    original.extend_from_slice(br#""}}"#);
+    original.push(b'\n');
+    original.extend_from_slice(custom.as_bytes());
+    original.push(b'\n');
+    std::fs::write(&path, &original).unwrap();
+
+    let mut manager = SessionManager::persisted(tmp.path(), tmp.path());
+    manager.set_session_file(path.clone(), None);
+
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        original,
+        "existing transcript bytes must not be overwritten on interior invalid UTF-8"
+    );
+    assert_eq!(manager.get_session_id(), "orig-sess-1");
+    assert_eq!(manager.get_entries().len(), 1);
+    assert_eq!(manager.get_entries()[0].id(), Some("c0000001"));
+}
+
+#[test]
+fn set_session_file_never_overwrites_non_empty_unreadable_or_corrupt_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("corrupt.jsonl");
+    let corrupt_bytes = b"\xff\xfe\xfdnot a valid session header\n".to_vec();
+    std::fs::write(&path, &corrupt_bytes).unwrap();
+
+    let mut manager = SessionManager::persisted(tmp.path(), tmp.path());
+    manager.set_session_file(path.clone(), None);
+    let _ = manager.append_custom_entry("after", None);
+
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        corrupt_bytes,
+        "non-empty corrupt file must never be replaced with a fresh header"
+    );
+    assert!(manager.get_session_file().is_none());
+
+    let empty_path = tmp.path().join("empty.jsonl");
+    std::fs::write(&empty_path, b"").unwrap();
+    let mut empty_mgr = SessionManager::persisted(tmp.path(), tmp.path());
+    empty_mgr.set_session_file(empty_path.clone(), None);
+    let initialized = std::fs::read_to_string(&empty_path).unwrap();
+    assert!(initialized.contains("\"type\":\"session\""));
+}
