@@ -101,11 +101,82 @@ impl DiagramOverlay {
 }
 
 /// The rendered diagram and the first row of each state's box (by the
-/// state's index), so a view can scroll a selected state into sight.
-#[derive(Debug, Clone, PartialEq)]
+/// state's index), so a view can scroll a selected state into sight, and
+/// the painted layout the selection walks.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct BlockDiagram {
     pub lines: Vec<Line>,
     pub node_rows: Vec<usize>,
+    pub nav: LayerNav,
+}
+
+/// The painted layout as the selection walks it: each layer's states left
+/// to right, each state's box center column, and every transition between
+/// two distinct states.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct LayerNav {
+    layers: Vec<Vec<usize>>,
+    centers: Vec<usize>,
+    links: Vec<(usize, usize)>,
+}
+
+impl LayerNav {
+    /// A state's (layer, column in the layer).
+    fn locate(&self, state: usize) -> Option<(usize, usize)> {
+        self.layers.iter().enumerate().find_map(|(layer, row)| {
+            row.iter()
+                .position(|&item| item == state)
+                .map(|column| (layer, column))
+        })
+    }
+
+    /// The state one layer below (`down`) or above `state`: a state a
+    /// transition links to it in that direction, else any state of that
+    /// layer, the closest box center winning either way. `None` past the
+    /// first or last layer.
+    pub(crate) fn step(&self, state: usize, down: bool) -> Option<usize> {
+        let (layer, _) = self.locate(state)?;
+        let target = if down {
+            layer + 1
+        } else {
+            layer.checked_sub(1)?
+        };
+        let row = self.layers.get(target)?;
+        let distance = |item: &usize| self.centers[*item].abs_diff(self.centers[state]);
+        let linked = |item: &usize| {
+            let link = if down { (state, *item) } else { (*item, state) };
+            self.links.contains(&link)
+        };
+        row.iter()
+            .copied()
+            .filter(linked)
+            .min_by_key(distance)
+            .or_else(|| row.iter().copied().min_by_key(distance))
+    }
+
+    /// The next (`forward`) or previous state in `state`'s layer, wrapping.
+    pub(crate) fn cycle(&self, state: usize, forward: bool) -> Option<usize> {
+        let (layer, column) = self.locate(state)?;
+        let row = &self.layers[layer];
+        let len = row.len();
+        Some(
+            row[if forward {
+                (column + 1) % len
+            } else {
+                (column + len - 1) % len
+            }],
+        )
+    }
+
+    /// The first layer's leftmost state.
+    pub(crate) fn first(&self) -> Option<usize> {
+        self.layers.first()?.first().copied()
+    }
+
+    /// Whether any layer holds parallel states.
+    pub(crate) fn has_parallel(&self) -> bool {
+        self.layers.iter().any(|row| row.len() > 1)
+    }
 }
 
 /// One forward segment between adjacent layers (`to` is a dummy unless
@@ -194,10 +265,7 @@ pub(crate) fn block_diagram(
 ) -> BlockDiagram {
     let n = states.len();
     if n == 0 {
-        return BlockDiagram {
-            lines: Vec::new(),
-            node_rows: Vec::new(),
-        };
+        return BlockDiagram::default();
     }
     let index_of = |id: &str| states.iter().position(|state| state.id == id);
     // Each state's live overlay row count (the nested children grow the
@@ -498,6 +566,14 @@ pub(crate) fn block_diagram(
         }
     }
     let center = |item: usize| x[item] + width[item] / 2;
+    let nav = LayerNav {
+        layers: layers
+            .iter()
+            .map(|row| row.iter().copied().filter(|&item| item < n).collect())
+            .collect(),
+        centers: (0..n).map(center).collect(),
+        links: edges.iter().map(|&(from, to, _)| (from, to)).collect(),
+    };
 
     // Back edges take gutter columns, the shortest span innermost.
     backs.sort_by_key(|back| layer[back.from] - layer[back.to]);
@@ -513,6 +589,7 @@ pub(crate) fn block_diagram(
         // Every state points at the notice row, so a selected state still
         // resolves its row.
         node_rows: vec![0; states.len()],
+        nav: nav.clone(),
     };
     // Each back edge costs at least a departure row, an arrival row, and
     // two gutter columns, so 4 * backs^2 cells is a floor. Reject before
@@ -1017,7 +1094,11 @@ pub(crate) fn block_diagram(
             line
         })
         .collect();
-    BlockDiagram { lines, node_rows }
+    BlockDiagram {
+        lines,
+        node_rows,
+        nav,
+    }
 }
 
 /// The character grid the diagram draws on: lines merge into junctions,

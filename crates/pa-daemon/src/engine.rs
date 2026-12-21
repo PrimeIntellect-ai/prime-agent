@@ -364,6 +364,21 @@ pub trait SessionEngine: Send + Sync {
         None
     }
 
+    /// [`Self::model_metadata`], [`Self::model_context_window`] and, when
+    /// `thinking_levels`, [`Self::supported_thinking_levels`] from one model resolve.
+    fn model_details(
+        &self,
+        thinking_levels: bool,
+    ) -> (Option<Value>, Option<u64>, Option<Vec<String>>) {
+        (
+            self.model_metadata(),
+            self.model_context_window(),
+            thinking_levels
+                .then(|| self.supported_thinking_levels())
+                .flatten(),
+        )
+    }
+
     /// True while the session is parked waiting out a provider-reported
     /// usage reset: the turn ended cleanly and a durable wake resumes it.
     fn is_quota_parked(&self) -> bool {

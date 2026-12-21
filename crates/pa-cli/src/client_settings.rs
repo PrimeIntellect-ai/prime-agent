@@ -1,9 +1,11 @@
-//! The interactive client-settings seam implementation: every call opens the
-//! file-backed settings manager over the run's directories.
+//! The interactive client-settings seam implementation over the file-backed
+//! settings manager for the run's directories.
 
 use anyhow::Result;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use pa_core::settings::SettingsManager;
 
 use pa_tui::client_settings::ClientSettings;
 
@@ -14,6 +16,10 @@ pub struct CliClientSettings {
     agent_dir: PathBuf,
     cli_theme_paths: Vec<PathBuf>,
     no_themes: bool,
+    /// The parsed settings, read once and shared by every clone: `/settings`
+    /// reads a couple dozen getters back to back. Setters write through it
+    /// and `/reload` replaces it with a fresh read.
+    manager: Arc<Mutex<Option<SettingsManager>>>,
     theme_context_cache: Arc<std::sync::Mutex<Option<pa_tui::theme::ThemeLoadContext>>>,
     theme_context_generation: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -35,13 +41,31 @@ impl CliClientSettings {
             agent_dir,
             cli_theme_paths,
             no_themes,
+            manager: Arc::new(Mutex::new(None)),
             theme_context_cache: Arc::new(std::sync::Mutex::new(None)),
             theme_context_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
-    fn manager(&self) -> pa_core::settings::SettingsManager {
-        pa_core::settings::SettingsManager::create(&self.cwd, &self.agent_dir)
+    /// A fresh read of the settings files, bypassing the shared copy.
+    fn read_manager(&self) -> SettingsManager {
+        SettingsManager::create(&self.cwd, &self.agent_dir)
+    }
+
+    fn with_manager<R>(&self, f: impl FnOnce(&mut SettingsManager) -> R) -> R {
+        let mut cached = self.manager.lock().unwrap_or_else(PoisonError::into_inner);
+        f(cached.get_or_insert_with(|| self.read_manager()))
+    }
+
+    /// A setter through the shared copy. A failed write may leave the rejected value in the
+    /// copy, so the copy drops and the next read starts from the files.
+    fn write_setting<R>(&self, f: impl FnOnce(&mut SettingsManager) -> Result<R>) -> Result<R> {
+        let mut cached = self.manager.lock().unwrap_or_else(PoisonError::into_inner);
+        let written = f(cached.get_or_insert_with(|| self.read_manager()));
+        if written.is_err() {
+            *cached = None;
+        }
+        written
     }
 
     fn resolve_theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
@@ -50,7 +74,7 @@ impl CliClientSettings {
             let mut manager = pa_core::packages::PackageManager::new(
                 self.cwd.clone(),
                 self.agent_dir.clone(),
-                self.manager(),
+                self.read_manager(),
             );
             if let Ok(resolved) = manager.resolve_with_on_missing(Some(&mut |_| {
                 pa_core::packages::MissingSourceAction::Skip
@@ -71,11 +95,11 @@ impl CliClientSettings {
 macro_rules! setting {
     ($get:ident, $set:ident, $getter:ident, $setter:ident, $ty:ty) => {
         fn $get(&self) -> $ty {
-            self.manager().$getter()
+            self.with_manager(|manager| manager.$getter())
         }
 
         fn $set(&self, value: $ty) -> Result<()> {
-            self.manager().$setter(value)
+            self.write_setting(|manager| manager.$setter(value))
         }
     };
 }
@@ -83,28 +107,34 @@ macro_rules! setting {
 macro_rules! str_setting {
     ($get:ident, $set:ident, $getter:ident, $setter:ident) => {
         fn $get(&self) -> String {
-            self.manager().$getter().to_string()
+            self.with_manager(|manager| manager.$getter().to_string())
         }
 
         fn $set(&self, value: &str) -> Result<()> {
-            self.manager().$setter(value)
+            self.write_setting(|manager| manager.$setter(value))
         }
     };
 }
 
 impl ClientSettings for CliClientSettings {
+    fn reload_settings(&self) {
+        let fresh = self.read_manager();
+        *self.manager.lock().unwrap_or_else(PoisonError::into_inner) = Some(fresh);
+    }
+
     fn harness_refinements(&self) -> bool {
-        self.manager().get_harness_refinements()
+        self.with_manager(|manager| manager.get_harness_refinements())
     }
 
     fn set_harness_refinements(&self, enabled: bool) -> Result<()> {
-        let mut manager = self.manager();
-        manager.set_harness_refinements(enabled)?;
+        self.write_setting(|manager| manager.set_harness_refinements(enabled))?;
         // Adoption bookkeeping stays off the UI input/paint path.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let agent_dir = self.agent_dir.clone();
+            let settings = self.clone();
             runtime.spawn_blocking(move || {
-                let client = pa_core::session_engine::telemetry::build_client(&manager, &agent_dir);
+                let manager = settings.read_manager();
+                let client =
+                    pa_core::session_engine::telemetry::build_client(&manager, &settings.agent_dir);
                 let mut properties = pa_telemetry::Properties::new();
                 properties.set("enabled", serde_json::json!(enabled));
                 client.track("harness refinements changed", properties);
@@ -114,15 +144,15 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn compaction_threshold_percent(&self) -> f64 {
-        self.manager().get_compaction_threshold_percent()
+        self.with_manager(|manager| manager.get_compaction_threshold_percent())
     }
 
     fn set_compaction_threshold_percent(&self, percent: f64) -> Result<()> {
-        self.manager().set_compaction_threshold_percent(percent)?;
+        self.write_setting(|manager| manager.set_compaction_threshold_percent(percent))?;
         let settings = self.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let manager = settings.manager();
+                let manager = settings.read_manager();
                 if crate::mode::telemetry_disabled(&manager) {
                     return;
                 }
@@ -138,7 +168,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn web_search_provider(&self) -> String {
-        self.manager().get_web_search_provider().id().to_string()
+        self.with_manager(|manager| manager.get_web_search_provider().id().to_string())
     }
 
     fn set_web_search_provider(&self, provider: &str) -> Result<()> {
@@ -146,11 +176,11 @@ impl ClientSettings for CliClientSettings {
             serde_json::Value::String(provider.to_string()),
         )
         .map_err(|error| anyhow::anyhow!("Invalid web search provider \"{provider}\": {error}"))?;
-        self.manager().set_web_search_provider(parsed)?;
+        self.write_setting(|manager| manager.set_web_search_provider(parsed))?;
         let settings = self.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let manager = settings.manager();
+                let manager = settings.read_manager();
                 if crate::mode::telemetry_disabled(&manager) {
                     return;
                 }
@@ -166,7 +196,7 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn theme(&self) -> Option<String> {
-        self.manager().get_theme().map(str::to_string)
+        self.with_manager(|manager| manager.get_theme().map(str::to_string))
     }
 
     fn cached_theme_context(&self) -> Option<pa_tui::theme::ThemeLoadContext> {
@@ -223,13 +253,14 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn set_theme(&self, theme: &str) -> Result<()> {
-        self.manager().set_theme(theme.to_string())
+        self.write_setting(|manager| manager.set_theme(theme.to_string()))
     }
 
     fn default_service_tier(&self) -> String {
         // The wire name of the persisted default tier; "default" when
-        // unset or unreadable.
-        serde_json::to_value(self.manager().get_default_service_tier())
+        // unset or unreadable. A fresh read: the daemon also persists this
+        // key when `/tier` or `/fast` switches the session's tier.
+        serde_json::to_value(self.read_manager().get_default_service_tier())
             .ok()
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_else(|| "default".to_string())
@@ -239,7 +270,7 @@ impl ClientSettings for CliClientSettings {
         let parsed: pa_types::ai::ServiceTier =
             serde_json::from_value(serde_json::Value::String(tier.to_string()))
                 .map_err(|error| anyhow::anyhow!("Invalid service tier \"{tier}\": {error}"))?;
-        self.manager().set_default_service_tier(parsed)
+        self.write_setting(|manager| manager.set_default_service_tier(parsed))
     }
 
     setting!(
@@ -279,7 +310,7 @@ impl ClientSettings for CliClientSettings {
     );
 
     fn image_model(&self) -> Option<String> {
-        self.manager().get_image_model()
+        self.with_manager(|manager| manager.get_image_model())
     }
     setting!(
         enable_skill_commands,
@@ -354,6 +385,12 @@ impl ClientSettings for CliClientSettings {
         get_chat_detail,
         set_chat_detail
     );
+    str_setting!(
+        agents_view_detail,
+        set_agents_view_detail,
+        get_agents_view_detail,
+        set_agents_view_detail
+    );
     setting!(
         factory_enabled,
         set_factory_enabled,
@@ -372,7 +409,7 @@ impl ClientSettings for CliClientSettings {
     /// `updateChannel`: the settings enum's wire value; unset reads as
     /// `None`.
     fn update_channel(&self) -> Option<String> {
-        let channel = self.manager().get_update_channel()?;
+        let channel = self.with_manager(|manager| manager.get_update_channel())?;
         Some(
             match channel {
                 pa_core::settings::UpdateChannel::Stable => "stable",
@@ -388,13 +425,12 @@ impl ClientSettings for CliClientSettings {
             "nightly" => pa_core::settings::UpdateChannel::Nightly,
             _ => anyhow::bail!("unknown update channel: {channel}"),
         };
-        self.manager().set_update_channel(channel)
+        self.write_setting(|manager| manager.set_update_channel(channel))
     }
 
     fn effective_update_channel(&self, version: &str) -> String {
         let preferred = self
-            .manager()
-            .get_update_channel()
+            .with_manager(|manager| manager.get_update_channel())
             .map(|channel| match channel {
                 pa_core::settings::UpdateChannel::Stable => {
                     pa_core::update::version::UpdateChannel::Stable
@@ -409,15 +445,19 @@ impl ClientSettings for CliClientSettings {
     }
 
     fn telemetry_status(&self) -> String {
-        pa_core::session_engine::telemetry::telemetry_status_text(&self.manager(), &self.agent_dir)
+        self.with_manager(|manager| {
+            pa_core::session_engine::telemetry::telemetry_status_text(manager, &self.agent_dir)
+        })
     }
 
     fn set_telemetry_enabled(&self, enabled: bool) -> Result<String> {
-        pa_core::session_engine::telemetry::set_telemetry_enabled_text(
-            &mut self.manager(),
-            &self.agent_dir,
-            enabled,
-        )
+        self.write_setting(|manager| {
+            pa_core::session_engine::telemetry::set_telemetry_enabled_text(
+                manager,
+                &self.agent_dir,
+                enabled,
+            )
+        })
     }
 
     fn telemetry_notice_due(&self) -> bool {
@@ -425,14 +465,15 @@ impl ClientSettings for CliClientSettings {
         // already shown (a first interactive launch belongs to the
         // onboarding screen; the notice surfaces on the next launch),
         // and the notice not yet shown.
-        let manager = self.manager();
-        pa_core::session_engine::telemetry::telemetry_switch(&manager).enabled()
-            && manager.get_onboarding_shown()
-            && !manager.get_telemetry_notice_shown()
+        self.with_manager(|manager| {
+            pa_core::session_engine::telemetry::telemetry_switch(manager).enabled()
+                && manager.get_onboarding_shown()
+                && !manager.get_telemetry_notice_shown()
+        })
     }
 
     fn set_telemetry_notice_shown(&self) -> Result<()> {
-        self.manager().set_telemetry_notice_shown(true)
+        self.write_setting(|manager| manager.set_telemetry_notice_shown(true))
     }
 }
 
@@ -515,6 +556,51 @@ mod tests {
             std::fs::read_to_string(agent_dir.join("settings.json")).expect("settings file");
         let value: serde_json::Value = serde_json::from_str(&content).expect("parse");
         assert_eq!(value["factory"]["enabled"], false);
+    }
+
+    /// Getters read the parsed settings once: an edit behind the cache stays
+    /// invisible until `/reload`, while setters write through it.
+    #[test]
+    fn getters_share_one_read_until_reload_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let path = agent_dir.join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("settings");
+        let settings = CliClientSettings::new(dir.path().to_path_buf(), agent_dir);
+        assert_eq!(settings.theme().as_deref(), Some("dark"));
+
+        std::fs::write(&path, r#"{"theme":"light","quietStartup":true}"#).expect("edit");
+        assert_eq!(settings.theme().as_deref(), Some("dark"));
+        assert!(!settings.quiet_startup());
+
+        settings.reload_settings();
+        assert_eq!(settings.theme().as_deref(), Some("light"));
+        assert!(settings.quiet_startup());
+
+        settings.set_theme("prime").expect("theme");
+        assert_eq!(settings.theme().as_deref(), Some("prime"));
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        assert_eq!(value["theme"], "prime");
+        assert_eq!(value["quietStartup"], true);
+    }
+
+    /// The daemon persists `defaultServiceTier` on a `/tier` or `/fast`
+    /// switch, so the getter sees that write without a `/reload`.
+    #[test]
+    fn default_service_tier_sees_writes_behind_the_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let settings = CliClientSettings::new(dir.path().to_path_buf(), agent_dir.clone());
+        assert_eq!(settings.default_service_tier(), "default");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"defaultServiceTier":"priority"}"#,
+        )
+        .expect("daemon write");
+        assert_eq!(settings.default_service_tier(), "priority");
     }
 
     #[test]

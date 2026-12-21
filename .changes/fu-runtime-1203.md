@@ -1,1 +1,0 @@
-- The `edit` read-before-edit refusal now says that only reads in the Python kernel count (shell reads do not) and that the kernel's own writes count as changes.

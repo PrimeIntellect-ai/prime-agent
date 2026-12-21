@@ -103,7 +103,7 @@ impl SessionUi {
                 if let Some(api_key) = api_key {
                     let auth = self.provider_auth.clone().expect("the selector was open");
                     let outcome = auth.0.login(&provider, Some(&api_key)).await;
-                    self.apply_auth_outcome(outcome, &provider.id, view).await;
+                    self.apply_auth_outcome(outcome, &provider.id, view);
                     // Re-check the Anthropic subscription warning after credentials change —
                     // the credential's shape decides (a plain API key never warns).
                     self.maybe_warn_anthropic_subscription_auth_if_subscribed(
@@ -123,7 +123,7 @@ impl SessionUi {
                         // A row reaching here answers the silent cancel — no after-selection
                         // error wall.
                         let outcome = auth.0.login(&provider, None).await;
-                        self.apply_auth_outcome(outcome, &provider.id, view).await;
+                        self.apply_auth_outcome(outcome, &provider.id, view);
                     }
                 }
             }
@@ -133,7 +133,7 @@ impl SessionUi {
                 // leaves a model waiting on the credential it removed.
                 let auth = self.provider_auth.clone().expect("the selector was open");
                 let outcome = auth.0.logout(&provider).await;
-                self.apply_auth_outcome(outcome, &provider.id, view).await;
+                self.apply_auth_outcome(outcome, &provider.id, view);
             }
         }
         self.dirty = true;
@@ -216,7 +216,7 @@ impl SessionUi {
 
     /// One flow outcome. The parked model sign-in is consumed by the outcome: a successful login of
     /// its provider retries the switch; a failed or cancelled flow drops the park.
-    pub(crate) async fn apply_auth_outcome(
+    pub(crate) fn apply_auth_outcome(
         &mut self,
         outcome: crate::provider_auth::ProviderAuthOutcome,
         provider: &str,
@@ -230,7 +230,7 @@ impl SessionUi {
             crate::provider_auth::ProviderAuthOutcome::Status(message) => {
                 self.note(&message, view);
                 if let Some(pending) = parked {
-                    self.finish_model_sign_in(pending, view).await;
+                    self.finish_model_sign_in(pending);
                 }
                 // A landed login or logout may change the auth scope the daemon's catalog refreshes
                 // under: re-fetch now so the next open serves the new account's view.
@@ -247,7 +247,7 @@ impl SessionUi {
     /// One request from a login flow driving the inline auth panel: a request with no mounted panel
     /// cancels its flow; the settled requests unmount the panel and apply the outcome (a flow that
     /// never needed input still settles).
-    pub(crate) async fn apply_auth_panel_request(
+    pub(crate) fn apply_auth_panel_request(
         &mut self,
         request: crate::auth_panel::AuthPanelRequest,
         view: &mut AgentView,
@@ -298,7 +298,7 @@ impl SessionUi {
                     outcome,
                     crate::provider_auth::ProviderAuthOutcome::Status(_)
                 );
-                self.apply_auth_outcome(outcome, &provider, view).await;
+                self.apply_auth_outcome(outcome, &provider, view);
                 if completed {
                     self.maybe_warn_anthropic_subscription_auth(&provider, view);
                 }
@@ -311,7 +311,7 @@ impl SessionUi {
                 // A superseded run's late settle cannot clear a newer login: the generation guard.
                 if gen == self.traces_login_gen {
                     view.close_overlay_if(|overlay| matches!(overlay, Overlay::AuthPanel(_)));
-                    self.finish_traces_login(outcome, view).await;
+                    self.finish_traces_login(outcome, view);
                 }
             }
         }
@@ -478,29 +478,23 @@ impl SessionUi {
     }
 
     /// Route a picked model whose provider is not signed in to the sign-in flow: park the
-    /// selection, then mount the `/login` menu preselected on the provider's row.
-    pub(crate) async fn begin_model_sign_in(
+    /// selection, then mount the `/login` menu preselected on the provider's row. `rows` are the
+    /// login rows the switch loaded (`None` without an auth seam).
+    pub(crate) fn begin_model_sign_in(
         &mut self,
         applied: &ModelSelectionApplied,
+        rows: Option<Vec<crate::provider_auth::ProviderRow>>,
         view: &mut AgentView,
     ) {
         let provider = &applied.provider;
         let model_id = &applied.model_id;
-        let Some(auth) = self.provider_auth.clone() else {
+        let Some(rows) = rows.filter(|rows| rows.iter().any(|row| row.id == *provider)) else {
             self.error_row(
                 &format!("Authentication for {provider} must be configured externally."),
                 view,
             );
             return;
         };
-        let rows = auth.0.login_options().await;
-        if !rows.iter().any(|row| row.id == applied.provider) {
-            self.error_row(
-                &format!("Authentication for {provider} must be configured externally."),
-                view,
-            );
-            return;
-        }
         self.pending_model_sign_in = Some(PendingModelSignIn {
             provider: provider.clone(),
             model_id: model_id.clone(),
@@ -519,31 +513,15 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// The parked sign-in's retry: refresh the catalog, retry the switch
-    /// exactly once, and apply the parked effort only after the switch lands.
-    async fn finish_model_sign_in(&mut self, pending: PendingModelSignIn, view: &mut AgentView) {
+    /// The parked sign-in's retry: refresh the catalog and retry the switch exactly once.
+    fn finish_model_sign_in(&mut self, pending: PendingModelSignIn) {
         let PendingModelSignIn {
             provider,
             model_id,
             effort,
         } = pending;
         self.spawn_model_catalog_refresh();
-        match self.try_set_model(&provider, &model_id, view).await {
-            SetModelOutcome::Switched => {
-                if let Some(level) = &effort {
-                    self.apply_thinking_level(level, view).await;
-                }
-            }
-            // The provider still refuses the switch after login: the post-login
-            // re-check message, never a second sign-in route.
-            SetModelOutcome::NeedsSignIn => {
-                self.error_row(
-                    &format!("Authentication completed, but {provider} is still unavailable."),
-                    view,
-                );
-            }
-            SetModelOutcome::Failed => {}
-        }
+        self.retry_model_switch(provider, &model_id, effort);
     }
 }
 

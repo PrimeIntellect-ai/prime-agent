@@ -258,6 +258,7 @@ async fn the_roundtrip_reentry_renders_the_same_transcript() {
         keybindings: pa_tui::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
     let view_run = pa_tui::agents_view::run_agents_view(
@@ -419,6 +420,7 @@ async fn a_post_turn_sojourn_reentry_still_serves_the_held_packs() {
         keybindings: pa_tui::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     };
     let view_run = pa_tui::agents_view::run_agents_view(

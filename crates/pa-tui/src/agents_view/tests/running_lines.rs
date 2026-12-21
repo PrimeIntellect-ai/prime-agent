@@ -133,6 +133,7 @@ fn mode_with_mixed_children() -> AgentsViewMode {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = vec![

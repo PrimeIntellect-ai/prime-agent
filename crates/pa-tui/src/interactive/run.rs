@@ -226,6 +226,8 @@ async fn run_interactive_surface(
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<String>();
     let (compaction_abort_tx, mut compaction_abort_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CompactionAbortNote>();
+    let (session_name_tx, mut session_name_rx) =
+        mpsc::unbounded_channel::<crate::session_ui::SessionNameNote>();
     let (prompt_tx, mut prompt_rx) =
         mpsc::unbounded_channel::<crate::session_ui::PromptSubmitNote>();
     let (share_tx, mut share_rx) = mpsc::unbounded_channel::<crate::session_ui::ShareNote>();
@@ -255,6 +257,9 @@ async fn run_interactive_surface(
     let (commands_tx, mut commands_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CommandCatalogUpdate>();
     let (page_tx, mut page_rx) = mpsc::unbounded_channel::<crate::session_ui::TranscriptPageNote>();
+    // Off-loop slash commands report their landed daemon work here; the loop folds it.
+    let (command_tx, mut command_rx) =
+        mpsc::unbounded_channel::<crate::session_ui::CommandOutcome>();
     // The double-Ctrl+C force-quit guard: the terminal reader observes the pair while this loop is
     // wedged in a daemon request; a std-thread watchdog enforces the exit deadline without the
     // runtime.
@@ -358,6 +363,7 @@ async fn run_interactive_surface(
         let options = options.clone();
         let notes_tx = notes_tx.clone();
         let compaction_abort_tx = compaction_abort_tx.clone();
+        let session_name_tx = session_name_tx.clone();
         let prompt_tx = prompt_tx.clone();
         let share_tx = share_tx.clone();
         let reload_tx = reload_tx.clone();
@@ -370,6 +376,7 @@ async fn run_interactive_surface(
         let factory_tx = factory_tx.clone();
         let library_tx = library_tx.clone();
         let commands_tx = commands_tx.clone();
+        let command_tx = command_tx.clone();
         let page_tx = page_tx.clone();
         let waits_through_update_restart = !matches!(route, SessionOpenRoute::Cli);
         tokio::spawn(async move {
@@ -387,6 +394,7 @@ async fn run_interactive_surface(
                     let options = options.clone();
                     let notes_tx = notes_tx.clone();
                     let compaction_abort_tx = compaction_abort_tx.clone();
+                    let session_name_tx = session_name_tx.clone();
                     let prompt_tx = prompt_tx.clone();
                     let share_tx = share_tx.clone();
                     let reload_tx = reload_tx.clone();
@@ -399,6 +407,7 @@ async fn run_interactive_surface(
                     let factory_tx = factory_tx.clone();
                     let library_tx = library_tx.clone();
                     let commands_tx = commands_tx.clone();
+                    let command_tx = command_tx.clone();
                     let page_tx = page_tx.clone();
                     async move {
                         let (client, events) = match first {
@@ -414,6 +423,7 @@ async fn run_interactive_surface(
                             &options,
                             notes_tx,
                             compaction_abort_tx,
+                            session_name_tx,
                             prompt_tx,
                             share_tx,
                             reload_tx,
@@ -427,6 +437,7 @@ async fn run_interactive_surface(
                                 factory: factory_tx,
                                 library: library_tx,
                                 commands: commands_tx,
+                                command_outcomes: command_tx,
                             },
                             page_tx,
                         )
@@ -948,6 +959,7 @@ async fn run_interactive_surface(
                     || !view.queued.is_empty()
                     || view.queued.starting.is_some()
                     || session.prompt_submits_in_flight() > 0
+                    || session.command_in_flight()
                 {
                     if wait_idle_deadline.is_none() {
                         wait_idle_deadline =
@@ -963,7 +975,10 @@ async fn run_interactive_surface(
                     pending.pop_front();
                 }
             } else if let Some((text, timeout_ms)) = match pending.front() {
-                Some(UiInput::SubmitAndSettle { text, timeout_ms }) => {
+                // A submit queued behind an off-loop command waits for it like typed input.
+                Some(UiInput::SubmitAndSettle { text, timeout_ms })
+                    if !session.command_in_flight() =>
+                {
                     Some((text.clone(), *timeout_ms))
                 }
                 _ => None,
@@ -1060,6 +1075,47 @@ async fn run_interactive_surface(
                     } else {
                         inputs_pending = false;
                     }
+                }
+            } else if session.command_in_flight()
+                && matches!(
+                    pending.front(),
+                    Some(
+                        UiInput::Key(_)
+                            | UiInput::Paste(_)
+                            | UiInput::Submit(_)
+                            | UiInput::Mouse(_)
+                            | UiInput::ScrollTop
+                            | UiInput::SubmitAndSettle { .. }
+                    )
+                )
+            {
+                // An off-loop command holds the user's input queue until it folds: input replays
+                // in order against the state the command leaves (a wheel turn behind `/model`
+                // lands on the picker, not the transcript), while the frame, daemon events, and
+                // the command's cancel keys stay live. A cancel key anywhere in the held input
+                // (up to a headless barrier) cancels: input typed before it must not keep a slow
+                // command alive.
+                let cancel = pending
+                    .iter()
+                    .take_while(|input| {
+                        !matches!(
+                            input,
+                            UiInput::WaitIdle { .. }
+                                | UiInput::WaitRender { .. }
+                                | UiInput::WaitGone { .. }
+                                | UiInput::SettleIdle
+                                | UiInput::SubmitAndSettle { .. }
+                                | UiInput::HeadlessDone
+                        )
+                    })
+                    .position(
+                        |input| matches!(input, UiInput::Key(key) if session.cancels_command(key, &view)),
+                    );
+                if let Some(index) = cancel {
+                    pending.remove(index);
+                    session.cancel_command();
+                } else {
+                    inputs_pending = false;
                 }
             } else if let Some(input) = pending.pop_front() {
                 // Timing markers observe the previous frame without dirtying the view or
@@ -1514,6 +1570,11 @@ async fn run_interactive_surface(
                     session.apply_compaction_abort_outcome(outcome, &mut view);
                 }
             }
+            maybe_session_name = session_name_rx.recv() => {
+                if let Some(note) = maybe_session_name {
+                    session.apply_session_name_note(note, &mut view);
+                }
+            }
             maybe_share = share_rx.recv() => {
                 if let Some(outcome) = maybe_share {
                     session.apply_share_outcome(outcome, &mut view);
@@ -1541,7 +1602,7 @@ async fn run_interactive_surface(
             }
             maybe_auth_panel = auth_panel_rx.recv() => {
                 if let Some(request) = maybe_auth_panel {
-                    session.apply_auth_panel_request(request, &mut view).await;
+                    session.apply_auth_panel_request(request, &mut view);
                 }
             }
             maybe_heartbeats = heartbeats_rx.recv() => {
@@ -1567,6 +1628,11 @@ async fn run_interactive_surface(
             maybe_commands = commands_rx.recv() => {
                 if let Some(update) = maybe_commands {
                     session.apply_command_catalog(update, &mut view);
+                }
+            }
+            maybe_command = command_rx.recv() => {
+                if let Some(outcome) = maybe_command {
+                    session.apply_command_outcome(outcome, &mut view);
                 }
             }
             maybe_prompt = prompt_rx.recv() => {

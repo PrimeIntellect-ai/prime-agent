@@ -1,0 +1,1 @@
+- Fixed daemon stalls on large session stores: spawning, listing, deleting, stopping, and forking sessions no longer replay the whole subagent ledger or block the daemon on disk work, and the `/fork` picker, JSONL export, and agent-message delivery no longer hold the session lock for long.

@@ -7,10 +7,161 @@ use super::{
     CompactionAbortNote, CompactionReason, CompactionState, Context, DaemonClient, DaemonCommand,
     DockFold, Duration, GoalView, HashSet, InteractiveOptions, LoaderTokenTracker, Map,
     ModelCatalogUpdate, Overlay, PromptOrder, PromptSubmitNote, ReattachOutcome, RebuildKind,
-    RecoveryKind, ReloadNote, Result, ResyncBash, RunEvent, RunState, SessionSelection, SessionUi,
-    ShareNote, TranscriptPageNote, UpdateNote, Value, EXIT_DETACH_TIMEOUT_MS,
-    EXIT_STATS_TIMEOUT_MS, UI_REQUEST_TIMEOUT_MS,
+    RecoveryKind, ReloadNote, Result, ResyncBash, RunEvent, RunState, SessionNameNote,
+    SessionSelection, SessionUi, ShareNote, TranscriptPageNote, UpdateNote, Value,
+    EXIT_DETACH_TIMEOUT_MS, EXIT_STATS_TIMEOUT_MS, UI_REQUEST_TIMEOUT_MS,
 };
+
+/// An attach's daemon replies, fetched before the session folds any of them.
+pub(super) struct AttachFetch {
+    attach: crate::snapshot::AttachData,
+    /// The live roster snapshot (empty when the subscription failed).
+    roster: Vec<Value>,
+    /// A first-content-frame attach's `heartbeats_list` reply.
+    heartbeats: Option<Value>,
+    /// A first-content-frame attach's `list_kernel_bash` reply.
+    bash: Option<Value>,
+}
+
+/// The daemon half of an attach (see [`SessionUi::attach_request`]).
+pub(super) struct AttachRequest {
+    client: DaemonClient,
+    /// The id the view is bound to now, detached once the new attach lands.
+    previous: String,
+    telemetry_disabled: Option<bool>,
+    kernel_bash: bool,
+    dock_fold: DockFold,
+}
+
+impl AttachRequest {
+    pub(super) async fn fetch(self, active_session_id: &str) -> Result<AttachFetch> {
+        let Self {
+            client,
+            previous,
+            telemetry_disabled,
+            kernel_bash,
+            dock_fold,
+        } = self;
+        // A direct link is bound to one session: drop it when switching.
+        if client
+            .direct_session_id()
+            .is_some_and(|direct| direct != active_session_id)
+        {
+            client.drop_direct();
+        }
+        // The primary interactive connection sends its Herdr pane identity
+        // with attach so an env-less session (e.g. cron-created) can adopt
+        // it (adopt-if-absent, never rebind — the daemon owns that rule);
+        // a client outside a Herdr pane sends nothing (the wire keeps its
+        // tip shape).
+        let client_env = {
+            let env =
+                pa_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
+            (!env.is_empty()).then_some(env)
+        };
+        let attach_command = || DaemonCommand::Attach {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            client_id: None,
+            // `elide_snapshot_images`: the transcript arrives without the base64 image
+            // payloads, so an image-heavy session's attach stops transferring megabytes.
+            capabilities: Some(attach_capabilities()),
+            resume_cursor: None,
+            telemetry_disabled,
+            recovery_config: None,
+            env: client_env.clone(),
+            launch_env: None,
+            rest: Map::default(),
+        };
+        let direct_attached = client
+            .upgrade_direct(active_session_id)
+            .await
+            .unwrap_or(false);
+        let data = match client.request_ok(attach_command()).await {
+            Ok(data) => data,
+            Err(error) => {
+                if !direct_attached {
+                    return Err(error);
+                }
+                client.drop_direct();
+                client.request_ok(attach_command()).await?
+            }
+        };
+        let attach = attach_data_from_response(data)?;
+        // Retire the superseded id's subscription, addressed by the previous id (the detach
+        // must target the OLD address, not the newly adopted one).
+        if !previous.is_empty() && previous != attach.active_session_id {
+            let _ = super::ui_request(
+                &client,
+                DaemonCommand::Detach {
+                    id: None,
+                    active_session_id: Some(previous),
+                    rest: Map::default(),
+                },
+            )
+            .await;
+        }
+        // A first-content-frame attach fetches the dock's heartbeat and kernel-bash rows
+        // BEFORE it folds (the operator's 2026-09-26 zero-shift ruling); a failed fetch
+        // leaves the cleared registry.
+        let (heartbeats, bash) = if dock_fold == DockFold::FirstFrame {
+            let heartbeats = super::ui_request(
+                &client,
+                DaemonCommand::HeartbeatsList {
+                    id: None,
+                    active_session_id: None,
+                    rest: Map::default(),
+                },
+            );
+            let bash = async {
+                if !kernel_bash {
+                    return None;
+                }
+                super::ui_request(
+                    &client,
+                    DaemonCommand::ListKernelBash {
+                        id: None,
+                        active_session_id: attach.active_session_id.clone(),
+                        rest: Map::default(),
+                    },
+                )
+                .await
+                .ok()
+            };
+            let (heartbeats, bash) = tokio::join!(heartbeats, bash);
+            (heartbeats.ok(), bash)
+        } else {
+            (None, None)
+        };
+        // The subagent summary follows the fresh session's family; a failed subscription
+        // degrades to no counts. The snapshot is the last request: it folds right behind its
+        // reply, so roster pushes cannot pile up between the snapshot and the fold while the
+        // dock fetches run.
+        let roster = client
+            .request(DaemonCommand::RosterSubscribe {
+                id: None,
+                rest: Map::default(),
+            })
+            .await
+            .ok()
+            .filter(|response| response.success)
+            .and_then(|response| {
+                response
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("roster"))
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
+            .unwrap_or_default();
+        Ok(AttachFetch {
+            attach,
+            roster,
+            heartbeats,
+            bash,
+        })
+    }
+}
 
 impl SessionUi {
     /// Create/attach per the session selection and return the live state.
@@ -20,6 +171,7 @@ impl SessionUi {
         options: &InteractiveOptions,
         notes: mpsc::UnboundedSender<String>,
         compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
+        session_name_notes: mpsc::UnboundedSender<SessionNameNote>,
         prompt_notes: mpsc::UnboundedSender<PromptSubmitNote>,
         share_notes: mpsc::UnboundedSender<ShareNote>,
         reload_notes: mpsc::UnboundedSender<ReloadNote>,
@@ -145,6 +297,8 @@ impl SessionUi {
             heartbeat_refresh_queued: false,
             heartbeat_refresh_epoch: 0,
             command_updates: activity_updates.commands,
+            command_run: None,
+            command_outcomes: activity_updates.command_outcomes,
             command_refresh_epoch: 0,
             skill_commands_cache: Vec::new(),
             bash_activities: serde_json::json!({"activities": []}),
@@ -183,6 +337,8 @@ impl SessionUi {
             goal_view: GoalView::new(),
             notes,
             compaction_abort_notes,
+            session_name_notes,
+            session_name_epoch: 0,
             prompt_orders: orders_tx,
             input_submission_generation: 0,
             prompt_in_flight: 0,
@@ -343,62 +499,35 @@ impl SessionUi {
         active_session_id: &str,
         dock_fold: DockFold,
     ) -> Result<()> {
-        let previous = self.active_session_id.clone();
-        // A direct link is bound to one session: drop it when switching.
-        if self
-            .client
-            .direct_session_id()
-            .is_some_and(|direct| direct != active_session_id)
-        {
-            self.client.drop_direct();
-        }
-        // The primary interactive connection sends its Herdr pane identity
-        // with attach so an env-less session (e.g. cron-created) can adopt
-        // it (adopt-if-absent, never rebind — the daemon owns that rule);
-        // a client outside a Herdr pane sends nothing (the wire keeps its
-        // tip shape).
-        let client_env = {
-            let env =
-                pa_types::daemon::herdr_env::collect_client_env(|key| std::env::var(key).ok());
-            (!env.is_empty()).then_some(env)
-        };
-        let attach_command = |session_id: &str| DaemonCommand::Attach {
-            id: None,
-            active_session_id: session_id.to_string(),
-            client_id: None,
-            // `elide_snapshot_images`: the transcript arrives without the base64 image payloads, so
-            // an image-heavy session's attach stops transferring megabytes.
-            capabilities: Some(attach_capabilities()),
-            resume_cursor: None,
+        let fetched = self
+            .attach_request(dock_fold)
+            .fetch(active_session_id)
+            .await?;
+        self.fold_attach(fetched, dock_fold);
+        Ok(())
+    }
+
+    /// The daemon half of [`Self::attach_session`], detached from the session: an off-loop switch
+    /// fetches on a task and folds the result with [`Self::fold_attach`].
+    pub(super) fn attach_request(&self, dock_fold: DockFold) -> AttachRequest {
+        AttachRequest {
+            client: self.client.clone(),
+            previous: self.active_session_id.clone(),
             telemetry_disabled: self.telemetry_disabled.filter(|disabled| *disabled),
-            recovery_config: None,
-            env: client_env.clone(),
-            launch_env: None,
-            rest: Map::default(),
-        };
-        let direct_attached = self
-            .client
-            .upgrade_direct(active_session_id)
-            .await
-            .unwrap_or(false);
-        let attached = match self
-            .client
-            .request_ok(attach_command(active_session_id))
-            .await
-        {
-            Ok(data) => data,
-            Err(error) => {
-                if !direct_attached {
-                    return Err(error);
-                }
-                self.client.drop_direct();
-                self.client
-                    .request_ok(attach_command(active_session_id))
-                    .await?
-            }
-        };
-        let data = attached;
-        let attach = attach_data_from_response(data)?;
+            kernel_bash: self.kernel_bash_supported(),
+            dock_fold,
+        }
+    }
+
+    /// The session half of [`Self::attach_session`]: bind the fetched attach and stage its
+    /// snapshot for the rebuild.
+    pub(super) fn fold_attach(&mut self, fetched: AttachFetch, dock_fold: DockFold) {
+        let AttachFetch {
+            attach,
+            roster,
+            heartbeats,
+            bash,
+        } = fetched;
         // The bash slot follows the attached session's live state: the captured
         // state drives the next rebuild's resync edge.
         let state = attach.snapshot.get("state");
@@ -423,20 +552,6 @@ impl SessionUi {
         );
         let reconstructed = reconstruct(&attach);
         self.active_session_id = attach.active_session_id;
-        // Retire the superseded id's subscription now, addressed by the captured previous id (the
-        // detach must target the OLD address, not the newly adopted one).
-        if !previous.is_empty() && previous != self.active_session_id {
-            let _ = self
-                .bounded_request(
-                    Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                    DaemonCommand::Detach {
-                        id: None,
-                        active_session_id: Some(previous),
-                        rest: Map::default(),
-                    },
-                )
-                .await;
-        }
         self.session_id = reconstructed.session_id;
         self.attach_event_generation
             .clone_from(&reconstructed.event_generation);
@@ -454,11 +569,10 @@ impl SessionUi {
         self.resume_changed = true;
         // The subagent summary follows the fresh session's family; the focus
         // returns to the editor.
-        self.roster.clear();
+        self.roster = roster;
         self.subagents_focused = false;
-        self.subscribe_roster().await;
         // The dock's heartbeat rows follow `dock_fold`: a first-content-frame attach folds the
-        // fresh fetch BEFORE the attach returns (the operator's 2026-09-26 zero-shift ruling).
+        // fetched catalog with the attach.
         match dock_fold {
             DockFold::FirstFrame | DockFold::Fresh => self.heartbeat_catalog.clear(),
             // The held dock keeps its data: an already-up surface's dock
@@ -466,7 +580,7 @@ impl SessionUi {
             DockFold::Held => {}
         }
         match dock_fold {
-            DockFold::FirstFrame => self.fetch_heartbeat_catalog().await,
+            DockFold::FirstFrame => self.fold_heartbeat_catalog(heartbeats),
             DockFold::Fresh | DockFold::Held => self.spawn_heartbeat_refresh(),
         }
         // The slash-command catalog is session-scoped too; the skill commands
@@ -489,7 +603,7 @@ impl SessionUi {
         }
         self.activity_group = crate::chrome::ActivityGroup::Subagents;
         match dock_fold {
-            DockFold::FirstFrame => self.fetch_bash_activities().await,
+            DockFold::FirstFrame => self.fold_bash_activities(bash),
             DockFold::Fresh | DockFold::Held => self.spawn_bash_activity_refresh(),
         }
         // The refilled factory cache is a background refresh away on
@@ -543,7 +657,6 @@ impl SessionUi {
             reconstructed.history_before_entry_id,
             reconstructed.backfill_seam,
         );
-        Ok(())
     }
 
     /// The instant a rebuilt loader anchors at, from the LAST HUMAN PROMPT's wall-clock time
@@ -806,16 +919,25 @@ impl SessionUi {
         let Ok(data) = self
             .bounded_request(
                 Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetSessionStats {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
+                self.session_stats_command(),
             )
             .await
         else {
             return;
         };
+        self.apply_session_stats(&data);
+    }
+
+    pub(super) fn session_stats_command(&self) -> DaemonCommand {
+        DaemonCommand::GetSessionStats {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        }
+    }
+
+    /// Fold a `get_session_stats` reply's context usage into the tray.
+    pub(super) fn apply_session_stats(&mut self, data: &Value) {
         // Unknown usage (tokens null right after a compaction, or a
         // response without the field) clears the tray display.
         self.context = data
@@ -971,12 +1093,14 @@ mod backfill_tests {
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
             ActivityUpdates {
                 heartbeats: mpsc::unbounded_channel().0,
                 bash: mpsc::unbounded_channel().0,
                 factory: mpsc::unbounded_channel().0,
                 library: mpsc::unbounded_channel().0,
                 commands: mpsc::unbounded_channel().0,
+                command_outcomes: mpsc::unbounded_channel().0,
             },
             backfill_tx,
         )
@@ -1680,12 +1804,14 @@ mod backfill_tests {
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
             ActivityUpdates {
                 heartbeats: mpsc::unbounded_channel().0,
                 bash: mpsc::unbounded_channel().0,
                 factory: mpsc::unbounded_channel().0,
                 library: mpsc::unbounded_channel().0,
                 commands: mpsc::unbounded_channel().0,
+                command_outcomes: mpsc::unbounded_channel().0,
             },
             mpsc::unbounded_channel().0,
         )

@@ -102,6 +102,10 @@ struct FoldState {
     shards: HashMap<String, Shard>,
     /// `total(s) = own(s) + Σ total(child)`, kept current on every append.
     totals: HashMap<String, Usage>,
+    /// Per session, the transcript's usage-row count at its last full read:
+    /// that read appended every row the shard lacked, so an unchanged count
+    /// needs no new read even when the shard holds ids the transcript lacks.
+    read_rows: HashMap<String, u64>,
 }
 
 /// One session's spend: its own model calls, and its own plus every
@@ -232,9 +236,11 @@ impl UsageLedger {
 
     /// Bring a session's shard up to its transcript: append every usage row
     /// the shard lacks. The info sidecar's usage-row counter guards the full
-    /// transcript read. A session whose transcript is gone and whose shard
-    /// is empty imports the own usage an older build captured on its
-    /// tombstone, once. Returns the sessions whose totals moved.
+    /// transcript read: it runs when the counts differ, unless the transcript
+    /// count is unchanged since the last full read. A
+    /// session whose transcript is gone and whose shard is empty imports the
+    /// own usage an older build captured on its tombstone, once. Returns the
+    /// sessions whose totals moved.
     ///
     /// # Errors
     ///
@@ -321,16 +327,28 @@ impl UsageLedger {
                 vec![(LEGACY_DELETE_SNAPSHOT_ID.to_string(), usage)],
             );
         };
-        let counted =
-            crate::session_store::read_session_info(&session_file).map(|info| info.usage_rows);
-        let recorded = self.shard(&mut self.lock().shards, session_id).ids.len() as u64;
-        if counted == Some(recorded) {
-            return Ok(Vec::new());
+        let counted = crate::session_scan::read_session_info_backfilled(&session_file)
+            .map(|info| info.usage_rows);
+        {
+            let mut state = self.lock();
+            let recorded = self.shard(&mut state.shards, session_id).ids.len() as u64;
+            let covered = counted.is_some_and(|counted| {
+                counted == recorded || state.read_rows.get(session_id) == Some(&counted)
+            });
+            if covered {
+                return Ok(Vec::new());
+            }
         }
         let Some(rows) = crate::session_usage::read_usage_rows(&session_file) else {
             return Ok(Vec::new());
         };
-        self.append(session_id, rows)
+        let mut state = self.lock();
+        let tree = self.tree(&mut state);
+        let moved = self.append_locked(&mut state, &tree, session_id, rows)?;
+        if let Some(counted) = counted {
+            state.read_rows.insert(session_id.to_string(), counted);
+        }
+        Ok(moved)
     }
 
     fn append(&self, session_id: &str, rows: Vec<(String, Usage)>) -> Result<Vec<String>> {
@@ -558,6 +576,35 @@ mod tests {
         restarted.record("child", "c3", usage(0.125)).unwrap();
         let reread = UsageLedger::new(&home.agent, Arc::clone(&home.spawns));
         assert!((root_total(&home, &reread) - 1.875).abs() < 1e-9);
+    }
+
+    /// A shard id the transcript never carries (a report of a row that never
+    /// persisted) does not re-read an unchanged transcript; any transcript
+    /// growth reads it again, even when a shard-only report keeps the counts
+    /// apart. The read backfills the transcript's info sidecar.
+    #[test]
+    fn a_shard_ahead_of_its_transcript_rereads_only_a_grown_transcript() {
+        let home = home();
+        append_turn(&home.child, "c1", 1.0);
+        append_turn(&home.child, "c2", 2.0);
+        let ledger = UsageLedger::new(&home.agent, Arc::clone(&home.spawns));
+        ledger.record("child", "lost-1", usage(4.0)).unwrap();
+        assert!(!ledger.reconcile(&home.child).unwrap().is_empty());
+        #[cfg(unix)]
+        assert!(home.child.with_extension("info-cache.json").is_file());
+
+        // Same row count, new row id: only a read would import `c2x`.
+        let text = fs::read_to_string(&home.child)
+            .unwrap()
+            .replace(r#""id":"c2""#, r#""id":"c2x""#);
+        fs::write(&home.child, text).unwrap();
+        assert!(ledger.reconcile(&home.child).unwrap().is_empty());
+
+        append_turn(&home.child, "c3", 8.0);
+        ledger.record("child", "lost-2", usage(16.0)).unwrap();
+        assert!(!ledger.reconcile(&home.child).unwrap().is_empty());
+        assert!(ledger.reconcile(&home.child).unwrap().is_empty());
+        assert!((ledger.spend(&home.child).own.cost.total.as_f64() - 33.0).abs() < 1e-9);
     }
 
     /// A legacy family (transcripts from before the ledger): a transcript with

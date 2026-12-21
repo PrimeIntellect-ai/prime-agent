@@ -1,0 +1,1 @@
+- `/name` and `/rename` no longer freeze the chat while the rename travels, child-agent renames skip the saved-session scan, and renaming a saved session appends one line instead of rewriting its transcript.

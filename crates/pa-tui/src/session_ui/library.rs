@@ -85,6 +85,10 @@ impl super::SessionUi {
         if user_initiated {
             self.track_feature_outcome("factory", "initiated", None);
         }
+        // The page IS the dock's machines item: every entry path leaves its
+        // group selected, so the close restores the machines item.
+        self.subagents_focused = false;
+        self.activity_group = crate::chrome::ActivityGroup::Factory;
         // The mounted view belongs to this session: the list epoch
         // guards drop a late list reply from a previous session's open.
         // The overview epoch does NOT bump here: a reopen while an
@@ -159,7 +163,11 @@ impl super::SessionUi {
             Some(LibraryViewAction::None) | None => {}
             Some(LibraryViewAction::Close) => {
                 view.overlay = None;
-                self.close_panel_to_agents_view();
+                // The exit restores the dock's machines item (the panel-exit
+                // ruling every dock panel follows).
+                if !self.close_panel_to_agents_view() {
+                    self.focus_activity_dock(view);
+                }
                 self.dirty = true;
             }
             Some(LibraryViewAction::DrillIn { name }) => {

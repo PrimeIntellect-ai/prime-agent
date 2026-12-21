@@ -1,11 +1,20 @@
 //! The slash-command ladder (`handle_slash`), the builtin client-command dispatch tail, the
 //! command-catalog refresh/fold, and the shared connection-state read.
 use super::{
-    create_session, effort_picker, info_commands, terminal_columns, AgentView, AuthSelectorKind,
-    ChatEntry, CommandCatalogUpdate, DaemonCommand, DockFold, Duration, InfoContent, Map, Overlay,
+    create_session, info_commands, terminal_columns, AgentView, AuthSelectorKind,
+    CommandCatalogUpdate, DaemonCommand, DockFold, Duration, InfoContent, Map, Overlay,
     PendingConfirm, RebuildKind, Result, SessionUi, SlashCommandExecution, SlashCommandRegistry,
     StatusKind, SubmitBehavior, Value, UI_REQUEST_TIMEOUT_MS,
 };
+
+/// One landed `/name` reply, tagged with the session it renamed.
+pub(crate) struct SessionNameNote {
+    active_session_id: String,
+    /// The `/name` submission this reply answers.
+    epoch: u64,
+    name: String,
+    outcome: Result<(), String>,
+}
 
 impl SessionUi {
     /// Slash-command dispatch: builtin client commands without a UI report unavailability, session
@@ -44,14 +53,14 @@ impl SessionUi {
                 return Ok(());
             }
             "list" => {
-                self.refresh_list(view).await?;
+                self.refresh_list();
                 return Ok(());
             }
             "switch" => {
                 if args.is_empty() {
                     self.note("usage: /switch <n|id> (run /list first)", view);
                 } else {
-                    self.switch_to(&args, view).await?;
+                    self.switch_to(&args, view);
                 }
                 return Ok(());
             }
@@ -97,21 +106,81 @@ impl SessionUi {
         }
     }
 
-    /// Create a fresh session and rebind the view to it (the `/new` flow,
-    /// shared with the `app.session.new` action).
-    pub(super) async fn start_new_session(&mut self, view: &mut AgentView) -> Result<()> {
-        let id = create_session(&self.client, &self.create_options(), None).await?;
-        self.attach_session(&id, DockFold::Fresh).await?;
-        // The tray's context usage rode the attach snapshot: the
-        // rebuild copies it into the chrome without a stats round-trip.
-        self.rebuild_view(view, &RebuildKind::Rebind);
-        // A new session starts with no draft and no prompt history (the submitted
-        // `/new` drains the draft already).
-        view.editor.clear_history();
-        view.editor.set_text("");
-        self.note(&format!("started session {id}"), view);
-        self.track_feature_outcome("new", "completed", None);
-        Ok(())
+    /// Create a fresh session and rebind the view to it off the UI loop (the `/new` flow, shared
+    /// with the `app.session.new` action); `then` continues on the rebound session.
+    pub(super) fn start_new_session<F>(&mut self, then: F)
+    where
+        F: FnOnce(&mut SessionUi, &mut AgentView) + Send + 'static,
+    {
+        let client = self.client.clone();
+        let options = self.create_options();
+        let attach = self.attach_request(DockFold::Fresh);
+        self.run_off_loop("Starting a new session…", async move {
+            let created = async {
+                let id = create_session(&client, &options, None).await?;
+                let fetched = attach.fetch(&id).await?;
+                anyhow::Ok((id, fetched))
+            }
+            .await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match created {
+                Ok((id, fetched)) => {
+                    ui.fold_attach(fetched, DockFold::Fresh);
+                    // The tray's context usage rode the attach snapshot: the
+                    // rebuild copies it into the chrome without a stats round-trip.
+                    ui.rebuild_view(view, &RebuildKind::Rebind);
+                    // A new session starts with no draft and no prompt history (the submitted
+                    // `/new` drains the draft already).
+                    view.editor.clear_history();
+                    view.editor.set_text("");
+                    ui.note(&format!("started session {id}"), view);
+                    ui.track_feature_outcome("new", "completed", None);
+                    then(ui, view);
+                }
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
+    }
+
+    /// `/new`'s optional name and first prompt, applied on the freshly rebound session: the
+    /// rename lands before the prompt goes out, and a failed rename keeps the prompt in the
+    /// editor instead of submitting it (TS `handleClearCommand`'s catch).
+    fn finish_new_session(
+        &mut self,
+        options: crate::new_session_command::NewSessionCommand,
+        view: &mut AgentView,
+    ) {
+        let Some(name) = options.name else {
+            self.submit_new_session_prompt(options.prompt, view);
+            return;
+        };
+        let client = self.client.clone();
+        let request = self.set_session_name_command(&name);
+        let prompt = options.prompt;
+        self.run_off_loop("Naming the session…", async move {
+            let outcome = super::ui_request(&client, request)
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:#}"));
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                let renamed = outcome.is_ok();
+                ui.apply_session_name_outcome(&name, outcome, view);
+                if renamed {
+                    ui.submit_new_session_prompt(prompt, view);
+                } else if let Some(prompt) = prompt {
+                    view.editor.set_text(&prompt);
+                }
+            }
+        });
+    }
+
+    fn submit_new_session_prompt(&mut self, prompt: Option<String>, view: &mut AgentView) {
+        let Some(prompt) = prompt else {
+            return;
+        };
+        view.editor.add_to_history(&prompt);
+        if let Err(error) = self.send_prompt(&prompt, SubmitBehavior::Steer, view) {
+            self.error_row(&format!("{error:#}"), view);
+        }
     }
 
     /// A builtin client command: only the implemented subset runs locally;
@@ -144,22 +213,7 @@ impl SessionUi {
                         return Ok(());
                     }
                 };
-                self.start_new_session(view).await?;
-                if let Some(name) = options.name {
-                    if !self.set_session_name(&name, view).await {
-                        // TS parity (`handleClearCommand`'s catch): the
-                        // rename failed after the session exists — the
-                        // prompt restores into the editor and never submits.
-                        if let Some(prompt) = options.prompt.as_deref() {
-                            view.editor.set_text(prompt);
-                        }
-                        return Ok(());
-                    }
-                }
-                if let Some(prompt) = options.prompt {
-                    view.editor.add_to_history(&prompt);
-                    self.send_prompt(&prompt, SubmitBehavior::Steer, view)?;
-                }
+                self.start_new_session(move |ui, view| ui.finish_new_session(options, view));
             }
             // `/quit` detaches and exits (the session keeps running in the daemon).
             "quit" => {
@@ -193,63 +247,17 @@ impl SessionUi {
                     self.error_row("Usage: /model (Tab filters the picker)", view);
                     return Ok(());
                 }
-                self.open_model_picker(view, "").await?;
+                self.open_model_picker("");
                 self.track_menu_opened("model", "command");
                 self.track_feature_outcome("model", "initiated", None);
             }
             "effort" => {
-                let Some(state) = self.connection_state(view).await else {
-                    return Ok(());
-                };
-                let levels: Vec<String> = state
-                    .get("availableThinkingLevels")
-                    .and_then(Value::as_array)
-                    .map(|levels| {
-                        levels
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // An "off"-only list is no thinking surface.
-                let levels: Vec<String> = if levels.len() == 1 && levels[0] == "off" {
-                    Vec::new()
-                } else {
-                    levels
-                };
-                let current = state
-                    .get("thinkingLevel")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                match effort_picker::effort_command(&levels, current.as_deref(), &resolved.args) {
-                    effort_picker::EffortCommandOutcome::Open(picker) => {
-                        view.overlay = Some(Overlay::ChoicePicker(picker));
-                        self.track_feature_outcome("effort", "initiated", None);
-                    }
-                    effort_picker::EffortCommandOutcome::Unsupported => {
-                        self.note("Current model does not support thinking", view);
-                    }
-                    effort_picker::EffortCommandOutcome::Unknown { requested, levels } => {
-                        // The ⚠ Error row, not the muted note.
-                        view.push_entry(ChatEntry::Status {
-                            text: format!(
-                                "\u{26a0} Error: Unknown thinking level '{requested}'. Available: {}",
-                                levels.join(", ")
-                            ),
-                            kind: StatusKind::Error,
-                        });
-                        self.dirty = true;
-                    }
-                    effort_picker::EffortCommandOutcome::Apply { level } => {
-                        self.apply_thinking_level(&level, view).await;
-                    }
-                }
+                self.run_effort_command(resolved.args.clone());
             }
             "tree" => {
                 if resolved.args.is_empty() {
                     self.track_feature_outcome("tree", "initiated", None);
-                    self.open_tree_selector(view, None).await?;
+                    self.open_tree_selector(None);
                 } else {
                     self.note("Usage: /tree", view);
                 }
@@ -257,7 +265,7 @@ impl SessionUi {
             "fork" => {
                 if resolved.args.is_empty() {
                     self.track_feature_outcome("fork", "initiated", None);
-                    self.open_fork_selector(view).await?;
+                    self.open_fork_selector();
                 } else {
                     self.note("Usage: /fork", view);
                 }
@@ -265,14 +273,14 @@ impl SessionUi {
             "clone" => {
                 if resolved.args.is_empty() {
                     self.track_feature_outcome("clone", "initiated", None);
-                    self.handle_clone_command(view).await?;
+                    self.handle_clone_command();
                 } else {
                     self.note("Usage: /clone", view);
                 }
             }
             "copy" => {
                 if resolved.args.is_empty() {
-                    self.handle_copy_command(view).await?;
+                    self.handle_copy_command();
                 } else {
                     view.editor
                         .set_text(&format!("/{} {}", resolved.original_name, resolved.args));
@@ -312,7 +320,7 @@ impl SessionUi {
                 self.open_import_confirm(&command_text, view);
             }
             "traces" => {
-                self.handle_traces_command(resolved, view).await?;
+                self.handle_traces_command(resolved, view);
             }
             // `/nightly [on|off|status]` (TS `interactive-mode.ts`
             // 5455-5484): status resolves the effective channel; on (or
@@ -565,12 +573,12 @@ impl SessionUi {
             // An explicit `.jsonl` path exports the current branch; anything else
             // exports HTML.
             "export" => {
-                self.handle_export_command(resolved, view).await?;
+                self.handle_export_command(resolved);
             }
             // The session exports to a temp file and uploads as a secret gist.
             "share" => {
                 if resolved.args.is_empty() {
-                    self.handle_share_command(view).await?;
+                    self.handle_share_command();
                 } else {
                     view.editor
                         .set_text(&format!("/{} {}", resolved.original_name, resolved.args));
@@ -602,33 +610,30 @@ impl SessionUi {
                     self.error_row("Usage: /session", view);
                     return Ok(());
                 }
-                let stats = self
-                    .bounded_request(
-                        Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                        DaemonCommand::GetSessionStats {
-                            id: None,
-                            active_session_id: self.active_session_id.clone(),
-                            rest: Map::default(),
-                        },
-                    )
-                    .await;
-                match stats {
-                    Ok(stats) => {
-                        let name = self.session_name.clone();
-                        self.open_info_panel(
-                            view,
-                            None,
-                            InfoContent::Rows(info_commands::session_info_rows(
-                                &stats,
-                                name.as_deref(),
-                            )),
-                        );
-                        self.track_menu_opened("session", "command");
+                let client = self.client.clone();
+                let request = DaemonCommand::GetSessionStats {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    rest: Map::default(),
+                };
+                self.run_off_loop("Loading session info…", async move {
+                    let stats = super::ui_request(&client, request).await;
+                    move |ui: &mut SessionUi, view: &mut AgentView| match stats {
+                        Ok(stats) => {
+                            let name = ui.session_name.clone();
+                            ui.open_info_panel(
+                                view,
+                                None,
+                                InfoContent::Rows(info_commands::session_info_rows(
+                                    &stats,
+                                    name.as_deref(),
+                                )),
+                            );
+                            ui.track_menu_opened("session", "command");
+                        }
+                        Err(error) => ui.error_row(&format!("{error:#}"), view),
                     }
-                    Err(error) => {
-                        self.error_row(&format!("{error:#}"), view);
-                    }
-                }
+                });
             }
             // `/context` (and its `/usage` alias): the agent tree with token/cost columns and
             // context utilization. The optional `all` argument is a deliberate TS delta (TS takes
@@ -644,38 +649,35 @@ impl SessionUi {
                         return Ok(());
                     }
                 };
-                let tree = self
-                    .bounded_request(
-                        Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                        DaemonCommand::GetContextTree {
-                            id: None,
-                            active_session_id: self.active_session_id.clone(),
-                            rest: Map::default(),
-                        },
-                    )
-                    .await;
-                match tree {
-                    Ok(tree) => {
-                        // TS render width: clamp(columns - 2, 60, 120).
-                        let width = terminal_columns().saturating_sub(2).clamp(60, 120);
-                        let factory_runs =
-                            crate::factory_view::parse_factory_runs(&self.factory_graph);
-                        self.open_info_panel(
-                            view,
-                            None,
-                            InfoContent::Rows(info_commands::context_tree_rows(
-                                &tree,
-                                width,
-                                scope,
-                                &factory_runs,
-                            )),
-                        );
-                        self.track_menu_opened("context", "command");
+                let client = self.client.clone();
+                let request = DaemonCommand::GetContextTree {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    rest: Map::default(),
+                };
+                self.run_off_loop("Loading the context tree…", async move {
+                    let tree = super::ui_request(&client, request).await;
+                    move |ui: &mut SessionUi, view: &mut AgentView| match tree {
+                        Ok(tree) => {
+                            // TS render width: clamp(columns - 2, 60, 120).
+                            let width = terminal_columns().saturating_sub(2).clamp(60, 120);
+                            let factory_runs =
+                                crate::factory_view::parse_factory_runs(&ui.factory_graph);
+                            ui.open_info_panel(
+                                view,
+                                None,
+                                InfoContent::Rows(info_commands::context_tree_rows(
+                                    &tree,
+                                    width,
+                                    scope,
+                                    &factory_runs,
+                                )),
+                            );
+                            ui.track_menu_opened("context", "command");
+                        }
+                        Err(error) => ui.error_row(&format!("{error:#}"), view),
                     }
-                    Err(error) => {
-                        self.error_row(&format!("{error:#}"), view);
-                    }
-                }
+                });
             }
             // The exact assembled prompt is unbounded, so it renders in the
             // scrollable info panel instead of flooding the transcript.
@@ -685,32 +687,29 @@ impl SessionUi {
                     self.error_row("Usage: /system-prompt", view);
                     return Ok(());
                 }
-                let prompt = self
-                    .bounded_request(
-                        Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                        DaemonCommand::GetSystemPrompt {
-                            id: None,
-                            active_session_id: self.active_session_id.clone(),
-                            rest: Map::default(),
-                        },
-                    )
-                    .await;
-                match prompt {
-                    Ok(data) => {
-                        let prompt = data
-                            .get("systemPrompt")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let mut rows = info_commands::system_prompt_header_rows(prompt);
-                        rows.push(Vec::new());
-                        rows.extend(info_commands::system_prompt_body_rows(prompt));
-                        self.open_info_panel(view, None, InfoContent::Rows(rows));
-                        self.track_menu_opened("system-prompt", "command");
+                let client = self.client.clone();
+                let request = DaemonCommand::GetSystemPrompt {
+                    id: None,
+                    active_session_id: self.active_session_id.clone(),
+                    rest: Map::default(),
+                };
+                self.run_off_loop("Loading the system prompt…", async move {
+                    let prompt = super::ui_request(&client, request).await;
+                    move |ui: &mut SessionUi, view: &mut AgentView| match prompt {
+                        Ok(data) => {
+                            let prompt = data
+                                .get("systemPrompt")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let mut rows = info_commands::system_prompt_header_rows(prompt);
+                            rows.push(Vec::new());
+                            rows.extend(info_commands::system_prompt_body_rows(prompt));
+                            ui.open_info_panel(view, None, InfoContent::Rows(rows));
+                            ui.track_menu_opened("system-prompt", "command");
+                        }
+                        Err(error) => ui.error_row(&format!("{error:#}"), view),
                     }
-                    Err(error) => {
-                        self.error_row(&format!("{error:#}"), view);
-                    }
-                }
+                });
             }
             // A client-side read of the logs directory (the daemon writes it, this
             // client lists it).
@@ -767,7 +766,7 @@ impl SessionUi {
                     self.note_as("Usage: /btw <question>", StatusKind::Warning, view);
                     return Ok(());
                 }
-                self.start_side_question(&resolved.args, view).await?;
+                self.start_side_question(&resolved.args, view);
             }
             "name" => {
                 let name = resolved.args.trim();
@@ -778,21 +777,20 @@ impl SessionUi {
                     }
                     return Ok(());
                 }
-                self.set_session_name(name, view).await;
+                self.spawn_set_session_name(name);
             }
             "fast" => {
                 if !resolved.args.is_empty() {
                     self.error_row("Usage: /fast", view);
                     return Ok(());
                 }
-                self.handle_fast_command(view).await;
+                self.handle_fast_command(view);
             }
             "tier" => {
-                self.handle_tier_command(view, &resolved.args).await;
+                self.handle_tier_command(view, &resolved.args);
             }
             "rlm-max-depth" => {
-                self.handle_rlm_max_depth_command(view, &resolved.args)
-                    .await;
+                self.handle_rlm_max_depth_command(view, &resolved.args);
             }
             "speed" => {
                 let arg = resolved.args.trim().to_lowercase();
@@ -832,6 +830,7 @@ impl SessionUi {
                 }
                 self.handle_reload_command(view)?;
             }
+            "heartbeat" => self.handle_heartbeat_command(&resolved.args, view),
             "heartbeats" => {
                 if !resolved.args.is_empty() {
                     view.editor
@@ -851,35 +850,68 @@ impl SessionUi {
         Ok(())
     }
 
-    /// Rename the active session through the daemon's `SetSessionName` seam —
-    /// the one path the `/name` and `/new --name` arms share. On success the
-    /// local name, the chrome's chat title, and the `Session name set:` row
-    /// update; on failure the error row reports and the caller learns the
-    /// rename did not land.
-    async fn set_session_name(&mut self, name: &str, view: &mut AgentView) -> bool {
-        match self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetSessionName {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    name: name.to_string(),
-                    worker_token: None,
-                    rest: Map::default(),
-                },
-            )
-            .await
+    /// The `SetSessionName` request for the active session: the one wire
+    /// shape the `/name` and `/new --name` arms share.
+    fn set_session_name_command(&self, name: &str) -> DaemonCommand {
+        DaemonCommand::SetSessionName {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            name: name.to_string(),
+            worker_token: None,
+            rest: Map::default(),
+        }
+    }
+
+    /// `/name`: the rename runs off the UI loop; its reply folds back
+    /// through [`Self::apply_session_name_note`].
+    fn spawn_set_session_name(&mut self, name: &str) {
+        self.session_name_epoch += 1;
+        let epoch = self.session_name_epoch;
+        let client = self.client.clone();
+        let request = self.set_session_name_command(name);
+        let notes = self.session_name_notes.clone();
+        let active_session_id = self.active_session_id.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let outcome = client
+                .request_ok(request)
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:#}"));
+            let _ = notes.send(SessionNameNote {
+                active_session_id,
+                epoch,
+                name,
+                outcome,
+            });
+        });
+    }
+
+    /// Fold a landed `/name` reply; a reply for a session this view no
+    /// longer shows, or one a newer `/name` superseded, drops.
+    pub(crate) fn apply_session_name_note(&mut self, note: SessionNameNote, view: &mut AgentView) {
+        if note.active_session_id != self.active_session_id || note.epoch != self.session_name_epoch
         {
-            Ok(_) => {
+            return;
+        }
+        self.apply_session_name_outcome(&note.name, note.outcome, view);
+    }
+
+    /// On success the local name, the chrome's chat title, and the
+    /// `Session name set:` row update; on failure the error row reports.
+    fn apply_session_name_outcome(
+        &mut self,
+        name: &str,
+        outcome: Result<(), String>,
+        view: &mut AgentView,
+    ) {
+        match outcome {
+            Ok(()) => {
                 self.session_name = Some(name.to_string());
                 view.chrome.chat_name = self.session_display();
                 self.plain_row(&format!("Session name set: {name}"), view);
-                true
             }
-            Err(error) => {
-                self.error_row(&format!("{error:#}"), view);
-                false
-            }
+            Err(error) => self.error_row(&error, view),
         }
     }
 
@@ -959,17 +991,32 @@ impl SessionUi {
     /// The session's connection state (`get_connection_state` carries the connection fields;
     /// `get_state` serves the roster summary instead). `None` surfaces the failure as a note.
     pub(super) async fn connection_state(&mut self, view: &mut AgentView) -> Option<Value> {
-        match self
+        let reply = self
             .bounded_request(
                 Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetConnectionState {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
+                self.connection_state_command(),
             )
-            .await
-        {
+            .await;
+        self.apply_connection_state(reply, view)
+    }
+
+    /// The connection-state request, for off-loop reads that fold through
+    /// [`Self::apply_connection_state`].
+    pub(super) fn connection_state_command(&self) -> DaemonCommand {
+        DaemonCommand::GetConnectionState {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        }
+    }
+
+    /// Fold a connection-state read: `None` surfaces the failure as a note.
+    pub(super) fn apply_connection_state(
+        &mut self,
+        reply: Result<Value>,
+        view: &mut AgentView,
+    ) -> Option<Value> {
+        match reply {
             Ok(data) => {
                 // The queue delivery mode rides the state and is cached here (every state
                 // read is the single refresh seam).
@@ -983,5 +1030,74 @@ impl SessionUi {
                 None
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::chat::ChatEntry;
+    use tokio::sync::mpsc;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn name_renames_off_the_ui_loop_and_drops_stale_replies() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("name.sock");
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &[],
+                move |kind, _| {
+                    if kind == "set_session_name" {
+                        held.recv().unwrap();
+                    }
+                    None
+                },
+            )
+            .await;
+            let (notes_tx, mut notes_rx) = mpsc::unbounded_channel();
+            session.session_name_notes = notes_tx;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            // The daemon holds its reply; the slash dispatch returns anyway.
+            session
+                .handle_slash("/name renamed", SubmitBehavior::Steer, &mut view)
+                .await
+                .unwrap();
+            assert_eq!(session.session_name, None);
+
+            release.send(()).unwrap();
+            let note = notes_rx.recv().await.unwrap();
+            session.apply_session_name_note(note, &mut view);
+            assert_eq!(session.session_name.as_deref(), Some("renamed"));
+            assert!(view.chat.iter().any(|row| matches!(
+                row,
+                ChatEntry::Status { text, .. } if text == "Session name set: renamed"
+            )));
+
+            let epoch = session.session_name_epoch;
+            for (active_session_id, epoch) in [("another-session", epoch), ("s1", epoch - 1)] {
+                session.apply_session_name_note(
+                    SessionNameNote {
+                        active_session_id: active_session_id.to_string(),
+                        epoch,
+                        name: "stale".to_string(),
+                        outcome: Ok(()),
+                    },
+                    &mut view,
+                );
+            }
+            assert_eq!(session.session_name.as_deref(), Some("renamed"));
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the /name round trip completes within ten seconds");
     }
 }

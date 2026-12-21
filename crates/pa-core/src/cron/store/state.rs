@@ -205,6 +205,28 @@ fn is_at_least_as_fresh(candidate: &AgentCronJob, current: &AgentCronJob) -> boo
     candidate_time >= current_time
 }
 
+/// Roll a job's next run from `after`. A schedule with no next run in the scan window (a Feb 29
+/// cron after its leap day) pauses the job with the error instead of leaving it Active and never
+/// due.
+pub(crate) fn roll_next_run(job: &mut AgentCronJob, after: u64) {
+    match next_run_at_for_schedule(&job.schedule, after) {
+        Ok(next) => job.next_run_at = next.map(iso_from_millis),
+        Err(error) => {
+            job.status = JobStatus::Paused;
+            job.next_run_at = None;
+            job.last_error = Some(error.to_string());
+        }
+    }
+}
+
+/// A recurring job whose claim could not roll its schedule is Active with no next run; settling
+/// its dispatch rolls again so the schedule error pauses it.
+pub(crate) fn settle_unrolled_schedule(job: &mut AgentCronJob, now: u64) {
+    if job.status == JobStatus::Active && job.next_run_at.is_none() {
+        roll_next_run(job, now);
+    }
+}
+
 pub(crate) fn claim_due_in_state(
     state: &mut CronJobsState,
     due_at: u64,
@@ -225,11 +247,12 @@ pub(crate) fn claim_due_in_state(
             continue;
         }
         let scheduled_for = job.next_run_at.clone().unwrap_or_default();
-        let next_run_at = next_run_at_for_schedule(&job.schedule, claimed_at)
+        // A schedule error keeps the job Active so this due run still dispatches; settling the
+        // dispatch (`settle_unrolled_schedule`) pauses it with the error.
+        job.next_run_at = next_run_at_for_schedule(&job.schedule, claimed_at)
             .ok()
             .flatten()
             .map(iso_from_millis);
-        job.next_run_at = next_run_at;
         job.updated_at.clone_from(&claimed_iso);
         if claimed_job_ids.contains(&job.id) {
             job.last_skipped_at = Some(claimed_iso.clone());
@@ -296,6 +319,7 @@ pub(crate) fn recover_interrupted_in_state(
             };
             job.last_error = Some("Interrupted before scheduled operation completion".to_string());
             job.updated_at = iso_from_millis(now);
+            settle_unrolled_schedule(&mut job, now);
             recovered.push(job.clone());
             job
         })

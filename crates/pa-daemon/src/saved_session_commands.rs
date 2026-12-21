@@ -95,10 +95,19 @@ fn same_name_parent(left: &FamilyRow, right: &NameScope) -> bool {
     left.parent_session_path.is_some() && left.parent_session_path == right.parent_session_path
 }
 
-pub(crate) fn append_saved_session_name(path: &Path, name: &str) -> anyhow::Result<()> {
-    let mut session = SessionFile::open(path)?;
-    session.append_session_info(name);
-    session.rewrite()
+/// Rename a saved session file by appending one durable `session_info` row.
+/// The runtime lease is taken first: a file a live worker owns refuses the
+/// rename instead of racing the owner's appends.
+pub(crate) fn append_saved_session_name(
+    agent_dir: &Path,
+    path: &Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let lease = crate::lease::acquire_runtime_session_lease(path, agent_dir)?;
+    let mut session = SessionFile::open_windowed(path)?;
+    session.lease = Some(Arc::new(lease));
+    session.persist_entry("session_info", json!({ "name": name.trim() }))?;
+    Ok(())
 }
 
 /// Delete a session file: try the `trash` CLI first, fall back to unlink,
@@ -205,14 +214,12 @@ pub(crate) fn capture_saved_session_delete(
 /// The post-delete tombstone append (phase 2 — only a SUCCESSFUL removal
 /// tombstones, or a failed delete would hide a live transcript).
 pub(crate) fn tombstone_saved_session_delete_captured(
-    agent_dir: &Path,
-    sessions_dir: &Path,
+    ledger: &crate::rlm_ledger::RlmSpawnLedger,
     capture: &SavedDeleteCapture,
 ) {
     let SavedDeleteCapture::Child { canonical_path } = capture else {
         return;
     };
-    let ledger = crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, sessions_dir, |_| {});
     if let Err(error) = ledger.tombstone_child_path(
         canonical_path,
         crate::rlm_ledger::RlmLedgerDeleteReason::User,
@@ -221,19 +228,34 @@ pub(crate) fn tombstone_saved_session_delete_captured(
     }
 }
 
+/// The saved depth-0 sessions on disk as family rows: a parented file
+/// without a recorded depth reads as -1 and stays out.
+fn saved_root_rows(sessions_dir: &Path) -> Vec<FamilyRow> {
+    crate::session_store::list_sessions(sessions_dir)
+        .into_iter()
+        .filter(|info| info.rlm_depth == 0 && info.parent_session_path.is_none())
+        .map(|info| FamilyRow {
+            id: info.id,
+            name: info.name,
+            depth: 0,
+            parent_session_path: None,
+        })
+        .collect()
+}
+
 impl Supervisor {
-    /// The family-catalog rows: the roster rows plus the saved depth-0
-    /// sessions the roster does not know.
-    fn family_rows(&self, extra_sessions_dir: Option<&Path>) -> Vec<FamilyRow> {
-        let mut rows = Vec::new();
-        {
-            let roster = self
-                .roster
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for entry in roster.entries() {
+    /// The roster's family-catalog rows.
+    fn roster_family_rows(&self) -> Vec<FamilyRow> {
+        let roster = self
+            .roster
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        roster
+            .entries()
+            .into_iter()
+            .map(|entry| {
                 let summary = &entry.summary;
-                rows.push(FamilyRow {
+                FamilyRow {
                     id: summary
                         .get("sessionId")
                         .and_then(Value::as_str)
@@ -248,37 +270,37 @@ impl Supervisor {
                         .get("parentSessionPath")
                         .and_then(Value::as_str)
                         .map(str::to_string),
-                });
-            }
-        }
-        if let Some(dir) = extra_sessions_dir {
-            // The catalog scan takes depth-0 rows only: a parented file
-            // without a recorded depth reads as -1 and stays out.
-            for info in crate::session_store::list_sessions(dir) {
-                if info.rlm_depth != 0 || info.parent_session_path.is_some() {
-                    continue;
                 }
-                rows.push(FamilyRow {
-                    id: info.id.clone(),
-                    name: info.name.clone(),
-                    depth: 0,
-                    parent_session_path: None,
-                });
-            }
-        }
-        rows
+            })
+            .collect()
     }
 
     /// A same-name, same-depth, same-parent row that is not the renamed session itself conflicts.
-    fn assert_family_name_available(&self, scope: &NameScope) -> Result<(), String> {
-        let rows = self.family_rows(self.sessions_dir_path().as_deref());
-        for row in rows {
-            if row.id == scope.id || row.name.as_deref() != Some(scope.name.as_str()) {
-                continue;
-            }
-            if row.depth == scope.depth && same_name_parent(&row, scope) {
-                return Err(name_unavailable_error(&scope.name, scope.depth));
-            }
+    /// The rows are the roster plus the saved depth-0 sessions on disk.
+    async fn assert_family_name_available(&self, scope: &NameScope) -> Result<(), String> {
+        let conflicts = |row: &FamilyRow| {
+            row.id != scope.id
+                && row.name.as_deref() == Some(scope.name.as_str())
+                && row.depth == scope.depth
+                && same_name_parent(row, scope)
+        };
+        let unavailable = || name_unavailable_error(&scope.name, scope.depth);
+        if self.roster_family_rows().iter().any(conflicts) {
+            return Err(unavailable());
+        }
+        // The saved catalog contributes depth-0 rows only, so a child
+        // rename can never conflict with one.
+        if scope.depth > 0 {
+            return Ok(());
+        }
+        let Some(dir) = self.sessions_dir_path() else {
+            return Ok(());
+        };
+        let saved = tokio::task::spawn_blocking(move || saved_root_rows(&dir))
+            .await
+            .map_err(|error| error.to_string())?;
+        if saved.iter().any(conflicts) {
+            return Err(unavailable());
         }
         Ok(())
     }
@@ -372,9 +394,25 @@ impl Supervisor {
                 if active_session_id.is_none() {
                     // The offline catalog rename (TS `catalog.rename`):
                     // append the session_info entry, the ledger rename,
-                    // and the roster row rewrite.
-                    let path = Path::new(session_path);
-                    if let Err(error) = append_saved_session_name(path, &scope.name) {
+                    // and the roster row rewrite. The file and ledger
+                    // writes are blocking IO, off the runtime threads.
+                    let agent_dir = self.options.agent_dir.clone();
+                    let sessions_dir = self.sessions_dir_path();
+                    let path = session_path.clone();
+                    let name = scope.name.clone();
+                    let renamed = match tokio::task::spawn_blocking(move || {
+                        append_saved_session_name(&agent_dir, Path::new(&path), &name)?;
+                        if let Some(sessions_dir) = sessions_dir {
+                            ledger_rename_by_child_path(&agent_dir, &sessions_dir, &path, &name);
+                        }
+                        anyhow::Ok(())
+                    })
+                    .await
+                    {
+                        Ok(renamed) => renamed,
+                        Err(error) => Err(error.into()),
+                    };
+                    if let Err(error) = renamed {
                         return (
                             vec![response_line(&response_failure(
                                 Some(command_id),
@@ -383,14 +421,6 @@ impl Supervisor {
                                 None,
                             ))],
                             false,
-                        );
-                    }
-                    if let Some(sessions_dir) = self.sessions_dir_path() {
-                        ledger_rename_by_child_path(
-                            &self.options.agent_dir,
-                            &sessions_dir,
-                            session_path,
-                            &scope.name,
                         );
                     }
                     self.rewrite_roster_session_name(session_path, &scope.name);
@@ -461,7 +491,7 @@ impl Supervisor {
         if !reserved {
             return Err(name_unavailable_error(&scope.name, scope.depth));
         }
-        let output = match self.assert_family_name_available(scope) {
+        let output = match self.assert_family_name_available(scope).await {
             Ok(()) => Ok(action.await),
             Err(error) => Err(error),
         };
@@ -683,29 +713,56 @@ impl Supervisor {
                 false,
             );
         }
-        let sessions_dir = self.sessions_dir_path();
+        let ledger = match self.rlm_spawn_ledger_for(None).await {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                return (
+                    vec![response_line(&response_failure(
+                        Some(command_id),
+                        type_name,
+                        &error.to_string(),
+                        None,
+                    ))],
+                    false,
+                );
+            }
+        };
         // Phase 1 while the file is alive; the tombstone waits for the
-        // removal to SUCCEED (see `capture_saved_session_delete`).
-        let capture = capture_saved_session_delete(
-            session_path,
-            roster_entry
-                .as_ref()
-                .and_then(|entry| entry.summary.get("runtimeKind"))
-                .and_then(Value::as_str),
-        );
+        // removal to SUCCEED (see `capture_saved_session_delete`). An
+        // unreadable capture is the unknown-kind one: the tombstone pass
+        // finds no edge at a top-level path.
+        let known_runtime_kind = roster_entry
+            .as_ref()
+            .and_then(|entry| entry.summary.get("runtimeKind"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let capture = {
+            let session_path = session_path.clone();
+            tokio::task::spawn_blocking(move || {
+                capture_saved_session_delete(&session_path, known_runtime_kind.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| SavedDeleteCapture::Child {
+                canonical_path: canonical.clone(),
+            })
+        };
         // The delete unlinks the transcript and its descendants' artifacts:
         // their spend must be in the usage ledger first.
         let moved = self.reconcile_usage(Path::new(session_path)).await;
-        let result = delete_session_file(Path::new(session_path));
+        let path = PathBuf::from(session_path);
+        let result = tokio::task::spawn_blocking(move || {
+            let result = delete_session_file(&path);
+            if result.get("ok").and_then(Value::as_bool) == Some(true) {
+                tombstone_saved_session_delete_captured(&ledger, &capture);
+            }
+            result
+        })
+        .await
+        .unwrap_or_else(|error| json!({ "ok": false, "error": error.to_string() }));
         let removed = result.get("ok").and_then(Value::as_bool) == Some(true);
         if removed {
             // A deleted session file can carry passive scheduled rows: the catalog must rescan.
             self.invalidate_passive_catalog();
-            tombstone_saved_session_delete_captured(
-                &self.options.agent_dir,
-                sessions_dir.as_deref().unwrap_or(&self.options.agent_dir),
-                &capture,
-            );
             // The deleted file's binding dies with it: a stale id for the
             // session can never rebind again. `canonical` was resolved while
             // the file still existed - the same key the table stores.
@@ -933,7 +990,7 @@ impl Worker {
                 None,
             );
         }
-        match append_saved_session_name(path, &name) {
+        match append_saved_session_name(&self.config.agent_dir, path, &name) {
             Ok(()) => response_success(None, "rename_saved_session", None),
             Err(error) => response_failure(None, "rename_saved_session", &error.to_string(), None),
         }
@@ -979,11 +1036,12 @@ impl Worker {
             self.cancel_deleted_session_jobs(deleted);
         });
         if result.get("ok").and_then(Value::as_bool) == Some(true) {
-            tombstone_saved_session_delete_captured(
+            let ledger = crate::rlm_ledger::RlmSpawnLedger::new(
                 &self.config.agent_dir,
                 &sessions_dir,
-                &capture,
+                |_| {},
             );
+            tombstone_saved_session_delete_captured(&ledger, &capture);
             self.scheduled.wake().await;
         }
         response_success(None, "delete_saved_session", Some(result))
@@ -1004,7 +1062,8 @@ mod tombstone_usage_tests {
         known_runtime_kind: Option<&str>,
     ) {
         let capture = capture_saved_session_delete(session_path, known_runtime_kind);
-        tombstone_saved_session_delete_captured(agent_dir, sessions_dir, &capture);
+        let ledger = crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, sessions_dir, |_| {});
+        tombstone_saved_session_delete_captured(&ledger, &capture);
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1096,7 +1155,7 @@ mod tombstone_usage_tests {
         std::os::unix::fs::symlink(&child, &link).unwrap();
         let capture = capture_saved_session_delete(&link.to_string_lossy(), Some("subagent"));
         std::fs::remove_file(&link).unwrap();
-        tombstone_saved_session_delete_captured(&agent_dir, &sessions_dir, &capture);
+        tombstone_saved_session_delete_captured(&ledger, &capture);
         let edges = ledger.edges(true).unwrap();
         assert_eq!(edges.len(), 1);
         assert_eq!(
@@ -1145,12 +1204,123 @@ mod tombstone_usage_tests {
                 panic!("an unreadable non-regular path is never positively top-level")
             }
         }
-        tombstone_saved_session_delete_captured(&agent_dir, &sessions_dir, &capture);
+        tombstone_saved_session_delete_captured(&ledger, &capture);
         let edges = ledger.edges(true).unwrap();
         assert_eq!(
             edges[0].deleted,
             Some(crate::rlm_ledger::RlmLedgerDeleteReason::User),
             "the tombstone still lands bare"
         );
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    fn saved_session(dir: &Path, name: Option<&str>) -> PathBuf {
+        let mut session = SessionFile::create("/work", None, 0);
+        let path = dir.join(crate::session_store::session_file_name(
+            session.session_id(),
+        ));
+        session.set_path(path.clone());
+        session.append_message(&json!({"role": "user", "content": "hi", "timestamp": 1u64}));
+        if let Some(name) = name {
+            session.append_session_info(name);
+        }
+        session.rewrite().unwrap();
+        path
+    }
+
+    #[test]
+    fn a_saved_rename_appends_one_session_info_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved_session(dir.path(), None);
+        let before = std::fs::read(&path).unwrap();
+        let leaf: Value = serde_json::from_slice(
+            before
+                .trim_ascii_end()
+                .rsplit(|byte| *byte == b'\n')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+
+        append_saved_session_name(&dir.path().join("agent"), &path, " renamed ").unwrap();
+
+        let after = std::fs::read(&path).unwrap();
+        assert!(
+            after.starts_with(&before),
+            "the existing rows stay byte-identical"
+        );
+        let appended: Value = serde_json::from_slice(after[before.len()..].trim_ascii()).unwrap();
+        assert_eq!(appended["type"], "session_info");
+        assert_eq!(appended["name"], "renamed");
+        assert_eq!(appended["parentId"], leaf["id"]);
+        assert_eq!(
+            read_session_info(&path).unwrap().name.as_deref(),
+            Some("renamed")
+        );
+    }
+
+    #[test]
+    fn a_saved_rename_refuses_a_file_a_live_worker_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let path = saved_session(dir.path(), Some("before"));
+        let before = std::fs::read(&path).unwrap();
+        let _worker = crate::lease::acquire_runtime_session_lease(&path, &agent_dir).unwrap();
+
+        let error = append_saved_session_name(&agent_dir, &path, "after").unwrap_err();
+
+        assert!(
+            error
+                .downcast_ref::<crate::lease::SessionAlreadyActiveError>()
+                .is_some(),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn only_root_renames_scan_the_saved_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let supervisor = Supervisor::new(crate::supervisor::SupervisorOptions {
+            socket_path: dir.path().join("daemon.sock"),
+            agent_dir: agent_dir.clone(),
+        })
+        .unwrap();
+        let sessions_dir = crate::paths::sessions_dir(&agent_dir).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let saved = saved_session(&sessions_dir, Some("taken"));
+        // The catalog scan backfills the info sidecar of every file it folds.
+        let sidecar = saved.with_extension("info-cache.json");
+        let scope = |depth, parent_session_path: Option<&str>| NameScope {
+            id: "renamed".to_string(),
+            name: "taken".to_string(),
+            depth,
+            parent_session_id: None,
+            parent_session_path: parent_session_path.map(str::to_string),
+        };
+
+        assert_eq!(
+            supervisor
+                .assert_family_name_available(&scope(1, Some("/parent.jsonl")))
+                .await,
+            Ok(())
+        );
+        assert!(
+            !sidecar.exists(),
+            "a child rename never reads the saved catalog"
+        );
+
+        assert_eq!(
+            supervisor
+                .assert_family_name_available(&scope(0, None))
+                .await,
+            Err(name_unavailable_error("taken", 0))
+        );
+        assert!(sidecar.exists());
     }
 }

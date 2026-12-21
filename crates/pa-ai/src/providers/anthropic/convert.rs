@@ -88,6 +88,7 @@ pub fn convert_messages(
     let transformed = crate::providers::transform_messages::transform_messages_with_normalizer(
         &context.messages,
         model,
+        true,
         &|id, _model, _source| Some(normalize_tool_call_id(id)),
     );
 
@@ -395,6 +396,52 @@ mod tests {
             tools: None,
         };
         convert_messages(&context, model, false, None)
+    }
+
+    /// A tool result with execution `details` reaches the model with its `<tool_metadata/>` tag;
+    /// one without them is sent unchanged.
+    #[test]
+    fn tool_result_execution_metadata_is_appended_in_band() {
+        let model = claude();
+        let tool_result = |id: &str, details: Value| {
+            json!({
+                "role": "toolResult", "toolCallId": id, "toolName": "python_repl",
+                "isError": false, "content": [{"type": "text", "text": "out"}],
+                "details": details, "timestamp": 3
+            })
+        };
+        let tool_call = |id: &str| json!({"type": "toolCall", "id": id, "name": "python_repl", "arguments": {}});
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"role": "user", "content": "run", "timestamp": 1},
+            {
+                "role": "assistant", "content": [tool_call("call_1"), tool_call("call_2")],
+                "api": "anthropic-messages", "provider": model.provider, "model": model.id,
+                "usage": {
+                    "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+                },
+                "stopReason": "toolUse", "timestamp": 2
+            },
+            tool_result("call_1", json!({"status": "ok", "durationMs": 1420})),
+            tool_result("call_2", Value::Null)
+        ]))
+        .expect("messages json");
+        let params = convert_messages(
+            &Context {
+                system_prompt: None,
+                messages,
+                tools: None,
+            },
+            &model,
+            false,
+            None,
+        );
+        let results = &params.last().expect("tool results turn")["content"];
+        assert_eq!(
+            results[0]["content"],
+            json!("out\n<tool_metadata status=\"ok\" duration=\"1.4s\" lines=\"1\"/>")
+        );
+        assert_eq!(results[1]["content"], json!("out"));
     }
 
     fn assistant_turn(model: &Model, blocks: &Value) -> Value {

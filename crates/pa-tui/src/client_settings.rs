@@ -6,6 +6,11 @@
 use anyhow::Result;
 
 pub trait ClientSettings: Send + Sync {
+    /// Re-read the settings files so `/reload` picks up external edits;
+    /// implementations that cache parsed settings replace the cached copy.
+    /// Runs off the UI thread.
+    fn reload_settings(&self) {}
+
     /// Master harness refinement switch, enabled by default.
     fn harness_refinements(&self) -> bool {
         true
@@ -16,6 +21,19 @@ pub trait ClientSettings: Send + Sync {
     /// Returns an error if the settings store fails or is unavailable.
     fn set_harness_refinements(&self, _enabled: bool) -> Result<()> {
         anyhow::bail!("Harness refinement settings are unavailable")
+    }
+
+    /// `agentsViewDetail` (`concise`/`details`/`all`; default `concise`): the
+    /// agents-view row mode, independent of `chatDetail`.
+    fn agents_view_detail(&self) -> String {
+        "concise".to_string()
+    }
+    /// Persist the agents-view row mode globally.
+    ///
+    /// # Errors
+    /// Returns an error if the settings store fails or is unavailable.
+    fn set_agents_view_detail(&self, _mode: &str) -> Result<()> {
+        anyhow::bail!("Agents view settings are unavailable")
     }
 
     /// `webSearchProvider` (`serper`/`eco`; default `serper`): the service the
@@ -284,6 +302,8 @@ pub(crate) struct ThemeStubSettings {
     /// startup `PackageManager::resolve`.
     gate: Option<std::sync::Arc<ThemeContextGate>>,
     fail_set_theme: bool,
+    /// Every detail-setting write, as `key=value` in order.
+    pub(crate) detail_writes: std::sync::Mutex<Vec<String>>,
 }
 
 /// A release valve for [`ThemeStubSettings::theme_context`]: the resolver
@@ -351,6 +371,7 @@ impl ThemeStubSettings {
             context,
             gate: None,
             fail_set_theme: false,
+            detail_writes: std::sync::Mutex::default(),
         }
     }
 
@@ -498,7 +519,28 @@ impl ClientSettings for ThemeStubSettings {
     fn chat_detail(&self) -> String {
         "overview".to_string()
     }
-    fn set_chat_detail(&self, _detail: &str) -> Result<()> {
+    fn set_chat_detail(&self, detail: &str) -> Result<()> {
+        self.detail_writes
+            .lock()
+            .expect("writes lock")
+            .push(format!("chatDetail={detail}"));
+        Ok(())
+    }
+    fn agents_view_detail(&self) -> String {
+        self.detail_writes
+            .lock()
+            .expect("writes lock")
+            .iter()
+            .rev()
+            .find_map(|write| write.strip_prefix("agentsViewDetail="))
+            .unwrap_or("concise")
+            .to_string()
+    }
+    fn set_agents_view_detail(&self, mode: &str) -> Result<()> {
+        self.detail_writes
+            .lock()
+            .expect("writes lock")
+            .push(format!("agentsViewDetail={mode}"));
         Ok(())
     }
     fn warnings_anthropic_extra_usage(&self) -> bool {

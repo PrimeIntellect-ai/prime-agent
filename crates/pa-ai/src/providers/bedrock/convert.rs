@@ -195,9 +195,10 @@ pub fn convert_messages(
     cache_retention: CacheRetention,
 ) -> Vec<Value> {
     let mut result: Vec<Value> = Vec::new();
-    let transformed = transform_messages_with_normalizer(&context.messages, model, &|id, _, _| {
-        Some(normalize_tool_call_id(id))
-    });
+    let transformed =
+        transform_messages_with_normalizer(&context.messages, model, true, &|id, _, _| {
+            Some(normalize_tool_call_id(id))
+        });
 
     let mut i = 0usize;
     while i < transformed.len() {

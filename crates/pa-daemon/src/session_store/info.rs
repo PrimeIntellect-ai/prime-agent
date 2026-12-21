@@ -30,6 +30,11 @@ pub struct SessionInfo {
     pub usage: Option<crate::session_usage::SessionUsageSummary>,
     /// How many rows carry usage: the usage ledger's cheap completeness check.
     pub usage_rows: u64,
+    /// The context size of the last valid assistant reply in file order
+    /// (`None` after a compaction until a new reply lands). Unlike the live
+    /// summary it ignores branch navigation and trailing estimates, which
+    /// matches the live value for a session that ended on a reply.
+    pub context_tokens: Option<u64>,
 }
 
 /// The scan's read-buffer size: one 64 KiB fill reads the typical session in
@@ -77,13 +82,18 @@ impl SessionInfoGeneration {
 }
 
 /// The cross-file memory budget on retained assistant usage records and
-/// stable attribution IDs: keeps large families resident without unbounded retry history.
+/// stable attribution IDs (roughly 150-200 bytes each, so ~70 MB at the cap).
+/// Over it, the least recently used state sheds its fold accumulator and keeps
+/// only its certified row: an unchanged file still answers from the cache, a
+/// grown one resumes from its sidecar.
 const SESSION_SCAN_MAX_RETAINED_USAGE_ENTRIES: usize = 400_000;
 
 /// The cached-state count ceiling: the cap must sit well ABOVE a catalog
 /// refresh's working set — a cap inside it would evict mid-walk and thrash
-/// every pass into a full rescan. Eviction stays LRU-first.
-pub(super) const SESSION_SCAN_MAX_CACHED_STATES: usize = 4096;
+/// every pass into a full rescan (a large store's catalog pass touches ~6k
+/// roots and RLM children). Past the usage budget a state is only its row,
+/// so the count bounds a few KB per state. Eviction stays LRU-first.
+pub(super) const SESSION_SCAN_MAX_CACHED_STATES: usize = 16_384;
 
 /// The states map with its insertion order (JS Map iteration order — LRU
 /// eviction walks from the front) and the retained-usage-entry counter.
@@ -94,6 +104,8 @@ pub(super) struct SessionInfoScanCache {
     /// refreshes.
     pub(super) order: std::collections::BTreeMap<u64, PathBuf>,
     pub(super) ordinal_by_path: HashMap<PathBuf, u64>,
+    /// The ordinals of the states that still retain usage entries, oldest first.
+    holders: std::collections::BTreeSet<u64>,
     pub(super) next_ordinal: u64,
     retained_usage_entries: usize,
 }
@@ -105,21 +117,26 @@ impl SessionInfoScanCache {
         }
         if let Some(ordinal) = self.ordinal_by_path.remove(path) {
             self.order.remove(&ordinal);
+            self.holders.remove(&ordinal);
         }
     }
 
     fn mark_recent(&mut self, path: &Path) {
-        if let Some(ordinal) = self.ordinal_by_path.remove(path) {
+        let holder = self.ordinal_by_path.remove(path).is_some_and(|ordinal| {
             self.order.remove(&ordinal);
-        }
+            self.holders.remove(&ordinal)
+        });
         // Rollover is unreachable in practice, but rebuilding the tiny
-        // (at most 4096 entries) recency index preserves exact LRU order.
+        // (at most 16k entries) recency index preserves exact LRU order.
         if self.next_ordinal == u64::MAX {
-            let ordered: Vec<PathBuf> = self.order.values().cloned().collect();
-            self.order.clear();
+            let ordered = std::mem::take(&mut self.order);
+            let holders = std::mem::take(&mut self.holders);
             self.ordinal_by_path.clear();
-            for (ordinal, old_path) in ordered.into_iter().enumerate() {
+            for (ordinal, (old_ordinal, old_path)) in ordered.into_iter().enumerate() {
                 let ordinal = ordinal as u64;
+                if holders.contains(&old_ordinal) {
+                    self.holders.insert(ordinal);
+                }
                 self.ordinal_by_path.insert(old_path.clone(), ordinal);
                 self.order.insert(ordinal, old_path);
             }
@@ -127,6 +144,9 @@ impl SessionInfoScanCache {
         }
         let ordinal = self.next_ordinal;
         self.next_ordinal += 1;
+        if holder {
+            self.holders.insert(ordinal);
+        }
         self.ordinal_by_path.insert(path.to_path_buf(), ordinal);
         self.order.insert(ordinal, path.to_path_buf());
     }
@@ -138,24 +158,55 @@ impl SessionInfoScanCache {
         }
     }
 
-    /// (Re-)store with fresh accounting, then evict insertion-order-first states until the budget
-    /// holds.
+    /// (Re-)store with fresh accounting, then shed the least recent accumulators until the usage
+    /// budget holds and evict the least recent states until the count cap holds.
     pub(super) fn store_state(&mut self, path: &Path, state: SessionScanState) {
         self.drop_state(path);
         let mut state = state;
         state.accounted_usage_entries = state.acc.usage_scan.retained_entries();
         self.retained_usage_entries += state.accounted_usage_entries;
+        let holds_usage = state.accounted_usage_entries > 0;
         self.states.insert(path.to_path_buf(), state);
         self.mark_recent(path);
-        while self.retained_usage_entries > SESSION_SCAN_MAX_RETAINED_USAGE_ENTRIES
-            || self.states.len() > SESSION_SCAN_MAX_CACHED_STATES
-        {
+        if holds_usage {
+            self.holders.insert(self.ordinal_by_path[path]);
+        }
+        while self.retained_usage_entries > SESSION_SCAN_MAX_RETAINED_USAGE_ENTRIES {
+            let Some(&ordinal) = self.holders.first() else {
+                break;
+            };
+            self.shed(ordinal);
+        }
+        while self.states.len() > SESSION_SCAN_MAX_CACHED_STATES {
             let Some((_, front)) = self.order.first_key_value() else {
                 break;
             };
             let front = front.clone();
             self.drop_state(&front);
         }
+    }
+
+    /// Drop a state's fold accumulator and its usage entries; its certified row stays.
+    fn shed(&mut self, ordinal: u64) {
+        self.holders.remove(&ordinal);
+        if let Some(state) = self
+            .order
+            .get(&ordinal)
+            .and_then(|path| self.states.get_mut(path))
+        {
+            self.retained_usage_entries -= state.accounted_usage_entries;
+            state.accounted_usage_entries = 0;
+            state.acc = SessionScanAccumulator::default();
+            state.shed = true;
+        }
+    }
+
+    /// The resume copy of a state that still holds its fold accumulator.
+    pub(super) fn resumable_state(&self, path: &Path) -> Option<SessionScanState> {
+        self.states
+            .get(path)
+            .filter(|state| !state.shed)
+            .map(SessionScanState::clone_for_resume)
     }
 }
 
@@ -188,6 +239,7 @@ pub(super) struct SessionScanAccumulator {
     pub(super) first_message: String,
     last_activity_ms: Option<u64>,
     usage_scan: crate::session_usage::UsageScan,
+    context_tokens: Option<u64>,
 }
 
 /// One cached scan state (TS `SessionScanState`): the generation the state
@@ -208,6 +260,9 @@ pub(super) struct SessionScanState {
     /// (TS `accountedUsageEntries`).
     #[serde(skip)]
     accounted_usage_entries: usize,
+    /// The usage budget dropped `acc`: only the certified `info` is valid.
+    #[serde(skip)]
+    shed: bool,
 }
 
 impl SessionScanState {
@@ -219,6 +274,7 @@ impl SessionScanState {
             tail: [b'\n'; SESSION_SCAN_RESUME_TAIL_BYTES],
             info: None,
             accounted_usage_entries: 0,
+            shed: false,
         }
     }
 
@@ -237,11 +293,13 @@ impl SessionScanState {
                 first_message: self.acc.first_message.clone(),
                 last_activity_ms: self.acc.last_activity_ms,
                 usage_scan: self.acc.usage_scan.clone(),
+                context_tokens: self.acc.context_tokens,
             },
             offset: self.offset,
             tail: self.tail,
             info: None,
             accounted_usage_entries: 0,
+            shed: false,
         }
     }
 
@@ -323,6 +381,8 @@ pub(super) struct SessionInfoMessage<'a> {
     pub(super) model: Option<&'a serde_json::value::RawValue>,
     #[serde(default, borrow)]
     pub(super) timestamp: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow)]
+    stop_reason: Option<&'a serde_json::value::RawValue>,
     /// The lenient scan-side shape ([`crate::session_usage::ScanUsage`]):
     /// a partial persisted block must not reject the row.
     #[serde(default)]
@@ -393,7 +453,8 @@ pub(crate) fn read_session_info_from(
                 return info.map(|info| (info, false));
             }
             Some(cached)
-                if cached.same_file_identity(&generation)
+                if !cached.shed
+                    && cached.same_file_identity(&generation)
                     && generation.len > cached.generation.len =>
             {
                 if cached.prefix_intact(file) {
@@ -402,8 +463,8 @@ pub(crate) fn read_session_info_from(
                     None
                 }
             }
-            // No in-process state serves (absent or invalidated): the
-            // persisted sidecar below decides, outside the lock (its
+            // No in-process state serves (absent, shed, or invalidated):
+            // the persisted sidecar below decides, outside the lock (its
             // load is file IO).
             _ => None,
         }
@@ -559,6 +620,7 @@ impl SessionScanState {
             },
             usage,
             usage_rows,
+            context_tokens: acc.context_tokens,
         })
     }
 }
@@ -649,13 +711,23 @@ pub(super) fn fold_scan_entry(acc: &mut SessionScanAccumulator, raw: &str) -> Op
             if let Some(message) = entry.message {
                 let role = raw_string(message.role);
                 let role = role.as_deref();
-                acc.usage_scan
-                    .fold_message(&entry.id, role, message.usage.map(Usage::from));
+                let usage = message.usage.map(Usage::from);
+                acc.usage_scan.fold_message(&entry.id, role, usage);
                 if role == Some("assistant") {
                     if let (Some(provider), Some(model_id)) =
                         (raw_string(message.provider), raw_string(message.model))
                     {
                         acc.model = Some((provider.to_string(), model_id.to_string()));
+                    }
+                    // Aborted and failed replies carry no trustworthy context size.
+                    let stop_reason = raw_string(message.stop_reason);
+                    if !matches!(stop_reason.as_deref(), Some("aborted" | "error")) {
+                        let tokens = usage.map_or(0, |usage| {
+                            pa_core::session_engine::compaction::calculate_context_tokens(&usage)
+                        });
+                        if tokens > 0 {
+                            acc.context_tokens = Some(tokens);
+                        }
                     }
                 }
                 if matches!(role, Some("user" | "assistant")) {
@@ -672,9 +744,14 @@ pub(super) fn fold_scan_entry(acc: &mut SessionScanAccumulator, raw: &str) -> Op
                 }
             }
         }
-        type_ => acc
-            .usage_scan
-            .fold_billed_row(crate::session_usage::billed_line(type_, trimmed)),
+        type_ => {
+            // Usage recorded before a compaction no longer measures the context.
+            if type_ == "compaction" {
+                acc.context_tokens = None;
+            }
+            acc.usage_scan
+                .fold_billed_row(crate::session_usage::billed_line(type_, trimmed));
+        }
     }
     Some(())
 }
@@ -746,7 +823,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn attribution_ids_share_the_retained_usage_budget_and_trigger_lru_eviction() {
+    fn attribution_ids_share_the_retained_usage_budget_and_shed_the_least_recent_state() {
         let generation = SessionInfoGeneration {
             len: 0,
             dev: 0,
@@ -781,20 +858,57 @@ mod cache_tests {
             .fold_message("assistant", Some("assistant"), Some(Usage::default()));
         fold_scan_entry(&mut new.acc, r#"{"type":"child_usage_attributed","id":"new-report","timestamp":"2026-10-11T00:00:00.000Z","targetId":"assistant","childUsage":{},"aggregateUsage":{}}"#).unwrap();
         cache.store_state(new_path, new);
-        assert_eq!(
-            cache.states.keys().cloned().collect::<Vec<_>>(),
-            vec![new_path.to_path_buf()]
-        );
-        assert_eq!(cache.retained_usage_entries, 2);
+        // The old state sheds its accumulator but keeps its row and recency.
         assert_eq!(
             cache.order.values().cloned().collect::<Vec<_>>(),
-            vec![new_path.to_path_buf()]
+            vec![old_path.to_path_buf(), new_path.to_path_buf()]
         );
-        assert_eq!(cache.ordinal_by_path.len(), 1);
+        assert_eq!(cache.retained_usage_entries, 2);
+        assert!(cache.resumable_state(old_path).is_none());
+        assert!(cache.resumable_state(new_path).is_some());
         cache.drop_state(new_path);
-        assert!(cache.states.is_empty());
         assert_eq!(cache.retained_usage_entries, 0);
+        assert!(cache.holders.is_empty());
+        cache.drop_state(old_path);
+        assert!(cache.states.is_empty());
         assert!(cache.order.is_empty());
         assert!(cache.ordinal_by_path.is_empty());
+    }
+
+    /// A shed state still answers its unchanged file; once the file grows,
+    /// the read resumes from the sidecar the backfilling read wrote (here a
+    /// name the file does not carry: a cold scan cannot produce it).
+    #[cfg(unix)]
+    #[test]
+    fn a_shed_state_serves_its_row_and_a_grown_file_resumes_from_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shed.jsonl");
+        let assistant = |id: &str| {
+            format!(
+                r#"{{"type":"message","id":"{id}","timestamp":"2026-10-11T00:00:00.000Z","message":{{"role":"assistant","timestamp":1790110000000,"usage":{{"input":100,"output":10,"totalTokens":110}}}}}}"#
+            )
+        };
+        let header = r#"{"type":"session","version":3,"id":"shed","timestamp":"2026-10-11T00:00:00.000Z","cwd":"/c"}"#;
+        fs::write(&path, format!("{header}\n{}\n", assistant("a1"))).unwrap();
+        let cold = crate::session_scan::read_session_info_backfilled(&path).unwrap();
+        {
+            let mut cache = session_info_cache().lock().unwrap();
+            let ordinal = cache.ordinal_by_path[path.as_path()];
+            cache.shed(ordinal);
+        }
+        assert_eq!(read_session_info(&path), Some(cold));
+
+        let sidecar = path.with_extension("info-cache.json");
+        let mut persisted: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        persisted["state"]["acc"]["name"] = Value::from("from the sidecar");
+        fs::write(&sidecar, persisted.to_string()).unwrap();
+        {
+            use std::io::Write;
+            let mut append = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(append, "{}", assistant("a2")).unwrap();
+        }
+        let grown = read_session_info(&path).unwrap();
+        assert_eq!(grown.name.as_deref(), Some("from the sidecar"));
+        assert_eq!(grown.usage_rows, 2);
     }
 }

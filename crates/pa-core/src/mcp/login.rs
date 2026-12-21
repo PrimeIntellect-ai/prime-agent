@@ -160,14 +160,19 @@ impl McpOAuth {
         &self,
         provider_id: &str,
         credentials: &AuthCredential,
-    ) -> Option<AuthCredential> {
-        let server = provider_id.strip_prefix("mcp:")?.to_string();
+    ) -> Result<AuthCredential, String> {
+        let server = provider_id
+            .strip_prefix("mcp:")
+            .ok_or_else(|| format!("{provider_id} is not an MCP connection"))?
+            .to_string();
         let AuthCredential::Oauth {
             endpoint: Some(endpoint),
             ..
         } = credentials
         else {
-            return None;
+            return Err(format!(
+                "the stored {provider_id} credential is not an endpoint-bound OAuth grant"
+            ));
         };
         // Only the server entry the credential was issued for may lend its secret.
         let client_secret = (self.user_servers)()
@@ -191,27 +196,24 @@ impl McpOAuth {
         let credential = credentials.clone();
         // The caller may sit on any thread (a runtime worker, a blocking pool, or no runtime at
         // all), so the refresh runs on its own short-lived thread with a private runtime.
-        let result = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("mcp-oauth-refresh".to_string())
-            .spawn(move || {
+            .spawn(move || -> Result<AuthCredential, String> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .ok()?;
-                Some(
-                    runtime
-                        .block_on(super::oauth::mcp_refresh_token(
-                            http.as_ref(),
-                            &config,
-                            &credential,
-                        ))
-                        .ok(),
-                )
+                    .map_err(|error| error.to_string())?;
+                runtime
+                    .block_on(super::oauth::mcp_refresh_token(
+                        http.as_ref(),
+                        &config,
+                        &credential,
+                    ))
+                    .map_err(|error| format!("{error:#}"))
             })
-            .ok()?
+            .map_err(|error| error.to_string())?
             .join()
-            .ok()??;
-        result
+            .map_err(|_| "the MCP token refresh thread panicked".to_string())?
     }
 }
 
@@ -228,10 +230,10 @@ impl OAuthIntegration for McpOAuth {
         provider_id: &str,
         credentials: &crate::auth::AuthStorageData,
     ) -> Result<AuthCredential, String> {
-        credentials
+        let credential = credentials
             .credential(provider_id)
-            .and_then(|credential| self.refresh_blocking(provider_id, &credential))
-            .ok_or_else(|| "the MCP token refresh failed".to_string())
+            .ok_or_else(|| "no stored credential".to_string())?;
+        self.refresh_blocking(provider_id, &credential)
     }
 }
 

@@ -290,7 +290,9 @@ impl super::SessionUi {
                         page: Some(page), ..
                     }) => view.overlay = Some(Overlay::Library(*page)),
                     _ => {
-                        self.close_panel_to_agents_view();
+                        if !self.close_panel_to_agents_view() {
+                            self.focus_activity_dock(view);
+                        }
                     }
                 }
                 self.dirty = true;

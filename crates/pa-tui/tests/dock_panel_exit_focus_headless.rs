@@ -393,6 +393,61 @@ fn goal_panel_left_returns_to_the_dock_item() {
     );
 }
 
+/// The one-run factory graph the machines tests serve (its running state
+/// lights the dock's machines item).
+fn solo_run_graph() -> Value {
+    json!({
+        "runs": [{
+            "runId": "run-1",
+            "specId": "solo-spec",
+            "state": "running",
+            "elapsedMs": 100,
+            "machine": { "states": [], "transitions": [] },
+            "nodes": [],
+            "usage": { "running": 0 },
+        }]
+    })
+}
+
+/// Enter the dock's machines page (the row after Shells), leave it, and prove the restored focus
+/// the same way: the next Enter re-opens the machines page.
+fn machines_exit_plan(exit: KeyCode) -> Vec<HeadlessStep> {
+    let page = "\u{2190}/Esc close";
+    vec![
+        wait_render("\u{2699} 1 machine"),
+        alt_a(),
+        HeadlessStep::WaitMs(150),
+        key(KeyCode::Down),
+        HeadlessStep::WaitMs(150),
+        key(KeyCode::Down),
+        HeadlessStep::WaitMs(150),
+        key(KeyCode::Down),
+        HeadlessStep::WaitMs(150),
+        key(KeyCode::Enter),
+        wait_render(page),
+        key(exit),
+        wait_gone(page),
+        key(KeyCode::Enter),
+        wait_render(page),
+    ]
+}
+
+#[test]
+fn machines_page_esc_and_left_return_to_the_dock_item() {
+    for exit in [KeyCode::Esc, KeyCode::Left] {
+        let outcome = run_plan_with(machines_exit_plan(exit), None, Some(solo_run_graph()));
+        let last = outcome.frames.last().expect("frames were captured");
+        assert!(
+            last.contains("\u{2190}/Esc close"),
+            "the reopened machines page owns the final frame after {exit:?}:\n{last}"
+        );
+        assert!(
+            !outcome.return_to_agents_view,
+            "the exit stays in the chat view"
+        );
+    }
+}
+
 /// The agents view's shells line opens the chat with the shells panel mounted; Esc hands the pane
 /// straight back to the agents view.
 #[test]
@@ -418,24 +473,13 @@ fn agents_view_shells_panel_esc_returns_to_the_agents_view() {
 /// The factory line mounts the factory page on its run list even with exactly one live run.
 #[test]
 fn agents_view_factory_panel_opens_on_the_run_list_and_returns() {
-    let graph = json!({
-        "runs": [{
-            "runId": "run-1",
-            "specId": "solo-spec",
-            "state": "running",
-            "elapsedMs": 100,
-            "machine": { "states": [], "transitions": [] },
-            "nodes": [],
-            "usage": { "running": 0 },
-        }]
-    });
     let outcome = run_plan_with(
         vec![wait_render("solo-spec"), key(KeyCode::Esc)],
         Some(SessionPanel::FactoryRuns {
             row: None,
             node: None,
         }),
-        Some(graph),
+        Some(solo_run_graph()),
     );
     assert!(
         outcome

@@ -83,6 +83,7 @@ pub(super) struct HeadlessSettle {
     pub(super) pending_inputs: usize,
     pub(super) turn_active: bool,
     pub(super) submits_in_flight: usize,
+    pub(super) command_in_flight: bool,
     pub(super) queued: usize,
     pub(super) idle_barrier: bool,
     pub(super) dirty: bool,
@@ -112,6 +113,7 @@ impl HeadlessSettle {
             pending_inputs,
             turn_active: session.run_busy(),
             submits_in_flight: session.prompt_submits_in_flight(),
+            command_in_flight: session.command_in_flight(),
             queued: view.queued.steering.len() + view.queued.follow_ups.len(),
             idle_barrier,
             dirty: session.dirty,
@@ -147,6 +149,9 @@ impl HeadlessSettle {
                 "{} prompt submit(s) without an ack",
                 self.submits_in_flight
             ));
+        }
+        if self.command_in_flight {
+            blockers.push("a slash command's daemon work in flight".to_string());
         }
         if self.queued > 0 {
             blockers.push(format!("{} queued message(s) undelivered", self.queued));

@@ -1,1 +1,0 @@
-- Forwarded `base.service_tier` through both `openai-responses` and `openai-codex-responses` `stream_simple` and `from_base` paths into outgoing request payloads and stream pricing hooks while omitting `service_tier` on `github-copilot` and dropping `flex` on the ChatGPT Codex backend.

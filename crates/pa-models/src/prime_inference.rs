@@ -157,6 +157,7 @@ pub struct PrimeInferenceCredentials {
     pub team_id: Option<String>,
 }
 
+/// Private ids: `internal/*`, `dev/*`, or any id containing `:`.
 #[must_use]
 pub fn is_private_prime_inference_model_id(model_id: &str) -> bool {
     let normalized = model_id.to_ascii_lowercase();
@@ -1861,8 +1862,12 @@ mod tests {
         let compiled = transports::compiled_models();
         let mut live = transports::prime_inference_offline_entries();
         live.truncate(3);
+        let prime_count = compiled
+            .iter()
+            .filter(|model| model.provider == "prime-inference")
+            .count();
         let merged = merge_prime_inference_models(compiled, Some(&live));
-        assert_eq!(merged.len(), compiled.len() - 110 + 3);
+        assert_eq!(merged.len(), compiled.len() - prime_count + 3);
         let kept = merge_prime_inference_models(compiled, None);
         assert_eq!(kept.len(), compiled.len());
     }

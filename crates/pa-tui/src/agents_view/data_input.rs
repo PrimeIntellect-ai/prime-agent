@@ -4,10 +4,10 @@
 use super::{
     build_rows, compute_rollups, filter_by_session_ids, filter_empty_sessions,
     filter_unified_sessions, parse_search_query, reconcile_unified_sessions, resolve_selection,
-    scope_ancestors, scope_root, scope_to_subtree, subtree_contains, AgentsViewMode, AgentsViewRow,
-    AgentsViewScope, Composer, OpenedRow, PathBuf, PressedMouseClick, RowKind, SavedMore,
-    ScopeRoot, SelectionEdge, SelectionKey, SessionSelection, Value, ANCHOR_LOADING_HINT,
-    SAVED_CATALOG_PAGE_FILES,
+    scope_ancestors, scope_root, scope_to_subtree, subtree_contains, AgentsDetailMode,
+    AgentsViewMode, AgentsViewRow, AgentsViewScope, Composer, OpenedRow, PathBuf,
+    PressedMouseClick, RowKind, SavedMore, ScopeRoot, SelectionEdge, SelectionKey,
+    SessionSelection, Value, ANCHOR_LOADING_HINT, SAVED_CATALOG_PAGE_FILES,
 };
 
 impl AgentsViewMode {
@@ -78,7 +78,7 @@ impl AgentsViewMode {
             &filtered,
             self.options.scope.as_ref(),
             &self.expanded_parents,
-            &self.program_shown_parents,
+            self.detail_mode == AgentsDetailMode::All,
             &rollups,
             &self.session_activity,
             self.options.anchor_session_id.as_deref(),
@@ -134,7 +134,7 @@ impl AgentsViewMode {
                         &filtered,
                         self.options.scope.as_ref(),
                         &self.expanded_parents,
-                        &self.program_shown_parents,
+                        self.detail_mode == AgentsDetailMode::All,
                         &rollups,
                         &self.session_activity,
                         self.options.anchor_session_id.as_deref(),
@@ -489,6 +489,18 @@ impl AgentsViewMode {
         self.last_height.saturating_sub(9).max(4).max(1)
     }
 
+    /// Step the row mode and save it as the global `agentsViewDetail` setting, so the next view
+    /// opens in it. A failed save lands only in the settings store's diagnostics. The rebuild
+    /// adds or drops the spawn-program rows the `all` mode shows in open lists.
+    pub(super) fn cycle_detail_mode(&mut self) {
+        self.detail_mode = self.detail_mode.next();
+        self.actions.push("detail_cycled");
+        if let Some(settings) = &self.options.client_settings {
+            let _ = settings.set_agents_view_detail(self.detail_mode.wire_name());
+        }
+        self.rebuild_rows();
+    }
+
     /// Handle one key id. Every action dispatches through the effective keybindings in TS
     /// dispatch order, so a user override moves both the handler and the hint — the same contract
     /// as the session view (#184).
@@ -556,6 +568,12 @@ impl AgentsViewMode {
             self.toggle_content_search();
             return;
         }
+        // `app.agents.detail` (default ctrl+o): cycle the row mode (concise, details, all) and
+        // save it; the query and the selection stay.
+        if self.keybindings.matches(key, "app.agents.detail") {
+            self.cycle_detail_mode();
+            return;
+        }
         // `app.agents.rename` (default ctrl+r, empty editor only, before the delete arm):
         // enter the rename composer.
         if !has_query && self.keybindings.matches(key, "app.agents.rename") {
@@ -615,12 +633,6 @@ impl AgentsViewMode {
                 panel: None,
             });
             self.running = false;
-            return;
-        }
-        // `app.agents.program` (default ctrl+o, empty editor only): show or hide the selected
-        // row's target spawn program.
-        if !has_query && self.keybindings.matches(key, "app.agents.program") {
-            self.cycle_program_for_selected();
             return;
         }
         // `app.agents.factory` (default ctrl+f, empty editor only): open the factory page through

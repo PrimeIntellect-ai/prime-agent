@@ -11,33 +11,40 @@ use pa_types::daemon::DaemonSessionLifecycle;
 impl SessionUi {
     // Session-tree navigation (/tree, /fork, /clone)
 
-    /// Open the `/tree` selector over the session tree; `initial_selected`
+    /// Open the `/tree` selector over the session tree off the UI loop; `initial_selected`
     /// re-opens with the previous selection after a cancelled branch summary.
-    pub(super) async fn open_tree_selector(
+    pub(super) fn open_tree_selector(&mut self, initial_selected: Option<String>) {
+        let client = self.client.clone();
+        let request = DaemonCommand::GetSessionTree {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        };
+        self.run_off_loop("Loading the session tree…", async move {
+            let tree = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match tree {
+                Ok(data) => ui.mount_tree_selector(&data, initial_selected.as_deref(), view),
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
+    }
+
+    fn mount_tree_selector(
         &mut self,
-        view: &mut AgentView,
+        data: &Value,
         initial_selected: Option<&str>,
-    ) -> Result<()> {
-        let data = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetSessionTree {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
-            )
-            .await?;
+        view: &mut AgentView,
+    ) {
         if data
             .get("flatNodes")
             .and_then(Value::as_array)
             .is_none_or(Vec::is_empty)
         {
             self.note("No entries in session", view);
-            return Ok(());
+            return;
         }
         match TreeSelector::new(
-            &data,
+            data,
             view.terminal_rows(),
             self.branch_summary_skip_prompt,
             self.tree_filter_mode,
@@ -49,21 +56,16 @@ impl SessionUi {
             None => self.note("No entries in session", view),
         }
         self.dirty = true;
-        Ok(())
     }
 
     /// One key press while the tree selector is open.
-    pub(super) async fn handle_tree_selector_key(
-        &mut self,
-        key: KeyEvent,
-        view: &mut AgentView,
-    ) -> Result<()> {
+    pub(super) fn handle_tree_selector_key(&mut self, key: KeyEvent, view: &mut AgentView) {
         let Some(id) = key_event_to_id(&key) else {
-            return Ok(());
+            return;
         };
         let action = {
             let Some(Overlay::Tree(selector)) = view.overlay.as_mut() else {
-                return Ok(());
+                return;
             };
             let kb = view.editor.keybindings();
             selector.handle_key(kb, &id)
@@ -74,6 +76,7 @@ impl SessionUi {
                 view.overlay = None;
             }
             TreeSelectorAction::LabelChange { entry_id, label } => {
+                let client = self.client.clone();
                 let request = DaemonCommand::SetSessionEntryLabel {
                     id: None,
                     active_session_id: self.active_session_id.clone(),
@@ -81,17 +84,17 @@ impl SessionUi {
                     label: label.clone(),
                     rest: Map::default(),
                 };
-                match self
-                    .bounded_request(Duration::from_millis(UI_REQUEST_TIMEOUT_MS), request)
-                    .await
-                {
-                    Ok(_) => {
-                        if let Some(Overlay::Tree(selector)) = view.overlay.as_mut() {
-                            selector.update_label(&entry_id, label.as_deref());
+                self.run_off_loop("Saving the label…", async move {
+                    let saved = super::ui_request(&client, request).await;
+                    move |ui: &mut SessionUi, view: &mut AgentView| match saved {
+                        Ok(_) => {
+                            if let Some(Overlay::Tree(selector)) = view.overlay.as_mut() {
+                                selector.update_label(&entry_id, label.as_deref());
+                            }
                         }
+                        Err(error) => ui.note(&format!("{error:#}"), view),
                     }
-                    Err(error) => self.note(&format!("{error:#}"), view),
-                }
+                });
             }
             TreeSelectorAction::Navigate {
                 target_id,
@@ -106,78 +109,102 @@ impl SessionUi {
                 if leaf.as_deref() == Some(target_id.as_str()) {
                     self.note("Already at this point", view);
                     self.dirty = true;
-                    return Ok(());
+                    return;
                 }
-                self.navigate_tree(&target_id, summarize, custom_instructions, view)
-                    .await?;
+                self.navigate_tree(target_id, summarize, custom_instructions);
             }
         }
         self.dirty = true;
-        Ok(())
     }
 
-    async fn navigate_tree(
+    /// Move the branch off the UI loop. With `summarize` the daemon runs an LLM branch summary
+    /// first: the cancel keys abort it, and the aborted reply re-opens the selector.
+    fn navigate_tree(
         &mut self,
-        target_id: &str,
+        target_id: String,
         summarize: bool,
         custom_instructions: Option<String>,
-        view: &mut AgentView,
-    ) -> Result<()> {
-        let result = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS * 3),
-                DaemonCommand::NavigateTree {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    target_id: target_id.to_string(),
-                    summarize: Some(summarize),
-                    custom_instructions,
-                    replace_instructions: None,
-                    label: None,
-                    rest: Map::default(),
-                },
-            )
-            .await;
+    ) {
+        let client = self.client.clone();
+        let request = DaemonCommand::NavigateTree {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            target_id: target_id.clone(),
+            summarize: Some(summarize),
+            custom_instructions,
+            replace_instructions: None,
+            label: None,
+            rest: Map::default(),
+        };
+        let work = async move {
+            let result = client.request_ok(request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                ui.fold_navigation(result, target_id, view);
+            }
+        };
+        if summarize {
+            let abort = DaemonCommand::AbortBranchSummary {
+                id: None,
+                active_session_id: self.active_session_id.clone(),
+                rest: Map::default(),
+            };
+            self.run_off_loop_abortable("Summarizing the branch… (Esc to cancel)", abort, work);
+        } else {
+            self.run_off_loop("Navigating…", work);
+        }
+    }
+
+    fn fold_navigation(&mut self, result: Result<Value>, target_id: String, view: &mut AgentView) {
         let data = match result {
             Ok(data) => data,
             Err(error) => {
                 self.note(&format!("{error:#}"), view);
-                return Ok(());
+                return;
             }
         };
         if data.get("aborted").and_then(Value::as_bool) == Some(true) {
             // The branch summary was cancelled: re-open with the same selection.
             self.note("Branch summarization cancelled", view);
-            return self.open_tree_selector(view, Some(target_id)).await;
+            self.open_tree_selector(Some(target_id));
+            return;
         }
         if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
             self.note("Navigation cancelled", view);
-            return Ok(());
+            return;
         }
-        self.rebuild_transcript(view).await;
-        // A user-message target re-enters its text in the editor when it is empty.
-        if let Some(editor_text) = data.get("editorText").and_then(Value::as_str) {
-            if view.editor.get_text().trim().is_empty() {
-                view.editor.set_text(editor_text);
+        let editor_text = data
+            .get("editorText")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.spawn_transcript_rebuild(view, move |ui, view| {
+            // A user-message target re-enters its text in the editor when it is empty.
+            if let Some(editor_text) = editor_text {
+                if view.editor.get_text().trim().is_empty() {
+                    view.editor.set_text(&editor_text);
+                }
             }
-        }
-        self.note("Navigated to selected point", view);
-        self.dirty = true;
-        Ok(())
+            ui.note("Navigated to selected point", view);
+        });
     }
 
-    /// Open the `/fork` selector over the session's user messages.
-    pub(super) async fn open_fork_selector(&mut self, view: &mut AgentView) -> Result<()> {
-        let data = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetUserMessagesForForking {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
-            )
-            .await?;
+    /// Open the `/fork` selector over the session's user messages, off the UI loop.
+    pub(super) fn open_fork_selector(&mut self) {
+        let client = self.client.clone();
+        let request = DaemonCommand::GetUserMessagesForForking {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            rest: Map::default(),
+        };
+        self.run_off_loop("Loading messages…", async move {
+            let messages = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match messages {
+                Ok(data) => ui.mount_fork_selector(&data, view),
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
+    }
+
+    fn mount_fork_selector(&mut self, data: &Value, view: &mut AgentView) {
         let messages: Vec<crate::user_message_selector::UserMessageItem> = data
             .get("messages")
             .and_then(Value::as_array)
@@ -195,25 +222,20 @@ impl SessionUi {
             .unwrap_or_default();
         if messages.is_empty() {
             self.note("No messages to fork from", view);
-            return Ok(());
+            return;
         }
         view.overlay = Some(Overlay::Fork(UserMessageSelector::new(messages)));
         self.dirty = true;
-        Ok(())
     }
 
     /// One key press while the fork selector is open.
-    pub(super) async fn handle_fork_selector_key(
-        &mut self,
-        key: KeyEvent,
-        view: &mut AgentView,
-    ) -> Result<()> {
+    pub(super) fn handle_fork_selector_key(&mut self, key: KeyEvent, view: &mut AgentView) {
         let Some(id) = key_event_to_id(&key) else {
-            return Ok(());
+            return;
         };
         let action = {
             let Some(Overlay::Fork(selector)) = view.overlay.as_mut() else {
-                return Ok(());
+                return;
             };
             let kb = view.editor.keybindings();
             selector.handle_key(kb, &id)
@@ -221,7 +243,15 @@ impl SessionUi {
         match action {
             UserMessageSelectorAction::Select(entry_id) => {
                 view.overlay = None;
-                self.fork(&entry_id, None, view).await?;
+                let client = self.client.clone();
+                let active_session_id = self.active_session_id.clone();
+                let replaced_file = self.session_file.clone();
+                self.run_off_loop("Forking…", async move {
+                    let forked = fork_request(&client, active_session_id, entry_id, None).await;
+                    move |ui: &mut SessionUi, view: &mut AgentView| {
+                        ui.fold_fork(forked, replaced_file.as_deref(), view, |_, _| {});
+                    }
+                });
             }
             UserMessageSelectorAction::Cancel => {
                 view.overlay = None;
@@ -229,77 +259,100 @@ impl SessionUi {
             UserMessageSelectorAction::None => {}
         }
         self.dirty = true;
-        Ok(())
     }
 
-    /// The worker copies the path into a new session and switches to it.
-    async fn fork(
+    /// Fold a fork reply: the worker copied the path into a new session and switched to it, so
+    /// the transcript rebuilds; `then` runs after the fork's own note. `replaced_file` is the
+    /// saved file the fork started from.
+    fn fold_fork<F>(
         &mut self,
-        entry_id: &str,
-        position: Option<pa_types::daemon::ForkPosition>,
+        forked: Result<Value>,
+        replaced_file: Option<&str>,
         view: &mut AgentView,
-    ) -> Result<()> {
-        let data = match self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS * 3),
-                DaemonCommand::Fork {
+        then: F,
+    ) where
+        F: FnOnce(&mut SessionUi, &mut AgentView) + Send + 'static,
+    {
+        let data = match forked {
+            Ok(data) => data,
+            Err(error) => {
+                self.note(&format!("fork failed: {error:#}"), view);
+                return;
+            }
+        };
+        if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        self.forget_replaced_session_file(replaced_file);
+        let selected_text = data
+            .get("selectedText")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.spawn_transcript_rebuild(view, move |ui, view| {
+            view.editor
+                .set_text(selected_text.as_deref().unwrap_or_default());
+            ui.note("Forked to new session", view);
+            then(ui, view);
+        });
+    }
+
+    /// A whole-session replacement (fork, import) landed: the replacement's roster delta supplies
+    /// its new saved file. The delta can fold while the request is in flight, so only a target
+    /// still naming the replaced file clears.
+    pub(super) fn forget_replaced_session_file(&mut self, replaced_file: Option<&str>) {
+        if self.session_file.as_deref() == replaced_file {
+            self.session_file = None;
+            self.resume_changed = true;
+        }
+    }
+
+    /// `/clone`: fork at the current leaf, off the UI loop. The client tracks no live leaf (its
+    /// transcript window keeps the attach-time one), so the connection state's `leafId` names it —
+    /// one state read instead of the whole session tree.
+    pub(super) fn handle_clone_command(&mut self) {
+        let client = self.client.clone();
+        let active_session_id = self.active_session_id.clone();
+        let replaced_file = self.session_file.clone();
+        self.run_off_loop("Cloning…", async move {
+            let leaf = super::ui_request(
+                &client,
+                DaemonCommand::GetConnectionState {
                     id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    entry_id: entry_id.to_string(),
-                    position,
+                    active_session_id: active_session_id.clone(),
                     rest: Map::default(),
                 },
             )
             .await
-        {
-            Ok(data) => data,
-            Err(error) => {
-                self.note(&format!("fork failed: {error:#}"), view);
-                return Ok(());
+            .map(|state| {
+                state
+                    .get("leafId")
+                    .and_then(Value::as_str)
+                    .filter(|leaf| !leaf.is_empty())
+                    .map(str::to_string)
+            });
+            let forked = match leaf {
+                Ok(Some(leaf_id)) => Ok(Some(
+                    fork_request(
+                        &client,
+                        active_session_id,
+                        leaf_id,
+                        Some(pa_types::daemon::ForkPosition::At),
+                    )
+                    .await,
+                )),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            move |ui: &mut SessionUi, view: &mut AgentView| match forked {
+                Ok(Some(forked)) => {
+                    ui.fold_fork(forked, replaced_file.as_deref(), view, |ui, view| {
+                        ui.note("Cloned to new session", view);
+                    });
+                }
+                Ok(None) => ui.note("Nothing to clone yet", view),
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
             }
-        };
-        if data.get("cancelled").and_then(Value::as_bool) == Some(true) {
-            return Ok(());
-        }
-        // The replacement's roster delta supplies its new saved file.
-        self.session_file = None;
-        self.resume_changed = true;
-        self.rebuild_transcript(view).await;
-        let selected_text = data.get("selectedText").and_then(Value::as_str);
-        match selected_text {
-            Some(text) => view.editor.set_text(text),
-            None => view.editor.set_text(""),
-        }
-        self.note("Forked to new session", view);
-        self.dirty = true;
-        Ok(())
-    }
-
-    /// Fork at the current leaf.
-    pub(super) async fn handle_clone_command(&mut self, view: &mut AgentView) -> Result<()> {
-        let data = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetSessionTree {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    rest: Map::default(),
-                },
-            )
-            .await?;
-        let Some(leaf_id) = data.get("leafId").and_then(Value::as_str) else {
-            self.note("Nothing to clone yet", view);
-            return Ok(());
-        };
-        if leaf_id.is_empty() {
-            self.note("Nothing to clone yet", view);
-            return Ok(());
-        }
-        self.fork(leaf_id, Some(pa_types::daemon::ForkPosition::At), view)
-            .await?;
-        self.note("Cloned to new session", view);
-        self.dirty = true;
-        Ok(())
+        });
     }
 
     /// `/resume <selector>`: a session file path, an `<id>.jsonl` under the
@@ -364,10 +417,12 @@ impl SessionUi {
         }
     }
 
-    pub(super) async fn refresh_list(&mut self, view: &mut AgentView) -> Result<()> {
-        let data = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+    /// `/list`: the live sessions off the UI loop, rendered into the info panel on the loop.
+    pub(super) fn refresh_list(&mut self) {
+        let client = self.client.clone();
+        self.run_off_loop("Listing sessions…", async move {
+            let listed = super::ui_request(
+                &client,
                 DaemonCommand::List {
                     id: None,
                     all: None,
@@ -377,7 +432,15 @@ impl SessionUi {
                     rest: Map::default(),
                 },
             )
-            .await?;
+            .await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match listed {
+                Ok(data) => ui.show_list(&data, view),
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
+    }
+
+    fn show_list(&mut self, data: &Value, view: &mut AgentView) {
         let sessions = data
             .get("sessions")
             .and_then(Value::as_array)
@@ -417,12 +480,11 @@ impl SessionUi {
         rows.push(raw("switch with /switch <n|id>".to_string()));
         self.open_info_panel(view, Some("Sessions".to_string()), InfoContent::Rows(rows));
         self.track_menu_opened("list", "command");
-        Ok(())
     }
 
     /// `/switch`: resolve the argument against the cached `/list` rows (1-based
     /// index or session id), then reattach.
-    pub(super) async fn switch_to(&mut self, target: &str, view: &mut AgentView) -> Result<()> {
+    pub(super) fn switch_to(&mut self, target: &str, view: &mut AgentView) {
         let id = match target.parse::<usize>() {
             Ok(index) => self
                 .list_rows
@@ -433,28 +495,54 @@ impl SessionUi {
         };
         if id == self.active_session_id {
             self.note("already attached to that session", view);
-            return Ok(());
+            return;
         }
         // The draft in the editor belongs to the session being left: stash it as that session's
         // restore-on-reopen head so the switch lands on an empty prompt.
         self.stash_draft_for_switch(view);
-        match self.attach_session(&id, DockFold::FirstFrame).await {
-            Ok(()) => {
-                // The switched-to session's context usage rode the
-                // attach snapshot.
-                self.rebuild_view(view, &RebuildKind::Rebind);
-                self.note(&format!("switched to session {id}"), view);
-                // The switched-to session's own restore head lands after the switch note, so the
-                // restore status is the row the back-to-back rewrite keeps. Only an auto
-                // restore-on-open head lands here — a manually stashed draft waits for its own key.
-                self.restore_prompt_stash_if_editor_empty(view, true);
+        let attach = self.attach_request(DockFold::FirstFrame);
+        self.run_off_loop(format!("Switching to session {id}…"), async move {
+            let fetched = attach.fetch(&id).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match fetched {
+                Ok(fetched) => {
+                    ui.fold_attach(fetched, DockFold::FirstFrame);
+                    // The switched-to session's context usage rode the
+                    // attach snapshot.
+                    ui.rebuild_view(view, &RebuildKind::Rebind);
+                    ui.note(&format!("switched to session {id}"), view);
+                    // The switched-to session's own restore head lands after the switch note, so
+                    // the restore status is the row the back-to-back rewrite keeps. Only an auto
+                    // restore-on-open head lands here — a manually stashed draft waits for its own
+                    // key.
+                    ui.restore_prompt_stash_if_editor_empty(view, true);
+                }
+                Err(error) => {
+                    ui.note(&format!("switch to {id} failed: {error:#}"), view);
+                }
             }
-            Err(error) => {
-                self.note(&format!("switch to {id} failed: {error:#}"), view);
-            }
-        }
-        Ok(())
+        });
     }
+}
+
+/// The worker copies the path from `entry_id` into a new session and switches to it.
+async fn fork_request(
+    client: &DaemonClient,
+    active_session_id: String,
+    entry_id: String,
+    position: Option<pa_types::daemon::ForkPosition>,
+) -> Result<Value> {
+    super::request_within(
+        client,
+        Duration::from_millis(UI_REQUEST_TIMEOUT_MS * 3),
+        DaemonCommand::Fork {
+            id: None,
+            active_session_id,
+            entry_id,
+            position,
+            rest: Map::default(),
+        },
+    )
+    .await
 }
 
 /// The terminal's current column count; 80 when the size is unavailable.
@@ -614,4 +702,121 @@ async fn describe_session_open_failure(
         // never reaches this decorator: `owner_from_refusal` passes it through).
         error_info,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    fn view() -> AgentView {
+        AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ))
+    }
+
+    /// A summarizing navigation runs off the UI loop: while it is in flight Esc sends
+    /// `abort_branch_summary` (other keys stay queued), and the aborted reply re-opens the tree.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn esc_aborts_a_summarizing_navigation_and_reopens_the_tree() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("tree.sock");
+            let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+            let recorded = sent.clone();
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &[],
+                move |kind, _| {
+                    recorded.lock().unwrap().push(kind.to_string());
+                    match kind {
+                        "navigate_tree" => Some(json!({"aborted": true})),
+                        "get_session_tree" => Some(json!({
+                            "flatNodes": [{"entry": {
+                                "type": "message", "id": "r", "parentId": null,
+                                "timestamp": "2024-01-01T00:00:00.000Z",
+                                "message": {"role": "user", "content": "r", "timestamp": 0},
+                            }}],
+                            "leafId": "r",
+                        })),
+                        _ => None,
+                    }
+                },
+            )
+            .await;
+            let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
+            session.command_outcomes = outcomes_tx;
+            let mut view = view();
+
+            session.navigate_tree("r".to_string(), true, None);
+            assert!(session.command_in_flight());
+            let typed = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+            assert!(
+                !session.cancels_command(&typed, &view),
+                "a typed key stays queued behind the command"
+            );
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+            assert!(session.cancels_command(&esc, &view));
+            session.cancel_command();
+
+            let outcome = outcomes.recv().await.unwrap();
+            session.apply_command_outcome(outcome, &mut view);
+            assert!(view.chat.iter().any(|entry| matches!(
+                entry,
+                crate::chat::ChatEntry::Status { text, .. } if text.contains("Branch summarization cancelled")
+            )));
+            assert!(session.command_in_flight(), "the tree re-opens off the loop");
+            let outcome = outcomes.recv().await.unwrap();
+            session.apply_command_outcome(outcome, &mut view);
+            assert!(!session.command_in_flight());
+            assert!(matches!(view.overlay, Some(Overlay::Tree(_))));
+
+            // The abort is fire-and-forget: wait for the server to record it.
+            while !sent.lock().unwrap().iter().any(|kind| kind == "abort_branch_summary") {
+                tokio::task::yield_now().await;
+            }
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the navigation, abort, and re-open complete within ten seconds");
+    }
+
+    /// A command without an abort ignores the cancel keys: they replay after it folds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_command_keeps_the_cancel_keys_queued() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("fork.sock");
+            let (mut session, server) = super::super::lifecycle::mock_session_with_handler(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &[],
+                |_, _| None,
+            )
+            .await;
+            let (outcomes_tx, mut outcomes) = mpsc::unbounded_channel();
+            session.command_outcomes = outcomes_tx;
+            let mut view = view();
+            session.open_fork_selector();
+            let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+            assert!(!session.cancels_command(&esc, &view));
+            let outcome = outcomes.recv().await.unwrap();
+            session.apply_command_outcome(outcome, &mut view);
+            assert!(!session.command_in_flight());
+            assert!(view.chat.iter().any(|entry| matches!(
+                entry,
+                crate::chat::ChatEntry::Status { text, .. } if text.contains("No messages to fork from")
+            )));
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("the fork selector open completes within ten seconds");
+    }
 }

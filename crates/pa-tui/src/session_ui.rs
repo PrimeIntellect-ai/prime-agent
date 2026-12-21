@@ -14,6 +14,7 @@ mod library;
 mod lifecycle;
 mod model_picker;
 mod notes;
+mod off_loop;
 mod panels;
 mod prompt;
 mod queue;
@@ -29,6 +30,7 @@ pub(crate) use apply::CompactionAbortNote;
 use auth::{McpAuthIntent, PendingModelSignIn, SetModelOutcome};
 pub(crate) use bash::BashActivityUpdate;
 use bash::{ResyncBash, SideBashRun};
+pub(crate) use commands::SessionNameNote;
 pub(crate) use factory::FactoryUpdate;
 use heartbeats::paused_heartbeat_count;
 pub(crate) use heartbeats::HeartbeatsUpdate;
@@ -40,6 +42,7 @@ use keys::SelectionAutoScroll;
 pub(crate) use library::LibraryUpdate;
 pub(crate) use model_picker::picker_viewport_rows;
 pub(crate) use model_picker::ModelCatalogUpdate;
+pub(crate) use off_loop::CommandOutcome;
 use panels::pop_superseded_attempt_row;
 pub(crate) use panels::ActivityUpdates;
 use prompt::PromptOrder;
@@ -106,8 +109,8 @@ use crossterm::event::KeyEvent;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Cap on any daemon request awaited on the key-handling path: the UI
-/// loop must stay responsive to Ctrl+C while a submission travels.
+/// Cap on a UI-issued daemon request: an off-loop command holds the input queue until it
+/// lands, and the few requests still awaited on the key path hold the whole loop.
 const UI_REQUEST_TIMEOUT_MS: u64 = 10_000;
 
 /// Cap on the detach request during the exit path: the client must exit
@@ -309,6 +312,9 @@ pub(crate) struct SessionUi {
     heartbeat_refresh_epoch: u64,
     command_updates: mpsc::UnboundedSender<CommandCatalogUpdate>,
     command_refresh_epoch: u64,
+    /// The off-loop slash command in flight (see [`off_loop`]).
+    command_run: Option<off_loop::CommandRun>,
+    command_outcomes: mpsc::UnboundedSender<CommandOutcome>,
     skill_commands_cache: Vec<crate::autocomplete::SlashCommandEntry>,
     bash_activities: Value,
     /// Monotonic id of the latest issued kernel-bash list request; a late response from an older
@@ -400,6 +406,9 @@ pub(crate) struct SessionUi {
     pub(crate) goal_view: GoalView,
     notes: mpsc::UnboundedSender<String>,
     compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
+    session_name_notes: mpsc::UnboundedSender<SessionNameNote>,
+    /// The latest `/name` submission: an older reply never applies.
+    session_name_epoch: u64,
     /// The ordered inbox the single submit worker drains: one in-flight request at a time keeps the
     /// wire in submit order while the key path stays free of the round trip; the worker owns its
     /// outcome sender.
@@ -617,14 +626,7 @@ impl SessionUi {
     }
 
     async fn bounded_request(&self, timeout: Duration, command: DaemonCommand) -> Result<Value> {
-        tokio::time::timeout(timeout, self.client.request_ok(command))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "timed out after {}ms waiting for the Prime Agent daemon response",
-                    timeout.as_millis()
-                )
-            })?
+        request_within(&self.client, timeout, command).await
     }
 
     /// Recompute the model-eligibility autocomplete state (`/fast` hidden when the model is not
@@ -693,7 +695,7 @@ impl SessionUi {
     /// `/tier [tier]`: without an argument report the current tier and the available ones; an
     /// unsupported tier errors with the available list; a supported one applies through the same
     /// daemon switch as `/fast`.
-    async fn handle_tier_command(&mut self, view: &mut AgentView, args: &str) {
+    fn handle_tier_command(&mut self, view: &mut AgentView, args: &str) {
         let tiers = self.available_service_tiers(view);
         let requested = args.trim().to_lowercase();
         if requested.is_empty() {
@@ -720,38 +722,23 @@ impl SessionUi {
             self.error_row(&format!("Unknown service tier: {requested}"), view);
             return;
         };
-        let switched = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetServiceTier {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    service_tier: Some(tier),
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        if let Err(error) = switched {
-            self.error_row(&format!("{error:#}"), view);
-            return;
-        }
         // The status row reports what the session actually applied; a state read that fails or
         // omits the tier shows no success row — the stale local tier must not report an apply that
         // did not confirm.
-        let Some(state) = self.connection_state(view).await else {
-            return;
-        };
-        let Some(applied) = state
-            .get("serviceTier")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            return;
-        };
-        self.service_tier = Some(applied.clone());
-        view.chrome.service_tier = Some(applied.clone());
-        self.update_model_eligibility_filters(view);
-        self.note(&format!("Service tier: {applied}"), view);
+        self.switch_service_tier(tier, |ui: &mut SessionUi, state, view: &mut AgentView| {
+            let Some(applied) = state
+                .as_ref()
+                .and_then(|state| state.get("serviceTier"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                return;
+            };
+            ui.service_tier = Some(applied.clone());
+            view.chrome.service_tier = Some(applied.clone());
+            ui.update_model_eligibility_filters(view);
+            ui.note(&format!("Service tier: {applied}"), view);
+        });
     }
 
     /// The images whose markers are present in `text`, or `None` when there are none: attachments
@@ -828,6 +815,33 @@ impl SessionUi {
     pub(crate) fn exit_reason(&self) -> &'static str {
         self.exit_reason
     }
+}
+
+/// One daemon request bounded by `timeout`: the off-loop commands' form of
+/// [`SessionUi::bounded_request`] over a client clone.
+async fn request_within(
+    client: &DaemonClient,
+    timeout: Duration,
+    command: DaemonCommand,
+) -> Result<Value> {
+    tokio::time::timeout(timeout, client.request_ok(command))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "timed out after {}ms waiting for the Prime Agent daemon response",
+                timeout.as_millis()
+            )
+        })?
+}
+
+/// [`request_within`] at the UI's standard bound.
+async fn ui_request(client: &DaemonClient, command: DaemonCommand) -> Result<Value> {
+    request_within(
+        client,
+        Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+        command,
+    )
+    .await
 }
 
 pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_status::Status> {

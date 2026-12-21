@@ -372,7 +372,11 @@ fn branch_model(branch: &[&crate::session_store::SessionEntry]) -> Option<(Strin
 
 /// The registry's context window for one model (the TS
 /// `ContextWindowResolver`).
-fn context_window_of(registry: &ModelRegistry, provider: &str, model_id: &str) -> Option<u64> {
+pub(crate) fn context_window_of(
+    registry: &ModelRegistry,
+    provider: &str,
+    model_id: &str,
+) -> Option<u64> {
     registry
         .get_all()
         .iter()

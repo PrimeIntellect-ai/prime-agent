@@ -5,9 +5,10 @@
 //! the scan state is this crate's type, and it certifies differently from
 //! pa-core's window snapshot (an exact generation there, a grown-file
 //! resume with a prefix check here). Two writers: the lease holder at
-//! release, and the catalog scan for a file it had to fold. Both persist
-//! only certified states and every load re-validates the generation or
-//! prefix, so a lost race leaves an older valid prefix, never a wrong row.
+//! release, and the supervisor's catalog-side reads (the roster scan, the
+//! passive RLM walk, the usage reconcile) for a file they had to fold. Both
+//! persist only certified states and every load re-validates the generation
+//! or prefix, so a lost race leaves an older valid prefix, never a wrong row.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use super::info::{session_info_cache, SessionScanState};
 /// no bump: the plain `Deserialize` (no `deny_unknown_fields`) ignores the
 /// stale key, and the remaining state is exactly what this build's fold
 /// would have written, so the store stays warm.
-const INFO_SIDECAR_VERSION: u32 = 4;
+const INFO_SIDECAR_VERSION: u32 = 5;
 
 /// The on-disk envelope: the version gate plus the scan state.
 #[derive(Serialize, Deserialize)]
@@ -58,12 +59,11 @@ pub(super) fn load(path: &Path) -> Option<SessionScanState> {
 /// write costs the next open its warm resume, nothing more - the same
 /// error policy as the window sidecar's flush.
 pub(crate) fn persist_info_sidecar(path: &Path) {
-    let Some(state) = session_info_cache().lock().ok().and_then(|cache| {
-        cache
-            .states
-            .get(path)
-            .map(SessionScanState::clone_for_resume)
-    }) else {
+    let Some(state) = session_info_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.resumable_state(path))
+    else {
         return;
     };
     let temp = path.with_extension(format!("info-cache-{}.tmp", uuid::Uuid::new_v4()));

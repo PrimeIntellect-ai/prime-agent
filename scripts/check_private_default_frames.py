@@ -29,7 +29,7 @@ from lifecycle_lib import Screen, digest, stop
 from lifecycle_lib import OwnedProcesses, TAG, finish
 from check_kernel_env import KernelClient
 
-PUBLIC = 'z-ai/glm-5.3'
+PUBLIC = 'PrimeIntellect/INTELLECT-4'
 PRIVATE = 'internal/glm-5.3-fast'
 KEY = 'startup-fixture-key-not-a-real-credential'
 TEAM = 'startup-fixture-team'

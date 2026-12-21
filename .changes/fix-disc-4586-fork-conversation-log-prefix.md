@@ -1,1 +1,0 @@
-- Keep the `Conversation log:` line in the system prompt anchored to the root ancestor across `--fork` and chained forks, and surface the active forked log path in a post-fork notice outside the cached prefix.

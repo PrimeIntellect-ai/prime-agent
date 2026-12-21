@@ -165,8 +165,11 @@ fn npm_install_list_remove_flow() {
         .expect("shim installs into its global root");
     assert!(installed.join("package.json").exists());
 
-    assert!(!manager.add_source_to_settings("npm:fake-pkg@2.0.0", UserOrProject::User));
-    assert_eq!(manager.list_configured_packages().len(), 1);
+    // A new pin replaces the configured entry instead of being dropped.
+    assert!(manager.add_source_to_settings("npm:fake-pkg@2.0.0", UserOrProject::User));
+    let configured = manager.list_configured_packages();
+    assert_eq!(configured.len(), 1);
+    assert_eq!(configured[0].source, "npm:fake-pkg@2.0.0");
 
     assert!(manager
         .remove_and_persist("npm:fake-pkg", UserOrProject::User)
@@ -175,6 +178,33 @@ fn npm_install_list_remove_flow() {
     let log = sandbox.log();
     assert!(log.contains("npm install -g fake-pkg\n"), "{log}");
     assert!(log.contains("npm uninstall -g fake-pkg\n"), "{log}");
+    assert_eq!(
+        log.matches("npm root -g\n").count(),
+        1,
+        "cached root: {log}"
+    );
+}
+
+#[test]
+fn resolve_reinstalls_only_an_unsatisfied_exact_pin() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("npm-resolve-pins");
+    let mut manager = sandbox.manager();
+    let installs = |sandbox: &Sandbox| sandbox.log().matches("npm install").count();
+    for (spec, reinstalls) in [
+        ("npm:fake-pkg@^1.0.0", false),
+        ("npm:fake-pkg@next", false),
+        ("npm:fake-pkg@1.0.0", false),
+        ("npm:fake-pkg@2.0.0", true),
+        ("npm:fake-pkg@=2.0.0", true),
+    ] {
+        manager
+            .install_and_persist(spec, UserOrProject::User)
+            .unwrap();
+        let before = installs(&sandbox);
+        manager.resolve().unwrap();
+        assert_eq!(installs(&sandbox) > before, reinstalls, "{spec}");
+    }
 }
 
 #[test]
@@ -213,6 +243,21 @@ fn npm_update_reinstalls_moved_versions() {
         sandbox.log().contains("npm install -g fake-pkg@latest\n"),
         "{}",
         sandbox.log()
+    );
+}
+
+#[test]
+fn updating_a_pinned_source_explains_the_pin() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("npm-update-pinned");
+    let mut manager = sandbox.manager();
+    manager
+        .install_and_persist("npm:fake-pkg@1.0.0", UserOrProject::User)
+        .unwrap();
+    let error = manager.update(Some("npm:fake-pkg")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "npm:fake-pkg is pinned; change the pin to update"
     );
 }
 
@@ -328,6 +373,95 @@ fn git_ref_checkout_installs_the_pinned_revision() {
         .join("repo");
     assert!(installed.join("package.json").exists());
     assert!(!installed.join("skills.md").exists(), "pinned ref checkout");
+}
+
+fn local_git_source(bare: &Path, git_ref: Option<&str>) -> GitSource {
+    GitSource {
+        repo: bare.display().to_string(),
+        host: "localhost".to_string(),
+        path: "fixtures/repo".to_string(),
+        r#ref: git_ref.map(str::to_string),
+        pinned: git_ref.is_some(),
+    }
+}
+
+#[test]
+fn failed_git_ref_checkout_leaves_nothing_installed() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("git-bad-ref");
+    let (bare, _work) = make_bare_repo(&sandbox.root);
+    let source = local_git_source(&bare, Some("no-such-ref"));
+    for _ in 0..2 {
+        let install = super::git::install_git(
+            &source,
+            SourceScope::User,
+            &sandbox.cwd,
+            &sandbox.agent_dir,
+            None,
+        );
+        assert!(install.is_err(), "a retry must not accept the failed clone");
+    }
+    assert!(!sandbox
+        .agent_dir
+        .join("git")
+        .join("localhost")
+        .join("fixtures")
+        .join("repo")
+        .exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_update_retries_a_failed_dependency_install_at_an_unchanged_head() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("git-missing-deps");
+    let (bare, _work) = make_bare_repo(&sandbox.root);
+    let source = local_git_source(&bare, None);
+    // Stand-ins for npm (`sh -c <script> sh install`): one succeeds, one
+    // fails after creating a partial node_modules.
+    let npm =
+        |script: &str| -> Vec<String> { ["sh", "-c", script, "sh"].map(str::to_string).to_vec() };
+    let (good, bad) = (npm("mkdir node_modules"), npm("mkdir node_modules; exit 1"));
+    let installed = sandbox
+        .agent_dir
+        .join("git")
+        .join("localhost")
+        .join("fixtures")
+        .join("repo");
+    let update = |command: &Vec<String>| {
+        super::git::update_git(
+            &source,
+            SourceScope::User,
+            &sandbox.cwd,
+            &sandbox.agent_dir,
+            Some(command),
+        )
+    };
+    super::git::install_git(
+        &source,
+        SourceScope::User,
+        &sandbox.cwd,
+        &sandbox.agent_dir,
+        Some(&good),
+    )
+    .unwrap();
+    // An update's clean wipes node_modules before its dependency install.
+    std::fs::remove_dir_all(installed.join("node_modules")).unwrap();
+    assert!(update(&bad).is_err());
+    assert!(!installed.join("node_modules").exists());
+    update(&good).unwrap();
+    assert!(installed.join("node_modules").is_dir());
+}
+
+#[test]
+fn removing_an_unconfigured_npm_source_uninstalls_nothing() {
+    let _guard = super::test_support::ENV_MUTEX.lock().unwrap();
+    let sandbox = Sandbox::new("npm-remove-unconfigured");
+    let mut manager = sandbox.manager();
+    assert!(!manager
+        .remove_and_persist("npm:fake-pkg", UserOrProject::User)
+        .unwrap());
+    assert!(!sandbox.log().contains("uninstall"), "{}", sandbox.log());
 }
 
 /// A launcher symlink resolves to the real binary's directory (the

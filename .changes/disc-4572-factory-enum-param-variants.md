@@ -1,1 +1,0 @@
-- Kept bare `--param` CLI values matching a declared `enum(...)` variant (such as `true`, `false`, `null`, or numeric strings) as JSON strings in `factory compile` while preserving JSON decoding for quoted strings and `bool`/`int`/`float`/`json` parameters.

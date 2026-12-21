@@ -377,56 +377,13 @@ impl TreeNavigation {
             (target_leaf, selected_text, store.clone(), core.cwd.clone())
         };
 
-        let forked = match target_leaf.as_deref() {
-            None => {
-                // Fork at the root: a fresh empty session (TS `newSession` with
-                // the source as parent).
-                let mut forked = SessionFile::create(
-                    &cwd,
-                    store.path.to_str().map(str::to_string).as_deref(),
-                    store.header.rlm_depth.unwrap_or(0) as u32,
-                );
-                if !store.path.as_os_str().is_empty() {
-                    let session_dir = store.path.parent().unwrap_or(store.path.as_path());
-                    let file = session_dir
-                        .join(crate::session_store::session_file_name(forked.session_id()));
-                    forked.set_path(file);
-                    forked.trace_upload = store
-                        .trace_upload
-                        .as_ref()
-                        .and_then(|traces| traces.forked(&forked.path));
-                    if let Some(lease) = &store.lease {
-                        forked.lease =
-                            Some(lease.acquire_target(&forked.path).map_err(|error| {
-                                response_failure(None, "fork", &error.to_string(), None)
-                            })?);
-                    }
-                    if let Err(error) = forked.rewrite() {
-                        return Err(response_failure(None, "fork", &error.to_string(), None));
-                    }
-                }
-                forked
-            }
-            Some(leaf_id) => {
-                if store.path.as_os_str().is_empty() {
-                    // In-memory session: the fork replaces the entries in
-                    // place (TS non-persisted `createBranchedSession`).
-                    let mut forked = store;
-                    if let Err(error) = forked.replace_with_branch(Some(leaf_id)) {
-                        return Err(response_failure(None, "fork", &error.to_string(), None));
-                    }
-                    forked
-                } else {
-                    let session_dir = store.path.parent().unwrap_or(store.path.as_path());
-                    match store.create_branched_file(leaf_id, session_dir) {
-                        Ok(forked) => forked,
-                        Err(error) => {
-                            return Err(response_failure(None, "fork", &error.to_string(), None))
-                        }
-                    }
-                }
-            }
-        };
+        // The fork file's git capture, lease, and full rewrite are blocking IO.
+        let forked =
+            tokio::task::spawn_blocking(move || fork_file(store, &cwd, target_leaf.as_deref()))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(std::convert::identity)
+                .map_err(|error| response_failure(None, "fork", &error.to_string(), None))?;
 
         Ok((forked, selected_text))
     }
@@ -564,6 +521,48 @@ fn custom_message_text(entry: &SessionEntry) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The prepared fork store: a fresh session at the root, else the
+/// root-to-leaf branch, written next to a persisted source.
+fn fork_file(
+    store: SessionFile,
+    cwd: &str,
+    target_leaf: Option<&str>,
+) -> anyhow::Result<SessionFile> {
+    let Some(leaf_id) = target_leaf else {
+        // Fork at the root: a fresh empty session (TS `newSession` with
+        // the source as parent).
+        let mut forked = SessionFile::create(
+            cwd,
+            store.path.to_str().map(str::to_string).as_deref(),
+            store.header.rlm_depth.unwrap_or(0) as u32,
+        );
+        if !store.path.as_os_str().is_empty() {
+            let session_dir = store.path.parent().unwrap_or(store.path.as_path());
+            let file =
+                session_dir.join(crate::session_store::session_file_name(forked.session_id()));
+            forked.set_path(file);
+            forked.trace_upload = store
+                .trace_upload
+                .as_ref()
+                .and_then(|traces| traces.forked(&forked.path));
+            if let Some(lease) = &store.lease {
+                forked.lease = Some(lease.acquire_target(&forked.path)?);
+            }
+            forked.rewrite()?;
+        }
+        return Ok(forked);
+    };
+    if store.path.as_os_str().is_empty() {
+        // In-memory session: the fork replaces the entries in
+        // place (TS non-persisted `createBranchedSession`).
+        let mut forked = store;
+        forked.replace_with_branch(Some(leaf_id))?;
+        return Ok(forked);
+    }
+    let session_dir = store.path.parent().unwrap_or(store.path.as_path());
+    store.create_branched_file(leaf_id, session_dir)
 }
 
 impl Worker {

@@ -1,1 +1,0 @@
-- Restricted OpenAI Responses SSE error fallback diagnostics to an explicit allowlist of safe metadata fields (`type`, `code`, `message`, `param`, `status`, `event_id`, `sequence_number`) so unrecognized raw fields are never leaked.

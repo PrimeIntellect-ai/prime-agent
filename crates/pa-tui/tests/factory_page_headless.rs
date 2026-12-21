@@ -912,11 +912,16 @@ fn the_docks_machines_item_shows_one_number_the_running_count() {
             needle: "lint \u{b7} library session \u{b7} running".to_string(),
             timeout_ms: 15_000,
         },
-        // Back to the editor: the dock paints only on the editor's own
-        // frame (the page replaces the bar), so the bar's plural is
-        // observable only after the close — the refreshed cache already
-        // holds two running runs, so the first editor frame after Esc
-        // reads the plural.
+        // The close lands on the dock's machines item: the dock paints
+        // only on the editor's own frame (the page replaces the bar), and
+        // the refreshed cache already holds two running runs, so the
+        // focused breakdown reads the plural count; Esc then leaves the
+        // dock and the collapsed bar reads it too.
+        HeadlessStep::Key(escape()),
+        HeadlessStep::WaitRender {
+            needle: "2 machines  \u{b7}  doc-sweep paused".to_string(),
+            timeout_ms: 15_000,
+        },
         HeadlessStep::Key(escape()),
         HeadlessStep::WaitRender {
             needle: "\u{2699} 2 machines".to_string(),
@@ -943,7 +948,7 @@ fn the_docks_machines_item_shows_one_number_the_running_count() {
         "the bar's one number pluralizes across its frames:\n{all}"
     );
     assert!(
-        !all.contains("2 machines \u{b7}"),
+        !all.contains("machines \u{b7} 1 running") && !all.contains("machines \u{b7} 2 running"),
         "the stored specs never number the bar:\n{all}"
     );
     assert!(

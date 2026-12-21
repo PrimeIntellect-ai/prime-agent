@@ -91,25 +91,13 @@ pub fn user_messages_for_forking(store: &SessionFile) -> Vec<Value> {
         .entries()
         .iter()
         .filter(|entry| entry.type_ == "message")
-        .filter_map(|entry| entry.fields.get("message"))
-        .filter(|message| message_role(message) == Some("user"))
-        .filter_map(|message| {
+        .filter_map(|entry| Some((&entry.id, entry.fields.get("message")?)))
+        .filter(|(_, message)| message_role(message) == Some("user"))
+        .filter_map(|(id, message)| {
             let text = message_text(message);
-            (!text.is_empty())
-                .then_some(json!({ "entryId": entry_id_of(store, message), "text": text }))
+            (!text.is_empty()).then(|| json!({ "entryId": id, "text": text }))
         })
         .collect()
-}
-
-/// The durable entry id of one message value: messages persist as the only
-/// entry kind carrying a `message` field, so the owning entry matches by identity.
-fn entry_id_of(store: &SessionFile, message: &Value) -> String {
-    store
-        .entries()
-        .iter()
-        .find(|entry| entry.fields.get("message") == Some(message))
-        .map(|entry| entry.id.clone())
-        .unwrap_or_default()
 }
 
 fn message_role(message: &Value) -> Option<&str> {
@@ -448,6 +436,22 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![first.as_str(), second.as_str()]);
         assert_eq!(messages[0]["text"], json!("first prompt"));
+    }
+
+    #[test]
+    fn user_messages_for_forking_keeps_each_entry_id_for_identical_messages() {
+        let (_dir, mut store) = temp_store();
+        let first = message_entry(&mut store, "user", "again");
+        message_entry(&mut store, "assistant", "answer");
+        let second = message_entry(&mut store, "user", "again");
+        message_entry(&mut store, "user", "");
+        assert_eq!(
+            user_messages_for_forking(&store),
+            vec![
+                json!({ "entryId": first, "text": "again" }),
+                json!({ "entryId": second, "text": "again" }),
+            ]
+        );
     }
 
     #[test]

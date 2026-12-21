@@ -103,10 +103,6 @@ pub(super) fn resolve_session_rlm_depth(header: &SessionHeader, _session_path: &
 
 pub const FORK_ORIGIN_LOG_HEADER_KEY: &str = "forkOriginLog";
 
-fn is_regular_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
-}
-
 /// Extract the explicit fork-origin conversation log recorded on a session header
 /// created by `SessionManager::fork_from`.
 #[must_use]
@@ -134,7 +130,8 @@ pub fn resolve_fork_origin_log_path(
     if let Some(origin) = from_initial {
         return std::path::PathBuf::from(origin);
     }
-    let from_disk = is_regular_file(session_file)
+    let from_disk = session_file
+        .is_file()
         .then(|| read_session_header(session_file))
         .flatten();
     if let Some(origin) = from_disk.as_ref().and_then(header_fork_origin_log) {

@@ -1,1 +1,0 @@
-- Fixed high-fanout daemon subagent creation and turn-settlement reliability: replaced the `O(N)` `get_state` RPC fan-out in `Create` name checks with a scope-aware in-memory roster/descriptor check, released the `SessionCore` mutex before `engine.on_turn_done()`, and routed invalid UTF-8 on kernel stdout through `fail_protocol_frame` instead of silently stalling.

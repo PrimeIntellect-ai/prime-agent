@@ -10,7 +10,7 @@ use std::cell::Cell;
 
 use serde_json::Value;
 
-use super::super::blocks::block_diagram;
+use super::super::blocks::{block_diagram, LayerNav};
 use super::super::node::NodeFiles;
 use super::super::{parse_run, FactoryRunSnapshot};
 use crate::keybindings::{format_key_text, KeybindingsManager};
@@ -118,8 +118,9 @@ impl DetailView {
             .map(|state| state.id.as_str())
     }
 
-    /// The diagram document and each state's first row in it.
-    fn diagram_document(&self, theme: &Theme, width: usize) -> (Vec<Line>, Vec<usize>) {
+    /// The diagram document, each state's first row in it, and the
+    /// diagram's walkable layout.
+    fn diagram_document(&self, theme: &Theme, width: usize) -> (Vec<Line>, Vec<usize>, LayerNav) {
         let detail = &self.detail;
         let mut document: Vec<Line> = Vec::new();
         let mut header: Line = vec![Span::raw("  ")];
@@ -151,7 +152,7 @@ impl DetailView {
                 .into_iter()
                 .map(|line| truncate_line(&line, width, "")),
         );
-        (document, node_rows)
+        (document, node_rows, diagram.nav)
     }
 
     /// The selected node's files: Markdown rendered, everything else as
@@ -171,8 +172,8 @@ impl DetailView {
     }
 
     /// One key on the drill-in: ↑/↓ walk the nodes (or scroll the open
-    /// files), PgUp/PgDn page, Enter opens the node's files, Esc closes the
-    /// files, then leaves.
+    /// files), PgUp/PgDn page, Enter/→ open the node's files (the leaf:
+    /// nothing opens from them), ←/Esc close the files, then leave.
     pub(super) fn handle_key(
         &mut self,
         key: &str,
@@ -181,17 +182,25 @@ impl DetailView {
         error: bool,
     ) -> DetailKey {
         let theme = Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
-        if key == "ctrl+c" || kb.matches(key, "tui.select.cancel") {
+        let up = kb.matches(key, "tui.select.up");
+        let down = kb.matches(key, "tui.select.down");
+        let page_up = kb.matches(key, "tui.select.pageUp");
+        let page_down = kb.matches(key, "tui.select.pageDown");
+        // The configured moves and confirm keep a rebound arrow before the
+        // open and back steps.
+        let moves = up || down || page_up || page_down;
+        let confirm = kb.matches(key, "tui.select.confirm");
+        let opens = !self.files_open && (confirm || (!moves && kb.matches(key, "app.modal.open")));
+        if key == "ctrl+c"
+            || kb.matches(key, "tui.select.cancel")
+            || (!moves && !confirm && !opens && kb.matches(key, "app.modal.back"))
+        {
             if self.files_open {
                 self.files_open = false;
                 return DetailKey::Handled;
             }
             return DetailKey::Leave;
         }
-        let up = kb.matches(key, "tui.select.up");
-        let down = kb.matches(key, "tui.select.down");
-        let page_up = kb.matches(key, "tui.select.pageUp");
-        let page_down = kb.matches(key, "tui.select.pageDown");
         if self.files_open {
             let total = self.files_document(&theme, self.last_width.get()).len();
             let visible = Self::visible_rows(viewport_rows, error, total);
@@ -208,12 +217,12 @@ impl DetailView {
                 as usize;
             return DetailKey::Handled;
         }
-        if kb.matches(key, "tui.select.confirm") {
+        if opens {
             self.files_open = true;
             self.files_scroll = 0;
             return DetailKey::Handled;
         }
-        let (document, node_rows) = self.diagram_document(&theme, usize::MAX);
+        let (document, node_rows, nav) = self.diagram_document(&theme, usize::MAX);
         let total = document.len();
         let visible = Self::visible_rows(viewport_rows, error, total);
         let max_scroll = total.saturating_sub(visible);
@@ -227,13 +236,17 @@ impl DetailView {
                 (self.diagram_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
             return DetailKey::Handled;
         }
-        if (up || down) && !node_rows.is_empty() {
-            let last = node_rows.len() - 1;
-            self.node = if up {
-                self.node.saturating_sub(1)
-            } else {
-                (self.node + 1).min(last)
-            };
+        // ↑/↓ step one layer; Tab/Shift+Tab cycle the layer's parallel
+        // states.
+        let next = if up || down {
+            nav.step(self.node, down)
+        } else if key == "tab" || key == "shift+tab" {
+            nav.cycle(self.node, key == "tab")
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            self.node = next;
             // Keep the whole selected box in the window.
             let top = node_rows[self.node];
             let bottom = top + 4;
@@ -255,10 +268,11 @@ impl DetailView {
         error: Option<&str>,
     ) -> Vec<Line> {
         self.last_width.set(width);
-        let (document, scroll) = if self.files_open {
-            (self.files_document(theme, width), self.files_scroll)
+        let (document, scroll, parallel) = if self.files_open {
+            (self.files_document(theme, width), self.files_scroll, false)
         } else {
-            (self.diagram_document(theme, width).0, self.diagram_scroll)
+            let (document, _, nav) = self.diagram_document(theme, width);
+            (document, self.diagram_scroll, nav.has_parallel())
         };
         let total = document.len();
         let visible = Self::visible_rows(viewport_rows, error.is_some(), total);
@@ -277,14 +291,14 @@ impl DetailView {
         rows.push(vec![Span::raw("")]);
         rows.push(vec![
             Span::raw("  "),
-            theme.fg_span(ThemeColor::Dim, self.hint(kb)),
+            theme.fg_span(ThemeColor::Dim, self.hint(kb, parallel)),
         ]);
         rows.into_iter()
             .map(|row| truncate_line(&row, width, ""))
             .collect()
     }
 
-    fn hint(&self, kb: &KeybindingsManager) -> String {
+    fn hint(&self, kb: &KeybindingsManager, parallel: bool) -> String {
         let key = |binding: &str, fallback: &str| {
             kb.first_key(binding)
                 .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
@@ -299,14 +313,16 @@ impl DetailView {
             key("tui.select.pageUp", "PgUp"),
             key("tui.select.pageDown", "PgDn")
         );
-        let esc = key("tui.select.cancel", "Esc");
+        let (open, back) = super::super::drill_keys(kb);
         if self.files_open {
-            format!("{arrows} scroll · {pages} page · {esc} back to the diagram")
+            format!("{arrows} scroll · {pages} page · {back} back to the diagram")
         } else {
-            format!(
-                "{arrows} node · {pages} scroll · {} files · {esc} back",
-                key("tui.select.confirm", "Enter")
-            )
+            let branch = if parallel {
+                " · Tab/Shift+Tab branch"
+            } else {
+                ""
+            };
+            format!("{arrows} node{branch} · {pages} scroll · {open} files · {back} back")
         }
     }
 }

@@ -514,24 +514,33 @@ impl SessionUi {
         &self,
         anchor: Option<&ReaderAnchor>,
     ) -> Option<LoadedPage> {
-        let Some(ReaderAnchor::Chunk { leaf_id, page, .. }) = anchor else {
-            return None;
+        self.reader_anchor_fetch(anchor).await
+    }
+
+    /// [`Self::load_reader_anchor`] over a client clone.
+    fn reader_anchor_fetch(
+        &self,
+        anchor: Option<&ReaderAnchor>,
+    ) -> impl std::future::Future<Output = Option<LoadedPage>> + Send + 'static {
+        let target = match anchor {
+            Some(ReaderAnchor::Chunk { leaf_id, page, .. }) => {
+                Some((leaf_id.clone(), page.clone()))
+            }
+            _ => None,
         };
-        let fetch = fetch_page(
-            &self.client,
-            self.active_session_id.clone(),
-            leaf_id.clone(),
-            page.clone(),
-        );
-        // Awaited on the interactive loop: the UI request budget bounds it, and a late page
-        // follows the tail instead.
-        tokio::time::timeout(
-            std::time::Duration::from_millis(super::UI_REQUEST_TIMEOUT_MS),
-            fetch,
-        )
-        .await
-        .ok()?
-        .ok()
+        let client = self.client.clone();
+        let active_session_id = self.active_session_id.clone();
+        async move {
+            let (leaf_id, page) = target?;
+            // The UI request budget bounds it, and a late page follows the tail instead.
+            tokio::time::timeout(
+                std::time::Duration::from_millis(super::UI_REQUEST_TIMEOUT_MS),
+                fetch_page(&client, active_session_id, leaf_id, page),
+            )
+            .await
+            .ok()?
+            .ok()
+        }
     }
 
     /// Put the reader back on their entry in the rebuilt view; follow the tail when their place
@@ -592,43 +601,93 @@ impl SessionUi {
     /// fork, import, and reload rebuilds), keeping a paused reader on their entry while
     /// the branch still holds it. Best effort: a failed fetch keeps the view.
     pub(crate) async fn rebuild_transcript(&mut self, view: &mut AgentView) {
-        let anchor = self.reader_anchor(view);
-        let incomplete_history = self.window.incomplete();
+        let (rebuild, pages) = self.begin_transcript_rebuild(view);
+        let pages = pages.await;
+        self.finish_transcript_rebuild(rebuild, pages, view);
+    }
+
+    /// [`Self::rebuild_transcript`] off the UI loop; `then` runs once the rebuilt transcript
+    /// landed.
+    pub(super) fn spawn_transcript_rebuild<F>(&mut self, view: &mut AgentView, then: F)
+    where
+        F: FnOnce(&mut SessionUi, &mut AgentView) + Send + 'static,
+    {
+        let (rebuild, pages) = self.begin_transcript_rebuild(view);
+        self.run_off_loop("Loading the transcript…", async move {
+            let pages = pages.await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                ui.finish_transcript_rebuild(rebuild, pages, view);
+                then(ui, view);
+            }
+        });
+    }
+
+    /// Fence the window and fetch the rebuild's pages over a client clone: the tail, and the
+    /// paused reader's anchor page (validated against the old branch, independent of the tail).
+    fn begin_transcript_rebuild(
+        &mut self,
+        view: &mut AgentView,
+    ) -> (
+        TranscriptRebuild,
+        impl std::future::Future<Output = RebuildPages> + Send + 'static,
+    ) {
+        let rebuild = TranscriptRebuild {
+            anchor: self.reader_anchor(view),
+            incomplete_history: self.window.incomplete(),
+        };
         self.window.retire();
         view.older_history_loading = false;
         self.last_status_index = None;
         self.pressed_click = None;
-        // The anchor page is validated against the old branch, independent of the tail.
-        let (data, anchor_page) = tokio::join!(
-            self.bounded_request(
-                std::time::Duration::from_millis(super::UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::GetMessages {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    page: Some(TranscriptPage::End {
-                        before: None,
-                        limit: CHUNK_MESSAGES,
-                    }),
-                    capabilities: Some(crate::session_ui::attach_capabilities()),
-                    rest: Map::default(),
-                },
-            ),
-            self.load_reader_anchor(anchor.as_ref()),
-        );
-        let leaf_id = data
-            .as_ref()
-            .ok()
-            .and_then(|data| data.get("historyLeafId"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let page = match data {
-            Ok(data) => parse_page(data).await.ok(),
-            Err(_) => None,
+        let client = self.client.clone();
+        let active_session_id = self.active_session_id.clone();
+        let anchor_page = self.reader_anchor_fetch(rebuild.anchor.as_ref());
+        let pages = async move {
+            let (data, anchor_page) = tokio::join!(
+                super::ui_request(
+                    &client,
+                    DaemonCommand::GetMessages {
+                        id: None,
+                        active_session_id,
+                        page: Some(TranscriptPage::End {
+                            before: None,
+                            limit: CHUNK_MESSAGES,
+                        }),
+                        capabilities: Some(crate::session_ui::attach_capabilities()),
+                        rest: Map::default(),
+                    },
+                ),
+                anchor_page,
+            );
+            let leaf_id = data
+                .as_ref()
+                .ok()
+                .and_then(|data| data.get("historyLeafId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let tail = match data {
+                Ok(data) => parse_page(data).await.ok(),
+                Err(_) => None,
+            };
+            RebuildPages {
+                leaf_id,
+                tail,
+                anchor_page,
+            }
         };
-        let Some(page) = page else {
+        (rebuild, pages)
+    }
+
+    fn finish_transcript_rebuild(
+        &mut self,
+        rebuild: TranscriptRebuild,
+        pages: RebuildPages,
+        view: &mut AgentView,
+    ) {
+        let Some(page) = pages.tail else {
             // The resident rows may no longer match the branch: page no further.
             self.window.failed = true;
-            if incomplete_history {
+            if rebuild.incomplete_history {
                 view.push_entry(ChatEntry::Status {
                     text: "Transcript refresh failed; displayed history may be incomplete or stale. Reopen the session to retry.".to_string(),
                     kind: StatusKind::Warning,
@@ -637,14 +696,31 @@ impl SessionUi {
             }
             return;
         };
-        self.window
-            .reset(leaf_id, page.first_id.filter(|_| page.more), page.seam);
+        self.window.reset(
+            pages.leaf_id,
+            page.first_id.filter(|_| page.more),
+            page.seam,
+        );
         view.clear_chat();
         for entry in page.entries {
             view.push_entry(entry);
         }
-        self.restore_reader(anchor, anchor_page, view);
+        self.restore_reader(rebuild.anchor, pages.anchor_page, view);
     }
+}
+
+/// A transcript rebuild's view-side state, captured before its pages are fetched.
+pub(super) struct TranscriptRebuild {
+    anchor: Option<ReaderAnchor>,
+    incomplete_history: bool,
+}
+
+/// A transcript rebuild's fetched pages.
+pub(super) struct RebuildPages {
+    leaf_id: Option<String>,
+    /// The decoded tail page; `None` when the fetch or its decode failed.
+    tail: Option<LoadedPage>,
+    anchor_page: Option<LoadedPage>,
 }
 
 /// One display-transcript page validated against the attached branch `leaf_id`.
@@ -766,12 +842,14 @@ mod tests {
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
             mpsc::unbounded_channel().0,
+            mpsc::unbounded_channel().0,
             ActivityUpdates {
                 heartbeats: mpsc::unbounded_channel().0,
                 bash: mpsc::unbounded_channel().0,
                 factory: mpsc::unbounded_channel().0,
                 library: mpsc::unbounded_channel().0,
                 commands: mpsc::unbounded_channel().0,
+                command_outcomes: mpsc::unbounded_channel().0,
             },
             page_tx.clone(),
         )
