@@ -330,7 +330,6 @@ impl SessionManager {
                     super::repair::LoadEntriesOutcome::Unreadable => {
                         self.new_session(&NewSessionOptions::default());
                         self.session_file = None;
-                        self.persist = false;
                         self.flushed = false;
                         return;
                     }
