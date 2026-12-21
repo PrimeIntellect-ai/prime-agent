@@ -437,37 +437,52 @@ fn set_session_file_never_overwrites_non_empty_unreadable_or_corrupt_file() {
 
     let mut manager = SessionManager::persisted(tmp.path(), tmp.path());
     manager.set_session_file(path.clone(), None);
-    let fresh_path = manager
-        .get_session_file()
-        .expect("persisted manager keeps fresh non-colliding session path")
-        .to_path_buf();
-    assert_ne!(fresh_path, path);
+    assert!(manager.get_session_file().is_none());
     assert!(manager.is_persisted());
 
-    let assistant = AgentMessage::Assistant(pa_types::ai::AssistantMessage {
-        content: vec![],
-        api: "openai-completions".to_string(),
-        provider: "openai".to_string(),
-        model: "gpt-x".to_string(),
-        response_model: None,
-        response_id: None,
-        diagnostics: None,
-        usage: pa_types::ai::Usage::default(),
-        stop_reason: pa_types::ai::StopReason::Stop,
-        stop_reason_raw: None,
-        error_message: None,
-        timestamp: 0,
-        rest: serde_json::Map::default(),
-    });
-    manager.append_message(assistant).unwrap();
-
+    let make_assistant = || {
+        AgentMessage::Assistant(pa_types::ai::AssistantMessage {
+            content: vec![],
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-x".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pa_types::ai::Usage::default(),
+            stop_reason: pa_types::ai::StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })
+    };
+    assert!(
+        manager.append_message(make_assistant()).is_err(),
+        "persisted writes fail closed while detached from an unreadable transcript"
+    );
+    assert!(manager.flush_now().is_err());
     assert_eq!(
         std::fs::read(&path).unwrap(),
         corrupt_bytes,
         "non-empty corrupt file must never be replaced with a fresh header"
     );
-    let fresh_persisted = std::fs::read_to_string(&fresh_path).unwrap();
-    assert!(fresh_persisted.contains("gpt-x"));
+
+    // Switching the persisted manager onto a valid file later restores writing cleanly.
+    let valid_path = tmp.path().join("valid_after_corrupt.jsonl");
+    manager.set_session_file(valid_path.clone(), None);
+    manager.append_message(make_assistant()).unwrap();
+    let persisted = std::fs::read_to_string(&valid_path).unwrap();
+    assert!(persisted.contains("gpt-x"));
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt_bytes);
+
+    // In-memory managers also drop the unreadable path so materialize_session_file allocates a new file.
+    let mut mem = SessionManager::in_memory(tmp.path());
+    mem.set_session_file(path.clone(), None);
+    assert!(mem.get_session_file().is_none());
+    let materialized = mem.materialize_session_file(Some(tmp.path().to_path_buf()));
+    assert_ne!(materialized, path);
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt_bytes);
 
     let empty_path = tmp.path().join("empty.jsonl");
     std::fs::write(&empty_path, b"").unwrap();
