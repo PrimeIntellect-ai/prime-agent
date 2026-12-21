@@ -16,12 +16,14 @@ struct Schedule {
     due: Option<Instant>,
     last_finish: Option<Instant>,
     not_before: Option<Instant>,
+    retry_after_until: Option<Instant>,
     generation: u64,
 }
 
 impl Schedule {
     fn persist(&mut self, now: Instant) {
         self.generation = self.generation.wrapping_add(1);
+        self.not_before = self.retry_after_until;
         self.due = Some(self.deadline(now));
     }
 
@@ -32,6 +34,9 @@ impl Schedule {
         }
         if let Some(not_before) = self.not_before {
             due = due.max(not_before);
+        }
+        if let Some(retry_after) = self.retry_after_until {
+            due = due.max(retry_after);
         }
         due
     }
@@ -54,6 +59,10 @@ impl Schedule {
         persisted: Option<&PersistedFailureOutcome>,
     ) {
         self.last_finish = Some(now);
+        self.not_before = None;
+        if matches!(result, TraceUploadResult::Uploaded { .. }) {
+            self.retry_after_until = None;
+        }
         let retry = match result {
             TraceUploadResult::MissingCredentials => {
                 self.not_before = Some(now + MIN_INTERVAL);
@@ -63,26 +72,31 @@ impl Schedule {
                 status_code,
                 retry_after_ms,
                 ..
-            } => match persisted {
-                Some(PersistedFailureOutcome::DeadLettered(_)) => false,
-                Some(PersistedFailureOutcome::RetryAt(next_retry_at_ms)) => {
-                    let wait_ms = next_retry_at_ms.saturating_sub(now_ms());
-                    self.not_before = Some(now + Duration::from_millis(wait_ms));
-                    true
+            } => {
+                if let Some(ms) = retry_after_ms {
+                    self.retry_after_until = Some(now + Duration::from_millis(*ms));
                 }
-                _ => {
-                    if let Some(ms) = retry_after_ms {
-                        self.not_before = Some(now + Duration::from_millis(*ms));
+                match persisted {
+                    Some(PersistedFailureOutcome::DeadLettered(_)) => false,
+                    Some(PersistedFailureOutcome::RetryAt(next_retry_at_ms)) => {
+                        let wait_ms = next_retry_at_ms.saturating_sub(now_ms());
+                        self.not_before = Some(now + Duration::from_millis(wait_ms));
+                        true
                     }
-                    status_code.is_none_or(is_retriable_http_status)
+                    _ => {
+                        if let Some(ms) = retry_after_ms {
+                            self.not_before = Some(now + Duration::from_millis(*ms));
+                        }
+                        status_code.is_none_or(is_retriable_http_status)
+                    }
                 }
-            },
+            }
             _ => false,
         };
-        if retry
-            || (self.generation != started_generation
-                && !matches!(result, TraceUploadResult::Disabled))
-        {
+        if self.generation != started_generation && !matches!(result, TraceUploadResult::Disabled) {
+            self.not_before = self.retry_after_until;
+            self.due = Some(self.deadline(now));
+        } else if retry {
             self.due = Some(self.deadline(now));
         }
     }

@@ -690,6 +690,25 @@ enum PersistedFailureOutcome {
     NotRecorded,
 }
 
+fn read_existing_outbox_record_checked(
+    entry_path: &Path,
+    session_file: &Path,
+) -> std::io::Result<Option<OutboxRecord>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(entry_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut raw = String::new();
+    file.take(64 * 1024 + 1).read_to_string(&mut raw)?;
+    if raw.len() > 64 * 1024 {
+        return Err(std::io::Error::other("outbox entry exceeds size limit"));
+    }
+    Ok(parse_outbox_record(&raw)
+        .filter(|record| record.session_file == session_file.to_string_lossy()))
+}
+
 fn record_agent_trace_outbox_failure(
     agent_dir: &Path,
     session_file: &Path,
@@ -701,6 +720,13 @@ fn record_agent_trace_outbox_failure(
         TraceUploadResult::TooLarge { .. } => Some("too_large".to_string()),
         TraceUploadResult::InvalidSession { .. } => Some("invalid_session".to_string()),
         TraceUploadResult::EmptySession => Some("empty_session".to_string()),
+        TraceUploadResult::Failed {
+            status_code: None,
+            message,
+            ..
+        } if message == "Trace upload cancelled" => {
+            return PersistedFailureOutcome::NotRecorded;
+        }
         TraceUploadResult::Failed {
             status_code: Some(status),
             ..
@@ -720,7 +746,9 @@ fn record_agent_trace_outbox_failure(
         return PersistedFailureOutcome::NotRecorded;
     }
 
-    let existing = read_agent_trace_outbox_record(agent_dir, session_file);
+    let Ok(existing) = read_existing_outbox_record_checked(&entry_path, session_file) else {
+        return PersistedFailureOutcome::NotRecorded;
+    };
     let uploaded = existing.as_ref().and_then(|r| r.uploaded);
     let first_seen_at_ms = existing
         .as_ref()

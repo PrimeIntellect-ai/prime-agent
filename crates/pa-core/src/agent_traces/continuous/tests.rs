@@ -1944,10 +1944,17 @@ async fn inflight_append_during_413_failure_is_not_dead_lettered_by_old_request(
         .expect("in-flight append S2 must not be dead-lettered by S1's 413")
         .unwrap();
     reply2.send(response(200, "{}")).unwrap();
+    let expected = TraceUploadSignature::of(&path);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if read_agent_trace_outbox_entry(&fixture.agent_dir, &path) == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("in-flight append S2 cursor must be recorded before drop");
     drop(c);
     task.await.unwrap();
-    assert_eq!(
-        read_agent_trace_outbox_entry(&fixture.agent_dir, &path),
-        TraceUploadSignature::of(&path)
-    );
 }
