@@ -46,7 +46,7 @@ fn debounce_throttle_and_writes_in_flight_coalesce() {
         generation,
         &TraceUploadResult::Unchanged,
     );
-    assert_eq!(s.due, Some(now + Duration::from_millis(61500)));
+    assert_eq!(s.due, Some(now + Duration::from_secs(63)));
     let generation = s.start(s.due.unwrap());
     s.settle(
         now + Duration::from_secs(62),
@@ -340,7 +340,34 @@ async fn recovery_reschedules_rate_limits_without_holding_an_upload_permit() {
         cancelled: Arc::new(tokio::sync::Notify::new()),
     });
     let permits = Arc::new(tokio::sync::Semaphore::new(1));
-    let task = tokio::spawn(recover(
+    let task = tokio::spawn(recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        permits.clone(),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    ));
+    let (_body, first) = observed.recv().await.unwrap();
+    let started = Instant::now();
+    let mut limited = response(429, "{}");
+    limited.retry_after = Some("120".into());
+    first.send(limited).unwrap();
+    let (complete, not_before) = task.await.unwrap();
+    assert!(!complete);
+    let deadline = not_before.expect("retry-after deadline recorded");
+    assert!(deadline >= started + Duration::from_secs(119));
+    let permit = permits.acquire().await.unwrap();
+    drop(permit);
+    assert!(observed.try_recv().is_err());
+
+    let entry_path = agent_trace_outbox_entry_path(&fixture.agent_dir, &path);
+    let mut rec = read_agent_trace_outbox_record(&fixture.agent_dir, &path).unwrap();
+    rec.failure.as_mut().unwrap().next_retry_at_ms = 0;
+    write_outbox_record_locked(&entry_path, &rec).unwrap();
+
+    let task2 = tokio::spawn(recover(
         fixture.cwd.clone(),
         fixture.agent_dir.clone(),
         permits.clone(),
@@ -348,18 +375,9 @@ async fn recovery_reschedules_rate_limits_without_holding_an_upload_permit() {
         Some("http://synthetic.invalid".into()),
         TraceUploadCancel::new(),
     ));
-    let (_body, first) = observed.recv().await.unwrap();
-    let started = Instant::now();
-    let mut limited = response(429, "{}");
-    limited.retry_after = Some("120".into());
-    first.send(limited).unwrap();
-    // Acquire readiness demonstrates the retry timer does not consume delivery capacity.
-    let permit = permits.acquire().await.unwrap();
-    drop(permit);
     let (_body, second) = observed.recv().await.unwrap();
-    assert!(Instant::now() - started >= Duration::from_secs(120));
     second.send(response(200, "{}")).unwrap();
-    assert!(task.await.unwrap());
+    assert!(task2.await.unwrap());
     assert_eq!(
         read_agent_trace_outbox_entry(&fixture.agent_dir, &path),
         TraceUploadSignature::of(&path)
@@ -518,7 +536,7 @@ fn persist_racing_a_pruner_retains_a_complete_nonblocking_fallback_marker() {
     assert!(!entry.exists());
     assert!(fallback.exists());
     prune_entry(&fallback, &raw, None);
-    assert!(fallback.exists());
+    assert!(!fallback.exists());
 }
 
 #[test]
@@ -796,16 +814,14 @@ async fn mixed_consent_rescan_preserves_exhausted_rate_limit_deadline() {
         TraceUploadCancel::new(),
         None,
     ));
-    for _ in 0..3 {
-        let (_body, reply) = observed.recv().await.unwrap();
-        let mut limited = response(429, "{}");
-        limited.retry_after = Some("120".into());
-        reply.send(limited).unwrap();
-    }
+    let (_body, reply) = observed.recv().await.unwrap();
+    let mut limited = response(429, "{}");
+    limited.retry_after = Some("120".into());
+    reply.send(limited).unwrap();
     let (complete, not_before) = task.await.unwrap();
     assert!(!complete);
     let began = Instant::now();
-    assert_eq!(not_before, Some(began + Duration::from_secs(120)));
+    assert!(not_before.is_some_and(|d| d >= began + Duration::from_secs(119)));
     let state = Arc::new(std::sync::atomic::AtomicU8::new(1));
     let task_state = state.clone();
     let task = tokio::spawn(async move {
@@ -1533,4 +1549,365 @@ async fn between_tick_retirement_and_late_acknowledgement_preserve_pending_marke
             TraceUploadSignature::of(path)
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn http_413_and_non_retriable_4xx_dead_letter_immediately_with_zero_further_puts() {
+    for status in [413u16, 400, 404, 422] {
+        let fixture = Fixture::new();
+        enable_synthetic_fixture(&fixture);
+        let path = fixture.write_session(&format!("s-{status}.jsonl"), &format!("s-{status}"));
+        mark_pending(&fixture.agent_dir, &path).unwrap();
+
+        let sink = Arc::new(ScriptedTraceHttp::new(vec![
+            Ok(response(status, r#"{"error":"terminal"}"#)),
+            Ok(response(200, "{}")),
+        ]));
+        let (complete, not_before) = recover_with_backoff(
+            fixture.cwd.clone(),
+            fixture.agent_dir.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            sink.clone(),
+            Some("http://synthetic.invalid".into()),
+            TraceUploadCancel::new(),
+            None,
+        )
+        .await;
+        assert!(
+            complete,
+            "status {status} must dead-letter and finish sweep cleanly"
+        );
+        assert!(not_before.is_none());
+        assert_eq!(sink.request_count(), 1, "exactly 1 PUT for status {status}");
+
+        let rec = read_agent_trace_outbox_record(&fixture.agent_dir, &path).unwrap();
+        let failure = rec.failure.expect("failure state persisted");
+        assert_eq!(
+            failure.dead_reason.as_deref(),
+            Some(format!("http_{status}").as_str())
+        );
+
+        let (complete2, not_before2) = recover_with_backoff(
+            fixture.cwd.clone(),
+            fixture.agent_dir.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            sink.clone(),
+            Some("http://synthetic.invalid".into()),
+            TraceUploadCancel::new(),
+            None,
+        )
+        .await;
+        assert!(complete2);
+        assert!(not_before2.is_none());
+        assert_eq!(
+            sink.request_count(),
+            1,
+            "dead-lettered status {status} must never retry"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn too_large_session_skips_mark_pending_and_pre_lock_recovery_without_reading_header() {
+    let fixture = Fixture::new();
+    enable_synthetic_fixture(&fixture);
+    let path = fixture.cwd.join("huge.jsonl");
+    {
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_TRACE_BYTES + 1).unwrap();
+    }
+
+    mark_pending(&fixture.agent_dir, &path).unwrap();
+    let entry_path = agent_trace_outbox_entry_path(&fixture.agent_dir, &path);
+    assert!(
+        !entry_path.exists(),
+        "mark_pending must skip > MAX_TRACE_BYTES files"
+    );
+
+    std::fs::create_dir_all(agent_trace_outbox_dir(&fixture.agent_dir)).unwrap();
+    std::fs::write(
+        &entry_path,
+        format!("{}\n", json!({ "sessionFile": path.to_string_lossy() })),
+    )
+    .unwrap();
+    let _held_delivery_lock = delivery_lease(&fixture.agent_dir, &path).unwrap();
+
+    let header_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let header_reads_cb = header_reads.clone();
+    let sink = Arc::new(ScriptedTraceHttp::new(vec![Ok(response(200, "{}"))]));
+    let (complete, not_before) = recover_with_io(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+        move |stage, _| {
+            if stage == RecoveryRead::Header {
+                header_reads_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        },
+    )
+    .await;
+    assert!(
+        complete,
+        "TooLarge must dead-letter without blocking recovery"
+    );
+    assert!(not_before.is_none());
+    assert_eq!(header_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(sink.request_count(), 0);
+    let rec = read_agent_trace_outbox_record(&fixture.agent_dir, &path).unwrap();
+    assert_eq!(
+        rec.failure.unwrap().dead_reason.as_deref(),
+        Some("too_large")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn persisted_backoff_caps_at_max_attempts_and_schedule_uses_completion_time() {
+    let start = Instant::now();
+    let mut s = Schedule::default();
+    let gen = s.start(start);
+    let finish = start + Duration::from_secs(75);
+    s.settle(
+        finish,
+        gen,
+        &TraceUploadResult::Failed {
+            status_code: Some(503),
+            message: "slow fail".into(),
+            retry_after_ms: None,
+        },
+    );
+    assert_eq!(s.due, Some(finish + MIN_INTERVAL));
+
+    let mut s_dis = Schedule::default();
+    let g_dis = s_dis.start(start);
+    s_dis.settle(
+        start + Duration::from_secs(1),
+        g_dis,
+        &TraceUploadResult::Disabled,
+    );
+    assert_eq!(s_dis.due, None);
+
+    let mut s_cred = Schedule::default();
+    let g_cred = s_cred.start(start);
+    s_cred.settle(
+        start + Duration::from_secs(1),
+        g_cred,
+        &TraceUploadResult::MissingCredentials,
+    );
+    assert_eq!(
+        s_cred.due,
+        Some(start + Duration::from_secs(1) + MIN_INTERVAL)
+    );
+
+    let fixture = Fixture::new();
+    enable_synthetic_fixture(&fixture);
+    let path = fixture.write_session("bounded-retries.jsonl", "bounded-retries");
+    mark_pending(&fixture.agent_dir, &path).unwrap();
+    let entry_path = agent_trace_outbox_entry_path(&fixture.agent_dir, &path);
+
+    let sink = Arc::new(ScriptedTraceHttp::new(
+        std::iter::repeat_n(Ok(response(503, "{}")), 10).collect(),
+    ));
+    for expected_attempt in 1..=MAX_PERSISTED_ATTEMPTS {
+        let (complete, not_before) = recover_with_backoff(
+            fixture.cwd.clone(),
+            fixture.agent_dir.clone(),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            sink.clone(),
+            Some("http://synthetic.invalid".into()),
+            TraceUploadCancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(sink.request_count(), expected_attempt as usize);
+        let rec = read_agent_trace_outbox_record(&fixture.agent_dir, &path).unwrap();
+        let failure = rec.failure.clone().unwrap();
+        assert_eq!(failure.attempts, expected_attempt);
+        if expected_attempt < MAX_PERSISTED_ATTEMPTS {
+            assert!(!complete);
+            assert!(not_before.is_some());
+            assert!(failure.dead_reason.is_none());
+            let mut next_rec = rec;
+            next_rec.failure.as_mut().unwrap().next_retry_at_ms = 0;
+            write_outbox_record_locked(&entry_path, &next_rec).unwrap();
+        } else {
+            assert!(complete);
+            assert!(not_before.is_none());
+            assert_eq!(failure.dead_reason.as_deref(), Some("max_attempts"));
+        }
+    }
+    let (complete_after, _) = recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    )
+    .await;
+    assert!(complete_after);
+    assert_eq!(sink.request_count(), MAX_PERSISTED_ATTEMPTS as usize);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signature_change_clears_prior_dead_letter_and_uploads_updated_session() {
+    let fixture = Fixture::new();
+    enable_synthetic_fixture(&fixture);
+    let path = fixture.write_session("sig-change.jsonl", "sig-change");
+    mark_pending(&fixture.agent_dir, &path).unwrap();
+
+    let sink = Arc::new(ScriptedTraceHttp::new(vec![
+        Ok(response(413, r#"{"error":"too big"}"#)),
+        Ok(response(200, "{}")),
+    ]));
+    let (complete, _) = recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    )
+    .await;
+    assert!(complete);
+    assert_eq!(sink.request_count(), 1);
+
+    let mut content = std::fs::read_to_string(&path).unwrap();
+    content.push_str("{\"type\":\"custom\",\"id\":\"new1\",\"data\":{}}\n");
+    std::fs::write(&path, content).unwrap();
+
+    let (complete2, _) = recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    )
+    .await;
+    assert!(complete2);
+    assert_eq!(sink.request_count(), 2);
+    let uploaded_rec = read_agent_trace_outbox_record(&fixture.agent_dir, &path).unwrap();
+    assert_eq!(uploaded_rec.uploaded, TraceUploadSignature::of(&path));
+    assert!(uploaded_rec.failure.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_ttl_and_stale_pending_json_markers_and_orphan_locks_are_pruned() {
+    let fixture = Fixture::new();
+    enable_synthetic_fixture(&fixture);
+
+    let old_path = fixture.write_session("oct16.jsonl", "oct16");
+    let old_entry = agent_trace_outbox_entry_path(&fixture.agent_dir, &old_path);
+    std::fs::create_dir_all(agent_trace_outbox_dir(&fixture.agent_dir)).unwrap();
+    let expired_ts = now_ms().saturating_sub(OUTBOX_PENDING_TTL_MS + 60_000);
+    std::fs::write(
+        &old_entry,
+        format!(
+            "{}\n",
+            json!({ "sessionFile": old_path.to_string_lossy(), "firstSeenAtMs": expired_ts })
+        ),
+    )
+    .unwrap();
+    let old_lock = old_entry.with_extension("lock");
+    std::fs::write(&old_lock, b"").unwrap();
+
+    let covered_path = fixture.write_session("covered.jsonl", "covered");
+    record_agent_trace_outbox_upload(
+        &fixture.agent_dir,
+        &covered_path,
+        TraceUploadSignature::of(&covered_path).unwrap(),
+    )
+    .unwrap();
+    let covered_pending = agent_trace_outbox_entry_path(&fixture.agent_dir, &covered_path)
+        .with_extension("pending.json");
+    std::fs::write(
+        &covered_pending,
+        format!(
+            "{}\n",
+            json!({ "sessionFile": covered_path.to_string_lossy() })
+        ),
+    )
+    .unwrap();
+
+    let sink = Arc::new(ScriptedTraceHttp::new(vec![]));
+    let (complete, not_before) = recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    )
+    .await;
+    assert!(complete);
+    assert!(not_before.is_none());
+    assert_eq!(sink.request_count(), 0);
+    assert!(!old_entry.exists());
+    assert!(!old_lock.exists());
+    assert!(!covered_pending.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cross_process_uploader_lock_serializes_uploads() {
+    let fixture = Fixture::new();
+    enable_synthetic_fixture(&fixture);
+    let path = fixture.write_session("serialized.jsonl", "serialized");
+    mark_pending(&fixture.agent_dir, &path).unwrap();
+
+    let held_uploader =
+        try_uploader_lock(&fixture.agent_dir).expect("acquire global uploader.lock");
+    let sink = Arc::new(ScriptedTraceHttp::new(vec![Ok(response(200, "{}"))]));
+    let (complete_while_locked, _) = recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    )
+    .await;
+    assert!(!complete_while_locked);
+    assert_eq!(sink.request_count(), 0);
+
+    drop(held_uploader);
+    let (complete_after, _) = recover_with_backoff(
+        fixture.cwd.clone(),
+        fixture.agent_dir.clone(),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        sink.clone(),
+        Some("http://synthetic.invalid".into()),
+        TraceUploadCancel::new(),
+        None,
+    )
+    .await;
+    assert!(complete_after);
+    assert_eq!(sink.request_count(), 1);
+}
+
+#[test]
+fn background_put_timeout_scales_cleanly_for_multimegabyte_bodies() {
+    use super::upload::background_put_timeout_ms;
+    assert_eq!(
+        background_put_timeout_ms(1024, DEFAULT_REQUEST_TIMEOUT_MS),
+        15_000
+    );
+    assert_eq!(
+        background_put_timeout_ms(5 * 1024 * 1024, DEFAULT_REQUEST_TIMEOUT_MS),
+        40_000
+    );
+    assert_eq!(
+        background_put_timeout_ms(20 * 1024 * 1024, DEFAULT_REQUEST_TIMEOUT_MS),
+        120_000
+    );
+    assert_eq!(background_put_timeout_ms(5 * 1024 * 1024, 250), 250);
 }

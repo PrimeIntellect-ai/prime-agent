@@ -50,9 +50,31 @@ pub async fn upload_trace_file(options: &TraceUploadOptions<'_>) -> TraceUploadR
 
 /// The gate variant is the upload-all call: perform with the shared
 /// request slot.
+const BACKGROUND_PUT_MIN_TIMEOUT_MS: u64 = 15_000;
+const BACKGROUND_PUT_MAX_TIMEOUT_MS: u64 = 120_000;
+const BACKGROUND_PUT_MIN_BYTES_PER_SEC: u64 = 128 * 1024;
+
+pub(super) fn background_put_timeout_ms(body_bytes: u64, configured_timeout_ms: u64) -> u64 {
+    if configured_timeout_ms != super::DEFAULT_REQUEST_TIMEOUT_MS {
+        return configured_timeout_ms;
+    }
+    let scaled_ms = body_bytes
+        .saturating_mul(1_000)
+        .div_ceil(BACKGROUND_PUT_MIN_BYTES_PER_SEC);
+    scaled_ms.clamp(BACKGROUND_PUT_MIN_TIMEOUT_MS, BACKGROUND_PUT_MAX_TIMEOUT_MS)
+}
+
 pub(super) async fn perform_agent_trace_upload(
     options: &TraceUploadOptions<'_>,
     before_request: Option<&TraceRequestGate>,
+) -> TraceUploadResult {
+    perform_agent_trace_upload_with_retries(options, before_request, TRACE_UPLOAD_MAX_RETRIES).await
+}
+
+pub(super) async fn perform_agent_trace_upload_with_retries(
+    options: &TraceUploadOptions<'_>,
+    before_request: Option<&TraceRequestGate>,
+    max_retries: u32,
 ) -> TraceUploadResult {
     if options.require_enabled && !options.enabled() {
         return TraceUploadResult::Disabled;
@@ -161,7 +183,22 @@ pub(super) async fn perform_agent_trace_upload(
         base_url,
         encode_uri_component(&header.id)
     );
-    let response = match fetch_with_retry(options, &url, headers, body, before_request).await {
+    let effective_timeout_ms = if max_retries == 0 {
+        background_put_timeout_ms(body_bytes, options.request_timeout_ms)
+    } else {
+        options.request_timeout_ms
+    };
+    let response = match fetch_with_retry(
+        options,
+        &url,
+        headers,
+        body,
+        before_request,
+        max_retries,
+        effective_timeout_ms,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             return TraceUploadResult::Failed {
@@ -216,11 +253,12 @@ pub(super) async fn fetch_with_retry(
     headers: Vec<(String, String)>,
     body: String,
     before_request: Option<&TraceRequestGate>,
+    max_retries: u32,
+    request_timeout_ms: u64,
 ) -> Result<TraceHttpResponse, TraceHttpError> {
     let mut attempt: u32 = 0;
     loop {
         if let Some(gate) = before_request {
-            // A cancelled wait ends the upload.
             gate.before_request(options.cancel, options.on_upload_delay.as_ref())
                 .await?;
         }
@@ -237,15 +275,13 @@ pub(super) async fn fetch_with_retry(
                 url,
                 headers.clone(),
                 body.clone(),
-                options.request_timeout_ms,
+                request_timeout_ms,
                 options.cancel,
             )
             .await;
         match result {
             Ok(response) => {
-                if attempt >= TRACE_UPLOAD_MAX_RETRIES
-                    || !RETRIABLE_HTTP_STATUSES.contains(&response.status)
-                {
+                if attempt >= max_retries || !RETRIABLE_HTTP_STATUSES.contains(&response.status) {
                     return Ok(response);
                 }
                 if response.status == 503 {
@@ -261,7 +297,7 @@ pub(super) async fn fetch_with_retry(
                 {
                     return Err(TraceHttpError::Cancelled);
                 }
-                if attempt >= TRACE_UPLOAD_MAX_RETRIES || !is_retriable_transport_error(&error) {
+                if attempt >= max_retries || !is_retriable_transport_error(&error) {
                     return Err(error);
                 }
             }

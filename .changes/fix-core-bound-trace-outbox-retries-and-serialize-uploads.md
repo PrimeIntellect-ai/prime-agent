@@ -1,0 +1,1 @@
+- Persist trace outbox retry backoff and dead-letter state (4xx/413/TooLarge/max-attempts cap), prune 7d-expired entries and stale `.pending.json`/lock files, remove nested background retry amplification, scale PUT timeouts for multi-MB bodies, and serialize uploads across processes via `uploader.lock`.

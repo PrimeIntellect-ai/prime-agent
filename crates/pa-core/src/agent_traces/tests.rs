@@ -675,6 +675,8 @@ async fn consent_revoked_during_backoff_prevents_the_next_request() {
         vec![],
         String::new(),
         None,
+        super::TRACE_UPLOAD_MAX_RETRIES,
+        options.request_timeout_ms,
     )
     .await;
     assert_eq!(result, Err(TraceHttpError::Cancelled));
