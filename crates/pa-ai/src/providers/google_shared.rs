@@ -171,8 +171,7 @@ pub(crate) fn is_compatible_native_gemini_switch(
     assistant_model: &str,
     target: &Model,
 ) -> bool {
-    target.reasoning
-        && assistant_provider == target.provider
+    assistant_provider == target.provider
         && assistant_api == target.api
         && matches!(
             target.api.as_str(),
@@ -942,6 +941,34 @@ mod tests {
     }
 
     #[test]
+    fn custom_gemini_stub_without_reasoning_flag_still_preserves_thoughts() {
+        let mut custom_helium =
+            native_google_model("gemini-helium", "google", API_GOOGLE_GENERATIVE_AI);
+        custom_helium.reasoning = false;
+        let neon_to_custom = convert_messages(
+            &custom_helium,
+            &Context {
+                system_prompt: None,
+                messages: vec![
+                    signed_assistant_turn(
+                        "gemini-4-neon",
+                        "google",
+                        API_GOOGLE_GENERATIVE_AI,
+                        "bmVv",
+                    ),
+                    ok_tool_result("call_1"),
+                ],
+                tools: None,
+            },
+        );
+        assert_eq!(neon_to_custom[0]["parts"][0]["thought"], json!(true));
+        assert_eq!(
+            neon_to_custom[0]["parts"][1]["thoughtSignature"],
+            json!("bmVvY2FsbA==")
+        );
+    }
+
+    #[test]
     fn cross_provider_cross_api_and_non_gemini_switches_still_strip_signatures() {
         let neon_turn = signed_assistant_turn(
             "gemini-4-neon",
@@ -949,10 +976,6 @@ mod tests {
             API_GOOGLE_GENERATIVE_AI,
             "bmVv",
         );
-
-        let mut non_reasoning_25 =
-            native_google_model("gemini-2.5-flash", "google-a", API_GOOGLE_GENERATIVE_AI);
-        non_reasoning_25.reasoning = false;
 
         let cases = [
             native_google_model("gemini-helium", "google-b", API_GOOGLE_GENERATIVE_AI),
@@ -972,7 +995,6 @@ mod tests {
                 "google-a",
                 API_GOOGLE_GENERATIVE_AI,
             ),
-            non_reasoning_25,
         ];
         for target in cases {
             let replay = convert_messages(
