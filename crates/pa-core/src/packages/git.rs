@@ -63,8 +63,11 @@ fn validated_git_install_path(
         }
     }
     let target_dir = git_install_path(source, scope, cwd, agent_dir);
-    let containment_root = git_install_root(scope, cwd, agent_dir)
-        .unwrap_or_else(|| super::temporary_dir(&format!("git-{}", source.host), None));
+    let containment_root = git_install_root(scope, cwd, agent_dir).unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("pi-extensions")
+            .join(format!("git-{}", source.host))
+    });
     let resolved_root = lexical_resolve(cwd, &containment_root);
     let resolved_target = lexical_resolve(cwd, &target_dir);
     if !resolved_target.starts_with(&resolved_root) || resolved_target == resolved_root {
@@ -433,5 +436,27 @@ mod tests {
             pinned: true,
         };
         assert!(install_git(&flag_ref, SourceScope::User, &cwd, &agent_dir, None).is_err());
+
+        let safe = GitSource {
+            repo: "https://github.com/user/repo".to_string(),
+            host: "github.com".to_string(),
+            path: "user/repo".to_string(),
+            r#ref: Some("v1.0.0".to_string()),
+            pinned: true,
+        };
+        for scope in [
+            SourceScope::User,
+            SourceScope::Project,
+            SourceScope::Temporary,
+        ] {
+            assert!(
+                validated_git_install_path(&safe, scope, &cwd, &agent_dir).is_ok(),
+                "expected safe GitSource to validate under {scope:?}"
+            );
+            assert!(
+                validated_git_install_path(&traversal, scope, &cwd, &agent_dir).is_err(),
+                "expected traversal GitSource to fail under {scope:?}"
+            );
+        }
     }
 }

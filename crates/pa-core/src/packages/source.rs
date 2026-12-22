@@ -180,7 +180,11 @@ fn hosted_from_url(candidate: &str) -> Option<HostedInfo> {
             return Some(HostedInfo {
                 domain: (*domain).to_string(),
                 user: user.to_string(),
-                project: project.trim_end_matches(".git").to_string(),
+                project: project
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .trim_end_matches('/')
+                    .to_string(),
                 committish,
             });
         }
@@ -202,7 +206,11 @@ fn hosted_from_url(candidate: &str) -> Option<HostedInfo> {
             return Some(HostedInfo {
                 domain: (*canonical).to_string(),
                 user: user.to_string(),
-                project: project.trim_end_matches(".git").to_string(),
+                project: project
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .trim_end_matches('/')
+                    .to_string(),
                 committish,
             });
         }
@@ -232,7 +240,11 @@ fn parse_generic_git_url(url: &str) -> Option<GitSource> {
             repo.to_string(),
         )
     } else {
-        let (host, path) = repo.split_once('/')?;
+        let (raw_host, path) = repo.split_once('/')?;
+        let host = match raw_host.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => raw_host,
+        };
         if !host.contains('.') && host != "localhost" {
             return None;
         }
@@ -244,8 +256,9 @@ fn parse_generic_git_url(url: &str) -> Option<GitSource> {
     };
 
     let path = path
+        .trim_matches('/')
         .trim_end_matches(".git")
-        .trim_start_matches('/')
+        .trim_end_matches('/')
         .to_string();
     if host.is_empty() || path.is_empty() || path.split('/').count() < 2 {
         return None;
@@ -262,8 +275,7 @@ fn parse_generic_git_url(url: &str) -> Option<GitSource> {
 
 fn is_safe_path_segment(segment: &str) -> bool {
     !segment.is_empty()
-        && segment != "."
-        && segment != ".."
+        && !segment.trim_end_matches([' ', '.']).is_empty()
         && !segment.contains('\\')
         && !segment.contains(':')
         && !segment.chars().any(char::is_control)
@@ -650,6 +662,8 @@ mod tests {
             "git:https://../user/repo",
             "git:https://github.com/user/repo@--upload-pack=evil",
             "https://github.com/user/repo@-b",
+            "git:https://evil.com/a/.. /x",
+            "git:https://evil.com/a/...",
         ] {
             assert!(
                 parse_git_url(bad_git).is_none(),
@@ -686,6 +700,13 @@ mod tests {
             parse_source("https://github.com/user/repo@v1.0.0"),
             ParsedSource::Git(_)
         ));
+        let trailing = parse_git_url("https://github.com/user/repo/").expect("trailing slash");
+        assert_eq!(trailing.path, "user/repo");
+        let port = parse_git_url("git:example.com:8443/user/repo").expect("shorthand port");
+        assert_eq!(port.host, "example.com");
+        assert_eq!(port.path, "user/repo");
+        assert_eq!(port.repo, "https://example.com:8443/user/repo");
+        assert!(!matches!(parse_source("npm:.. "), ParsedSource::Npm(_)));
         assert!(matches!(
             parse_source("../relative/local-pkg"),
             ParsedSource::Local(_)

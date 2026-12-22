@@ -318,6 +318,9 @@ impl PackageManager {
         metadata: &mut PathMetadata,
         base_dir: &Path,
     ) {
+        if !super::super::source::is_local_path(path) {
+            return;
+        }
         let resolved = PackageManager::resolve_path_from_base(path, base_dir);
         if !resolved.exists() {
             return;
