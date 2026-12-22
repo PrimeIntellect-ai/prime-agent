@@ -186,6 +186,15 @@ In prime-agent, agents can create heartbeats to wake themselves up after a given
 - `rlm_heartbeat.update(id: str, instruction: str | None = None, interval: str | None = None, label: str | None = None, status: Literal["pause", "resume"] | None = None, delivery_mode: Literal["steer", "follow_up"] | None = None) -> dict`
 - `rlm_heartbeat.delete(id: str) -> dict`
 
+## Tasks
+
+prime-agent keeps a persistent global task register in the agent directory. Sessions that share the directory share the register. Tasks stay when sessions end. Nothing is completed or deleted automatically.
+
+- `tasks.create(title: str, description: str = "", area: str = "", owner_session_id: str | None = None, worker_session_id: str | None = None, next_action: str = "") -> dict`: append one task; it starts in the `inbox` status; when `owner_session_id` is omitted, the creating session owns the task
+- `tasks.list(include_completed: bool = False) -> dict`: the register in creation order; the default hides only `done` and `cancelled`
+- `tasks.get(id: str) -> dict`: one task by its ID, including terminal ones
+- `tasks.update(id: str, title: str | None = None, description: str | None = None, area: str | None = None, status: str | None = None, owner_session_id: str | None = None, worker_session_id: str | None = None, next_action: str | None = None, blocker: str | None = None, completion_note: str | None = None, expected_revision: int | None = None) -> dict`: patch one task; omitted arguments stay unchanged; `status="done"` needs a fresh nonblank `completion_note` in the same update; pass `expected_revision` equal to the row's `revision` to fail safely when the task changed since the read
+
 ## MCP
 
 prime-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.

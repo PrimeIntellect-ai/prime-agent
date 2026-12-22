@@ -175,6 +175,10 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "kill_persistent_shell",
     "get_session_messages",
     "search_session_content",
+    "tasks_list",
+    "tasks_get",
+    "tasks_create",
+    "tasks_update",
     "spawn_bot",
     "delete_bot",
     "pull_bot_files",
@@ -374,6 +378,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "background_cell_abort",
                 "agent_roster",
                 "direct_peer_transport",
+                "tasks",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -977,7 +982,11 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::Restart { .. }
-        | DaemonCommand::Shutdown { .. } => None,
+        | DaemonCommand::Shutdown { .. }
+        | DaemonCommand::TasksList { .. }
+        | DaemonCommand::TasksGet { .. }
+        | DaemonCommand::TasksCreate { .. }
+        | DaemonCommand::TasksUpdate { .. } => None,
     }
 }
 
@@ -1127,6 +1136,10 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::Restart { .. } => "restart",
         DaemonCommand::Shutdown { .. } => "shutdown",
         DaemonCommand::WorkerRegister { .. } => "worker_register",
+        DaemonCommand::TasksList { .. } => "tasks_list",
+        DaemonCommand::TasksGet { .. } => "tasks_get",
+        DaemonCommand::TasksCreate { .. } => "tasks_create",
+        DaemonCommand::TasksUpdate { .. } => "tasks_update",
     }
 }
 
