@@ -200,6 +200,7 @@ impl AgentSessionEngine {
             autonomous_driver_default: std::sync::atomic::AtomicBool::new(true),
             held_autonomous_continuation: std::sync::Mutex::new(None),
             autonomous_admission: std::sync::Mutex::new(None),
+            autonomous_enabled: std::sync::atomic::AtomicBool::new(false),
             autonomous_awaits_rlm_work: std::sync::atomic::AtomicBool::new(false),
             self_weak: std::sync::Mutex::new(None),
             autonomous_queue_purge: std::sync::Mutex::new(None),
@@ -876,9 +877,14 @@ impl AgentSessionEngine {
             .blocking_lock()
             .clone()
             .expect("session built by ensure_core_session");
-        Ok(self
+        let execution = self
             .runtime
-            .block_on(async { execute_session_command(&core, &mut params, command, images).await }))
+            .block_on(async { execute_session_command(&core, &mut params, command, images).await });
+        self.autonomous_enabled.store(
+            params.autonomous.enabled,
+            std::sync::atomic::Ordering::Release,
+        );
+        Ok(execution)
     }
 
     /// `/refine` without a rollback: spawn the refinement child and return

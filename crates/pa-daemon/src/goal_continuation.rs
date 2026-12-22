@@ -274,19 +274,12 @@ impl AgentSessionEngine {
     /// Stop the session's current USER kernel execution out-of-band
     /// (attached or detached): the session abort path's kernel arm. No
     /// kernel (daemonless, unbuilt) is a no-op.
-    /// Whether autonomous mode is currently enabled for this session (reflects
-    /// live `/autonomous on` / `/autonomous off` toggles as well as startup
-    /// `--autonomous`).
+    /// Whether autonomous mode is currently enabled for this session (reads the
+    /// authoritative lock-free mirror synced on create and `/autonomous` toggles,
+    /// so it stays accurate even while `self.autonomous` is held across awaits).
     pub(crate) fn is_autonomous_enabled(&self) -> bool {
-        if let Ok(state) = self.autonomous.try_lock() {
-            return state.enabled;
-        }
-        self.create_resources
-            .read()
-            .expect("create resources lock")
-            .autonomous
-            .as_ref()
-            .is_some_and(|config| config.enabled == Some(true))
+        self.autonomous_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn kernel_background_bash_handle_count(&self) -> usize {
