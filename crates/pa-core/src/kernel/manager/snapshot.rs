@@ -417,7 +417,6 @@ impl Inner {
             g.restore_failure = Some(detail.to_string());
             if !protocol_repair {
                 g.pending_restore = true;
-                g.pending_rebootstrap = true;
                 g.restore_boot_hold = Some(g.completed_executions);
             }
             // Unconditional, repair or not: `reprovision_fresh_kernel`
