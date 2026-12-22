@@ -359,11 +359,11 @@ fn classify_cell(code: &str) -> CellClass {
     if all_no_op_or_import && has_no_op {
         return CellClass::Tier1NoOp;
     }
-    if has_tier1_probe {
-        return CellClass::Tier1Probe { has_inbox_read };
-    }
     if has_tier2_status {
         return CellClass::Tier2StatusCheck;
+    }
+    if has_tier1_probe {
+        return CellClass::Tier1Probe { has_inbox_read };
     }
     CellClass::Work
 }
@@ -413,56 +413,101 @@ fn is_simple_ident(s: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
-fn has_only_readonly_display_calls(expr: &str) -> bool {
-    const SAFE_CALLS: [&str; 28] = [
-        "print",
-        "len",
-        "str",
-        "repr",
-        "type",
-        "bool",
-        "int",
-        "float",
-        "sorted",
-        "list",
-        "dict",
-        "tuple",
-        "min",
-        "max",
-        "poll",
-        "tail",
-        "output",
-        "get",
-        "keys",
-        "values",
-        "items",
-        "strip",
-        "splitlines",
-        "split",
-        "join",
-        "startswith",
-        "endswith",
-        "count",
-    ];
+const SAFE_DISPLAY_CALLS: [&str; 28] = [
+    "print",
+    "len",
+    "str",
+    "repr",
+    "type",
+    "bool",
+    "int",
+    "float",
+    "sorted",
+    "list",
+    "dict",
+    "tuple",
+    "min",
+    "max",
+    "poll",
+    "tail",
+    "output",
+    "get",
+    "keys",
+    "values",
+    "items",
+    "strip",
+    "splitlines",
+    "split",
+    "join",
+    "startswith",
+    "endswith",
+    "count",
+];
+
+fn has_fstring_interpolation(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    for i in 0..bytes.len() {
+        if matches!(bytes[i], b'\'' | b'"') && i > 0 {
+            let mut p = i;
+            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
+                p -= 1;
+            }
+            let prefix = &expr[p..i];
+            if !prefix.is_empty()
+                && prefix.len() <= 2
+                && (p == 0 || !(bytes[p - 1].is_ascii_alphanumeric() || bytes[p - 1] == b'_'))
+                && prefix.bytes().any(|c| matches!(c, b'f' | b'F'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_only_allowed_calls(expr: &str, extra_allowed: &[&str]) -> bool {
+    if has_fstring_interpolation(expr) {
+        return false;
+    }
     let blanked = blank_literals_and_comments(expr);
     let bytes = blanked.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
         if b != b'(' {
             continue;
         }
-        let mut start = idx;
+        let mut end = idx;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        if matches!(bytes[end - 1], b')' | b']') {
+            return false;
+        }
+        let mut start = end;
         while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
             start -= 1;
         }
-        if start == idx {
+        if start == end {
             continue;
         }
-        let callee = &blanked[start..idx];
-        if !SAFE_CALLS.contains(&callee) {
+        let callee = &blanked[start..end];
+        if matches!(
+            callee,
+            "if" | "elif" | "while" | "return" | "yield" | "assert" | "not" | "and" | "or" | "in"
+        ) {
+            continue;
+        }
+        if !SAFE_DISPLAY_CALLS.contains(&callee) && !extra_allowed.contains(&callee) {
             return false;
         }
     }
     true
+}
+
+fn has_only_readonly_display_calls(expr: &str) -> bool {
+    has_only_allowed_calls(expr, &[])
 }
 
 fn is_readonly_display_statement(statement: &str) -> bool {
@@ -519,27 +564,7 @@ fn has_only_readonly_status_calls(statement: &str) -> bool {
         "format",
         "sum",
     ];
-    let blanked = blank_literals_and_comments(statement);
-    let bytes = blanked.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b'(' {
-            continue;
-        }
-        let mut start = idx;
-        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-            start -= 1;
-        }
-        if start == idx {
-            continue;
-        }
-        let callee = &blanked[start..idx];
-        if !EXTRA_STATUS_CALLS.contains(&callee)
-            && !has_only_readonly_display_calls(&format!("{callee}()"))
-        {
-            return false;
-        }
-    }
-    true
+    has_only_allowed_calls(statement, &EXTRA_STATUS_CALLS)
 }
 
 /// Returns `true` if `statement` is a Tier-2 read-only file/log/shell status
@@ -593,6 +618,17 @@ fn split_shell_segments(command: &str) -> Vec<&str> {
         }
         if b == b'\\' && i + 1 < bytes.len() {
             i += 2;
+            continue;
+        }
+        if b == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
+            segments.push(&command[start..i]);
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            start = i;
             continue;
         }
         if b == b'\'' || b == b'"' {
@@ -756,16 +792,16 @@ fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool
         return false;
     }
     if let Some((label, value)) = normalized
-        .split_once(':')
-        .or_else(|| normalized.split_once('='))
+        .rsplit_once(':')
+        .or_else(|| normalized.rsplit_once('='))
     {
         let label = label.trim();
         let value = value.trim();
         let short_inbox_label = !normalized.contains('\n')
-            && label.len() <= 24
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            && label.len() <= 28
+            && label.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | ':' | '[' | ']')
+            })
             && (label.contains("inbox") || label.contains("msgs") || label.contains("messages"));
         if short_inbox_label && matches!(value, "0" | "[]" | "0 []" | "none" | "empty") {
             return false;
@@ -989,24 +1025,34 @@ fn collect_bash_argument_literals(
 /// A shell command that only peeks at processes or sleeps: `ls /proc`,
 /// `pgrep`, `sleep`, or `ps` as a whole word — guarded against mutating
 /// commands (`pkill`, `kill`, `rm`, `git`, etc.).
+fn is_passive_shell_peek_segment(segment: &str) -> bool {
+    if segment.contains("ls /proc") {
+        return true;
+    }
+    let tokens = segment_command_tokens(segment);
+    let Some(cmd) = tokens.first().copied() else {
+        return false;
+    };
+    let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+    matches!(basename, "ps" | "pgrep" | "sleep")
+}
+
 fn contains_shell_peek(command: &str) -> bool {
     if has_mutating_shell_cmd(command) {
         return false;
     }
-    if command.contains("ls /proc") {
-        return true;
-    }
+    let mut saw_peek = false;
     for segment in split_shell_segments(command) {
-        let tokens = segment_command_tokens(segment);
-        let Some(cmd) = tokens.first().copied() else {
+        if segment.trim().is_empty() {
             continue;
-        };
-        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
-        if matches!(basename, "ps" | "pgrep" | "sleep") {
-            return true;
+        }
+        if is_passive_shell_peek_segment(segment) {
+            saw_peek = true;
+        } else if !is_readonly_shell_status(segment) {
+            return false;
         }
     }
-    false
+    saw_peek
 }
 
 /// The whole statement is a no-op: `pass`, `...`, or a bare literal
@@ -1846,5 +1892,47 @@ mod tests {
             d3.observe_with_streams(inbox_poll, "", "", true),
             SpinAction::None
         );
+    }
+
+    #[test]
+    fn fstring_spaced_and_parenthesized_calls_and_compound_sleep_script_are_work() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("print(f'{next(chunks)}')\njob.poll()", "a", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("print(next (chunks))\njob.poll()", "a", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("results.append (open('data.txt').read())", "", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("(results.append)(open('data.txt').read())", "", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('sleep 1; ./run-tests.sh')", "ok", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('# don\\'t skip\\nrm -f /tmp/out')", "", true),
+                SpinAction::None
+            );
+        }
+        let mut d2 = BusyWaitSpinDetector::default();
+        for i in 0..8 {
+            assert_eq!(
+                d2.observe_with_output(
+                    "await asyncio.sleep(1)\nprint(open('run.log').read())",
+                    &format!("step {i}"),
+                    true,
+                ),
+                SpinAction::None
+            );
+        }
     }
 }
