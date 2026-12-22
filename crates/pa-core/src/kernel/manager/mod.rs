@@ -742,6 +742,23 @@ impl ReplKernelManager {
             .count()
     }
 
+    /// Promote every live non-persistent kernel `bash()` handle into the
+    /// headless/ACP completion hold (used when `SpinAction::EndTurn` force-ends
+    /// a polling turn while promising the model that running background work
+    /// will wake it when finished).
+    #[must_use]
+    pub fn mark_background_bash_handles_held(&self) -> usize {
+        let mut g = lock(&self.inner.guarded);
+        let mut marked = 0;
+        for activity in g.background_bash_handles.values_mut() {
+            if !activity.awaited_snapshot {
+                activity.awaited_snapshot = true;
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     pub async fn kill_awaited_bash_snapshots(&self) -> usize {
         let activity_ids: Vec<String> = lock(&self.inner.guarded)
             .background_bash_handles
@@ -749,6 +766,19 @@ impl ReplKernelManager {
             .filter(|(_, activity)| activity.awaited_snapshot)
             .map(|(id, _)| id.clone())
             .collect();
+        self.kill_bash_activity_ids(activity_ids).await
+    }
+
+    pub async fn kill_background_bash_handles(&self) -> usize {
+        let activity_ids: Vec<String> = lock(&self.inner.guarded)
+            .background_bash_handles
+            .keys()
+            .cloned()
+            .collect();
+        self.kill_bash_activity_ids(activity_ids).await
+    }
+
+    async fn kill_bash_activity_ids(&self, activity_ids: Vec<String>) -> usize {
         let mut killed = 0;
         for activity_id in activity_ids {
             if self

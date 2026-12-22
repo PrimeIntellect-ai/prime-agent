@@ -295,6 +295,12 @@ impl IpythonKernelProvisioner {
             .map_or(0, |manager| manager.pending_awaited_bash_snapshots())
     }
 
+    #[must_use]
+    pub fn mark_background_bash_handles_held(&self) -> usize {
+        self.manager()
+            .map_or(0, |manager| manager.mark_background_bash_handles_held())
+    }
+
     /// The Python skills pre-imported at kernel bootstrap.
     #[cfg(test)]
     #[must_use]

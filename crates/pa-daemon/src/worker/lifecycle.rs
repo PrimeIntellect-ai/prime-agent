@@ -974,13 +974,13 @@ impl Worker {
         if Self::headless_abort_terminal(core) {
             return false;
         }
-        let awaited = self.pending_awaited_bash_snapshots();
+        let live_bash = self.headless_bash_hold_count();
         let queued = if self.input_pauses.paused() {
             0
         } else {
             queued_completion_deliveries(core)
         };
-        core.busy || detached > 0 || awaited > 0 || queued > 0
+        core.busy || detached > 0 || live_bash > 0 || queued > 0
     }
 
     #[cfg(test)]
@@ -990,10 +990,14 @@ impl Worker {
         self.headless_background_hold_locked(&core, detached)
     }
 
-    fn pending_awaited_bash_snapshots(&self) -> usize {
-        self.agent_engine
-            .as_ref()
-            .map_or(0, |engine| engine.pending_awaited_bash_snapshots())
+    fn headless_bash_hold_count(&self) -> usize {
+        self.agent_engine.as_ref().map_or(0, |engine| {
+            if engine.is_autonomous_enabled() {
+                engine.kernel_background_bash_handle_count()
+            } else {
+                engine.pending_awaited_bash_snapshots()
+            }
+        })
     }
 
     pub(crate) async fn handle_wait_for_headless_completion(
