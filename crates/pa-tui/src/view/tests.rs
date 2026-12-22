@@ -2047,3 +2047,48 @@ fn settled_rows_survive_a_cache_roundtrip() {
         "a fresh view renders the same rows (the Took clock may move)"
     );
 }
+
+#[test]
+fn update_status_row_rejects_out_of_range_and_non_status_entries_without_panicking() {
+    let mut view = view();
+    view.push_entry(ChatEntry::User {
+        text: "hello".into(),
+    });
+    view.push_entry(ChatEntry::Status {
+        text: "initial".into(),
+        kind: crate::chat::StatusKind::Info,
+    });
+    // Render once so `layout_width > 0` and the sparse window is tail-anchored.
+    let _ = view.render_frame(80, 12);
+    assert!(view.sparse_window_is_tail_anchored());
+
+    assert!(
+        !view.update_status_row(99, "oob", crate::chat::StatusKind::Error),
+        "out-of-range index must return false without panicking"
+    );
+    assert!(
+        view.sparse_mutation.is_none(),
+        "out-of-range rejection must not arm sparse_mutation"
+    );
+
+    assert!(
+        !view.update_status_row(0, "wrong-entry", crate::chat::StatusKind::Error),
+        "non-status entry must return false"
+    );
+    assert!(
+        view.sparse_mutation.is_none(),
+        "non-status rejection must not arm sparse_mutation"
+    );
+
+    assert!(
+        view.update_status_row(1, "updated", crate::chat::StatusKind::Error),
+        "valid status entry must update and return true"
+    );
+    assert!(matches!(
+        &view.chat[1],
+        ChatEntry::Status {
+            text,
+            kind: crate::chat::StatusKind::Error,
+        } if text == "updated"
+    ));
+}
