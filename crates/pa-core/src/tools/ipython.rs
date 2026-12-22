@@ -562,7 +562,8 @@ pub async fn execute_ipython(
     }
     // The sanctioned turn-end confirmation: short, and it lands in the
     // transcript for replay of the ended turn.
-    let spin_action = observe_spin(options, code, &text);
+    let foreground_output = foreground_spin_output(&r);
+    let spin_action = observe_spin(options, code, &foreground_output);
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
@@ -617,6 +618,15 @@ pub async fn execute_ipython(
         is_error: r.status == ExecuteStatus::Error || r.status == ExecuteStatus::Aborted,
         terminate: (r.ended_turn || spin_action == SpinAction::EndTurn).then_some(true),
     })
+}
+
+fn foreground_spin_output(r: &ExecuteResult) -> String {
+    match (r.stdout.is_empty(), r.result.as_deref()) {
+        (true, None) => String::new(),
+        (false, None) => r.stdout.clone(),
+        (true, Some(res)) => res.to_string(),
+        (false, Some(res)) => format!("{}\n{res}", r.stdout),
+    }
 }
 
 fn observe_spin(options: &IpythonToolOptions, code: &str, output: &str) -> busy_wait::SpinAction {

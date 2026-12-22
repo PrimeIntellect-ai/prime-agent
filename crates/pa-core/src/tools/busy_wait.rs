@@ -115,21 +115,34 @@ impl BusyWaitSpinDetector {
         let repeated_skeleton = short && self.last_skeleton.as_deref() == Some(skeleton.as_str());
         let trimmed_out = output.trim();
 
-        let advances = match classify_cell(code) {
+        let class = classify_cell(code);
+        let mut real_inbox_delivery = false;
+        let advances = match class {
             CellClass::Tier1NoOp => has_bg_work || repeated_skeleton,
             CellClass::Tier1Probe { has_inbox_read } => {
-                if has_inbox_read && output_has_real_inbox_messages(trimmed_out) {
-                    false
+                if has_inbox_read {
+                    let key = (normalize_status_key(code), trimmed_out.to_string());
+                    let repeated_inbox_out =
+                        !trimmed_out.is_empty() && self.seen_status_outputs.contains(&key);
+                    if !trimmed_out.is_empty() {
+                        self.seen_status_outputs.insert(key);
+                    }
+                    if output_has_real_inbox_messages(trimmed_out, repeated_inbox_out) {
+                        real_inbox_delivery = true;
+                        false
+                    } else {
+                        has_bg_work || repeated_skeleton
+                    }
                 } else {
                     has_bg_work || repeated_skeleton
                 }
             }
-            CellClass::Tier2StatusCheck { is_existence_probe } => {
+            CellClass::Tier2StatusCheck => {
                 if has_bg_work {
                     let key = (normalize_status_key(code), trimmed_out.to_string());
                     let already_seen = self.seen_status_outputs.contains(&key);
                     self.seen_status_outputs.insert(key);
-                    already_seen || (is_existence_probe && is_waiting_status_output(trimmed_out))
+                    already_seen
                 } else {
                     false
                 }
@@ -142,9 +155,7 @@ impl BusyWaitSpinDetector {
         } else {
             self.streak = 0;
             self.warned = false;
-            if matches!(classify_cell(code), CellClass::Work)
-                || matches!(classify_cell(code), CellClass::Tier1Probe { has_inbox_read: true } if output_has_real_inbox_messages(trimmed_out))
-            {
+            if matches!(class, CellClass::Work) || real_inbox_delivery {
                 self.seen_status_outputs.clear();
             }
         }
@@ -268,7 +279,7 @@ pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
 enum CellClass {
     Tier1NoOp,
     Tier1Probe { has_inbox_read: bool },
-    Tier2StatusCheck { is_existence_probe: bool },
+    Tier2StatusCheck,
     Work,
 }
 
@@ -299,17 +310,18 @@ fn classify_cell(code: &str) -> CellClass {
     let mut has_tier1_probe = false;
     let mut has_inbox_read = false;
     let mut has_tier2_status = false;
-    let mut has_existence_probe = false;
-    let mut all_no_op = true;
+    let mut has_no_op = false;
+    let mut all_no_op_or_import = true;
 
     for stmt in &stmts {
         if is_no_op_statement(stmt) {
+            has_no_op = true;
             continue;
         }
-        all_no_op = false;
         if is_import_statement(stmt) {
             continue;
         }
+        all_no_op_or_import = false;
         if is_probe_statement(stmt) {
             has_tier1_probe = true;
             if blank_literals_and_comments(stmt).contains("rlm.inbox.read(") {
@@ -317,11 +329,8 @@ fn classify_cell(code: &str) -> CellClass {
             }
             continue;
         }
-        if let Some(existence) = classify_tier2_status_statement(stmt) {
+        if is_tier2_status_statement(stmt) {
             has_tier2_status = true;
-            if existence {
-                has_existence_probe = true;
-            }
             continue;
         }
         if is_readonly_display_statement(stmt) || is_bare_await_ident(stmt) {
@@ -330,16 +339,14 @@ fn classify_cell(code: &str) -> CellClass {
         return CellClass::Work;
     }
 
-    if all_no_op {
+    if all_no_op_or_import && has_no_op {
         return CellClass::Tier1NoOp;
     }
     if has_tier1_probe {
         return CellClass::Tier1Probe { has_inbox_read };
     }
     if has_tier2_status {
-        return CellClass::Tier2StatusCheck {
-            is_existence_probe: has_existence_probe,
-        };
+        return CellClass::Tier2StatusCheck;
     }
     CellClass::Work
 }
@@ -381,15 +388,34 @@ fn is_bare_await_ident(statement: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
+fn is_simple_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
 fn is_readonly_display_statement(statement: &str) -> bool {
     let trimmed = statement.trim();
+    if bash_command_literals(trimmed)
+        .iter()
+        .any(|command| has_mutating_shell_cmd(command))
+    {
+        return false;
+    }
     if trimmed.starts_with("print(") && trimmed.ends_with(')') {
         return !has_mutating_python_call(trimmed);
     }
-    // Short read-only display loop, e.g. `for m in msgs: print(m.text[:700])`.
     if let Some(after_for) = trimmed.strip_prefix("for ") {
-        if let Some((_header, body)) = after_for.split_once(':') {
+        if let Some((header, body)) = after_for.split_once(':') {
             let body = body.trim();
+            if body.is_empty() {
+                if let Some((var, iter)) = header.split_once(" in ") {
+                    return is_simple_ident(var.trim()) && is_simple_ident(iter.trim());
+                }
+                return false;
+            }
             if body.starts_with("print(") && body.ends_with(')') && !has_mutating_python_call(body)
             {
                 return true;
@@ -399,9 +425,9 @@ fn is_readonly_display_statement(statement: &str) -> bool {
     false
 }
 
-/// Returns `Some(is_existence_probe)` if `statement` is a Tier-2 read-only
-/// file/log/shell status check; `None` otherwise.
-fn classify_tier2_status_statement(statement: &str) -> Option<bool> {
+/// Returns `true` if `statement` is a Tier-2 read-only file/log/shell status
+/// check with no mutating shell commands.
+fn is_tier2_status_statement(statement: &str) -> bool {
     const EXISTENCE_MARKERS: [&str; 8] = [
         "os.path.exists(",
         "os.path.getsize(",
@@ -412,92 +438,138 @@ fn classify_tier2_status_statement(statement: &str) -> Option<bool> {
         "glob.glob(",
         "os.listdir(",
     ];
+    let commands = bash_command_literals(statement);
+    if commands.iter().any(|cmd| has_mutating_shell_cmd(cmd)) {
+        return false;
+    }
     let blanked = blank_literals_and_comments(statement);
     if EXISTENCE_MARKERS.iter().any(|m| blanked.contains(m)) {
-        return Some(true);
+        return true;
     }
     if blanked.contains("open(") && blanked.contains(".read(") {
-        return Some(false);
+        return true;
     }
-    let commands = bash_command_literals(statement);
-    if !commands.is_empty() {
-        let mut matched_any = false;
-        let mut is_existence = false;
-        for cmd in &commands {
-            if has_mutating_shell_cmd(cmd) {
-                return None;
-            }
-            let ex = classify_readonly_shell_status(cmd)?;
-            matched_any = true;
-            is_existence |= ex;
-        }
-        if matched_any {
-            return Some(is_existence);
+    !commands.is_empty() && commands.iter().all(|cmd| is_readonly_shell_status(cmd))
+}
+
+fn segment_command_tokens(segment: &str) -> Vec<&str> {
+    segment
+        .split_whitespace()
+        .skip_while(|tok| tok.contains('=') || *tok == "env" || *tok == "sudo")
+        .collect()
+}
+
+fn is_readonly_git_segment(tokens: &[&str]) -> bool {
+    let mut i = 1;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" {
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            break;
         }
     }
-    None
+    matches!(
+        tokens.get(i).copied(),
+        Some("status" | "diff" | "log" | "rev-parse" | "branch" | "show")
+    )
+}
+
+fn is_readonly_gh_segment(tokens: &[&str]) -> bool {
+    matches!(
+        (tokens.get(1).copied(), tokens.get(2).copied()),
+        (Some("status"), _)
+            | (
+                Some("pr" | "run" | "issue" | "release" | "workflow"),
+                Some("view" | "list" | "checks" | "status" | "diff"),
+            )
+    )
 }
 
 fn has_mutating_shell_cmd(command: &str) -> bool {
-    const MUTATING_CMDS: [&str; 23] = [
-        "kill", "pkill", "killall", "rm", "mv", "cp", "git", "cargo", "pytest", "unittest",
-        "python", "python3", "uv", "npm", "make", "chmod", "chown", "touch", "mkdir", "sed", "tee",
-        "curl", "wget",
+    const MUTATING_CMDS: [&str; 22] = [
+        "kill", "pkill", "killall", "rm", "mv", "cp", "cargo", "pytest", "unittest", "python",
+        "python3", "uv", "npm", "make", "chmod", "chown", "touch", "mkdir", "sed", "tee", "curl",
+        "wget",
     ];
     if command.contains('>') {
         return true;
     }
     for segment in command.split([';', '|', '&', '\n']) {
-        let head = segment
-            .split_whitespace()
-            .find(|tok| !tok.contains('=') && *tok != "env" && *tok != "sudo");
-        if let Some(cmd) = head {
-            let basename = cmd.rsplit('/').next().unwrap_or(cmd);
-            if MUTATING_CMDS.contains(&basename) {
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            continue;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if basename == "git" {
+            if !is_readonly_git_segment(&tokens) {
                 return true;
             }
+            continue;
+        }
+        if basename == "gh" {
+            if !is_readonly_gh_segment(&tokens) {
+                return true;
+            }
+            continue;
+        }
+        if MUTATING_CMDS.contains(&basename) {
+            return true;
         }
     }
     false
 }
 
-fn classify_readonly_shell_status(command: &str) -> Option<bool> {
-    const EXISTENCE_CMDS: [&str; 5] = ["ls", "stat", "wc", "date", "test"];
-    const CONTENT_CMDS: [&str; 4] = ["tail", "head", "cat", "grep"];
-    let first = command
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
-        .next()
+fn is_readonly_shell_status(command: &str) -> bool {
+    const READONLY_CMDS: [&str; 9] = [
+        "ls", "stat", "wc", "date", "test", "tail", "head", "cat", "grep",
+    ];
+    let first_seg = command
+        .split([';', '|', '&', '\n'])
+        .find(|seg| !seg.trim().is_empty())
         .unwrap_or_default();
-    if EXISTENCE_CMDS.contains(&first) {
-        return Some(true);
+    let tokens = segment_command_tokens(first_seg);
+    let Some(cmd) = tokens.first().copied() else {
+        return false;
+    };
+    let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+    if basename == "git" {
+        return is_readonly_git_segment(&tokens);
     }
-    if CONTENT_CMDS.contains(&first) {
-        return Some(false);
+    if basename == "gh" {
+        return is_readonly_gh_segment(&tokens);
     }
-    None
+    READONLY_CMDS.contains(&basename)
 }
 
-fn output_has_real_inbox_messages(trimmed_out: &str) -> bool {
+fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool {
     if trimmed_out.is_empty() {
         return false;
     }
-    if trimmed_out.contains("<harness_notice") {
+    if trimmed_out.contains("<harness_notice")
+        || trimmed_out.contains("RLMInboxMessage(")
+        || trimmed_out.contains("inbox_class=")
+    {
         return true;
     }
+    if repeated_out {
+        return false;
+    }
     let normalized = trimmed_out.to_ascii_lowercase();
-    !matches!(
+    if matches!(
         normalized.as_str(),
         "[]" | "0" | "none" | "0 []" | "no messages" | "empty"
-    )
-}
-
-fn is_waiting_status_output(trimmed_out: &str) -> bool {
-    let lower = trimmed_out.to_ascii_lowercase();
-    matches!(lower.as_str(), "false" | "0" | "[]" | "none")
-        || lower.contains("no such file")
-        || lower == "running"
-        || lower == "waiting"
+    ) || normalized.ends_with(": 0")
+        || normalized.ends_with(": []")
+        || normalized.ends_with(": 0 []")
+        || normalized.ends_with("= 0")
+        || normalized.ends_with("= []")
+    {
+        return false;
+    }
+    true
 }
 
 fn normalize_status_key(code: &str) -> String {
@@ -719,12 +791,20 @@ fn contains_shell_peek(command: &str) -> bool {
     if has_mutating_shell_cmd(command) {
         return false;
     }
-    if command.contains("ls /proc") || command.contains("pgrep") {
+    if command.contains("ls /proc") {
         return true;
     }
-    command
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|token| token == "ps" || token == "sleep")
+    for segment in command.split([';', '|', '&', '\n']) {
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            continue;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if matches!(basename, "ps" | "pgrep" | "sleep") {
+            return true;
+        }
+    }
+    false
 }
 
 /// The whole statement is a no-op: `pass`, `...`, or a bare literal
@@ -1225,7 +1305,8 @@ mod tests {
         );
 
         let mut d2 = BusyWaitSpinDetector::new();
-        for _ in 0..3 {
+        // First observation records the check; the 4th identical repeat warns.
+        for _ in 0..4 {
             assert_eq!(
                 d2.observe_with_output(
                     "import os\nprint(os.path.exists('p1_dump.json'))",
@@ -1313,5 +1394,149 @@ mod tests {
             );
         }
         assert_eq!(d_sleep.streak(), 3);
+    }
+
+    #[test]
+    fn sleep_in_file_path_is_not_classified_as_shell_sleep_probe() {
+        let mut d = BusyWaitSpinDetector::default();
+        for i in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    "await bash('cat /tmp/sleep/results.log')",
+                    &format!("line {i}"),
+                    true,
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn print_wrapping_mutating_shell_command_is_work_not_readonly_display() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    "await asyncio.sleep(1)\nprint(await bash('pytest'))",
+                    "ok",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_existence_checks_returning_false_do_not_advance_streak() {
+        let mut d = BusyWaitSpinDetector::default();
+        for i in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    &format!("os.path.exists('candidate_{i}.py')"),
+                    "False",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_inbox_display_loop_and_import_preamble_noop_advance_streak() {
+        let mut d = BusyWaitSpinDetector::default();
+        let multiline_inbox =
+            "msgs = await rlm.inbox.read()\nfor m in msgs:\n    print(m.text[:400])";
+        for _ in 0..3 {
+            assert_eq!(
+                d.observe_with_output(multiline_inbox, "", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d.observe_with_output(multiline_inbox, "", true),
+            SpinAction::Warn
+        );
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_output(
+                    "import time\nprint('still waiting...')",
+                    "still waiting...",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_output(
+                "import time\nprint('still waiting...')",
+                "still waiting...",
+                true
+            ),
+            SpinAction::Warn
+        );
+    }
+
+    #[test]
+    fn existence_check_combined_with_mutating_bash_is_work_and_readonly_git_gh_poll_is_tier2() {
+        let mut d = BusyWaitSpinDetector::default();
+        let combined = "if not os.path.exists('out.txt'): await bash('rm -f out.tmp')";
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output(combined, "False", true),
+                SpinAction::None
+            );
+        }
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        let git_poll = "await bash('git status --short')";
+        assert_eq!(
+            d2.observe_with_output(git_poll, "M a.rs", true),
+            SpinAction::None
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_output(git_poll, "M a.rs", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_output(git_poll, "M a.rs", true),
+            SpinAction::Warn
+        );
+
+        let mut d3 = BusyWaitSpinDetector::default();
+        let gh_poll = "await bash('gh pr checks 123')";
+        assert_eq!(
+            d3.observe_with_output(gh_poll, "pending", true),
+            SpinAction::None
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                d3.observe_with_output(gh_poll, "pending", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d3.observe_with_output(gh_poll, "pending", true),
+            SpinAction::Warn
+        );
+    }
+
+    #[test]
+    fn repeated_empty_inbox_status_banner_still_advances_streak() {
+        let mut d = BusyWaitSpinDetector::default();
+        let poll = "msgs = await rlm.inbox.read()\nprint('checking inbox:', len(msgs), msgs)";
+        for _ in 0..3 {
+            assert_eq!(
+                d.observe_with_output(poll, "checking inbox: 0 []", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d.observe_with_output(poll, "checking inbox: 0 []", true),
+            SpinAction::Warn
+        );
     }
 }
