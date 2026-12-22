@@ -22,7 +22,7 @@ use crate::skills::{
 
 /// Session-facing provenance for resolved paths, keyed by resolved path
 /// (ordered: first entry wins, matching the TS metadata map).
-pub(crate) type SourceInfoIndex = Vec<(String, SkillSourceInfo)>;
+pub(crate) type SourceInfoIndex = Vec<(PathBuf, SkillSourceInfo)>;
 
 fn metadata_source_info(metadata: &PathMetadata, path: &Path) -> SkillSourceInfo {
     SkillSourceInfo {
@@ -47,10 +47,9 @@ fn metadata_source_info(metadata: &PathMetadata, path: &Path) -> SkillSourceInfo
 /// Record provenance for every resolved resource path (first wins).
 pub(crate) fn index_source_infos(index: &mut SourceInfoIndex, resources: &[ResolvedResource]) {
     for resource in resources {
-        let key = resource.path.display().to_string();
-        if !index.iter().any(|(existing, _)| existing == &key) {
+        if !index.iter().any(|(existing, _)| existing == &resource.path) {
             index.push((
-                key,
+                resource.path.clone(),
                 metadata_source_info(&resource.metadata, &resource.path),
             ));
         }
@@ -66,10 +65,7 @@ pub(crate) fn find_source_info(
     let normalized = file_path.display().to_string();
     let canonical_target = crate::skills::loader::canonicalize_path(file_path);
     for (key, info) in index {
-        let key_path = Path::new(key);
-        if key_path == file_path
-            || crate::skills::loader::canonicalize_path(key_path) == canonical_target
-        {
+        if key == file_path || crate::skills::loader::canonicalize_path(key) == canonical_target {
             return Some(SkillSourceInfo {
                 path: normalized,
                 ..info.clone()
@@ -77,9 +73,8 @@ pub(crate) fn find_source_info(
         }
     }
     for (key, info) in index {
-        let key_path = Path::new(key);
-        if file_path.starts_with(key_path)
-            || canonical_target.starts_with(crate::skills::loader::canonicalize_path(key_path))
+        if file_path.starts_with(key)
+            || canonical_target.starts_with(crate::skills::loader::canonicalize_path(key))
         {
             return Some(SkillSourceInfo {
                 path: normalized,
@@ -92,18 +87,15 @@ pub(crate) fn find_source_info(
 
 fn index_additional_paths(index: &mut SourceInfoIndex, paths: &[PathBuf]) {
     for path in paths {
-        let key = path.display().to_string();
         let canonical = crate::skills::loader::canonicalize_path(path);
         let already_indexed = index.iter().any(|(existing, _)| {
-            let existing_path = Path::new(existing);
-            existing_path == path
-                || crate::skills::loader::canonicalize_path(existing_path) == canonical
+            existing == path || crate::skills::loader::canonicalize_path(existing) == canonical
         });
         if !already_indexed {
             index.push((
-                key.clone(),
+                path.clone(),
                 SkillSourceInfo {
-                    path: key,
+                    path: path.display().to_string(),
                     source: "cli".to_string(),
                     scope: SkillSourceScope::Temporary,
                     origin: SkillSourceOrigin::TopLevel,
