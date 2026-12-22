@@ -1312,8 +1312,8 @@ impl SessionEngine {
                 scope
                     .spawn(move || crate::resources::mcp_gating(&global_settings, &agent_dir))
                     .join()
-                    .expect("mcp_gating thread")
-            })
+                    .map_err(|_| anyhow::anyhow!("MCP gating thread panicked"))
+            })?
         } else {
             crate::resources::mcp_gating(settings.global_settings(), &self.reload_config.agent_dir)
         };
