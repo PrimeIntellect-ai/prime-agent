@@ -242,14 +242,20 @@ const CONTROLLER_BACKED_SKILLS: [(&str, &str); 3] = [
 /// controller-backed bundled skill whose host request is not registered
 /// (print/RPC builds without that wiring) drops out.
 #[must_use]
+pub fn hidden_controller_skills(handlers: &HostRequestHandlers) -> Vec<&'static str> {
+    CONTROLLER_BACKED_SKILLS
+        .iter()
+        .filter(|(_, request)| handlers.get(request).is_none())
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+#[must_use]
 pub fn model_visible_skills(skills: Vec<Skill>, handlers: &HostRequestHandlers) -> Vec<Skill> {
+    let hidden = hidden_controller_skills(handlers);
     skills
         .into_iter()
-        .filter(|skill| {
-            !CONTROLLER_BACKED_SKILLS
-                .iter()
-                .any(|(name, request)| skill.name == *name && handlers.get(request).is_none())
-        })
+        .filter(|skill| !hidden.contains(&skill.name.as_str()))
         .collect()
 }
 

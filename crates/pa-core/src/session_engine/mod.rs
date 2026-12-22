@@ -142,7 +142,7 @@ fn standard_message(message: &pa_agent::types::AgentMessage) -> Option<&pa_agent
 pub struct AgentSession {
     agent: Arc<Agent>,
     session: Arc<tokio::sync::Mutex<SessionManager>>,
-    prompt_templates: Vec<PromptTemplate>,
+    prompt_templates: std::sync::RwLock<Vec<PromptTemplate>>,
     slash_commands: SlashCommandRegistry,
     /// Harness digest inputs; `None` without harness state.
     harness_digest: Option<harness_digest::HarnessDigestContext>,
@@ -171,7 +171,7 @@ pub struct AgentSession {
     /// turn carries ahead of its own prompt row.
     pending_next_turn_rows: std::sync::Arc<std::sync::Mutex<Vec<pa_types::session::CustomMessage>>>,
     /// The skill inventory `/skill:<name>` submissions expand against.
-    skills: Vec<crate::skills::Skill>,
+    skills: std::sync::RwLock<Vec<crate::skills::Skill>>,
     /// The telemetry handle for the `skill_use_count` counter the prompt
     /// path owns (`None` in sessions without telemetry).
     skill_telemetry: Option<std::sync::Arc<telemetry::SessionTelemetry>>,
@@ -263,7 +263,7 @@ impl AgentSession {
         let this = Self {
             agent,
             session,
-            prompt_templates,
+            prompt_templates: std::sync::RwLock::new(prompt_templates),
             slash_commands: SlashCommandRegistry::builtin(),
             harness_digest,
             digest_pending: std::sync::atomic::AtomicBool::new(false),
@@ -275,7 +275,7 @@ impl AgentSession {
             compact_auto_refine: Arc::default(),
             kernel_state: None,
             pending_next_turn_rows: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            skills: Vec::new(),
+            skills: std::sync::RwLock::new(Vec::new()),
             skill_telemetry: None,
             image_model_router: None,
             compaction_summary_sink: std::sync::Mutex::new(None),
