@@ -394,11 +394,18 @@ impl AdmittedPrompt {
     }
 }
 
+fn parse_wait_for_background_jobs(params: &Value) -> Option<bool> {
+    params
+        .pointer("/_meta/waitForBackgroundJobs")
+        .and_then(Value::as_bool)
+}
+
 /// The `session/new` request params.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewSessionParams {
     pub cwd: Option<String>,
     pub mcp_servers: Vec<Value>,
+    pub wait_for_background_jobs: Option<bool>,
 }
 
 impl NewSessionParams {
@@ -412,6 +419,7 @@ impl NewSessionParams {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            wait_for_background_jobs: parse_wait_for_background_jobs(params),
         }
     }
 }
@@ -421,6 +429,7 @@ impl NewSessionParams {
 pub struct PromptParams {
     pub session_id: String,
     pub prompt: Vec<Value>,
+    pub wait_for_background_jobs: Option<bool>,
 }
 
 impl PromptParams {
@@ -436,6 +445,7 @@ impl PromptParams {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            wait_for_background_jobs: parse_wait_for_background_jobs(params),
         }
     }
 }
@@ -761,5 +771,21 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn wait_for_background_jobs_meta_parses_for_new_session_and_prompt() {
+        let new_default = NewSessionParams::parse(&json!({}));
+        assert_eq!(new_default.wait_for_background_jobs, None);
+        let new_enabled = NewSessionParams::parse(&json!({
+            "_meta": { "waitForBackgroundJobs": true }
+        }));
+        assert_eq!(new_enabled.wait_for_background_jobs, Some(true));
+        let prompt_disabled = PromptParams::parse(&json!({
+            "sessionId": "s1",
+            "prompt": [],
+            "_meta": { "waitForBackgroundJobs": false }
+        }));
+        assert_eq!(prompt_disabled.wait_for_background_jobs, Some(false));
     }
 }

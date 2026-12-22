@@ -704,6 +704,8 @@ pub enum DaemonCommand {
         active_session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_for_rlm_quiescence: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for_background_jobs: Option<bool>,
         #[serde(flatten)]
         rest: JsonMap,
     },

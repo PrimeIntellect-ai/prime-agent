@@ -749,6 +749,21 @@ impl ReplKernelManager {
             .filter(|(_, activity)| activity.awaited_snapshot)
             .map(|(id, _)| id.clone())
             .collect();
+        self.kill_bash_activity_ids(activity_ids).await
+    }
+
+    /// Stop every live non-persistent kernel `bash()` handle (never touches
+    /// `persistent=True` shells, which hold no bash-activity residency).
+    pub async fn kill_background_bash_handles(&self) -> usize {
+        let activity_ids: Vec<String> = lock(&self.inner.guarded)
+            .background_bash_handles
+            .keys()
+            .cloned()
+            .collect();
+        self.kill_bash_activity_ids(activity_ids).await
+    }
+
+    async fn kill_bash_activity_ids(&self, activity_ids: Vec<String>) -> usize {
         let mut killed = 0;
         for activity_id in activity_ids {
             if self

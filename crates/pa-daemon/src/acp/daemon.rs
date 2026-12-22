@@ -321,6 +321,7 @@ pub struct DaemonAcpOptions {
     pub product_version: String,
     /// The startup `create` built from the CLI session flags.
     pub create: DaemonCommand,
+    pub wait_for_background_jobs: bool,
 }
 
 /// The daemon session this connection is bound to: the startup create's,
@@ -370,6 +371,7 @@ pub(crate) struct HostedSession {
     /// lock is held across a steering request, so one session's steering
     /// requests run one at a time.
     steering: Arc<Mutex<HashMap<String, String>>>,
+    pub(crate) wait_for_background_jobs: bool,
 }
 
 struct ActiveTurn {
@@ -397,6 +399,7 @@ pub(crate) struct DaemonAcpState {
     pub(crate) closed_input_pause_id: Option<String>,
     pub(crate) closed_input_pause_key: Option<String>,
     pub(crate) mcp_server_names: Vec<String>,
+    pub(crate) default_wait_for_background_jobs: bool,
 }
 
 /// Serve the daemon-attached ACP mode until stdin closes. The caller
@@ -433,7 +436,10 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     });
 
     let link = Arc::new(DaemonLink::connect(&options.socket_path, "acp").await?);
-    let state = Arc::new(Mutex::new(DaemonAcpState::default()));
+    let state = Arc::new(Mutex::new(DaemonAcpState {
+        default_wait_for_background_jobs: options.wait_for_background_jobs,
+        ..DaemonAcpState::default()
+    }));
 
     {
         let link = Arc::clone(&link);
@@ -1596,6 +1602,9 @@ pub(crate) async fn admit_session(
         mapping,
         observed_children: std::collections::HashSet::new(),
         steering: Arc::default(),
+        wait_for_background_jobs: params
+            .wait_for_background_jobs
+            .unwrap_or(state.lock().await.default_wait_for_background_jobs),
     };
     // The ACP MCP servers ride the wire command, not a local manager.
     let replace_skipped = resolved.is_empty() && state.lock().await.mcp_server_names.is_empty();
@@ -2243,7 +2252,7 @@ async fn prompt_turn(
         Ok(admitted) => admitted,
         Err(error) => return prompt_block_error(&id, &error),
     };
-    let Some((hosted_daemon_session_id, producer)) =
+    let Some((hosted_daemon_session_id, (producer, session_wait_for_background_jobs))) =
         resolve_attached_daemon_session(state, |guard| {
             guard
                 .session
@@ -2252,7 +2261,10 @@ async fn prompt_turn(
                 .map(|hosted| {
                     (
                         hosted.daemon_active_session_id.clone(),
-                        Arc::clone(&hosted.producer),
+                        (
+                            Arc::clone(&hosted.producer),
+                            hosted.wait_for_background_jobs,
+                        ),
                     )
                 })
         })
@@ -2261,6 +2273,9 @@ async fn prompt_turn(
         // Admission checked the session id: a miss is a close since.
         return cancelled_response(&id);
     };
+    let wait_for_background_jobs = params
+        .wait_for_background_jobs
+        .unwrap_or(session_wait_for_background_jobs);
     let turn_id = producer.begin_prompt().await;
     // TS `abort.signal.aborted` before `promptAndWait`.
     let cancelled = turn_cancelled(&*state.lock().await, admission_id);
@@ -2359,15 +2374,20 @@ async fn prompt_turn(
     // fetch degrades to no autonomous meta (the envelope still settles
     // without a run, quiescence zeroed).
     let (autonomous_status, outstanding_background_jobs, last_turn_error) =
-        fetch_autonomous_status(link, &hosted_daemon_session_id, false)
-            .await
-            .map_or((None, 0, None), |snapshot| {
-                (
-                    Some(snapshot.status),
-                    snapshot.outstanding_background_jobs,
-                    snapshot.last_turn_error,
-                )
-            });
+        fetch_autonomous_status(
+            link,
+            &hosted_daemon_session_id,
+            false,
+            wait_for_background_jobs,
+        )
+        .await
+        .map_or((None, 0, None), |snapshot| {
+            (
+                Some(snapshot.status),
+                snapshot.outstanding_background_jobs,
+                snapshot.last_turn_error,
+            )
+        });
     // TS `abort.signal.aborted` after `waitForHeadlessCompletion`: queued
     // continuations (goal, post-compaction autonomous) run inside that wait.
     if turn_cancelled(&*state.lock().await, admission_id) {
@@ -2444,7 +2464,14 @@ async fn prompt_turn(
     // degraded status would spin the loop.
     let mut settle_retry = 0u32;
     let settled_status = loop {
-        let snapshot = match fetch_autonomous_status(link, &hosted_daemon_session_id, true).await {
+        let snapshot = match fetch_autonomous_status(
+            link,
+            &hosted_daemon_session_id,
+            true,
+            wait_for_background_jobs,
+        )
+        .await
+        {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 producer.finish_prompt(turn_id).await;
@@ -2630,12 +2657,14 @@ async fn fetch_autonomous_status(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
     wait_for_rlm_quiescence: bool,
+    wait_for_background_jobs: bool,
 ) -> anyhow::Result<HeadlessCompletionStatus> {
     let response = link
         .request_until_close(DaemonCommand::WaitForHeadlessCompletion {
             id: None,
             active_session_id: active_session_id.to_string(),
             wait_for_rlm_quiescence: wait_for_rlm_quiescence.then_some(true),
+            wait_for_background_jobs: wait_for_background_jobs.then_some(true),
             rest: Map::default(),
         })
         .await?;
@@ -2972,6 +3001,7 @@ mod tests {
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),
             steering: Arc::default(),
+            wait_for_background_jobs: false,
         }
     }
 
@@ -4778,6 +4808,7 @@ mod tests {
                     product_version: "0.0.0-test".to_string(),
                     create: serde_json::from_value(json!({ "type": "create", "config": {} }))
                         .unwrap(),
+                    wait_for_background_jobs: false,
                 };
                 crate::acp::sessions::open_saved_session(
                     &json!(1),
@@ -4867,6 +4898,7 @@ mod tests {
                     product_version: "0.0.0-test".to_string(),
                     create: serde_json::from_value(json!({ "type": "create", "config": {} }))
                         .unwrap(),
+                    wait_for_background_jobs: false,
                 };
                 crate::acp::sessions::open_saved_session(
                     &json!(2),
@@ -5075,6 +5107,7 @@ mod tests {
                     product_version: "0.0.0-test".to_string(),
                     create: serde_json::from_value(json!({ "type": "create", "config": {} }))
                         .unwrap(),
+                    wait_for_background_jobs: false,
                 };
                 crate::acp::sessions::open_saved_session(
                     &json!(3),

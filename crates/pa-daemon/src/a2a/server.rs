@@ -814,6 +814,7 @@ async fn stop_task_work(
             id: None,
             active_session_id: session.to_string(),
             wait_for_rlm_quiescence: Some(true),
+            wait_for_background_jobs: None,
             rest: Map::default(),
         })
         .await?;

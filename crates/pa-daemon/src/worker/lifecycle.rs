@@ -970,30 +970,39 @@ impl Worker {
         }
     }
 
-    fn headless_background_hold_locked(&self, core: &SessionCore, detached: usize) -> bool {
+    fn headless_background_hold_locked(
+        &self,
+        core: &SessionCore,
+        detached: usize,
+        wait_for_background_jobs: bool,
+    ) -> bool {
         if Self::headless_abort_terminal(core) {
             return false;
         }
-        let awaited = self.pending_awaited_bash_snapshots();
+        let live_bash = self.headless_bash_hold_count(wait_for_background_jobs);
         let queued = if self.input_pauses.paused() {
             0
         } else {
             queued_completion_deliveries(core)
         };
-        core.busy || detached > 0 || awaited > 0 || queued > 0
+        core.busy || detached > 0 || live_bash > 0 || queued > 0
     }
 
     #[cfg(test)]
     fn headless_background_hold(&self) -> bool {
         let detached = self.pending_detached_completions();
         let core = self.core.lock().unwrap();
-        self.headless_background_hold_locked(&core, detached)
+        self.headless_background_hold_locked(&core, detached, false)
     }
 
-    fn pending_awaited_bash_snapshots(&self) -> usize {
-        self.agent_engine
-            .as_ref()
-            .map_or(0, |engine| engine.pending_awaited_bash_snapshots())
+    fn headless_bash_hold_count(&self, wait_for_background_jobs: bool) -> usize {
+        self.agent_engine.as_ref().map_or(0, |engine| {
+            if wait_for_background_jobs || engine.is_autonomous_enabled() {
+                engine.kernel_background_bash_handle_count()
+            } else {
+                engine.pending_awaited_bash_snapshots()
+            }
+        })
     }
 
     pub(crate) async fn handle_wait_for_headless_completion(
@@ -1003,13 +1012,19 @@ impl Worker {
         if let Err(response) = self.require_created("wait_for_headless_completion") {
             return response;
         }
+        let wait_for_background_jobs = payload
+            .get("waitForBackgroundJobs")
+            .and_then(Value::as_bool)
+            == Some(true);
         // The quiescence arm owns the abort exit inside
         // `wait_until_quiescent_or_aborted`: the barrier must not answer on
         // the abort alone while cancelled children are still settling. Past
         // that wait, an abort-owned suspension ends the hold.
         self.hold_for_background_completions(
             || self.wait_until_quiescent_or_aborted(payload),
-            |core, detached| self.headless_background_hold_locked(core, detached),
+            |core, detached| {
+                self.headless_background_hold_locked(core, detached, wait_for_background_jobs)
+            },
         )
         .await;
         // The idle wait finished, so no turn holds the accounting state;

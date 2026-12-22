@@ -1,0 +1,1 @@
+- Add `--wait-for-background-jobs` and ACP `_meta.waitForBackgroundJobs` (default `false`, orthogonal to `--autonomous`) to hold headless/ACP completion until live non-persistent kernel `bash()` jobs exit and drain their completion wakes, while preserving fast-settle for default interactive ACP and `persistent=True` shells.

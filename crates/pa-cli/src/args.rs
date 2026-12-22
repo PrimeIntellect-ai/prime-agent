@@ -188,6 +188,7 @@ pub struct Args {
     pub themes: Vec<String>,
     pub no_themes: bool,
     pub no_context_files: bool,
+    pub wait_for_background_jobs: bool,
     pub autonomous: bool,
     pub autonomous_gates: Option<Vec<String>>,
     pub autonomous_gate_retries: Option<u32>,
@@ -407,6 +408,7 @@ pub fn parse_args(args: &[String]) -> Args {
             "--no-prompt-templates" | "-np" => result.no_prompt_templates = true,
             "--no-themes" => result.no_themes = true,
             "--no-context-files" | "-nc" => result.no_context_files = true,
+            "--wait-for-background-jobs" => result.wait_for_background_jobs = true,
             "--autonomous" => result.autonomous = true,
             "--autonomous-gate" => {
                 result.autonomous = true;
@@ -679,5 +681,11 @@ mod tests {
         // The u64 flags accept the same value.
         let parsed = parse(&["--autonomous-timeout-ms", "4294967296"]);
         assert_eq!(parsed.autonomous_timeout_ms, Some(4_294_967_296));
+        let default_wait = parse(&["--mode", "acp"]);
+        assert!(!default_wait.wait_for_background_jobs);
+        assert!(!default_wait.autonomous);
+        let explicit_wait = parse(&["--mode", "acp", "--wait-for-background-jobs"]);
+        assert!(explicit_wait.wait_for_background_jobs);
+        assert!(!explicit_wait.autonomous);
     }
 }

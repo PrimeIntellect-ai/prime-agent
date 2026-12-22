@@ -179,6 +179,10 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
                         id: None,
                         active_session_id: active_session_id.clone(),
                         wait_for_rlm_quiescence: Some(true),
+                        wait_for_background_jobs: options
+                            .config
+                            .wait_for_background_jobs
+                            .then_some(true),
                         rest: Map::default(),
                     },
                     NO_TIMEOUT_MS,

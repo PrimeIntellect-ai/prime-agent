@@ -455,6 +455,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
         heading: "Autonomous options",
         options: &[
             (
+                "--wait-for-background-jobs",
+                "Hold headless/ACP completion until non-persistent bash() jobs exit",
+            ),
+            (
                 "--autonomous",
                 "Continue until gates pass or a limit is reached",
             ),

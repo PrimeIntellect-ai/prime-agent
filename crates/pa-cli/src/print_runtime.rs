@@ -119,6 +119,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
         actual_cwd,
         product_version: crate::config::version().to_string(),
         create,
+        wait_for_background_jobs: options.config.wait_for_background_jobs,
     })
     .await
     .map_err(|error| format!("{error:#}"))
