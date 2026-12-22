@@ -113,9 +113,9 @@ impl SessionUi {
         F: FnOnce(&mut SessionUi, &mut AgentView) + Send + 'static,
     {
         if let Some(refusal) = self.bot_refusal("new") {
-            let _ = self.panel_tx.command_outcomes.send(Box::new(move |ui, view| {
-                ui.error_row(&refusal, view);
-            }));
+            self.run_off_loop("", async move {
+                move |ui: &mut SessionUi, view: &mut AgentView| ui.error_row(&refusal, view)
+            });
             return;
         }
         let client = self.client.clone();
@@ -197,6 +197,10 @@ impl SessionUi {
         text: &str,
         view: &mut AgentView,
     ) -> Result<()> {
+        if let Some(refusal) = self.bot_refusal(resolved.name) {
+            self.error_row(&refusal, view);
+            return Ok(());
+        }
         match resolved.name {
             // `/clear` stays the no-argument alias of `/new`.
             "new" if resolved.original_name == "clear" && !resolved.args.is_empty() => {
@@ -399,6 +403,47 @@ impl SessionUi {
             // factory surfaces on the next client start (the running
             // connection keeps the advertisement its hello was built
             // with).
+            "bots" if resolved.args.trim().is_empty() => self.open_bots_page(view),
+            "bots" => {
+                let Some(settings) = &self.client_settings else {
+                    self.note("/bots is not available in this client yet", view);
+                    return Ok(());
+                };
+                let arg = resolved.args.trim().to_lowercase();
+                match arg.as_str() {
+                    "on" | "off" => {
+                        let enabled = arg == "on";
+                        if let Err(error) = settings.set_bots_enabled(enabled) {
+                            self.error_row(&format!("{error:#}"), view);
+                            return Ok(());
+                        }
+                        self.bots_enabled = enabled;
+                        if enabled {
+                            self.spawn_bots_dock_refresh();
+                        }
+                        self.update_subagent_summary(view);
+                        let note = if enabled {
+                            "Bots are enabled: new sandbox spawns are admitted. Existing bots keep their lifecycle (collect, delete) either way."
+                        } else {
+                            "Bots are disabled: new sandbox spawns are refused. Existing bots keep their lifecycle (collect, delete) either way."
+                        };
+                        self.note(note, view);
+                    }
+                    "status" => {
+                        let note = if settings.bots_enabled() {
+                            "Bots are enabled. New sandbox spawns are admitted; run /bots off to refuse them."
+                        } else {
+                            "Bots are disabled (off by default). Run /bots on to admit new sandbox spawns."
+                        };
+                        self.note(note, view);
+                    }
+                    _ => {
+                        view.editor
+                            .set_text(&format!("/{} {}", resolved.original_name, resolved.args));
+                        self.error_row("Usage: /bots [on|off|status]", view);
+                    }
+                }
+            }
             "factory" => {
                 let arg = resolved.args.trim().to_lowercase();
                 match arg.as_str() {
@@ -565,6 +610,7 @@ impl SessionUi {
             // The auth flows run in the client process; other management subcommands
             // surface through the `mcp` CLI command instead of the TUI.
             "mcp" => self.handle_mcp_command(resolved, view).await?,
+            "secrets" => self.handle_secrets_command(resolved, view).await?,
             // `/plugins [search]` opens the `/mcp` view (this client folds the
             // catalog into it); an argument prefills its search field.
             "plugins" => {

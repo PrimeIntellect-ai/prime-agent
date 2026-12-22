@@ -190,9 +190,9 @@ impl SessionUi {
     /// Open the `/fork` selector over the session's user messages, off the UI loop.
     pub(super) fn open_fork_selector(&mut self) {
         if let Some(refusal) = self.bot_refusal("fork") {
-            let _ = self.panel_tx.command_outcomes.send(Box::new(move |ui, view| {
-                ui.error_row(&refusal, view);
-            }));
+            self.run_off_loop("", async move {
+                move |ui: &mut SessionUi, view: &mut AgentView| ui.error_row(&refusal, view)
+            });
             return;
         }
         let client = self.client.clone();
@@ -592,7 +592,10 @@ pub(super) async fn create_session(
     let session_path = match selection {
         Some(SessionSelection::Resume(path)) => Some(path.to_string_lossy().to_string()),
         Some(
-            SessionSelection::New | SessionSelection::NewChild { .. } | SessionSelection::Attach(_),
+            SessionSelection::New
+            | SessionSelection::NewChild { .. }
+            | SessionSelection::Attach(_)
+            | SessionSelection::Bot(_),
         )
         | None => None,
     };

@@ -308,7 +308,7 @@ impl SessionUi {
                 self.note(&note, view);
             }
             AuthPanelRequest::BotSecretSettled { secret } => {
-                self.finish_bot_secret(secret, view).await;
+                self.finish_bot_secret(secret, view);
             }
             AuthPanelRequest::TracesSettled { outcome, gen } => {
                 // A superseded run's late settle cannot clear a newer login: the generation guard.

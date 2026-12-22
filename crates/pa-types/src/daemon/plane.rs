@@ -154,6 +154,8 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_system_prompt",
     "get_rlm_max_depth_status",
     "get_tool_definition",
+    "tasks_list",
+    "tasks_get",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.

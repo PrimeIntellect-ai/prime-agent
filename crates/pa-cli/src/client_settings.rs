@@ -409,7 +409,7 @@ impl ClientSettings for CliClientSettings {
     /// `bots.enabled`: the hosted-sandbox spawn opt-in (unset reads
     /// as disabled).
     fn bots_enabled(&self) -> bool {
-        self.manager().get_bots_enabled()
+        self.with_manager(|manager| manager.get_bots_enabled())
     }
 
     /// `/bots on|off`: persists the gate, then reports the change on
@@ -417,11 +417,11 @@ impl ClientSettings for CliClientSettings {
     /// delivery `set_compaction_threshold_percent` uses — never
     /// awaited on the input or paint path).
     fn set_bots_enabled(&self, enabled: bool) -> Result<()> {
-        self.manager().set_bots_enabled(enabled)?;
+        self.write_setting(|manager| manager.set_bots_enabled(enabled))?;
         let settings = self.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let manager = settings.manager();
+                let manager = settings.read_manager();
                 if crate::mode::telemetry_disabled(&manager) {
                     return;
                 }

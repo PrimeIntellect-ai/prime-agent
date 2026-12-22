@@ -3,9 +3,9 @@
 
 use super::{
     key_event_to_id, mpsc, paused_heartbeat_count, picker_viewport_rows, tray_goal_label,
-    AgentView, BashActivityUpdate, BotsUpdate, CommandCatalogUpdate, DaemonCommand,
-    DockFocusSource, FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction,
-    KeyEvent, Map, Overlay, Result, SessionUi, Value,
+    AgentView, BashActivityUpdate, BotsUpdate, CommandCatalogUpdate, DockFocusSource,
+    FactoryUpdate, GoalPanel, HeartbeatsUpdate, InfoContent, InfoPanelAction, KeyEvent, Overlay,
+    Result, SessionUi, Value,
 };
 
 pub(crate) struct ActivityUpdates {

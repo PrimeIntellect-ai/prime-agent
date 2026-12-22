@@ -52,6 +52,7 @@ pub mod skills_unavailable_notice;
 pub mod slash_commands;
 pub mod state_restore_notice;
 pub mod swarm_board;
+pub(crate) mod tasks_host;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;

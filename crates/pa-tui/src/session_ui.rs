@@ -888,7 +888,9 @@ pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_
         | Overlay::Fork(_)
         | Overlay::ShareLoader(_)
         | Overlay::Reload(_)
-        | Overlay::Settings(_) => None,
+        | Overlay::Settings(_)
+        | Overlay::Secrets(_)
+        | Overlay::Bots(_) => None,
     }
 }
 

@@ -144,11 +144,7 @@ impl SessionUi {
     }
 
     /// The add flow settled: store the secret (a cancel just reopens the view).
-    pub(crate) async fn finish_bot_secret(
-        &mut self,
-        secret: Option<NewBotSecret>,
-        view: &mut AgentView,
-    ) {
+    pub(crate) fn finish_bot_secret(&mut self, secret: Option<NewBotSecret>, view: &mut AgentView) {
         view.close_overlay_if(|overlay| matches!(overlay, Overlay::AuthPanel(_)));
         let added = secret.as_ref().map(|secret| secret.name.clone());
         let command = match secret {
@@ -166,19 +162,54 @@ impl SessionUi {
                 rest: Map::default(),
             },
         };
-        self.secrets_request(view, command).await;
-        match (added, view.overlay.as_mut()) {
-            (Some(name), Some(Overlay::Secrets(secrets))) => secrets.select(&name),
-            // The view closed for the prompts: a refused add brings it back.
-            (Some(_), _) => {
-                let command = DaemonCommand::ListBotSecrets {
-                    id: None,
-                    rest: Map::default(),
-                };
-                self.secrets_request(view, command).await;
+        let client = self.client.clone();
+        self.run_off_loop("Saving secret…", async move {
+            let first = super::ui_request(&client, command).await;
+            let fallback = if first.is_err() && added.is_some() {
+                Some(
+                    super::ui_request(
+                        &client,
+                        DaemonCommand::ListBotSecrets {
+                            id: None,
+                            rest: Map::default(),
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                match first {
+                    Ok(data) => {
+                        match view.overlay.as_mut() {
+                            Some(Overlay::Secrets(secrets)) => secrets.apply(&data),
+                            _ => {
+                                view.overlay = Some(Overlay::Secrets(SecretsView::from_response(
+                                    &data,
+                                    picker_viewport_rows(view.terminal_rows()),
+                                )));
+                            }
+                        }
+                        if let (Some(name), Some(Overlay::Secrets(secrets))) =
+                            (added.as_deref(), view.overlay.as_mut())
+                        {
+                            secrets.select(name);
+                        }
+                    }
+                    Err(error) => {
+                        ui.error_row(&format!("/secrets: {error:#}"), view);
+                        if let Some(Ok(data)) = fallback {
+                            view.overlay = Some(Overlay::Secrets(SecretsView::from_response(
+                                &data,
+                                picker_viewport_rows(view.terminal_rows()),
+                            )));
+                        }
+                    }
+                }
+                ui.dirty = true;
             }
-            (None, _) => {}
-        }
+        });
     }
 }
 

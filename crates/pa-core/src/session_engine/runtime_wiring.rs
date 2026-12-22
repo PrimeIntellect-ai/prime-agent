@@ -185,6 +185,8 @@ pub fn wire_session_runtime(
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
+    let tasks_store = Arc::new(crate::tasks::TaskStore::new(agent_dir));
+    super::tasks_host::register_tasks_host_handlers(&tasks_store, &board_session_id, &mut handlers);
     super::swarm_board::register_board_host_handlers_with_hook(
         board_path.as_deref(),
         &board_session_id,
@@ -229,13 +231,15 @@ pub fn wire_session_runtime(
 /// Bundled skills whose kernel host requests are controller-backed: the
 /// skill is model-visible only when its host request is registered (the
 /// registry decides, like TS `_modelVisibleSkills` reads its controllers).
-const CONTROLLER_BACKED_SKILLS: [(&str, &str); 3] = [
+const CONTROLLER_BACKED_SKILLS: [(&str, &str); 4] = [
     // skills/agent-message sends `agent_message.send`.
     ("agent-message", "agent_message.send"),
     // skills/agent-observe sends `agent_observe.list`.
     ("agent-observe", "agent_observe.list"),
     // skills/rlm-heartbeat sends `rlm_heartbeat.create`.
     ("rlm-heartbeat", "rlm_heartbeat.create"),
+    // skills/tasks sends `tasks.create`.
+    ("tasks", "tasks.create"),
 ];
 
 /// The model-visible skill list for a final host-handler registry: a

@@ -73,7 +73,9 @@ fn bot_row(bot: &BotRow, now: u64) -> AgentsViewRow {
         descendant_count: 0,
         running_subagent_count: 0,
         expanded: false,
-        has_spawn_code: false,
+        tokens: None,
+        context_tokens: None,
+        context_window: None,
     }
 }
 

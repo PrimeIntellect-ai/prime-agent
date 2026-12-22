@@ -67,6 +67,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "awaited_bash_abort",
             "agent_roster",
             "direct_peer_transport",
+            "tasks",
         ])
     );
 

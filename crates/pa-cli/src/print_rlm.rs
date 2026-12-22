@@ -1469,6 +1469,11 @@ mod tests {
                 cwd: None,
                 spawned_by_request_id: None,
                 factory: None,
+                target: pa_core::session_engine::rlm_host::RlmSpawnTarget::Local,
+                github: None,
+                bots: false,
+                cpu: None,
+                memory_gb: None,
             })
             .await
             .expect("the child spawns");

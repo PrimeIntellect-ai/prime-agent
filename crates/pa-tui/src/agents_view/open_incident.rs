@@ -20,6 +20,7 @@ impl AgentsViewMode {
             RowKind::Subagent => self.open_subagent_row(&row),
             RowKind::Agent => self.open_row(&row, Vec::new()),
             RowKind::PersistentShell => self.open_persistent_shell(&row),
+            RowKind::Bot => self.open_bot_row(&row),
             // A program row is read-only context: the open action never fires on it.
             RowKind::Code => {}
             RowKind::Shells => {
@@ -111,7 +112,7 @@ impl AgentsViewMode {
             | RowKind::Subagent
             | RowKind::Shells
             | RowKind::FactoryRuns => self.find_subagent_root_row(&row).cloned(),
-            RowKind::Code | RowKind::PersistentShell => None,
+            RowKind::Code | RowKind::PersistentShell | RowKind::Bot => None,
         };
         let Some(agent) = agent else {
             self.set_status("Select a session to open the machines page through");
