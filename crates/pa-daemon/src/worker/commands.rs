@@ -396,14 +396,29 @@ impl Worker {
                 )
             }
             Some("awaited_bash") => {
-                let stopped = self
-                    .agent_engine
-                    .as_ref()
-                    .map_or(0, |engine| engine.kernel_background_bash_handle_count());
+                let include_all_non_persistent = payload
+                    .get("waitForBackgroundJobs")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || self
+                        .agent_engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.is_autonomous_enabled());
+                let stopped = self.agent_engine.as_ref().map_or(0, |engine| {
+                    if include_all_non_persistent {
+                        engine.kernel_background_bash_handle_count()
+                    } else {
+                        engine.pending_awaited_bash_snapshots()
+                    }
+                });
                 if let Some(engine) = self.agent_engine.as_ref() {
                     let engine = std::sync::Arc::clone(engine);
                     tokio::spawn(async move {
-                        engine.abort_background_bash_handles().await;
+                        if include_all_non_persistent {
+                            engine.abort_background_bash_handles().await;
+                        } else {
+                            engine.abort_awaited_bash_snapshots().await;
+                        }
                     });
                 }
                 response_success(

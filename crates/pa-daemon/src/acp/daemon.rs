@@ -379,6 +379,7 @@ struct ActiveTurn {
     admission_id: String,
     /// TS the per-turn `AbortController`.
     cancelled: bool,
+    wait_for_background_jobs: bool,
 }
 
 /// The ACP transport state: one hosted session at most.
@@ -963,6 +964,7 @@ struct CancelStop {
     acp_session_id: String,
     daemon_session_id: String,
     admission_id: Option<String>,
+    stop_background_bash: bool,
     done: tokio::sync::watch::Sender<bool>,
 }
 
@@ -1057,9 +1059,13 @@ async fn admit_prompt(
     // call (a slash command) must not inherit the previous turn's values.
     hosted.assistant_stop_reason = None;
     hosted.turn_usage = None;
+    let prompt_wait_for_bg = types::PromptParams::parse(params)
+        .wait_for_background_jobs
+        .unwrap_or(hosted.wait_for_background_jobs);
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
         cancelled: false,
+        wait_for_background_jobs: prompt_wait_for_bg,
     });
     Ok(admission_id)
 }
@@ -1107,10 +1113,13 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
     if hosted.cancelling {
         return CancelOrder::None;
     }
-    let admission_id = match hosted.turn.as_mut() {
+    let (admission_id, stop_background_bash) = match hosted.turn.as_mut() {
         Some(turn) => {
             turn.cancelled = true;
-            Some(turn.admission_id.clone())
+            (
+                Some(turn.admission_id.clone()),
+                turn.wait_for_background_jobs,
+            )
         }
         // The otherwise-idle cancel still reaches a parked backgrounded
         // cell: the scoped abort stops it without the queue mutation a bare
@@ -1120,7 +1129,7 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
                 daemon_session_id: hosted.daemon_active_session_id.clone(),
             }
         }
-        None => None,
+        None => (None, hosted.wait_for_background_jobs),
     };
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     hosted.cancel_task = Some(done_rx);
@@ -1129,6 +1138,7 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
         acp_session_id: hosted.acp_session_id.clone(),
         daemon_session_id: hosted.daemon_active_session_id.clone(),
         admission_id,
+        stop_background_bash,
         done: done_tx,
     })
 }
@@ -1168,8 +1178,13 @@ async fn run_cancel_stop(
 ) {
     let outcome = match acquire_stop_input_pause(link, state, &stop.acp_session_id).await {
         Ok(lease) => {
-            match stop_session_work(link, &stop.daemon_session_id, stop.admission_id.as_deref())
-                .await
+            match stop_session_work_with_background_bash(
+                link,
+                &stop.daemon_session_id,
+                stop.admission_id.as_deref(),
+                stop.stop_background_bash,
+            )
+            .await
             {
                 Ok(()) => {
                     release_session_input_pause(link, &stop.daemon_session_id, &lease.pause_id)
@@ -1223,6 +1238,15 @@ pub(crate) async fn stop_session_work(
     daemon_session_id: &str,
     admission_id: Option<&str>,
 ) -> anyhow::Result<()> {
+    stop_session_work_with_background_bash(link, daemon_session_id, admission_id, false).await
+}
+
+pub(crate) async fn stop_session_work_with_background_bash(
+    link: &Arc<DaemonLink>,
+    daemon_session_id: &str,
+    admission_id: Option<&str>,
+    stop_background_bash: bool,
+) -> anyhow::Result<()> {
     link.request_ok(DaemonCommand::AbortAndClearQueue {
         id: None,
         active_session_id: daemon_session_id.to_string(),
@@ -1248,12 +1272,16 @@ pub(crate) async fn stop_session_work(
     // peer without the capability keeps the old stop (its barrier never
     // waits for awaited bash handles).
     if link.supports_server_capability("awaited_bash_abort") {
+        let mut rest = Map::default();
+        if stop_background_bash {
+            rest.insert("waitForBackgroundJobs".to_string(), json!(true));
+        }
         let _ = link
             .request_ok(DaemonCommand::Abort {
                 id: None,
                 active_session_id: daemon_session_id.to_string(),
                 scope: Some("awaited_bash".to_string()),
-                rest: Map::default(),
+                rest,
             })
             .await;
     }
@@ -2836,7 +2864,7 @@ async fn handle_session_close(
         let _ = close_done.send(true);
         return;
     };
-    let (acp_session_id, daemon_session_id, config, producer, admission_id) = {
+    let (acp_session_id, daemon_session_id, config, producer, admission_id, stop_background_bash) = {
         let _steering = steering.lock().await;
         let mut guard = state.lock().await;
         let Some(hosted) = guard
@@ -2854,17 +2882,31 @@ async fn handle_session_close(
             turn.cancelled = true;
         }
         let admission_id = hosted.turn.as_ref().map(|turn| turn.admission_id.clone());
+        let stop_background_bash = hosted
+            .turn
+            .as_ref()
+            .map_or(hosted.wait_for_background_jobs, |turn| {
+                turn.wait_for_background_jobs
+            });
         (
             hosted.acp_session_id.clone(),
             hosted.daemon_active_session_id.clone(),
             Arc::clone(&hosted.config),
             Arc::clone(&hosted.producer),
             admission_id,
+            stop_background_bash,
         )
     };
     let close_result = match acquire_stop_input_pause(link, state, &acp_session_id).await {
         Ok(lease) => {
-            match stop_session_work(link, &daemon_session_id, admission_id.as_deref()).await {
+            match stop_session_work_with_background_bash(
+                link,
+                &daemon_session_id,
+                admission_id.as_deref(),
+                stop_background_bash,
+            )
+            .await
+            {
                 Ok(()) => {
                     // The serialized config work settles before the
                     // producer fences (TS `await configTask`).
@@ -3186,6 +3228,7 @@ mod tests {
         failed.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: false,
+            wait_for_background_jobs: false,
         });
         let failed = Arc::new(Mutex::new(failed));
         assert_eq!(
@@ -3273,6 +3316,7 @@ mod tests {
         state.lock().await.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: false,
+            wait_for_background_jobs: false,
         });
         assert_eq!(
             steer(params("one")).await["result"],
@@ -3308,6 +3352,7 @@ mod tests {
         running.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: false,
+            wait_for_background_jobs: false,
         });
         let CancelOrder::Armed(stop) = arm_cancel_locked("acp-1", &mut running) else {
             panic!("a running turn arms its stop");
@@ -3351,6 +3396,7 @@ mod tests {
         stopping.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: true,
+            wait_for_background_jobs: false,
         });
         assert!(matches!(
             arm_cancel_locked("acp-1", &mut stopping),
@@ -3383,6 +3429,7 @@ mod tests {
         with_turn.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: false,
+            wait_for_background_jobs: false,
         });
         let state = Arc::new(Mutex::new(with_turn));
         let handler = tokio::spawn({
@@ -3514,6 +3561,7 @@ mod tests {
         initial.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: false,
+            wait_for_background_jobs: false,
         });
         let state = Arc::new(Mutex::new(initial));
         let steering = Arc::clone(&state.lock().await.session.as_ref().unwrap().steering);
@@ -3680,6 +3728,7 @@ mod tests {
         hosted.turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancelled: false,
+            wait_for_background_jobs: false,
         });
         let state = Arc::new(Mutex::new(state(Some(hosted))));
         let (writer, mut commands) = mpsc::unbounded_channel::<String>();
@@ -3871,6 +3920,7 @@ mod tests {
             acp_session_id: "acp-1".to_string(),
             daemon_session_id: "daemon-1".to_string(),
             admission_id: Some("adm-1".to_string()),
+            stop_background_bash: false,
             done: tokio::sync::watch::channel(false).0,
         };
         let stop_run = tokio::spawn({

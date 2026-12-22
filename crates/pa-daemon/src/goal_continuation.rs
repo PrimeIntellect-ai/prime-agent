@@ -274,8 +274,13 @@ impl AgentSessionEngine {
     /// Stop the session's current USER kernel execution out-of-band
     /// (attached or detached): the session abort path's kernel arm. No
     /// kernel (daemonless, unbuilt) is a no-op.
-    /// Whether autonomous mode was enabled for this session (`--autonomous`).
+    /// Whether autonomous mode is currently enabled for this session (reflects
+    /// live `/autonomous on` / `/autonomous off` toggles as well as startup
+    /// `--autonomous`).
     pub(crate) fn is_autonomous_enabled(&self) -> bool {
+        if let Ok(state) = self.autonomous.try_lock() {
+            return state.enabled;
+        }
         self.create_resources
             .read()
             .expect("create resources lock")
@@ -294,9 +299,18 @@ impl AgentSessionEngine {
             .map_or(0, |manager| manager.pending_awaited_bash_snapshots())
     }
 
+    /// Stop only degraded `await bash(...)` snapshots so default interactive
+    /// cancels release their hold without killing unheld detached jobs.
+    pub(crate) async fn abort_awaited_bash_snapshots(&self) -> usize {
+        match self.kernel_manager() {
+            Some(manager) => manager.kill_awaited_bash_snapshots().await,
+            None => 0,
+        }
+    }
+
     /// Stop all live non-persistent kernel `bash()` handles so a cancelling
-    /// headless/ACP settle releases its hold without touching `persistent=True`
-    /// shells.
+    /// `--wait-for-background-jobs` or `--autonomous` settle releases its hold
+    /// without touching `persistent=True` shells.
     pub(crate) async fn abort_background_bash_handles(&self) -> usize {
         match self.kernel_manager() {
             Some(manager) => manager.kill_background_bash_handles().await,
