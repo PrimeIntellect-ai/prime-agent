@@ -32,6 +32,10 @@ pub const END_STREAK: u32 = 6;
 /// keeps distinct skeletons.
 const SHORT_LITERAL_CHARS: usize = 32;
 
+/// Constant bare `print(...)` string literals at or under this length count
+/// as no-op prints (`print("wait")`, `print("dump running, will analyze when done")`).
+const NO_OP_PRINT_LITERAL_CHARS: usize = 64;
+
 /// The maximum number of lines a cell may span and still classify as a
 /// polling cell.
 const MAX_POLLING_CELL_LINES: usize = 8;
@@ -80,6 +84,7 @@ pub struct BusyWaitSpinDetector {
     streak: u32,
     warned: bool,
     last_skeleton: Option<String>,
+    seen_status_outputs: std::collections::HashSet<(String, String)>,
 }
 
 impl BusyWaitSpinDetector {
@@ -92,19 +97,56 @@ impl BusyWaitSpinDetector {
         self.streak = 0;
         self.warned = false;
         self.last_skeleton = None;
+        self.seen_status_outputs.clear();
     }
 
     pub fn observe(&mut self, code: &str, has_bg_work: bool) -> SpinAction {
-        let polling = is_polling_cell(code, has_bg_work);
+        self.observe_with_output(code, "", has_bg_work)
+    }
+
+    pub fn observe_with_output(
+        &mut self,
+        code: &str,
+        output: &str,
+        has_bg_work: bool,
+    ) -> SpinAction {
         let short = code.len() <= MAX_POLLING_CELL_CHARS;
         let skeleton = normalize_for_spin(code);
         let repeated_skeleton = short && self.last_skeleton.as_deref() == Some(skeleton.as_str());
-        let idle_or_probe = is_idle_or_probe_cell(code);
-        if polling || (repeated_skeleton && idle_or_probe) {
+        let trimmed_out = output.trim();
+
+        let advances = match classify_cell(code) {
+            CellClass::Tier1NoOp => has_bg_work || repeated_skeleton,
+            CellClass::Tier1Probe { has_inbox_read } => {
+                if has_inbox_read && output_has_real_inbox_messages(trimmed_out) {
+                    false
+                } else {
+                    has_bg_work || repeated_skeleton
+                }
+            }
+            CellClass::Tier2StatusCheck { is_existence_probe } => {
+                if has_bg_work {
+                    let key = (normalize_status_key(code), trimmed_out.to_string());
+                    let already_seen = self.seen_status_outputs.contains(&key);
+                    self.seen_status_outputs.insert(key);
+                    already_seen || (is_existence_probe && is_waiting_status_output(trimmed_out))
+                } else {
+                    false
+                }
+            }
+            CellClass::Work => false,
+        };
+
+        if advances {
             self.streak += 1;
         } else {
             self.streak = 0;
             self.warned = false;
+            if matches!(classify_cell(code), CellClass::Work)
+                || matches!(classify_cell(code), CellClass::Tier1Probe { has_inbox_read: true } if output_has_real_inbox_messages(trimmed_out))
+            {
+                self.seen_status_outputs.clear();
+            }
         }
         self.last_skeleton = Some(skeleton);
         if self.streak >= END_STREAK {
@@ -207,6 +249,7 @@ pub fn normalize_for_spin(code: &str) -> String {
 /// `asyncio.sleep`). A cell doing real work — distinct code, edits, test
 /// runs — never classifies as polling, even when it mentions a marker in
 /// a string literal, a comment, or beside substantive statements.
+#[cfg(test)]
 #[must_use]
 pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
     if !has_bg_work {
@@ -221,17 +264,244 @@ pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
 /// literal `print(...)`) or a liveness probe. A marker inside a string
 /// literal or a comment is data, not a probe; a mixed cell — a probe
 /// beside substantive work — is real work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellClass {
+    Tier1NoOp,
+    Tier1Probe { has_inbox_read: bool },
+    Tier2StatusCheck { is_existence_probe: bool },
+    Work,
+}
+
+#[cfg(test)]
 fn is_idle_or_probe_cell(code: &str) -> bool {
+    matches!(
+        classify_cell(code),
+        CellClass::Tier1NoOp | CellClass::Tier1Probe { .. }
+    )
+}
+
+fn classify_cell(code: &str) -> CellClass {
     let trimmed = code.trim();
     if trimmed.len() > MAX_POLLING_CELL_CHARS || trimmed.lines().count() > MAX_POLLING_CELL_LINES {
-        return false;
+        return CellClass::Work;
     }
     if trimmed.is_empty() {
+        return CellClass::Tier1NoOp;
+    }
+    if has_mutating_python_call(trimmed) {
+        return CellClass::Work;
+    }
+    let stmts = statements(trimmed);
+    if stmts.is_empty() {
+        return CellClass::Tier1NoOp;
+    }
+
+    let mut has_tier1_probe = false;
+    let mut has_inbox_read = false;
+    let mut has_tier2_status = false;
+    let mut has_existence_probe = false;
+    let mut all_no_op = true;
+
+    for stmt in &stmts {
+        if is_no_op_statement(stmt) {
+            continue;
+        }
+        all_no_op = false;
+        if is_import_statement(stmt) {
+            continue;
+        }
+        if is_probe_statement(stmt) {
+            has_tier1_probe = true;
+            if blank_literals_and_comments(stmt).contains("rlm.inbox.read(") {
+                has_inbox_read = true;
+            }
+            continue;
+        }
+        if let Some(existence) = classify_tier2_status_statement(stmt) {
+            has_tier2_status = true;
+            if existence {
+                has_existence_probe = true;
+            }
+            continue;
+        }
+        if is_readonly_display_statement(stmt) || is_bare_await_ident(stmt) {
+            continue;
+        }
+        return CellClass::Work;
+    }
+
+    if all_no_op {
+        return CellClass::Tier1NoOp;
+    }
+    if has_tier1_probe {
+        return CellClass::Tier1Probe { has_inbox_read };
+    }
+    if has_tier2_status {
+        return CellClass::Tier2StatusCheck {
+            is_existence_probe: has_existence_probe,
+        };
+    }
+    CellClass::Work
+}
+
+fn has_mutating_python_call(code: &str) -> bool {
+    const MUTATORS: [&str; 12] = [
+        "edit(",
+        "apply_patch(",
+        ".write_text(",
+        ".write_bytes(",
+        ".write(",
+        ".unlink(",
+        ".mkdir(",
+        "os.remove(",
+        "shutil.",
+        "rlm.spawn(",
+        "rlm.delete_subagent(",
+        "agent_message.send(",
+    ];
+    let blanked = blank_literals_and_comments(code);
+    MUTATORS.iter().any(|m| blanked.contains(m))
+}
+
+fn is_import_statement(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    trimmed.starts_with("import ") || trimmed.starts_with("from ") && trimmed.contains(" import ")
+}
+
+fn is_bare_await_ident(statement: &str) -> bool {
+    let Some(rest) = statement.trim().strip_prefix("await ") else {
+        return false;
+    };
+    let ident = rest.trim();
+    !ident.is_empty()
+        && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && ident
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+fn is_readonly_display_statement(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    if trimmed.starts_with("print(") && trimmed.ends_with(')') {
+        return !has_mutating_python_call(trimmed);
+    }
+    // Short read-only display loop, e.g. `for m in msgs: print(m.text[:700])`.
+    if let Some(after_for) = trimmed.strip_prefix("for ") {
+        if let Some((_header, body)) = after_for.split_once(':') {
+            let body = body.trim();
+            if body.starts_with("print(") && body.ends_with(')') && !has_mutating_python_call(body)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `Some(is_existence_probe)` if `statement` is a Tier-2 read-only
+/// file/log/shell status check; `None` otherwise.
+fn classify_tier2_status_statement(statement: &str) -> Option<bool> {
+    const EXISTENCE_MARKERS: [&str; 8] = [
+        "os.path.exists(",
+        "os.path.getsize(",
+        "os.path.getmtime(",
+        "os.path.isfile(",
+        ".exists()",
+        ".stat()",
+        "glob.glob(",
+        "os.listdir(",
+    ];
+    let blanked = blank_literals_and_comments(statement);
+    if EXISTENCE_MARKERS.iter().any(|m| blanked.contains(m)) {
+        return Some(true);
+    }
+    if blanked.contains("open(") && blanked.contains(".read(") {
+        return Some(false);
+    }
+    let commands = bash_command_literals(statement);
+    if !commands.is_empty() {
+        let mut matched_any = false;
+        let mut is_existence = false;
+        for cmd in &commands {
+            if has_mutating_shell_cmd(cmd) {
+                return None;
+            }
+            let ex = classify_readonly_shell_status(cmd)?;
+            matched_any = true;
+            is_existence |= ex;
+        }
+        if matched_any {
+            return Some(is_existence);
+        }
+    }
+    None
+}
+
+fn has_mutating_shell_cmd(command: &str) -> bool {
+    const MUTATING_CMDS: [&str; 23] = [
+        "kill", "pkill", "killall", "rm", "mv", "cp", "git", "cargo", "pytest", "unittest",
+        "python", "python3", "uv", "npm", "make", "chmod", "chown", "touch", "mkdir", "sed", "tee",
+        "curl", "wget",
+    ];
+    if command.contains('>') {
         return true;
     }
-    statements(trimmed)
-        .iter()
-        .all(|statement| is_no_op_statement(statement) || is_probe_statement(statement))
+    for segment in command.split([';', '|', '&', '\n']) {
+        let head = segment
+            .split_whitespace()
+            .find(|tok| !tok.contains('=') && *tok != "env" && *tok != "sudo");
+        if let Some(cmd) = head {
+            let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+            if MUTATING_CMDS.contains(&basename) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_readonly_shell_status(command: &str) -> Option<bool> {
+    const EXISTENCE_CMDS: [&str; 5] = ["ls", "stat", "wc", "date", "test"];
+    const CONTENT_CMDS: [&str; 4] = ["tail", "head", "cat", "grep"];
+    let first = command
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
+        .next()
+        .unwrap_or_default();
+    if EXISTENCE_CMDS.contains(&first) {
+        return Some(true);
+    }
+    if CONTENT_CMDS.contains(&first) {
+        return Some(false);
+    }
+    None
+}
+
+fn output_has_real_inbox_messages(trimmed_out: &str) -> bool {
+    if trimmed_out.is_empty() {
+        return false;
+    }
+    if trimmed_out.contains("<harness_notice") {
+        return true;
+    }
+    let normalized = trimmed_out.to_ascii_lowercase();
+    !matches!(
+        normalized.as_str(),
+        "[]" | "0" | "none" | "0 []" | "no messages" | "empty"
+    )
+}
+
+fn is_waiting_status_output(trimmed_out: &str) -> bool {
+    let lower = trimmed_out.to_ascii_lowercase();
+    matches!(lower.as_str(), "false" | "0" | "[]" | "none")
+        || lower.contains("no such file")
+        || lower == "running"
+        || lower == "waiting"
+}
+
+fn normalize_status_key(code: &str) -> String {
+    code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Split a cell into top-level statements: semicolons and newlines at
@@ -442,15 +712,19 @@ fn collect_bash_argument_literals(
     i
 }
 
-/// A shell command that only peeks at processes: `ls /proc`, `pgrep`, or
-/// the `ps` command as a whole word (so "steps" and paths never match).
+/// A shell command that only peeks at processes or sleeps: `ls /proc`,
+/// `pgrep`, `sleep`, or `ps` as a whole word — guarded against mutating
+/// commands (`pkill`, `kill`, `rm`, `git`, etc.).
 fn contains_shell_peek(command: &str) -> bool {
+    if has_mutating_shell_cmd(command) {
+        return false;
+    }
     if command.contains("ls /proc") || command.contains("pgrep") {
         return true;
     }
     command
         .split(|c: char| !c.is_alphanumeric())
-        .any(|token| token == "ps")
+        .any(|token| token == "ps" || token == "sleep")
 }
 
 /// The whole statement is a no-op: `pass`, `...`, or a bare literal
@@ -529,7 +803,7 @@ fn is_literal_value(value: &str) -> bool {
     if let Some(quote) = body.chars().next() {
         if (quote == '\'' || quote == '"') && body.ends_with(quote) && body.len() >= 2 {
             let inner = &body[1..body.len() - 1];
-            return inner.chars().count() <= SHORT_LITERAL_CHARS
+            return inner.chars().count() <= NO_OP_PRINT_LITERAL_CHARS
                 && !has_unescaped_quote(inner, quote);
         }
     }
@@ -897,5 +1171,147 @@ mod tests {
         );
         assert_eq!(detector.observe("h.poll()", true), SpinAction::None);
         assert_eq!(detector.observe("h.tail(50)", true), SpinAction::None);
+    }
+
+    #[test]
+    fn catches_inbox_display_loop_and_resets_when_real_messages_arrive() {
+        let mut detector = BusyWaitSpinDetector::new();
+        let cell = "msgs = await rlm.inbox.read()\nfor m in msgs: print(m.text[:700])";
+        assert_eq!(
+            detector.observe_with_output(cell, "", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(cell, "[]", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(cell, "", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(cell, "", true),
+            SpinAction::Warn
+        );
+        assert_eq!(detector.streak(), 4);
+
+        // Real inbox message arrival resets the streak immediately (zero FP).
+        assert_eq!(
+            detector.observe_with_output(
+                cell,
+                "<harness_notice kind=\"bash_completed\" pid=\"123\" exit_code=\"0\">done</harness_notice>",
+                true
+            ),
+            SpinAction::None
+        );
+        assert_eq!(detector.streak(), 0);
+    }
+
+    #[test]
+    fn catches_64_char_constant_wait_prints_and_poll_with_print_and_imports() {
+        let mut detector = BusyWaitSpinDetector::new();
+        assert_eq!(detector.observe("print(\"wait\")", true), SpinAction::None);
+        assert_eq!(
+            detector.observe("print(\"dump running, will analyze when done\")", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe("job5.poll(); print('still going')", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe("import os\nprint(os.path.exists('p1_dump.json'))", false),
+            SpinAction::None
+        );
+
+        let mut d2 = BusyWaitSpinDetector::new();
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_output(
+                    "import os\nprint(os.path.exists('p1_dump.json'))",
+                    "False",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_output(
+                "import os\nprint(os.path.exists('p1_dump.json'))",
+                "False",
+                true
+            ),
+            SpinAction::Warn
+        );
+        assert_eq!(
+            d2.observe_with_output("job5.poll(); print('still going')", "", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            d2.observe_with_output("print(\"dump running, will analyze when done\")", "", true),
+            SpinAction::EndTurn
+        );
+    }
+
+    #[test]
+    fn tier2_repeated_ls_same_output_trips_while_mutating_shell_and_distinct_cats_never_trip() {
+        // Repeated unchanged `ls -la p1_dump.json` trips at 4 (Warn) and 6 (EndTurn).
+        let mut detector = BusyWaitSpinDetector::new();
+        let ls_cell = "r = await bash('ls -la p1_dump.json'); print(r.output)";
+        let same_out = "-rw-r--r-- 1 root root 1024 Dec 21 p1_dump.json";
+        // First call records the baseline; repeats 2..=7 advance streak 1..=6.
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(detector.streak(), 0);
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::Warn
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::EndTurn
+        );
+
+        // Mutating shell command containing `ps` (`pkill -f runner.py; ps`) NEVER matches!
+        assert!(!is_polling_cell(
+            "await bash('pkill -f runner.py; ps')",
+            true
+        ));
+        let mut d_kill = BusyWaitSpinDetector::new();
+        for _ in 0..6 {
+            assert_eq!(
+                d_kill.observe_with_output("await bash('pkill -f runner.py; ps')", "ok", true),
+                SpinAction::None
+            );
+            assert_eq!(d_kill.streak(), 0);
+        }
+
+        // 1-3 deliberate asyncio.sleep calls NEVER warn (Seth 2026-12-10 directive).
+        let mut d_sleep = BusyWaitSpinDetector::new();
+        for _ in 0..3 {
+            assert_eq!(
+                d_sleep.observe_with_output("await asyncio.sleep(5)", "", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(d_sleep.streak(), 3);
     }
 }
