@@ -4,11 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use super::npm;
 use super::process::{run_command, run_command_capture};
-use super::source::{GitSource, SourceScope};
+use super::source::{
+    is_safe_git_host, is_safe_git_path, is_safe_git_ref, lexical_resolve, GitSource, SourceScope,
+};
 use super::NETWORK_TIMEOUT_MS;
 
 pub fn git_install_path(
@@ -39,6 +41,41 @@ pub fn git_install_root(scope: SourceScope, cwd: &Path, agent_dir: &Path) -> Opt
     }
 }
 
+fn validated_git_install_path(
+    source: &GitSource,
+    scope: SourceScope,
+    cwd: &Path,
+    agent_dir: &Path,
+) -> Result<PathBuf> {
+    if !is_safe_git_host(&source.host) || !is_safe_git_path(&source.path) {
+        bail!(
+            "Unsafe git package path: host={:?} path={:?}",
+            source.host,
+            source.path
+        );
+    }
+    if source.repo.starts_with('-') {
+        bail!("Unsafe git repository URL: {:?}", source.repo);
+    }
+    if let Some(git_ref) = source.r#ref.as_deref() {
+        if !is_safe_git_ref(git_ref) {
+            bail!("Unsafe git ref: {git_ref:?}");
+        }
+    }
+    let target_dir = git_install_path(source, scope, cwd, agent_dir);
+    let containment_root = git_install_root(scope, cwd, agent_dir)
+        .unwrap_or_else(|| super::temporary_dir(&format!("git-{}", source.host), None));
+    let resolved_root = lexical_resolve(cwd, &containment_root);
+    let resolved_target = lexical_resolve(cwd, &target_dir);
+    if !resolved_target.starts_with(&resolved_root) || resolved_target == resolved_root {
+        bail!(
+            "Refusing git package path outside install root: {}",
+            target_dir.display()
+        );
+    }
+    Ok(target_dir)
+}
+
 /// Clone the package repo and install its npm dependencies when present.
 pub fn install_git(
     source: &GitSource,
@@ -47,7 +84,7 @@ pub fn install_git(
     agent_dir: &Path,
     npm_command: Option<&Vec<String>>,
 ) -> Result<()> {
-    let target_dir = git_install_path(source, scope, cwd, agent_dir);
+    let target_dir = validated_git_install_path(source, scope, cwd, agent_dir)?;
     if target_dir.exists() {
         return Ok(());
     }
@@ -60,11 +97,16 @@ pub fn install_git(
 
     run_command(
         "git",
-        &["clone", &source.repo, &target_dir.display().to_string()],
+        &[
+            "clone",
+            "--",
+            &source.repo,
+            &target_dir.display().to_string(),
+        ],
         None,
     )?;
     let checkout = match source.r#ref.as_deref() {
-        Some(git_ref) => run_command("git", &["checkout", git_ref], Some(&target_dir)),
+        Some(git_ref) => run_command("git", &["checkout", git_ref, "--"], Some(&target_dir)),
         None => Ok(()),
     };
     let result = checkout.and_then(|()| install_dependencies(&target_dir, npm_command));
@@ -313,7 +355,7 @@ pub fn remove_git(
     cwd: &Path,
     agent_dir: &Path,
 ) -> Result<()> {
-    let target_dir = git_install_path(source, scope, cwd, agent_dir);
+    let target_dir = validated_git_install_path(source, scope, cwd, agent_dir)?;
     if !target_dir.exists() {
         return Ok(());
     }
@@ -352,5 +394,44 @@ fn prune_empty_git_parents(target_dir: &Path, install_root: &Path) {
             Some(parent) => current = parent,
             None => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_and_remove_reject_traversal_and_flag_refs_before_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let agent_dir = dir.path().join("agent");
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+
+        let traversal = GitSource {
+            repo: "https://evil.example/a/b".to_string(),
+            host: "evil.example".to_string(),
+            path: "../../../victim".to_string(),
+            r#ref: None,
+            pinned: false,
+        };
+        assert!(install_git(&traversal, SourceScope::User, &cwd, &agent_dir, None).is_err());
+        assert!(remove_git(&traversal, SourceScope::User, &cwd, &agent_dir).is_err());
+        assert!(
+            victim.exists(),
+            "traversal remove_git must never delete outside install root"
+        );
+
+        let flag_ref = GitSource {
+            repo: "https://github.com/user/repo".to_string(),
+            host: "github.com".to_string(),
+            path: "user/repo".to_string(),
+            r#ref: Some("--upload-pack=evil".to_string()),
+            pinned: true,
+        };
+        assert!(install_git(&flag_ref, SourceScope::User, &cwd, &agent_dir, None).is_err());
     }
 }

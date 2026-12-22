@@ -260,6 +260,66 @@ fn parse_generic_git_url(url: &str) -> Option<GitSource> {
     })
 }
 
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains('\\')
+        && !segment.contains(':')
+        && !segment.chars().any(char::is_control)
+}
+
+pub(crate) fn is_safe_git_host(host: &str) -> bool {
+    !host.is_empty()
+        && host != "."
+        && host != ".."
+        && !host.contains('/')
+        && !host.contains('\\')
+        && !host.contains(':')
+        && !host.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+pub(crate) fn is_safe_git_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && path.split('/').all(is_safe_path_segment)
+}
+
+pub(crate) fn is_safe_git_ref(git_ref: &str) -> bool {
+    !git_ref.is_empty() && !git_ref.starts_with('-') && !git_ref.chars().any(char::is_control)
+}
+
+pub(crate) fn is_safe_npm_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !pkg.contains('/') && is_safe_path_segment(scope) && is_safe_path_segment(pkg)
+    } else {
+        !name.contains('/') && is_safe_path_segment(name)
+    }
+}
+
+fn validate_git_source(source: GitSource) -> Option<GitSource> {
+    if !is_safe_git_host(&source.host)
+        || !is_safe_git_path(&source.path)
+        || source.repo.starts_with('-')
+        || !source.r#ref.as_deref().is_none_or(is_safe_git_ref)
+    {
+        return None;
+    }
+    Some(source)
+}
+
 /// Rules: with the `git:` prefix every historical shorthand form is accepted; without it only
 /// explicit protocol URLs.
 #[must_use]
@@ -294,7 +354,7 @@ pub fn parse_git_url(source: &str) -> Option<GitSource> {
                 && !split_repo.starts_with("ssh://")
                 && !split_repo.starts_with("git://")
                 && !split_repo.starts_with("git@");
-            return Some(GitSource {
+            return validate_git_source(GitSource {
                 repo: if https_prefixed {
                     format!("https://{split_repo}")
                 } else {
@@ -308,7 +368,7 @@ pub fn parse_git_url(source: &str) -> Option<GitSource> {
         }
     }
 
-    parse_generic_git_url(url)
+    parse_generic_git_url(url).and_then(validate_git_source)
 }
 
 /// `https?://`, `ssh://`, or `git://` prefix check (the TS gate for
@@ -357,11 +417,13 @@ pub fn parse_source(source: &str) -> ParsedSource {
     if let Some(spec) = source.strip_prefix("npm:") {
         let spec = spec.trim();
         let (name, version) = parse_npm_spec(spec);
-        return ParsedSource::Npm(NpmSource {
-            spec: spec.to_string(),
-            name,
-            pinned: version.is_some(),
-        });
+        if is_safe_npm_name(&name) {
+            return ParsedSource::Npm(NpmSource {
+                spec: spec.to_string(),
+                name,
+                pinned: version.is_some(),
+            });
+        }
     }
     if is_local_path(source) {
         return ParsedSource::Local(LocalSource {
@@ -574,5 +636,59 @@ mod tests {
         assert_eq!(lexical_resolve(base, "/abs"), PathBuf::from("/abs"));
         assert_eq!(path_relative(base, Path::new("/work")), "..");
         assert_eq!(path_relative(base, base), "");
+    }
+
+    #[test]
+    fn rejects_traversal_and_flag_injection_in_git_and_npm_specs() {
+        for bad_git in [
+            "git:https://evil.com/a/../../x",
+            "https://github.com/user/../../x",
+            "git:https://evil.com/a/./b",
+            "git:https://evil.com/a//b",
+            "git:https://evil.com/a\\b",
+            "git:https://evil.com/C:/evil",
+            "git:https://../user/repo",
+            "git:https://github.com/user/repo@--upload-pack=evil",
+            "https://github.com/user/repo@-b",
+        ] {
+            assert!(
+                parse_git_url(bad_git).is_none(),
+                "expected parse_git_url to reject {bad_git:?}"
+            );
+            assert!(
+                !matches!(parse_source(bad_git), ParsedSource::Git(_)),
+                "expected parse_source not to accept {bad_git:?} as Git"
+            );
+        }
+
+        for bad_npm in [
+            "npm:../evil",
+            "npm:./evil",
+            "npm:@scope/..",
+            "npm:@../pkg",
+            "npm:a/b",
+            "npm:a\\b",
+            "npm:C:/evil",
+            "npm:-flag",
+            "npm:",
+        ] {
+            assert!(
+                !matches!(parse_source(bad_npm), ParsedSource::Npm(_)),
+                "expected parse_source not to accept {bad_npm:?} as Npm"
+            );
+        }
+
+        assert!(matches!(
+            parse_source("npm:@scope/pkg@1.2.3"),
+            ParsedSource::Npm(_)
+        ));
+        assert!(matches!(
+            parse_source("https://github.com/user/repo@v1.0.0"),
+            ParsedSource::Git(_)
+        ));
+        assert!(matches!(
+            parse_source("../relative/local-pkg"),
+            ParsedSource::Local(_)
+        ));
     }
 }

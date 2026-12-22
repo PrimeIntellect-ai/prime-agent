@@ -552,6 +552,9 @@ impl PackageManager {
         scope: SourceScope,
         temporary: bool,
     ) -> Result<()> {
+        if !super::source::is_safe_npm_name(&source.name) {
+            anyhow::bail!("Unsafe npm package name: {:?}", source.name);
+        }
         if scope == SourceScope::User && !temporary {
             self.run_npm_command(&["install", "-g", &source.spec], None)?;
             return Ok(());
