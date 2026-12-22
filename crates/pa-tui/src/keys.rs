@@ -33,7 +33,14 @@ pub fn key_event_to_id(key: &KeyEvent) -> Option<KeyId> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let super_key = key.modifiers.contains(KeyModifiers::SUPER);
-    let base = match key.code {
+    match key.code {
+        KeyCode::Char(' ') => Some(modified_name("space", ctrl, alt, shift, super_key)),
+        KeyCode::Char('\r' | '\n') | KeyCode::Enter => {
+            Some(modified_name("enter", ctrl, alt, shift, super_key))
+        }
+        KeyCode::Char('\t') | KeyCode::Tab => {
+            Some(modified_name("tab", ctrl, alt, shift, super_key))
+        }
         KeyCode::Char(c) => {
             if ctrl {
                 return Some(ctrl_char_id(c, alt, shift, super_key));
@@ -53,34 +60,21 @@ pub fn key_event_to_id(key: &KeyEvent) -> Option<KeyId> {
                 ));
             }
             if alt {
-                if c == '\r' || c == '\n' {
-                    return Some("alt+enter".into());
-                }
-                if c == ' ' {
-                    return Some("alt+space".into());
-                }
                 // rxvt-family alt+arrow encodings (TS `LEGACY_SEQUENCE_KEY_IDS`): those terminals
                 // send ESC p/n/b/f for Option+Up/Down/Left/Right, and TS parseKey maps the byte
                 // sequence before its alt+letter fallback. crossterm folds the bytes into the same
                 // Char+ALT event a real alt+letter press produces, so the mapping is mode-aware:
-                // only while the kitty protocol is inactive. The word-motion defaults carry
-                // alt+b/alt+f alongside, so the visible behavior is unchanged.
                 if !crate::enhanced_keys::kitty_active() {
                     match c {
                         'p' => return Some("alt+up".into()),
                         'n' => return Some("alt+down".into()),
                         'b' => return Some("alt+left".into()),
                         'f' => return Some("alt+right".into()),
-                        // ESC + uppercase is the rxvt alt+shift+arrow encoding: TS matches the
-                        // SHIFT+ALT uppercase event as the bare arrow identity only.
                         'B' if shift => return Some("alt+left".into()),
                         'F' if shift => return Some("alt+right".into()),
                         _ => {}
                     }
                 }
-                // Shift+alt+letter: the CSI-u alternate resolves to the produced uppercase
-                // char with SHIFT cleared, and a legacy ESC+uppercase carries the SHIFT bit —
-                // both are the TS `shift+alt+<letter>` identity.
                 let prefix = if shift || c.is_ascii_uppercase() {
                     "shift+alt+"
                 } else {
@@ -88,116 +82,22 @@ pub fn key_event_to_id(key: &KeyEvent) -> Option<KeyId> {
                 };
                 return Some(format!("{prefix}{}", c.to_ascii_lowercase()));
             }
-            if c == '\r' || c == '\n' {
-                if shift {
-                    return Some("shift+enter".into());
-                }
-                return Some("enter".into());
-            }
-            if c == '\t' {
-                return Some(if shift {
-                    "shift+tab".into()
-                } else {
-                    "tab".into()
-                });
-            }
-            if c == ' ' {
-                // parseKey maps the raw space to the `space` key id; the printable
-                // decoders (`decode_printable`) map it back for text surfaces.
-                if shift {
-                    return Some("shift+space".into());
-                }
-                return Some("space".into());
-            }
-            return Some(c.to_string());
+            Some(c.to_string())
         }
-        KeyCode::Enter => {
-            // The super prefix keeps Cmd-modified keys their own identity (unbound combos
-            // match nothing instead of falling through to the bare action and submitting).
-            if super_key {
-                let mut s = String::new();
-                if shift {
-                    s.push_str("shift+");
-                }
-                if alt {
-                    s.push_str("alt+");
-                }
-                s.push_str("super+enter");
-                return Some(s);
-            }
-            if alt {
-                "alt+enter"
-            } else if shift {
-                "shift+enter"
-            } else {
-                "enter"
-            }
-        }
-        KeyCode::Tab => {
-            if super_key {
-                return Some(if shift {
-                    "shift+super+tab".into()
-                } else {
-                    "super+tab".into()
-                });
-            }
-            if shift {
-                "shift+tab"
-            } else {
-                "tab"
-            }
-        }
-        KeyCode::Backspace => {
-            if super_key {
-                return Some(match (ctrl, alt) {
-                    (true, true) => "ctrl+alt+super+backspace".into(),
-                    (true, false) => "ctrl+super+backspace".into(),
-                    (false, true) => "alt+super+backspace".into(),
-                    (false, false) => "super+backspace".into(),
-                });
-            }
-            if alt {
-                "alt+backspace"
-            } else if ctrl {
-                // ctrl+backspace: TS maps raw 0x08 to backspace except Windows Terminal.
-                return Some("ctrl+backspace".into());
-            } else {
-                "backspace"
-            }
-        }
-        KeyCode::Esc => {
-            if super_key {
-                return Some("super+escape".into());
-            }
-            "escape"
-        }
-        KeyCode::Left => return Some(modified_name("left", ctrl, alt, shift, super_key)),
-        KeyCode::Right => return Some(modified_name("right", ctrl, alt, shift, super_key)),
-        KeyCode::Up => return Some(modified_name("up", ctrl, alt, shift, super_key)),
-        KeyCode::Down => return Some(modified_name("down", ctrl, alt, shift, super_key)),
-        KeyCode::Home => return Some(modified_name("home", ctrl, alt, shift, super_key)),
-        KeyCode::End => return Some(modified_name("end", ctrl, alt, shift, super_key)),
-        KeyCode::PageUp => return Some(modified_name("pageUp", ctrl, alt, shift, super_key)),
-        KeyCode::PageDown => return Some(modified_name("pageDown", ctrl, alt, shift, super_key)),
-        KeyCode::Delete => return Some(modified_name("delete", ctrl, alt, shift, super_key)),
-        KeyCode::Insert => return Some(modified_name("insert", ctrl, alt, shift, super_key)),
-        KeyCode::F(n) => return Some(modified_name(&format!("f{n}"), ctrl, alt, shift, super_key)),
-        KeyCode::BackTab => {
-            if super_key {
-                return Some(if alt {
-                    "shift+alt+super+tab".into()
-                } else {
-                    "shift+super+tab".into()
-                });
-            }
-            if alt {
-                // The merged meta-wrapped `ESC ESC [ Z` (Option+Shift+Tab with option-as-meta):
-                // TS's double-ESC branch strips alt and matches the rest, so the wrapped
-                // identity keeps the ALT.
-                return Some("shift+alt+tab".into());
-            }
-            return Some("shift+tab".into());
-        }
+        KeyCode::Backspace => Some(modified_name("backspace", ctrl, alt, shift, super_key)),
+        KeyCode::Esc => Some(modified_name("escape", ctrl, alt, shift, super_key)),
+        KeyCode::Left => Some(modified_name("left", ctrl, alt, shift, super_key)),
+        KeyCode::Right => Some(modified_name("right", ctrl, alt, shift, super_key)),
+        KeyCode::Up => Some(modified_name("up", ctrl, alt, shift, super_key)),
+        KeyCode::Down => Some(modified_name("down", ctrl, alt, shift, super_key)),
+        KeyCode::Home => Some(modified_name("home", ctrl, alt, shift, super_key)),
+        KeyCode::End => Some(modified_name("end", ctrl, alt, shift, super_key)),
+        KeyCode::PageUp => Some(modified_name("pageUp", ctrl, alt, shift, super_key)),
+        KeyCode::PageDown => Some(modified_name("pageDown", ctrl, alt, shift, super_key)),
+        KeyCode::Delete => Some(modified_name("delete", ctrl, alt, shift, super_key)),
+        KeyCode::Insert => Some(modified_name("insert", ctrl, alt, shift, super_key)),
+        KeyCode::F(n) => Some(modified_name(&format!("f{n}"), ctrl, alt, shift, super_key)),
+        KeyCode::BackTab => Some(modified_name("tab", ctrl, alt, true, super_key)),
         KeyCode::Null
         | KeyCode::CapsLock
         | KeyCode::ScrollLock
@@ -207,25 +107,10 @@ pub fn key_event_to_id(key: &KeyEvent) -> Option<KeyId> {
         | KeyCode::Menu
         | KeyCode::KeypadBegin
         | KeyCode::Modifier(_)
-        | KeyCode::Media(_) => {
-            return None;
-        }
-    };
-    Some(base.to_string())
+        | KeyCode::Media(_) => None,
+    }
 }
 
-/// The ctrl-modified character identities (TS parseKey/formatParsedKey):
-///
-/// - Shift+ctrl/alt+letter: the kitty CSI-u shifted alternate resolves to the produced uppercase
-///   char with SHIFT cleared by crossterm's parser, the no-alternate form keeps the SHIFT bit; both
-///   report the TS `shift+ctrl+<letter>` identity.
-/// - Raw LF: crossterm parses it as Ctrl+J because the app runs raw mode. TS maps `\n` to
-///   shift+enter while the kitty protocol is active (Ghostty's `shift+enter=text:\n` mapping)
-///   and to enter otherwise. A real Ctrl+J under kitty inserts the newline (TS leaves the CSI-u
-///   Ctrl+J unbound — documented divergence).
-/// - The xterm 0x1c-0x1f control-byte complement: crossterm folds it into `Char('4'..='7') + CTRL`,
-///   but TS keeps the literal ids (`\x1d` is "ctrl+]", `\x1f` is "ctrl+-"); the remap stays
-///   legacy-only, because under kitty the same events are the real CSI-u ctrl+digit keys.
 fn ctrl_char_id(c: char, alt: bool, shift: bool, super_key: bool) -> String {
     let lower = c.to_ascii_lowercase();
     let shifted = shift || c.is_ascii_uppercase();
@@ -594,6 +479,103 @@ mod tests {
         let wrapped = KeyEvent::new(KeyCode::BackTab, KeyModifiers::ALT);
         assert_eq!(key_event_to_id(&plain).as_deref(), Some("shift+tab"));
         assert_eq!(key_event_to_id(&wrapped).as_deref(), Some("shift+alt+tab"));
+    }
+
+    #[test]
+    fn modified_special_keys_and_ctrl_space_keep_every_modifier() {
+        let cases = [
+            (KeyCode::Enter, KeyModifiers::NONE, "enter"),
+            (KeyCode::Enter, KeyModifiers::SHIFT, "shift+enter"),
+            (KeyCode::Enter, KeyModifiers::CONTROL, "ctrl+enter"),
+            (KeyCode::Enter, KeyModifiers::ALT, "alt+enter"),
+            (
+                KeyCode::Enter,
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+                "shift+ctrl+enter",
+            ),
+            (
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                "ctrl+alt+enter",
+            ),
+            (
+                KeyCode::Enter,
+                KeyModifiers::SHIFT | KeyModifiers::ALT,
+                "shift+alt+enter",
+            ),
+            (KeyCode::Tab, KeyModifiers::NONE, "tab"),
+            (KeyCode::Tab, KeyModifiers::SHIFT, "shift+tab"),
+            (KeyCode::Tab, KeyModifiers::CONTROL, "ctrl+tab"),
+            (KeyCode::Tab, KeyModifiers::ALT, "alt+tab"),
+            (
+                KeyCode::Tab,
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+                "shift+ctrl+tab",
+            ),
+            (KeyCode::BackTab, KeyModifiers::CONTROL, "shift+ctrl+tab"),
+            (
+                KeyCode::BackTab,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                "shift+ctrl+alt+tab",
+            ),
+            (KeyCode::Backspace, KeyModifiers::NONE, "backspace"),
+            (KeyCode::Backspace, KeyModifiers::SHIFT, "shift+backspace"),
+            (KeyCode::Backspace, KeyModifiers::CONTROL, "ctrl+backspace"),
+            (KeyCode::Backspace, KeyModifiers::ALT, "alt+backspace"),
+            (
+                KeyCode::Backspace,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                "ctrl+alt+backspace",
+            ),
+            (
+                KeyCode::Backspace,
+                KeyModifiers::SHIFT | KeyModifiers::ALT,
+                "shift+alt+backspace",
+            ),
+            (KeyCode::Esc, KeyModifiers::NONE, "escape"),
+            (KeyCode::Esc, KeyModifiers::CONTROL, "ctrl+escape"),
+            (KeyCode::Esc, KeyModifiers::ALT, "alt+escape"),
+            (KeyCode::Esc, KeyModifiers::SHIFT, "shift+escape"),
+            (
+                KeyCode::Esc,
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                "ctrl+alt+escape",
+            ),
+            (KeyCode::Char(' '), KeyModifiers::NONE, "space"),
+            (KeyCode::Char(' '), KeyModifiers::SHIFT, "shift+space"),
+            (KeyCode::Char(' '), KeyModifiers::ALT, "alt+space"),
+            (KeyCode::Char(' '), KeyModifiers::CONTROL, "ctrl+space"),
+            (
+                KeyCode::Char(' '),
+                KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+                "shift+ctrl+space",
+            ),
+            (
+                KeyCode::Char(' '),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                "ctrl+alt+space",
+            ),
+            (KeyCode::Char(' '), KeyModifiers::SUPER, "super+space"),
+            (KeyCode::Char('\r'), KeyModifiers::CONTROL, "ctrl+enter"),
+            (KeyCode::Char('\n'), KeyModifiers::CONTROL, "ctrl+enter"),
+            (KeyCode::Char('\t'), KeyModifiers::CONTROL, "ctrl+tab"),
+            (KeyCode::Char('\t'), KeyModifiers::ALT, "alt+tab"),
+        ];
+        for (code, modifiers, expected) in cases {
+            let event = KeyEvent::new(code, modifiers);
+            assert_eq!(
+                key_event_to_id(&event).as_deref(),
+                Some(expected),
+                "code={code:?} modifiers={modifiers:?}"
+            );
+        }
+
+        let kb = crate::keybindings::KeybindingsManager::new();
+        assert!(!kb.matches("ctrl+enter", "tui.input.submit"));
+        assert!(!kb.matches("ctrl+tab", "tui.input.tab"));
+        assert!(!kb.matches("alt+tab", "tui.input.tab"));
+        assert!(!kb.matches("ctrl+escape", "app.input.clear"));
+        assert!(!kb.matches("ctrl+space", "space"));
     }
 
     /// The macOS Cmd keys arrive as the SUPER modifier under the kitty protocol

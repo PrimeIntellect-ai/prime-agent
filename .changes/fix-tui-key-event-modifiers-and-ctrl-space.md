@@ -1,0 +1,1 @@
+- Route `Enter`, `Tab`, `Backspace`, `Esc`, `BackTab`, and named printable equivalents (`' '`, `'\r'`, `'\n'`, `'\t'`) through `modified_name` in `key_event_to_id`, preserving all modifiers (such as `ctrl+tab`, `alt+tab`, `ctrl+enter`, `ctrl+escape`, `ctrl+alt+backspace`, and `shift+backspace`) and formatting `Ctrl+Space` as `ctrl+space` instead of `ctrl+ `.
