@@ -193,15 +193,18 @@ fn write_sidecar_atomically(payload_path: &Path, mac: &str) -> io::Result<()> {
         let resolved = std::fs::canonicalize(parent)?;
         let dir = private_fs::open_dir_no_follow(&resolved)?;
         let mut file = private_fs::create_new_private_at(&dir, &temp_leaf)?;
-        let write = (|| {
+        let temp = resolved.join(&temp_leaf);
+        let publish = (|| {
             file.write_all(mac.as_bytes())?;
             file.write_all(b"\n")?;
-            file.sync_all()
+            file.sync_all()?;
+            drop(file);
+            crate::platform::rename_onto(&temp, &resolved.join(leaf))
         })();
-        drop(file);
-        write?;
-        let temp = resolved.join(&temp_leaf);
-        crate::platform::rename_onto(&temp, &resolved.join(leaf))?;
+        if let Err(err) = publish {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
         crate::platform::fs::sync_directory(&resolved)?;
     }
     #[cfg(not(unix))]
@@ -211,11 +214,17 @@ fn write_sidecar_atomically(payload_path: &Path, mac: &str) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        file.write_all(mac.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        crate::platform::rename_onto(&temp, &sidecar)?;
+        let publish = (|| {
+            file.write_all(mac.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            crate::platform::rename_onto(&temp, &sidecar)
+        })();
+        if let Err(err) = publish {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
     }
     Ok(())
 }

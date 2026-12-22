@@ -161,11 +161,12 @@ impl Inner {
         let current = stats_after_commit(&self.freshness_stat_probe, &cfg).await;
         // None never matches: a stalled or unavailable filesystem read (or
         // a memo armed without both stats) must not vouch for the payload.
-        let (Some(current_payload), Some(current_manifest)) = current else {
+        let (Some(current_payload), Some(current_manifest), Some(current_sidecar)) = current else {
             return None;
         };
         if Some(current_payload) != memo.payload_stat
             || Some(current_manifest) != memo.manifest_stat
+            || Some(current_sidecar) != memo.sidecar_stat
         {
             return None;
         }
@@ -199,7 +200,11 @@ impl Inner {
         user_executions: u64,
         epoch: u64,
         capture_sequence: u64,
-        mac_stats: Option<(Option<ManifestStat>, Option<ManifestStat>)>,
+        mac_stats: Option<(
+            Option<ManifestStat>,
+            Option<ManifestStat>,
+            Option<ManifestStat>,
+        )>,
     ) {
         let live_over_cap = result.skipped.iter().any(|skip| {
             skip.reason == OVER_CAP_SKIP_REASON
@@ -209,9 +214,10 @@ impl Inner {
                     .is_some_and(|pruned| pruned.contains(&skip.name))
         });
         let mut g = lock(&self.guarded);
-        if let Some((payload_stat, manifest_stat)) = mac_stats {
+        if let Some((payload_stat, manifest_stat, sidecar_stat)) = mac_stats {
             if payload_stat.is_some()
                 && manifest_stat.is_some()
+                && sidecar_stat.is_some()
                 && g.freshness_epoch == epoch
                 && g.capture_sequence == capture_sequence
             {
@@ -220,6 +226,7 @@ impl Inner {
                     epoch,
                     payload_stat,
                     manifest_stat,
+                    sidecar_stat,
                     result: result.clone(),
                     live_over_cap,
                 });
@@ -239,7 +246,11 @@ impl Inner {
     async fn commit_snapshot_mac(
         self: &Arc<Self>,
         cfg: &crate::kernel::shared::KernelSnapshotConfig,
-    ) -> Option<(Option<ManifestStat>, Option<ManifestStat>)> {
+    ) -> Option<(
+        Option<ManifestStat>,
+        Option<ManifestStat>,
+        Option<ManifestStat>,
+    )> {
         let Some(key_path) = self
             .options
             .snapshot_mac_key
@@ -251,18 +262,23 @@ impl Inner {
             );
             return None;
         };
+        let deadline = tokio::time::Instant::now() + MAC_COMMIT_TIMEOUT;
+        let Ok(guard) =
+            tokio::time::timeout_at(deadline, Arc::clone(&self.snapshot_mac_lock).lock_owned())
+                .await
+        else {
+            self.append_diagnostic("state snapshot mac write timed out");
+            self.mark_snapshot_mac_owed();
+            return None;
+        };
         let payload_path = cfg.path.clone();
         let manifest_path = cfg.manifest_path.clone();
         let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let session_id = self.options.session_id.clone().unwrap_or_default();
-        let inner = Arc::clone(self);
-        let written = tokio::time::timeout(
-            MAC_COMMIT_TIMEOUT,
+        let written = tokio::time::timeout_at(
+            deadline,
             tokio::task::spawn_blocking(move || {
-                let _guard = inner
-                    .snapshot_mac_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _guard = guard;
                 let payload_stat = snapshot_mac::commit_snapshot_mac(
                     &key_path,
                     &session_id,
@@ -270,18 +286,24 @@ impl Inner {
                     max_payload_bytes,
                 )?;
                 let manifest_stat = manifest_stat_of(&manifest_path);
-                std::io::Result::Ok((payload_stat, manifest_stat))
+                let sidecar_stat = manifest_stat_of(&snapshot_mac::mac_sidecar_path(&payload_path));
+                std::io::Result::Ok((payload_stat, manifest_stat, sidecar_stat))
             }),
         )
         .await;
         match written {
-            Ok(Ok(Ok((payload_stat, manifest_stat)))) => Some((
-                payload_stat.map(|stat| ManifestStat {
-                    mtime: stat.modified,
-                    size: stat.len,
-                }),
-                manifest_stat,
-            )),
+            Ok(Ok(Ok((payload_stat, manifest_stat, sidecar_stat)))) => {
+                self.snapshot_mac_owed
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                Some((
+                    payload_stat.map(|stat| ManifestStat {
+                        mtime: stat.modified,
+                        size: stat.len,
+                    }),
+                    manifest_stat,
+                    sidecar_stat,
+                ))
+            }
             Ok(Ok(Err(error))) => {
                 self.append_diagnostic(&format!("state snapshot mac write failed: {error}"));
                 self.mark_snapshot_mac_owed();
@@ -395,6 +417,7 @@ impl Inner {
             g.restore_failure = Some(detail.to_string());
             if !protocol_repair {
                 g.pending_restore = true;
+                g.pending_rebootstrap = true;
                 g.restore_boot_hold = Some(g.completed_executions);
             }
             // Unconditional, repair or not: `reprovision_fresh_kernel`
@@ -417,6 +440,8 @@ impl Inner {
     /// failed capture request.
     fn mark_snapshot_mac_owed(&self) {
         self.snapshot_owed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.snapshot_mac_owed
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -466,15 +491,25 @@ impl Inner {
                 return Some(self.refuse_restore(&detail, cfg.path.clone()));
             }
             Err(AuthFailure::Transient(detail)) => {
-                let deferred = self.defer_restore_over_verified_payload(
-                    &detail,
-                    cfg.path.clone(),
-                    protocol_repair,
-                );
+                self.append_diagnostic(&format!("state restore deferred: {detail}"));
+                {
+                    let mut g = lock(&self.guarded);
+                    g.restore_failure = Some(detail.clone());
+                    g.pending_restore = false;
+                    if !protocol_repair {
+                        g.restore_boot_hold = Some(g.completed_executions);
+                    }
+                    g.restore_incomplete = true;
+                }
                 return if protocol_repair {
                     None
                 } else {
-                    Some(deferred)
+                    Some(RestoreResult {
+                        restored: Vec::new(),
+                        failed: Vec::new(),
+                        load_error: Some(detail),
+                        path: cfg.path,
+                    })
                 };
             }
         }) else {
@@ -495,34 +530,50 @@ impl Inner {
                 path: cfg.path,
             });
         };
-        let staged =
-            match tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)).await {
-                Ok(Ok(staging)) => staging,
-                Ok(Err(error)) => {
-                    let deferred = self.defer_restore_over_verified_payload(
-                        &format!("snapshot staging failed: {error}"),
-                        cfg.path.clone(),
-                        protocol_repair,
-                    );
-                    return if protocol_repair {
-                        None
-                    } else {
-                        Some(deferred)
-                    };
-                }
-                Err(error) => {
-                    let deferred = self.defer_restore_over_verified_payload(
-                        &format!("snapshot staging join failed: {error}"),
-                        cfg.path.clone(),
-                        protocol_repair,
-                    );
-                    return if protocol_repair {
-                        None
-                    } else {
-                        Some(deferred)
-                    };
-                }
-            };
+        let staged = match tokio::time::timeout(
+            Duration::from_millis(auth_timeout_ms),
+            tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)),
+        )
+        .await
+        {
+            Ok(Ok(Ok(staging))) => staging,
+            Ok(Ok(Err(error))) => {
+                let deferred = self.defer_restore_over_verified_payload(
+                    &format!("snapshot staging failed: {error}"),
+                    cfg.path.clone(),
+                    protocol_repair,
+                );
+                return if protocol_repair {
+                    None
+                } else {
+                    Some(deferred)
+                };
+            }
+            Ok(Err(error)) => {
+                let deferred = self.defer_restore_over_verified_payload(
+                    &format!("snapshot staging join failed: {error}"),
+                    cfg.path.clone(),
+                    protocol_repair,
+                );
+                return if protocol_repair {
+                    None
+                } else {
+                    Some(deferred)
+                };
+            }
+            Err(_elapsed) => {
+                let deferred = self.defer_restore_over_verified_payload(
+                    "snapshot staging timed out",
+                    cfg.path.clone(),
+                    protocol_repair,
+                );
+                return if protocol_repair {
+                    None
+                } else {
+                    Some(deferred)
+                };
+            }
+        };
         let restore_path = staged.payload_path();
         let request = Request::Restore {
             path: restore_path.to_string_lossy().to_string(),
@@ -780,7 +831,7 @@ impl Inner {
             // stay unsigned through the process exit — a cleared stall
             // lands the sidecar, a live one exits bounded and fail closed.
             if self
-                .snapshot_owed
+                .snapshot_mac_owed
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
                 let cfg = self.options.snapshot.clone();
@@ -816,23 +867,32 @@ enum AuthFailure {
 async fn stats_after_commit(
     claim: &std::sync::atomic::AtomicBool,
     cfg: &crate::kernel::shared::KernelSnapshotConfig,
-) -> (Option<ManifestStat>, Option<ManifestStat>) {
+) -> (
+    Option<ManifestStat>,
+    Option<ManifestStat>,
+    Option<ManifestStat>,
+) {
     let payload = cfg.path.clone();
     let manifest = cfg.manifest_path.clone();
+    let sidecar = snapshot_mac::mac_sidecar_path(&payload);
     // Serialize: a stalled probe keeps exactly one pool task blocked, not
     // one per capture; every other caller reads as no-stats.
     if claim.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return (None, None);
+        return (None, None, None);
     }
     // A drop guard, not a trailing store: the capture future can be dropped at ANY await — a
     // cancelled probe must release the claim or the skip would stay off.
     let _guard = ProbeClaimGuard(claim);
     let probe = tokio::task::spawn_blocking(move || {
-        (manifest_stat_of(&payload), manifest_stat_of(&manifest))
+        (
+            manifest_stat_of(&payload),
+            manifest_stat_of(&manifest),
+            manifest_stat_of(&sidecar),
+        )
     });
     match tokio::time::timeout(STAT_TIMEOUT, probe).await {
-        Ok(Ok(pair)) => pair,
-        _ => (None, None),
+        Ok(Ok(triple)) => triple,
+        _ => (None, None, None),
     }
 }
 fn manifest_stat_of(path: &std::path::Path) -> Option<ManifestStat> {
