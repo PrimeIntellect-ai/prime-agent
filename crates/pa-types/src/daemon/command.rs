@@ -7,6 +7,7 @@ use super::{
     AgentMessage, DaemonClientCapability, DaemonClientId, DaemonCommandId, DaemonProtocolInfo,
     DaemonResumeCursor, Deserialize, JsonMap, Serialize, Value,
 };
+use crate::tasks::{TaskCreateInput, TaskUpdateInput};
 use std::time::Duration;
 
 /// The activity poll cadence: the interval the TUI fires its periodic
@@ -1537,6 +1538,45 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// `tasks_list` (Rust-native): the agent directory's task register in
+    /// creation order. `include_completed` keeps done/cancelled history;
+    /// the default excludes only those two.
+    TasksList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_completed: Option<bool>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `tasks_get` (Rust-native): one task by id, terminal ones included.
+    TasksGet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        task_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `tasks_create` (Rust-native): append an inbox task from the shared
+    /// [`TaskCreateInput`]; the store assigns id and timestamps.
+    TasksCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        input: TaskCreateInput,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `tasks_update` (Rust-native): patch one task from the shared
+    /// [`TaskUpdateInput`]; omitted fields stay unchanged and
+    /// `expected_revision` rejects stale edits.
+    TasksUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        task_id: String,
+        input: TaskUpdateInput,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1577,5 +1617,18 @@ mod tests {
     #[test]
     fn mark_anthropic_warning_shown_roundtrip() {
         rt::<DaemonCommand>(r#"{"type":"mark_anthropic_warning_shown","activeSessionId":"s1"}"#);
+    }
+
+    #[test]
+    fn tasks_commands_roundtrip() {
+        rt::<DaemonCommand>(r#"{"type":"tasks_list","includeCompleted":false}"#);
+        rt::<DaemonCommand>(r#"{"type":"tasks_list"}"#);
+        rt::<DaemonCommand>(r#"{"type":"tasks_get","taskId":"T-0001"}"#);
+        rt::<DaemonCommand>(
+            r#"{"type":"tasks_create","input":{"title":"Ship the release notes","description":"draft","area":"release","ownerSessionId":"durable-manager-session-id","workerSessionId":null,"nextAction":"open the draft"}}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"tasks_update","taskId":"T-0001","input":{"title":null,"description":null,"area":null,"status":"done","ownerSessionId":"","workerSessionId":null,"nextAction":null,"blocker":null,"completionNote":"PR merged","expectedRevision":3}}"#,
+        );
     }
 }

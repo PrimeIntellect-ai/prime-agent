@@ -427,6 +427,19 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "search_session_content", "query": "backoff"}"#,
     ),
     (
+        "tasks_list",
+        r#"{"type": "tasks_list", "includeCompleted": false}"#,
+    ),
+    ("tasks_get", r#"{"type": "tasks_get", "taskId": "T-0001"}"#),
+    (
+        "tasks_create",
+        r#"{"type": "tasks_create", "input": {"title": "Ship release"}}"#,
+    ),
+    (
+        "tasks_update",
+        r#"{"type": "tasks_update", "taskId": "T-0001", "input": {"status": "active"}}"#,
+    ),
+    (
         "spawn_bot",
         r#"{"type": "spawn_bot", "name": "b", "ownerSessionId": "o", "prompt": "p", "rlmMaxDepth": 1}"#,
     ),

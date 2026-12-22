@@ -899,6 +899,32 @@ impl Supervisor {
                 self.handle_commit_update_restart(&command_id, &type_name, command)
                     .await
             }
+            DaemonCommand::TasksList {
+                include_completed, ..
+            } => {
+                let response = self
+                    .handle_tasks_list(&command_id, &type_name, include_completed.unwrap_or(false))
+                    .await;
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::TasksGet { task_id, .. } => {
+                let response = self
+                    .handle_tasks_get(&command_id, &type_name, task_id)
+                    .await;
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::TasksCreate { input, .. } => {
+                let response = self
+                    .handle_tasks_create(&command_id, &type_name, input)
+                    .await;
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::TasksUpdate { task_id, input, .. } => {
+                let response = self
+                    .handle_tasks_update(&command_id, &type_name, task_id, input)
+                    .await;
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::PrepareUpdateRestart { .. } => {
                 // The update-flow coordinator's prepare RPC: accepts (or idempotently
                 // polls) the supervisor-side prepare transaction (spec §5).

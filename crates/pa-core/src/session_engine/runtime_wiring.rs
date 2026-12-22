@@ -146,6 +146,7 @@ pub fn wire_session_runtime(
         .as_ref()
         .and_then(|wiring| wiring.mutation_hook.clone());
     let cron_store = cron_store.map(|wiring| wiring.store);
+    let binding_session_id = binding.session_id.clone();
     let mut runtime = SessionRuntime::new(&session, cron_store, active_session_id, binding);
     if let Some(purge) = goal_complete_purge {
         runtime.set_goal_complete_purge(purge);
@@ -157,6 +158,12 @@ pub fn wire_session_runtime(
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
+    let tasks_store = Arc::new(crate::tasks::TaskStore::new(agent_dir));
+    super::tasks_host::register_tasks_host_handlers(
+        &tasks_store,
+        &binding_session_id,
+        &mut handlers,
+    );
     let model_registry = rlm.model_registry.unwrap_or_else(|| {
         let auth = crate::auth::AuthStorage::create(agent_dir);
         Arc::new(crate::models::registry::ModelRegistry::create(
@@ -196,13 +203,15 @@ pub fn wire_session_runtime(
 /// Bundled skills whose kernel host requests are controller-backed: the
 /// skill is model-visible only when its host request is registered (the
 /// registry decides, like TS `_modelVisibleSkills` reads its controllers).
-const CONTROLLER_BACKED_SKILLS: [(&str, &str); 3] = [
+const CONTROLLER_BACKED_SKILLS: [(&str, &str); 4] = [
     // skills/agent-message sends `agent_message.send`.
     ("agent-message", "agent_message.send"),
     // skills/agent-observe sends `agent_observe.list`.
     ("agent-observe", "agent_observe.list"),
     // skills/rlm-heartbeat sends `rlm_heartbeat.create`.
     ("rlm-heartbeat", "rlm_heartbeat.create"),
+    // skills/tasks sends `tasks.create`.
+    ("tasks", "tasks.create"),
 ];
 
 /// The model-visible skill list for a final host-handler registry: a
