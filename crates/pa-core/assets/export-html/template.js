@@ -539,9 +539,29 @@
       }
 
       function escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        return String(text == null ? '' : text)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function isSafeUrl(raw) {
+        const normalized = String(raw || '').replace(/[\x00-\x1f\x7f]/g, '').trim();
+        if (!normalized) return false;
+        const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(normalized);
+        if (!schemeMatch) {
+          return !normalized.startsWith('//');
+        }
+        const scheme = schemeMatch[1].toLowerCase();
+        return scheme === 'http' || scheme === 'https' || scheme === 'mailto';
+      }
+
+      function safeImageMimeType(raw) {
+        const candidate = String(raw || '').trim().toLowerCase();
+        if (candidate === 'image/svg+xml') return 'image/png';
+        return /^image\/[a-z0-9.+-]+$/.test(candidate) ? candidate : 'image/png';
       }
 
       /**
@@ -827,7 +847,7 @@
           const images = getResultImages();
           if (images.length === 0) return '';
           return '<div class="tool-images">' +
-            images.map(img => `<img src="data:${escapeHtml(img.mimeType || 'image/png')};base64,${escapeHtml(img.data || '')}" class="tool-image" />`).join('') +
+            images.map(img => `<img src="data:${escapeHtml(safeImageMimeType(img.mimeType))};base64,${escapeHtml(img.data || '')}" class="tool-image" />`).join('') +
             '</div>';
         };
 
@@ -1093,7 +1113,7 @@
                 if (images.length > 0) {
                   html += '<div class="message-images">';
                   for (const img of images) {
-                    html += `<img src="data:${escapeHtml(img.mimeType || 'image/png')};base64,${escapeHtml(img.data || '')}" class="message-image" />`;
+                    html += `<img src="data:${escapeHtml(safeImageMimeType(img.mimeType))};base64,${escapeHtml(img.data || '')}" class="message-image" />`;
                   }
                   html += '</div>';
                 }
@@ -1114,7 +1134,7 @@
               if (images.length > 0) {
                 html += '<div class="message-images">';
                 for (const img of images) {
-                  html += `<img src="data:${escapeHtml(img.mimeType || 'image/png')};base64,${escapeHtml(img.data || '')}" class="message-image" />`;
+                  html += `<img src="data:${escapeHtml(safeImageMimeType(img.mimeType))};base64,${escapeHtml(img.data || '')}" class="message-image" />`;
                 }
                 html += '</div>';
               }
@@ -1428,8 +1448,8 @@
         },
         renderer: {
           link(token) {
-            const href = (token.href || '').trim();
-            if (/^\s*(javascript|vbscript|data):/i.test(href)) {
+            const href = String(token.href || '').replace(/[\x00-\x1f\x7f]/g, '').trim();
+            if (!isSafeUrl(href)) {
               return this.parser.parseInline(token.tokens);
             }
             let out = '<a href="' + escapeHtml(href) + '"';
@@ -1440,8 +1460,8 @@
             return out;
           },
           image(token) {
-            const href = (token.href || '').trim();
-            if (/^\s*(javascript|vbscript|data):/i.test(href)) {
+            const href = String(token.href || '').replace(/[\x00-\x1f\x7f]/g, '').trim();
+            if (!isSafeUrl(href)) {
               return escapeHtml(token.text || '');
             }
             let out = '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(token.text || '') + '"';
