@@ -119,3 +119,20 @@ fn unsupported() -> io::Error {
         "handle-pinned private file operations require unix mode bits",
     )
 }
+
+/// Create a new owner-only directory (`0700` on Unix) through the platform wall.
+///
+/// # Errors
+///
+/// Returns any filesystem creation error (including `AlreadyExists`).
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(path)
+    }
+}

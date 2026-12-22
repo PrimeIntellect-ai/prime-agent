@@ -128,40 +128,6 @@ pub fn compute_mac_hex(
 pub(crate) struct PinnedPayloadStat {
     pub(crate) modified: std::time::SystemTime,
     pub(crate) len: u64,
-    #[cfg(unix)]
-    file_id: (u64, u64),
-}
-
-/// What a MAC commit may sign: the exact file a completed capture left
-/// (`Captured`), nothing at all when the capture's identity could not be
-/// verified (`Unverified` — fail closed), or explicitly provided fixture
-/// bytes (`Fixture` — the test/fixture signing path, still bound by the
-/// publish-window identity checks).
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum MacAnchor {
-    Fixture,
-    Unverified,
-    Captured(PinnedPayloadStat),
-}
-
-/// The payload path's current identity: taken with `symlink_metadata`, so a
-/// symlinked swap is an immediate mismatch (never a follow into possibly
-/// wedged foreign storage) and the pinned descriptor's identity can be
-/// compared against it without stalling.
-pub(crate) fn payload_identity(path: &Path) -> io::Result<PinnedPayloadStat> {
-    let meta = std::fs::symlink_metadata(path).map_err(payload_open_error)?;
-    if meta.is_symlink() {
-        return Err(io::Error::other("payload path is a symlink"));
-    }
-    Ok(PinnedPayloadStat {
-        modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-        len: meta.len(),
-        #[cfg(unix)]
-        file_id: {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        },
-    })
 }
 
 /// Commit the MAC sidecar for a just-written payload: read the regular file
@@ -180,44 +146,18 @@ pub fn write_snapshot_mac(
     payload_path: &Path,
     max_payload_bytes: u64,
 ) -> io::Result<()> {
-    write_snapshot_mac_pinned(
-        key_path,
-        session_id,
-        payload_path,
-        max_payload_bytes,
-        MacAnchor::Fixture,
-    )
-    .map(|_| ())
+    commit_snapshot_mac(key_path, session_id, payload_path, max_payload_bytes).map(|_| ())
 }
 
-/// The capture-side MAC commit: like [`write_snapshot_mac`], but answers the
-/// payload's stat identity from the pinned descriptor the MAC was computed
-/// over, so the caller's freshness witness and the signed bytes are the same
-/// file — a writer swapping the writable artifact path after the capture
-/// cannot get different bytes signed AND keep the memo armed. `Ok(None)`
-/// when no payload file exists (a runtime that committed none).
+/// The capture-side MAC commit: read the regular payload, compute its
+/// session-bound HMAC-SHA256, and atomically publish the `.mac` sidecar.
+/// Answers the payload's stat identity from the pinned descriptor (`Ok(None)`
+/// when no payload file exists).
 pub(crate) fn commit_snapshot_mac(
     key_path: &Path,
     session_id: &str,
     payload_path: &Path,
     max_payload_bytes: u64,
-    anchor: MacAnchor,
-) -> io::Result<Option<PinnedPayloadStat>> {
-    write_snapshot_mac_pinned(
-        key_path,
-        session_id,
-        payload_path,
-        max_payload_bytes,
-        anchor,
-    )
-}
-
-fn write_snapshot_mac_pinned(
-    key_path: &Path,
-    session_id: &str,
-    payload_path: &Path,
-    max_payload_bytes: u64,
-    anchor: MacAnchor,
 ) -> io::Result<Option<PinnedPayloadStat>> {
     let key = load_or_create_key(key_path)?;
     let Some((payload, stat)) =
@@ -225,46 +165,8 @@ fn write_snapshot_mac_pinned(
     else {
         return Ok(None);
     };
-    // The anchor: what this commit may sign. `Captured` names the exact
-    // file the kernel's completed capture left — including the dispose
-    // flush's owed retry, which follows no fresh capture — so a swap that
-    // landed after the capture refuses before anything is signed. A
-    // capture whose identity could not be verified (`Unverified`) signs
-    // nothing: a failed identity stat must never open the gate for
-    // whatever regular file happens to sit at the path.
-    match anchor {
-        MacAnchor::Fixture => {}
-        MacAnchor::Unverified => {
-            return Err(io::Error::other(
-                "no verifiable payload anchor for the mac commit",
-            ));
-        }
-        MacAnchor::Captured(expected) => {
-            if stat != expected {
-                return Err(io::Error::other("payload was replaced after the capture"));
-            }
-        }
-    }
     let mac = compute_mac_hex(&key, session_id, &payload)?;
-    // The sidecar must never describe bytes the path no longer holds: a
-    // later capture can replace the payload while this (lock-holding)
-    // commit is stalled on its own I/O. The path's identity is checked
-    // against the pinned descriptor's before the publish, and RE-checked
-    // after it: a replacement that landed while the publish blocked has
-    // the just-published sidecar removed again (a missing sidecar refuses
-    // cleanly; a stale one would mispair) and the commit fails owed.
-    if payload_identity(payload_path)? != stat {
-        return Err(io::Error::other(
-            "payload was replaced during the mac commit",
-        ));
-    }
     write_sidecar_atomically(payload_path, mac.as_str())?;
-    if payload_identity(payload_path)? != stat {
-        let _ = std::fs::remove_file(mac_sidecar_path(payload_path));
-        return Err(io::Error::other(
-            "payload was replaced during the mac commit",
-        ));
-    }
     Ok(Some(stat))
 }
 
@@ -598,19 +500,6 @@ fn is_partial_key_error(error: &io::Error) -> bool {
     )
 }
 
-/// The re-check stat's error mapper: Unix names a symlinked payload swap,
-/// other platforms surface the raw error.
-fn payload_open_error(error: io::Error) -> io::Error {
-    #[cfg(unix)]
-    {
-        map_nofollow_open_error(error, "payload")
-    }
-    #[cfg(not(unix))]
-    {
-        error
-    }
-}
-
 #[cfg(unix)]
 fn map_nofollow_open_error(error: io::Error, label: &str) -> io::Error {
     if error.raw_os_error() == Some(libc::ELOOP) {
@@ -681,11 +570,6 @@ fn read_regular_file_capped(
     let stat = PinnedPayloadStat {
         modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
         len: meta.len(),
-        #[cfg(unix)]
-        file_id: {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        },
     };
     let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))

@@ -411,14 +411,6 @@ struct Guarded {
     restored_namespace_skip: Option<RestoredNamespaceSkip>,
     /// The recurring freshness memo every capture entry consults (see `CaptureFreshness`).
     capture_freshness: Option<CaptureFreshness>,
-    /// The payload identity the kernel's last completed capture recorded:
-    /// `None` = no completed capture ever recorded one, `Some(None)` = the
-    /// capture's identity stat failed (stalled artifacts filesystem), and
-    /// `Some(Some(_))` = the exact file the capture left. Every MAC commit
-    /// — including the dispose flush's owed retry — signs only a recorded
-    /// identity (see `snapshot_mac::MacAnchor`).
-    #[allow(clippy::option_option)] // the tri-state IS the semantics
-    captured_payload_identity: Option<Option<crate::kernel::snapshot_mac::PinnedPayloadStat>>,
     /// Bumped by every memo invalidation, so an invalidation landing
     /// mid-capture can never be re-described by that capture's post-await arm.
     freshness_epoch: u64,
@@ -494,9 +486,6 @@ pub(crate) struct Inner {
     /// under one lock) so two overlapping captures can never leave a sidecar
     /// describing bytes a later commit already replaced.
     snapshot_mac_lock: std::sync::Mutex<()>,
-    /// Single-flight claim for the capture-side anchor stat (see
-    /// `snapshot.rs`): a stalled stat keeps exactly one pool thread.
-    anchor_stat_probe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A capture that failed stays owed (the usual cause is a detached
     /// cell holding the kernel): the cell's settle (any status, kernel
     /// alive) retries it, so the last settled namespace cannot stay
@@ -639,7 +628,6 @@ impl ReplKernelManager {
                 restored_manifest_stat: None,
                 restored_namespace_skip: None,
                 capture_freshness: None,
-                captured_payload_identity: None,
                 freshness_epoch: 0,
                 capture_sequence: 0,
                 pending_background_output: String::new(),
@@ -666,7 +654,6 @@ impl ReplKernelManager {
             flush_memo: Mutex::new(None),
             snapshot_timer: Mutex::new(None),
             snapshot_mac_lock: std::sync::Mutex::new(()),
-            anchor_stat_probe: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             snapshot_owed: std::sync::atomic::AtomicBool::new(false),
             stderr_closed: Notify::new(),
             stderr_closed_flag: AtomicBool::new(false),

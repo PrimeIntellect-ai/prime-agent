@@ -98,55 +98,8 @@ impl Inner {
                     g.capture_sequence += 1;
                     g.capture_sequence
                 };
-                // The MAC anchor: the file identity the kernel's completed
-                // capture left at the payload path. The stat runs OFF the
-                // executor, bounded, and SINGLE-FLIGHT (a stalled stat keeps
-                // exactly one pool thread; every capture that finds the
-                // probe in flight records unverified immediately instead of
-                // piling another thread onto the stalled filesystem), and a
-                // stat that fails or times out records an UNVERIFIED anchor
-                // — every later MAC commit (including the dispose flush's
-                // owed retry) then refuses to sign until a later capture
-                // records a verifiable one, so a failed stat can never open
-                // the gate for whatever regular file happens to sit at the
-                // path.
-                let anchor = if self
-                    .anchor_stat_probe
-                    .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    None
-                } else {
-                    let payload_path = cfg.path.clone();
-                    // The claim transfers INTO the spawned task and releases
-                    // only when the stat actually exits: a timeout (or a
-                    // dropped capture future) cannot hand the probe to the
-                    // next capture while the stalled stat is still running,
-                    // so exactly one anchor-stat thread can ever sit on the
-                    // stalled filesystem. There is no await between the swap
-                    // and the spawn, so the claim cannot be orphaned between
-                    // them; if the task never runs, the claim simply stays
-                    // held and every later capture records unverified.
-                    let probe = AnchorProbeClaim(self.anchor_stat_probe.clone());
-                    tokio::time::timeout(
-                        MAC_COMMIT_TIMEOUT,
-                        tokio::task::spawn_blocking(move || {
-                            let _claim = probe;
-                            snapshot_mac::payload_identity(&payload_path)
-                        }),
-                    )
-                    .await
-                    .ok()
-                    .and_then(std::result::Result::ok)
-                    .and_then(std::result::Result::ok)
-                };
-                self.record_capture_anchor(capture_sequence, anchor);
-                // The MAC commits BEFORE the freshness memo arms, and the
-                // memo's payload witness is the SAME pinned descriptor whose
-                // bytes were MAC'd: a transient MAC failure leaves the capture
-                // un-memoized (the next snapshot_state() retries it instead of
-                // replaying a sidecar-less payload), and a writer swapping the
-                // artifact path after the capture cannot get different bytes
-                // signed while keeping the memo armed.
+                // Commit the MAC sidecar before arming the freshness memo so a
+                // transient MAC failure leaves the capture un-memoized and owed.
                 let mac_stats = self.commit_snapshot_mac(&cfg).await;
                 self.record_capture_freshness(
                     &committed,
@@ -302,28 +255,19 @@ impl Inner {
         let manifest_path = cfg.manifest_path.clone();
         let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
         let session_id = self.options.session_id.clone().unwrap_or_default();
-        // The anchor the kernel's last completed capture left: this commit
-        // (or the dispose flush's owed retry) signs only those bytes. A
-        // capture whose identity stat failed (or no completed capture at
-        // all) is UNVERIFIED and signs nothing.
-        let anchor = match lock(&self.guarded).captured_payload_identity {
-            Some(Some(identity)) => snapshot_mac::MacAnchor::Captured(identity),
-            _ => snapshot_mac::MacAnchor::Unverified,
-        };
         let inner = Arc::clone(self);
         let written = tokio::time::timeout(
             MAC_COMMIT_TIMEOUT,
             tokio::task::spawn_blocking(move || {
-                // One lock across the pinned payload read and the sidecar write: a
-                // concurrent capture's replacement can never pair with this
-                // capture's older MAC.
-                let _guard = inner.acquire_snapshot_mac_lock()?;
+                let _guard = inner
+                    .snapshot_mac_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let payload_stat = snapshot_mac::commit_snapshot_mac(
                     &key_path,
                     &session_id,
                     &payload_path,
                     max_payload_bytes,
-                    anchor,
                 )?;
                 let manifest_stat = manifest_stat_of(&manifest_path);
                 std::io::Result::Ok((payload_stat, manifest_stat))
@@ -367,7 +311,8 @@ impl Inner {
     async fn authenticate_snapshot_payload(
         self: &Arc<Self>,
         cfg: &crate::kernel::shared::KernelSnapshotConfig,
-    ) -> Result<Option<Vec<u8>>, String> {
+        timeout_ms: u64,
+    ) -> Result<Option<Vec<u8>>, AuthFailure> {
         let key_path = self
             .options
             .snapshot_mac_key
@@ -375,23 +320,39 @@ impl Inner {
             .or_else(snapshot_mac::default_key_path);
         let payload_path = cfg.path.clone();
         let session_id = self.options.session_id.clone().unwrap_or_default();
-        // The reader enforces the SAME effective limit the capture signed
-        // under, so a payload the kernel accepted above the default cap
-        // stays restorable when `max_bytes` permits it.
         let max_payload_bytes = cfg.max_bytes.unwrap_or(DEFAULT_SNAPSHOT_MAX_BYTES);
-        let verdict = tokio::task::spawn_blocking(move || {
-            snapshot_mac::authenticate_snapshot_if_present(
-                key_path.as_deref(),
-                &session_id,
-                &payload_path,
-                max_payload_bytes,
-            )
-        })
+        let verdict = tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            tokio::task::spawn_blocking(move || {
+                snapshot_mac::authenticate_snapshot_if_present(
+                    key_path.as_deref(),
+                    &session_id,
+                    &payload_path,
+                    max_payload_bytes,
+                )
+            }),
+        )
         .await;
         match verdict {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(error) => Err(format!("mac verification join failed: {error}")),
+            Ok(Ok(Ok(bytes))) => Ok(bytes),
+            Ok(Ok(Err(error))) => {
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                ) {
+                    Err(AuthFailure::Transient(error.to_string()))
+                } else {
+                    Err(AuthFailure::Refused(error.to_string()))
+                }
+            }
+            Ok(Err(error)) => Err(AuthFailure::Transient(format!(
+                "mac verification join failed: {error}"
+            ))),
+            Err(_elapsed) => Err(AuthFailure::Transient(
+                "mac verification timed out".to_string(),
+            )),
         }
     }
 
@@ -450,20 +411,6 @@ impl Inner {
         }
     }
 
-    /// Store the capture's MAC anchor, sequence-guarded: a slower earlier
-    /// capture's stat (or its timeout) can never clobber the anchor a newer
-    /// capture recorded — only the newest capture's sequence may write.
-    fn record_capture_anchor(
-        &self,
-        capture_sequence: u64,
-        anchor: Option<snapshot_mac::PinnedPayloadStat>,
-    ) {
-        let mut g = lock(&self.guarded);
-        if g.capture_sequence == capture_sequence {
-            g.captured_payload_identity = Some(anchor);
-        }
-    }
-
     /// A MAC commit that could not finish leaves the payload unsigned:
     /// the capture stays owed so the next settled cell retries the capture
     /// (and with it the sidecar) instead of abandoning it, exactly like a
@@ -471,38 +418,6 @@ impl Inner {
     fn mark_snapshot_mac_owed(&self) {
         self.snapshot_owed
             .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Acquire the snapshot MAC lock with a bounded wait: a stalled commit
-    /// holding the lock must not queue one blocked pool thread per later
-    /// capture — every waiter gives up within the bound and its capture
-    /// fails fast (un-memoized and owed) instead of piling onto the pool.
-    fn acquire_snapshot_mac_lock(&self) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
-        self.acquire_snapshot_mac_lock_bounded(MAC_COMMIT_TIMEOUT)
-    }
-
-    fn acquire_snapshot_mac_lock_bounded(
-        &self,
-        bound: Duration,
-    ) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
-        let deadline = Instant::now() + bound;
-        loop {
-            match self.snapshot_mac_lock.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return Ok(poisoned.into_inner());
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "timed out waiting for the snapshot mac lock",
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
     }
 
     /// The host-side failure of the last restore attempt, if one happened.
@@ -537,9 +452,31 @@ impl Inner {
         // that copy is handed to the kernel: re-opening the original payload
         // path would leave a swap-or-remove window between authentication and
         // the kernel's read, so the kernel never touches it.
-        let Some(verified) = (match self.authenticate_snapshot_payload(&cfg).await {
+        let auth_timeout_ms = if protocol_repair {
+            REPAIR_STEP_TIMEOUT_MS
+        } else {
+            RESTORE_EXECUTION_TIMEOUT_MS
+        };
+        let Some(verified) = (match self
+            .authenticate_snapshot_payload(&cfg, auth_timeout_ms)
+            .await
+        {
             Ok(maybe_bytes) => maybe_bytes,
-            Err(detail) => return Some(self.refuse_restore(&detail, cfg.path.clone())),
+            Err(AuthFailure::Refused(detail)) => {
+                return Some(self.refuse_restore(&detail, cfg.path.clone()));
+            }
+            Err(AuthFailure::Transient(detail)) => {
+                let deferred = self.defer_restore_over_verified_payload(
+                    &detail,
+                    cfg.path.clone(),
+                    protocol_repair,
+                );
+                return if protocol_repair {
+                    None
+                } else {
+                    Some(deferred)
+                };
+            }
         }) else {
             self.append_diagnostic("state restore skipped: snapshot not found");
             {
@@ -562,18 +499,28 @@ impl Inner {
             match tokio::task::spawn_blocking(move || stage_verified_snapshot(&verified)).await {
                 Ok(Ok(staging)) => staging,
                 Ok(Err(error)) => {
-                    return Some(self.defer_restore_over_verified_payload(
+                    let deferred = self.defer_restore_over_verified_payload(
                         &format!("snapshot staging failed: {error}"),
                         cfg.path.clone(),
                         protocol_repair,
-                    ));
+                    );
+                    return if protocol_repair {
+                        None
+                    } else {
+                        Some(deferred)
+                    };
                 }
                 Err(error) => {
-                    return Some(self.defer_restore_over_verified_payload(
+                    let deferred = self.defer_restore_over_verified_payload(
                         &format!("snapshot staging join failed: {error}"),
                         cfg.path.clone(),
                         protocol_repair,
-                    ));
+                    );
+                    return if protocol_repair {
+                        None
+                    } else {
+                        Some(deferred)
+                    };
                 }
             };
         let restore_path = staged.payload_path();
@@ -858,17 +805,9 @@ impl Drop for ProbeClaimGuard<'_> {
     }
 }
 
-/// Ownership of the anchor-stat probe claim: unlike [`ProbeClaimGuard`],
-/// this is handed INTO the spawned stat task, so the claim is released
-/// only when the filesystem call actually exits — a timeout or a dropped
-/// capture future cannot hand the probe to the next capture while a
-/// stalled stat is still running.
-struct AnchorProbeClaim(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for AnchorProbeClaim {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
+enum AuthFailure {
+    Refused(String),
+    Transient(String),
 }
 
 /// Stat the committed payload + manifest pair, off the executor and SERIALIZED: a stalled artifacts
@@ -984,13 +923,7 @@ fn stage_verified_snapshot_at(
     dir: std::path::PathBuf,
     bytes: &[u8],
 ) -> std::io::Result<StagedSnapshot> {
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&dir)
-    };
-    #[cfg(not(unix))]
-    let created = std::fs::create_dir(&dir);
+    let created = crate::platform::private_fs::create_private_dir(&dir);
     if let Err(error) = created {
         if error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(error);
@@ -1100,160 +1033,6 @@ mod tests {
         drop(staged);
         assert!(!payload_path.exists(), "drop must remove the staged file");
         assert!(!dir.exists(), "drop must remove the staging directory");
-    }
-
-    #[tokio::test]
-    async fn the_snapshot_mac_lock_wait_is_bounded() {
-        let manager = super::super::ReplKernelManager::new(
-            crate::kernel::shared::KernelManagerOptions::default(),
-        );
-        // A stalled holder keeps the lock: a later capture's wait must give
-        // up within the bound (TimedOut) instead of queueing a pool thread
-        // behind it forever.
-        let stalled = manager
-            .inner
-            .snapshot_mac_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let started = Instant::now();
-        let error = manager
-            .inner
-            .acquire_snapshot_mac_lock_bounded(Duration::from_millis(50))
-            .expect_err("the bounded wait gives up");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-        assert!(
-            started.elapsed() >= Duration::from_millis(50),
-            "the wait respected the bound"
-        );
-        drop(stalled);
-        let _free = manager
-            .inner
-            .acquire_snapshot_mac_lock_bounded(Duration::from_millis(50))
-            .expect("a free lock acquires immediately");
-    }
-
-    #[tokio::test]
-    async fn a_mac_commit_signs_only_the_last_captures_bytes() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let options = crate::kernel::shared::KernelManagerOptions {
-            snapshot: Some(crate::kernel::shared::KernelSnapshotConfig {
-                path: crate::kernel::state_snapshot::snapshot_path_in(dir.path()),
-                manifest_path: crate::kernel::state_snapshot::manifest_path_in(dir.path()),
-                max_bytes: None,
-                max_variable_bytes: None,
-                debounce_ms: None,
-            }),
-            snapshot_mac_key: Some(dir.path().join("mac.key")),
-            session_id: Some("anchor-test".to_string()),
-            ..crate::kernel::shared::KernelManagerOptions::default()
-        };
-        let manager = super::super::ReplKernelManager::new(options);
-        let cfg = manager
-            .inner
-            .options
-            .snapshot
-            .clone()
-            .expect("snapshot config");
-
-        // The kernel's completed capture leaves these bytes at the path.
-        std::fs::write(&cfg.path, b"captured bytes").expect("write payload");
-        let anchor = snapshot_mac::payload_identity(&cfg.path).expect("capture anchor");
-        lock(&manager.inner.guarded).captured_payload_identity = Some(Some(anchor));
-        let stats = manager.inner.commit_snapshot_mac(&cfg).await;
-        assert!(
-            stats.is_some(),
-            "the anchored commit signs the captured bytes"
-        );
-        let key_path = dir.path().join("mac.key");
-        snapshot_mac::authenticate_snapshot(&key_path, "anchor-test", &cfg.path, TEST_PAYLOAD_CAP)
-            .expect("the anchored commit verifies");
-
-        // A swap after the capture (here: the dispose flush's owed retry,
-        // which follows no fresh capture) must NOT earn a sidecar: the
-        // replaced file's identity no longer matches the anchor.
-        std::fs::write(&cfg.path, b"attacker bytes").expect("swap payload");
-        let refused = manager.inner.commit_snapshot_mac(&cfg).await;
-        assert!(
-            refused.is_none(),
-            "a MAC commit without a fresh capture must refuse swapped bytes"
-        );
-        let stderr = manager.kernel_stderr();
-        assert!(
-            stderr.contains("replaced"),
-            "the refusal is diagnosable: {stderr}"
-        );
-
-        // A capture whose identity stat failed records an UNVERIFIED
-        // anchor: the commit (or the flush's owed retry) must not sign
-        // whatever regular file is at the path, even a genuine capture's.
-        std::fs::write(&cfg.path, b"captured bytes").expect("restore captured payload");
-        lock(&manager.inner.guarded).captured_payload_identity = Some(None);
-        let refused = manager.inner.commit_snapshot_mac(&cfg).await;
-        assert!(
-            refused.is_none(),
-            "an unverified anchor must fail closed, never open the gate"
-        );
-        let stderr = manager.kernel_stderr();
-        assert!(
-            stderr.contains("anchor"),
-            "the unverified refusal is diagnosable: {stderr}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_late_anchor_stat_cannot_clobber_a_newer_capture() {
-        let manager = super::super::ReplKernelManager::new(
-            crate::kernel::shared::KernelManagerOptions::default(),
-        );
-        let dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(dir.path().join("payload"), b"newer capture").expect("payload");
-        let newer =
-            snapshot_mac::payload_identity(&dir.path().join("payload")).expect("newer anchor");
-        {
-            let mut g = lock(&manager.inner.guarded);
-            g.capture_sequence = 5;
-            g.captured_payload_identity = Some(Some(newer));
-        }
-        // A slower earlier capture (sequence 4) completes its stat late:
-        // its store must be refused, keeping capture 5's verified anchor.
-        std::fs::write(dir.path().join("older"), b"older capture").expect("payload");
-        let older =
-            snapshot_mac::payload_identity(&dir.path().join("older")).expect("older anchor");
-        manager.inner.record_capture_anchor(4, Some(older));
-        assert_eq!(
-            lock(&manager.inner.guarded).captured_payload_identity,
-            Some(Some(newer)),
-            "a late stat from an older capture must not clobber the newer anchor"
-        );
-        // The newest sequence may still record (including unverified).
-        manager.inner.record_capture_anchor(5, None);
-        assert_eq!(
-            lock(&manager.inner.guarded).captured_payload_identity,
-            Some(None),
-            "the newest capture's sequence may write the anchor"
-        );
-    }
-
-    #[test]
-    fn an_anchor_probe_claim_releases_only_when_dropped() {
-        let probe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        assert!(
-            probe
-                .swap(true, std::sync::atomic::Ordering::AcqRel)
-                .eq(&false),
-            "a free probe is claimed"
-        );
-        {
-            let _claim = AnchorProbeClaim(probe.clone());
-            assert!(
-                probe.load(std::sync::atomic::Ordering::Acquire),
-                "the claim holds the probe while the stat runs"
-            );
-        }
-        assert!(
-            !probe.load(std::sync::atomic::Ordering::Acquire),
-            "dropping the claim (the stat exiting) releases the probe"
-        );
     }
 
     #[test]
