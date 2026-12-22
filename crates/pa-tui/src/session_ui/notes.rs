@@ -201,53 +201,71 @@ impl SessionUi {
         provider: Option<&str>,
         view: &mut AgentView,
     ) {
-        if self.anthropic_subscription_warning_shown {
+        let Some(auth) = self.anthropic_warning_auth(provider) else {
             return;
+        };
+        if let Some(warning) = auth.0.anthropic_subscription_warning().await {
+            let already_shown = self.anthropic_warning_already_shown().await;
+            self.fold_anthropic_subscription_warning(warning, already_shown, view);
+        }
+    }
+
+    /// The credential-detection arm's gate before any lookup: the auth seam to resolve the
+    /// credential's shape through, or `None` when no warning can be pending (already shown in
+    /// this view, the setting is off, or the provider is not Anthropic).
+    pub(super) fn anthropic_warning_auth(
+        &self,
+        provider: Option<&str>,
+    ) -> Option<crate::provider_auth::ProviderAuthCommandsHandle> {
+        if self.anthropic_subscription_warning_shown {
+            return None;
         }
         let warnings_enabled = self
             .client_settings
             .as_ref()
             .is_none_or(|settings| settings.warnings_anthropic_extra_usage());
         if !warnings_enabled || provider != Some("anthropic") {
+            return None;
+        }
+        self.provider_auth.clone()
+    }
+
+    /// Draw a resolved credential-detection warning unless the session's persisted marker says
+    /// it already did.
+    pub(super) fn fold_anthropic_subscription_warning(
+        &mut self,
+        warning: &str,
+        already_shown: bool,
+        view: &mut AgentView,
+    ) {
+        self.anthropic_subscription_warning_shown = true;
+        if already_shown {
+            // This session already drew the warning somewhere (this
+            // view attaches to, or resumes, a session that warned
+            // before): the view-local gate holds too, so a later
+            // model switch in THIS instance costs no further reads.
             return;
         }
-        let Some(auth) = self.provider_auth.clone() else {
-            return;
-        };
-        if let Some(warning) = auth.0.anthropic_subscription_warning().await {
-            if self.anthropic_warning_already_shown().await {
-                // This session already drew the warning somewhere (this
-                // view attaches to, or resumes, a session that warned
-                // before): hold the view-local gate too, so a later
-                // model switch in THIS instance costs no further reads.
-                self.anthropic_subscription_warning_shown = true;
-                return;
-            }
-            self.anthropic_subscription_warning_shown = true;
-            self.mark_anthropic_warning_shown();
-            // The warning STACKS, never rewrites: `note_as` would replace
-            // the just-shown `Model: ...` or login-success confirmation
-            // row in place (TS `showStatus`'s back-to-back rewrite); a
-            // plain pushed row keeps both, and clearing the status index
-            // keeps the NEXT status from rewriting the warning either.
-            view.push_entry(ChatEntry::Status {
-                text: format!("\u{26a0} {warning}"),
-                kind: StatusKind::Warning,
-            });
-            self.last_status_index = None;
-            self.dirty = true;
-        }
+        self.mark_anthropic_warning_shown();
+        // The warning STACKS, never rewrites: `note_as` would replace
+        // the just-shown `Model: ...` or login-success confirmation
+        // row in place (TS `showStatus`'s back-to-back rewrite); a
+        // plain pushed row keeps both, and clearing the status index
+        // keeps the NEXT status from rewriting the warning either.
+        view.push_entry(ChatEntry::Status {
+            text: format!("\u{26a0} {warning}"),
+            kind: StatusKind::Warning,
+        });
+        self.last_status_index = None;
+        self.dirty = true;
     }
 
     /// The session's persisted once-per-lifecycle gate (operator
     /// directive 2026-09-29): whether THIS session has already drawn the
-    /// Anthropic subscription ban-risk warning — the daemon's `get_state`
-    /// carries `anthropicWarningShown`, hydrated from the session file's
-    /// marker row, so every view of the session (a reattach, a resume, a
-    /// fresh process) reads the same truth. Best-effort and fail-open: an
-    /// unreadable state, or a field an older daemon never emits, answers
-    /// `false` — the warning shows rather than being suppressed by a
-    /// failed read.
+    /// Anthropic subscription ban-risk warning, read from the daemon's
+    /// `get_state` (see [`anthropic_warning_marked`]). Best-effort and
+    /// fail-open: an unreadable state answers `false` — the warning shows
+    /// rather than being suppressed by a failed read.
     async fn anthropic_warning_already_shown(&mut self) -> bool {
         self.bounded_request(
             Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
@@ -258,13 +276,7 @@ impl SessionUi {
             },
         )
         .await
-        .ok()
-        .and_then(|state| {
-            state
-                .get("anthropicWarningShown")
-                .and_then(serde_json::Value::as_bool)
-        })
-        .unwrap_or(false)
+        .is_ok_and(|state| anthropic_warning_marked(&state))
     }
 
     /// Persist the session's once-per-lifecycle marker with the daemon
@@ -308,4 +320,15 @@ impl SessionUi {
         });
         self.dirty = true;
     }
+}
+
+/// Whether a `get_state` payload marks the Anthropic subscription warning as already drawn for
+/// the session: `anthropicWarningShown` is hydrated from the session file's marker row, so every
+/// view of the session (a reattach, a resume, a fresh process) reads the same truth. A field an
+/// older daemon never emits answers `false` (fail-open).
+pub(super) fn anthropic_warning_marked(state: &Value) -> bool {
+    state
+        .get("anthropicWarningShown")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }

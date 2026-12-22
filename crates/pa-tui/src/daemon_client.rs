@@ -30,12 +30,13 @@ mod tests;
 use errors::{command_type_debug, response_data_or_error, DirectRequestError};
 pub use errors::{
     is_daemon_rejection, is_daemon_timeout, is_daemon_unreachable, is_kernel_not_running,
-    is_update_restarting_rejection, rejected_provider_unauthenticated, RequestRejected,
+    is_supervisor_shutting_down_rejection, is_update_restarting_rejection,
+    rejected_provider_unauthenticated, RequestRejected,
 };
 
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
-/// Requests whose completion is bounded by the turn itself
-/// (`prompt_and_wait`, `wait_for_idle`) — a long turn cannot expire them.
+/// Requests whose completion is bounded by the turn itself (`prompt_and_wait`, `wait_for_idle`,
+/// a summarizing `navigate_tree`) — a long turn cannot expire them.
 pub const LONG_RUNNING_REQUEST_TIMEOUT_MS: u64 = 600_000;
 const CONNECT_TIMEOUT_MS: u64 = 3_000;
 /// Hello handshake budget. A daemon loading a very large session can take
@@ -597,9 +598,14 @@ impl DaemonClient {
     /// Returns `Err` like [`Self::request_with_timeout`].
     pub async fn request(&self, command: DaemonCommand) -> Result<DaemonResponse> {
         let timeout_ms = match &command {
-            DaemonCommand::PromptAndWait { .. } | DaemonCommand::WaitForIdle { .. } => {
-                LONG_RUNNING_REQUEST_TIMEOUT_MS
-            }
+            // A summarizing tree navigation waits on an LLM branch summary; the UI cancels it with
+            // `abort_branch_summary` instead.
+            DaemonCommand::PromptAndWait { .. }
+            | DaemonCommand::WaitForIdle { .. }
+            | DaemonCommand::NavigateTree {
+                summarize: Some(true),
+                ..
+            } => LONG_RUNNING_REQUEST_TIMEOUT_MS,
             _ => DEFAULT_REQUEST_TIMEOUT_MS,
         };
         self.request_with_timeout(command, timeout_ms).await

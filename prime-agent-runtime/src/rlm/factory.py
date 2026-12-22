@@ -7167,18 +7167,11 @@ def _shed_factory_frame_to_cap(
         if floored_size <= cap:
             excess = size - cap
             # Removing k items from a non-singleton JSON array reduces the
-            # serialized length by exactly len(json.dumps(removed)) when the
-            # list is unaliased; verify against the floored measurement.
-            unaliased = size - len(json.dumps(orig_events[:-1])) == floored_size
+            # serialized length by exactly len(json.dumps(removed)).
             lo, hi = 1, len(orig_events) - 1
             while lo < hi:
                 mid = (lo + hi) // 2
-                if unaliased:
-                    fits = len(json.dumps(orig_events[:mid])) >= excess
-                else:
-                    events[:] = orig_events[mid:]
-                    fits = len(json.dumps(frame)) <= cap
-                if fits:
+                if len(json.dumps(orig_events[:mid])) >= excess:
                     hi = mid
                 else:
                     lo = mid + 1
@@ -7191,13 +7184,11 @@ def _shed_factory_frame_to_cap(
         return False
 
     tails: list[tuple[list[Any], list[Any]]] = []
-    seen_tail_ids: set[int] = set()
     for row in runs:
         if not isinstance(row, dict):
             continue
         tail = row.get("events")
-        if isinstance(tail, list) and len(tail) > 1 and id(tail) not in seen_tail_ids:
-            seen_tail_ids.add(id(tail))
+        if isinstance(tail, list) and len(tail) > 1:
             tails.append((tail, list(tail)))
 
     if tails:
@@ -7207,20 +7198,11 @@ def _shed_factory_frame_to_cap(
         if floored_size <= cap:
             excess = size - cap
             total_steps = sum(len(orig) - 1 for _, orig in tails)
-            all_chunks = [orig[:-1] for _, orig in tails]
-            expected_full_drop = len(json.dumps(all_chunks)) - 2 * len(all_chunks)
-            unaliased = size - expected_full_drop == floored_size
             lo, hi = 1, total_steps
             while lo < hi:
                 mid = (lo + hi) // 2
-                if unaliased:
-                    chunks = _dropped_tail_chunks(tails, mid)
-                    saved = len(json.dumps(chunks)) - 2 * len(chunks)
-                    fits = saved >= excess
-                else:
-                    _apply_tail_pops(tails, mid)
-                    fits = len(json.dumps(frame)) <= cap
-                if fits:
+                chunks = _dropped_tail_chunks(tails, mid)
+                if len(json.dumps(chunks)) - 2 * len(chunks) >= excess:
                     hi = mid
                 else:
                     lo = mid + 1
@@ -7715,7 +7697,8 @@ the cap, fails to capture, and fails the producing state through its
   `"optional": true` binds a null sentinel in every no-value case (a
   source that offers no value is not a value, so the dependent that
   declared the input optional proceeds). A state's own declared outputs
-  capture from its settle's full answer: a declared port that binds no
+  capture from its settle's full answer (per instance for a foreach
+  `json` port, see foreach): a declared port that binds no
   value — no parseable JSON for it (a fenced ```json block, or a bare
   JSON object ending the answer), or a payload past the executor's
   capture cap — is retried once and then FAILS the producing
@@ -7751,7 +7734,11 @@ the cap, fails to capture, and fails the producing state through its
 - **foreach**: `{"over": "<input>", "max": 1..256}` expands one entry into
   one child per item of the named `json` input (clamped at `max`), each
   child rendered with its item bound as that input; an empty list settles
-  the entry with no children.
+  the entry with no children. A foreach state's `json` output binds a list
+  of the instances' values in item order (`[]` for an empty list), so
+  guards and dependents read a list; every instance's answer must carry
+  the port, and a capture failure retries only the instances that missed
+  it. Its `text` outputs bind the joined answer.
 - **Residents**: `"lifecycle": "resident"` states declare no outputs, no
   foreach, no retries, and no outgoing transitions, nothing reads from
   them, and their instance stays alive under the parent session after the

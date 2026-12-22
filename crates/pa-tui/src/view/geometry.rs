@@ -2,24 +2,7 @@
 use super::AgentView;
 use crate::chat::ChatEntry;
 
-#[cfg(test)]
-thread_local! {
-    /// Count of `edit_diff_rows` card-layout passes in tests (proves hover/click
-    /// hit-tests read the frame's cached `WindowSection` without re-measuring).
-    pub(super) static EDIT_DIFF_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 impl AgentView {
-    /// Entry-local edit-summary/diff row span for any visible transcript entry
-    /// (empty outside python tool cards). Projected once per visible section at
-    /// frame composition so hover and click hit-tests never re-measure.
-    pub(super) fn entry_edit_diff_rows(&self, index: usize) -> std::ops::Range<usize> {
-        match self.chat.get(index) {
-            Some(ChatEntry::Tool(card)) => self.edit_diff_rows(index, card),
-            _ => 0..0,
-        }
-    }
-
     /// The entry-local rows of a python card's edit summaries and diff rows: the click target
     /// that toggles its diff rows (empty for other tools and cells without edits).
     pub(super) fn edit_diff_rows(
@@ -30,8 +13,6 @@ impl AgentView {
         if !pa_types::ai::is_python_tool_name(&card.name) {
             return 0..0;
         }
-        #[cfg(test)]
-        EDIT_DIFF_MEASURES.with(|count| count.set(count.get() + 1));
         let preceded_by_tool = self.preceded_by_tool_activity(index);
         let lead = usize::from(self.entry_spacing(
             index,
@@ -49,11 +30,7 @@ impl AgentView {
             self.layout_width,
             self.show_images,
         );
-        if rows.is_empty() {
-            0..0
-        } else {
-            rows.start + lead..rows.end + lead
-        }
+        rows.start + lead..rows.end + lead
     }
 
     pub(super) fn count_entry_rows(&self, index: usize, width: usize) -> usize {
@@ -107,6 +84,13 @@ impl AgentView {
                     spacing,
                 )
             }
+            ChatEntry::InboxNotice(row) => crate::custom_message::geometry::inbox_notice_row_count(
+                row,
+                detail,
+                &self.theme,
+                width,
+                spacing,
+            ),
             ChatEntry::ShellCompletion(row) => {
                 crate::custom_message::geometry::shell_completion_row_count(
                     row, detail, width, spacing,
@@ -137,7 +121,7 @@ impl AgentView {
                 // plus its chrome), so the exact count reuses the render
                 // instead of duplicating the wrap/preview/status logic.
                 let cancel_hint = self.editor.keybindings().key_text("tui.select.cancel");
-                usize::from(!card.suppress_leading_space)
+                usize::from(!self.bash_suppresses_leading_space(index))
                     + crate::bash_card::render_bash_execution(
                         card,
                         self.pulse_frame,
@@ -396,13 +380,22 @@ mod tests {
                 }),
             1 => assistant_message().prop_map(|message| ChatEntry::Assistant(Box::new(message))),
             6 => tool_card().prop_map(|card| ChatEntry::Tool(Box::new(card))),
-            1 => markdown_text().prop_map(|message| {
+            1 => (markdown_text(), any::<bool>()).prop_map(|(message, expanded_only)| {
                 ChatEntry::AgentMessage(Box::new(AgentMessageRow {
-                    direction: AgentMessageDirection::Received,
                     counterpart: "lane".to_string(),
                     message,
+                    expanded_only,
                 }))
             }),
+            1 => (prop::sample::select(vec!["arrival", "reminder"]), markdown_text()).prop_map(
+                |(class, text)| {
+                    ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+                        sender: "Agent inbox".to_string(),
+                        class: class.to_string(),
+                        text,
+                    }))
+                },
+            ),
             1 => markdown_text().prop_map(|content| {
                 ChatEntry::SkillInvocation(Box::new(SkillInvocationRow {
                     name: "skill 数据".to_string(),
@@ -476,7 +469,8 @@ mod tests {
                 // the render cache, and the second count replays it.
                 let cold = view.count_entry_rows(index, width);
                 prop_assert_eq!(
-                    view.render_entry(index, entry, width, index == 0, preceded).len(),
+                    view.render_entry(index, entry, width, view.paints_first(index), preceded)
+                        .len(),
                     cold
                 );
                 prop_assert_eq!(view.count_entry_rows(index, width), cold);

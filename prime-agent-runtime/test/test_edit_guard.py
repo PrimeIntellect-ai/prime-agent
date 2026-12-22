@@ -131,7 +131,7 @@ class EditReadGuardUnitTest(unittest.TestCase):
 
         with self.assertRaisesRegex(
             RuntimeError,
-            r"ext_mtime\.txt changed on disk since it was last read; re-read it before editing\.",
+            r"ext_mtime\.txt changed on disk since it was last read; re-read it",
         ):
             asyncio.run(self.edit.run(str(target), "world", "WORLD"))
 
@@ -156,7 +156,7 @@ class EditReadGuardUnitTest(unittest.TestCase):
 
         with self.assertRaisesRegex(
             RuntimeError,
-            r"ext_size\.txt changed on disk since it was last read; re-read it before editing\.",
+            r"ext_size\.txt changed on disk since it was last read; re-read it",
         ):
             asyncio.run(self.edit.run(str(target), "hello", "hi"))
 

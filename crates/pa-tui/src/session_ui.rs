@@ -15,9 +15,11 @@ mod library;
 mod lifecycle;
 mod model_picker;
 mod notes;
+mod off_loop;
 mod panels;
 mod prompt;
 mod queue;
+mod run_state;
 mod secrets;
 mod sessions_fork;
 mod settings;
@@ -31,6 +33,7 @@ use auth::{McpAuthIntent, PendingModelSignIn, SetModelOutcome};
 pub(crate) use bash::BashActivityUpdate;
 use bash::{ResyncBash, SideBashRun};
 pub(crate) use bots::{connect_bot, request_bot_attach, BotsUpdate};
+pub(crate) use commands::SessionNameNote;
 pub(crate) use factory::FactoryUpdate;
 use heartbeats::paused_heartbeat_count;
 pub(crate) use heartbeats::HeartbeatsUpdate;
@@ -42,11 +45,13 @@ use keys::SelectionAutoScroll;
 pub(crate) use library::LibraryUpdate;
 pub(crate) use model_picker::picker_viewport_rows;
 pub(crate) use model_picker::ModelCatalogUpdate;
+pub(crate) use off_loop::CommandOutcome;
 use panels::pop_superseded_attempt_row;
 pub(crate) use panels::ActivityUpdates;
 use prompt::PromptOrder;
 pub(crate) use prompt::PromptSubmitNote;
 pub(crate) use prompt::SubmitBehavior;
+use run_state::{RunEvent, RunState};
 use sessions_fork::{create_session, terminal_columns};
 pub(crate) use settings::PendingConfirm;
 pub(crate) use settings::ReloadNote;
@@ -107,8 +112,8 @@ use crossterm::event::KeyEvent;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Cap on any daemon request awaited on the key-handling path: the UI
-/// loop must stay responsive to Ctrl+C while a submission travels.
+/// Cap on a UI-issued daemon request: an off-loop command holds the input queue until it
+/// lands, and the few requests still awaited on the key path hold the whole loop.
 const UI_REQUEST_TIMEOUT_MS: u64 = 10_000;
 
 /// Cap on the detach request during the exit path: the client must exit
@@ -170,6 +175,8 @@ pub(crate) struct SessionUi {
     pub(crate) attach_cursor_present: bool,
     session_name: Option<String>,
     cwd: PathBuf,
+    session_cwd: PathBuf,
+    resume_changed: bool,
     session_dir: Option<PathBuf>,
     script_path: Option<PathBuf>,
     model_selection: ModelSelection,
@@ -251,14 +258,14 @@ pub(crate) struct SessionUi {
     pending_model_provider: Option<String>,
     pending_thinking_suffix: Option<String>,
     pending_queue: Option<crate::queued::QueuedMessages>,
+    /// Like `pending_snapshot`: the rebuild that follows every attach applies it, before any event.
+    pending_run_streaming: Option<bool>,
     queue_selection: crate::queued::QueueSelection,
     context: Option<crate::chrome::ContextUsage>,
     list_rows: Vec<Value>,
-    pub(crate) turn_active: bool,
-    /// An agent run is in flight (`agent_start` .. `agent_end`): the OSC
-    /// 7501 report stays working across the run's per-step turn
-    /// boundaries.
-    pub(crate) run_open: bool,
+    /// The client's mirror of the daemon's agent run: one state whose only
+    /// writer also owns the working loader.
+    run_state: RunState,
     /// The open run's outcome so far: done, error after a failed step,
     /// idle after a cancellation.
     run_outcome: crate::program_status::Status,
@@ -269,10 +276,6 @@ pub(crate) struct SessionUi {
     /// done/error input), set at the run's end and cleared at the next
     /// turn's start, at attach, and when the session closes.
     pub(crate) settled: Option<crate::program_status::Status>,
-    /// Completed turns observed on this connection. A prompt ACK may arrive
-    /// after its entire streamed turn; it must not restart the loader then.
-    turn_ends_seen: u64,
-    last_prompt_turn_end: u64,
     /// The session's queue delivery mode: `all` delivers the queued steering prefix as one batched
     /// turn at the boundary; `one-at-a-time` one per turn (product default `all`).
     pub(crate) steering_mode: String,
@@ -312,6 +315,9 @@ pub(crate) struct SessionUi {
     heartbeat_refresh_epoch: u64,
     command_updates: mpsc::UnboundedSender<CommandCatalogUpdate>,
     command_refresh_epoch: u64,
+    /// The off-loop slash command in flight (see [`off_loop`]).
+    command_run: Option<off_loop::CommandRun>,
+    command_outcomes: mpsc::UnboundedSender<CommandOutcome>,
     skill_commands_cache: Vec<crate::autocomplete::SlashCommandEntry>,
     bash_activities: Value,
     /// Monotonic id of the latest issued kernel-bash list request; a late response from an older
@@ -422,6 +428,9 @@ pub(crate) struct SessionUi {
     pub(crate) goal_view: GoalView,
     notes: mpsc::UnboundedSender<String>,
     compaction_abort_notes: mpsc::UnboundedSender<CompactionAbortNote>,
+    session_name_notes: mpsc::UnboundedSender<SessionNameNote>,
+    /// The latest `/name` submission: an older reply never applies.
+    session_name_epoch: u64,
     /// The ordered inbox the single submit worker drains: one in-flight request at a time keeps the
     /// wire in submit order while the key path stays free of the round trip; the worker owns its
     /// outcome sender.
@@ -552,14 +561,33 @@ impl SessionUi {
         std::mem::take(&mut self.trim_after_frame)
     }
 
-    /// The chat surface's OSC 7501 report: working while a turn or the
-    /// run it belongs to is in flight, including a pending provider retry,
-    /// or while a compaction runs; else the remembered outcome or idle.
+    /// The chat surface's OSC 7501 report: a blocking auth or confirm
+    /// overlay takes precedence; otherwise working while a submitted or live
+    /// run is in flight, including a pending provider retry, or while a
+    /// compaction runs; else the remembered outcome or idle.
     pub(crate) fn program_status(&self, view: &AgentView) -> crate::program_status::Status {
-        if self.turn_active || self.run_open || view.retry.is_some() || view.compaction.is_some() {
+        if let Some(blocked) = overlay_program_status(view) {
+            return blocked;
+        }
+        if self.run_busy() || view.retry.is_some() || view.compaction.is_some() {
             crate::program_status::Status::Working
         } else {
             self.settled.unwrap_or(crate::program_status::Status::Idle)
+        }
+    }
+
+    /// Report the attached session via OSC 7577, or clear on ephemeral sessions.
+    pub(crate) fn report_program_resume(&mut self) {
+        use crate::program_resume::Target;
+        if std::mem::take(&mut self.resume_changed) {
+            match self.session_file.as_deref() {
+                Some(file) => Target::Chat {
+                    file: std::path::Path::new(file),
+                    cwd: &self.session_cwd,
+                },
+                None => Target::Clear,
+            }
+            .report();
         }
     }
 
@@ -620,14 +648,7 @@ impl SessionUi {
     }
 
     async fn bounded_request(&self, timeout: Duration, command: DaemonCommand) -> Result<Value> {
-        tokio::time::timeout(timeout, self.client.request_ok(command))
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "timed out after {}ms waiting for the Prime Agent daemon response",
-                    timeout.as_millis()
-                )
-            })?
+        request_within(&self.client, timeout, command).await
     }
 
     /// Recompute the model-eligibility autocomplete state (`/fast` hidden when the model is not
@@ -696,7 +717,7 @@ impl SessionUi {
     /// `/tier [tier]`: without an argument report the current tier and the available ones; an
     /// unsupported tier errors with the available list; a supported one applies through the same
     /// daemon switch as `/fast`.
-    async fn handle_tier_command(&mut self, view: &mut AgentView, args: &str) {
+    fn handle_tier_command(&mut self, view: &mut AgentView, args: &str) {
         let tiers = self.available_service_tiers(view);
         let requested = args.trim().to_lowercase();
         if requested.is_empty() {
@@ -723,38 +744,23 @@ impl SessionUi {
             self.error_row(&format!("Unknown service tier: {requested}"), view);
             return;
         };
-        let switched = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::SetServiceTier {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    service_tier: Some(tier),
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        if let Err(error) = switched {
-            self.error_row(&format!("{error:#}"), view);
-            return;
-        }
         // The status row reports what the session actually applied; a state read that fails or
         // omits the tier shows no success row — the stale local tier must not report an apply that
         // did not confirm.
-        let Some(state) = self.connection_state(view).await else {
-            return;
-        };
-        let Some(applied) = state
-            .get("serviceTier")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            return;
-        };
-        self.service_tier = Some(applied.clone());
-        view.chrome.service_tier = Some(applied.clone());
-        self.update_model_eligibility_filters(view);
-        self.note(&format!("Service tier: {applied}"), view);
+        self.switch_service_tier(tier, |ui: &mut SessionUi, state, view: &mut AgentView| {
+            let Some(applied) = state
+                .as_ref()
+                .and_then(|state| state.get("serviceTier"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                return;
+            };
+            ui.service_tier = Some(applied.clone());
+            view.chrome.service_tier = Some(applied.clone());
+            ui.update_model_eligibility_filters(view);
+            ui.note(&format!("Service tier: {applied}"), view);
+        });
     }
 
     /// The images whose markers are present in `text`, or `None` when there are none: attachments
@@ -830,6 +836,116 @@ impl SessionUi {
     /// The `tui exit` reason recorded at the point the loop stopped.
     pub(crate) fn exit_reason(&self) -> &'static str {
         self.exit_reason
+    }
+}
+
+/// One daemon request bounded by `timeout`: the off-loop commands' form of
+/// [`SessionUi::bounded_request`] over a client clone.
+async fn request_within(
+    client: &DaemonClient,
+    timeout: Duration,
+    command: DaemonCommand,
+) -> Result<Value> {
+    tokio::time::timeout(timeout, client.request_ok(command))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "timed out after {}ms waiting for the Prime Agent daemon response",
+                timeout.as_millis()
+            )
+        })?
+}
+
+/// [`request_within`] at the UI's standard bound.
+async fn ui_request(client: &DaemonClient, command: DaemonCommand) -> Result<Value> {
+    request_within(
+        client,
+        Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
+        command,
+    )
+    .await
+}
+
+pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_status::Status> {
+    use crate::program_status::{BlockedKind, Status};
+    match view.overlay.as_ref()? {
+        Overlay::AuthPanel(panel) => panel
+            .needs_input()
+            .then_some(Status::Blocked(BlockedKind::Auth)),
+        Overlay::ProviderAuth(selector) => Some(Status::Blocked(selector.blocked_kind())),
+        Overlay::Confirm { .. } => Some(Status::Blocked(BlockedKind::Permission)),
+        Overlay::Onboarding(screen) => screen.blocked_kind().map(Status::Blocked),
+        Overlay::ModelPicker(_)
+        | Overlay::ChoicePicker(_)
+        | Overlay::Mcp(_)
+        | Overlay::Library(_)
+        | Overlay::Factory { .. }
+        | Overlay::Heartbeats(_)
+        | Overlay::Goal(_)
+        | Overlay::Bash(_)
+        | Overlay::Info(_)
+        | Overlay::Tree(_)
+        | Overlay::Fork(_)
+        | Overlay::ShareLoader(_)
+        | Overlay::Reload(_)
+        | Overlay::Settings(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod program_status_tests {
+    use super::*;
+    use crate::program_status::{BlockedKind, Status};
+
+    fn view() -> AgentView {
+        AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ))
+    }
+
+    #[test]
+    fn blocking_overlays_map_to_expected_osc7501_statuses() {
+        use crate::provider_auth::{AuthSelectorKind, ProviderAuthSelector};
+        let mut v = view();
+        assert_eq!(overlay_program_status(&v), None);
+
+        v.overlay = Some(Overlay::AuthPanel(crate::auth_panel::AuthPanel::new(
+            "Login to Prime Inference",
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            None,
+            "a new login flow has no user input yet"
+        );
+        let Some(Overlay::AuthPanel(panel)) = &mut v.overlay else {
+            unreachable!()
+        };
+        panel.show_auth_url("https://example.com/login".into(), None);
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Auth))
+        );
+
+        v.overlay = Some(Overlay::ProviderAuth(ProviderAuthSelector::new(
+            AuthSelectorKind::Logout,
+            vec![],
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Question))
+        );
+
+        for screen in [
+            crate::onboarding::OnboardingScreen::welcome(),
+            crate::onboarding::OnboardingScreen::new(),
+        ] {
+            v.overlay = Some(Overlay::Onboarding(screen));
+            assert_eq!(
+                overlay_program_status(&v),
+                Some(Status::Blocked(BlockedKind::Question))
+            );
+        }
     }
 }
 

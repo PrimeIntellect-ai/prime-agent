@@ -1,1 +1,0 @@
-- Added the `gemini-4-neon*`-gated `neon-async-v2.md` prompt rule to improve background-job vs single-reply discipline.

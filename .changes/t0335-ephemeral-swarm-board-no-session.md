@@ -1,1 +1,0 @@
-- Added a lazy, tree-scoped ephemeral temp-dir swarm board fallback for `--no-session` trees so `rlm.board.*` works and is shared across root and spawned descendants without a durable session file.

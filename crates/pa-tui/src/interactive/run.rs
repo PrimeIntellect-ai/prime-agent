@@ -187,6 +187,29 @@ async fn settled_sequence(
         .ok_or_else(|| anyhow::anyhow!("get_rlm_children carried no eventSequence"))
 }
 
+/// The steps after folding a batch of daemon frames.
+async fn after_client_events(session: &mut SessionUi, view: &mut AgentView, was_active: bool) {
+    // A settled turn or compaction refreshes the tray's context usage.
+    let compaction_settled = std::mem::take(&mut session.compaction_settled);
+    if compaction_settled || (was_active && !session.run_busy()) {
+        session.refresh_stats().await;
+        session.rebuild_tray(view);
+    }
+    // A `session_binding` supersede notice: the session lives under a new active id, so re-attach
+    // to it — the transcript rebuilds from the snapshot (silent, no banner). A failed re-attach
+    // changes nothing (the old one detaches only after a new attach succeeds); the next supersede
+    // notice or submit-path retry re-attaches once a worker can serve the session.
+    if let Some(current) = session.pending_rebind.take() {
+        match session
+            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
+            .await
+        {
+            Ok(()) => session.rebuild_view(view, &crate::session_ui::RebuildKind::Rebind),
+            Err(error) => session.note(&format!("session rebind failed: {error:#}"), view),
+        }
+    }
+}
+
 async fn run_interactive_surface(
     options: InteractiveOptions,
     ui: UiMode,
@@ -217,6 +240,8 @@ async fn run_interactive_surface(
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<String>();
     let (compaction_abort_tx, mut compaction_abort_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CompactionAbortNote>();
+    let (session_name_tx, mut session_name_rx) =
+        mpsc::unbounded_channel::<crate::session_ui::SessionNameNote>();
     let (prompt_tx, mut prompt_rx) =
         mpsc::unbounded_channel::<crate::session_ui::PromptSubmitNote>();
     let (share_tx, mut share_rx) = mpsc::unbounded_channel::<crate::session_ui::ShareNote>();
@@ -247,6 +272,9 @@ async fn run_interactive_surface(
     let (commands_tx, mut commands_rx) =
         mpsc::unbounded_channel::<crate::session_ui::CommandCatalogUpdate>();
     let (page_tx, mut page_rx) = mpsc::unbounded_channel::<crate::session_ui::TranscriptPageNote>();
+    // Off-loop slash commands report their landed daemon work here; the loop folds it.
+    let (command_tx, mut command_rx) =
+        mpsc::unbounded_channel::<crate::session_ui::CommandOutcome>();
     // The double-Ctrl+C force-quit guard: the terminal reader observes the pair while this loop is
     // wedged in a daemon request; a std-thread watchdog enforces the exit deadline without the
     // runtime.
@@ -350,6 +378,7 @@ async fn run_interactive_surface(
         let options = options.clone();
         let notes_tx = notes_tx.clone();
         let compaction_abort_tx = compaction_abort_tx.clone();
+        let session_name_tx = session_name_tx.clone();
         let prompt_tx = prompt_tx.clone();
         let share_tx = share_tx.clone();
         let reload_tx = reload_tx.clone();
@@ -363,6 +392,7 @@ async fn run_interactive_surface(
         let library_tx = library_tx.clone();
         let bots_tx = bots_tx.clone();
         let commands_tx = commands_tx.clone();
+        let command_tx = command_tx.clone();
         let page_tx = page_tx.clone();
         let waits_through_update_restart = !matches!(route, SessionOpenRoute::Cli);
         tokio::spawn(async move {
@@ -380,6 +410,7 @@ async fn run_interactive_surface(
                     let options = options.clone();
                     let notes_tx = notes_tx.clone();
                     let compaction_abort_tx = compaction_abort_tx.clone();
+                    let session_name_tx = session_name_tx.clone();
                     let prompt_tx = prompt_tx.clone();
                     let share_tx = share_tx.clone();
                     let reload_tx = reload_tx.clone();
@@ -393,6 +424,7 @@ async fn run_interactive_surface(
                     let library_tx = library_tx.clone();
                     let bots_tx = bots_tx.clone();
                     let commands_tx = commands_tx.clone();
+                    let command_tx = command_tx.clone();
                     let page_tx = page_tx.clone();
                     async move {
                         let (client, events) = match first {
@@ -408,6 +440,7 @@ async fn run_interactive_surface(
                             &options,
                             notes_tx,
                             compaction_abort_tx,
+                            session_name_tx,
                             prompt_tx,
                             share_tx,
                             reload_tx,
@@ -422,6 +455,7 @@ async fn run_interactive_surface(
                                 library: library_tx,
                                 commands: commands_tx,
                                 bots: bots_tx,
+                                command_outcomes: command_tx,
                             },
                             page_tx,
                         )
@@ -527,6 +561,9 @@ async fn run_interactive_surface(
                                     && echoing
                                 {
                                     exit_guard.arm_for_exit();
+                                    if renderer.is_terminal() {
+                                        crate::program_resume::Target::Clear.report();
+                                    }
                                     renderer.finish(&mut view, false);
                                     return Ok(InteractiveOutcome {
                                         frames: Vec::new(),
@@ -664,6 +701,7 @@ async fn run_interactive_surface(
                         agents_view_notice: Some(format!(
                             "Session {selector} is no longer running — pick a session to continue."
                         )),
+                        attach_target_gone: true,
                         frames,
                         ..Default::default()
                     });
@@ -729,6 +767,9 @@ async fn run_interactive_surface(
     // open path does not block on a stats fetch.
     session.spawn_model_catalog_refresh();
     session.rebuild_view(&mut view, &crate::session_ui::RebuildKind::Rebind);
+    if renderer.is_terminal() {
+        session.report_program_resume();
+    }
     // The cross-view layout handoff's adopt (view::handoff): a re-entry whose attach cursor exactly
     // matches the previous run's held handoff holds its visible-window packs for the first draw;
     // any chat mutation retires it. A cursor-less re-attach never adopts.
@@ -813,6 +854,9 @@ async fn run_interactive_surface(
             // may block past it.
             exit_guard.arm_for_exit();
             session.detach_for_exit().await;
+            if renderer.is_terminal() {
+                crate::program_resume::Target::Clear.report();
+            }
             // The user quit at the onboarding screen: still hand the terminal back.
             renderer.finish(&mut view, false);
             return Ok(InteractiveOutcome {
@@ -830,6 +874,7 @@ async fn run_interactive_surface(
                 copies: Vec::new(),
                 opened_urls: Vec::new(),
                 agents_view_notice: None,
+                attach_target_gone: false,
                 handoff_seeds: 0,
             });
         }
@@ -931,10 +976,11 @@ async fn run_interactive_surface(
                 // daemon drops it from the lanes before the turn starts); a submit whose round
                 // trip is still armed holds the barrier too (the async submit resolves off the
                 // render path).
-                if session.turn_active
+                if session.run_busy()
                     || !view.queued.is_empty()
                     || view.queued.starting.is_some()
                     || session.prompt_submits_in_flight() > 0
+                    || session.command_in_flight()
                 {
                     if wait_idle_deadline.is_none() {
                         wait_idle_deadline =
@@ -950,7 +996,10 @@ async fn run_interactive_surface(
                     pending.pop_front();
                 }
             } else if let Some((text, timeout_ms)) = match pending.front() {
-                Some(UiInput::SubmitAndSettle { text, timeout_ms }) => {
+                // A submit queued behind an off-loop command waits for it like typed input.
+                Some(UiInput::SubmitAndSettle { text, timeout_ms })
+                    if !session.command_in_flight() =>
+                {
                     Some((text.clone(), *timeout_ms))
                 }
                 _ => None,
@@ -1047,6 +1096,47 @@ async fn run_interactive_surface(
                     } else {
                         inputs_pending = false;
                     }
+                }
+            } else if session.command_in_flight()
+                && matches!(
+                    pending.front(),
+                    Some(
+                        UiInput::Key(_)
+                            | UiInput::Paste(_)
+                            | UiInput::Submit(_)
+                            | UiInput::Mouse(_)
+                            | UiInput::ScrollTop
+                            | UiInput::SubmitAndSettle { .. }
+                    )
+                )
+            {
+                // An off-loop command holds the user's input queue until it folds: input replays
+                // in order against the state the command leaves (a wheel turn behind `/model`
+                // lands on the picker, not the transcript), while the frame, daemon events, and
+                // the command's cancel keys stay live. A cancel key anywhere in the held input
+                // (up to a headless barrier) cancels: input typed before it must not keep a slow
+                // command alive.
+                let cancel = pending
+                    .iter()
+                    .take_while(|input| {
+                        !matches!(
+                            input,
+                            UiInput::WaitIdle { .. }
+                                | UiInput::WaitRender { .. }
+                                | UiInput::WaitGone { .. }
+                                | UiInput::SettleIdle
+                                | UiInput::SubmitAndSettle { .. }
+                                | UiInput::HeadlessDone
+                        )
+                    })
+                    .position(
+                        |input| matches!(input, UiInput::Key(key) if session.cancels_command(key, &view)),
+                    );
+                if let Some(index) = cancel {
+                    pending.remove(index);
+                    session.cancel_command();
+                } else {
+                    inputs_pending = false;
                 }
             } else if let Some(input) = pending.pop_front() {
                 // Timing markers observe the previous frame without dirtying the view or
@@ -1357,7 +1447,7 @@ async fn run_interactive_surface(
                 render_deadline = Some(next);
             }
         }
-        let was_active = session.turn_active;
+        let was_active = session.run_busy();
         // The quiet tick's arming state, snapshotted before the select: the arm future reads these
         // locals instead of borrowing the surface.
         let autocomplete_pending = view.editor.has_pending_autocomplete();
@@ -1405,32 +1495,7 @@ async fn run_interactive_surface(
                     while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
                         session.apply_client_event(event, &mut view);
                     }
-                    // A settled turn or compaction refreshes the tray's context usage.
-                    let compaction_settled = std::mem::take(&mut session.compaction_settled);
-                    if compaction_settled || (was_active && !session.turn_active) {
-                        session.refresh_stats().await;
-                        session.rebuild_tray(&mut view);
-                    }
-                    // A `session_binding` supersede notice: the session lives under a new active
-                    // id, so re-attach to it — the transcript rebuilds from the snapshot (silent,
-                    // no banner). A failed re-attach changes nothing (the old one detaches only
-                    // after a new attach succeeds); the next supersede notice or submit-path retry
-                    // re-attaches once a worker can serve the session.
-                    if let Some(current) = session.pending_rebind.take() {
-                        match session
-                            .attach_session(&current, crate::session_ui::DockFold::FirstFrame)
-                            .await
-                        {
-                            Ok(()) => session.rebuild_view(
-                                &mut view,
-                                &crate::session_ui::RebuildKind::Rebind,
-                            ),
-                            Err(error) => session.note(
-                                &format!("session rebind failed: {error:#}"),
-                                &mut view,
-                            ),
-                        }
-                    }
+                    after_client_events(&mut session, &mut view, was_active).await;
                 } else {
                     // The closed stream parks its arm; a recovery already in flight owns the run,
                     // otherwise the loss is a daemon hiccup.
@@ -1526,6 +1591,11 @@ async fn run_interactive_surface(
                     session.apply_compaction_abort_outcome(outcome, &mut view);
                 }
             }
+            maybe_session_name = session_name_rx.recv() => {
+                if let Some(note) = maybe_session_name {
+                    session.apply_session_name_note(note, &mut view);
+                }
+            }
             maybe_share = share_rx.recv() => {
                 if let Some(outcome) = maybe_share {
                     session.apply_share_outcome(outcome, &mut view);
@@ -1553,7 +1623,7 @@ async fn run_interactive_surface(
             }
             maybe_auth_panel = auth_panel_rx.recv() => {
                 if let Some(request) = maybe_auth_panel {
-                    session.apply_auth_panel_request(request, &mut view).await;
+                    session.apply_auth_panel_request(request, &mut view);
                 }
             }
             maybe_heartbeats = heartbeats_rx.recv() => {
@@ -1586,8 +1656,20 @@ async fn run_interactive_surface(
                     session.apply_command_catalog(update, &mut view);
                 }
             }
+            maybe_command = command_rx.recv() => {
+                if let Some(outcome) = maybe_command {
+                    session.apply_command_outcome(outcome, &mut view);
+                }
+            }
             maybe_prompt = prompt_rx.recv() => {
                 if let Some(note) = maybe_prompt {
+                    // The daemon answers a prompt it started after that run's `agent_start`, and
+                    // the reader queued every frame before the answer: fold them first, so the
+                    // outcome lands on the run it started.
+                    while let Some(Ok(event)) = events.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
+                        session.apply_client_event(event, &mut view);
+                    }
+                    after_client_events(&mut session, &mut view, was_active).await;
                     // Protocol corruption stays fatal exactly like the inline submit's ladder.
                     session.apply_prompt_outcome(note, &mut view).await?;
                 }
@@ -1661,6 +1743,16 @@ async fn run_interactive_surface(
                             }
                             Ok(crate::session_ui::ReattachOutcome::AttachBudgetExceeded) => {
                                 session.connection_event(ConnectionEvent::RestoreRetry, &mut view);
+                            }
+                            // A supervisor still in its stop pass refuses the attach: like a
+                            // failed connect, the daemon is not up yet, so the driver backs off
+                            // quietly until the next supervisor answers or the window ends.
+                            Err(error)
+                                if crate::daemon_client::is_supervisor_shutting_down_rejection(
+                                    &error,
+                                ) =>
+                            {
+                                session.connection_event(ConnectionEvent::ConnectFailed, &mut view);
                             }
                             Err(error) => {
                                 if let ConnectionEffect::Exit { .. } = session.connection_event(
@@ -1797,14 +1889,15 @@ async fn run_interactive_surface(
             }
         }
 
-        // OSC 7501 program status.
+        // OSC 7501 program status and OSC 7577 program resume.
         if renderer.is_terminal() {
             crate::program_status::report(session.program_status(&view));
+            session.report_program_resume();
         }
 
         // Spinner animation: the wall clock drives the phase, not the render rate — the frame gate
         // below caps renders, and only a phase change dirties the frame.
-        let animating = session.turn_active
+        let animating = session.run_busy()
             || view.retry.is_some()
             || view.compaction.is_some()
             || matches!(view.overlay, Some(crate::view::Overlay::ShareLoader(_)));
@@ -1952,7 +2045,7 @@ async fn run_interactive_surface(
     // must never hold the exit path open. The handoff still emits the event but does not wait for
     // the flush.
     let exit_reason = session.exit_reason();
-    let turn_active_at_exit = session.turn_active;
+    let turn_active_at_exit = session.run_busy();
     if let Some(telemetry) = session.telemetry.clone() {
         let exit_event = async move {
             let () = telemetry
@@ -1970,6 +2063,10 @@ async fn run_interactive_surface(
     // Agents-back and `/resume` hand the pane to the agents view; the alternate screen stays in
     // place for it (TS `stop({ preserveAltScreen: true })`).
     let preserve_alt_screen = session.open_agents_view;
+    let intentional_exit = matches!(exit_reason, "ctrl_d" | "ctrl_c_twice" | "session_request");
+    if renderer.is_terminal() && !handing_off && intentional_exit {
+        crate::program_resume::Target::Clear.report();
+    }
     let outcome = InteractiveOutcome {
         active_session_id: session.active_session_id.clone(),
         session_id: session.session_id.clone(),
@@ -1992,6 +2089,7 @@ async fn run_interactive_surface(
         } else {
             None
         },
+        attach_target_gone: false,
         handoff_seeds: view.handoff_seeds,
     };
     // The agents-view handoff's background detach owns this connection now; every other exit

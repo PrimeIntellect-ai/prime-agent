@@ -872,17 +872,27 @@ impl Supervisor {
             DaemonCommand::Rename { name, .. } | DaemonCommand::SetSessionName { name, .. } => {
                 match self.live_session_name_scope(&resident.worker_id, name.trim().to_string()) {
                     Ok(scope) => self
-                        .with_session_name_reservation(
-                            &scope,
-                            self.route_command_ready_ordered(
-                                &resident,
-                                worker_command,
-                                payload,
-                                timeout,
-                                admission,
-                                enqueue_done,
-                            ),
-                        )
+                        .with_session_name_reservation(&scope, async {
+                            let reply = self
+                                .route_command_ready_ordered(
+                                    &resident,
+                                    worker_command,
+                                    payload,
+                                    timeout,
+                                    admission,
+                                    enqueue_done,
+                                )
+                                .await?;
+                            let response = reply.typed()?;
+                            if response.success {
+                                self.apply_live_rename_summary(
+                                    &resident.worker_id,
+                                    &response,
+                                    name,
+                                );
+                            }
+                            Ok(WorkerReply::Typed(response))
+                        })
                         .await
                         .unwrap_or_else(|error| Err(anyhow!(error))),
                     Err(error) => Err(anyhow!(error)),
@@ -935,6 +945,7 @@ impl Supervisor {
                     | DaemonCommand::Kill { .. }
                     | DaemonCommand::Rename { .. }
                     | DaemonCommand::SetSessionName { .. }
+                    | DaemonCommand::RenameSavedSession { .. }
                     | DaemonCommand::CronAdd {
                         promote_owned_session: Some(true),
                         ..
@@ -1092,6 +1103,17 @@ impl Supervisor {
                             ));
                         }
                     }
+                }
+                if let DaemonCommand::RenameSavedSession {
+                    session_path, name, ..
+                } = command
+                {
+                    self.apply_rename_saved_session_roster_update(
+                        &resident.worker_id,
+                        session_path,
+                        name.trim(),
+                        &mut response,
+                    );
                 }
                 if let DaemonCommand::Rename { name, .. }
                 | DaemonCommand::SetSessionName { name, .. } = command
@@ -1297,7 +1319,7 @@ impl Supervisor {
             .map_or_else(|| "/".to_string(), |info| info.cwd);
         // The identity rides `config.rlmDepth` + `runtime_metadata.rlmChildId` —
         // the keys launch_worker copies into the DURABLE create command's rest.
-        let config = saved_session_wake_config(
+        let mut config = saved_session_wake_config(
             &cwd,
             depth,
             decision_child,
@@ -1310,6 +1332,11 @@ impl Supervisor {
             runtime_metadata["kind"] = json!("subagent");
             if !parent_session_id.is_empty() {
                 runtime_metadata["parentSessionId"] = json!(parent_session_id);
+            }
+            if !parent_session_path.is_empty() {
+                if let Some(board_path) = self.parent_board_path(&parent_session_path).await {
+                    config["boardPath"] = board_path;
+                }
             }
         }
         let create = DaemonCommand::Create {
@@ -1385,29 +1412,42 @@ impl Supervisor {
             .with_context(|| "resolve the spawn ledger sessions dir".to_string())?;
         // The child's identity: the explicit id the parent's delete carries, else
         // the live ledger edge matching the selector.
-        let edges = ledger
-            .live_edges()
-            .with_context(|| "read the spawn ledger edges".to_string())?;
-        let session_file = if let Some((child_id, session_file)) =
-            resolve_ledger_child(&edges, selector, child_id)
-        {
-            ledger
-                .append_delete(&child_id, &session_file, reason)
-                .with_context(|| format!("tombstone RLM subagent {child_id}"))?;
-            session_file
-        } else {
+        let (session_file, appended) = {
+            let ledger = Arc::clone(&ledger);
+            let selector = selector.to_string();
+            let child_id = child_id.map(str::to_string);
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(String, bool)> {
+                let edges = ledger
+                    .live_edges()
+                    .with_context(|| "read the spawn ledger edges".to_string())?;
+                if let Some((child_id, session_file)) =
+                    resolve_ledger_child(&edges, &selector, child_id.as_deref())
+                {
+                    ledger
+                        .append_delete(&child_id, &session_file, reason)
+                        .with_context(|| format!("tombstone RLM subagent {child_id}"))?;
+                    return Ok((session_file, true));
+                }
+                let tombstoned: Vec<_> = ledger
+                    .edges(true)
+                    .with_context(|| "read the spawn ledger edges".to_string())?
+                    .into_iter()
+                    .filter(|edge| edge.deleted.is_some())
+                    .collect();
+                let Some((_, session_file)) =
+                    resolve_ledger_child(&tombstoned, &selector, child_id.as_deref())
+                else {
+                    anyhow::bail!("stopped RLM subagent \"{selector}\" is not in the spawn ledger");
+                };
+                Ok((session_file, false))
+            })
+            .await??
+        };
+        if !appended {
             // A retry after the boundary already stands: an earlier attempt tombstoned the
             // edge and ran its finalize, so only a still-running worker blocks the delete.
-            let tombstoned: Vec<_> = ledger
-                .edges(true)
-                .with_context(|| "read the spawn ledger edges".to_string())?
-                .into_iter()
-                .filter(|edge| edge.deleted.is_some())
-                .collect();
-            let Some((_, session_file)) = resolve_ledger_child(&tombstoned, selector, child_id)
-            else {
-                anyhow::bail!("stopped RLM subagent \"{selector}\" is not in the spawn ledger");
-            };
+            // The first attempt may have stopped after appending its tombstone: the same
+            // finalization reruns without writing a second boundary.
             let canonical =
                 crate::lease::canonical_session_path(std::path::Path::new(&session_file));
             for (_, descriptor) in
@@ -1430,10 +1470,7 @@ impl Supervisor {
                     );
                 }
             }
-            // The first attempt may have stopped after appending its tombstone.
-            // Reuse the same finalization without writing a second boundary.
-            session_file
-        };
+        }
         // The stopped child's teardown mirrors the resident delete's end state: the archived
         // state and artifact sweep land as a live child's kill leaves them.
         // Live coverage captured AFTER the tombstone append: a wake that registered a resident
@@ -1449,19 +1486,25 @@ impl Supervisor {
             // revived session stays live — no archive, no artifact sweep.
             return Ok(());
         }
-        crate::stop_cleanup::finalize_archived_stop(
-            &ledger,
-            std::path::Path::new(&session_file),
-            &live,
-        );
+        {
+            let root = std::path::PathBuf::from(&session_file);
+            tokio::task::spawn_blocking(move || {
+                crate::stop_cleanup::finalize_archived_stop(&ledger, &root, &live);
+            })
+            .await?;
+        }
         // The sweep unlinks the descendants' transcripts: their spend must be
         // in the usage ledger first.
         let moved = self
             .reconcile_usage(std::path::Path::new(&session_file))
             .await;
-        crate::saved_session_commands::remove_session_artifacts(std::path::Path::new(
-            &session_file,
-        ));
+        {
+            let root = std::path::PathBuf::from(&session_file);
+            tokio::task::spawn_blocking(move || {
+                crate::saved_session_commands::remove_session_artifacts(&root);
+            })
+            .await?;
+        }
         // The resident delete's end state, continued: no stop ran for this
         // child (its worker was already passivated), so its lingering row goes.
         let canonical = crate::lease::canonical_session_path(std::path::Path::new(&session_file))

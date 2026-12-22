@@ -63,21 +63,31 @@ pub fn install_git(
         &["clone", &source.repo, &target_dir.display().to_string()],
         None,
     )?;
-    if let Some(git_ref) = source.r#ref.as_deref() {
-        run_command("git", &["checkout", git_ref], Some(&target_dir))?;
+    let checkout = match source.r#ref.as_deref() {
+        Some(git_ref) => run_command("git", &["checkout", git_ref], Some(&target_dir)),
+        None => Ok(()),
+    };
+    let result = checkout.and_then(|()| install_dependencies(&target_dir, npm_command));
+    // An existing checkout counts as installed, so a failed one must not stay.
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&target_dir);
     }
-    let package_json = target_dir.join("package.json");
-    if package_json.exists() {
-        let (program, args) = npm::npm_command(npm_command);
-        let mut full_args = args;
-        full_args.extend(npm::git_dependency_install_args(npm_command));
-        run_command(
-            &program,
-            &full_args.iter().map(String::as_str).collect::<Vec<_>>(),
-            Some(&target_dir),
-        )?;
+    result
+}
+
+/// Install a checkout's npm dependencies when it has a `package.json`.
+fn install_dependencies(target_dir: &Path, npm_command: Option<&Vec<String>>) -> Result<()> {
+    if !target_dir.join("package.json").exists() {
+        return Ok(());
     }
-    Ok(())
+    let (program, args) = npm::npm_command(npm_command);
+    let mut full_args = args;
+    full_args.extend(npm::git_dependency_install_args(npm_command));
+    run_command(
+        &program,
+        &full_args.iter().map(String::as_str).collect::<Vec<_>>(),
+        Some(target_dir),
+    )
 }
 
 /// The upstream target a git package updates against: the tracking branch
@@ -190,29 +200,25 @@ pub fn update_git(
         timeout,
         &[],
     )?;
-    if local_head == target_head {
-        return Ok(());
-    }
-
-    run_command(
-        "git",
-        &["reset", "--hard", &target.git_ref],
-        Some(&target_dir),
-    )?;
-    // Package checkouts must be pristine after an update.
-    run_command("git", &["clean", "-fdx"], Some(&target_dir))?;
-
-    if target_dir.join("package.json").exists() {
-        let (program, args) = npm::npm_command(npm_command);
-        let mut full_args = args;
-        full_args.extend(npm::git_dependency_install_args(npm_command));
+    if local_head != target_head {
         run_command(
-            &program,
-            &full_args.iter().map(String::as_str).collect::<Vec<_>>(),
+            "git",
+            &["reset", "--hard", &target.git_ref],
             Some(&target_dir),
         )?;
+        // Package checkouts must be pristine after an update.
+        run_command("git", &["clean", "-fdx"], Some(&target_dir))?;
+    } else if target_dir.join("node_modules").exists() {
+        return Ok(());
     }
-    Ok(())
+    // Also reached at an unchanged HEAD without node_modules: the clean above
+    // wipes them, so a failed dependency install is retried here. A failed
+    // install drops its partial node_modules so the retry is not skipped.
+    let result = install_dependencies(&target_dir, npm_command);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(target_dir.join("node_modules"));
+    }
+    result
 }
 
 /// True when the remote head differs from the local HEAD (network probe).

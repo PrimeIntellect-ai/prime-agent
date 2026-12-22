@@ -128,9 +128,7 @@ pub type SummaryDeltaSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Run one summarizer wire call through `pa_ai::complete_simple`: `headers`
 /// are the routed model's merged request headers; `on_delta` is the live sink
-/// ([`SummaryDeltaSink`]); `failure` labels the unusable-reply bails. The
-/// requested budget clamps to the routed model's advertised `maxTokens`
-/// ceiling (discussion #4104) before the request leaves. Only a
+/// ([`SummaryDeltaSink`]); `failure` labels the unusable-reply bails. Only a
 /// reply with non-empty text is a usable summary — anything less would be
 /// committed as the compaction row and replace the transcript. A reply
 /// stopped at the output cap resolves with `truncated: true`; the caller
@@ -165,12 +163,6 @@ pub async fn complete_summary_call(
         messages,
         tools: None,
     };
-    // The summary budget (the history call's `0.8 × reserveTokens`) can exceed
-    // the routed model's advertised `maxTokens` ceiling (discussion #4104:
-    // DeepSeek models advertise 8 192); a request asking for more fails
-    // provider validation with a HarnessError. Clamp at the request: a lower
-    // budget is never raised, a model without a declared ceiling is unchanged.
-    let max_tokens = pa_ai::clamp_to_model_max_tokens(model, max_tokens);
     // Dropping the summary future must also retire its detached provider task.
     // The daemon races this future against cancellation at the compaction boundary.
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -362,7 +354,7 @@ pub async fn compact_with(
         reserve_tokens,
     );
     let assistant = summarize(model, request_messages).await?;
-    let usage = (assistant.usage.total_tokens > 0).then_some(assistant.usage);
+    let usage = super::model_usage::billed_usage(assistant.usage);
     let summary = assistant
         .content
         .iter()
@@ -630,6 +622,51 @@ mod tests {
         let entry = compaction_entry_for(&result, &details, Some("focus"), None, None);
         assert_eq!(entry.summary, "## Goal\nship it");
         assert_eq!(entry.custom_instructions.as_deref(), Some("focus"));
+    }
+
+    /// A summarizer reply with token buckets but a zero total still bills the
+    /// compaction, with the total derived from the buckets (#4500).
+    #[tokio::test]
+    async fn compact_keeps_bucket_usage_when_the_total_is_zero() {
+        let messages = vec![user("one"), user("two")];
+        let cut = CutPointResult {
+            first_kept_entry_index: 1,
+            turn_start_index: None,
+            is_split_turn: false,
+        };
+        let model: pa_types::ai::Model = serde_json::from_value(serde_json::json!({
+            "id": "m", "name": "m", "api": "openai-completions", "provider": "test",
+            "baseUrl": "http://localhost", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1000, "maxTokens": 100
+        }))
+        .unwrap();
+        let summarize: SummarizerFn = Box::new(|_model, _request| {
+            Box::pin(async move {
+                let mut reply = summary_assistant("## Goal\nship it");
+                reply.usage.input = 10;
+                reply.usage.output = 5;
+                Ok(reply)
+            })
+        });
+        let result = compact_with(
+            CompactRequest {
+                messages: &messages,
+                cut: &cut,
+                first_kept_entry_id: "e1",
+                tokens_before: 1_000,
+                custom_instructions: None,
+                previous_summary: None,
+                recent_state_anchor: None,
+                reserve_tokens: 1_000,
+                model,
+            },
+            summarize,
+        )
+        .await
+        .unwrap();
+        let usage = result.usage.expect("the bucket usage is billed");
+        assert_eq!((usage.input, usage.output, usage.total_tokens), (10, 5, 15));
     }
 
     /// The turn-prefix request never carries the checkpoint prompt, a

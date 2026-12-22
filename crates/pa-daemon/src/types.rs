@@ -40,14 +40,6 @@ pub fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
-#[must_use]
-pub fn failed_call_answer(error_message: Option<&str>) -> String {
-    let error = error_message
-        .filter(|message| !message.trim().is_empty())
-        .unwrap_or("The final model call failed");
-    format!("Error: {error}")
-}
-
 pub fn message_timestamp_ms(message: &Value) -> Option<u64> {
     message.get("timestamp").and_then(Value::as_u64)
 }
@@ -93,19 +85,15 @@ pub struct SessionSummary {
     /// ended.
     #[serde(default)]
     pub has_running_subagents: bool,
-    /// The session's kernel runs live background work behind the settled
-    /// turn: a live background `bash()` handle awaiting its completion
-    /// notice. The bot pause paths read it: such work outlives the turn,
-    /// so the session is not idle.
+    /// Live background work whose completion wakes this session:
+    /// non-persistent background `bash(...)` jobs and detached or
+    /// auto-backgrounded Python cells. Persistent shells are excluded:
+    /// they may run indefinitely (a server), so they must not hold the
+    /// session `working`; their exit still notifies it.
     #[serde(default)]
-    pub has_background_kernel_work: bool,
+    pub has_background_wake_work: bool,
     pub attached_clients: u32,
     pub message_count: u32,
-    /// True while queued-input admission is suspended (after abort or manual
-    /// `/compact`): plain `prompt` is rejected until resumed via `followUp` /
-    /// streaming behavior. Omitted when false.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_input_suspended: Option<bool>,
     pub session_actions: SessionActionSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streaming_message: Option<AgentMessage>,
@@ -227,7 +215,8 @@ pub struct SessionActionSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<SessionActionActive>,
     /// True while queued-input admission is suspended after abort or manual
-    /// `/compact`. Omitted when false.
+    /// `/compact`: a plain `prompt` is rejected until a prompt carrying
+    /// `streamingBehavior` resumes it. Omitted when false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_input_suspended: Option<bool>,
 }
@@ -291,10 +280,6 @@ pub struct AgentConnectionState {
     pub leaf_id: Option<String>,
     pub auto_compaction_enabled: bool,
     pub message_count: u32,
-    /// True while queued-input admission is suspended (after abort or manual
-    /// `/compact`). Omitted when false.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_input_suspended: Option<bool>,
     pub session_actions: SessionActionSnapshot,
     pub compaction_count: u32,
     pub goal: Value,

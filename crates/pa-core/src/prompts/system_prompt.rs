@@ -118,8 +118,8 @@ pub struct BuildSystemPromptOptions<'a> {
     /// without one cannot spawn at all.
     pub can_spawn: bool,
     /// Explicit delegation effort (`subagentEffort`): the prompt layer that
-    /// states how readily this session spawns subagents. `None` adds no
-    /// layer at all.
+    /// states how readily this session spawns subagents. `None` and
+    /// `Some(SubagentEffort::Off)` add no layer at all.
     pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
 }
 
@@ -236,11 +236,11 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    if let Some(effort) = options.subagent_effort {
+    if let Some(section) = options.subagent_effort.and_then(subagent_effort_section) {
         segments.push(PromptSegment::dynamic_segment(
             "subagent-effort",
             "explicit subagent effort",
-            subagent_effort_section(effort),
+            section,
         ));
     }
 
@@ -317,11 +317,9 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
     lines.join("\n")
 }
 
-fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> String {
+fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> Option<String> {
     let body = match effort {
-        pa_types::ai::SubagentEffort::Off => {
-            "Do not call `rlm.spawn` or `rlm.spawn_many` unless the user explicitly asks for subagents; solve the task directly in this session."
-        }
+        pa_types::ai::SubagentEffort::Off => return None,
         pa_types::ai::SubagentEffort::Low => {
             "Work directly in this session by default; spawn at most 1-2 focused workers via `rlm.spawn` only for a clearly isolated, context-heavy subtask."
         }
@@ -336,7 +334,7 @@ fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> String {
              3. Keep the root session focused on task decomposition, synthesis, and final verification; work solo only for trivial single-command or single-line lookups."
         }
     };
-    format!("# Subagent effort: {effort}\n\n{body}")
+    Some(format!("# Subagent effort: {effort}\n\n{body}"))
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
@@ -385,11 +383,11 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             if options.daemonless && !options.cell_wait_budget {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
             } else if options.daemonless {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A cell that outlives its wait budget auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes."
+                "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run. A cell that outlives its wait budget auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes."
             } else if agent_inbox {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or incoming harness notice ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts). A cell that outlives its wait budget auto-backgrounds the same way."
+                "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run. A user message or incoming harness notice ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts). A cell that outlives its wait budget auto-backgrounds the same way."
             } else {
-                "Waits inside a cell are fine with `await asyncio.sleep(...)` or by awaiting a handle. Blocking code such as `time.sleep(...)` holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered directly when it finishes. A cell that outlives its wait budget auto-backgrounds the same way."
+                "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run. A user message or another incoming message ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered directly when it finishes. A cell that outlives its wait budget auto-backgrounds the same way."
             }
             .to_string(),
         );
@@ -625,10 +623,6 @@ mod tests {
     fn subagent_effort_layer_matches_the_tier() {
         let cases = [
             (
-                pa_types::ai::SubagentEffort::Off,
-                "Do not call `rlm.spawn` or `rlm.spawn_many`",
-            ),
-            (
                 pa_types::ai::SubagentEffort::Low,
                 "at most 1-2 focused workers via `rlm.spawn`",
             ),
@@ -664,16 +658,24 @@ mod tests {
     }
 
     #[test]
-    fn subagent_effort_unset_adds_no_layer() {
+    fn subagent_effort_unset_and_off_add_no_layer() {
         let base = Fixture::new();
         let without = system_prompt_breakdown(&base.options());
-        let mut with = base.options();
-        with.subagent_effort = Some(pa_types::ai::SubagentEffort::High);
-        let with_layer = system_prompt_breakdown(&with);
+        let mut with_off = base.options();
+        with_off.subagent_effort = Some(pa_types::ai::SubagentEffort::Off);
+        let off_breakdown = system_prompt_breakdown(&with_off);
+        assert_eq!(
+            off_breakdown, without,
+            "subagent_effort=off must be byte-for-byte identical to unset"
+        );
         assert!(!without
             .segments
             .iter()
             .any(|segment| segment.name == "subagent-effort"));
+
+        let mut with = base.options();
+        with.subagent_effort = Some(pa_types::ai::SubagentEffort::High);
+        let with_layer = system_prompt_breakdown(&with);
         assert_eq!(
             without.cached_prefix_len, with_layer.cached_prefix_len,
             "the effort layer never touches the cached prefix"
@@ -682,6 +684,7 @@ mod tests {
             "{}\n\n{}",
             without.assembled,
             subagent_effort_section(pa_types::ai::SubagentEffort::High)
+                .expect("high tier emits a prompt layer")
         );
         assert_eq!(
             with_layer.assembled, expected,

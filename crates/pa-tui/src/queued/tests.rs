@@ -23,32 +23,25 @@ fn empty_queue_renders_no_rows() {
 }
 
 #[test]
-fn suspended_queue_renders_resume_hint_even_when_lanes_are_empty() {
-    let queue = QueuedMessages {
+fn suspension_row_shows_only_while_something_is_queued() {
+    let empty = QueuedMessages {
         suspended: true,
         ..QueuedMessages::default()
     };
-    let rows = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", Some("Alt+Enter"), 100);
-    assert_eq!(rows.len(), 2, "leading spacer + suspension notice row");
-    let text: String = rows[1].iter().map(|s| s.content.as_str()).collect();
-    assert!(text.contains("Queued input suspended"), "got: {text}");
-    assert!(
-        text.contains("follow-up (Alt+Enter) to resume"),
-        "got: {text}"
-    );
+    assert!(render_queue(&theme(), &empty, "Alt+Up", 100).is_empty());
 
-    // Unbound followUp key must never advertise a disabled default shortcut.
-    let unbound = render_queue_with_follow_up(&theme(), &queue, "Alt+Up", None, 100);
-    assert_eq!(unbound.len(), 2);
-    let unbound_text: String = unbound[1].iter().map(|s| s.content.as_str()).collect();
+    let queued = QueuedMessages {
+        suspended: true,
+        ..queue()
+    };
+    let text: Vec<String> = render_queue(&theme(), &queued, "Alt+Up", 100)
+        .iter()
+        .map(|row| row.iter().map(|span| span.content.as_str()).collect())
+        .collect();
     assert!(
-        unbound_text.contains("Queued input suspended · resume queued input to continue"),
-        "got: {unbound_text}"
-    );
-    assert!(!unbound_text.contains("Alt+Enter"), "got: {unbound_text}");
-    assert!(
-        !unbound_text.contains("Option+Enter"),
-        "got: {unbound_text}"
+        text.iter()
+            .any(|row| row.trim() == "\u{26a0} Queued input suspended · send a message to resume"),
+        "got: {text:?}"
     );
 }
 
@@ -407,6 +400,7 @@ fn keys() -> QueueBrowseKeys {
         move_earlier: "ctrl+alt+up".to_string(),
         move_later: "ctrl+alt+down".to_string(),
         follow_up: "alt+enter".to_string(),
+        stash: "ctrl+s".to_string(),
     }
 }
 
@@ -675,7 +669,7 @@ fn browse_header_quotes_lane_index_and_keys() {
     };
     assert_eq!(
         browse_header_text(&selected, &keys()),
-        "steering 1 \u{00b7} alt+up/alt+down browse \u{00b7} ctrl+alt+up/ctrl+alt+down reorder \u{00b7} enter steers \u{00b7} alt+enter queues \u{00b7} empty deletes"
+        "steering 1 \u{00b7} alt+up/alt+down browse \u{00b7} ctrl+alt+up/ctrl+alt+down reorder \u{00b7} enter steers \u{00b7} alt+enter queues \u{00b7} ctrl+s stashes \u{00b7} empty deletes"
     );
 }
 

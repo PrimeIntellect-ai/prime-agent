@@ -52,6 +52,7 @@ fn pending_ancestors_expand_and_selection_restores_after_reentry() {
         keybindings: crate::keybindings::KeybindingsManager::new(),
         show_hardware_cursor: false,
         incident_notice_state: None,
+        client_settings: None,
         create_config: serde_json::json!({}),
     });
     mode.roster = vec![

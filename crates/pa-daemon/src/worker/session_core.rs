@@ -68,6 +68,10 @@ pub(crate) struct SessionCore {
     /// env): summary `decisionChild`, so the agents view hides System 1
     /// children from the user while costs still roll up.
     pub(crate) decision_child: bool,
+    /// The `--no-session` tree board path this session minted at create (an
+    /// inherited `boardPath` is never recorded here): the session's close
+    /// removes its directory.
+    pub(crate) minted_board_path: Option<std::path::PathBuf>,
     /// The session's EXPLICIT delegation effort (create `subagentEffort`):
     /// summary `subagentEffort`, so a passivated child's row keeps what the
     /// saved-session wake replays into the revived create (absent = the
@@ -204,6 +208,7 @@ impl SessionCore {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
             subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,

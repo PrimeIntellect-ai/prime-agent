@@ -5,7 +5,7 @@
 use super::{
     anyhow, collect_marked_images, evict_images_to_budget, format_image_marker, image_marker_ids,
     mpsc, AgentView, DaemonClient, DaemonCommand, DockFold, Duration, LoadedImage, Map,
-    PromptStash, RebuildKind, Result, SessionUi, SlashCommandRegistry, StatusKind, Value,
+    PromptStash, RebuildKind, Result, RunEvent, SessionUi, SlashCommandRegistry, StatusKind, Value,
     UI_REQUEST_TIMEOUT_MS,
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +39,6 @@ pub(crate) struct PromptSubmitNote {
     /// flag after its await, which nothing could move while the loop was
     /// blocked).
     pub(crate) turn_was_active: bool,
-    /// The expected end of this admitted prompt in submit order.
-    pub(crate) expected_turn_end: u64,
     /// A newer submit supersedes an older one's draft-restore right.
     pub(crate) generation: u64,
     /// The submission's `input_id` (`agent input stage`).
@@ -68,7 +66,6 @@ pub(crate) struct PromptOrder {
     pub(crate) stashed_images: Vec<(u64, LoadedImage)>,
     pub(crate) stash_to_restore: Option<PromptStash>,
     pub(crate) turn_was_active: bool,
-    pub(crate) expected_turn_end: u64,
     pub(crate) generation: u64,
     pub(crate) rebind_available: bool,
     /// A fresh uuid per submitted prompt (`agent input stage`), pairing the stage observations.
@@ -203,7 +200,7 @@ impl SessionUi {
     /// The editor draft plus the pasted images its markers still reference;
     /// `None` for a whitespace-only draft. The auto capture paths stash a
     /// restore-on-open head; the manual `app.prompt.stash` capture does not.
-    fn snapshot_prompt_stash(
+    pub(super) fn snapshot_prompt_stash(
         &self,
         view: &AgentView,
         restore_on_open: bool,
@@ -334,6 +331,16 @@ impl SessionUi {
         true
     }
 
+    /// Whether the session's stash already holds a draft (the manual key never clobbers one).
+    pub(super) fn prompt_stash_holds_draft(&self) -> bool {
+        self.prompt_stash
+            .lock()
+            .expect("prompt stash store poisoned")
+            .for_session(&self.stash_session_id)
+            .stash
+            .is_some()
+    }
+
     /// The `app.prompt.stash` action (default ctrl+s): with a draft the key stashes it and clears
     /// the editor; with an empty editor it restores the stashed draft. A session that already holds
     /// a draft keeps it — the manual key never clobbers one.
@@ -344,14 +351,7 @@ impl SessionUi {
             }
             return;
         }
-        let holds_draft = {
-            let mut store = self
-                .prompt_stash
-                .lock()
-                .expect("prompt stash store poisoned");
-            store.for_session(&self.stash_session_id).stash.is_some()
-        };
-        if holds_draft {
+        if self.prompt_stash_holds_draft() {
             self.note("Prompt stash already has a draft", view);
             return;
         }
@@ -421,7 +421,7 @@ impl SessionUi {
             }
             if self.active_side_question_id.is_some() {
                 view.editor.set_text(text);
-                self.start_side_question(text, view).await?;
+                self.start_side_question(text, view);
                 return Ok(());
             }
             if !collect_marked_images(&self.pasted_images, text).is_empty() {
@@ -434,7 +434,7 @@ impl SessionUi {
                 return Ok(());
             }
             view.editor.add_to_history(text);
-            self.start_side_question(text, view).await?;
+            self.start_side_question(text, view);
             return Ok(());
         }
         if text.starts_with('/') {
@@ -489,18 +489,14 @@ impl SessionUi {
     }
 
     /// Start a side question: the answered turns seed the follow-up's context.
-    pub(super) async fn start_side_question(
-        &mut self,
-        question: &str,
-        view: &mut AgentView,
-    ) -> Result<()> {
+    pub(super) fn start_side_question(&mut self, question: &str, view: &mut AgentView) {
         if self.active_side_question_id.is_some() {
             self.note_as(
                 "Wait for the current side question to finish or cancel it first.",
                 StatusKind::Warning,
                 view,
             );
-            return Ok(());
+            return;
         }
         let previous_turns: Vec<serde_json::Value> = view
             .side_pane
@@ -538,34 +534,36 @@ impl SessionUi {
         self.dirty = true;
         let previous_turns =
             (!previous_turns.is_empty()).then_some(serde_json::Value::Array(previous_turns));
-        let started = self
-            .bounded_request(
-                Duration::from_millis(UI_REQUEST_TIMEOUT_MS),
-                DaemonCommand::StartSideQuestion {
-                    id: None,
-                    active_session_id: self.active_session_id.clone(),
-                    side_question_id: id.clone(),
-                    question: question.to_string(),
-                    previous_turns,
-                    rest: Map::default(),
-                },
-            )
-            .await;
-        if let Err(error) = started {
-            self.active_side_question_id = None;
-            if let Some(pane) = view.side_pane.as_mut() {
-                pane.upsert(crate::side_question::SideQuestionTurn {
-                    id,
-                    question: question.to_string(),
-                    answer: String::new(),
-                    status: "error".to_string(),
-                    error_message: Some(format!("{error:#}")),
-                    local: false,
-                });
+        let client = self.client.clone();
+        let request = DaemonCommand::StartSideQuestion {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            side_question_id: id.clone(),
+            question: question.to_string(),
+            previous_turns,
+            rest: Map::default(),
+        };
+        let question = question.to_string();
+        self.run_off_loop("Starting the side question…", async move {
+            let started = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| {
+                let Err(error) = started else {
+                    return;
+                };
+                ui.active_side_question_id = None;
+                if let Some(pane) = view.side_pane.as_mut() {
+                    pane.upsert(crate::side_question::SideQuestionTurn {
+                        id,
+                        question,
+                        answer: String::new(),
+                        status: "error".to_string(),
+                        error_message: Some(format!("{error:#}")),
+                        local: false,
+                    });
+                }
+                ui.dirty = true;
             }
-            self.dirty = true;
-        }
-        Ok(())
+        });
     }
 
     /// Close the pane; the active run aborts fire-and-forget (the daemon's
@@ -698,6 +696,7 @@ impl SessionUi {
             stash_to_restore,
             true,
             generation,
+            view,
         );
         self.dirty = true;
         Ok(())
@@ -723,12 +722,12 @@ impl SessionUi {
         stash_to_restore: Option<PromptStash>,
         rebind_available: bool,
         generation: u64,
+        view: &mut AgentView,
     ) {
         // The turn state at submit time gates the telemetry; an earlier submit
         // still in flight counts as active here.
-        let turn_was_active = self.turn_active || self.prompt_in_flight > 0;
-        let expected_turn_end = self.last_prompt_turn_end.max(self.turn_ends_seen) + 1;
-        self.last_prompt_turn_end = expected_turn_end;
+        let turn_was_active = self.run_busy() || self.prompt_in_flight > 0;
+        self.apply_run_event(RunEvent::Submitted, view);
         self.prompt_in_flight += 1;
         let _ = self.prompt_orders.send(PromptOrder {
             client: self.client.clone(),
@@ -740,7 +739,6 @@ impl SessionUi {
             stashed_images,
             stash_to_restore,
             turn_was_active,
-            expected_turn_end,
             generation,
             rebind_available,
             input_id: uuid::Uuid::new_v4().to_string(),
@@ -798,7 +796,6 @@ impl SessionUi {
                 stashed_images: order.stashed_images,
                 stash_to_restore: order.stash_to_restore,
                 turn_was_active: order.turn_was_active,
-                expected_turn_end: order.expected_turn_end,
                 generation: order.generation,
                 input_id: order.input_id,
                 submitted_at: order.submitted_at,
@@ -876,15 +873,7 @@ impl SessionUi {
                         });
                     }
                 }
-                // The daemon can stream the complete turn before the ACK reaches this channel:
-                // turn_end already owns the idle state, and re-arming it would strand WaitIdle
-                // until timeout. The per-submit end watermark also keeps a prior turn's end from
-                // settling a queued later prompt.
-                if self.turn_ends_seen < note.expected_turn_end {
-                    self.turn_active = true;
-                    self.start_loader(view);
-                    self.dirty = true;
-                }
+                self.apply_run_event(RunEvent::Admitted, view);
                 // TS `onSubmit`'s finally: the current submit's admitted prompt
                 // restores the stash head it captured, if that is still the head.
                 if note.generation == self.input_submission_generation {
@@ -940,10 +929,17 @@ impl SessionUi {
                             note.stash_to_restore.clone(),
                             false,
                             note.generation,
+                            view,
                         );
                         return Ok(());
                     }
                 }
+                self.apply_run_event(
+                    RunEvent::SubmitFailed {
+                        others_in_flight: self.work_in_flight(),
+                    },
+                    view,
+                );
                 if crate::daemon_client::is_daemon_timeout(&error) {
                     // Sent but unanswered: the turn may already be admitted — restoring the
                     // draft would invite a duplicate submission, so the error row names the

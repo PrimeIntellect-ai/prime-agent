@@ -15,10 +15,10 @@ use pa_core::cron::store::{
     SessionBinding,
 };
 use pa_core::cron::{
-    is_heartbeat_cron_job, normalize_heartbeat_delivery_mode, normalize_heartbeat_schedule,
-    should_defer_heartbeat_cron_job, AgentCronJob, DeliveryMode, HeartbeatSessionActivity,
-    JobStatus,
+    is_heartbeat_cron_job, normalize_heartbeat_delivery_mode, should_defer_heartbeat_cron_job,
+    AgentCronJob, DeliveryMode, HeartbeatSessionActivity, JobStatus,
 };
+use pa_types::heartbeat::normalize_heartbeat_schedule;
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::{admit_inbox_notice_locked_with_route, Lane, QueuedItem, SessionCore, Worker};
@@ -150,7 +150,7 @@ impl QueueHooks {
                 &live,
                 crate::util::now_ms(),
             );
-            let fields = pa_core::session_engine::inbox::heartbeat_notice_fields(&live.id, &row)?;
+            let fields = pa_core::session_engine::inbox::heartbeat_notice_fields(&row)?;
             // One waiting fire per job: the newest replaces the older, and
             // the arrival batch drops it so the notice never counts it. A
             // store retired since the capture skips the fire: its waiting
@@ -316,7 +316,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
                     admission_id: None,
                     images: Vec::new(),
                     queue_key: queue_key.clone(),
-                    done: Some(done_tx),
+                    done: Some(crate::worker::TurnWaiter::Settled(done_tx)),
                     queue_visible: true,
                     policy: crate::worker::TurnPolicy::Injected,
                     forced_batch: false,

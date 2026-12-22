@@ -3,8 +3,8 @@
 //! module; compaction outcomes render through the chat status rows.
 
 use super::{
-    AgentMessageDirection, AgentMessageRow, CustomPanelRow, ShellCompletionOutcome,
-    ShellCompletionRow, AGENT_MESSAGE_LABEL,
+    AgentMessageRow, CustomPanelRow, InboxNoticeRow, ShellCompletionOutcome, ShellCompletionRow,
+    AGENT_MESSAGE_LABEL,
 };
 use crate::chat::Detail;
 use crate::theme::{Theme, ThemeColor};
@@ -47,17 +47,9 @@ pub(crate) fn text_rows(spans: &Line, width: usize) -> Vec<Line> {
 
 /// The `✉ <label> · <participant>` summary line, with sanctioned divergences from TS:
 /// the `✉` mail envelope (Kevin directive 2026-09-24) renders green (operator directive
-/// 2026-09-24), and the participant is the viewer-relative arrow plus the counterpart's
+/// 2026-09-24), and the participant is the received `↓` arrow plus the counterpart's
 /// name (operator directive 2026-09-25).
-pub(crate) fn agent_message_summary_line(
-    direction: AgentMessageDirection,
-    counterpart: &str,
-    theme: &Theme,
-) -> Line {
-    let arrow = match direction {
-        AgentMessageDirection::Received => "\u{2193}",
-        AgentMessageDirection::Sent | AgentMessageDirection::Queued => "\u{2191}",
-    };
+pub(crate) fn agent_message_summary_line(counterpart: &str, theme: &Theme) -> Line {
     vec![
         Span::styled("\u{2709}".to_string(), theme.fg_style(ThemeColor::Success)),
         Span::raw(" "),
@@ -67,7 +59,7 @@ pub(crate) fn agent_message_summary_line(
         ),
         Span::styled(" \u{b7} ".to_string(), theme.fg_style(ThemeColor::Dim)),
         Span::styled(
-            format!("{arrow} {counterpart}"),
+            format!("\u{2193} {counterpart}"),
             theme.fg_style(ThemeColor::Dim),
         ),
     ]
@@ -82,15 +74,48 @@ pub(crate) fn render_agent_message(
     width: usize,
     leading: bool,
 ) -> Vec<Line> {
+    if row.expanded_only && !detail.show_thinking() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if leading {
         out.push(spacer());
     }
-    let header = agent_message_summary_line(row.direction, &row.counterpart, theme);
+    let header = agent_message_summary_line(&row.counterpart, theme);
     out.extend(text_rows(&header, width));
-    if detail.tool_output_expanded() {
+    if row.expanded_only || detail.tool_output_expanded() {
         out.extend(agent_message_body(&row.message, theme, width));
     }
+    out
+}
+
+pub(crate) fn inbox_notice_summary_line(sender: &str, class: &str, theme: &Theme) -> Line {
+    vec![
+        Span::styled("\u{2709}".to_string(), theme.fg_style(ThemeColor::Success)),
+        Span::raw(" "),
+        Span::styled(sender.to_string(), theme.fg_style(ThemeColor::Muted)),
+        Span::styled(" \u{b7} ".to_string(), theme.fg_style(ThemeColor::Dim)),
+        Span::styled(class.to_string(), theme.fg_style(ThemeColor::Dim)),
+    ]
+}
+
+pub(crate) fn render_inbox_notice(
+    row: &InboxNoticeRow,
+    detail: Detail,
+    theme: &Theme,
+    width: usize,
+    leading: bool,
+) -> Vec<Line> {
+    if !detail.show_thinking() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if leading {
+        out.push(spacer());
+    }
+    let header = inbox_notice_summary_line(&row.sender, &row.class, theme);
+    out.extend(text_rows(&header, width));
+    out.extend(agent_message_body(&row.text, theme, width));
     out
 }
 
@@ -220,9 +245,9 @@ mod tests {
     #[test]
     fn agent_message_header_shape() {
         let row = AgentMessageRow {
-            direction: AgentMessageDirection::Received,
             counterpart: "model-probe".to_string(),
             message: "ready".to_string(),
+            expanded_only: false,
         };
         let rows = render_agent_message(&row, Detail::Overview, &theme(), 60, true);
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -253,9 +278,9 @@ mod tests {
         // An empty body and a long body render the SAME collapsed header.
         for message in ["  \n  ".to_string(), format!("{} end", "word ".repeat(20))] {
             let row = AgentMessageRow {
-                direction: AgentMessageDirection::Received,
                 counterpart: "root".to_string(),
                 message,
+                expanded_only: false,
             };
             let rows = render_agent_message(&row, Detail::Overview, &theme(), 60, false);
             assert_eq!(rows.len(), 1, "one header row: {rows:?}");
@@ -266,38 +291,12 @@ mod tests {
         }
     }
 
-    /// The arrow comes from the row's actual direction, never parsed out of a string.
-    #[test]
-    fn agent_message_arrows_follow_the_row_direction() {
-        for (direction, arrow) in [
-            (AgentMessageDirection::Received, "\u{2193}"),
-            (AgentMessageDirection::Sent, "\u{2191}"),
-            (AgentMessageDirection::Queued, "\u{2191}"),
-        ] {
-            let row = AgentMessageRow {
-                direction,
-                counterpart: "worker".to_string(),
-                message: "ping".to_string(),
-            };
-            let rows = render_agent_message(&row, Detail::Overview, &theme(), 80, false);
-            let header = flat(&rows[0]);
-            assert!(
-                header.contains(&format!("\u{2709} Agent message \u{b7} {arrow} worker")),
-                "{direction:?} header: {header}"
-            );
-            assert!(
-                !header.contains("ping"),
-                "the body never leaks into the collapsed row: {header}"
-            );
-        }
-    }
-
     #[test]
     fn agent_message_body_gutter_when_expanded() {
         let row = AgentMessageRow {
-            direction: AgentMessageDirection::Received,
             counterpart: "root".to_string(),
             message: "line one\nline two".to_string(),
+            expanded_only: false,
         };
         let rows = render_agent_message(&row, Detail::All, &theme(), 60, false);
         assert_eq!(rows.len(), 3, "{rows:?}");

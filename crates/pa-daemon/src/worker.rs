@@ -34,11 +34,11 @@ pub(crate) use queue::{
     admit_kernel_notice, checkpoint_queue_recovery, clear_withdrawn_progress_note,
     consume_shown_inbox_items_locked, continues_session_work,
     deliver_inbox_arrival_row_for_route_locked, enqueue_priority, gather_delivery_batch,
-    inbox_wake_delivers_agent_message, parse_custom_message, parse_prompt_images, queue_lanes,
-    queued_bash_completion_notices, queued_cell_completion_deliveries,
-    refresh_inbox_wake_rows_locked, restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell,
-    steering_cuts_run, withdraw_bash_completion_notice, withdraw_drained_inbox_notice,
-    QueueCheckpoint, QueueLanes, QueuedItem, TurnPolicy, TurnSettle, ABORTED_TURN_SETTLE_ERROR,
+    inbox_wake_delivers_agent_message, parse_custom_message, parse_prompt_images, priority_index,
+    queue_lanes, queued_completion_delivery_rows, refresh_inbox_wake_rows_locked,
+    restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell, steering_cuts_run,
+    withdraw_bash_completion_notice, withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes,
+    QueuedItem, TurnPolicy, TurnSettle, TurnWaiter, ABORTED_TURN_SETTLE_ERROR,
     INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY,
     QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
@@ -335,6 +335,7 @@ impl Worker {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
             subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
@@ -877,6 +878,10 @@ impl Worker {
                 roster_delta_sequence: std::sync::Arc::clone(&roster_delta_sequence),
             });
         crate::roster_activity::spawn_roster_activity_watch(&events, roster_pushes.clone());
+        if let Some(concrete) = agent_engine.as_ref() {
+            let queue = roster_pushes.clone();
+            concrete.set_roster_push_hook(std::sync::Arc::new(move || queue.push()));
+        }
         if let Some(children) = agent_engine
             .as_ref()
             .and_then(|engine| engine.children.as_ref())

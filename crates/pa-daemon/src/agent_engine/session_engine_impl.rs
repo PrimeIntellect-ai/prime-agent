@@ -557,13 +557,7 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn supported_thinking_levels(&self) -> Option<Vec<String>> {
-        let model = self.resolve_model().ok()?;
-        Some(
-            pa_ai::models::get_supported_thinking_levels(&model)
-                .into_iter()
-                .map(|level| level.wire_name().to_string())
-                .collect(),
-        )
+        self.resolve_model().ok().as_ref().map(thinking_level_names)
     }
 
     fn switch_thinking_level(&self, level: pa_types::ai::ModelThinkingLevel) -> bool {
@@ -646,14 +640,21 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn model_metadata(&self) -> Option<Value> {
-        let model = self.resolve_model().ok()?;
-        Some(json!({
-            "id": model.id,
-            "name": model.name,
-            "api": model.api,
-            "provider": model.provider,
-            "reasoning": model.reasoning,
-        }))
+        self.resolve_model().ok().as_ref().map(model_metadata_value)
+    }
+
+    fn model_details(
+        &self,
+        thinking_levels: bool,
+    ) -> (Option<Value>, Option<u64>, Option<Vec<String>>) {
+        let Ok(model) = self.resolve_model() else {
+            return (None, None, None);
+        };
+        (
+            Some(model_metadata_value(&model)),
+            Some(model.context_window),
+            thinking_levels.then(|| thinking_level_names(&model)),
+        )
     }
 
     fn is_quota_parked(&self) -> bool {
@@ -666,11 +667,7 @@ impl SessionEngine for AgentSessionEngine {
             .is_some_and(|children| children.has_running_children())
     }
 
-    fn has_background_kernel_work(&self) -> bool {
-        // Live background work behind the settled turn — a `bash()` handle
-        // in the kernel registry or a detached cell awaiting its terminal
-        // admission: its completion notice is the wake-up that ends the
-        // hold, so the flag cannot stick on work that finished.
+    fn has_background_wake_work(&self) -> bool {
         self.background_work_count() > 0
     }
 
@@ -750,9 +747,9 @@ impl SessionEngine for AgentSessionEngine {
             }
         };
         match compaction {
-            pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
+            pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip) => {
                 CompactionOutcome::Skipped {
-                    message: message.to_string(),
+                    message: skip.user_message().to_string(),
                 }
             }
             pa_core::session_engine::compact_session::CompactOutcome::Ran(run) => {
@@ -1685,6 +1682,25 @@ impl SessionEngine for AgentSessionEngine {
     }
 }
 
+/// The connection-state wire data of a resolved model (`{ id, provider, reasoning }`, ...).
+fn model_metadata_value(model: &pa_types::ai::Model) -> Value {
+    json!({
+        "id": model.id,
+        "name": model.name,
+        "api": model.api,
+        "provider": model.provider,
+        "reasoning": model.reasoning,
+    })
+}
+
+/// A resolved model's supported thinking levels as wire names.
+fn thinking_level_names(model: &pa_types::ai::Model) -> Vec<String> {
+    pa_ai::models::get_supported_thinking_levels(model)
+        .into_iter()
+        .map(|level| level.wire_name().to_string())
+        .collect()
+}
+
 /// The daemon-log line for an injected custom row that failed to parse:
 /// the requesting turn's identity (source, agent message id, session file)
 /// plus a summary of the row — its `customType`, its top-level keys, and
@@ -1727,23 +1743,14 @@ fn collect_and_fold_semantic_edges(
     child_roots: Vec<(std::path::PathBuf, Option<String>)>,
 ) -> pa_core::session_engine::semantic_edges::SemanticEdgeSet {
     use std::collections::{HashSet, VecDeque};
-    use std::path::{Component, Path, PathBuf};
+    use std::path::{Path, PathBuf};
 
     use pa_core::session_engine::semantic_edges::{
-        fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path,
-        SemanticEdgeLedgerEvent, SEMANTIC_EDGES_LEDGER_FILENAME,
+        fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path, SemanticEdgeLedgerEvent,
     };
 
     fn canonical_or_raw(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    }
-
-    fn is_single_normal_component(segment: &str) -> bool {
-        let mut components = Path::new(segment).components();
-        matches!(
-            (components.next(), components.next()),
-            (Some(Component::Normal(_)), None)
-        )
     }
 
     fn enqueue_registered_session_ids(
@@ -1802,21 +1809,11 @@ fn collect_and_fold_semantic_edges(
             }
         }
         while let Some(session_id) = pending_session_ids.pop_front() {
-            if !is_single_normal_component(&session_id)
-                || !visited_session_ids.insert(session_id.clone())
-            {
-                continue;
+            if visited_session_ids.insert(session_id.clone()) {
+                pending_dirs.extend(crate::context_tree_children::child_session_dirs(
+                    &artifacts_root.join(&session_id),
+                ));
             }
-            let Ok(entries) = std::fs::read_dir(artifacts_root.join(&session_id)) else {
-                continue;
-            };
-            let mut discovered: Vec<PathBuf> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir() && path.join(SEMANTIC_EDGES_LEDGER_FILENAME).is_file())
-                .collect();
-            discovered.sort();
-            pending_dirs.extend(discovered);
         }
     }
 

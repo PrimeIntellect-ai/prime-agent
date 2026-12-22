@@ -1,15 +1,17 @@
 //! The `resolve()` methods on the package manager: configured-source
-//! resolution (including missing-source install policy and temporary-git
-//! refresh), settings top-level arrays, and package resource collection
+//! resolution (including missing-source install policy), settings
+//! top-level arrays, and package resource collection
 //! (manifest, convention directories, and filter patterns).
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use super::super::source::{parse_source, GitSource, NpmSource, ParsedSource, SourceScope};
+use super::super::source::{parse_source, NpmSource, ParsedSource, SourceScope};
 use super::super::PackageManager;
 use super::super::{git, npm};
+use crate::update::version::{compare_package_versions, parse_package_version};
 use std::collections::HashMap;
 
 use super::discovery::collect_resource_files;
@@ -108,14 +110,23 @@ pub(crate) fn collect_files_from_paths(
     files
 }
 
+/// Whether an existing install satisfies the spec's pin: an exact version
+/// must match; a range or dist-tag is satisfied by any install (resolution
+/// never probes the registry).
 fn installed_npm_matches_pinned_version(source: &NpmSource, installed_path: &Path) -> bool {
     let Some(installed_version) = npm::installed_npm_version(installed_path) else {
         return false;
     };
     let (_, pinned_version) = super::super::source::parse_npm_spec(&source.spec);
-    match pinned_version {
-        None => true,
-        Some(pinned) => installed_version == pinned,
+    // npm reads `=1.2.3` as the exact version `1.2.3`.
+    match pinned_version
+        .as_deref()
+        .map(|pinned| pinned.trim_start_matches('='))
+    {
+        Some(pinned) if parse_package_version(pinned).is_some() => {
+            compare_package_versions(&installed_version, pinned) == Some(Ordering::Equal)
+        }
+        _ => true,
     }
 }
 
@@ -243,19 +254,14 @@ impl PackageManager {
                         self.cwd(),
                         self.agent_dir(),
                     );
-                    if !installed_path.exists() {
-                        if !self.install_missing(
+                    if !installed_path.exists()
+                        && !self.install_missing(
                             &configured.source,
                             configured.scope,
                             &mut on_missing,
-                        )? {
-                            continue;
-                        }
-                    } else if configured.scope == SourceScope::Temporary
-                        && !git_source.pinned
-                        && !super::super::is_offline_mode_enabled()
+                        )?
                     {
-                        self.refresh_temporary_git_source(git_source, &configured.source);
+                        continue;
                     }
                     metadata.base_dir = Some(installed_path.clone());
                     PackageManager::collect_package_resources(
@@ -359,25 +365,5 @@ impl PackageManager {
     ) -> PathBuf {
         let global_root = self.global_npm_root().unwrap_or_default();
         npm::npm_install_path(source, scope, self.cwd(), &global_root)
-    }
-
-    /// Refresh an unpinned temporary git source (the cached checkout is kept
-    /// when the refresh fails).
-    fn refresh_temporary_git_source(&mut self, source: &GitSource, source_str: &str) {
-        let npm_command = self.settings_npm_command();
-        let _ = self.with_progress(
-            super::super::ProgressAction::Pull,
-            source_str,
-            &format!("Refreshing {source_str}..."),
-            |manager| {
-                git::update_git(
-                    source,
-                    SourceScope::Temporary,
-                    manager.cwd(),
-                    manager.agent_dir(),
-                    npm_command.as_ref(),
-                )
-            },
-        );
     }
 }

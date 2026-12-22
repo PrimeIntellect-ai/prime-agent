@@ -104,11 +104,11 @@ impl AgentSessionEngine {
     /// `create` replacement that installs the next session's store — either
     /// waits for this append (the replacement's build can only open the
     /// journal after the clear, with the record already on disk) or lands
-    /// first and this call answers `None` (the sender retries into the
-    /// replacement store). A retired store never takes an append that could
-    /// race the next build's reopen and compaction of the same journal, and
-    /// a delivery can never succeed against a store the replacement cannot
-    /// read.
+    /// first and this call refuses with "Target session is closed". A
+    /// retired store never takes an append that could race the next build's
+    /// reopen and compaction of the same journal, and a delivery can never
+    /// succeed against a store the replacement cannot read. A live store
+    /// over its quota refuses too ([`SessionInbox::try_push`]).
     ///
     /// # Panics
     ///
@@ -182,7 +182,7 @@ impl AgentSessionEngine {
         {
             return None;
         }
-        Some(inbox.withdraw_heartbeat(job_id))
+        Some(inbox.remove_where(|message| message.is_heartbeat_fire(job_id)))
     }
 }
 
@@ -196,7 +196,8 @@ impl AgentSessionEngine {
 }
 
 /// `agentInbox.enabled` (default on): the kill switch that restores
-/// direct notice-row steering.
+/// direct notice-row steering. Deliveries past the direct route's pending
+/// cap still spill into the inbox.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_agent_inbox_enabled()
 }
@@ -227,6 +228,7 @@ pub(crate) fn routing_config(
 /// under explicit `Pull`, swarms `>= swarmAgentThreshold`, or bursts).
 pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
     let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    *engine.inbox_routing.lock().unwrap() = config;
     let now_ms = pa_core::autonomous::now_millis();
     engine
         .inbox_router
@@ -238,9 +240,9 @@ pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
 
 /// Read-only check at wake-row delivery: whether the delivered wake row may
 /// inline 1-2 items and auto-mark them read, or must stay summary-only for
-/// `rlm.inbox.read()`.
+/// `rlm.inbox.read()`. Uses the routing settings the latest arrival read.
 pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
-    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    let config = *engine.inbox_routing.lock().unwrap();
     let now_ms = pa_core::autonomous::now_millis();
     engine
         .inbox_router

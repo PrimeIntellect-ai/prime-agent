@@ -12,6 +12,8 @@ use serde_json::json;
 
 use crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS;
 
+use crate::tools::busy_wait::{self, SpinAction};
+
 mod diff;
 use crate::tools::tool_definition::{
     AbortSignal, ExecutionMode, OnUpdate, ToolContentBlock, ToolDefinition, ToolExecutionResult,
@@ -178,6 +180,10 @@ pub trait IpythonKernelProvisioner: Send + Sync {
     /// interrupt); reading takes the note, so exactly one foreground
     /// result reports the restart.
     fn take_kernel_restart_note(&self) -> bool {
+        false
+    }
+
+    fn has_background_work(&self) -> bool {
         false
     }
 }
@@ -454,6 +460,7 @@ pub struct IpythonToolOptions {
     /// Shared provisioner owning the kernel lifecycle.
     pub provisioner: Arc<dyn IpythonKernelProvisioner>,
     pub on_late_sent_agent_message: Option<LateSentAgentMessageHandler>,
+    pub spin_detector: Option<busy_wait::BusyWaitSpinDetectorHandle>,
 }
 
 pub fn ipython_tool_schema() -> serde_json::Value {
@@ -490,8 +497,9 @@ fn timeout_arg_ms(params: &serde_json::Value) -> Option<u64> {
     Some((seconds as u64).clamp(1, PYTHON_REPL_TIMEOUT_MAX_S) * 1000)
 }
 
+#[must_use]
 pub fn ipython_tool_description() -> &'static str {
-    "Execute Python code in a persistent Python REPL. Top-level `await` is supported. Variables, imports, and loaded data persist across calls, and are revived on a best-effort basis when a session is resumed (objects that cannot be serialized are dropped and reported). Run shell commands with `bash('cmd')` / `await bash('cmd')`. Project imports, tests, scripts, CLIs, and dependency checks should run through the target project's own environment."
+    "Execute Python code in a persistent Python REPL. Top-level `await` is supported. Variables, imports, and loaded data persist across calls, and are revived on a best-effort basis when a session is resumed (objects that cannot be serialized are dropped and reported). Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open; prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)` and prefer awaiting handles or completion notices for background work. Run shell commands with `bash('cmd')` / `await bash('cmd')`. Project imports, tests, scripts, CLIs, and dependency checks should run through the target project's own environment."
 }
 
 #[tracing::instrument(
@@ -554,9 +562,19 @@ pub async fn execute_ipython(
     }
     // The sanctioned turn-end confirmation: short, and it lands in the
     // transcript for replay of the ended turn.
+    let spin_action = observe_spin(options, code);
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
+    }
+    let spin_note = match spin_action {
+        SpinAction::None => "",
+        SpinAction::Warn => busy_wait::SPIN_WARNING_MESSAGE,
+        SpinAction::EndTurn => busy_wait::SPIN_END_TURN_MESSAGE,
+    };
+    if !spin_note.is_empty() {
+        let separator = if text.is_empty() { "" } else { "\n" };
+        let _ = write!(text, "{separator}{spin_note}");
     }
 
     let mut content = vec![ToolContentBlock::text(text)];
@@ -597,8 +615,19 @@ pub async fn execute_ipython(
         content,
         details: Some(details),
         is_error: r.status == ExecuteStatus::Error || r.status == ExecuteStatus::Aborted,
-        terminate: r.ended_turn.then_some(true),
+        terminate: (r.ended_turn || spin_action == SpinAction::EndTurn).then_some(true),
     })
+}
+
+fn observe_spin(options: &IpythonToolOptions, code: &str) -> busy_wait::SpinAction {
+    let Some(detector) = options.spin_detector.as_ref() else {
+        return SpinAction::None;
+    };
+    let has_bg_work = options.provisioner.has_background_work();
+    let mut detector = detector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    detector.observe(code, has_bg_work)
 }
 
 /// The `python_repl` tool definition: exact name, schema, and description.
@@ -622,7 +651,14 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("python_repl tool requires a code string"))?
                     .to_string();
-                let stop_note = match params.get("stop_cell").and_then(serde_json::Value::as_str) {
+                let stop_cell_id = match params.get("stop_cell") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(cell_id)) => {
+                        (!cell_id.trim().is_empty()).then_some(cell_id.as_str())
+                    }
+                    Some(_) => anyhow::bail!("python_repl stop_cell must be a string"),
+                };
+                let stop_note = match stop_cell_id {
                     None => None,
                     Some(cell_id) => Some(match options.provisioner.stop_cell(cell_id).await {
                         CellStop::NotRunning => anyhow::bail!(
@@ -833,6 +869,207 @@ mod tests {
                 "abcdé".to_string(),
                 "cdé12345".to_string()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cell_empty_whitespace_or_null_is_ignored_while_non_empty_unknown_and_non_string_fail(
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingKernel {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl KernelExecutor for RecordingKernel {
+            fn execute(&self, code: &str, _options: KernelExecuteOptions) -> ExecuteCellFuture {
+                self.events.lock().unwrap().push(format!("execute:{code}"));
+                Box::pin(async {
+                    Ok(ExecuteResult {
+                        stdout: "ok".to_string(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        struct IdleRecordingProvisioner {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl IpythonKernelProvisioner for IdleRecordingProvisioner {
+            fn ensure(
+                &self,
+                _on_progress: Option<BootstrapProgressHandler>,
+                _signal: Option<crate::tools::tool_definition::AbortSignal>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>
+            {
+                let kernel: Box<dyn KernelExecutor> = Box::new(RecordingKernel {
+                    events: Arc::clone(&self.events),
+                });
+                Box::pin(async move { Ok(kernel) })
+            }
+            fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+            fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+                self.events.lock().unwrap().push(format!("stop:{cell_id}"));
+                Box::pin(async { CellStop::NotRunning })
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let options = IpythonToolOptions {
+            provisioner: Arc::new(IdleRecordingProvisioner {
+                events: Arc::clone(&events),
+            }),
+            on_late_sent_agent_message: None,
+            spin_detector: None,
+        };
+        let definition = create_ipython_tool_definition("", options);
+
+        for (label, value) in [
+            ("empty", json!("")),
+            ("whitespace", json!("   \t ")),
+            ("null", serde_json::Value::Null),
+        ] {
+            let result = (definition.execute)(
+                label,
+                json!({ "code": format!("print('{label}')"), "stop_cell": value }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label} stop_cell should be ignored: {err}"));
+            assert_eq!(
+                result.details.as_ref().expect("details")["status"],
+                json!("ok"),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "execute:print('empty')".to_string(),
+                "execute:print('whitespace')".to_string(),
+                "execute:print('null')".to_string(),
+            ]
+        );
+
+        let err = (definition.execute)(
+            "bad-id",
+            json!({ "code": "1 + 1", "stop_cell": "bad-id" }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("unknown non-empty stop_cell must still fail");
+        assert_eq!(
+            err.to_string(),
+            "No running backgrounded cell 'bad-id', so this cell did not run."
+        );
+
+        let non_str = (definition.execute)(
+            "non-str",
+            json!({ "code": "1 + 1", "stop_cell": 42 }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("non-string stop_cell must fail");
+        assert_eq!(
+            non_str.to_string(),
+            "python_repl stop_cell must be a string"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipython_busy_wait_streak_warns_at_four_and_ends_the_turn_at_six() {
+        use crate::tools::busy_wait::{
+            BusyWaitSpinDetector, SpinAction, SPIN_END_TURN_MESSAGE, SPIN_WARNING_MESSAGE,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct EchoKernel;
+        impl KernelExecutor for EchoKernel {
+            fn execute(&self, code: &str, _options: KernelExecuteOptions) -> ExecuteCellFuture {
+                let code = code.to_string();
+                Box::pin(async move {
+                    Ok(ExecuteResult {
+                        stdout: code,
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        struct BusyProvisioner;
+        impl IpythonKernelProvisioner for BusyProvisioner {
+            fn ensure(
+                &self,
+                _on_progress: Option<BootstrapProgressHandler>,
+                _signal: Option<crate::tools::tool_definition::AbortSignal>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>
+            {
+                let kernel: Box<dyn KernelExecutor> = Box::new(EchoKernel);
+                Box::pin(async move { Ok(kernel) })
+            }
+            fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+            fn stop_cell(&self, _cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+                Box::pin(async { CellStop::NotRunning })
+            }
+            fn has_background_work(&self) -> bool {
+                true
+            }
+        }
+
+        let detector = Arc::new(Mutex::new(BusyWaitSpinDetector::new()));
+        let provisioner: Arc<BusyProvisioner> = Arc::new(BusyProvisioner);
+        let options = IpythonToolOptions {
+            provisioner: Arc::clone(&provisioner) as Arc<dyn IpythonKernelProvisioner>,
+            on_late_sent_agent_message: None,
+            spin_detector: Some(Arc::clone(&detector)),
+        };
+        let definition = create_ipython_tool_definition("", options);
+
+        let run_cell = |code: &'static str| {
+            let definition = definition.clone();
+            async move {
+                (definition.execute)("call", json!({ "code": code }), None, None)
+                    .await
+                    .expect("the tool call settles")
+            }
+        };
+
+        for expects_warning in [false, false, false, true, false] {
+            let result = run_cell("print('idle-a')").await;
+            let text = result
+                .content
+                .first()
+                .and_then(ToolContentBlock::as_text)
+                .expect("the result carries text");
+            assert_eq!(result.terminate, None);
+            if expects_warning {
+                assert!(text.contains(SPIN_WARNING_MESSAGE), "text: {text:?}");
+            } else {
+                assert!(!text.contains(SPIN_WARNING_MESSAGE), "text: {text:?}");
+            }
+        }
+
+        let result = run_cell("print('idle-b')").await;
+        let text = result
+            .content
+            .first()
+            .and_then(ToolContentBlock::as_text)
+            .expect("the result carries text");
+        assert!(text.contains(SPIN_END_TURN_MESSAGE), "text: {text:?}");
+        assert_eq!(result.terminate, Some(true));
+        assert!(provisioner.has_background_work());
+        assert_eq!(detector.lock().unwrap().streak(), 0);
+        assert_eq!(
+            detector
+                .lock()
+                .unwrap()
+                .observe("msgs = await rlm.inbox.read()", true),
+            SpinAction::None
         );
     }
 }

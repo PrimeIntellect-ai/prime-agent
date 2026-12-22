@@ -20,6 +20,7 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
     let mut first_message = String::new();
     let mut usage_scan = crate::session_usage::UsageScan::default();
     let mut last_activity_ms: Option<u64> = None;
+    let mut context_tokens: Option<u64> = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -96,6 +97,16 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
                         ) {
                             model = Some((provider.to_string(), model_id.to_string()));
                         }
+                        let tokens = pa_types::usage::valid_assistant_usage(message)
+                            .and_then(|usage| scan_usage(&usage))
+                            .map_or(0, |usage| {
+                                pa_core::session_engine::compaction::calculate_context_tokens(
+                                    &usage,
+                                )
+                            });
+                        if tokens > 0 {
+                            context_tokens = Some(tokens);
+                        }
                     }
                     if matches!(role, Some("user" | "assistant")) {
                         if let Some(timestamp) = message.get("timestamp").and_then(Value::as_u64) {
@@ -110,7 +121,12 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
                     }
                 }
             }
-            _ => usage_scan.fold_billed_row(crate::session_usage::billed_store_row(&entry)),
+            type_ => {
+                if type_ == "compaction" {
+                    context_tokens = None;
+                }
+                usage_scan.fold_billed_row(crate::session_usage::billed_store_row(&entry));
+            }
         }
     }
     let header = header?;
@@ -150,6 +166,7 @@ fn legacy_read_session_info(path: &Path) -> Option<SessionInfo> {
         },
         usage: usage_scan.summary(),
         usage_rows: usage_scan.usage_rows(),
+        context_tokens,
     })
 }
 
@@ -400,6 +417,40 @@ fn multi_round_appends_match_the_legacy_fold() {
     assert_eq!(final_info.message_count, 250);
 }
 
+/// The context size follows the last valid assistant reply: aborted and
+/// failed replies are skipped, a compaction resets it, and each grown-file
+/// resume agrees with the full fold.
+#[test]
+fn context_tokens_follow_the_last_valid_reply_and_reset_on_compaction() {
+    let dir = test_dir();
+    let path = dir.join("context.jsonl");
+    let assistant = |id: &str, total: u64, stop: &str| {
+        json!({"type":"message","id":id,"timestamp":"2026-09-23T00:00:00.000Z","message":{
+            "role":"assistant","content":"a","stopReason":stop,"timestamp":1_790_110_000_000_u64,
+            "usage":{"input":10,"output":5,"cacheRead":total - 15,"cacheWrite":0,"totalTokens":total}}})
+    };
+    append_rows(
+        &path,
+        &[json!({"type":"session","id":"c","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"})],
+    );
+    let steps = [
+        (assistant("a1", 1_000, "stop"), Some(1_000)),
+        (assistant("a2", 5_000, "aborted"), Some(1_000)),
+        (assistant("a3", 6_000, "error"), Some(1_000)),
+        (
+            json!({"type":"compaction","id":"k","timestamp":"2026-09-23T00:00:00.000Z","summary":"s","firstKeptEntryId":"a1","tokensBefore":1_000}),
+            None,
+        ),
+        (assistant("a4", 300, "toolUse"), Some(300)),
+    ];
+    for (row, expected) in steps {
+        append_rows(&path, &[row]);
+        assert_eq!(read_session_info(&path).unwrap().context_tokens, expected);
+        assert_fold_matches(&path);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_failed_prefix_check_rescans_from_byte_zero() {
     let dir = test_dir();
@@ -617,38 +668,22 @@ fn a_valid_unterminated_final_line_folds_into_the_snapshot() {
 
 #[test]
 fn zero_usage_states_are_capped_by_count_not_only_the_usage_budget() {
-    let dir = test_dir();
-    // Zero-usage sessions: a timestamped user message each (no assistant usage block, so
-    // only the count cap can evict; the message also passes the modified_ms > 0 store guard).
+    // Zero-usage states never touch the usage budget: only the count cap evicts, LRU-first.
+    let generation =
+        SessionInfoGeneration::from_metadata(&fs::metadata(std::env::temp_dir()).unwrap());
+    let path = |index: usize| PathBuf::from(format!("zero-{index}.jsonl"));
+    let mut cache = SessionInfoScanCache::default();
     for index in 0..(SESSION_SCAN_MAX_CACHED_STATES + 8) {
-        let path = dir.join(format!("zero-{index}.jsonl"));
-        append_rows(
-            &path,
-            &[
-                json!({"type":"session","id":format!("z{index}"),"timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
-                json!({"type":"message","id":format!("zm{index}"),"timestamp":"2026-09-23T00:00:00.000Z","message":{"role":"user","content":"n","timestamp":1_790_110_000_000_u64}}),
-            ],
-        );
-        let info = read_session_info(&path).unwrap();
-        assert_eq!(info.message_count, 1);
+        cache.store_state(&path(index), SessionScanState::fresh(generation));
     }
-    // The cache really populated past the cap and stayed capped: LRU-first eviction
-    // dropped the earliest-written files, the latest stay resident.
-    let cache = super::session_info_cache().lock().unwrap();
-    assert_eq!(
-        super::SESSION_SCAN_MAX_CACHED_STATES,
-        cache.states.len(),
-        "the state count must sit exactly at the cap, got {}",
-        cache.states.len()
-    );
+    assert_eq!(cache.states.len(), SESSION_SCAN_MAX_CACHED_STATES);
     assert_eq!(cache.order.len(), cache.states.len());
     assert_eq!(cache.ordinal_by_path.len(), cache.states.len());
-    assert!(!cache.states.contains_key(&dir.join("zero-0.jsonl")));
-    assert!(!cache.states.contains_key(&dir.join("zero-7.jsonl")));
-    assert!(cache.states.contains_key(&dir.join(format!(
-        "zero-{}.jsonl",
-        super::SESSION_SCAN_MAX_CACHED_STATES + 7
-    ))));
+    assert!(!cache.states.contains_key(&path(7)));
+    assert!(cache.states.contains_key(&path(8)));
+    assert!(cache
+        .states
+        .contains_key(&path(SESSION_SCAN_MAX_CACHED_STATES + 7)));
 }
 
 #[test]

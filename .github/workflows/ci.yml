@@ -10,7 +10,7 @@
 #
 #   push to main — every merge is a push. continuous.yml proves the
 #   release binaries link; THIS workflow proves the tip's test/bench/example
-#   targets compile (`cargo check --workspace --all-targets`) and the test
+#   targets compile (`cargo clippy --workspace --all-targets`) and the test
 #   suites pass (the test suite sharded below; the count is the SHARD_COUNT
 #   knob in this file's env). Until ci.yml existed
 #   no workflow ever compiled tests on the tip or ran any test: on 2026-09-23
@@ -251,8 +251,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Red gates cache too: an iterating push keeps its dependency set
-          # warm instead of paying a cold rebuild per fix push.
+          # A red main tip still saves its dependency cache.
           cache-on-failure: true
           save-if: ${{ github.event_name == 'push' }}
       # --locked everywhere: the lockfile is committed, so a PR that changes

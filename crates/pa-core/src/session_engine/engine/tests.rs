@@ -1307,3 +1307,444 @@ async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
         calls[0].messages[..]
     );
 }
+
+#[tokio::test]
+async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_log() {
+    type CapturedContext = (Option<String>, Vec<serde_json::Value>);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("project");
+    let agent_dir = tmp.path().join("agent");
+    let sessions_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    let model = pa_agent::types::Model {
+        id: "m".into(),
+        name: "m".into(),
+        api: "openai-responses".into(),
+        provider: "openai".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        reasoning: true,
+        cost: pa_agent::types::UsageCost::default(),
+        context_window: 128_000,
+        max_tokens: 4_096,
+        max_tokens_explicit: false,
+    };
+
+    let build_engine = |session_manager: SessionManager,
+                        conversation_log_path: Option<std::path::PathBuf>,
+                        reply: &'static str| {
+        let cwd = cwd.clone();
+        let agent_dir = agent_dir.clone();
+        let model = model.clone();
+        async move {
+            let provider = Arc::new(ScriptedProvider::new(model.clone()));
+            provider.push_text_turn(reply);
+            let captured: Arc<std::sync::Mutex<Vec<CapturedContext>>> = Arc::default();
+            let capture_ref = Arc::clone(&captured);
+            let inner_stream = provider.stream_fn();
+            let stream: pa_agent::stream::StreamFn = Arc::new(move |model, context, options| {
+                let messages = context
+                    .messages
+                    .iter()
+                    .filter_map(|m| serde_json::to_value(m).ok())
+                    .collect();
+                capture_ref
+                    .lock()
+                    .unwrap()
+                    .push((context.system_prompt.clone(), messages));
+                inner_stream(model, context, options)
+            });
+            let engine = Box::pin(create_session(SessionEngineConfig {
+                cell_wake: None,
+                on_background_cell: None,
+                on_late_sent_agent_message: None,
+                board_post_hook: None,
+                semantic_edges: None,
+                cron_store: None,
+                queued_steering_probe: None,
+                should_stop_after_turn: None,
+                image_model_router: None,
+                steering_mode: None,
+                follow_up_mode: None,
+                cwd,
+                agent_dir,
+                mcp_manager: None,
+                model: Some(model),
+                thinking_level: None,
+                subagent_effort: None,
+                stream_fn: Some(stream),
+                tools: vec![bridge_tool(echo_definition())],
+                custom_system_prompt: None,
+                prompt_guidelines: vec![],
+                session_manager: Some(session_manager),
+                extra_host_handlers: None,
+                conversation_log_path,
+                additional_skill_paths: vec![],
+                additional_prompt_paths: vec![],
+                extra_builtin_skill_overrides: vec![],
+                rlm_subagent_host: None,
+                usage_store: None,
+                inbox: None,
+                progress_note_emit: None,
+                rlm_depth: None,
+                factory_child: false,
+                refine_child: false,
+                factory_contract: None,
+                daemonless: true,
+                telemetry: None,
+                model_info: None,
+                on_background_work_settled: None,
+                bash_notice_wake: None,
+                kernel_ready_gate: None,
+                prewarm_ipython_kernel: None,
+                queued_goal_context_purge: None,
+            }))
+            .await
+            .unwrap();
+            (engine, captured)
+        }
+    };
+
+    // 1. Non-forked root session: Conversation log is root_file, no session_forked notice.
+    let mut root_sm = SessionManager::persisted(&cwd, &sessions_dir);
+    root_sm.new_session(&crate::session::manager::NewSessionOptions::default());
+    let root_file = root_sm.get_session_file().unwrap().to_path_buf();
+    let (root_engine, root_captured) = build_engine(root_sm, None, "root reply").await;
+    let root_prompt = root_engine
+        .session
+        .agent
+        .state()
+        .await
+        .system_prompt
+        .clone();
+    assert!(
+        root_prompt.contains(&format!(
+            "Conversation log: {}",
+            root_file.display().to_string().replace('\\', "/")
+        )),
+        "root system prompt must carry its own conversation log"
+    );
+    assert!(
+        root_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "non-forked session must not queue a session_forked notice"
+    );
+    root_engine
+        .session
+        .prompt("hello root", PromptOptions::default())
+        .await
+        .unwrap();
+    let root_sent_prompt = root_captured
+        .lock()
+        .unwrap()
+        .first()
+        .and_then(|(sys, _)| sys.clone())
+        .expect("root provider captured system_prompt");
+    assert_eq!(root_sent_prompt, root_prompt);
+    drop(root_engine);
+
+    // 2. Single-level --fork: system prompt is byte-for-byte identical to root,
+    //    and active child log path is surfaced post-prefix and persisted once.
+    let fork1_sm = SessionManager::fork_from(&root_file, &cwd, &sessions_dir).unwrap();
+    let fork1_file = fork1_sm.get_session_file().unwrap().to_path_buf();
+    assert_ne!(fork1_file, root_file);
+    let (fork1_engine, fork1_captured) = build_engine(fork1_sm, None, "fork1 reply").await;
+    let fork1_prompt = fork1_engine
+        .session
+        .agent
+        .state()
+        .await
+        .system_prompt
+        .clone();
+    assert_eq!(
+        fork1_prompt, root_prompt,
+        "single-level fork system prompt must be byte-for-byte identical to parent"
+    );
+    fork1_engine
+        .session
+        .prompt("hello fork1", PromptOptions::default())
+        .await
+        .unwrap();
+    let (fork1_sent_prompt, fork1_messages) = fork1_captured
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("fork1 provider captured context");
+    assert_eq!(
+        fork1_sent_prompt.as_deref(),
+        Some(root_prompt.as_str()),
+        "provider input[0] must stay byte-for-byte identical across fork"
+    );
+    let fork1_norm = fork1_file.display().to_string().replace('\\', "/");
+    let fork1_notice_idx = fork1_messages
+        .iter()
+        .position(|msg| {
+            serde_json::to_string(msg)
+                .unwrap_or_default()
+                .contains(&fork1_norm)
+        })
+        .expect("fork1 active conversation log surfaced to model outside system prompt");
+    assert!(
+        fork1_notice_idx >= 2,
+        "fork notice must land after the inherited parent transcript prefix (idx={fork1_notice_idx})"
+    );
+    let fork1_entries = fork1_engine.session.entries().await;
+    assert!(
+        fork1_entries.iter().any(|entry| matches!(
+            entry,
+            pa_types::session::FileEntry::CustomMessage { payload, .. }
+                if payload.custom_type == super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE
+                    && payload
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("activeConversationLog"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(fork1_norm.as_str())
+        )),
+        "fork1 active log notice must persist to the fork log"
+    );
+    drop(fork1_engine);
+
+    // 3. Resuming fork1 keeps the identical system prompt and does NOT duplicate the notice.
+    let fork1_resume_sm = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let (fork1_resumed, _) = build_engine(fork1_resume_sm, None, "resume reply").await;
+    assert_eq!(
+        fork1_resumed.session.agent.state().await.system_prompt,
+        root_prompt,
+        "resumed fork must keep root system prompt"
+    );
+    assert!(
+        fork1_resumed
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "resuming a fork must not duplicate an already-persisted session_forked notice"
+    );
+    drop(fork1_resumed);
+
+    // 4. Chained 2-level fork (fork2 from fork1 from root): system prompt stays
+    //    byte-for-byte identical to root, and a fresh notice surfaces fork2's active path.
+    let fork2_sm = SessionManager::fork_from(&fork1_file, &cwd, &sessions_dir).unwrap();
+    let fork2_file = fork2_sm.get_session_file().unwrap().to_path_buf();
+    assert_ne!(fork2_file, fork1_file);
+    assert_ne!(fork2_file, root_file);
+    let (fork2_engine, _) = build_engine(fork2_sm, None, "fork2 reply").await;
+    assert_eq!(
+        fork2_engine.session.agent.state().await.system_prompt,
+        root_prompt,
+        "chained fork system prompt must stay byte-for-byte identical to root ancestor"
+    );
+    let fork2_norm = fork2_file.display().to_string().replace('\\', "/");
+    assert!(
+        fork2_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.custom_type == super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE
+                    && row
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("activeConversationLog"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(fork2_norm.as_str())
+            }),
+        "chained fork must queue a fresh session_forked notice for fork2's active log path"
+    );
+    drop(fork2_engine);
+
+    // 5. Daemon-style in-memory SessionManager with conversation_log_path pointing to fork1:
+    //    still resolves the root ancestor from disk and suppresses duplicate notice.
+    let daemon_sm = SessionManager::in_memory_in_session_dir(&cwd, &sessions_dir);
+    let (daemon_engine, _) =
+        build_engine(daemon_sm, Some(fork1_file.clone()), "daemon reply").await;
+    assert_eq!(
+        daemon_engine.session.agent.state().await.system_prompt,
+        root_prompt,
+        "daemon-hosted fork must also keep root system prompt identical"
+    );
+    assert!(
+        daemon_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "daemon-hosted resume of fork1 must detect persisted session_forked notice on disk"
+    );
+    drop(daemon_engine);
+
+    // 6. Fresh parented session with no copied history (e.g. RPC new_session with
+    //    parent_session and depth 0) keeps its own log and emits no session_forked notice.
+    let mut fresh_parented_sm = SessionManager::persisted(&cwd, &sessions_dir);
+    fresh_parented_sm.new_session(&crate::session::manager::NewSessionOptions {
+        id: None,
+        parent_session: Some(root_file.display().to_string()),
+        rlm_depth: Some(0),
+    });
+    let fresh_parented_file = fresh_parented_sm.get_session_file().unwrap().to_path_buf();
+    let (fresh_parented_engine, _) = build_engine(fresh_parented_sm, None, "fresh reply").await;
+    let fresh_prompt = fresh_parented_engine
+        .session
+        .agent
+        .state()
+        .await
+        .system_prompt
+        .clone();
+    assert!(
+        fresh_prompt.contains(&format!(
+            "Conversation log: {}",
+            fresh_parented_file.display().to_string().replace('\\', "/")
+        )),
+        "fresh parented session without history must keep its own conversation log"
+    );
+    assert!(
+        fresh_parented_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "fresh parented session without history must not queue session_forked"
+    );
+    // Even after a turn is persisted and the parented session is reopened, it must
+    // keep its own conversation log (never switching to parent_session on resume).
+    fresh_parented_engine
+        .session
+        .prompt("hello fresh parented", PromptOptions::default())
+        .await
+        .unwrap();
+    drop(fresh_parented_engine);
+    let reopened_parented_sm = SessionManager::open(&cwd, &sessions_dir, &fresh_parented_file);
+    let (reopened_parented, _) = build_engine(reopened_parented_sm, None, "reopened reply").await;
+    assert_eq!(
+        reopened_parented.session.agent.state().await.system_prompt,
+        fresh_prompt,
+        "resuming a non-forked parented session after its first turn must keep its own log"
+    );
+    assert!(
+        reopened_parented
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "resuming a non-forked parented session must not emit session_forked"
+    );
+    drop(reopened_parented);
+
+    // Forking a parented depth-0 session must anchor to that immediate source session
+    // (matching its system prompt), NOT skip past it to its parent_session grandparent.
+    let fork_of_parented_sm =
+        SessionManager::fork_from(&fresh_parented_file, &cwd, &sessions_dir).unwrap();
+    let (fork_of_parented, _) =
+        build_engine(fork_of_parented_sm, None, "fork of parented reply").await;
+    assert_eq!(
+        fork_of_parented.session.agent.state().await.system_prompt,
+        fresh_prompt,
+        "fork of a parented depth-0 session must match its immediate source's system prompt"
+    );
+    drop(fork_of_parented);
+
+    // Message-free fork (header-only source) still anchors to the source session's log.
+    let mut empty_source_sm = SessionManager::persisted(&cwd, &sessions_dir);
+    empty_source_sm.new_session(&crate::session::manager::NewSessionOptions::default());
+    empty_source_sm.flush_now().unwrap();
+    let empty_source_file = empty_source_sm.get_session_file().unwrap().to_path_buf();
+    let empty_fork_sm = SessionManager::fork_from(&empty_source_file, &cwd, &sessions_dir).unwrap();
+    let (empty_fork_engine, _) = build_engine(empty_fork_sm, None, "empty fork reply").await;
+    assert!(
+        empty_fork_engine
+            .session
+            .agent
+            .state()
+            .await
+            .system_prompt
+            .contains(&format!(
+                "Conversation log: {}",
+                empty_source_file.display().to_string().replace('\\', "/")
+            )),
+        "message-free fork must inherit its source session's conversation log"
+    );
+    drop(empty_fork_engine);
+
+    // 7. Compaction on fork1 removes earlier messages from rebuilt context, yet resuming
+    //    fork1 still detects the durable session_forked entry on disk and does not repeat it.
+    let mut compacted_sm = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let first_kept = compacted_sm.get_leaf_id().unwrap().to_string();
+    compacted_sm
+        .append_compaction(pa_types::session::CompactionEntry {
+            summary: "summary after fork".to_string(),
+            first_kept_entry_id: first_kept,
+            tokens_before: 100,
+            details: None,
+            from_hook: None,
+            custom_instructions: None,
+            usage: None,
+            harness_digest: None,
+            harness_state_fingerprint: None,
+        })
+        .unwrap();
+    let compacted_reopen = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let (compacted_engine, _) = build_engine(compacted_reopen, None, "post-compact reply").await;
+    assert_eq!(
+        compacted_engine.session.agent.state().await.system_prompt,
+        root_prompt,
+        "post-compaction resumed fork must keep root system prompt"
+    );
+    assert!(
+        compacted_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|row| row.custom_type != super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "post-compaction resumed fork must not repeat an already-persisted session_forked notice"
+    );
+    drop(compacted_engine);
+
+    // 8. Moving the active leaf before the earlier session_forked notice abandons that
+    //    branch; reopening on the new active branch must queue a replacement notice.
+    let mut branched_sm = SessionManager::open(&cwd, &sessions_dir, &fork1_file);
+    let pre_fork_entry_id = branched_sm
+        .get_branch(None)
+        .iter()
+        .find(|entry| matches!(entry, pa_types::session::FileEntry::Message { .. }))
+        .and_then(|entry| entry.id())
+        .map(str::to_string)
+        .expect("inherited parent message entry id");
+    branched_sm.branch(&pre_fork_entry_id);
+    assert!(
+        !super::super::fork_notice::has_notice_on_active_branch(&branched_sm, &fork1_file),
+        "abandoned branch's session_forked notice must not suppress notice on new active branch"
+    );
+    let (branched_engine, _) = build_engine(branched_sm, None, "branched reply").await;
+    assert!(
+        branched_engine
+            .session
+            .pending_next_turn_rows
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|row| row.custom_type == super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
+        "reopening on a branch before the earlier session_forked row must queue a notice"
+    );
+}

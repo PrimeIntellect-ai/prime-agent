@@ -1,0 +1,1 @@
+- Pressing `Ctrl+S` while editing a queued prompt removes it from the queue and stashes the edited prompt instead of discarding edits.

@@ -15,16 +15,15 @@ use super::types::{AcpCost, AcpSessionUpdate, AcpToolKind, AcpToolStatus, TextBl
 
 /// Correlates streamed chunks with their owning assistant message (the
 /// daemon stream carries the delta on `assistantMessageEvent`), bash
-/// output chunks with the run that produced them, and session-level
-/// context-window / cumulative cost accounting for `usage_update` frames.
+/// output chunks with the run that produced them, and the context usage
+/// `usage_update` frames report.
 #[derive(Debug, Default)]
 pub struct WireMappingState {
     next_assistant_message_sequence: u64,
     active_assistant_message_id: Option<String>,
     active_bash_run_id: Option<String>,
     context_window: u64,
-    cumulative_cost_usd: f64,
-    has_cost: bool,
+    context_used: u64,
 }
 
 impl WireMappingState {
@@ -32,6 +31,19 @@ impl WireMappingState {
     /// notifications.
     pub fn set_context_window(&mut self, context_window: u64) {
         self.context_window = context_window;
+    }
+
+    /// The settled prompt's `usage_update`: the last reported context usage
+    /// with the session's billed cost.
+    pub fn settled_usage_update(&self, cost: f64) -> AcpSessionUpdate {
+        AcpSessionUpdate::UsageUpdate {
+            used: self.context_used,
+            size: self.context_window,
+            cost: Some(AcpCost {
+                amount: cost,
+                currency: "USD".to_string(),
+            }),
+        }
     }
 
     fn start_assistant_message(&mut self) -> String {
@@ -164,24 +176,11 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
                     state.active_assistant_message_id = None;
                     if let Some(usage) = pa_types::usage::valid_assistant_usage(message) {
-                        let used = pa_types::usage::calculate_context_tokens(&usage);
-                        let cost_delta = usage
-                            .get("cost")
-                            .and_then(|cost| cost.get("total"))
-                            .and_then(Value::as_f64)
-                            .filter(|amount| amount.is_finite() && *amount >= 0.0);
-                        if let Some(delta) = cost_delta {
-                            state.cumulative_cost_usd += delta;
-                            state.has_cost = true;
-                        }
-                        let cost = state.has_cost.then(|| AcpCost {
-                            amount: state.cumulative_cost_usd,
-                            currency: "USD".to_string(),
-                        });
+                        state.context_used = pa_types::usage::calculate_context_tokens(&usage);
                         updates.push(AcpSessionUpdate::UsageUpdate {
-                            used,
+                            used: state.context_used,
                             size: state.context_window,
-                            cost,
+                            cost: None,
                         });
                     }
                 }
@@ -960,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn assistant_message_end_emits_usage_update_and_accumulates_cost() {
+    fn assistant_message_end_emits_context_usage_update() {
         let mut state = WireMappingState::default();
         state.set_context_window(128_000);
         let first = json!({
@@ -986,7 +985,6 @@ mod tests {
                 "sessionUpdate": "usage_update",
                 "used": 170,
                 "size": 128_000,
-                "cost": { "amount": 0.0025, "currency": "USD" },
             })
         );
         assert_eq!(
@@ -999,31 +997,6 @@ mod tests {
                 total_tokens: 170,
             })
         );
-
-        let second = json!({
-            "type": "message_end",
-            "message": {
-                "role": "assistant",
-                "stopReason": "stop",
-                "usage": {
-                    "input": 200,
-                    "output": 50,
-                    "cacheRead": 0,
-                    "cacheWrite": 0,
-                    "totalTokens": 250,
-                    "cost": { "total": 0.005 },
-                },
-            },
-        });
-        let updates = wire_updates(&second, &mut state);
-        assert_eq!(updates.len(), 1);
-        let value = updates[0].to_bare_value();
-        assert_eq!(value["sessionUpdate"], "usage_update");
-        assert_eq!(value["used"], 250);
-        assert_eq!(value["size"], 128_000);
-        let amount = value["cost"]["amount"].as_f64().unwrap();
-        assert!((amount - 0.0075).abs() < 1e-12, "cumulative cost: {amount}");
-        assert_eq!(value["cost"]["currency"], "USD");
 
         // Error and aborted stops emit no usage_update and return no usage.
         for stop_reason in ["error", "aborted"] {
@@ -1038,6 +1011,18 @@ mod tests {
             assert!(wire_updates(&skipped, &mut state).is_empty());
             assert_eq!(assistant_usage(&skipped), None);
         }
+
+        // The settled frame keeps the last reported context usage and adds
+        // the session's billed cost.
+        assert_eq!(
+            state.settled_usage_update(4.5).to_bare_value(),
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": 170,
+                "size": 128_000,
+                "cost": { "amount": 4.5, "currency": "USD" },
+            })
+        );
     }
 
     #[test]

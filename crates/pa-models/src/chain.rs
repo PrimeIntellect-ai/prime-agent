@@ -534,8 +534,8 @@ mod tests {
         let models = catalog.resolve(None);
         assert_eq!(
             models.len(),
-            111,
-            "1 pinned bundled entry + 110 offline prime-inference entries"
+            1 + crate::transports::prime_inference_offline_entries().len(),
+            "1 pinned bundled entry + offline prime-inference entries"
         );
         assert!(models.iter().any(|m| m.id == "bundled-a"));
     }

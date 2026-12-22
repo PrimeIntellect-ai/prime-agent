@@ -15,32 +15,10 @@ pub(crate) struct ActivityUpdates {
     pub library: mpsc::UnboundedSender<crate::session_ui::LibraryUpdate>,
     pub commands: mpsc::UnboundedSender<CommandCatalogUpdate>,
     pub bots: mpsc::UnboundedSender<BotsUpdate>,
+    pub command_outcomes: mpsc::UnboundedSender<crate::session_ui::CommandOutcome>,
 }
 
 impl SessionUi {
-    /// Subscribe this client to the live agent roster: the snapshot seeds the subagent summary
-    /// counts, `roster_update` pushes keep them live. A failed subscription degrades to no counts.
-    pub(super) async fn subscribe_roster(&mut self) {
-        let snapshot = self
-            .client
-            .request(DaemonCommand::RosterSubscribe {
-                id: None,
-                rest: Map::default(),
-            })
-            .await;
-        if let Ok(response) = snapshot {
-            if response.success {
-                self.roster = response
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("roster"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-            }
-        }
-    }
-
     /// Apply one roster push: `changed` upserts by agent id, `removed` deletes,
     /// `resync` replaces the whole roster.
     pub(super) fn apply_roster_update(
@@ -56,6 +34,13 @@ impl SessionUi {
             let Some(agent_id) = entry.get("agentId").and_then(Value::as_str) else {
                 continue;
             };
+            // A fork or import replaces the saved session in the same live worker.
+            if let Some(summary) = entry.get("summary").filter(|s| {
+                s.get("activeSessionId").and_then(Value::as_str)
+                    == Some(self.active_session_id.as_str())
+            }) {
+                self.sync_resume_target(Some(summary));
+            }
             if let Some(existing) = self
                 .roster
                 .iter_mut()

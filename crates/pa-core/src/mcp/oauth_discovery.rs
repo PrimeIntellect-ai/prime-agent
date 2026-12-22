@@ -120,7 +120,7 @@ fn authorization_server_metadata(
     validated_https_url(authorization_endpoint, "Authorization endpoint")?;
     validated_https_url(token_endpoint, "Token endpoint")?;
     let registration_endpoint = match object.get("registration_endpoint") {
-        None => None,
+        None | Some(serde_json::Value::Null) => None,
         Some(value) => {
             let endpoint = value.as_str().unwrap_or_default();
             validated_https_url(endpoint, "Registration endpoint")?;
@@ -564,7 +564,7 @@ pub(crate) fn parse_redirect_input(input: &str, expected_state: &str) -> Result<
                 .map(|(_, value)| value.to_string())
         };
         (get("code"), get("state"))
-    } else if value.contains('=') {
+    } else if value.contains("code=") {
         let get = |name: &str| {
             url::form_urlencoded::parse(value.as_bytes())
                 .find(|(key, _)| key == name)
@@ -713,6 +713,19 @@ mod tests {
                 scopes_supported: Some(vec!["read".to_string(), "write".to_string()]),
             }
         );
+        // A present-but-null registration_endpoint means no DCR, not a bad URL.
+        let metadata = authorization_server_metadata(
+            &serde_json::json!({
+                "issuer": issuer,
+                "authorization_endpoint": "https://login.example/tenant/authorize",
+                "token_endpoint": "https://login.example/tenant/token",
+                "registration_endpoint": null,
+            }),
+            issuer,
+            true,
+        )
+        .unwrap();
+        assert_eq!(metadata.registration_endpoint, None);
     }
 
     #[test]
@@ -873,6 +886,11 @@ mod tests {
         assert_eq!(error, "OAuth state mismatch");
         let error = parse_redirect_input("", "st").unwrap_err().to_string();
         assert_eq!(error, "Missing authorization code");
+        // A bare code with base64 `=` padding is not a query string.
+        assert_eq!(
+            parse_redirect_input("abc123==", "st").unwrap(),
+            ("abc123==".to_string(), "st".to_string())
+        );
     }
 
     #[test]

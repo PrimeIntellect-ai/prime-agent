@@ -1519,7 +1519,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "pa-agent"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "serde",
@@ -1530,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "pa-ai"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -1564,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "pa-cli"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "pa-core"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "pa-daemon"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "pa-factory"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "pa-models"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "hex",
  "hmac",
@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "pa-perf"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "pa-telemetry"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "pa-tui"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -1768,6 +1768,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1781,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "pa-types"
-version = "0.10.8"
+version = "0.10.10"
 dependencies = [
  "anyhow",
  "libc",

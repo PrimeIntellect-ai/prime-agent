@@ -67,6 +67,10 @@ const STATUS_WORKING: &[u8] = b"\x1b]7501;state=working:app=prime-agent\x1b\\";
 const STATUS_DONE: &[u8] = b"\x1b]7501;state=done:app=prime-agent\x1b\\";
 const STATUS_IDLE: &[u8] = b"\x1b]7501;state=idle:app=prime-agent\x1b\\";
 const STATUS_ERROR: &[u8] = b"\x1b]7501;state=error:app=prime-agent\x1b\\";
+/// The retry countdown row's needle. The countdown redraws the submit-time
+/// loader row in place and writes only the changed cells, so the mock's
+/// `status-retry-sentinel` loses the `t` it shares with `Waiting`.
+const RETRY_SENTINEL: &[u8] = b"retry-sentinel";
 
 /// The child-mode env: which surface this re-executed binary runs.
 const CHILD_MODE_ENV: &str = "PA_DIFF_CHILD_MODE";
@@ -90,6 +94,9 @@ fn diff_chat_child_mode() {
     let Some(socket) = std::env::var(CHILD_SOCKET_ENV).ok() else {
         return;
     };
+    if let Ok(token) = std::env::var("TEST_RESUME_TOKEN") {
+        pa_tui::program_resume::set_token(token);
+    }
     let options = child_options(PathBuf::from(socket));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -259,6 +266,26 @@ fn exit_without_status_clear(mut harness: DifferentialHarness, what: &str) -> Ve
     stream
 }
 
+#[test]
+fn resume_registers_once_and_clears_on_explicit_exit() {
+    let _lock = harness_lock();
+    let spec = ChildSpec::new("chat").env("TEST_RESUME_TOKEN", "dummy-token-replace-me");
+    let harness = program_status_harness(&spec);
+    let stream = exit_without_status_clear(harness, "OSC 7577 explicit exit");
+    let text = String::from_utf8_lossy(&stream);
+    let reports: Vec<_> = text
+        .split("\x1b]7577;")
+        .skip(1)
+        .map(|s| s.split_once("\x1b\\").unwrap().0)
+        .collect();
+    assert_eq!(reports.len(), 2);
+    assert!(reports[0].contains(
+        ":argv=cHJpbWUtYWdlbnQ=,LS1yZXN1bWU=,L3RtcC9zZXNzLTEuanNvbmw=:cwd=L3RtcA==:mac="
+    ));
+    assert!(reports[1].contains(":clear=1:mac="));
+    assert!(!text.contains("dummy-token-replace-me"));
+}
+
 /// OSC 7501 (program status): working for the whole multi-step run, idle
 /// after an interrupt (Esc, then Ctrl+C), done at a run's normal end; the
 /// exact report sequence proves no idle between steps and no stale done.
@@ -299,9 +326,10 @@ fn program_status_stays_silent_without_a_detection_reply() {
     harness.wait_from_start(b"row 0", "the attach snapshot rendered");
     let mark = harness.mark();
     harness.write(b"retry\r");
-    harness.wait_from(mark, b"status-retry-sentinel", "the run went on");
+    harness.wait_from(mark, RETRY_SENTINEL, "the run went on");
     let stream = exit_without_status_clear(harness, "the unsupported program-status route");
     assert!(status_reports(&stream).is_empty());
+    assert!(find_subsequence(&stream, b"\x1b]7577;").is_none());
 }
 
 /// Each way a run fails or is cancelled reports exactly one settle: error
@@ -353,11 +381,7 @@ fn program_status_stays_working_during_provider_retry() {
     let mut harness = program_status_harness(&ChildSpec::new("chat"));
     let start = harness.mark();
     harness.write(b"retry\r");
-    harness.wait_from(
-        start,
-        b"status-retry-sentinel",
-        "the retry countdown rendered",
-    );
+    harness.wait_from(start, RETRY_SENTINEL, "the retry countdown rendered");
     let mark = harness.mark();
     harness.write(b"resume\r");
     harness.wait_from(mark, STATUS_DONE, "the resumed retry completed");
@@ -430,11 +454,7 @@ fn program_status_session_close_drops_pending_retry() {
     let mut harness = program_status_harness(&ChildSpec::new("chat"));
     let mark = harness.mark();
     harness.write(b"retry\r");
-    harness.wait_from(
-        mark,
-        b"status-retry-sentinel",
-        "the retry countdown rendered",
-    );
+    harness.wait_from(mark, RETRY_SENTINEL, "the retry countdown rendered");
     harness.wait_from(mark, STATUS_WORKING, "the pending retry reports working");
     let mark = harness.mark();
     harness.write(b"/copy\r");

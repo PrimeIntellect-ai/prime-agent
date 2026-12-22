@@ -50,7 +50,8 @@ pub fn agent_dir() -> Option<PathBuf> {
 
 /// Expand a leading `~`/`~/` - and on Windows `~\` - against [`home_dir`]; other values pass
 /// through (`~foo` is not an expansion).
-fn expand_tilde(path: &str) -> PathBuf {
+#[must_use]
+pub fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         return home_dir().map_or_else(|| PathBuf::from(path), |home| home.join(rest));
     }
@@ -134,6 +135,20 @@ mod tests {
                 assert_eq!(agent_dir(), agent.map(PathBuf::from), "{env:?}");
             });
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tilde_expands_only_the_home_prefix() {
+        with_env(&[("HOME", Some("/home/tester"))], || {
+            assert_eq!(expand_tilde("~"), PathBuf::from("/home/tester"));
+            assert_eq!(
+                expand_tilde("~/skills"),
+                PathBuf::from("/home/tester/skills")
+            );
+            assert_eq!(expand_tilde("~otheruser/x"), PathBuf::from("~otheruser/x"));
+            assert_eq!(expand_tilde("a/~/b"), PathBuf::from("a/~/b"));
+        });
     }
 
     #[test]

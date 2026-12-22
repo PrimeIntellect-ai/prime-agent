@@ -115,6 +115,7 @@ pub struct AgentOptions {
     /// Heartbeat cadence for in-flight tool calls; `None` keeps the 60s
     /// default tick.
     pub tool_progress: Option<ToolProgressCadence>,
+    pub on_run_start: Option<crate::agent_loop::OnRunStartFn>,
 }
 
 struct MutableAgentState {
@@ -413,6 +414,7 @@ struct AgentInner {
     transport: Option<crate::types::Transport>,
     tool_execution: ToolExecutionMode,
     tool_progress: ToolProgressCadence,
+    on_run_start: Option<crate::agent_loop::OnRunStartFn>,
 }
 
 impl AgentInner {
@@ -705,6 +707,9 @@ impl AgentInner {
             shared.state.streaming_message = None;
             shared.state.error_message = None;
         }
+        if let Some(on_run_start) = &self.on_run_start {
+            on_run_start();
+        }
 
         let result = executor(claim.signal, claim.model_override).await;
         if let Err(error) = &result {
@@ -898,6 +903,7 @@ impl Agent {
                 .tool_execution
                 .unwrap_or(ToolExecutionMode::Parallel),
             tool_progress: options.tool_progress.unwrap_or_default(),
+            on_run_start: options.on_run_start,
         });
         Agent { inner }
     }

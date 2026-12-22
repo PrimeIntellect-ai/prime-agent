@@ -152,7 +152,12 @@ impl Supervisor {
         let Ok(ledger) = self.rlm_spawn_ledger_for(None).await else {
             return Vec::new();
         };
-        let edges = match ledger.family_edges([root.to_path_buf()]) {
+        let walk_ledger = Arc::clone(&ledger);
+        let walk_root = root.to_path_buf();
+        let walk = tokio::task::spawn_blocking(move || walk_ledger.family_edges([walk_root]))
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
+        let edges = match walk {
             Ok(edges) => edges,
             Err(error) => {
                 self.log_line(&format!(

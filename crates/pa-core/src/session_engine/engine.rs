@@ -168,9 +168,6 @@ pub struct SessionEngine {
     /// The progress-note store the `rlm.progress.note` handler throttles
     /// into; the embedding mirrors the Arc for sync reads.
     pub rlm_progress_notes: std::sync::Arc<super::rlm_host::RlmProgressNotes>,
-    /// The session's RLM host bridge: embeddings mirror it to swap the
-    /// `rlm.find_models` registry in place on `/reload` and catalog refreshes.
-    pub rlm_bridge: std::sync::Arc<super::rlm_host::RlmHostBridge>,
     /// The session's kernel provisioner. The engine is the STRONG owner on
     /// purpose: the `ipython` tool on the agent and the compaction
     /// kernel-state probe on the session hold weak references, because the
@@ -276,18 +273,16 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let mut session_manager = config
         .session_manager
         .unwrap_or_else(|| SessionManager::in_memory(&cwd));
-    let conversation_log = {
-        let session = &session_manager;
-        session
-            .get_session_file()
-            .map(|path| path.display().to_string())
-            .or_else(|| {
-                config
-                    .conversation_log_path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-            })
-    };
+    let active_conversation_log = session_manager
+        .get_session_file()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| config.conversation_log_path.clone());
+    let prompt_conversation_log_path = active_conversation_log.as_deref().map(|active| {
+        crate::session::manager::resolve_fork_origin_log_path(active, session_manager.get_header())
+    });
+    let conversation_log = prompt_conversation_log_path
+        .as_ref()
+        .map(|path| path.display().to_string());
     let (settings, trace_consent) =
         crate::agent_traces::ContinuousTraceUpload::load_settings(&cwd, &config.agent_dir);
     // Resolve the kernel shell once, before any side effects: an invalid
@@ -635,6 +630,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         config.daemonless,
         config.refine_child,
     );
+    let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
+        std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
+    );
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -642,6 +640,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::runtime_wiring::ipython_tool_options(
                 provisioner.clone(),
                 config.on_late_sent_agent_message.clone(),
+                Some(std::sync::Arc::clone(&spin_detector)),
             ),
         );
         tools.push(Arc::new(
@@ -761,6 +760,23 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         let has_service_tier_entry = session.has_service_tier();
         (messages, has_thinking_entry, has_service_tier_entry)
     };
+    if let (Some(active_log), Some(origin_log)) = (
+        active_conversation_log.as_deref(),
+        prompt_conversation_log_path.as_deref(),
+    ) {
+        if active_log != origin_log {
+            let has_notice = {
+                let session = wiring.session.lock().await;
+                super::fork_notice::has_notice_on_active_branch(&session, active_log)
+            };
+            if !has_notice {
+                boot_notice_rows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(super::fork_notice::notice_message(active_log, origin_log));
+            }
+        }
+    }
     // Skill problems report once, when a root session starts fresh: a
     // revived session or a child of the same cwd would repeat them.
     if !skill_problems.is_empty()
@@ -896,10 +912,36 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         should_stop_before_turn: config.queued_steering_probe.clone(),
         steering_mode: config.steering_mode,
         follow_up_mode: config.follow_up_mode,
+        on_run_start: {
+            let spin_detector = std::sync::Arc::clone(&spin_detector);
+            Some(std::sync::Arc::new(move || {
+                spin_detector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
+            }))
+        },
         ..Default::default()
     });
 
     let agent = Arc::new(agent);
+    {
+        let spin_detector = std::sync::Arc::clone(&spin_detector);
+        agent
+            .subscribe(move |event, _signal| {
+                let spin_detector = std::sync::Arc::clone(&spin_detector);
+                Box::pin(async move {
+                    if crate::tools::busy_wait::should_reset_spin_detector(&event) {
+                        spin_detector
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reset();
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+    }
     // The in-process bash-notice sinks bind their agent late: their
     // handlers registered before the agent existed.
     *bash_notice_agent
@@ -1103,7 +1145,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         usage_store: wiring.usage_store,
         factory_host,
         rlm_progress_notes: Arc::clone(&wiring.rlm.notes),
-        rlm_bridge: wiring.rlm,
         provisioner,
     })
 }
@@ -1166,6 +1207,13 @@ impl SessionEngine {
         self.kernel_provisioner_weak()
             .upgrade()
             .is_some_and(|provisioner| provisioner.pending_detached_completions() > 0)
+    }
+
+    #[must_use]
+    pub fn has_awaited_bash_snapshots(&self) -> bool {
+        self.kernel_provisioner_weak()
+            .upgrade()
+            .is_some_and(|provisioner| provisioner.pending_awaited_bash_snapshots() > 0)
     }
 
     /// Expand a `/skill:<name>` submission into its `<skill>` block for

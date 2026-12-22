@@ -156,7 +156,9 @@ pub const KEYBINDING_NAME_MIGRATIONS: &[(&str, &str)] = &[
     ("agentsReply", "app.agents.reply"),
     ("agentsNew", "app.agents.new"),
     ("agentsDelete", "app.agents.delete"),
-    ("agentsProgram", "app.agents.program"),
+    ("agentsProgram", "app.agents.detail"),
+    // The per-parent program toggle became the `all` step of the row-mode cycle on its key.
+    ("app.agents.program", "app.agents.detail"),
     ("agentsFactory", "app.agents.factory"),
     ("agentsRename", "app.agents.rename"),
     ("treeFoldOrUp", "app.tree.foldOrUp"),

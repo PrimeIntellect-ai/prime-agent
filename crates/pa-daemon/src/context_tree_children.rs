@@ -254,7 +254,7 @@ pub fn load_context_tree_children(
 
 /// `sub-*` child session dirs sorted by modification time (TS
 /// `listChildSessionDirs`).
-fn child_session_dirs(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn child_session_dirs(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -372,7 +372,11 @@ fn branch_model(branch: &[&crate::session_store::SessionEntry]) -> Option<(Strin
 
 /// The registry's context window for one model (the TS
 /// `ContextWindowResolver`).
-fn context_window_of(registry: &ModelRegistry, provider: &str, model_id: &str) -> Option<u64> {
+pub(crate) fn context_window_of(
+    registry: &ModelRegistry,
+    provider: &str,
+    model_id: &str,
+) -> Option<u64> {
     registry
         .get_all()
         .iter()

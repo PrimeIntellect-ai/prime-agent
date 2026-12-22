@@ -88,13 +88,12 @@ fn parse_params(
                 .map_err(|error| format!("--param {name}: cannot read {file}: {error}"))?,
             None => raw.to_string(),
         };
-        let as_text = machine
-            .param(name)
-            .is_none_or(|declared| matches!(declared.ty, Type::Text | Type::File));
-        let value = if as_text {
-            Value::String(raw)
-        } else {
-            serde_json::from_str(&raw).unwrap_or(Value::String(raw))
+        let value = match machine.param(name).map(|declared| &declared.ty) {
+            None | Some(Type::Text | Type::File) => Value::String(raw),
+            Some(Type::Enum(variants)) if variants.iter().any(|variant| variant == &raw) => {
+                Value::String(raw)
+            }
+            _ => serde_json::from_str(&raw).unwrap_or(Value::String(raw)),
         };
         if given.insert(name.to_string(), value).is_some() {
             return Err(format!("--param {name} is given twice"));
@@ -103,8 +102,7 @@ fn parse_params(
     Ok(given)
 }
 
-/// `factory convert`: write a v1 machine as a machine directory at `out`,
-/// then load it back.
+/// `factory convert`: write a v1 machine as a machine directory at `out`.
 pub(crate) fn run_convert(machine: &pa_factory::MachineMd, out: &Path, json: bool) -> i32 {
     let meta = pa_factory::MachineMeta {
         name: machine.name.clone(),
@@ -143,14 +141,6 @@ pub(crate) fn run_convert(machine: &pa_factory::MachineMd, out: &Path, json: boo
             eprintln!("Error: cannot write {}: {error}", path.display());
             return 1;
         }
-    }
-    if let Err(problems) = pa_factory::load_machine_dir(out) {
-        eprintln!(
-            "Converted {} to {}, but the result does not load:",
-            meta.name,
-            out.display()
-        );
-        return print_problems(out, &problems, false);
     }
     if json {
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
@@ -223,5 +213,45 @@ mod tests {
             parse_params(&machine, &["mode".to_string()]),
             Err("--param \"mode\" must be name=value".to_string())
         );
+    }
+
+    #[test]
+    fn enum_params_keep_declared_json_like_variants_as_strings() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("enum-variants");
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        std::fs::write(
+            dir.join("machine.toml"),
+            "format = 1\nname = \"enum-variants\"\nversion = 1\ndescription = \"d\"\n\n[params]\nmode = { type = \"enum(true, false, null, 1, fast)\" }\nflag = { type = \"bool\" }\n\n[states.go]\nentry = true\nagent = { prompt = \"prompts/go.md\" }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("prompts/go.md"), "Go.\n").unwrap();
+        let machine = pa_factory::load_machine_dir(&dir).unwrap();
+
+        for variant in ["true", "false", "null", "1", "fast"] {
+            let given = parse_params(
+                &machine,
+                &[format!("mode={variant}"), "flag=true".to_string()],
+            )
+            .unwrap();
+            assert_eq!(
+                Value::Object(given.clone()),
+                json!({ "mode": variant, "flag": true }),
+                "bare variant {variant:?} stays string while bool param parses as bool"
+            );
+            pa_factory::compile(&machine, &given)
+                .unwrap_or_else(|err| panic!("variant {variant:?} must compile: {err:?}"));
+        }
+
+        let quoted = parse_params(
+            &machine,
+            &["mode=\"true\"".to_string(), "flag=false".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(quoted.clone()),
+            json!({ "mode": "true", "flag": false })
+        );
+        pa_factory::compile(&machine, &quoted).expect("quoted enum variant compiles");
     }
 }

@@ -376,11 +376,18 @@ impl Inner {
                                 buffered[scan_from..].iter().position(|&b| b == b'\n')
                             {
                                 let end = scan_from + rel;
-                                // An invalid-UTF-8 stream ends the reader, like
-                                // read_line's decode error did before.
                                 let Ok(trimmed) = std::str::from_utf8(&buffered[consumed..end])
                                 else {
-                                    return;
+                                    poisoned = true;
+                                    buffered.clear();
+                                    if let Some(inner) = inner.upgrade() {
+                                        inner.fail_protocol_frame(
+                                            generation,
+                                            "invalid UTF-8 in kernel protocol frame",
+                                        );
+                                    }
+                                    consumed = 0;
+                                    break;
                                 };
                                 consumed = end + 1;
                                 scan_from = consumed;

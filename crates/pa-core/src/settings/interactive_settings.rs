@@ -384,6 +384,14 @@ impl SettingsManager {
         self.save_global_scope(&["chatDetail"])
     }
 
+    /// # Errors
+    ///
+    /// Returns an error when the global settings scope cannot be saved.
+    pub fn set_agents_view_detail(&mut self, mode: &str) -> Result<()> {
+        self.global_mut().agents_view_detail = Some(mode.to_string());
+        self.save_global_scope(&["agentsViewDetail"])
+    }
+
     /// `factory.enabled` (the agent factory's opt-in gate): unset reads
     /// as disabled — the factory stays off until the user runs
     /// `/factory on`. The read is GLOBAL SCOPE ONLY, exactly the agent-dir

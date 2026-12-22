@@ -21,8 +21,9 @@ impl StartupModelProbe {
     fn resolve(&self) -> (Option<pa_types::ai::Model>, bool) {
         let settings = pa_core::settings::SettingsManager::create(&self.cwd, &self.agent_dir);
         let auth = pa_core::auth::AuthStorage::create(&self.agent_dir);
-        let registry =
+        let mut registry =
             pa_core::models::ModelRegistry::create(auth, self.agent_dir.join("models.json"));
+        let live_models = registry.live_prime_inference_models();
         let all: Vec<pa_types::ai::Model> = registry.get_all().to_vec();
         let available: Vec<pa_types::ai::Model> =
             registry.get_available().into_iter().cloned().collect();
@@ -34,7 +35,7 @@ impl StartupModelProbe {
                 default_model_id: settings.get_default_model(),
                 all_models: &all,
                 available_models: &available,
-                live_models: &[],
+                live_models: &live_models,
             });
         let ready = match &startup_model {
             Some(model) => registry.has_configured_auth(model) || self.api_key.is_some(),

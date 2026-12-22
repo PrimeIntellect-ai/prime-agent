@@ -3,16 +3,9 @@
 use pa_types::ai::{CompatKind, Model, ModelCompat, ModelCost};
 use pa_types::JsNumber;
 
-pub const PRIME_INFERENCE_BASE_URL: &str = "https://api.pinference.ai/api/v1";
+pub use pa_models::prime_inference::is_private_prime_inference_model_id;
 
-/// Private ids: `internal/*`, `dev/*`, or any id containing `:`.
-#[must_use]
-pub fn is_private_prime_inference_model_id(model_id: &str) -> bool {
-    let normalized = model_id.to_lowercase();
-    normalized.starts_with("internal/")
-        || normalized.starts_with("dev/")
-        || normalized.contains(':')
-}
+pub const PRIME_INFERENCE_BASE_URL: &str = "https://api.pinference.ai/api/v1";
 
 #[must_use]
 pub fn is_private_prime_inference_model(model: &Model) -> bool {
@@ -58,14 +51,6 @@ pub fn private_prime_inference_models() -> Vec<Model> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn private_id_predicate() {
-        assert!(is_private_prime_inference_model_id("internal/glm-5.2-fast"));
-        assert!(is_private_prime_inference_model_id("DEV/x"));
-        assert!(is_private_prime_inference_model_id("z-ai/glm:exacto"));
-        assert!(!is_private_prime_inference_model_id("z-ai/glm-5.3"));
-    }
 
     #[test]
     fn generated_catalog_base_urls_match_const() {

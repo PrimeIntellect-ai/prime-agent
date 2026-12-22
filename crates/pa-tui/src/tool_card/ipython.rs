@@ -112,11 +112,15 @@ fn cell_code(card: &ToolCallCard) -> &str {
 /// Whether the card is a bare `rlm.end_turn()` cell: turn bookkeeping that
 /// renders no rows (and so takes no spacing) unless it failed.
 pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
+    let code = cell_code(card).trim_end();
+    if !is_end_turn_cell(code) {
+        return false;
+    }
     let details = card.result.as_ref().map_or_else(
         || IpythonDetails::parse(&Value::Null),
         |result| IpythonDetails::parse(&result.details),
     );
-    is_hidden_end_turn(card, cell_code(card).trim_end(), &details)
+    is_hidden_end_turn(card, code, &details)
 }
 
 fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails) -> bool {
@@ -601,9 +605,9 @@ fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -
 }
 
 /// The messages the cell's `rlm.inbox.read` calls returned, each through the
-/// transcript row renderer of the notice it replaced. The transcript itself
-/// renders no mail rows; an explicit read shows what the model read, and its
-/// bodies follow the conversation level.
+/// transcript row renderer of the notice it replaced. The transcript hides
+/// mail rows in Collapsed mode; an explicit read shows what the model read,
+/// and its bodies follow the conversation level.
 fn render_inbox_messages(
     lines: &mut RowOutput,
     details: &IpythonDetails,
@@ -618,6 +622,10 @@ fn render_inbox_messages(
             ChatEntry::AgentMessage(row) => lines.rows(
                 || geometry::agent_message_row_count(row, level, theme, width, leading),
                 || render::render_agent_message(row, level, theme, width, leading),
+            ),
+            ChatEntry::InboxNotice(row) => lines.rows(
+                || geometry::inbox_notice_row_count(row, level, theme, width, leading),
+                || render::render_inbox_notice(row, level, theme, width, leading),
             ),
             ChatEntry::ShellCompletion(row) => lines.rows(
                 || geometry::shell_completion_row_count(row, level, width, leading),

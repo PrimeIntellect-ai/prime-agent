@@ -101,6 +101,45 @@ pub(super) fn resolve_session_rlm_depth(header: &SessionHeader, _session_path: &
     0
 }
 
+pub const FORK_ORIGIN_LOG_HEADER_KEY: &str = "forkOriginLog";
+
+/// Extract the explicit fork-origin conversation log recorded on a session header
+/// created by `SessionManager::fork_from`.
+#[must_use]
+pub fn header_fork_origin_log(header: &SessionHeader) -> Option<&str> {
+    header
+        .rest
+        .get(FORK_ORIGIN_LOG_HEADER_KEY)
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+}
+
+/// Resolve the prompt-prefix `Conversation log:` path for a session file.
+///
+/// Sessions created via `SessionManager::fork_from` record `forkOriginLog`
+/// directly in their header (carrying the root origin verbatim across single
+/// and chained forks). All other sessions — including spawned subagents,
+/// legacy subagents, and fresh parented sessions created via `new_session` —
+/// have no `forkOriginLog` and keep their own `session_file`.
+#[must_use]
+pub fn resolve_fork_origin_log_path(
+    session_file: &Path,
+    initial_header: Option<&SessionHeader>,
+) -> std::path::PathBuf {
+    let from_initial = initial_header.and_then(header_fork_origin_log);
+    if let Some(origin) = from_initial {
+        return std::path::PathBuf::from(origin);
+    }
+    let from_disk = session_file
+        .is_file()
+        .then(|| read_session_header(session_file))
+        .flatten();
+    if let Some(origin) = from_disk.as_ref().and_then(header_fork_origin_log) {
+        return std::path::PathBuf::from(origin);
+    }
+    session_file.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +211,93 @@ mod tests {
             read_latest_session_name(&dir.path().join("missing.jsonl")),
             None
         );
+    }
+
+    fn write_header(
+        path: &Path,
+        id: &str,
+        rlm_depth: Option<u64>,
+        parent_session: Option<&str>,
+        fork_origin_log: Option<&str>,
+    ) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".into(), serde_json::json!("session"));
+        obj.insert("version".into(), serde_json::json!(3));
+        obj.insert("id".into(), serde_json::json!(id));
+        obj.insert(
+            "timestamp".into(),
+            serde_json::json!("2026-12-17T00:00:00Z"),
+        );
+        obj.insert("cwd".into(), serde_json::json!("/tmp"));
+        if let Some(depth) = rlm_depth {
+            obj.insert("rlmDepth".into(), serde_json::json!(depth));
+        }
+        if let Some(parent) = parent_session {
+            obj.insert("parentSession".into(), serde_json::json!(parent));
+        }
+        if let Some(origin) = fork_origin_log {
+            obj.insert(FORK_ORIGIN_LOG_HEADER_KEY.into(), serde_json::json!(origin));
+        }
+        std::fs::write(path, format!("{}\n", serde_json::Value::Object(obj))).unwrap();
+    }
+
+    #[test]
+    fn fork_origin_keeps_own_path_without_explicit_fork_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.jsonl");
+        let parented = dir.path().join("parented.jsonl");
+        let legacy_sub = dir.path().join("legacy-sub.jsonl");
+        write_header(&root, "root", Some(0), None, None);
+        write_header(
+            &parented,
+            "parented",
+            Some(0),
+            Some(&root.display().to_string()),
+            None,
+        );
+        write_header(
+            &legacy_sub,
+            "legacy-sub",
+            None,
+            Some(&root.display().to_string()),
+            None,
+        );
+
+        assert_eq!(resolve_fork_origin_log_path(&root, None), root);
+        assert_eq!(resolve_fork_origin_log_path(&parented, None), parented);
+        assert_eq!(resolve_fork_origin_log_path(&legacy_sub, None), legacy_sub);
+    }
+
+    #[test]
+    fn fork_origin_returns_recorded_origin_verbatim_even_when_missing_or_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let fork = dir.path().join("nested").join("fork.jsonl");
+        std::fs::create_dir_all(fork.parent().unwrap()).unwrap();
+        write_header(
+            &fork,
+            "fork",
+            Some(0),
+            Some("./logs/root.jsonl"),
+            Some("./logs/root.jsonl"),
+        );
+
+        assert_eq!(
+            resolve_fork_origin_log_path(&fork, None),
+            std::path::PathBuf::from("./logs/root.jsonl")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fork_origin_does_not_hang_on_fifo_session_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("session.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        assert_eq!(resolve_fork_origin_log_path(&fifo, None), fifo);
     }
 }

@@ -9,7 +9,7 @@ fn inputs() -> SummaryInputs {
         bash_running: false,
         quota_parked: false,
         subagents_running: false,
-        background_kernel_work: false,
+        background_wake_work: false,
         progress_note: None,
         last_turn_error: None,
         context_window: None,
@@ -218,24 +218,6 @@ fn summary_lifecycle_is_message_based() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The bot-pause busy flag reaches the summary wire: background kernel
-/// work from the engine inputs.
-#[test]
-fn the_background_work_flag_reaches_the_summary() {
-    let core = SessionCore::test_core(None, "/tmp".to_string());
-    let plain = serde_json::to_value(session_summary(&core, inputs())).expect("wire");
-    assert_eq!(plain["hasBackgroundKernelWork"], json!(false));
-    let working = serde_json::to_value(session_summary(
-        &core,
-        SummaryInputs {
-            background_kernel_work: true,
-            ..inputs()
-        },
-    ))
-    .expect("wire");
-    assert_eq!(working["hasBackgroundKernelWork"], json!(true));
-}
-
 /// A session whose own turn ended keeps reporting `working` while any of
 /// its subagents runs (each child counts its own descendants the same
 /// way), so every roster surface classifies it running; with no running
@@ -265,6 +247,49 @@ fn running_subagents_keep_an_idle_session_working() {
     );
     let done = summary(false);
     assert_eq!(done["activity"], "idle");
+    assert_eq!(
+        classify(&done),
+        pa_types::daemon::agent_roster::AgentRosterStatus::Idle
+    );
+}
+
+/// A session whose LLM turn ended while wake-producing background work
+/// still runs (a non-persistent background `bash(...)` job or a detached
+/// cell) keeps reporting `working`, and so does a direct user bash run;
+/// with the work gone it is idle again.
+#[test]
+fn background_wake_work_and_user_bash_keep_an_idle_session_working() {
+    let core = SessionCore::test_core(None, "/tmp".to_string());
+    let summary =
+        |inputs: SummaryInputs| serde_json::to_value(session_summary(&core, inputs)).unwrap();
+    let classify =
+        |summary: &Value| pa_types::daemon::agent_roster::classify_summary_value(summary, false);
+
+    let background = summary(SummaryInputs {
+        background_wake_work: true,
+        ..inputs()
+    });
+    assert_eq!(background["activity"], "working");
+    assert_eq!(background["hasBackgroundWakeWork"], true);
+    assert_eq!(background["isStreaming"], false);
+    assert_eq!(
+        classify(&background),
+        pa_types::daemon::agent_roster::AgentRosterStatus::Running
+    );
+
+    let bash = summary(SummaryInputs {
+        bash_running: true,
+        ..inputs()
+    });
+    assert_eq!(bash["activity"], "working");
+    assert_eq!(
+        classify(&bash),
+        pa_types::daemon::agent_roster::AgentRosterStatus::Running
+    );
+
+    let done = summary(inputs());
+    assert_eq!(done["activity"], "idle");
+    assert_eq!(done["hasBackgroundWakeWork"], false);
     assert_eq!(
         classify(&done),
         pa_types::daemon::agent_roster::AgentRosterStatus::Idle
@@ -342,7 +367,7 @@ fn live_summary_usage_is_the_catalog_fold() {
     // + the kept turn, tokens folded in.
     assert_eq!(
         json!(summary.usage),
-        json!({ "inputTokens": 220, "outputTokens": 22, "cost": 1.75 })
+        json!({ "inputTokens": 220, "outputTokens": 22, "cacheReadTokens": 0, "cost": 1.75 })
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -370,7 +395,7 @@ fn pathless_summary_usage_folds_the_in_memory_entries() {
     let summary = session_summary(&core, inputs());
     assert_eq!(
         json!(summary.usage),
-        json!({ "inputTokens": 100, "outputTokens": 10, "cost": 0.5 })
+        json!({ "inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 0, "cost": 0.5 })
     );
 }
 

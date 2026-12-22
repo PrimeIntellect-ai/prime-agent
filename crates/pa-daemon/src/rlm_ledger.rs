@@ -11,8 +11,9 @@
 //! create, rename at subagent rename, delete at subagent delete). Readers:
 //! every roster surface that must show non-resident children (`list --all`,
 //! the saved-session catalog). Appends are single small `O_APPEND` writes
-//! whose atomicity we rely on for cross-process interleaving; reads re-read
-//! the whole file behind a stat guard, so staleness is bounded to in-flight
+//! whose atomicity we rely on for cross-process interleaving; reads fold the
+//! lines appended since the cached replay behind a stat guard (a replaced or
+//! truncated file replays whole), so staleness is bounded to in-flight
 //! appends.
 
 use std::collections::{HashMap, HashSet};
@@ -34,7 +35,7 @@ mod replay;
 
 use replay::{
     canonicalize_dir, edge_key, file_identity, is_file, parse_ledger_line, sole_edge_by_child_id,
-    LedgerRecord, LivePathResolver, ReplaySnapshot, ReplayState,
+    ArtifactIndex, FileIdentity, LedgerRecord, LivePathResolver, ReplaySnapshot, ReplayState,
 };
 
 mod legacy_registry;
@@ -209,6 +210,9 @@ pub struct RlmSpawnLedger {
     canonical_sessions_dir: PathBuf,
     seed_attempted: AtomicBool,
     cache: Mutex<Option<ReplaySnapshot>>,
+    /// The artifacts-tree index the liveness resolver falls back to; it
+    /// revalidates itself by directory identity, so it outlives replays.
+    artifact_index: OnceLock<Mutex<ArtifactIndex>>,
     log: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -249,79 +253,127 @@ fn resolve_live_edges(
     Ok(edges)
 }
 
-/// Fold parsed records into the replayed edge set, keeping only the
-/// records whose child id `keep` selects.
-fn fold_records(records: Vec<LedgerRecord>, keep: impl Fn(&str) -> bool) -> ReplayState {
-    let mut state = ReplayState::default();
-    for record in records {
-        match record {
-            LedgerRecord::Spawn {
+/// One parent file's live edges: only the edges recorded under its durable
+/// session id (the file-name stem) resolve, and only those whose resolved
+/// parent IS the parent file remain. A parent's read never stats, or walks
+/// the artifacts tree for, another parent's edges.
+fn parent_live_edges(
+    state: &ReplayState,
+    parent_file: &Path,
+    resolver: &mut LivePathResolver,
+) -> Result<Vec<RlmLedgerEdge>> {
+    let mut edges = Vec::new();
+    let Some(indices) = parent_file.file_stem().and_then(|id| {
+        state
+            .children_by_parent_id
+            .get(id.to_string_lossy().as_ref())
+    }) else {
+        return Ok(edges);
+    };
+    for &at in indices {
+        let edge = &state.edges[at];
+        if edge.refine_child {
+            continue;
+        }
+        let (Some(child), Some(parent)) = (
+            resolver.resolve(&edge.child)?,
+            resolver.resolve(&edge.parent)?,
+        ) else {
+            continue;
+        };
+        if canonical_session_path(&parent) != parent_file {
+            continue;
+        }
+        edges.push(RlmLedgerEdge {
+            parent: parent.to_string_lossy().to_string(),
+            child: child.to_string_lossy().to_string(),
+            ..edge.clone()
+        });
+    }
+    Ok(edges)
+}
+
+/// Fold one parsed record into the replayed edge set; `canonical` maps a
+/// recorded path to its canonical form (the joins key edges by it).
+fn fold_record(
+    state: &mut ReplayState,
+    record: LedgerRecord,
+    canonical: &mut impl FnMut(&str) -> PathBuf,
+) {
+    match record {
+        LedgerRecord::Spawn {
+            child_id,
+            parent,
+            child,
+            depth,
+            name,
+            factory,
+            decision_child,
+            refine_child,
+            subagent_effort,
+        } => {
+            let canonical_child = canonical(&child);
+            let key = edge_key(&child_id, &canonical_child);
+            let edge = RlmLedgerEdge {
                 child_id,
                 parent,
                 child,
                 depth,
                 name,
+                deleted: None,
+                deleted_usage: None,
                 factory,
                 decision_child,
                 refine_child,
                 subagent_effort,
-            } if keep(&child_id) => {
-                let key = edge_key(&child_id, &child);
-                let edge = RlmLedgerEdge {
-                    child_id,
-                    parent,
-                    child,
-                    depth,
-                    name,
-                    deleted: None,
-                    deleted_usage: None,
-                    factory,
-                    decision_child,
-                    refine_child,
-                    subagent_effort,
-                };
-                if let Some(at) = state.index.get(&key).copied() {
-                    state.edges[at] = edge;
-                } else {
-                    state.index.insert(key, state.edges.len());
-                    state.edges.push(edge);
+            };
+            if let Some(at) = state.index.get(&key).copied() {
+                state.edges[at] = edge;
+                state.canonical_children[at] = canonical_child;
+            } else {
+                state.index.insert(key, state.edges.len());
+                state.edges.push(edge);
+                state.canonical_children.push(canonical_child);
+            }
+        }
+        LedgerRecord::Rename {
+            child_id,
+            child,
+            name,
+        } => {
+            let key = edge_key(&child_id, &canonical(&child));
+            if let Some(&at) = state.index.get(&key) {
+                state.edges[at].name = name;
+            } else if let Some(at) = sole_edge_by_child_id(state, &child_id) {
+                state.edges[at].name = name;
+            }
+        }
+        LedgerRecord::Delete {
+            child_id,
+            child,
+            reason,
+            usage,
+        } => {
+            let key = edge_key(&child_id, &canonical(&child));
+            let at = match state.index.get(&key).copied() {
+                Some(at) => Some(at),
+                None => sole_edge_by_child_id(state, &child_id),
+            };
+            if let Some(at) = at {
+                state.edges[at].deleted = Some(reason);
+                // The snapshot is sticky: a re-tombstone without a usage
+                // block never clears it.
+                if usage.is_some() {
+                    state.edges[at].deleted_usage = usage;
                 }
             }
-            LedgerRecord::Rename {
-                child_id,
-                child,
-                name,
-            } if keep(&child_id) => {
-                let key = edge_key(&child_id, &child);
-                if let Some(&at) = state.index.get(&key) {
-                    state.edges[at].name = name;
-                } else if let Some(at) = sole_edge_by_child_id(&state, &child_id) {
-                    state.edges[at].name = name;
-                }
-            }
-            LedgerRecord::Delete {
-                child_id,
-                child,
-                reason,
-                usage,
-            } if keep(&child_id) => {
-                let key = edge_key(&child_id, &child);
-                let at = match state.index.get(&key).copied() {
-                    Some(at) => Some(at),
-                    None => sole_edge_by_child_id(&state, &child_id),
-                };
-                if let Some(at) = at {
-                    state.edges[at].deleted = Some(reason);
-                    // The snapshot is sticky: a re-tombstone without a usage
-                    // block never clears it.
-                    if usage.is_some() {
-                        state.edges[at].deleted_usage = usage;
-                    }
-                }
-            }
-            _ => {}
         }
     }
+}
+
+/// Rebuild the parent index over the live edges after a fold.
+fn index_children_by_parent(state: &mut ReplayState) {
+    state.children_by_parent_id.clear();
     for (at, edge) in state.edges.iter().enumerate() {
         if edge.deleted.is_some() {
             continue;
@@ -334,7 +386,6 @@ fn fold_records(records: Vec<LedgerRecord>, keep: impl Fn(&str) -> bool) -> Repl
                 .push(at);
         }
     }
-    state
 }
 
 impl RlmSpawnLedger {
@@ -353,6 +404,7 @@ impl RlmSpawnLedger {
             canonical_sessions_dir: canonicalize_dir(sessions_dir),
             seed_attempted: AtomicBool::new(false),
             cache: Mutex::new(None),
+            artifact_index: OnceLock::new(),
             log: Box::new(log),
         }
     }
@@ -394,9 +446,10 @@ impl RlmSpawnLedger {
         let child_path = canonical_session_path(Path::new(&input.child));
         let child_path_text = child_path.to_string_lossy().to_string();
         let state = self.replay_cached()?;
-        for edge in &state.edges {
-            let edge_child = canonical_session_path(Path::new(&edge.child));
-            if edge.deleted.is_none() && edge_child == child_path && edge.child_id != input.child_id
+        for (edge, edge_child) in state.edges.iter().zip(&state.canonical_children) {
+            if edge.deleted.is_none()
+                && *edge_child == child_path
+                && edge.child_id != input.child_id
             {
                 bail!(
                     "RLM ledger: duplicate child session path {child_path_text} (already {})",
@@ -542,15 +595,12 @@ impl RlmSpawnLedger {
     ///
     /// # Errors
     ///
-    /// Returns an error when the ledger replay fails (an oversized ledger)
-    /// or a prior panic poisoned the artifact index lock.
+    /// Returns an error when a prior panic poisoned the artifact index lock.
     pub(crate) fn resolve_live_path(&self, recorded: &Path) -> Result<Option<PathBuf>> {
-        self.seed_once()?;
-        let state = self.replay_cached()?;
         let mut resolver = LivePathResolver::new(
             self.agent_dir.clone(),
             self.canonical_sessions_dir.clone(),
-            &state.artifact_index,
+            &self.artifact_index,
         );
         resolver.resolve(&recorded.to_string_lossy())
     }
@@ -585,7 +635,7 @@ impl RlmSpawnLedger {
         let mut resolver = LivePathResolver::new(
             self.agent_dir.clone(),
             self.canonical_sessions_dir.clone(),
-            &state.artifact_index,
+            &self.artifact_index,
         );
         let mut visited = HashSet::new();
         let mut queue = Vec::new();
@@ -670,16 +720,12 @@ impl RlmSpawnLedger {
         let mut resolver = LivePathResolver::new(
             self.agent_dir.clone(),
             self.canonical_sessions_dir.clone(),
-            &state.artifact_index,
+            &self.artifact_index,
         );
         resolve_live_edges(&state, &mut resolver)
     }
 
-    /// The opened parent file's live edges: only the records of children
-    /// spawned by that parent file (matched by its durable session id,
-    /// the file-name stem) fold and resolve, and only those whose
-    /// resolved parent IS the parent file remain. A parent's read never
-    /// stats, or walks the artifacts tree for, another parent's edges.
+    /// The opened parent file's live edges ([`parent_live_edges`]).
     ///
     /// # Errors
     ///
@@ -688,16 +734,13 @@ impl RlmSpawnLedger {
     /// resolution drops edges.
     pub fn live_edges_of_parent(&self, parent_file: &Path) -> Result<Vec<RlmLedgerEdge>> {
         self.seed_once()?;
-        let parent_file = canonical_session_path(parent_file);
-        let state = self.replay_of_parent(&parent_file)?;
+        let state = self.replay_cached()?;
         let mut resolver = LivePathResolver::new(
             self.agent_dir.clone(),
             self.canonical_sessions_dir.clone(),
-            &state.artifact_index,
+            &self.artifact_index,
         );
-        let mut edges = resolve_live_edges(&state, &mut resolver)?;
-        edges.retain(|edge| canonical_session_path(Path::new(&edge.parent)) == parent_file);
-        Ok(edges)
+        parent_live_edges(&state, &canonical_session_path(parent_file), &mut resolver)
     }
 
     /// Whether the given spawn edge is still live (not tombstoned, and
@@ -727,7 +770,7 @@ impl RlmSpawnLedger {
                 // preserve the original read-time path comparison then.
                 state
                     .index
-                    .get(&edge_key(child_id, child))
+                    .get(&edge_key(child_id, &canonical_child))
                     .is_some_and(|&at| is_live(&state.edges[at]))
                     || state.edges.iter().any(is_live)
             })
@@ -749,83 +792,79 @@ impl RlmSpawnLedger {
     }
 
     /// Replay behind the stat guard: a file whose identity snapshot is
-    /// unchanged reuses the cached edges. A missing file replays empty.
+    /// unchanged reuses the cached edges, a grown one folds only its new
+    /// lines, and a replaced or truncated one replays whole. A missing file
+    /// replays empty.
     fn replay_cached(&self) -> Result<Arc<ReplayState>> {
         let identity = file_identity(&self.path)?;
         let mut cache = self.cache.lock().expect("ledger cache lock");
-        if let (Some(identity), Some(cached)) = (&identity, cache.as_ref()) {
-            if *identity == cached.identity {
+        let Some(identity) = identity else {
+            cache.take();
+            return Ok(Arc::default());
+        };
+        if let Some(cached) = cache.as_mut() {
+            if cached.identity == identity {
+                return Ok(Arc::clone(&cached.state));
+            }
+            if cached.identity.same_file(&identity) && identity.size() >= cached.offset {
+                self.fold_appended(cached, identity)?;
                 return Ok(Arc::clone(&cached.state));
             }
         }
-        let state = Arc::new(self.replay()?);
-        if let Some(identity) = identity {
-            *cache = Some(ReplaySnapshot {
-                identity,
-                state: Arc::clone(&state),
-            });
-        }
+        let mut snapshot = ReplaySnapshot {
+            identity: identity.clone(),
+            state: Arc::default(),
+            offset: 0,
+            lines: 0,
+            records: 0,
+            canonical: HashMap::new(),
+        };
+        self.fold_appended(&mut snapshot, identity)?;
+        let state = Arc::clone(&snapshot.state);
+        *cache = Some(snapshot);
         Ok(state)
     }
 
-    fn replay(&self) -> Result<ReplayState> {
-        Ok(fold_records(self.read_records()?, |_| true))
-    }
-
-    /// The opened parent file's subset of the replayed ledger: fold only
-    /// the records of children spawned by `parent_file` (matched by its
-    /// durable session id, the file-name stem). Every join, including
-    /// the sole-child-id fallback, stays within one child id, so the
-    /// subset fold equals the full fold restricted to that parent's
-    /// children.
-    fn replay_of_parent(&self, parent_file: &Path) -> Result<ReplayState> {
-        let records = self.read_records()?;
-        let own: HashSet<String> = records
-            .iter()
-            .filter_map(|record| match record {
-                LedgerRecord::Spawn {
-                    child_id, parent, ..
-                } if Path::new(parent).file_stem() == parent_file.file_stem() => {
-                    Some(child_id.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        Ok(fold_records(records, |child_id| own.contains(child_id)))
-    }
-
-    /// The whole ledger's parsed records within its read bounds: the
-    /// byte and record-count caps apply to the whole file; a missing
-    /// ledger reads empty, and one torn or unknown line skips that
-    /// record only.
-    fn read_records(&self) -> Result<Vec<LedgerRecord>> {
-        let Ok(bytes) = fs::read(&self.path) else {
-            return Ok(Vec::new());
-        };
-        if bytes.len() as u64 > RLM_LEDGER_MAX_BYTES {
+    /// Fold the complete lines past the snapshot's offset, within the
+    /// whole file's read bounds; a torn final line waits for its newline,
+    /// and one bad or unknown line skips that record only.
+    fn fold_appended(&self, snapshot: &mut ReplaySnapshot, identity: FileIdentity) -> Result<()> {
+        let mut file = File::open(&self.path)
+            .with_context(|| format!("open RLM ledger {}", self.path.display()))?;
+        file.seek(SeekFrom::Start(snapshot.offset))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if snapshot.offset + bytes.len() as u64 > RLM_LEDGER_MAX_BYTES {
             bail!(
                 "RLM ledger {} exceeds {RLM_LEDGER_MAX_BYTES} bytes; refusing to read",
                 self.path.display()
             );
         }
+        let complete = bytes
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |at| at + 1);
         // A torn write inside a multibyte name must spoil one line, not
         // the whole file.
-        let content = String::from_utf8_lossy(&bytes);
-        let mut records = Vec::new();
-        let mut lines = 0usize;
-        for (index, line) in content.lines().enumerate() {
+        let content = String::from_utf8_lossy(&bytes[..complete]);
+        let mut lines = snapshot.lines;
+        let mut records = snapshot.records;
+        let mut parsed = Vec::new();
+        for line in content.lines() {
+            let index = lines;
+            lines += 1;
             if line.trim().is_empty() {
                 continue;
             }
-            lines += 1;
-            if lines > RLM_LEDGER_MAX_RECORDS {
+            records += 1;
+            if records > RLM_LEDGER_MAX_RECORDS {
                 bail!(
                     "RLM ledger {} exceeds {RLM_LEDGER_MAX_RECORDS} records; refusing to read",
                     self.path.display()
                 );
             }
             match parse_ledger_line(line, index) {
-                Ok(Some(record)) => records.push(record),
+                Ok(Some(record)) => parsed.push(record),
                 Ok(None) => {
                     self.log(&format!(
                         "RLM ledger: skipped record with unknown op on line {}",
@@ -840,7 +879,22 @@ impl RlmSpawnLedger {
                 }
             }
         }
-        Ok(records)
+        if !parsed.is_empty() {
+            let mut state = Arc::unwrap_or_clone(std::mem::take(&mut snapshot.state));
+            for record in parsed {
+                fold_record(&mut state, record, &mut |recorded| {
+                    snapshot.canonical(recorded)
+                });
+            }
+            index_children_by_parent(&mut state);
+            state.spawn_tree = OnceLock::new();
+            snapshot.state = Arc::new(state);
+        }
+        snapshot.offset += complete as u64;
+        snapshot.lines = lines;
+        snapshot.records = records;
+        snapshot.identity = identity;
+        Ok(())
     }
 
     /// One durable append; the first record in a fresh file is the meta
@@ -881,8 +935,6 @@ impl RlmSpawnLedger {
         }
         file.write_all(line.as_bytes())?;
         file.sync_all()?;
-        // Our own writes must not be served stale from the stat guard.
-        self.cache.lock().expect("ledger cache lock").take();
         Ok(())
     }
 

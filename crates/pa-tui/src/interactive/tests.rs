@@ -282,6 +282,10 @@ fn the_headless_settle_names_every_stuck_member() {
             ..Default::default()
         },
         HeadlessSettle {
+            command_in_flight: true,
+            ..Default::default()
+        },
+        HeadlessSettle {
             queued: 3,
             ..Default::default()
         },
@@ -344,6 +348,7 @@ fn the_headless_settle_names_every_stuck_member() {
         pending_inputs: 1,
         turn_active: true,
         submits_in_flight: 1,
+        command_in_flight: true,
         queued: 1,
         idle_barrier: true,
         dirty: true,
@@ -355,7 +360,7 @@ fn the_headless_settle_names_every_stuck_member() {
         mcp_auth_pending: true,
         anthropic_warning_mark_pending: true,
     };
-    assert_eq!(all.blockers().len(), 13);
+    assert_eq!(all.blockers().len(), 14);
     assert!(
         all.blockers()
             .iter()

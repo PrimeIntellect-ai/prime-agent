@@ -167,7 +167,7 @@ pub struct AgentView {
     sparse_enabled: bool,
     /// The height of the entry an in-place mutation is about to change:
     /// consumed by `mark_entry_stale` for the sparse tail bookkeeping.
-    sparse_mutation: Option<(usize, usize)>,
+    sparse_mutation: Option<(usize, Option<usize>, Option<bool>)>,
     sparse_entries: std::collections::BTreeSet<usize>,
     /// The cross-view layout handoff (see `view::handoff`): consumed by
     /// the first layout preparation, dropped by every chat mutation.
@@ -250,7 +250,7 @@ impl AgentView {
         self.chat[..index]
             .iter()
             .rev()
-            .find(|entry| !Self::renders_nothing(entry))
+            .find(|entry| !self.renders_nothing(entry))
             .is_some_and(Self::is_compact_neighbor)
     }
 
@@ -259,14 +259,29 @@ impl AgentView {
         self.chat[..index]
             .iter()
             .rev()
-            .find(|entry| !Self::renders_nothing(entry))
+            .find(|entry| !self.renders_nothing(entry))
             .is_none()
     }
 
-    /// A tool card with no rows (a bare `rlm.end_turn()` cell): the spacing rules look
-    /// through it as if it were absent.
-    pub(super) fn renders_nothing(entry: &ChatEntry) -> bool {
-        matches!(entry, ChatEntry::Tool(card) if crate::tool_card::renders_nothing(card))
+    /// An entry with no rows at the current detail level (a bare `rlm.end_turn()` cell, or
+    /// mail hidden in Collapsed mode): the spacing rules look through it as if it were absent.
+    pub(super) fn renders_nothing(&self, entry: &ChatEntry) -> bool {
+        match entry {
+            ChatEntry::Tool(card) => crate::tool_card::renders_nothing(card),
+            ChatEntry::AgentMessage(row) => row.expanded_only && !self.detail.show_thinking(),
+            ChatEntry::InboxNotice(_) => !self.detail.show_thinking(),
+            _ => false,
+        }
+    }
+
+    /// The bash card's mount rule (TS `suppressLeadingSpace`): no leading spacer when the
+    /// nearest visible entry above is an agent message.
+    pub(super) fn bash_suppresses_leading_space(&self, index: usize) -> bool {
+        self.chat[..index]
+            .iter()
+            .rev()
+            .find(|entry| !self.renders_nothing(entry))
+            .is_some_and(|entry| matches!(entry, ChatEntry::AgentMessage(_)))
     }
 
     /// One paste routed by the open overlay: the overlay's own input takes it, the input-less
@@ -548,12 +563,7 @@ impl AgentView {
             })));
             return;
         }
-        let mut entry = item_to_entry(item);
-        if let ChatEntry::BashExecution(card) = &mut entry {
-            card.suppress_leading_space =
-                matches!(self.chat.last(), Some(ChatEntry::AgentMessage(_)));
-        }
-        self.push_entry(entry);
+        self.push_entry(item_to_entry(item));
     }
 
     pub fn prepend_entries(&mut self, entries: Vec<ChatEntry>) {
@@ -607,8 +617,9 @@ impl AgentView {
         }
         self.pending_handoff = None;
         self.reanchor_paused_window_for_prepend();
+        let cursor_spacing_before = self.prepend_cursor_spacing(0);
         self.splice_chat(0..count, Vec::new());
-        self.note_dropped_entries(count);
+        self.note_dropped_entries(count, cursor_spacing_before);
     }
 
     /// Splice the chat and every per-entry cache keyed by its index.
@@ -624,8 +635,8 @@ impl AgentView {
                 Some(index - removed + inserted)
             }
         };
-        if let Some((index, rows)) = self.sparse_mutation {
-            self.sparse_mutation = shift(index).map(|index| (index, rows));
+        if let Some((index, rows, spacing)) = self.sparse_mutation {
+            self.sparse_mutation = shift(index).map(|index| (index, rows, spacing));
         }
         {
             let mut caches = self.md_caches.borrow_mut();
@@ -693,9 +704,14 @@ impl AgentView {
     /// height for `mark_entry_stale`'s tail bookkeeping fold.
     pub fn prepare_entry_mutation(&mut self, index: usize) {
         self.pending_handoff = None;
-        if self.sparse_window_is_tail_anchored() && self.layout_width > 0 {
-            let rows = self.count_entry_rows(index, self.layout_width);
-            self.sparse_mutation = Some((index, rows));
+        if self.layout_width > 0 {
+            let rows = self
+                .sparse_window_is_tail_anchored()
+                .then(|| self.count_entry_rows(index, self.layout_width));
+            let cursor_spacing = self.prepend_cursor_spacing(0);
+            if rows.is_some() || cursor_spacing.is_some() {
+                self.sparse_mutation = Some((index, rows, cursor_spacing));
+            }
         }
     }
 
@@ -703,10 +719,13 @@ impl AgentView {
     /// entry changes every LATER spacing-driven row, so those go stale too.
     pub fn mark_entry_stale(&mut self, index: usize) {
         self.pending_handoff = None;
-        if let Some((pending, before)) = self.sparse_mutation.take() {
+        if let Some((pending, before, cursor_spacing)) = self.sparse_mutation.take() {
             if pending == index && self.layout_width > 0 {
-                let after = self.count_entry_rows(index, self.layout_width);
-                self.sparse_tail_delta(after as isize - before as isize, index);
+                if let Some(before) = before {
+                    let after = self.count_entry_rows(index, self.layout_width);
+                    self.sparse_tail_delta(after as isize - before as isize, index);
+                }
+                self.adjust_cursor_for_spacing(cursor_spacing);
             }
         }
         if let Some(slot) = self.entry_layout.get_mut(index) {
@@ -716,7 +735,7 @@ impl AgentView {
             *slot = [None, None, None];
         }
         for (offset, entry) in self.chat.iter().enumerate().skip(index + 1) {
-            if entry.is_envelope_row() {
+            if entry.is_envelope_row() || matches!(entry, ChatEntry::BashExecution(_)) {
                 if let Some(slot) = self.entry_layout.get_mut(offset) {
                     *slot = [None, None, None];
                 }

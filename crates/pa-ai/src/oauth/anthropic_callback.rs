@@ -6,9 +6,9 @@
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
-use super::query_param;
+use super::{query_param, read_request_head};
 
 pub(crate) const CALLBACK_HOST_ENV: &str = "PI_OAUTH_CALLBACK_HOST";
 
@@ -237,28 +237,6 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
         success_page("Anthropic authentication completed. You can close this window."),
     )
     .await;
-}
-
-/// Read one request head, accumulating until the blank line (a
-/// fragmented browser request parses the same as a whole one).
-async fn read_request_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
-    let mut head = Vec::with_capacity(1024);
-    let mut buffer = [0u8; 8192];
-    loop {
-        if head.windows(4).any(|window| window == b"\r\n\r\n") {
-            return Some(String::from_utf8_lossy(&head).to_string());
-        }
-        if head.len() >= buffer.len() {
-            // An oversized head: parse what arrived; the route checks
-            // reject it.
-            return Some(String::from_utf8_lossy(&head).to_string());
-        }
-        let read = stream.read(&mut buffer).await.ok()?;
-        if read == 0 {
-            return None;
-        }
-        head.extend_from_slice(&buffer[..read]);
-    }
 }
 
 async fn write_response(

@@ -83,6 +83,53 @@ except Exception as _prime_agent_rlm_error:
         rlm._raise_missing()
 "#;
 
+/// The selected-source skill loader: when `package_path/src/<name>/__init__.py` exists, load
+/// that file instead of whatever `import <name>` resolves first. The bootstrap and the readiness
+/// probe (`venv::probe`) both run this one definition, so they agree on whether a skill loads.
+pub(super) const SKILL_LOADER_CODE: &str = r#"
+import importlib as _prime_agent_importlib
+import importlib.util as _prime_agent_importlib_util
+import os as _prime_agent_os
+import sys as _prime_agent_sys
+
+def _prime_agent_import_skill_module(name, package_path):
+    selected_init = _prime_agent_os.path.join(package_path, "src", name, "__init__.py")
+    if not _prime_agent_os.path.isfile(selected_init):
+        return _prime_agent_importlib.import_module(name)
+    selected_real = _prime_agent_os.path.realpath(selected_init)
+    try:
+        existing_spec = _prime_agent_importlib_util.find_spec(name)
+    except Exception:
+        existing_spec = None
+    if (
+        existing_spec is not None
+        and existing_spec.origin
+        and _prime_agent_os.path.realpath(existing_spec.origin) == selected_real
+    ):
+        return _prime_agent_importlib.import_module(name)
+    prefix = name + "."
+    for loaded_name in list(_prime_agent_sys.modules):
+        if loaded_name == name or loaded_name.startswith(prefix):
+            _prime_agent_sys.modules.pop(loaded_name, None)
+    spec = _prime_agent_importlib_util.spec_from_file_location(
+        name,
+        selected_init,
+        submodule_search_locations=[_prime_agent_os.path.dirname(selected_init)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load selected skill source {selected_init}")
+    module = _prime_agent_importlib_util.module_from_spec(spec)
+    _prime_agent_sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        for loaded_name in list(_prime_agent_sys.modules):
+            if loaded_name == name or loaded_name.startswith(prefix):
+                _prime_agent_sys.modules.pop(loaded_name, None)
+        raise
+    return module
+"#;
+
 /// The code the session injects right after kernel start/restore: binds the `rlm`, `bash`, and MCP
 /// surfaces, imports every Python skill. `bash_notices_wired` emits the bounded-await toggle only
 /// when the host registers the bash completion notice.
@@ -118,11 +165,8 @@ pub fn build_rlm_bootstrap_code(
     format!(
         r#"
 {base_code}
-
-import importlib as _prime_agent_importlib
-import importlib.util as _prime_agent_importlib_util
+{SKILL_LOADER_CODE}
 import inspect as _prime_agent_inspect
-import sys as _prime_agent_sys
 import types as _prime_agent_types
 
 class _PrimeAgentCallableSkillModule(_prime_agent_types.ModuleType):
@@ -173,43 +217,6 @@ def _prime_agent_wrap_skill_module(module):
         wrapped.__doc__ = doc
     _prime_agent_sys.modules[module.__name__] = wrapped
     return wrapped
-
-def _prime_agent_import_skill_module(name, package_path):
-    selected_init = _prime_agent_os.path.join(package_path, "src", name, "__init__.py")
-    if not _prime_agent_os.path.isfile(selected_init):
-        return _prime_agent_importlib.import_module(name)
-    selected_real = _prime_agent_os.path.realpath(selected_init)
-    try:
-        existing_spec = _prime_agent_importlib_util.find_spec(name)
-    except Exception:
-        existing_spec = None
-    if (
-        existing_spec is not None
-        and existing_spec.origin
-        and _prime_agent_os.path.realpath(existing_spec.origin) == selected_real
-    ):
-        return _prime_agent_importlib.import_module(name)
-    prefix = name + "."
-    for loaded_name in list(_prime_agent_sys.modules):
-        if loaded_name == name or loaded_name.startswith(prefix):
-            _prime_agent_sys.modules.pop(loaded_name, None)
-    spec = _prime_agent_importlib_util.spec_from_file_location(
-        name,
-        selected_init,
-        submodule_search_locations=[_prime_agent_os.path.dirname(selected_init)],
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load selected skill source {{selected_init}}")
-    module = _prime_agent_importlib_util.module_from_spec(spec)
-    _prime_agent_sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        for loaded_name in list(_prime_agent_sys.modules):
-            if loaded_name == name or loaded_name.startswith(prefix):
-                _prime_agent_sys.modules.pop(loaded_name, None)
-        raise
-    return module
 
 _PRIME_AGENT_SKILL_IMPORT_ERRORS = {{}}
 

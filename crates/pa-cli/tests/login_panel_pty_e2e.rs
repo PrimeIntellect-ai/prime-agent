@@ -470,12 +470,14 @@ fn model_picker_routes_the_sign_in_flow_and_applies_after_login() {
 
     harness.write(b"\r");
     harness.wait_from(mark, "Enter API key:", "the API-key prompt");
+    let signed_in = harness.mark();
     harness.write(b"sk-fake\r");
 
-    // The sign-in applies the parked model: the login and `Model:` notes
-    // rewrite in place (TS last-wins), so the `Model:` landing is itself the
-    // proof the login succeeded (the retry fires only then).
-    harness.wait_from(mark, "Model: glm-5.3-fast", "the automatic model retry");
+    // The sign-in applies the parked model: the retry fires only after the login succeeded, and
+    // its landing repaints the model id (the `Model:` note and the tray label). The note rewrites
+    // the login note in place, so the frame diff can skip the cells both notes share — the id
+    // itself is the stable needle.
+    harness.wait_from(signed_in, "glm-5.3-fast", "the automatic model retry");
 
     let window = harness.window_since(mark);
     assert!(

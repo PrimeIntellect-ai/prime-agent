@@ -90,15 +90,17 @@ fn rpc(method: &str, id: i64, params: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params.clone() })
 }
 
-fn auth_headers(token: &str) -> reqwest::header::HeaderMap {
+/// A bearer that is not a valid header value fails the probe instead of
+/// silently running it anonymously.
+fn auth_headers(token: &str) -> Result<reqwest::header::HeaderMap, &'static str> {
     let mut headers = reqwest::header::HeaderMap::new();
     if !token.is_empty() {
         // The bearer is a literal value from the credential store.
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-        }
+        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| PROBE_ERROR_UNAUTHORIZED)?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
     }
-    headers
+    Ok(headers)
 }
 
 async fn post_json_rpc(
@@ -112,7 +114,7 @@ async fn post_json_rpc(
     let mut request = client
         .post(url)
         .timeout(timeout)
-        .headers(auth_headers(token))
+        .headers(auth_headers(token)?)
         .json(&body);
     if let Some(session) = session_id {
         match reqwest::header::HeaderValue::from_str(session) {
@@ -244,4 +246,18 @@ async fn probe_endpoint(
         .and_then(|tools| tools.as_array())
         .map_or(0, std::vec::Vec::len);
     Ok(tool_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_bearer_header_value_is_unauthorized_not_anonymous() {
+        let probe = ReqwestMcpProbe::default();
+        let outcome = probe
+            .probe_dyn("https://127.0.0.1:9/mcp", "tok\u{1}en")
+            .await;
+        assert_eq!(outcome, Err(PROBE_ERROR_UNAUTHORIZED));
+    }
 }

@@ -509,6 +509,9 @@ pub struct Settings {
     /// `chatDetail`: the conversation-detail level Ctrl+O cycles and persists
     /// ("overview"/"details"/"all"); `None` reads as the `overview` startup level.
     pub chat_detail: Option<String>,
+    /// `agentsViewDetail`: the agents-view row mode Ctrl+O cycles and persists
+    /// ("concise"/"details"/"all"); `None` reads as `concise`.
+    pub agents_view_detail: Option<String>,
     pub thinking_budgets: Option<ThinkingBudgetsSettings>,
     pub editor_padding_x: Option<u64>,
     pub autocomplete_max_visible: Option<u64>,

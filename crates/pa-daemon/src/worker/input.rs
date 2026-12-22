@@ -2,8 +2,9 @@
 //! operations, and agent-message delivery.
 use super::{
     admit_inbox_notice, enqueue_priority, json, oneshot, parse_custom_message, parse_prompt_images,
-    response_success, sender_is_child_of, AgentFamilyRelationship, AgentMessagePromptPayload, Lane,
-    QueueCheckpoint, QueuePriority, QueuedItem, TurnPolicy, Worker, AGENT_MESSAGE_SOURCE,
+    priority_index, response_success, sender_is_child_of, AgentFamilyRelationship,
+    AgentMessagePromptPayload, Lane, QueueCheckpoint, QueuePriority, QueuedItem, SessionCore,
+    TurnPolicy, TurnWaiter, Worker, AGENT_MESSAGE_SOURCE,
     DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION, QUEUED_INPUT_SUSPENDED,
 };
 
@@ -91,7 +92,7 @@ impl Worker {
             );
         }
         let (done_tx, done_rx) = oneshot::channel();
-        let done = if wait { Some(done_tx) } else { None };
+        let mut started = None;
         let (snapshot, queued_behind_work) = {
             let mut core = self.core.lock().unwrap();
             // TS commits before accepting the prompt into its action queue.
@@ -126,12 +127,13 @@ impl Worker {
             };
             // This RPC command is human-origin only for a plain user row.
             // Caller-supplied custom rows never gain human priority.
+            let priority = if custom_message.is_some() {
+                QueuePriority::Background
+            } else {
+                QueuePriority::Human
+            };
             let item = QueuedItem {
-                priority: if custom_message.is_some() {
-                    QueuePriority::Background
-                } else {
-                    QueuePriority::Human
-                },
+                priority,
                 preview: None,
                 message: message.to_string(),
                 custom_message,
@@ -139,7 +141,22 @@ impl Worker {
                 queue_key: None,
                 admission_id: admission_id.clone(),
                 images: images.clone(),
-                done,
+                // The ack of a prompt the runner takes next waits for its run's
+                // `agent_start`: the response's flush gate then delivers that
+                // frame first, so a client never holds the ack of a run it
+                // cannot see yet. A parked runner answers at once.
+                done: if wait {
+                    Some(TurnWaiter::Settled(done_tx))
+                } else if !queued_behind_work
+                    && priority_index(&core.steering, priority) == 0
+                    && !core.queued_input_parked(&self.input_pauses)
+                {
+                    let (started_tx, started_rx) = oneshot::channel();
+                    started = Some(started_rx);
+                    Some(TurnWaiter::Started(started_tx))
+                } else {
+                    None
+                },
                 queue_visible: queued_behind_work,
                 policy: if queued_behind_work {
                     TurnPolicy::Queued
@@ -165,6 +182,11 @@ impl Worker {
         }
         self.work_notify.notify_one();
         if !wait {
+            // A prompt withdrawn before its run answers on the dropped
+            // sender.
+            if let Some(started) = started {
+                let _ = started.await;
+            }
             return response_success(None, "prompt", None);
         }
         match done_rx.await {
@@ -421,7 +443,8 @@ impl Worker {
         // in the session's durable inbox, and ONE short coalesced notice
         // wakes on the delivery's lane instead of steering the full
         // `[agent-message from ...]` row. `agentInbox.enabled: false`
-        // restores the direct row below.
+        // restores the direct row below; deliveries past its pending cap
+        // still spill into the inbox.
         let inbox_on = self.agent_engine.as_ref().is_some_and(|engine| {
             crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir)
         });
@@ -468,7 +491,7 @@ impl Worker {
             );
         }
         let (id, queued, snapshot, target) = {
-            let (mut core, inputs) = self.summary_inputs();
+            let mut core = self.core.lock().unwrap();
             let pending = core.steering.len() + core.follow_up.len();
             if let Err(error) =
                 pa_core::session_engine::agent_messaging::assert_agent_message_queue_capacity(
@@ -502,21 +525,7 @@ impl Worker {
             }
             let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
             let queued = core.busy;
-            let summary = self.summary_locked(&core, inputs);
-            // The receiving session's endpoint: the receipt's `target`
-            // and the delivered row's `details.target` share the one
-            // shape.
-            let mut target = json!({
-                "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
-                "sessionId": summary.session_id,
-                "runtimeKind": summary
-                    .runtime_kind
-                    .clone()
-                    .unwrap_or_else(|| "top-level".to_string()),
-            });
-            if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
-                target["sessionName"] = json!(name);
-            }
+            let target = delivery_target(&core);
             // The queued turn carries the `agent_message` row so the transcript renders
             // the collapsed card, while the row's `content` IS the rendered prompt —
             // the model context stays byte-identical to the plain-prompt delivery.
@@ -588,26 +597,15 @@ impl Worker {
             from_relationship,
             lane,
         } = delivery;
-        let (id, target) = {
-            let (core, inputs) = self.summary_inputs();
-            let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
-            let summary = self.summary_locked(&core, inputs);
-            let mut target = json!({
-                "activeSessionId": summary.active_session_id.clone().unwrap_or_default(),
-                "sessionId": summary.session_id,
-                "runtimeKind": summary
-                    .runtime_kind
-                    .clone()
-                    .unwrap_or_else(|| "top-level".to_string()),
-            });
-            if let Some(name) = summary.session_name.filter(|name| !name.is_empty()) {
-                target["sessionName"] = json!(name);
-            }
-            (id, target)
-        };
-        let mut meta = json!({ "id": &id, "from": sender });
+        let id = pa_core::session_engine::agent_messaging::create_agent_session_message_id();
+        let target = delivery_target(&self.core.lock().unwrap());
+        // The provenance the targeted reads filter on: the sender
+        // name, the message id, and the family relationship.
+        let mut meta = serde_json::Map::new();
+        meta.insert("id".to_string(), json!(&id));
+        meta.insert("from".to_string(), sender.clone());
         if let Some(relationship) = from_relationship {
-            meta["relationship"] = json!(relationship.as_str());
+            meta.insert("relationship".to_string(), json!(relationship.as_str()));
         }
         let notice = pa_core::session_engine::inbox::InboxNotice {
             class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
@@ -636,6 +634,26 @@ impl Worker {
         let receipt = agent_message_receipt(&id, &target, message, lane, queued, sender);
         response_success(None, "worker_deliver_message", Some(receipt))
     }
+}
+
+/// The receiving session's endpoint: the receipt's `target` and the
+/// delivered row's `details.target` share the one shape.
+fn delivery_target(core: &SessionCore) -> Value {
+    let store = core.store.as_ref();
+    let mut target = json!({
+        "activeSessionId": core.active_session_id,
+        "sessionId": store
+            .map(crate::session_store::SessionFile::session_id)
+            .unwrap_or_default(),
+        "runtimeKind": core.runtime_kind,
+    });
+    if let Some(name) = store
+        .and_then(|store| store.session_name())
+        .filter(|name| !name.is_empty())
+    {
+        target["sessionName"] = json!(name);
+    }
+    target
 }
 
 pub(crate) struct InboxAgentDelivery<'a> {

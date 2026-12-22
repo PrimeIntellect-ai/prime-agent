@@ -1,12 +1,12 @@
 //! Generic cron job operations: create/list/cancel, session binding and
-//! rebinding, run and skip result recording, and due-claim dispatch with
+//! rebinding, run result recording, and due-claim dispatch with
 //! result recording and interrupted-dispatch recovery.
 
 use uuid::Uuid;
 
 use super::state::{
     claim_due_in_state, compare_optional_iso, normalize_optional_label,
-    recover_interrupted_in_state, resolve_path,
+    recover_interrupted_in_state, resolve_path, roll_next_run, settle_unrolled_schedule,
 };
 use super::{
     iso_from_millis, now_millis, AgentCronDispatch, AgentCronJobStore, CancelJobsFilter,
@@ -249,41 +249,6 @@ impl AgentCronJobStore {
         Ok(updated)
     }
 
-    /// Record a skipped run: roll `nextRunAt`, stamp `lastSkippedAt`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the state lock or write fails.
-    pub fn record_skip_result(&self, id: &str, now: u64) -> anyhow::Result<Option<AgentCronJob>> {
-        let now_iso = iso_from_millis(now);
-        let mut updated = None;
-        let jobs: Vec<AgentCronJob> = self
-            .try_read_jobs()?
-            .into_iter()
-            .map(|mut job| {
-                if job.id != id {
-                    return job;
-                }
-                if job.status != JobStatus::Active {
-                    updated = Some(job.clone());
-                    return job;
-                }
-                job.next_run_at = next_run_at_for_schedule(&job.schedule, now)
-                    .ok()
-                    .flatten()
-                    .map(iso_from_millis);
-                job.last_skipped_at = Some(now_iso.clone());
-                job.updated_at.clone_from(&now_iso);
-                updated = Some(job.clone());
-                job
-            })
-            .collect();
-        if updated.is_some() {
-            self.write_jobs(&jobs)?;
-        }
-        Ok(updated)
-    }
-
     /// Push a job's next run later, never earlier (the scheduler's consecutive-failure backoff); an
     /// already-later `nextRunAt` wins.
     ///
@@ -421,10 +386,7 @@ impl AgentCronJobStore {
                         } else {
                             job.status
                         };
-                        job.next_run_at = next_run_at_for_schedule(&job.schedule, now)
-                            .ok()
-                            .flatten()
-                            .map(iso_from_millis);
+                        roll_next_run(&mut job, now);
                         job.last_skipped_at = Some(now_iso.clone());
                         job.updated_at.clone_from(&now_iso);
                     } else {
@@ -437,6 +399,7 @@ impl AgentCronJobStore {
                         job.last_error.clone_from(&result.error);
                         job.run_count += 1;
                         job.updated_at.clone_from(&now_iso);
+                        settle_unrolled_schedule(&mut job, now);
                     }
                     updated = Some(job.clone());
                     job
@@ -614,8 +577,87 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(once_done.status, JobStatus::Completed);
-        store.record_skip_result(&job.id, now + 60_000).unwrap();
-        assert!(store.list().iter().any(|job| job.last_skipped_at.is_some()));
+        let dispatches = store.claim_due(now + 600_000, now + 600_000).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        let skipped = store
+            .record_dispatch_result(
+                &dispatches[0].id,
+                &DispatchResultOptions {
+                    now: Some(now + 600_000),
+                    outcome: "skipped",
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            skipped.last_skipped_at.as_deref(),
+            Some(iso_from_millis(now + 600_000).as_str())
+        );
+        assert_eq!(skipped.run_count, 1, "a skip is not a run");
+    }
+
+    /// `0 0 29 2 *` has no run within a year after a leap day: the leap-day run still dispatches,
+    /// then the job pauses with the schedule error instead of staying Active and never due.
+    #[test]
+    fn a_schedule_without_a_next_run_pauses_after_its_last_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let jan_1_2028 = 1_830_297_600_000;
+        let feb_29_2028 = 1_835_395_200_000;
+        let job = store
+            .create(&input("leap day", "0 0 29 2 *", jan_1_2028))
+            .unwrap();
+        assert_eq!(
+            job.next_run_at.as_deref(),
+            Some(iso_from_millis(feb_29_2028).as_str())
+        );
+        let dispatches = store.claim_due(feb_29_2028, feb_29_2028).unwrap();
+        assert_eq!(dispatches.len(), 1);
+        assert!(
+            store.try_get_claimed_job(&job.id).unwrap().is_some(),
+            "the leap-day run itself still runs"
+        );
+        let settled = store
+            .record_dispatch_result(
+                &dispatches[0].id,
+                &DispatchResultOptions {
+                    now: Some(feb_29_2028 + 1_000),
+                    outcome: "ran",
+                    error: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.run_count, 1);
+        assert_eq!(settled.status, JobStatus::Paused);
+        assert_eq!(settled.next_run_at, None);
+        assert!(settled
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("did not match within one year")));
+    }
+
+    /// An interrupted leap-day dispatch settles the same way on recovery.
+    #[test]
+    fn recovering_an_unrollable_dispatch_pauses_the_job() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let jan_1_2028 = 1_830_297_600_000;
+        let feb_29_2028 = 1_835_395_200_000;
+        store
+            .create(&input("leap day", "0 0 29 2 *", jan_1_2028))
+            .unwrap();
+        assert_eq!(store.claim_due(feb_29_2028, feb_29_2028).unwrap().len(), 1);
+        let recovered = store
+            .recover_interrupted_dispatches(feb_29_2028 + 1_000)
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status, JobStatus::Paused);
+        assert!(recovered[0]
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("did not match within one year")));
     }
 
     #[test]
@@ -735,7 +777,6 @@ mod tests {
         assert!(store
             .record_run_result("job-1", &RecordRunOptions::default())
             .is_err());
-        assert!(store.record_skip_result("job-1", now).is_err());
         assert!(store.defer_next_run("job-1", now + 60_000).is_err());
         assert!(store
             .record_dispatch_result(

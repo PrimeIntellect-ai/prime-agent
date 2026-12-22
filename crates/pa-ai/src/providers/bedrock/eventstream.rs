@@ -28,6 +28,9 @@ pub struct EventStreamDecoder {
     poisoned: Option<EventStreamDecodeError>,
 }
 
+/// AWS `EventStream` maximum frame size (24 MiB).
+const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024;
+
 /// Unrecoverable event-stream framing corruption: the AWS `EventStream` spec terminates the stream
 /// when either checksum mismatches, so the decoder reports the failure instead of resyncing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,10 @@ pub enum EventStreamDecodeError {
     InvalidPreludeCrc,
     /// The message CRC did not match the frame's contents.
     InvalidMessageCrc,
+    /// The declared frame length fell outside valid bounds.
+    InvalidFrameLength,
+    /// The stream reached EOF with undecoded trailing bytes remaining.
+    TruncatedFrame,
 }
 
 impl EventStreamDecodeError {
@@ -48,6 +55,12 @@ impl EventStreamDecodeError {
             }
             EventStreamDecodeError::InvalidMessageCrc => {
                 "Bedrock event stream message checksum mismatch"
+            }
+            EventStreamDecodeError::InvalidFrameLength => {
+                "Bedrock event stream frame length is invalid"
+            }
+            EventStreamDecodeError::TruncatedFrame => {
+                "Bedrock event stream ended with a truncated frame"
             }
         }
     }
@@ -184,23 +197,26 @@ impl EventStreamDecoder {
         }
         self.buffer.extend_from_slice(bytes);
         let mut messages = Vec::new();
-        while self.buffer.len() >= 16 {
-            let total_len = read_u32(&self.buffer) as usize;
-            if total_len < 16 {
-                // Corrupt framing; drop everything to avoid an infinite loop.
-                self.buffer.clear();
-                break;
-            }
-            if self.buffer.len() < total_len {
-                break;
-            }
-            let headers_len = read_u32(&self.buffer[4..]) as usize;
+        while self.buffer.len() >= 12 {
+            // Validate the 12-byte prelude CRC before waiting for `total_len` bytes:
+            // a corrupted length field (for example mutating `metadata[3] ^= 0x04`)
+            // otherwise stalls until HTTP EOF and silently drops the frame.
             let prelude_crc = read_u32(&self.buffer[8..]);
             if crc32(&self.buffer[..8]) != prelude_crc {
                 self.buffer.clear();
                 self.poisoned = Some(EventStreamDecodeError::InvalidPreludeCrc);
                 return (messages, Some(EventStreamDecodeError::InvalidPreludeCrc));
             }
+            let total_len = read_u32(&self.buffer) as usize;
+            if !(16..=MAX_FRAME_BYTES).contains(&total_len) {
+                self.buffer.clear();
+                self.poisoned = Some(EventStreamDecodeError::InvalidFrameLength);
+                return (messages, Some(EventStreamDecodeError::InvalidFrameLength));
+            }
+            if self.buffer.len() < total_len {
+                break;
+            }
+            let headers_len = read_u32(&self.buffer[4..]) as usize;
             let message = &self.buffer[..total_len];
             let message_crc = read_u32(&message[total_len - 4..]);
             if crc32(&message[..total_len - 4]) != message_crc {
@@ -230,6 +246,18 @@ impl EventStreamDecoder {
             self.buffer.drain(..total_len);
         }
         (messages, None)
+    }
+
+    pub fn finish(&mut self) -> Option<EventStreamDecodeError> {
+        if let Some(error) = self.poisoned {
+            return Some(error);
+        }
+        if !self.buffer.is_empty() {
+            self.buffer.clear();
+            self.poisoned = Some(EventStreamDecodeError::TruncatedFrame);
+            return Some(EventStreamDecodeError::TruncatedFrame);
+        }
+        None
     }
 }
 
@@ -444,5 +472,62 @@ mod tests {
             error,
             Some(EventStreamDecodeError::InvalidPreludeCrc)
         ));
+    }
+
+    #[test]
+    fn mutated_declared_length_in_prelude_fails_before_waiting_for_full_frame() {
+        let mut metadata = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":10,"outputTokens":5}}"#,
+        );
+        metadata[3] ^= 0x04;
+        let mut decoder = EventStreamDecoder::new();
+        let (messages, error) = decoder.push(&metadata);
+        assert!(messages.is_empty());
+        assert_eq!(error, Some(EventStreamDecodeError::InvalidPreludeCrc));
+        assert_eq!(
+            decoder.finish(),
+            Some(EventStreamDecodeError::InvalidPreludeCrc)
+        );
+    }
+
+    #[test]
+    fn truncated_trailing_frame_at_eof_fails_via_finish() {
+        let full = frame("metadata", br#"{"usage":{"inputTokens":10}}"#);
+        let mut decoder = EventStreamDecoder::new();
+        let (messages, error) = decoder.push(&full[..7]);
+        assert!(messages.is_empty());
+        assert!(error.is_none());
+        assert_eq!(
+            decoder.finish(),
+            Some(EventStreamDecodeError::TruncatedFrame)
+        );
+
+        let mut decoder = EventStreamDecoder::new();
+        let (messages, error) = decoder.push(&full[..full.len() - 3]);
+        assert!(messages.is_empty());
+        assert!(error.is_none());
+        assert_eq!(
+            decoder.finish(),
+            Some(EventStreamDecodeError::TruncatedFrame)
+        );
+    }
+
+    #[test]
+    fn valid_fragmented_frame_across_sub_prelude_and_mid_body_chunks_decodes_cleanly() {
+        let full = frame(
+            "metadata",
+            br#"{"usage":{"inputTokens":12,"outputTokens":6}}"#,
+        );
+        let mut decoder = EventStreamDecoder::new();
+        let mut all = Vec::new();
+        for chunk in [&full[..5], &full[5..12], &full[12..24], &full[24..]] {
+            let (messages, error) = decoder.push(chunk);
+            assert!(error.is_none(), "valid fragment must not fail: {error:?}");
+            all.extend(messages);
+        }
+        assert_eq!(decoder.finish(), None);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].event_type.as_deref(), Some("metadata"));
     }
 }

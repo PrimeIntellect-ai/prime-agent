@@ -613,9 +613,18 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
             .any(|frame| frame.contains("read and settled")),
         "the final turn's text painted"
     );
-    // Every painted frame, at every detail level: no notice row class and no
-    // guttered notice body.
-    for frame in &outcome.frames {
+    let compact_frames: Vec<&String> = outcome
+        .frames
+        .iter()
+        .filter(|frame| !frame.contains("Details mode") && !frame.contains("Expanded mode"))
+        .collect();
+    assert!(
+        compact_frames
+            .iter()
+            .any(|frame| frame.contains("read and settled")),
+        "a settled compact overview frame painted before expanding"
+    );
+    for frame in &compact_frames {
         for hidden in [
             "\u{2709} Agent inbox",
             "[inbox",
@@ -623,16 +632,29 @@ async fn admitted_notices_wake_the_session_but_render_no_rows() {
         ] {
             assert!(
                 !frame.contains(hidden),
-                "the inbox notices render no rows ({hidden}): {frame}"
+                "compact mode renders no inbox notice rows ({hidden}): {frame}"
             );
         }
         assert!(
             !frame.contains(&guttered_head(arrival_text))
                 && !frame.contains(&guttered_head(reminder_text)),
-            "the notice bodies stay out of the transcript: {frame}"
+            "compact mode hides inbox notice bodies: {frame}"
         );
     }
-    let last = outcome.frames.last().expect("a settled frame");
+    let last = outcome.frames.last().expect("a settled expanded frame");
+    assert!(
+        last.contains("Expanded mode"),
+        "final frame is in expanded mode: {last}"
+    );
+    assert!(
+        last.contains("\u{2709} Agent inbox · arrival")
+            && last.contains("\u{2709} Agent inbox · reminder"),
+        "expanded mode renders both inbox notice headers: {last}"
+    );
+    assert!(
+        last.contains(&guttered_head(arrival_text)) && last.contains(&guttered_head(reminder_text)),
+        "expanded mode renders both inbox notice bodies: {last}"
+    );
     // The user message keeps its user block and the turns keep their
     // text: only the inbox rows went quiet.
     assert!(

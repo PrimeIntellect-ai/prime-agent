@@ -2048,7 +2048,7 @@ fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
 
     let prompt = client.request(
         "session/prompt",
-        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "/goal --budget 5 reply with exactly: GOAL-PROGRESS" }] }),
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "/goal --budget 3 reply with exactly: GOAL-PROGRESS" }] }),
     );
     let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
 
@@ -2064,7 +2064,7 @@ fn acp_goal_command_publishes_goal_meta_and_runs_the_continuation() {
         &goal_frames[0]["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"]["goal"];
     assert_eq!(first["status"], "active");
     assert_eq!(first["objective"], "reply with exactly: GOAL-PROGRESS");
-    assert_eq!(first["tokenBudget"], 5);
+    assert_eq!(first["tokenBudget"], 3);
     assert_eq!(first["tokensUsed"], 0);
     // The tiny budget crosses at the first turn, so the goal is budget_limited before the wrap-up
     // steer segment runs.
@@ -3915,20 +3915,25 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
         .collect();
     assert_eq!(
         usage_updates1.len(),
-        1,
-        "one usage_update per assistant message: {updates1:?}"
+        2,
+        "the assistant message's usage_update, then the settled session total: {updates1:?}"
     );
-    let u1 = &usage_updates1[0]["params"]["update"];
+    assert!(
+        usage_updates1[0]["params"]["update"].get("cost").is_none(),
+        "a message's usage_update carries no cost: {updates1:?}"
+    );
+    let u1 = &usage_updates1[1]["params"]["update"];
     assert!(u1["used"].as_u64().unwrap_or(0) > 0, "used > 0: {u1}");
     assert_eq!(u1["size"], 128_000, "faux context window: {u1}");
     assert_eq!(u1["cost"]["currency"], "USD", "cost currency: {u1}");
     assert!(u1["cost"]["amount"].as_f64().is_some(), "cost amount: {u1}");
 
     let prompt_usage1 = &resp1["result"]["usage"];
-    assert!(prompt_usage1["inputTokens"].as_u64().unwrap_or(0) > 0);
+    // The faux provider caches per session, so turn one's prompt is all cache write.
+    assert!(prompt_usage1["inputTokens"].is_u64());
     assert!(prompt_usage1["outputTokens"].as_u64().unwrap_or(0) > 0);
     assert!(prompt_usage1["cachedReadTokens"].is_u64());
-    assert!(prompt_usage1["cachedWriteTokens"].is_u64());
+    assert!(prompt_usage1["cachedWriteTokens"].as_u64().unwrap_or(0) > 0);
     assert!(
         prompt_usage1["totalTokens"].as_u64().unwrap_or(0)
             >= prompt_usage1["inputTokens"].as_u64().unwrap_or(0)
@@ -3950,7 +3955,7 @@ fn acp_usage_update_prompt_usage_and_semantic_edges_in_no_session_mode() {
         .iter()
         .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
         .collect();
-    assert_eq!(usage_updates2.len(), 1);
+    assert_eq!(usage_updates2.len(), 2);
     let edge_set2 = &resp2["result"]["_meta"]["ai.prime.acp/semantic-edges-v1"];
     let edges2 = assert_verifiers_semantic_edges_schema(edge_set2);
     assert_eq!(edges2.len(), 1, "one continuation edge: {edges2:?}");
@@ -4145,7 +4150,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     assert_end_turn(&r1);
     let u1 = u1_frames
         .iter()
-        .find(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .rfind(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
         .expect("turn 1 usage_update");
     assert_eq!(u1["params"]["update"]["used"], 150);
     assert_eq!(u1["params"]["update"]["size"], 65_536);
@@ -4169,7 +4174,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     assert_end_turn(&r2);
     let u2 = u2_frames
         .iter()
-        .find(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
+        .rfind(|f| f["params"]["update"]["sessionUpdate"] == "usage_update")
         .expect("turn 2 usage_update");
     assert_eq!(u2["params"]["update"]["used"], 300);
     assert_eq!(u2["params"]["update"]["size"], 65_536);
@@ -4392,4 +4397,99 @@ fn acp_session_rename_extension_updates_daemon_session_name() {
         "daemon session reflects renamed title: {sessions:?}"
     );
     drop(client);
+}
+
+fn awaited_snapshot_lane(sleep_secs: u64, kernel_python: &std::path::Path) -> AcpChild {
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [ { "type": "toolCall", "name": "python_repl", "id": "toolu_bash01",
+              "arguments": { "code":
+                format!("from rlm import bash\nsnapshot = await bash('sleep {sleep_secs}; echo AWAITED_JOB_DONE')\nprint('DEGRADED', snapshot.running)") } } ] },
+            { "text": "waiting for the build" },
+            { "text": "notice seen" },
+        ],
+    });
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    std::fs::write(
+        home.path().join(".prime/agent/settings.json"),
+        json!({ "bashAwaitTimeoutMs": 400 }).to_string(),
+    )
+    .unwrap();
+    let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+        .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
+        .env(
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            home.path().join(".prime/agent"),
+        )
+        .spawn()
+        .expect("binary present");
+    AcpChild::wrap(child, Some(home), socket)
+}
+
+#[test]
+fn acp_prompt_holds_open_for_an_awaited_bash_snapshot() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let mut client = awaited_snapshot_lane(3, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the build" }] }),
+    );
+    let started = Instant::now();
+    let (response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&response);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the prompt settled before the awaited bash command did ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        updates.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("notice seen"))
+        }),
+        "the awaited bash completion's continuation turn never drained inside the prompt: {updates:?}"
+    );
+}
+
+#[test]
+fn acp_cancel_while_an_awaited_bash_snapshot_holds_the_settle() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let mut client = awaited_snapshot_lane(30, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start the build" }] }),
+    );
+    client.wait_frame(TIMEOUT, |frame| {
+        frame["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("waiting for the build"))
+    });
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let cancelled_at = Instant::now();
+    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        prompt_response["result"],
+        json!({ "stopReason": "cancelled" }),
+        "the cancel settles the prompt: {prompt_response}"
+    );
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(15),
+        "the cancelled prompt wedged on the awaited bash snapshot ({:?})",
+        cancelled_at.elapsed()
+    );
 }
