@@ -110,10 +110,27 @@ impl BusyWaitSpinDetector {
         output: &str,
         has_bg_work: bool,
     ) -> SpinAction {
+        self.observe_with_streams(code, output, "", has_bg_work)
+    }
+
+    pub fn observe_with_streams(
+        &mut self,
+        code: &str,
+        stdout: &str,
+        stderr: &str,
+        has_bg_work: bool,
+    ) -> SpinAction {
         let short = code.len() <= MAX_POLLING_CELL_CHARS;
         let skeleton = normalize_for_spin(code);
         let repeated_skeleton = short && self.last_skeleton.as_deref() == Some(skeleton.as_str());
-        let trimmed_out = output.trim();
+        let trimmed_stdout = stdout.trim();
+        let trimmed_stderr = stderr.trim();
+        let combined_status_out = match (trimmed_stdout.is_empty(), trimmed_stderr.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => trimmed_stdout.to_string(),
+            (true, false) => format!("stderr:{trimmed_stderr}"),
+            (false, false) => format!("{trimmed_stdout}\nstderr:{trimmed_stderr}"),
+        };
 
         let class = classify_cell(code);
         let mut real_inbox_delivery = false;
@@ -121,13 +138,13 @@ impl BusyWaitSpinDetector {
             CellClass::Tier1NoOp => has_bg_work || repeated_skeleton,
             CellClass::Tier1Probe { has_inbox_read } => {
                 if has_inbox_read {
-                    let key = (normalize_status_key(code), trimmed_out.to_string());
+                    let key = (normalize_status_key(code), trimmed_stdout.to_string());
                     let repeated_inbox_out =
-                        !trimmed_out.is_empty() && self.seen_status_outputs.contains(&key);
-                    if !trimmed_out.is_empty() {
+                        !trimmed_stdout.is_empty() && self.seen_status_outputs.contains(&key);
+                    if !trimmed_stdout.is_empty() {
                         self.seen_status_outputs.insert(key);
                     }
-                    if output_has_real_inbox_messages(trimmed_out, repeated_inbox_out) {
+                    if output_has_real_inbox_messages(trimmed_stdout, repeated_inbox_out) {
                         real_inbox_delivery = true;
                         false
                     } else {
@@ -139,7 +156,7 @@ impl BusyWaitSpinDetector {
             }
             CellClass::Tier2StatusCheck => {
                 if has_bg_work {
-                    let key = (normalize_status_key(code), trimmed_out.to_string());
+                    let key = (normalize_status_key(code), combined_status_out);
                     let already_seen = self.seen_status_outputs.contains(&key);
                     self.seen_status_outputs.insert(key);
                     already_seen
@@ -461,12 +478,15 @@ fn is_readonly_display_statement(statement: &str) -> bool {
     }
     if let Some(after_for) = trimmed.strip_prefix("for ") {
         if let Some((header, body)) = after_for.split_once(':') {
+            let Some((var, iter)) = header.split_once(" in ") else {
+                return false;
+            };
+            if !is_simple_ident(var.trim()) || !is_simple_ident(iter.trim()) {
+                return false;
+            }
             let body = body.trim();
             if body.is_empty() {
-                if let Some((var, iter)) = header.split_once(" in ") {
-                    return is_simple_ident(var.trim()) && is_simple_ident(iter.trim());
-                }
-                return false;
+                return true;
             }
             if body.starts_with("print(")
                 && body.ends_with(')')
@@ -480,8 +500,50 @@ fn is_readonly_display_statement(statement: &str) -> bool {
     false
 }
 
+fn has_only_readonly_status_calls(statement: &str) -> bool {
+    const EXTRA_STATUS_CALLS: [&str; 16] = [
+        "open",
+        "read",
+        "readline",
+        "readlines",
+        "read_text",
+        "exists",
+        "getsize",
+        "getmtime",
+        "isfile",
+        "stat",
+        "glob",
+        "listdir",
+        "Path",
+        "bash",
+        "format",
+        "sum",
+    ];
+    let blanked = blank_literals_and_comments(statement);
+    let bytes = blanked.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'(' {
+            continue;
+        }
+        let mut start = idx;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        if start == idx {
+            continue;
+        }
+        let callee = &blanked[start..idx];
+        if !EXTRA_STATUS_CALLS.contains(&callee)
+            && !has_only_readonly_display_calls(&format!("{callee}()"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns `true` if `statement` is a Tier-2 read-only file/log/shell status
-/// check with no mutating shell commands.
+/// check with no mutating shell or Python calls.
 fn is_tier2_status_statement(statement: &str) -> bool {
     const EXISTENCE_MARKERS: [&str; 8] = [
         "os.path.exists(",
@@ -497,6 +559,9 @@ fn is_tier2_status_statement(statement: &str) -> bool {
     if commands.iter().any(|cmd| has_mutating_shell_cmd(cmd)) {
         return false;
     }
+    if !has_only_readonly_status_calls(statement) {
+        return false;
+    }
     let blanked = blank_literals_and_comments(statement);
     if EXISTENCE_MARKERS.iter().any(|m| blanked.contains(m)) {
         return true;
@@ -505,6 +570,44 @@ fn is_tier2_status_statement(statement: &str) -> bool {
         return true;
     }
     !commands.is_empty() && commands.iter().all(|cmd| is_readonly_shell_status(cmd))
+}
+
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b';' | b'|' | b'&' | b'\n') {
+            segments.push(&command[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    segments.push(&command[start..]);
+    segments
 }
 
 fn segment_command_tokens(segment: &str) -> Vec<&str> {
@@ -578,7 +681,7 @@ fn has_mutating_shell_cmd(command: &str) -> bool {
     if command.contains('>') {
         return true;
     }
-    for segment in command.split([';', '|', '&', '\n']) {
+    for segment in split_shell_segments(command) {
         let tokens = segment_command_tokens(segment);
         let Some(cmd) = tokens.first().copied() else {
             continue;
@@ -608,7 +711,7 @@ fn is_readonly_shell_status(command: &str) -> bool {
         "ls", "stat", "wc", "date", "test", "tail", "head", "cat", "grep",
     ];
     let mut saw_segment = false;
-    for segment in command.split([';', '|', '&', '\n']) {
+    for segment in split_shell_segments(command) {
         if segment.trim().is_empty() {
             continue;
         }
@@ -652,18 +755,21 @@ fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool
     ) {
         return false;
     }
-    let is_inbox_status_banner = !normalized.contains('\n')
-        && (normalized.contains("inbox")
-            || normalized.contains("msgs")
-            || normalized.contains("messages"));
-    if is_inbox_status_banner
-        && (normalized.ends_with(": 0")
-            || normalized.ends_with(": []")
-            || normalized.ends_with(": 0 []")
-            || normalized.ends_with("= 0")
-            || normalized.ends_with("= []"))
+    if let Some((label, value)) = normalized
+        .split_once(':')
+        .or_else(|| normalized.split_once('='))
     {
-        return false;
+        let label = label.trim();
+        let value = value.trim();
+        let short_inbox_label = !normalized.contains('\n')
+            && label.len() <= 24
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            && (label.contains("inbox") || label.contains("msgs") || label.contains("messages"));
+        if short_inbox_label && matches!(value, "0" | "[]" | "0 []" | "none" | "empty") {
+            return false;
+        }
     }
     true
 }
@@ -890,7 +996,7 @@ fn contains_shell_peek(command: &str) -> bool {
     if command.contains("ls /proc") {
         return true;
     }
-    for segment in command.split([';', '|', '&', '\n']) {
+    for segment in split_shell_segments(command) {
         let tokens = segment_command_tokens(segment);
         let Some(cmd) = tokens.first().copied() else {
             continue;
@@ -1676,5 +1782,69 @@ mod tests {
             SpinAction::None
         );
         assert_eq!(d2.observe_with_output(poll, "", true), SpinAction::None);
+    }
+
+    #[test]
+    fn mutating_open_read_and_inline_loop_with_call_iterable_are_work() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("results.append(open('data.txt').read())", "", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output(
+                    "for x in [next(chunks)]: print(x)\njob.poll()",
+                    "chunk",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_shell_separators_stderr_and_real_inbox_body_behave_cleanly() {
+        let mut d = BusyWaitSpinDetector::default();
+        let grep_poll = "await bash(\"grep -E 'DONE|READY' /tmp/run.log\")";
+        assert_eq!(d.observe_with_output(grep_poll, "", true), SpinAction::None);
+        for _ in 0..3 {
+            assert_eq!(d.observe_with_output(grep_poll, "", true), SpinAction::None);
+        }
+        assert_eq!(d.observe_with_output(grep_poll, "", true), SpinAction::Warn);
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        let inbox_poll = "msgs = await rlm.inbox.read()\nprint(len(msgs))";
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_streams(inbox_poll, "0", "warning: slow", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_streams(inbox_poll, "0", "warning: slow", true),
+            SpinAction::Warn
+        );
+
+        let mut d3 = BusyWaitSpinDetector::default();
+        for _ in 0..3 {
+            assert_eq!(
+                d3.observe_with_streams(inbox_poll, "", "", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d3.observe_with_streams(
+                inbox_poll,
+                "inbox worker finished build #42 with exit code: 0",
+                "",
+                true
+            ),
+            SpinAction::None
+        );
+        assert_eq!(
+            d3.observe_with_streams(inbox_poll, "", "", true),
+            SpinAction::None
+        );
     }
 }
