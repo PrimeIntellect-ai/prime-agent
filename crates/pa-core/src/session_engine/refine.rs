@@ -141,9 +141,23 @@ pub fn create_refinement_outcome_message(result: &RefinementResult) -> CustomMes
     if let (Some(rollback), Some(map)) = (result.rollback_of.clone(), details.as_object_mut()) {
         map.insert("rollbackOf".to_string(), json!(rollback));
     }
+    if let (Some(evaluation), Some(map)) = (result.evaluation.clone(), details.as_object_mut()) {
+        map.insert("evaluation".to_string(), json!(evaluation));
+    }
+    let content = match &result.evaluation {
+        Some(evaluation) if !evaluation.accepted => format!(
+            "Refinement rejected by harness evaluation: {} (candidate {}/{} vs baseline {}/{})",
+            result.summary,
+            evaluation.candidate_passed,
+            evaluation.total,
+            evaluation.baseline_passed,
+            evaluation.total
+        ),
+        _ => format!("Refinement complete: {}", result.summary),
+    };
     CustomMessage {
         custom_type: REFINEMENT_OUTCOME_CUSTOM_TYPE.to_string(),
-        content: UserContent::Text(format!("Refinement complete: {}", result.summary)),
+        content: UserContent::Text(content),
         display: true,
         details: Some(details),
         timestamp: now_millis(),
@@ -166,6 +180,9 @@ pub fn create_refinement_notice_message(
     });
     if let (Some(rollback), Some(map)) = (result.rollback_of.clone(), details.as_object_mut()) {
         map.insert("rollbackOf".to_string(), json!(rollback));
+    }
+    if let (Some(evaluation), Some(map)) = (result.evaluation.clone(), details.as_object_mut()) {
+        map.insert("evaluation".to_string(), json!(evaluation));
     }
     CustomMessage {
         custom_type: REFINEMENT_NOTICE_CUSTOM_TYPE.to_string(),
@@ -403,6 +420,7 @@ pub(crate) struct ReadyRefinement {
     target_scope: HarnessScope,
     target_dir: PathBuf,
     global_harness_dir: PathBuf,
+    local_harness_dir: Option<PathBuf>,
     settings: Option<crate::settings::SettingsManager>,
 }
 
@@ -596,6 +614,7 @@ fn ready_refinement(
         target_scope,
         target_dir,
         global_harness_dir,
+        local_harness_dir,
         settings,
     })
 }
@@ -681,6 +700,26 @@ async fn reserve_refinement_commit<'a>(
     Ok(guards)
 }
 
+struct CommitGate {
+    preview: RefinementResult,
+    outcome: crate::harness_eval::GateOutcome,
+}
+
+fn refinement_eval_summary(
+    outcome: &crate::harness_eval::GateOutcome,
+) -> crate::refinement::RefinementEvalSummary {
+    crate::refinement::RefinementEvalSummary {
+        accepted: outcome.verdict.accepted,
+        suite: outcome.suite.clone(),
+        baseline_passed: outcome.verdict.baseline_passed,
+        candidate_passed: outcome.verdict.candidate_passed,
+        total: outcome.verdict.total,
+        regressions: outcome.verdict.regressions.clone(),
+        improvements: outcome.verdict.improvements.clone(),
+        reason: outcome.verdict.reason.clone(),
+    }
+}
+
 pub(crate) async fn commit_refinement(
     session: &tokio::sync::Mutex<SessionManager>,
     agent: &pa_agent::agent::Agent,
@@ -690,6 +729,31 @@ pub(crate) async fn commit_refinement(
     compaction_flight: Option<&tokio::sync::Mutex<()>>,
     cancel: &pa_agent::abort::AbortSignal,
 ) -> anyhow::Result<CommittedRefinement> {
+    commit_refinement_with_runner(
+        session,
+        agent,
+        ready,
+        source,
+        agent_dir,
+        compaction_flight,
+        cancel,
+        None,
+    )
+    .await
+}
+
+/// Test seam: inject a custom task runner for the evaluation gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_refinement_with_runner(
+    session: &tokio::sync::Mutex<SessionManager>,
+    agent: &pa_agent::agent::Agent,
+    ready: ReadyRefinement,
+    source: RefinementSource,
+    agent_dir: Option<&Path>,
+    compaction_flight: Option<&tokio::sync::Mutex<()>>,
+    cancel: &pa_agent::abort::AbortSignal,
+    eval_runner: Option<std::sync::Arc<dyn crate::harness_eval::AgentTaskRunner>>,
+) -> anyhow::Result<CommittedRefinement> {
     let ReadyRefinement {
         plan,
         core_options,
@@ -697,16 +761,9 @@ pub(crate) async fn commit_refinement(
         target_scope,
         target_dir,
         global_harness_dir,
+        local_harness_dir,
         settings,
     } = ready;
-    let (_admission, _flight, mut session, lock) = pa_agent::abort::race_with_abort(
-        reserve_refinement_commit(session, agent, &target_dir, compaction_flight),
-        cancel,
-    )
-    .await??;
-    pa_agent::abort::throw_if_aborted(cancel)?;
-    // From this point the commit completes even if the session closes: dropping
-    // planning is safe, dropping between the durable save and audit append is not.
     // The factory opt-in resolves HERE — immediately before the apply,
     // after the planning request — so a setting that changed during the
     // request (`/factory off` mid-plan) decides, not a snapshot captured
@@ -724,28 +781,190 @@ pub(crate) async fn commit_refinement(
         }
         None => false,
     };
-    let (mut result, state_path) = tokio::task::spawn_blocking(move || {
-        // The apply-time recheck: a toggle-off during the (slow) planning
-        // request discards the plan here — after the lock, before any load,
-        // apply, or save, so nothing persists and no rows append.
-        anyhow::ensure!(
-            super::refinement_gate::enabled(settings.as_ref()),
-            "Harness refinements were disabled during planning; the result was discarded"
-        );
-        let mut state = load_harness_state(&target_dir, target_scope);
-        let result = apply_refinement_plan(
-            &mut state,
-            plan,
-            &core_options,
-            Some(baseline_state),
-            factory_enabled,
-        );
-        lock.ensure_owned()?;
-        let state_path = crate::refinement::save_harness_state(&target_dir, &state)?;
-        Ok::<_, anyhow::Error>((result, state_path))
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("refinement harness update task failed: {error}"))??;
+    // Opt-in harness evaluation gate. Runs before the commit reservation so
+    // a slow suite never blocks session turns; rollbacks bypass the gate so
+    // they stay available as the escape hatch. A configuration or suite
+    // error surfaces to the caller and discards the plan (nothing saved).
+    let gate_precheck = if let (Some(config), Some(eval_agent_dir)) = (
+        crate::harness_eval::gate_config(agent_dir, settings.as_ref())
+            .map_err(anyhow::Error::msg)?,
+        agent_dir,
+    ) {
+        if plan.rollback_of.is_none() && core_options.rollback_id.is_none() {
+            let runner: std::sync::Arc<dyn crate::harness_eval::AgentTaskRunner> =
+                if let Some(runner) = eval_runner {
+                    runner
+                } else {
+                    let model = agent.state().await.model;
+                    std::sync::Arc::new(
+                        crate::harness_eval::ProcessTaskRunner::current_exe()?
+                            .with_model(model.provider, model.id),
+                    )
+                };
+            let plan_preview = plan.clone();
+            let options_preview = core_options.clone();
+            let baseline_preview = baseline_state.clone();
+            let target_dir_preview = target_dir.clone();
+            let global_dir_preview = global_harness_dir.clone();
+            let local_dir_preview = local_harness_dir.clone();
+            let eval_agent_dir = eval_agent_dir.to_path_buf();
+            let suite_path = config.suite_path;
+            let default_timeout_secs = config.default_timeout_secs;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<Option<CommitGate>> {
+                let target_before = load_harness_state(&target_dir_preview, target_scope);
+                let mut candidate_target = target_before.clone();
+                let preview = apply_refinement_plan(
+                    &mut candidate_target,
+                    plan_preview,
+                    &options_preview,
+                    Some(baseline_preview),
+                    factory_enabled,
+                );
+                if !preview.applied_edits.iter().any(|edit| edit.applied) {
+                    return Ok(None);
+                }
+                let (global_before, local_before, global_after, local_after) = match target_scope {
+                    HarnessScope::Global => {
+                        let local_before = local_dir_preview
+                            .as_deref()
+                            .map(|dir| load_harness_state(dir, HarnessScope::Local));
+                        (
+                            target_before,
+                            local_before.clone(),
+                            candidate_target,
+                            local_before,
+                        )
+                    }
+                    HarnessScope::Local => {
+                        let global_before =
+                            load_harness_state(&global_dir_preview, HarnessScope::Global);
+                        (
+                            global_before.clone(),
+                            Some(target_before),
+                            global_before,
+                            Some(candidate_target),
+                        )
+                    }
+                };
+                let baseline_effective =
+                    merge_harness_states(&global_before, local_before.as_ref());
+                let candidate_effective = merge_harness_states(&global_after, local_after.as_ref());
+                let outcome =
+                    crate::harness_eval::evaluate_gate(&crate::harness_eval::GateRequest {
+                        refinement_id: &preview.id,
+                        suite_path: &suite_path,
+                        agent_dir: &eval_agent_dir,
+                        history_harness_dir: &global_dir_preview,
+                        baseline_state: &baseline_effective,
+                        candidate_state: &candidate_effective,
+                        default_timeout_secs,
+                        runner: runner.as_ref(),
+                    })?;
+                Ok(Some(CommitGate { preview, outcome }))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("harness evaluation task failed: {error}"))??
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(precheck) = &gate_precheck {
+        if let (Some(settings), Some(eval_agent_dir)) = (settings.as_ref(), agent_dir) {
+            let outcome = if precheck.outcome.verdict.accepted {
+                "accepted"
+            } else {
+                "rejected"
+            };
+            crate::session_engine::telemetry::track_harness_evaluation(
+                settings,
+                eval_agent_dir,
+                "gate",
+                outcome,
+                precheck.outcome.verdict.candidate_passed,
+                precheck.outcome.verdict.total,
+                None,
+            );
+        }
+    }
+    let (_admission, _flight, mut session, lock) = pa_agent::abort::race_with_abort(
+        reserve_refinement_commit(session, agent, &target_dir, compaction_flight),
+        cancel,
+    )
+    .await??;
+    pa_agent::abort::throw_if_aborted(cancel)?;
+    anyhow::ensure!(
+        super::refinement_gate::enabled(settings.as_ref()),
+        "Harness refinements were disabled during planning; the result was discarded"
+    );
+    // From this point the commit completes even if the session closes: dropping
+    // planning is safe, dropping between the durable save and audit append is not.
+    let (mut result, state_path) = if let Some(gate) = gate_precheck {
+        let CommitGate { preview, outcome } = gate;
+        let summary = refinement_eval_summary(&outcome);
+        if outcome.verdict.accepted {
+            tokio::task::spawn_blocking(move || {
+                anyhow::ensure!(
+                    super::refinement_gate::enabled(settings.as_ref()),
+                    "Harness refinements were disabled during planning; the result was discarded"
+                );
+                let mut state = load_harness_state(&target_dir, target_scope);
+                let mut result = apply_refinement_plan(
+                    &mut state,
+                    plan,
+                    &core_options,
+                    Some(baseline_state),
+                    factory_enabled,
+                );
+                result.evaluation = Some(summary);
+                lock.ensure_owned()?;
+                let state_path = crate::refinement::save_harness_state(&target_dir, &state)?;
+                Ok::<_, anyhow::Error>((result, state_path))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("refinement harness update task failed: {error}"))??
+        } else {
+            let reason = outcome
+                .verdict
+                .reason
+                .clone()
+                .unwrap_or_else(|| "harness evaluation score regressed".to_string());
+            let mut result = preview;
+            for edit in &mut result.applied_edits {
+                if edit.applied {
+                    edit.applied = false;
+                    edit.error = Some(format!("rejected by harness evaluation: {reason}"));
+                }
+            }
+            result.evaluation = Some(summary);
+            let state_path = crate::refinement::get_harness_state_path(&target_dir);
+            (result, state_path)
+        }
+    } else {
+        tokio::task::spawn_blocking(move || {
+            // The apply-time recheck: a toggle-off during the (slow) planning
+            // request discards the plan here — after the lock, before any load,
+            // apply, or save, so nothing persists and no rows append.
+            anyhow::ensure!(
+                super::refinement_gate::enabled(settings.as_ref()),
+                "Harness refinements were disabled during planning; the result was discarded"
+            );
+            let mut state = load_harness_state(&target_dir, target_scope);
+            let result = apply_refinement_plan(
+                &mut state,
+                plan,
+                &core_options,
+                Some(baseline_state),
+                factory_enabled,
+            );
+            lock.ensure_owned()?;
+            let state_path = crate::refinement::save_harness_state(&target_dir, &state)?;
+            Ok::<_, anyhow::Error>((result, state_path))
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("refinement harness update task failed: {error}"))??
+    };
     result.harness_state_path = state_path.to_string_lossy().to_string();
     let history_write = if target_scope == HarnessScope::Global {
         append_global_refinement(&global_harness_dir, &result).err()
@@ -1472,6 +1691,7 @@ mod tests {
             harness_state_path: String::new(),
             rollback_of: None,
             scope: Some(HarnessScope::Local),
+            evaluation: None,
         };
         let outcome = create_refinement_outcome_message(&result);
         assert_eq!(outcome.custom_type, "refinement_outcome");
@@ -2055,6 +2275,7 @@ Reviewer instructions: record it"
                 .to_string(),
             rollback_of: None,
             scope: Some(HarnessScope::Local),
+            evaluation: None,
         };
         // The pre-upgrade global record: the orphan file directly in the
         // agent dir.
@@ -2068,6 +2289,7 @@ Reviewer instructions: record it"
             harness_state_path: legacy_global_store.display().to_string(),
             rollback_of: None,
             scope: Some(HarnessScope::Global),
+            evaluation: None,
         };
         let rollback = |rollback_id: &str, global: bool| RefineOptions {
             global,

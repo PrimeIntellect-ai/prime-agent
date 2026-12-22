@@ -21,6 +21,7 @@ pub struct RefineOptions {
 }
 
 /// A planned refinement awaiting application.
+#[derive(Clone)]
 pub struct RefinementPlan {
     pub proposal: RefinementProposal,
     pub id: String,
@@ -115,9 +116,27 @@ pub fn history_for_prompt(history: &[RefinementResult]) -> String {
                 .as_ref()
                 .map(|id| format!(" rollbackOf={id}"))
                 .unwrap_or_default();
+            let evaluation = item
+                .evaluation
+                .as_ref()
+                .map(|summary| {
+                    format!(
+                        " [harness eval {} {}/{} vs baseline {}/{}]",
+                        if summary.accepted {
+                            "accepted"
+                        } else {
+                            "rejected"
+                        },
+                        summary.candidate_passed,
+                        summary.total,
+                        summary.baseline_passed,
+                        summary.total
+                    )
+                })
+                .unwrap_or_default();
             format!(
-                "[{}]{} {}\n{edits}\nExpected outcome: {}",
-                item.id, rollback, item.summary, item.expected_outcome
+                "[{}]{} {}{}\n{edits}\nExpected outcome: {}",
+                item.id, rollback, item.summary, evaluation, item.expected_outcome
             )
         })
         .collect::<Vec<_>>()
