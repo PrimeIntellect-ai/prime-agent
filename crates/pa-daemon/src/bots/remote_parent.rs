@@ -486,4 +486,20 @@ mod tests {
         assert_eq!(read[0].message, "whole");
         assert_eq!(read[0].seq, COMPACT_MIN_LINES as u64 + 2);
     }
+
+    #[test]
+    fn a_torn_line_loses_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), "first").unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(OUTBOX_FILE))
+            .unwrap();
+        std::io::Write::write_all(&mut file, br#"{"id":"torn"#).unwrap();
+        append(dir.path(), "second").unwrap();
+        let entries = read_after(dir.path(), 0).unwrap();
+        let messages: Vec<&str> = entries.iter().map(|entry| entry.message.as_str()).collect();
+        assert_eq!(messages, ["first", "second"]);
+        assert_eq!(entries[1].seq, 3, "the torn line keeps its own line");
+    }
 }

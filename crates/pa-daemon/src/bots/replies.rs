@@ -26,6 +26,7 @@ use pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
 
 use crate::backpressure::RouteAdmission;
 use crate::messaging::{WakeOutcome, WORKER_REQUEST_TIMEOUT_MS};
+use crate::registry::ResidentWorker;
 use crate::supervisor::Supervisor;
 
 /// How long a settled, idle bot stays running before it is paused.
@@ -38,18 +39,24 @@ const PAUSE_STEP_ATTEMPTS: u32 = 3;
 /// Sync attempts per follow, and the wait between them.
 const SYNC_ATTEMPTS: u32 = 3;
 const SYNC_RETRY: Duration = Duration::from_secs(10);
-/// How often a sync re-reads a busy bot session.
+/// How often a sync re-reads a busy bot session: first after
+/// `SETTLE_POLL`, then twice as long each time, up to `SETTLE_POLL_MAX`.
 const SETTLE_POLL: Duration = Duration::from_secs(2);
-/// The transcript rows one sync reads from the end of the bot session.
+const SETTLE_POLL_MAX: Duration = Duration::from_secs(10);
+/// The transcript rows one read takes: a sync reads the newest page, then
+/// older pages until it holds the last delivered row.
 const TAIL_ROWS: u64 = 400;
+/// The most transcript rows one sync holds while it reads back to the last
+/// delivered row; a run longer than this has its answer skipped.
 const MAX_RUN_ROWS: usize = 10_000;
 const MAX_BACKREAD_PAGES: usize = 25;
 const MAX_BACKREAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BACKREAD_WALL: Duration = Duration::from_secs(30);
 
 /// One settled run after the last delivered row: the id of its last row
-/// (the next run starts after it), the text of its last assistant row with
-/// text (empty when it has none), and the timestamp (guest clock, ms) of
+/// (the next run starts after it), the answer of its last assistant row
+/// (its text, or the failure text when that model call failed; empty when
+/// the run has no assistant row), and the timestamp (guest clock, ms) of
 /// its first row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettledAnswer {
@@ -77,8 +84,8 @@ fn row_timestamp(row: &Value) -> Option<u64> {
 
 /// The settled run after the last delivered row: one per settled run,
 /// however many owner messages the run answered. `Err` names the newest
-/// row when the last delivered row is outside the page: what
-/// came after it may or may not have been delivered, so nothing is.
+/// row when the last delivered row is not in `rows`: what came after it
+/// may or may not have been delivered, so nothing is.
 pub(crate) fn settled_answer(
     rows: &[Value],
     last_delivered: Option<&str>,
@@ -97,26 +104,24 @@ pub(crate) fn settled_answer(
     let Some(row_id) = run.iter().rev().find_map(|row| row["id"].as_str()) else {
         return Ok(None);
     };
-    let mut answer = String::new();
-    for row in run.iter().rev() {
-        let message = &row["message"];
-        if message["role"] != "assistant" {
-            continue;
+    // Like a local child's answer: a failed final call answers with its
+    // error, else the newest assistant text does (a run can end on a
+    // textless tool call such as `rlm.end_turn()`).
+    let mut assistant = run
+        .iter()
+        .rev()
+        .map(|row| &row["message"])
+        .filter(|message| message["role"] == "assistant")
+        .peekable();
+    let answer = match assistant.peek() {
+        Some(last) if last["stopReason"] == "error" => {
+            crate::types::failed_call_answer(last["errorMessage"].as_str())
         }
-        if message["stopReason"] == "error" {
-            // The final call failed: its error is the answer, never an
-            // older step's text.
-            answer = crate::types::failed_call_answer(message["errorMessage"].as_str());
-            break;
-        }
-        let text = crate::types::message_text(message);
-        if !text.trim().is_empty() {
-            answer = text;
-            break;
-        }
-        // An empty non-error final row keeps scanning: the answer is the
-        // newest assistant row that has text.
-    }
+        _ => assistant
+            .map(crate::types::message_text)
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default(),
+    };
     Ok(Some(SettledAnswer {
         row_id: row_id.to_string(),
         answer,
@@ -159,6 +164,140 @@ fn guest_turn_busy_flags(state: &Value) -> bool {
 pub(super) fn guest_pause_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state[name].as_bool().unwrap_or(false);
     guest_turn_busy_flags(state) || flag("isSessionActive") || flag("hasBackgroundKernelWork")
+}
+
+/// One slice of the bot session's transcript, `rows[start:][:limit]` over
+/// the rows a delivery reads.
+async fn transcript_rows<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    start: i64,
+    limit: u64,
+) -> Result<Vec<Value>> {
+    let page = guest
+        .command(&DaemonCommand::GetSessionMessages {
+            id: None,
+            active_session_id: session.to_string(),
+            start,
+            limit,
+            roles: ["user", "assistant", "custom"].map(str::to_string).to_vec(),
+            session_file: None,
+            rest: Map::default(),
+        })
+        .await?;
+    Ok(page["messages"].as_array().cloned().unwrap_or_default())
+}
+
+fn approx_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(text) => text.len().saturating_add(24),
+        Value::Array(items) => items
+            .iter()
+            .map(approx_value_bytes)
+            .fold(24_usize, usize::saturating_add),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(approx_value_bytes(v)))
+            .fold(24_usize, usize::saturating_add),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackreadOutcome {
+    Complete,
+    CapExceeded,
+    TimedOut,
+}
+
+async fn read_back_to<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    rows: &mut Vec<Value>,
+    last_delivered: Option<&str>,
+) -> Result<BackreadOutcome> {
+    read_back_to_bounded(
+        guest,
+        session,
+        rows,
+        last_delivered,
+        MAX_BACKREAD_BYTES,
+        MAX_BACKREAD_WALL,
+    )
+    .await
+}
+
+pub(super) async fn read_back_to_bounded<G: GuestCommands>(
+    guest: &mut G,
+    session: &str,
+    rows: &mut Vec<Value>,
+    last_delivered: Option<&str>,
+    max_bytes: usize,
+    wall_budget: Duration,
+) -> Result<BackreadOutcome> {
+    if last_delivered.is_none() {
+        return Ok(BackreadOutcome::Complete);
+    }
+    let holds_last = |rows: &[Value]| {
+        last_delivered.is_some_and(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
+    };
+    let deadline = tokio::time::Instant::now() + wall_budget;
+    let mut total_bytes: usize = rows.iter().map(approx_value_bytes).sum();
+    let mut pages = 0_usize;
+    while rows.len() < MAX_RUN_ROWS
+        && pages < MAX_BACKREAD_PAGES
+        && total_bytes < max_bytes
+        && !holds_last(rows)
+    {
+        let first = rows
+            .first()
+            .and_then(|row| row["index"].as_u64())
+            .unwrap_or(0);
+        if first == 0 {
+            break;
+        }
+        let start = first.saturating_sub(TAIL_ROWS);
+        let expected = first - start;
+        let Ok(page_res) = tokio::time::timeout_at(
+            deadline,
+            transcript_rows(guest, session, i64::try_from(start)?, expected),
+        )
+        .await
+        else {
+            return Ok(BackreadOutcome::TimedOut);
+        };
+        let mut older = page_res?;
+        if older.is_empty() {
+            break;
+        }
+        let room = MAX_RUN_ROWS.saturating_sub(rows.len());
+        let cap = usize::try_from(expected).unwrap_or(room).min(room);
+        if older.len() > cap {
+            older.drain(..older.len() - cap);
+        }
+        let older_first = older
+            .first()
+            .and_then(|row| row["index"].as_u64())
+            .unwrap_or(first);
+        if older_first >= first {
+            break;
+        }
+        let page_bytes: usize = older.iter().map(approx_value_bytes).sum();
+        if total_bytes.saturating_add(page_bytes) > max_bytes {
+            return Ok(BackreadOutcome::CapExceeded);
+        }
+        total_bytes = total_bytes.saturating_add(page_bytes);
+        older.append(rows);
+        *rows = older;
+        pages += 1;
+    }
+    if !holds_last(rows)
+        && (total_bytes >= max_bytes || pages >= MAX_BACKREAD_PAGES || rows.len() >= MAX_RUN_ROWS)
+    {
+        return Ok(BackreadOutcome::CapExceeded);
+    }
+    Ok(BackreadOutcome::Complete)
 }
 
 /// The guest session's live state over the link.
@@ -269,201 +408,83 @@ enum Delivery {
     OutboxLine(u64, u64),
 }
 
-fn approx_value_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) => 8,
-        Value::Number(_) => 16,
-        Value::String(text) => text.len(),
-        Value::Array(items) => items.iter().map(approx_value_bytes).sum(),
-        Value::Object(map) => map
-            .iter()
-            .map(|(key, val)| key.len().saturating_add(approx_value_bytes(val)))
-            .sum(),
-    }
-}
-
-async fn transcript_rows<G: GuestCommands>(
-    guest: &mut G,
-    session: &str,
-    start: i64,
-    limit: u64,
-) -> Result<Vec<Value>> {
-    let mut page = guest
-        .command(&DaemonCommand::GetSessionMessages {
-            id: None,
-            active_session_id: session.to_string(),
-            start,
-            limit,
-            roles: ["user", "assistant", "custom"].map(str::to_string).to_vec(),
-            session_file: None,
-            rest: Map::default(),
-        })
-        .await?;
-    Ok(page
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .map(std::mem::take)
-        .unwrap_or_default())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BackreadOutcome {
-    Complete,
-    CapExceeded,
-    TimedOut,
-}
-
-async fn read_back_to<G: GuestCommands>(
-    guest: &mut G,
-    session: &str,
-    rows: &mut Vec<Value>,
-    last_delivered: Option<&str>,
-) -> Result<BackreadOutcome> {
-    read_back_to_bounded(
-        guest,
-        session,
-        rows,
-        last_delivered,
-        MAX_BACKREAD_BYTES,
-        MAX_BACKREAD_WALL,
-    )
-    .await
-}
-
-pub(super) async fn read_back_to_bounded<G: GuestCommands>(
-    guest: &mut G,
-    session: &str,
-    rows: &mut Vec<Value>,
-    last_delivered: Option<&str>,
-    max_bytes: usize,
-    wall_budget: Duration,
-) -> Result<BackreadOutcome> {
-    if last_delivered.is_none() {
-        return Ok(BackreadOutcome::Complete);
-    }
-    let holds_last = |rows: &[Value]| {
-        last_delivered.is_some_and(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
-    };
-    let deadline = tokio::time::Instant::now() + wall_budget;
-    let mut total_bytes: usize = rows.iter().map(approx_value_bytes).sum();
-    let mut pages = 0_usize;
-    while rows.len() < MAX_RUN_ROWS
-        && pages < MAX_BACKREAD_PAGES
-        && total_bytes < max_bytes
-        && !holds_last(rows)
-    {
-        let first = rows
-            .first()
-            .and_then(|row| row["index"].as_u64())
-            .unwrap_or(0);
-        if first == 0 {
-            break;
-        }
-        let start = first.saturating_sub(TAIL_ROWS);
-        let expected = first - start;
-        let Ok(page_res) = tokio::time::timeout_at(
-            deadline,
-            transcript_rows(guest, session, i64::try_from(start)?, expected),
-        )
-        .await
-        else {
-            return Ok(BackreadOutcome::TimedOut);
-        };
-        let mut older = page_res?;
-        if older.is_empty() {
-            break;
-        }
-        let room = MAX_RUN_ROWS.saturating_sub(rows.len());
-        let cap = usize::try_from(expected).unwrap_or(room).min(room);
-        if older.len() > cap {
-            older.drain(..older.len() - cap);
-        }
-        let older_first = older
-            .first()
-            .and_then(|row| row["index"].as_u64())
-            .unwrap_or(first);
-        if older_first >= first {
-            break;
-        }
-        let page_bytes: usize = older.iter().map(approx_value_bytes).sum();
-        if total_bytes.saturating_add(page_bytes) > max_bytes {
-            return Ok(BackreadOutcome::CapExceeded);
-        }
-        total_bytes = total_bytes.saturating_add(page_bytes);
-        older.append(rows);
-        *rows = older;
-        pages += 1;
-    }
-    if !holds_last(rows) && total_bytes >= max_bytes {
-        return Ok(BackreadOutcome::CapExceeded);
-    }
-    Ok(BackreadOutcome::Complete)
-}
-
 /// The most outbox pages one sync reads.
 pub(crate) const MAX_OUTBOX_PAGES: usize = 4;
 /// The most outbox bytes one sync delivers; the rest arrives on the next
 /// sync, resumed from the ledger's last delivered line.
 pub(crate) const MAX_OUTBOX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Wait until the guest session's turn work settles (background work
-/// never delays delivery), then deliver the settled run's answer and each
-/// new outbox line once: `sending` (fsynced), deliver, then `sent`. A run in which the bot messaged its owner has those messages as
-/// its answer; its own final answer is not delivered. Write times of
-/// delivered lines stay in the ledger, so a run that settles after its
-/// message was delivered is still attributed. A delivery that fails is
-/// `uncertain`; neither it nor one a crash interrupted is retried. A run
-/// with no answer text delivers what `no_answer` gives, read once the run
-/// settled (the error of an expired owner login). Returns the number of
-/// settled runs with an answer (0 or 1) and whether outbox lines remain
-/// past the read caps, so the caller syncs again before pausing.
-pub(crate) async fn sync_deliveries<G, P, PF, T, D, F>(
-    guest: &mut G,
-    ledger: &BotLedger,
-    session: &str,
-    no_answer: impl FnOnce() -> Option<String> + Send,
-    mut prepare: P,
-    mut deliver: D,
-) -> Result<(usize, bool)>
+/// The owner end of one sync. The owner session is resolved (woken when
+/// passivated) before each delivery's mark moves: a lookup that fails
+/// leaves that mark where it was, so the next sync delivers, and a long
+/// run's later message never reaches a worker passivated meanwhile.
+struct OwnerRoute<O, D> {
+    resolve: O,
+    deliver: D,
+}
+
+impl<O, OF, D, F, T> OwnerRoute<O, D>
 where
-    G: GuestCommands,
-    P: FnMut() -> PF + Send,
-    PF: std::future::Future<Output = Result<T>> + Send,
-    T: Send,
-    D: FnMut(&T, String) -> F + Send,
+    O: FnMut() -> OF + Send,
+    OF: std::future::Future<Output = Result<T>> + Send,
+    D: FnMut(T, String) -> F + Send,
     F: std::future::Future<Output = Result<()>> + Send,
+    T: Clone + Send,
 {
-    let marks = ledger.delivery_marks()?;
-    let mut outbox_times = marks.outbox_times;
-    let last_turn = marks.delivered_turn.map(|mark| mark.key);
-    let last_seq = marks.remote_parent.map_or(0, |mark| mark.key);
-    // Follow the bot session until it settles, like a local child's watcher.
-    // A page read while a new run started is read again once that run
-    // settles, so a mid-run step is never taken for an answer.
-    let mut rows = loop {
-        if guest_turn_busy(guest, session).await? {
-            tokio::time::sleep(SETTLE_POLL).await;
-            continue;
+    /// Deliver `parts` under `delivery`'s mark: `sending` (fsynced), the
+    /// parts, then `sent`. A part that fails leaves the delivery
+    /// `uncertain`: no part is resent. `None` records a run that already
+    /// answered through its outbox.
+    async fn send(
+        &mut self,
+        ledger: &BotLedger,
+        delivery: &Delivery,
+        parts: Option<Vec<String>>,
+    ) -> Result<()> {
+        let mark = |state| match delivery {
+            Delivery::Turn(turn_id) => ledger.mark_turn(turn_id, state),
+            Delivery::OutboxLine(seq, _) => ledger.mark_remote_parent(*seq, state),
+        };
+        let Some(parts) = parts else {
+            return mark(DeliveryState::Replied);
+        };
+        let target = (self.resolve)().await?;
+        match delivery {
+            Delivery::OutboxLine(seq, at_ms) => ledger.begin_remote_parent(*seq, *at_ms)?,
+            Delivery::Turn(_) => mark(DeliveryState::Sending)?,
         }
-        let rows = transcript_rows(guest, session, -i64::try_from(TAIL_ROWS)?, TAIL_ROWS).await?;
-        if !guest_turn_busy(guest, session).await? {
-            break rows;
+        let mut outcome = Ok(());
+        for part in parts {
+            outcome = (self.deliver)(target.clone(), part).await;
+            if outcome.is_err() {
+                break;
+            }
         }
-    };
-    let backread = read_back_to(guest, session, &mut rows, last_turn.as_deref()).await?;
-    // The guest answers one page of outbox lines per read, so a backlog
-    // never outgrows one link frame. One sync reads at most
-    // [`MAX_OUTBOX_PAGES`] pages and [`MAX_OUTBOX_BYTES`] bytes, and
-    // stops at a line that does not move past the last one: a guest that
-    // answers old lines again cannot loop the owner's daemon or grow its
-    // memory. A line past the byte cap never stalls the cursor: taken
-    // alone when nothing else was, it is the page's own bound. The
-    // ledger resumes from the last delivered line, and the returned
-    // backlog flag says the caps stopped mid-history, so the follower
-    // runs another bounded sync before any pause instead of leaving the
-    // rest for an unrelated wake.
+        mark(if outcome.is_ok() {
+            DeliveryState::Sent
+        } else {
+            DeliveryState::Uncertain
+        })?;
+        outcome
+    }
+}
+
+/// The guest outbox lines after `after_seq`, and whether lines remain past
+/// the read caps. The guest answers one page of lines per read, so a
+/// backlog never outgrows one link frame. One read takes at most
+/// [`MAX_OUTBOX_PAGES`] pages and [`MAX_OUTBOX_BYTES`] bytes, and stops at
+/// a line that does not move past the last one: a guest that answers old
+/// lines again cannot loop the owner's daemon or grow its memory. A line
+/// past the byte cap never stalls the cursor: taken alone when nothing
+/// else was, it is the page's own bound. The ledger resumes from the last
+/// delivered line, and the backlog flag says the caps stopped
+/// mid-history, so the follower runs another bounded sync before any
+/// pause instead of leaving the rest for an unrelated wake.
+async fn read_outbox<G: GuestCommands>(
+    guest: &mut G,
+    mut after_seq: u64,
+) -> Result<(Vec<RemoteParentEntry>, bool)> {
     let mut messages: Vec<RemoteParentEntry> = Vec::new();
-    let mut after_seq = last_seq;
     let mut bytes = 0_usize;
     let mut backlog = false;
     for page_index in 0..MAX_OUTBOX_PAGES {
@@ -508,30 +529,88 @@ where
             backlog = true;
         }
     }
+    Ok((messages, backlog))
+}
+
+/// Wait until the guest session's turn work settles (background work
+/// never delays delivery), then deliver the settled run's
+/// answer once: `sending` (fsynced), deliver, then `sent`. Each new outbox
+/// line is delivered the same way, while the run is still busy too, so a
+/// mid-run message arrives like a local child's. A run in which the bot
+/// messaged its owner has those messages as its answer; its own final
+/// answer is not delivered. Write times of delivered lines stay in the
+/// ledger, so a run that settles after its message was delivered is still
+/// attributed. A delivery that fails is `uncertain`; neither it nor one a
+/// crash interrupted is retried. A run with no answer text delivers
+/// what `no_answer` gives, read once the run settled (the error of an
+/// expired owner login). `resolve_owner` finds the owner session before
+/// each delivery's mark moves, and `deliver` routes one part to it. Returns the
+/// number of settled runs with an answer (0 or 1) and whether outbox lines
+/// remain past the read caps, so the caller syncs again before pausing.
+pub(crate) async fn sync_deliveries<G, O, OF, D, F, T>(
+    guest: &mut G,
+    ledger: &BotLedger,
+    session: &str,
+    no_answer: impl FnOnce() -> Option<String> + Send,
+    resolve_owner: O,
+    deliver: D,
+) -> Result<(usize, bool)>
+where
+    G: GuestCommands,
+    O: FnMut() -> OF + Send,
+    OF: std::future::Future<Output = Result<T>> + Send,
+    D: FnMut(T, String) -> F + Send,
+    F: std::future::Future<Output = Result<()>> + Send,
+    T: Clone + Send,
+{
+    let marks = ledger.delivery_marks()?;
+    let mut outbox_times = marks.outbox_times;
+    let last_turn = marks.delivered_turn.map(|mark| mark.key);
+    let mut last_seq = marks.remote_parent.map_or(0, |mark| mark.key);
+    let mut owner = OwnerRoute {
+        resolve: resolve_owner,
+        deliver,
+    };
+    let mut poll = SETTLE_POLL;
+    // Follow the bot session until it settles, like a local child's watcher.
+    // A page read while a new run started is read again once that run
+    // settles, so a mid-run step is never taken for an answer.
+    let mut rows = loop {
+        if guest_turn_busy(guest, session).await? {
+            // A message the bot sends its owner mid-run is delivered now,
+            // not when the run settles.
+            let (lines, _) = read_outbox(guest, last_seq).await?;
+            for line in lines {
+                last_seq = line.seq;
+                outbox_times.push(line.at_ms);
+                let delivery = Delivery::OutboxLine(line.seq, line.at_ms);
+                let parts = Some(vec![line.message]);
+                owner.send(ledger, &delivery, parts).await?;
+            }
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(SETTLE_POLL_MAX);
+            continue;
+        }
+        let rows = transcript_rows(guest, session, -i64::try_from(TAIL_ROWS)?, TAIL_ROWS).await?;
+        if !guest_turn_busy(guest, session).await? {
+            break rows;
+        }
+    };
+    let backread = read_back_to(guest, session, &mut rows, last_turn.as_deref()).await?;
+    let (messages, backlog) = read_outbox(guest, last_seq).await?;
     outbox_times.extend(messages.iter().map(|message| message.at_ms));
-    let mut deliveries = Vec::new();
     let mut settled = 0;
-    // A capped outbox read cannot attribute a turn that answered through
-    // it: the reply's write time sits past the cap, out of
-    // `outbox_times`, so the turn reads as unanswered and its final
-    // text delivers beside the owner message the next sync covers.
-    // Both are the bot's own words — at most once each — and deferring
-    // the turn instead would swallow a later turn's answer when one
-    // settles before the backlog drains, so the answer delivers now.
     match backread {
         BackreadOutcome::TimedOut => {}
         BackreadOutcome::CapExceeded => {
             if let Some(newest) = rows.iter().rev().find_map(|row| row["id"].as_str()) {
                 eprintln!(
-                    "pa-daemon: bots: the transcript back-read passed its {MAX_BACKREAD_BYTES}-byte cap before the last delivered row; skipping this run's answer"
+                    "pa-daemon: bots: the transcript back-read passed its {MAX_BACKREAD_BYTES}-byte                      cap before the last delivered row; skipping this run's answer"
                 );
                 ledger.mark_turn(newest, DeliveryState::Uncertain)?;
             }
         }
         BackreadOutcome::Complete => match settled_answer(&rows, last_turn.as_deref()) {
-            // A run in which the bot messaged its owner already answered, like
-            // a local child that replied: its answer is recorded, not delivered.
-            // A run without answer text still moves the cursor to its last row.
             Ok(Some(run)) => {
                 settled = 1;
                 let answer = if run.replied(&outbox_times) {
@@ -541,53 +620,24 @@ where
                 } else {
                     Some(answer_parts(&run.answer))
                 };
-                deliveries.push((Delivery::Turn(run.row_id), answer));
+                owner
+                    .send(ledger, &Delivery::Turn(run.row_id), answer)
+                    .await?;
             }
             Ok(None) => {}
             Err(newest) => {
                 eprintln!(
-                    "pa-daemon: bots: the last delivered answer is not in the last {MAX_RUN_ROWS}                  transcript rows; skipping this run's answer"
+                    "pa-daemon: bots: the last delivered answer is not in the last {MAX_RUN_ROWS} \
+                     transcript rows; skipping this run's answer"
                 );
                 ledger.mark_turn(&newest, DeliveryState::Uncertain)?;
             }
         },
     }
-    deliveries.extend(messages.into_iter().map(|entry| {
-        (
-            Delivery::OutboxLine(entry.seq, entry.at_ms),
-            Some(vec![entry.message]),
-        )
-    }));
-    for (delivery, parts) in deliveries {
-        let mark = |state| match &delivery {
-            Delivery::Turn(turn_id) => ledger.mark_turn(turn_id, state),
-            Delivery::OutboxLine(seq, _) => ledger.mark_remote_parent(*seq, state),
-        };
-        let Some(parts) = parts else {
-            mark(DeliveryState::Replied)?;
-            continue;
-        };
-        // Resolve the owner target before moving any delivery mark: a failed
-        // owner wake sends nothing, so the answer stays ready for the next sync.
-        let target = prepare().await?;
-        match &delivery {
-            Delivery::OutboxLine(seq, at_ms) => ledger.begin_remote_parent(*seq, *at_ms)?,
-            Delivery::Turn(_) => mark(DeliveryState::Sending)?,
-        }
-        // A part that fails leaves the turn `uncertain`: no part is resent.
-        let mut outcome = Ok(());
-        for part in parts {
-            outcome = deliver(&target, part).await;
-            if outcome.is_err() {
-                break;
-            }
-        }
-        mark(if outcome.is_ok() {
-            DeliveryState::Sent
-        } else {
-            DeliveryState::Uncertain
-        })?;
-        outcome?;
+    for line in messages {
+        let delivery = Delivery::OutboxLine(line.seq, line.at_ms);
+        let parts = Some(vec![line.message]);
+        owner.send(ledger, &delivery, parts).await?;
     }
     if backread == BackreadOutcome::TimedOut {
         bail!("the transcript back-read timed out before finding the last delivered row");
@@ -679,13 +729,6 @@ async fn wait_grace(bot_id: &str, grace: Duration) -> bool {
 /// parent still runs and prune the checkpoint its parent still points at.
 fn boot_follows(manager: &BotManager, record: &BotRecord) -> bool {
     record.status == BotStatus::Running && manager.manages(record)
-}
-
-pub(super) fn has_active_child(manager: &super::manager::BotManager, bot_id: &str) -> bool {
-    manager.list().iter().any(|child| {
-        child.parent_bot_id.as_deref() == Some(bot_id)
-            && matches!(child.status, BotStatus::Running | BotStatus::Creating)
-    })
 }
 
 impl Supervisor {
@@ -809,7 +852,7 @@ impl Supervisor {
                         "pa-daemon: bots: {bot_id}: pause after settle failed; pausing anyway: {error:#}"
                     );
                     // An attached TUI or a failed pause keeps watching.
-                    match this.pause_unwatched(&bot_id).await {
+                    match this.pause_now(&bot_id).await {
                         Ok(again) => break again,
                         Err(error) => {
                             if this.storage_full(&bot_id, &error).await {
@@ -856,7 +899,11 @@ impl Supervisor {
         );
         if let Some(record) = &record {
             let note = "This bot cannot pause and keeps running: the team's checkpoint storage is full. Delete old checkpoints or delete the bot.";
-            if let Err(error) = self.deliver_to_owner(record, note).await {
+            let delivered = async {
+                let target = self.owner_target(record).await?;
+                self.route_to_owner(&target, record, note).await
+            };
+            if let Err(error) = delivered.await {
                 eprintln!("pa-daemon: bots: bot {name}: the storage note did not reach the owner: {error:#}");
             }
         }
@@ -900,11 +947,8 @@ impl Supervisor {
             &ledger,
             &record.guest_session_id,
             || manager.login_expired(record),
-            || async move { self.resolve_owner(record).await },
-            |target, text| {
-                let target = target.clone();
-                async move { self.deliver_to_resolved(record, &target, &text).await }
-            },
+            || self.owner_target(record),
+            |target, text| async move { self.route_to_owner(&target, record, &text).await },
         )
         .await?;
         if settled > 0 {
@@ -979,32 +1023,25 @@ impl Supervisor {
         manager.merge_children(&record.bot_id, &rows).await
     }
 
-    async fn resolve_owner(
-        self: &Arc<Self>,
-        record: &BotRecord,
-    ) -> Result<Arc<crate::registry::ResidentWorker>> {
+    /// The worker that holds the bot's owner session, waking the session by
+    /// its durable id when no worker holds it.
+    async fn owner_target(self: &Arc<Self>, record: &BotRecord) -> Result<Arc<ResidentWorker>> {
         let owner = record.owner_session_id.as_str();
-        match self.registry.resolve(owner).await {
-            Ok(resident) => Ok(resident),
+        Ok(match self.registry.resolve(owner).await {
+            Ok(resident) => resident,
             Err(error) => match self.wake_saved_target(&error, owner, None, None).await {
-                WakeOutcome::Woken(resident) => Ok(resident),
+                WakeOutcome::Woken(resident) => resident,
                 WakeOutcome::Unknown => bail!("the owner session {owner} no longer exists"),
                 WakeOutcome::Failed(error) => bail!(error),
             },
-        }
+        })
     }
 
-    /// Route one bot message into the owner session, waking it by its
-    /// durable id when no worker holds it.
-    async fn deliver_to_owner(self: &Arc<Self>, record: &BotRecord, text: &str) -> Result<()> {
-        let target = self.resolve_owner(record).await?;
-        self.deliver_to_resolved(record, &target, text).await
-    }
-
-    async fn deliver_to_resolved(
+    /// Route one bot message into the owner session's worker `target`.
+    async fn route_to_owner(
         self: &Arc<Self>,
+        target: &Arc<ResidentWorker>,
         record: &BotRecord,
-        target: &Arc<crate::registry::ResidentWorker>,
         text: &str,
     ) -> Result<()> {
         let owner = record.owner_session_id.as_str();
@@ -1040,10 +1077,11 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Pause a running bot whose guest did not answer. Returns whether the
-    /// follower must keep watching: a TUI is attached, or a send arrived
-    /// during the pause (the bot is then resumed).
-    async fn pause_unwatched(self: &Arc<Self>, bot_id: &str) -> Result<bool> {
+    /// Pause a running bot: after an idle verdict, or when its guest did
+    /// not answer. Returns whether the follower must keep watching: a TUI
+    /// is attached, a child bot runs, or a send arrived during the pause
+    /// (the bot is then resumed).
+    async fn pause_now(self: &Arc<Self>, bot_id: &str) -> Result<bool> {
         let manager = manager_for(&self.options.agent_dir)?;
         let running = manager
             .get(bot_id)
@@ -1056,7 +1094,9 @@ impl Supervisor {
         if !running || sent {
             return Ok(false);
         }
-        if manager.attached(bot_id) || has_active_child(&manager, bot_id) {
+        // A bot whose child bot still runs is held here too, also when its
+        // guest did not answer: its daemon follows and pauses that child.
+        if manager.attached(bot_id) || manager.runs_child(bot_id) {
             return Ok(true);
         }
         manager.pause(bot_id).await?;
@@ -1081,10 +1121,7 @@ impl Supervisor {
         if record.status != BotStatus::Running {
             return Ok(false);
         }
-        if manager.attached(bot_id) || has_active_child(&manager, bot_id) {
-            if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
-                follow.held = true;
-            }
+        if manager.attached(bot_id) {
             return Ok(true);
         }
         // A failed catch-up does not keep an idle bot running: what it did
@@ -1101,12 +1138,6 @@ impl Supervisor {
                 eprintln!("pa-daemon: bots: {bot_id}: catch-up before the pause failed: {error:#}");
             }
         }
-        if has_active_child(&manager, bot_id) {
-            if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
-                follow.held = true;
-            }
-            return Ok(true);
-        }
         let mut client = GuestClient::connect(&manager, &record).await?;
         let quiet = || {
             !follows()
@@ -1115,22 +1146,22 @@ impl Supervisor {
                 .get(bot_id)
                 .is_some_and(|follow| follow.again)
                 && !manager.attached(bot_id)
-                && !has_active_child(&manager, bot_id)
         };
-        let verdict = pause_verdict(&mut client, &record.guest_session_id, quiet).await?;
+        // A bot whose child bot still runs is held: its own daemon follows
+        // that child, delivers its answer and pauses it, and a paused
+        // parent does neither while the child keeps billing.
+        let verdict = if manager.runs_child(bot_id) {
+            PauseVerdict::Held
+        } else {
+            pause_verdict(&mut client, &record.guest_session_id, quiet).await?
+        };
         if let Some(follow) = follows().lock().unwrap().get_mut(bot_id) {
             follow.held = verdict == PauseVerdict::Held;
         }
         match verdict {
             PauseVerdict::Pause => {
                 drop(client);
-                manager.pause(bot_id).await?;
-                // A send that started during the pause finds the bot paused.
-                if take_again(bot_id) {
-                    manager.ensure_running(bot_id).await?;
-                    return Ok(true);
-                }
-                Ok(false)
+                self.pause_now(bot_id).await
             }
             PauseVerdict::FollowAgain | PauseVerdict::Keep | PauseVerdict::Held => Ok(true),
         }

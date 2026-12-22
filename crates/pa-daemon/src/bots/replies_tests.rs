@@ -11,7 +11,7 @@ use super::{
     boot_follows, follows, pause_verdict, sync_deliveries, GuestCommands, PauseVerdict,
     MAX_ANSWER_PARTS, MAX_OUTBOX_BYTES, MAX_OUTBOX_PAGES, PAUSE_GRACE,
 };
-use crate::bots::ledger::{BotLedger, DeliveryState};
+use crate::bots::ledger::{BotLedger, DeliveryMarks, DeliveryState};
 use crate::bots::remote_parent::READ_PAGE_LINES;
 use crate::bots::BotStatus;
 use crate::supervisor::{Supervisor, SupervisorOptions};
@@ -29,6 +29,8 @@ struct FakeGuest {
     /// `after_seq`: a guest that repeats its page.
     replay_outbox: bool,
     outbox_reads: usize,
+    /// State reads that answer a running turn before `state` answers.
+    busy_reads: usize,
 }
 
 impl FakeGuest {
@@ -101,6 +103,10 @@ impl GuestCommands for FakeGuest {
                     .map(|(seq, (message, at_ms))| json!({ "seq": seq, "id": format!("m{seq}"), "message": message, "atMs": at_ms }))
                     .collect();
                 json!({ "entries": entries })
+            }
+            DaemonCommand::GetState { .. } if self.busy_reads > 0 => {
+                self.busy_reads -= 1;
+                json!({ "isStreaming": true })
             }
             DaemonCommand::GetState { .. } => self.state.clone(),
             _ => json!({}),
@@ -214,6 +220,160 @@ async fn a_restart_never_delivers_a_reply_twice() {
     assert!(sync(dir.path(), &mut guest).await.is_empty());
     guest.turn("a6", "sixth answer");
     assert_eq!(sync(dir.path(), &mut guest).await, ["sixth answer"]);
+}
+
+#[tokio::test]
+async fn a_run_longer_than_one_page_delivers_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "first answer");
+    assert_eq!(sync(dir.path(), &mut guest).await, ["first answer"]);
+    for step in 0..600 {
+        guest.turn(&format!("s{step}"), "a step");
+    }
+    guest.turn("a2", "long run answer");
+    assert_eq!(sync(dir.path(), &mut guest).await, ["long run answer"]);
+}
+
+/// A run whose final model call failed answers with that error, never
+/// with an older mid-run step.
+#[tokio::test]
+async fn a_failed_final_call_answers_with_its_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "Now I'll run the tests.");
+    guest.rows.push(json!({ "id": "a1-failed", "message": {
+        "role": "assistant",
+        "content": [],
+        "stopReason": "error",
+        "errorMessage": "429 rate limited",
+        "timestamp": guest.clock + 5,
+    } }));
+    assert_eq!(
+        sync(dir.path(), &mut guest).await,
+        ["Error: 429 rate limited"]
+    );
+}
+
+/// A run that ends on a textless tool call (`rlm.end_turn()`) answers
+/// with its newest assistant text.
+#[tokio::test]
+async fn a_textless_final_call_answers_with_the_last_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "the answer");
+    guest.rows.push(json!({ "id": "a1-end", "message": {
+        "role": "assistant",
+        "content": [{ "type": "toolCall", "id": "call-1", "name": "python_repl" }],
+        "stopReason": "toolUse",
+        "timestamp": guest.clock + 5,
+    } }));
+    assert_eq!(sync(dir.path(), &mut guest).await, ["the answer"]);
+}
+
+/// An owner session that cannot be reached moves no delivery mark: the
+/// next sync delivers the answer and the outbox line.
+#[tokio::test]
+async fn an_unreachable_owner_keeps_the_answer_for_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "first answer");
+    guest.outbox.push(("a late note".to_string(), 1));
+    let ledger = BotLedger::new(dir.path(), "bot-1");
+    let failed = sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || async { anyhow::Result::<()>::Err(anyhow::anyhow!("the owner did not wake")) },
+        |(), _text| async { Ok(()) },
+    )
+    .await;
+    assert!(failed.is_err());
+    assert_eq!(ledger.delivery_marks().unwrap(), DeliveryMarks::default());
+    assert_eq!(
+        sync(dir.path(), &mut guest).await,
+        ["first answer", "a late note"]
+    );
+}
+
+/// Each delivery resolves the owner afresh: a long run's later message
+/// reaches the owner's current worker, never one passivated meanwhile.
+#[tokio::test]
+async fn each_delivery_resolves_the_owner_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest::default();
+    guest.turn("a1", "first answer");
+    guest.outbox.push(("a late note".to_string(), 1));
+    let ledger = BotLedger::new(dir.path(), "bot-1");
+    let resolves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || {
+            let resolves = Arc::clone(&resolves);
+            async move { Ok(resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) }
+        },
+        |worker, text| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                delivered.lock().unwrap().push((worker, text));
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        [
+            (0, "first answer".to_string()),
+            (1, "a late note".to_string())
+        ]
+    );
+}
+
+/// A message the bot sends its owner mid-run is delivered while the run
+/// is still busy, and the busy polls back off.
+#[tokio::test(start_paused = true)]
+async fn a_mid_run_message_arrives_before_the_run_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = FakeGuest {
+        busy_reads: 3,
+        ..FakeGuest::default()
+    };
+    guest.turn_with("a1", "final answer", Some("a progress note"));
+    let ledger = BotLedger::new(dir.path(), "bot-1");
+    let start = tokio::time::Instant::now();
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    sync_deliveries(
+        &mut guest,
+        &ledger,
+        "guest-session",
+        || None,
+        || async { Ok(()) },
+        |(), text| {
+            let delivered = Arc::clone(&delivered);
+            async move {
+                delivered.lock().unwrap().push((text, start.elapsed()));
+                Ok(())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let delivered = delivered.lock().unwrap().clone();
+    // The run replied through its note, so its final answer is recorded,
+    // not delivered.
+    assert_eq!(
+        delivered,
+        [("a progress note".to_string(), std::time::Duration::ZERO)]
+    );
+    // Three busy polls: 2 s, 4 s, 8 s.
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(14));
 }
 
 #[tokio::test]
@@ -512,83 +672,6 @@ async fn the_boot_follower_waits_the_full_pause_grace() {
 }
 
 #[tokio::test]
-async fn a_run_longer_than_one_page_delivers_its_answer() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut guest = FakeGuest::default();
-    guest.turn("a1", "first answer");
-    assert_eq!(sync(dir.path(), &mut guest).await, ["first answer"]);
-    for step in 0..600 {
-        guest.turn(&format!("s{step}"), "a step");
-    }
-    guest.turn("a2", "long run answer");
-    assert_eq!(sync(dir.path(), &mut guest).await, ["long run answer"]);
-}
-
-#[tokio::test]
-async fn a_failed_owner_resolve_keeps_the_answer_for_the_next_sync() {
-    let dir = tempfile::tempdir().unwrap();
-    let ledger = BotLedger::new(dir.path(), "bot-resolve");
-    let mut guest = FakeGuest::default();
-    guest.turn("a1", "must survive failed wake");
-
-    let err = sync_deliveries(
-        &mut guest,
-        &ledger,
-        "guest-session",
-        || None,
-        || async { Err::<(), _>(anyhow::anyhow!("owner wake failed")) },
-        |(), _text| async { Ok(()) },
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("owner wake failed"));
-
-    let delivered = Arc::new(Mutex::new(Vec::new()));
-    sync_deliveries(
-        &mut guest,
-        &ledger,
-        "guest-session",
-        || None,
-        || async { Ok(()) },
-        |(), text| {
-            let delivered = Arc::clone(&delivered);
-            async move {
-                delivered.lock().unwrap().push(text);
-                Ok(())
-            }
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        *delivered.lock().unwrap(),
-        vec!["must survive failed wake".to_string()]
-    );
-}
-
-#[test]
-fn settled_answer_reports_a_failed_final_call_instead_of_an_older_step() {
-    let rows = vec![
-        json!({
-            "id": "r1",
-            "message": { "role": "assistant", "content": [{ "type": "text", "text": "older step" }] }
-        }),
-        json!({
-            "id": "r2",
-            "message": {
-                "role": "assistant",
-                "stopReason": "error",
-                "errorMessage": "rate limit exceeded",
-                "content": []
-            }
-        }),
-    ];
-    let answer = super::settled_answer(&rows, None).unwrap().unwrap();
-    assert_eq!(answer.row_id, "r2");
-    assert_eq!(answer.answer, "Error: rate limit exceeded");
-}
-
-#[tokio::test]
 async fn read_back_to_stops_at_the_aggregate_byte_cap() {
     let mut guest = FakeGuest::default();
     let big = "x".repeat(4_096);
@@ -675,7 +758,7 @@ async fn read_back_to_skips_older_pages_without_a_last_delivered_anchor() {
         "index": 19,
         "message": { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }
     })];
-    super::read_back_to_bounded(
+    let outcome = super::read_back_to_bounded(
         &mut guest,
         "guest-session",
         &mut rows,
@@ -685,47 +768,12 @@ async fn read_back_to_skips_older_pages_without_a_last_delivered_anchor() {
     )
     .await
     .unwrap();
+    assert_eq!(outcome, super::BackreadOutcome::Complete);
     assert_eq!(
         rows.len(),
         1,
         "no anchor means no older page is read: the tail page is the window"
     );
-}
-
-#[test]
-fn settled_answer_falls_back_past_an_empty_non_error_final_assistant_row() {
-    let rows = vec![
-        json!({
-            "id": "r1",
-            "message": { "role": "assistant", "content": [{ "type": "text", "text": "earlier answer" }] }
-        }),
-        json!({
-            "id": "r2",
-            "message": { "role": "assistant", "content": [] }
-        }),
-    ];
-    let answer = super::settled_answer(&rows, None).unwrap().unwrap();
-    assert_eq!(answer.row_id, "r2");
-    assert_eq!(answer.answer, "earlier answer");
-
-    let rows = vec![
-        json!({
-            "id": "r1",
-            "message": { "role": "assistant", "content": [{ "type": "text", "text": "earlier answer" }] }
-        }),
-        json!({
-            "id": "r2",
-            "message": {
-                "role": "assistant",
-                "stopReason": "error",
-                "errorMessage": "overloaded",
-                "content": []
-            }
-        }),
-    ];
-    let answer = super::settled_answer(&rows, None).unwrap().unwrap();
-    assert_eq!(answer.row_id, "r2");
-    assert_eq!(answer.answer, "Error: overloaded");
 }
 
 #[tokio::test(start_paused = true)]

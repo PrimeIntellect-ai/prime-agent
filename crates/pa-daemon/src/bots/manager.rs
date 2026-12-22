@@ -12,15 +12,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::stream::{self, StreamExt};
-use pa_core::auth::PRIME_INFERENCE_PROVIDER_ID;
+use pa_core::auth::{AuthCredential, AuthStorage, PRIME_INFERENCE_PROVIDER_ID};
 use pa_core::cron::parse_iso_millis;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::logins::{Logins, REFRESH_TICK};
 use super::platform::{
-    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, GuestCredentials, PlatformError,
-    PlatformResult,
+    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, ExecRun, GuestCredentials,
+    PlatformError, PlatformResult,
 };
 use super::registry::{BotRecord, BotRegistry, BotStatus};
 use super::version::{self, Install, ReleaseSource};
@@ -29,12 +29,15 @@ use super::{
     BOT_LABEL, GITHUB_LABEL, LOGIN_LABEL_PREFIX,
 };
 
+/// Minutes between automatic filesystem checkpoints while a bot sandbox runs.
+pub const BOT_CHECKPOINT_INTERVAL_MINUTES: u32 = 30;
+
+/// Automatic filesystem checkpoints retained by the platform per running bot.
+pub const BOT_CHECKPOINT_RETENTION: u32 = 2;
+
 /// The budget for one wake, create, pause, or in-place refresh. The
 /// CLI's whole-pass timeout is sized from it.
 pub const OPERATION_BUDGET: Duration = Duration::from_mins(15);
-/// Delete-cascade sweeps: a child the guest creates mid-delete is caught
-/// by the next listing; the delete ends once a sweep finds nothing left.
-const DESCENDANT_SWEEPS: usize = 3;
 /// The relay registration call's deadline.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Attempts for one platform call that answers 409, 429, 5xx, or a network
@@ -550,6 +553,16 @@ impl BotManager {
                 == super::nested::NestedContext::read(&self.agent_dir).map(|context| context.bot_id)
     }
 
+    /// Whether a bot `bot_id` spawned runs: a merged child row or a child
+    /// this daemon spawned for it.
+    #[must_use]
+    pub fn runs_child(&self, bot_id: &str) -> bool {
+        lock(&self.registry).all().iter().any(|child| {
+            child.parent_bot_id.as_deref() == Some(bot_id)
+                && matches!(child.status, BotStatus::Creating | BotStatus::Running)
+        })
+    }
+
     /// Whether this daemon may rewrite the record's credentials and
     /// network rules: a record it manages, plus the host-brokered
     /// children whose rules it planned and only it can rewrite. A guest
@@ -1008,6 +1021,7 @@ impl BotManager {
             status: BotStatus::Creating,
             checkpoint_id: None,
             older_checkpoint_ids: Vec::new(),
+            // Set once a sandbox's install or version probe completes.
             version: String::new(),
             model: spec.model.clone(),
             thinking: spec.thinking.clone(),
@@ -1130,7 +1144,10 @@ impl BotManager {
         // Refresh expiring/expired owner logins (including MCP OAuth access
         // tokens) and ensure the periodic refresher runs before bootstrapping.
         self.refresh_logins(&record).await;
-        if let Err(error) = self.install_and_bootstrap(&mut record, deadline).await {
+        if let Err(error) = self
+            .install_and_bootstrap(&mut record, false, deadline)
+            .await
+        {
             // The install's busy refusal leaves the guest running: the
             // pass reports it skipped, not failed.
             if error.downcast_ref::<InstallBusy>().is_some() {
@@ -1250,12 +1267,30 @@ impl BotManager {
     /// # Errors
     /// Returns an error for an unknown bot or a failed pause.
     pub async fn pause(&self, bot_id: &str) -> Result<BotRecord> {
-        let bot_lock = self.lock_for(bot_id);
-        let _held = bot_lock.lock().await;
-        self.pause_locked(bot_id).await
+        let options = pa_sandbox::PauseOptions {
+            wake_on_request: true,
+            ..pa_sandbox::PauseOptions::default()
+        };
+        self.pause_with(bot_id, &options).await
     }
 
-    async fn pause_locked(&self, bot_id: &str) -> Result<BotRecord> {
+    /// # Errors
+    pub async fn pause_with(
+        &self,
+        bot_id: &str,
+        options: &pa_sandbox::PauseOptions,
+    ) -> Result<BotRecord> {
+        pa_sandbox::validate_pause_options(options)?;
+        let bot_lock = self.lock_for(bot_id);
+        let _held = bot_lock.lock().await;
+        self.pause_locked(bot_id, options).await
+    }
+
+    async fn pause_locked(
+        &self,
+        bot_id: &str,
+        options: &pa_sandbox::PauseOptions,
+    ) -> Result<BotRecord> {
         let deadline = Instant::now() + OPERATION_BUDGET;
         let mut record = self.record(bot_id)?;
         let mut sandbox = self.resolve_existing(&mut record).await?;
@@ -1277,7 +1312,7 @@ impl BotManager {
             return self.commit(&record);
         };
         if sandbox.status == BotStatus::Running {
-            match retry(|| self.platform.pause(&sandbox.id)).await {
+            match retry(|| self.platform.pause_with(&sandbox.id, options)).await {
                 Ok(checkpoint) => {
                     if let Some(checkpoint) = checkpoint {
                         self.replace_checkpoint(&mut record, checkpoint).await?;
@@ -1286,7 +1321,7 @@ impl BotManager {
                 }
                 Err(PlatformError::Other(reason)) => {
                     eprintln!("pa-daemon: bot {bot_id}: pause refused ({reason}); checkpointing and deleting");
-                    let checkpoint = self.platform.checkpoint(&sandbox.id).await?;
+                    let checkpoint = retry(|| self.platform.checkpoint(&sandbox.id)).await?;
                     self.replace_checkpoint(&mut record, checkpoint.clone())
                         .await?;
                     self.platform.wait_checkpoint(&checkpoint).await?;
@@ -1298,6 +1333,11 @@ impl BotManager {
                 Err(error) => return Err(error).context("pause bot sandbox"),
             }
         }
+        let mut pruned = record.clone();
+        if let Err(error) = self.prune_checkpoints(&mut pruned).await {
+            eprintln!("pa-daemon: bot {bot_id}: post-pause checkpoint prune failed: {error:#}");
+        }
+        let mut record = self.record(bot_id).unwrap_or(record);
         record.status = BotStatus::Paused;
         self.commit(&record)
     }
@@ -1305,116 +1345,79 @@ impl BotManager {
     /// Delete every sandbox the bot's label names and its checkpoints, then
     /// forget the bot. A checkpoint that fails to delete is kept in the
     /// registry, and boot reconcile tries it again. Deleting an unknown bot succeeds.
-    /// The bot's descendants go first, deepest first.
+    /// The bot's descendants go too.
     ///
     /// # Errors
     /// Returns an error when a sandbox delete fails.
     pub async fn delete(&self, bot_id: &str) -> Result<()> {
         let bot_lock = self.lock_for(bot_id);
         let _held = bot_lock.lock().await;
-        // The visited set carries this bot's own id, so a self-parented
-        // sandbox (its labels name it as its own parent) or a label cycle
-        // never comes back for a lock this delete already holds.
         let owner = self
             .get(bot_id)
             .map(|record| record.owner_session_id)
             .unwrap_or_default();
         let mut visited = std::collections::HashSet::from([bot_id.to_string()]);
-        self.delete_descendants_locked(bot_id, &owner, &mut visited)
-            .await?;
-        self.delete_locked(bot_id).await
+        self.delete_tree_locked(bot_id, &owner, &mut visited).await
     }
 
-    /// Delete the bots `bot_id` spawned: the registry's children plus every
-    /// sandbox the parent label names, so children this daemon never
-    /// learned go too. Called with the parent's lock held; each child is
-    /// settled under its own lock, so a concurrent delete of the child
-    /// cannot interleave. `owner` is the bot's recorded owner: a swept
-    /// sandbox must carry that owner's label too, and exactly one valid
-    /// bot label, or it is left alone. `visited` holds every id whose lock
-    /// this cascade already holds (the root included), so a cycle or a
-    /// self-parented label cannot deadlock the sweep.
-    async fn delete_descendants_locked(
+    /// Delete `bot_id` and the bots it spawned. Its own sandboxes go first,
+    /// so it cannot create a child after the sweep looked. Each child is
+    /// settled under its own lock, with `owner` and `visited` guards so a
+    /// forged label cycle or foreign owner sandbox is never touched.
+    async fn delete_tree_locked(
         &self,
         bot_id: &str,
         owner: &str,
         visited: &mut std::collections::HashSet<String>,
     ) -> Result<()> {
-        // The guest can create a child while this delete runs, so the
-        // sweep repeats until the parent label names nothing live: one
-        // pass can miss a create that landed after its listing.
-        for _ in 0..DESCENDANT_SWEEPS {
-            let mut children: Vec<String> = lock(&self.registry)
-                .all()
-                .into_iter()
-                .filter(|record| record.parent_bot_id.as_deref() == Some(bot_id))
-                .map(|record| record.bot_id)
-                .filter(|child| super::is_valid_bot_id(child))
-                .collect();
-            let parent = super::parent_label(bot_id);
-            for sandbox in retry(|| self.platform.list(&parent)).await? {
-                // Terminated sandboxes stay listed but are already gone:
-                // sweeping them again would keep every pass non-empty and
-                // redo deletes the earlier passes did.
-                if sandbox.status == BotStatus::Stopped {
-                    continue;
-                }
-                // Exactly one valid bot label: a sandbox whose labels name
-                // two bots, or none, is not a child this sweep can settle.
-                let bot_labels = sandbox
-                    .labels
-                    .iter()
-                    .filter(|label| label.starts_with(&format!("{BOT_LABEL}:")))
-                    .count();
-                if bot_labels != 1 {
-                    continue;
-                }
-                let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) else {
-                    continue;
-                };
-                if !super::is_valid_bot_id(&child) {
-                    continue;
-                }
-                // The owner label must match the deleted bot's owner: a
-                // sandbox another owner labeled with this parent is not
-                // this cascade's to delete.
-                if !owner.is_empty()
-                    && label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"))
-                        .is_none_or(|labelled| labelled != owner)
-                {
-                    continue;
-                }
-                children.push(child);
-            }
-            children.sort();
-            children.dedup();
-            children.retain(|child| !visited.contains(child));
-            if children.is_empty() {
-                return Ok(());
-            }
-            for child in children {
-                if !visited.insert(child.clone()) {
-                    continue;
-                }
-                let child_lock = self.lock_for(&child);
-                let _held = child_lock.lock().await;
-                Box::pin(self.delete_descendants_locked(&child, owner, visited)).await?;
-                self.delete_locked(&child).await?;
-            }
-        }
-        let parent = super::parent_label(bot_id);
-        let left = retry(|| self.platform.list(&parent))
-            .await?
+        let record = self.get(bot_id);
+        self.delete_sandboxes(bot_id, record.as_ref()).await?;
+        let mut children: Vec<String> = lock(&self.registry)
+            .all()
             .into_iter()
-            .filter(|sandbox| !sandbox.status.is_terminal())
-            .count();
-        if left > 0 {
-            bail!(
-                "bot {bot_id}: {left} descendant sandboxes survived the delete sweeps; \
-                 retry the delete"
-            );
+            .filter(|record| record.parent_bot_id.as_deref() == Some(bot_id))
+            .map(|record| record.bot_id)
+            .filter(|child| super::is_valid_bot_id(child))
+            .collect();
+        let parent = super::parent_label(bot_id);
+        for sandbox in retry(|| self.platform.list(&parent)).await? {
+            if sandbox.status == BotStatus::Stopped {
+                continue;
+            }
+            let bot_labels = sandbox
+                .labels
+                .iter()
+                .filter(|label| label.starts_with(&format!("{BOT_LABEL}:")))
+                .count();
+            if bot_labels != 1 {
+                continue;
+            }
+            let Some(child) = label_value(&sandbox.labels, &format!("{BOT_LABEL}:")) else {
+                continue;
+            };
+            if !super::is_valid_bot_id(&child) {
+                continue;
+            }
+            if !owner.is_empty()
+                && label_value(&sandbox.labels, &format!("{BOT_LABEL}-owner:"))
+                    .is_none_or(|labelled| labelled != owner)
+            {
+                continue;
+            }
+            children.push(child);
         }
-        Ok(())
+        children.sort();
+        children.dedup();
+        children.retain(|child| !visited.contains(child));
+        for child in children {
+            if !visited.insert(child.clone()) {
+                continue;
+            }
+            let child_lock = self.lock_for(&child);
+            let _held = child_lock.lock().await;
+            Box::pin(self.delete_tree_locked(&child, owner, visited)).await?;
+        }
+        self.delete_locked(bot_id).await
     }
 
     /// The bots of `owner_session_id` this daemon can see: its registry's
@@ -1802,6 +1805,13 @@ impl BotManager {
                     record.sandbox_id = Some(chosen.id.clone());
                     record.status = chosen.status;
                     self.commit_observed(&record).await?;
+                    if self.manages(&record) && chosen.status != BotStatus::Creating {
+                        if let Err(error) = self.prune_checkpoints(&mut record).await {
+                            eprintln!(
+                                "pa-daemon: bot {bot_id}: boot checkpoint prune failed: {error:#}"
+                            );
+                        }
+                    }
                 } else {
                     // An id the labels forged into a path shape is never
                     // adopted: the sandbox stays alone until its owner
@@ -1811,7 +1821,14 @@ impl BotManager {
                     };
                     record.bots |= record.parent_bot_id.is_none()
                         && read_spawns_marker(&self.agent_dir).contains(&bot_id);
-                    lock(&self.registry).put(record)?;
+                    lock(&self.registry).put(record.clone())?;
+                    if self.manages(&record) && chosen.status != BotStatus::Creating {
+                        if let Err(error) = self.prune_checkpoints(&mut record).await {
+                            eprintln!(
+                                "pa-daemon: bot {bot_id}: boot checkpoint prune failed: {error:#}"
+                            );
+                        }
+                    }
                 }
                 Ok(Some(bot_id))
             })
@@ -1840,7 +1857,7 @@ impl BotManager {
                 let Some(sandbox_id) = record.sandbox_id.clone() else {
                     return Ok(());
                 };
-                match self.platform.get(&sandbox_id).await {
+                match retry(|| self.platform.get(&sandbox_id)).await {
                     Ok(sandbox) if !sandbox.status.is_terminal() => record.status = sandbox.status,
                     Ok(_) | Err(PlatformError::NotFound(_)) => lose_sandbox(&mut record),
                     Err(error) => return Err(error.into()),
@@ -1926,6 +1943,7 @@ impl BotManager {
                 .and_then(|checkpoints| {
                     checkpoints
                         .iter()
+                        .filter(|checkpoint| !checkpoint.failed)
                         .filter_map(|checkpoint| {
                             crate::util::iso_to_unix_ms(&checkpoint.created_at)
                         })
@@ -1950,6 +1968,9 @@ impl BotManager {
         let relay_host = self.relay_settings().await.rule_host();
         self.ensure_pause_token(&mut record, relay_host.as_deref())
             .await?;
+        let prior_running_sandbox = (record.status == BotStatus::Running)
+            .then(|| record.sandbox_id.clone())
+            .flatten();
         let woken = match self.resolve_existing(&mut record).await? {
             Some(sandbox) => {
                 // Refresh expiring/expired owner logins (including MCP OAuth
@@ -1957,7 +1978,11 @@ impl BotManager {
                 // secrets begin propagating across the resume and bootstrap
                 // window.
                 self.refresh_logins(&record).await;
-                let woken = self.wake(&mut record, sandbox, deadline).await?;
+                let in_place_restart =
+                    prior_running_sandbox.as_deref() == Some(sandbox.id.as_str());
+                let woken = self
+                    .wake(&mut record, sandbox, in_place_restart, deadline)
+                    .await?;
                 if woken.is_none() {
                     lose_sandbox(&mut record);
                 }
@@ -2016,7 +2041,8 @@ impl BotManager {
         } else if !record.logins.is_empty() {
             self.watch_logins();
         }
-        self.install_and_bootstrap(&mut record, deadline).await?;
+        self.install_and_bootstrap(&mut record, reused, deadline)
+            .await?;
         self.commit(&record)
     }
 
@@ -2106,7 +2132,7 @@ impl BotManager {
     async fn resolve_existing(&self, record: &mut BotRecord) -> Result<Option<BotSandbox>> {
         let mut lost = false;
         if let Some(sandbox_id) = record.sandbox_id.clone() {
-            match self.platform.get(&sandbox_id).await {
+            match retry(|| self.platform.get(&sandbox_id)).await {
                 Ok(sandbox) if !sandbox.status.is_terminal() => {
                     if record.status == BotStatus::Running && sandbox.status != BotStatus::Running {
                         record.status = sandbox.status;
@@ -2165,6 +2191,7 @@ impl BotManager {
         &self,
         record: &mut BotRecord,
         sandbox: BotSandbox,
+        in_place_restart: bool,
         deadline: Instant,
     ) -> Result<Option<BotSandbox>> {
         match sandbox.status {
@@ -2176,7 +2203,7 @@ impl BotManager {
             // a bot with a checkpoint lands here: without one, the
             // `Creating` sandbox below is a cold boot and keeps the full
             // budget.
-            BotStatus::Creating if record.checkpoint_id.is_some() => {
+            BotStatus::Creating if record.checkpoint_id.is_some() && !in_place_restart => {
                 let started = Instant::now();
                 let attempt_deadline = deadline.min(started + self.checkpoint_restore_timeout);
                 match self
@@ -2413,11 +2440,20 @@ impl BotManager {
             .ok()?;
         let mut newest: Option<&BotCheckpoint> = None;
         for checkpoint in &listed {
-            if newest.is_none_or(|found| checkpoint_millis(checkpoint) > checkpoint_millis(found)) {
+            if newest.is_none_or(|found| checkpoint_millis(checkpoint) >= checkpoint_millis(found))
+            {
                 newest = Some(checkpoint);
             }
         }
         let newest = newest?;
+        if newest.failed {
+            eprintln!(
+                "pa-daemon: bot {}: the newest checkpoint {} failed; the paused \
+                 sandbox keeps its state",
+                record.bot_id, newest.id
+            );
+            return None;
+        }
         // A newest checkpoint still uploading means the paused sandbox
         // holds the only copy of the state it froze: trading it would
         // abort the upload and roll the bot back, so an older durable
@@ -2550,7 +2586,7 @@ impl BotManager {
             .as_deref()
             .and_then(|head| listed.iter().find(|checkpoint| checkpoint.id == head))
             .is_some_and(|head| {
-                !head.durable && checkpoint_millis(head) > checkpoint_millis(newest)
+                !head.durable && checkpoint_millis(head) >= checkpoint_millis(newest)
             });
         if head_pending_newer {
             if !record.older_checkpoint_ids.contains(&newest.id) {
@@ -2730,7 +2766,8 @@ impl BotManager {
             }
             // The checkpoint's own metadata sets the restore mode: one a
             // pause froze holds memory and restores only with it.
-            let Some(meta) = self.platform.durable_checkpoint(&candidate.id).await? else {
+            let Some(meta) = retry(|| self.platform.durable_checkpoint(&candidate.id)).await?
+            else {
                 continue;
             };
             match self.create(record, Some(&meta), deadline).await {
@@ -2842,6 +2879,9 @@ impl BotManager {
             network_rules: credentials.network_rules.clone(),
             cpu: record.cpu,
             memory_gb: record.memory_gb,
+            restart_policy: Some("always".to_string()),
+            checkpoint_interval_minutes: Some(BOT_CHECKPOINT_INTERVAL_MINUTES),
+            checkpoint_retention: Some(BOT_CHECKPOINT_RETENTION),
         };
         let created = match retry_create(|| self.platform.create(&request)).await {
             Ok(created) => created,
@@ -2994,24 +3034,39 @@ impl BotManager {
     }
 
     /// Install this binary's version when the guest runs another one, then
-    /// start the guest daemon and open the bot session.
-    async fn install_and_bootstrap(&self, record: &mut BotRecord, deadline: Instant) -> Result<()> {
+    /// start the guest daemon and open the bot session. `same_guest` says
+    /// the sandbox is the one the record's last bootstrap ran in (running
+    /// or resumed, never recreated): when that bootstrap left this version,
+    /// the guest still runs it and the version probe is skipped. The
+    /// record's version is only ever one a probe or install confirmed in
+    /// its current sandbox: empty at spawn, cleared with a lost sandbox.
+    async fn install_and_bootstrap(
+        &self,
+        record: &mut BotRecord,
+        same_guest: bool,
+        deadline: Instant,
+    ) -> Result<()> {
         let sandbox_id = record.sandbox_id.clone().context("bot has no sandbox")?;
         let local = version::local_version();
         // Resolved per install, not cached at manager creation: a tarball
         // placed next to the binary after the daemon started is used.
         let source = ReleaseSource::resolve();
-        let no_env = BTreeMap::new();
-        let guest = self
-            .exec_ready(
+        let guest_version = if same_guest && record.version == local {
+            local.to_string()
+        } else {
+            self.exec_ready(
                 &sandbox_id,
                 version::GUEST_VERSION_SCRIPT,
-                &no_env,
+                &BTreeMap::new(),
                 None,
                 deadline,
             )
-            .await?;
-        if guest.stdout.trim() != local {
+            .await?
+            .stdout
+            .trim()
+            .to_string()
+        };
+        if guest_version != local {
             let install = Install::prepare(local, &source)?;
             let mut env: BTreeMap<String, String> = install.env.into_iter().collect();
             // The install stops a guest daemon that runs another version.
@@ -3073,7 +3128,7 @@ impl BotManager {
             check_exit("install prime-agent in the bot", &output)?;
         }
         record.version = local.to_string();
-        let guest_already_local = guest.stdout.trim() == local;
+        let guest_already_local = guest_version == local;
         let agent_dir = self.agent_dir.clone();
         // A record rebuilt from labels carries no git author: fall back to
         // the owner's (`bots.gitIdentity`, else this machine's git author)
@@ -3617,8 +3672,13 @@ impl BotManager {
     ) -> Result<ExecOutput> {
         let started = Instant::now();
         let mut attempt = 0_u32;
+        let mut run = ExecRun::default();
         loop {
-            match self.platform.exec(sandbox_id, script, env, stdin).await {
+            match self
+                .platform
+                .exec(sandbox_id, &mut run, script, env, stdin)
+                .await
+            {
                 Ok(output) => return Ok(output),
                 Err(
                     PlatformError::Transient(reason)
@@ -3709,13 +3769,147 @@ impl BotManager {
 
     /// Delete every checkpoint older than the newest durable one.
     async fn prune_checkpoints(&self, record: &mut BotRecord) -> Result<()> {
+        if !self.manages(record) {
+            return Ok(());
+        }
+        let label = bot_label(&record.bot_id);
+        let listed = match retry(|| self.platform.list_checkpoints(&label)).await {
+            Ok(listed) => Some(listed),
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: bot {}: checkpoint list failed ({error}); pruning the recorded ones",
+                    record.bot_id
+                );
+                None
+            }
+        };
+        if let Some(listed) = listed {
+            if let Some(winner) = listed
+                .iter()
+                .filter(|checkpoint| checkpoint.durable)
+                .max_by(|a, b| {
+                    checkpoint_millis(a)
+                        .cmp(&checkpoint_millis(b))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+            {
+                let winner_id = winner.id.clone();
+                let winner_millis = checkpoint_millis(winner);
+                let head_is_pending = record.checkpoint_id.as_deref().is_some_and(|head| {
+                    head != winner_id
+                        && listed
+                            .iter()
+                            .find(|checkpoint| checkpoint.id == head)
+                            .is_some_and(|checkpoint| {
+                                checkpoint.is_pending()
+                                    && checkpoint_millis(checkpoint) >= winner_millis
+                            })
+                });
+                let mut changed = false;
+                let mut stale = Vec::new();
+                if head_is_pending {
+                    let mut kept_older = Vec::new();
+                    for id in record.older_checkpoint_ids.drain(..) {
+                        let superseded = id != winner_id
+                            && listed
+                                .iter()
+                                .find(|checkpoint| checkpoint.id == id)
+                                .is_some_and(|checkpoint| {
+                                    (checkpoint.durable || checkpoint.failed)
+                                        && checkpoint_millis(checkpoint) < winner_millis
+                                });
+                        if superseded {
+                            stale.push(id);
+                            changed = true;
+                        } else {
+                            kept_older.push(id);
+                        }
+                    }
+                    if !kept_older.contains(&winner_id) {
+                        let insert_at = kept_older
+                            .iter()
+                            .position(|id| {
+                                listed
+                                    .iter()
+                                    .find(|checkpoint| checkpoint.id == *id)
+                                    .is_some_and(|checkpoint| {
+                                        checkpoint_millis(checkpoint) > winner_millis
+                                    })
+                            })
+                            .unwrap_or(kept_older.len());
+                        kept_older.insert(insert_at, winner_id.clone());
+                        changed = true;
+                    }
+                    record.older_checkpoint_ids = kept_older;
+                } else {
+                    if let Some(head) = record.checkpoint_id.as_deref() {
+                        if head != winner_id {
+                            if let Some(listed_head) =
+                                listed.iter().find(|checkpoint| checkpoint.id == head)
+                            {
+                                if !listed_head.durable
+                                    && checkpoint_millis(listed_head) < winner_millis
+                                {
+                                    record.checkpoint_id = Some(winner_id.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else {
+                        record.checkpoint_id = Some(winner_id.clone());
+                        changed = true;
+                    }
+                    let mut kept_older = Vec::new();
+                    for id in record.older_checkpoint_ids.drain(..) {
+                        if record.checkpoint_id.as_deref() == Some(id.as_str()) {
+                            changed = true;
+                            continue;
+                        }
+                        if id == winner_id {
+                            kept_older.push(id);
+                            continue;
+                        }
+                        let keep = listed
+                            .iter()
+                            .find(|checkpoint| checkpoint.id == id)
+                            .is_some_and(|checkpoint| {
+                                checkpoint.is_pending()
+                                    || checkpoint_millis(checkpoint) >= winner_millis
+                            });
+                        if keep {
+                            kept_older.push(id);
+                        } else {
+                            stale.push(id);
+                            changed = true;
+                        }
+                    }
+                    record.older_checkpoint_ids = kept_older;
+                }
+                for checkpoint in &listed {
+                    if (checkpoint.durable || checkpoint.failed)
+                        && checkpoint.id != winner_id
+                        && checkpoint_millis(checkpoint) < winner_millis
+                        && record.checkpoint_id.as_deref() != Some(checkpoint.id.as_str())
+                        && !record.older_checkpoint_ids.contains(&checkpoint.id)
+                        && !stale.contains(&checkpoint.id)
+                    {
+                        stale.push(checkpoint.id.clone());
+                    }
+                }
+                if stale.is_empty() {
+                    if changed {
+                        *record = self.commit(record)?;
+                    }
+                    return Ok(());
+                }
+                return self.prune(record, stale).await;
+            }
+        }
         let mut oldest_first = record.older_checkpoint_ids.clone();
         oldest_first.extend(record.checkpoint_id.clone());
         let mut newest_durable = None;
         for (index, checkpoint) in oldest_first.iter().enumerate().rev() {
-            if self
-                .platform
-                .durable_checkpoint(checkpoint)
+            if retry(|| self.platform.durable_checkpoint(checkpoint))
                 .await?
                 .is_some()
             {
@@ -3780,7 +3974,7 @@ impl BotManager {
     /// Delete tracked orphan checkpoints; a failed delete stays tracked.
     async fn delete_orphans(&self, checkpoints: Vec<String>) -> Result<()> {
         for checkpoint in checkpoints {
-            match retry(|| self.platform.delete_checkpoint(&checkpoint)).await {
+            match retry_transient(|| self.platform.delete_checkpoint(&checkpoint)).await {
                 Ok(()) => lock(&self.registry).remove_orphan(&checkpoint)?,
                 Err(error) => {
                     eprintln!("pa-daemon: could not delete bot checkpoint {checkpoint}: {error}");
@@ -3813,50 +4007,11 @@ impl BotManager {
                 );
             }
         }
+        self.delete_sandboxes(bot_id, record.as_ref()).await?;
         let label = bot_label(bot_id);
-        // A mirrored child row (a bot's child this daemon never spawned)
-        // carries ids its parent bot's guest reported, so they are claims,
-        // not facts. Only what the platform's labels confirm is deleted:
-        // the parent label must name the sandbox, this child's label must
-        // name it with it, and the child label's checkpoint list must own
-        // each checkpoint. A forged row therefore cannot delete another
-        // bot's sandbox or checkpoint, and the cached ids are never
-        // deleted as-is.
         let mirror_parent = record
             .as_ref()
-            .filter(|record| !self.manages(record))
-            .and_then(|record| record.parent_bot_id.clone());
-        let mut sandbox_ids: Vec<String> = match mirror_parent.as_deref() {
-            Some(parent) => {
-                let scoped = super::parent_label(parent);
-                retry(|| self.platform.list(&scoped))
-                    .await?
-                    .into_iter()
-                    .filter(|sandbox| {
-                        sandbox.status != BotStatus::Stopped && sandbox.labels.contains(&label)
-                    })
-                    .map(|sandbox| sandbox.id)
-                    .collect()
-            }
-            // An errored sandbox still exists on the account, so it is
-            // deleted too.
-            None => retry(|| self.platform.list(&label))
-                .await?
-                .into_iter()
-                .filter(|sandbox| sandbox.status != BotStatus::Stopped)
-                .map(|sandbox| sandbox.id)
-                .collect(),
-        };
-        if mirror_parent.is_none() {
-            if let Some(cached) = record.as_ref().and_then(|record| record.sandbox_id.clone()) {
-                if !sandbox_ids.contains(&cached) {
-                    sandbox_ids.push(cached);
-                }
-            }
-        }
-        for sandbox_id in &sandbox_ids {
-            retry(|| self.platform.delete(sandbox_id)).await?;
-        }
+            .and_then(|record| self.mirror_parent(record));
         let Some(record) = record else {
             return Ok(());
         };
@@ -3897,6 +4052,62 @@ impl BotManager {
         super::harness_sync::remove_pending_queue(&self.agent_dir, bot_id);
         super::ledger::BotLedger::new(&self.agent_dir, bot_id).delete();
         self.delete_orphans(checkpoints).await
+    }
+
+    /// The parent bot of a mirrored child row: a bot's child this daemon
+    /// never spawned, whose ids are claims its parent bot's guest made.
+    fn mirror_parent(&self, record: &BotRecord) -> Option<String> {
+        record
+            .parent_bot_id
+            .clone()
+            .filter(|_| !self.manages(record))
+    }
+
+    /// Delete every live sandbox of `bot_id`; `record` is its registry
+    /// record, when it has one.
+    async fn delete_sandboxes(&self, bot_id: &str, record: Option<&BotRecord>) -> Result<()> {
+        let label = bot_label(bot_id);
+        // A mirrored child row (a bot's child this daemon never spawned)
+        // carries ids its parent bot's guest reported, so they are claims,
+        // not facts. Only what the platform's labels confirm is deleted:
+        // the parent label must name the sandbox, this child's label must
+        // name it with it, and the child label's checkpoint list must own
+        // each checkpoint. A forged row therefore cannot delete another
+        // bot's sandbox or checkpoint, and the cached ids are never
+        // deleted as-is.
+        let mirror_parent = record.and_then(|record| self.mirror_parent(record));
+        let mut sandbox_ids: Vec<String> = match mirror_parent.as_deref() {
+            Some(parent) => {
+                let scoped = super::parent_label(parent);
+                retry(|| self.platform.list(&scoped))
+                    .await?
+                    .into_iter()
+                    .filter(|sandbox| {
+                        sandbox.status != BotStatus::Stopped && sandbox.labels.contains(&label)
+                    })
+                    .map(|sandbox| sandbox.id)
+                    .collect()
+            }
+            // An errored sandbox still exists on the account, so it is
+            // deleted too.
+            None => retry(|| self.platform.list(&label))
+                .await?
+                .into_iter()
+                .filter(|sandbox| sandbox.status != BotStatus::Stopped)
+                .map(|sandbox| sandbox.id)
+                .collect(),
+        };
+        if mirror_parent.is_none() {
+            if let Some(cached) = record.and_then(|record| record.sandbox_id.clone()) {
+                if !sandbox_ids.contains(&cached) {
+                    sandbox_ids.push(cached);
+                }
+            }
+        }
+        for sandbox_id in &sandbox_ids {
+            retry(|| self.platform.delete(sandbox_id)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -3977,10 +4188,41 @@ fn guest_provider(record: &BotRecord) -> &str {
         .map_or(PRIME_INFERENCE_PROVIDER_ID, |(provider, _)| provider)
 }
 
+/// The auth storage entry that holds the relay's registration token
+/// (`prime-agent bots relay set`).
+pub const RELAY_TOKEN_AUTH_ID: &str = "prime-agent-bots-relay";
+
+/// Store the relay's registration token, or remove it with `None`. True
+/// when a token was stored before. Blocking.
+///
+/// # Errors
+/// Returns an error when the auth storage cannot be read or written.
+pub fn store_relay_token(agent_dir: &Path, token: Option<&str>) -> Result<bool> {
+    let mut auth = AuthStorage::create(agent_dir);
+    if let Some(error) = auth.load_error() {
+        bail!("the auth storage could not be read: {error}");
+    }
+    let stored = auth.has(RELAY_TOKEN_AUTH_ID);
+    match token {
+        Some(token) => auth.set(
+            RELAY_TOKEN_AUTH_ID,
+            AuthCredential::ApiKey {
+                key: token.to_string(),
+                prime_team: None,
+            },
+        ),
+        None => auth.remove(RELAY_TOKEN_AUTH_ID),
+    }
+    if let Some(error) = auth.drain_errors().into_iter().next() {
+        bail!("the relay token was not saved: {error}");
+    }
+    Ok(stored)
+}
+
 /// The relay self-pause settings: `bots.relay.url` (the relay; unset
-/// turns the guest-side self-pause off), `bots.relay.token` (the
-/// registration credential), and `bots.selfPauseMinutes` (the idle
-/// window; `0` disables it).
+/// turns the guest-side self-pause off), the registration token from the
+/// auth storage ([`RELAY_TOKEN_AUTH_ID`]), and `bots.selfPauseMinutes`
+/// (the idle window; `0` disables it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SelfPauseSettings {
     pub url: String,
@@ -3989,12 +4231,19 @@ pub(crate) struct SelfPauseSettings {
 }
 
 impl SelfPauseSettings {
-    /// Read from the global settings of `agent_dir`.
+    /// Read from the global settings and the auth storage of `agent_dir`.
     fn read(agent_dir: &Path) -> Self {
         let settings = pa_core::settings::SettingsManager::create(agent_dir, agent_dir);
+        let token = match AuthStorage::create(agent_dir)
+            .get_all()
+            .credential(RELAY_TOKEN_AUTH_ID)
+        {
+            Some(AuthCredential::ApiKey { key, .. }) if !key.is_empty() => Some(key),
+            _ => None,
+        };
         Self {
             url: settings.get_bots_relay_url().unwrap_or_default(),
-            token: settings.get_bots_relay_token(),
+            token,
             minutes: settings
                 .get_bots_self_pause_minutes()
                 .unwrap_or(super::self_pause::DEFAULT_IDLE_MINUTES),
@@ -4153,7 +4402,8 @@ fn copy_lifecycle(from: &BotRecord, to: &mut BotRecord) {
     to.pending_guest.clone_from(&from.pending_guest);
 }
 
-/// The sandbox is gone: the next create must use a new idempotency key.
+/// The sandbox is gone: the next create must use a new idempotency key,
+/// and the next sandbox's version is unknown until it is probed.
 fn lose_sandbox(record: &mut BotRecord) {
     // Nothing to lose when an abandon path already lost it: bumping the
     // generation again would desync the record from the idempotency key
@@ -4440,6 +4690,27 @@ fn agent_dir_sessions(agent_dir: &Path) -> BTreeSet<String> {
 }
 
 /// Retry 409, 5xx, and network failures with backoff (orbs `_request_resume_with_retry`).
+async fn retry_transient<T, F, Fut>(mut call: F) -> PlatformResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = PlatformResult<T>>,
+{
+    let mut delay = Duration::from_millis(250);
+    let mut attempt = 1;
+    loop {
+        match call().await {
+            Err(PlatformError::Transient(_) | PlatformError::ServiceUnavailable(_))
+                if attempt < RETRY_ATTEMPTS =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) async fn retry<T, F, Fut>(mut call: F) -> PlatformResult<T>
 where
     F: FnMut() -> Fut,
@@ -4528,21 +4799,21 @@ fn listed_millis(listed: &[BotCheckpoint], id: &str) -> Option<u64> {
         .map(checkpoint_millis)
 }
 
-/// Poll tightly during short boot and resume windows, then ease off (orbs `_fast_poll_delay`).
+/// Poll every 500 ms while a boot or resume is likely to finish, then
+/// ease off to 2 s: VM boot and resume take seconds, and every poll is a
+/// platform API call.
 async fn sleep_poll(started: Instant, deadline: Instant) -> Result<()> {
     let now = Instant::now();
     if now >= deadline {
         bail!("bot operation timed out");
     }
     let elapsed = now - started;
-    let delay = if elapsed < Duration::from_secs(3) {
-        Duration::from_millis(150)
-    } else if elapsed < Duration::from_secs(15) {
-        Duration::from_millis(250)
-    } else if elapsed < Duration::from_secs(45) {
+    let delay = if elapsed < Duration::from_secs(5) {
         Duration::from_millis(500)
-    } else {
+    } else if elapsed < Duration::from_secs(20) {
         Duration::from_secs(1)
+    } else {
+        Duration::from_secs(2)
     };
     tokio::time::sleep(delay.min(deadline - now)).await;
     Ok(())

@@ -400,7 +400,7 @@ fn agent_message_row(message: &Value, details: &Value) -> AgentMessageRow {
 
 fn agent_message_counterpart(details: &Value, content: &str) -> String {
     let from = details.get("from").unwrap_or(&Value::Null);
-    ["sessionName", "activeSessionId", "clientId", "sessionId"]
+    let counterpart = ["sessionName", "activeSessionId", "clientId", "sessionId"]
         .iter()
         .find_map(|key| {
             from.get(*key)
@@ -419,7 +419,12 @@ fn agent_message_counterpart(details: &Value, content: &str) -> String {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if from.get("runtimeKind").and_then(Value::as_str) == Some("bot") {
+        format!("bot:{counterpart}")
+    } else {
+        counterpart
+    }
 }
 
 fn inbox_notice_row(message: &Value, details: &Value) -> InboxNoticeRow {

@@ -4,51 +4,23 @@
 //! stdin writes flow out the other — so the client's plain async
 //! read/write loops drive a remote process with no custom poll code.
 
-use pa_sandbox::command_session::{CommandSessionEvent, InputChannel, OutputChannel, VmSignal};
+use std::sync::Arc;
+
+use pa_sandbox::command_session::{CommandSessionEvent, OutputChannel, VmSignal};
 use pa_sandbox::transport::SandboxTransport;
 use pa_sandbox::vm_process::{
-    CommandSessionClient, CommandSessionOptions, GatewayAuthSource, PlatformGatewayAuthSource,
-    SendInputOptions, SendSignalOptions, StartOptions,
+    CommandSessionClient, GatewayAuthSource, PlatformGatewayAuthSource, SendInputOptions,
+    SendSignalOptions, StartOptions,
 };
-use pa_sandbox::PrimeSandboxClient;
+use pa_sandbox::ReqwestSandboxTransport;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
-/// One sandbox's gateway credentials, fetched through the lifecycle client.
-pub struct SandboxAuthSource {
-    client: std::sync::Arc<PrimeSandboxClient>,
-    sandbox_id: String,
-}
-
-impl SandboxAuthSource {
-    #[must_use]
-    pub fn new(client: std::sync::Arc<PrimeSandboxClient>, sandbox_id: String) -> Self {
-        Self { client, sandbox_id }
-    }
-
-    /// A fresh command-session client bound to this sandbox's gateway.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error when the sandbox id is malformed or the client
-    /// cannot be built.
-    pub fn command_client(
-        &self,
-    ) -> anyhow::Result<
-        CommandSessionClient<
-            pa_sandbox::ReqwestSandboxTransport,
-            PlatformGatewayAuthSource<pa_sandbox::ReqwestSandboxTransport>,
-        >,
-    > {
-        let auth = PlatformGatewayAuthSource::new(
-            std::sync::Arc::clone(&self.client),
-            self.sandbox_id.clone(),
-        )?;
-        Ok(CommandSessionClient::new(
-            auth,
-            CommandSessionOptions::default(),
-        )?)
-    }
-}
+/// The command-session client of one sandbox, over its cached gateway
+/// credentials.
+pub type SandboxSessions = CommandSessionClient<
+    ReqwestSandboxTransport,
+    PlatformGatewayAuthSource<ReqwestSandboxTransport>,
+>;
 
 /// The started process's stdio as transport halves: reading consumes its
 /// stdout, writing feeds its stdin pipe. `ended` says how the process
@@ -103,14 +75,12 @@ const STDERR_TAIL_BYTES: usize = 2048;
 ///
 /// Returns the command-session error when the process cannot start.
 pub async fn spawn_exec_halves(
-    auth_source: &SandboxAuthSource,
+    sessions: Arc<SandboxSessions>,
+    sandbox_id: &str,
     request: &pa_sandbox::command_session::StartRequest,
     options: StartOptions,
 ) -> anyhow::Result<ExecStreamHalves> {
-    let client = auth_source
-        .command_client()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let mut stream = client.start(request, options).await?;
+    let mut stream = sessions.start(request, options).await?;
     let session_uuid = request.session_uuid.clone();
     let (stdout_read, mut stdout_write) = tokio::io::duplex(64 * 1024);
     let (stdin_read, stdin_write) = tokio::io::duplex(64 * 1024);
@@ -164,16 +134,12 @@ pub async fn spawn_exec_halves(
         let _ = ended_send.send(end);
     });
 
-    // stdin: client writes flow to the process's stdin pipe (a second
-    // client from the same gateway-auth source).
-    let write_client = auth_source
-        .command_client()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // stdin: client writes flow to the process's stdin pipe.
     tokio::spawn(pump_stdin(
         stdin_read,
-        write_client,
+        sessions,
         session_uuid,
-        auth_source.sandbox_id.clone(),
+        sandbox_id.to_string(),
     ));
 
     Ok(ExecStreamHalves {
@@ -190,7 +156,7 @@ pub async fn spawn_exec_halves(
 /// leaks its relay, and the stdout task's gateway stream with it.
 async fn pump_stdin<T, A>(
     mut stdin: DuplexStream,
-    client: CommandSessionClient<T, A>,
+    client: Arc<CommandSessionClient<T, A>>,
     session_uuid: String,
     sandbox_id: String,
 ) where
@@ -204,12 +170,7 @@ async fn pump_stdin<T, A>(
             Ok(read) => {
                 let data = &buffer[..read];
                 if client
-                    .send_input(
-                        &session_uuid,
-                        InputChannel::Stdin,
-                        data,
-                        SendInputOptions::default(),
-                    )
+                    .send_input(&session_uuid, data, SendInputOptions::default())
                     .await
                     .is_err()
                 {
@@ -237,7 +198,7 @@ async fn pump_stdin<T, A>(
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use pa_sandbox::transport::{
         ResponseChunks, StreamedResponse, TransportRequest, TransportResponse,
@@ -294,12 +255,10 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_write_half_terminates_the_process_after_its_input() {
         let methods = Arc::new(Mutex::new(Vec::new()));
-        let client = CommandSessionClient::with_transport(
+        let client = Arc::new(CommandSessionClient::with_transport(
             RecordingGateway(Arc::clone(&methods)),
             FixedAuth,
-            CommandSessionOptions::default(),
-        )
-        .unwrap();
+        ));
         let (stdin_read, mut stdin_write) = tokio::io::duplex(64);
         let pump = tokio::spawn(pump_stdin(
             stdin_read,

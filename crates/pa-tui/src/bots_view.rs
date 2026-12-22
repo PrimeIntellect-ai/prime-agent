@@ -79,7 +79,8 @@ impl BotRow {
         }
     }
 
-    /// The right-hand cell: the version the bot runs.
+    /// The right-hand cell: the version the bot runs, blank until its
+    /// first install confirmed one.
     fn version_cell(&self) -> String {
         if self.version.is_empty() {
             String::new()

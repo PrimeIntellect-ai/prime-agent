@@ -170,6 +170,9 @@ fn create_request() -> VmCreateRequest {
         network_denylist: None,
         timeout_minutes: NO_TIMEOUT_MINUTES,
         idle_timeout_minutes: None,
+        restart_policy: None,
+        checkpoint_interval_minutes: None,
+        checkpoint_retention: None,
         environment_vars: None,
         secrets: None,
         network_rules: None,
@@ -546,4 +549,158 @@ async fn delete_treats_404_as_success() {
         client.delete_sandbox("sb-1").await.unwrap_err().status(),
         Some(500)
     );
+}
+
+#[tokio::test]
+async fn pause_with_options_serializes_native_wake_payload_and_validates_inputs() {
+    let mut paused = sandbox_wire("RUNNING");
+    paused["checkpoint_id"] = json!("ckpt-wake");
+    let transport =
+        ScriptedTransport::new(vec![ok(paused.clone()), ok(paused.clone()), ok(paused)]);
+    let client = test_client(&transport);
+
+    client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: Some("2026-12-15T18:00:00Z".to_string()),
+                resume_after_seconds: None,
+                wake_on_request: true,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: None,
+                resume_after_seconds: Some(600),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .pause_sandbox_with("sb-1", &pa_sandbox::PauseOptions::default())
+        .await
+        .unwrap();
+
+    let recorded = transport.recorded();
+    let body0: serde_json::Value =
+        serde_json::from_slice(recorded[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        body0,
+        json!({ "resume_at": "2026-12-15T18:00:00Z", "wake_on_request": true })
+    );
+    let body1: serde_json::Value =
+        serde_json::from_slice(recorded[1].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body1, json!({ "resume_after_seconds": 600 }));
+    assert!(recorded[2].body.is_none(), "empty options omit JSON body");
+
+    let err = client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: Some("2026-12-15T18:00:00Z".to_string()),
+                resume_after_seconds: Some(60),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), pa_sandbox::SandboxErrorCode::InvalidRequest);
+
+    for bad in [
+        "2026-12-15T18:00:00",
+        "2026-99-99T99:99:99+99:99",
+        "2026-02-29T00:00:00Z",
+    ] {
+        let err = client
+            .pause_sandbox_with(
+                "sb-1",
+                &pa_sandbox::PauseOptions {
+                    resume_at: Some(bad.to_string()),
+                    resume_after_seconds: None,
+                    wake_on_request: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            pa_sandbox::SandboxErrorCode::InvalidRequest,
+            "{bad}"
+        );
+    }
+
+    let err = client
+        .pause_sandbox_with(
+            "sb-1",
+            &pa_sandbox::PauseOptions {
+                resume_at: None,
+                resume_after_seconds: Some(0),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), pa_sandbox::SandboxErrorCode::InvalidRequest);
+}
+
+#[tokio::test]
+async fn create_serializes_and_validates_restart_policy_and_parses_resume_at() {
+    let mut wire_camel = sandbox_wire("PAUSED");
+    wire_camel["resumeAt"] = json!("2026-12-16T20:00:00Z");
+    let mut wire_snake = sandbox_wire("PAUSED");
+    wire_snake["resume_at"] = json!("2026-12-16T21:00:00Z");
+    let transport = ScriptedTransport::new(vec![ok(wire_camel), ok(wire_snake)]);
+    let client = test_client(&transport);
+
+    let mut req = create_request();
+    req.restart_policy = Some("always".to_string());
+    req.checkpoint_interval_minutes = Some(30);
+    req.checkpoint_retention = Some(2);
+    let created = client.create_vm_sandbox(&req).await.unwrap();
+    assert_eq!(created.resume_at.as_deref(), Some("2026-12-16T20:00:00Z"));
+
+    let plain = create_request();
+    let created2 = client.create_vm_sandbox(&plain).await.unwrap();
+    assert_eq!(created2.resume_at.as_deref(), Some("2026-12-16T21:00:00Z"));
+
+    let recorded = transport.recorded();
+    let body0: serde_json::Value =
+        serde_json::from_slice(recorded[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body0["restart_policy"], json!("always"));
+    assert_eq!(body0["checkpoint_interval_minutes"], json!(30));
+    assert_eq!(body0["checkpoint_retention"], json!(2));
+
+    let body1: serde_json::Value =
+        serde_json::from_slice(recorded[1].body.as_ref().unwrap()).unwrap();
+    assert!(body1.get("restart_policy").is_none());
+    assert!(body1.get("checkpoint_interval_minutes").is_none());
+    assert!(body1.get("checkpoint_retention").is_none());
+
+    for (policy, interval, retention) in [
+        (Some("on-failure"), Some(30), None),
+        (Some("always"), None, None),
+        (Some("always"), Some(4), None),
+        (Some("always"), Some(1441), None),
+        (Some("always"), Some(30), Some(0)),
+        (Some("always"), Some(30), Some(11)),
+        (Some("never"), Some(30), None),
+        (None, Some(30), None),
+        (None, None, Some(2)),
+    ] {
+        let mut bad = create_request();
+        bad.restart_policy = policy.map(str::to_string);
+        bad.checkpoint_interval_minutes = interval;
+        bad.checkpoint_retention = retention;
+        let err = client.create_vm_sandbox(&bad).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            pa_sandbox::SandboxErrorCode::InvalidRequest,
+            "policy={policy:?} interval={interval:?} retention={retention:?}"
+        );
+    }
 }

@@ -1308,6 +1308,7 @@ impl AgentMessageController for InlineMessages {
             message: input.message.clone(),
             sender_name: node.sender_name(),
             from_relationship: Some(relationship),
+            from_bot: false,
         });
         let id = create_agent_session_message_id();
         let row = create_agent_session_message_row(&AgentSessionMessageRowPayload {

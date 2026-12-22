@@ -16,8 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::exec_stream::ExecStreamHalves;
 use super::manager::{ALLOW_SPAWNS_SCRIPT, PRIME_CONFIG_SCRIPT};
 use super::platform::{
-    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, GuestCredentials, PlatformError,
-    PlatformResult,
+    BotCheckpoint, BotCreate, BotPlatform, BotSandbox, ExecOutput, ExecRun, GuestCredentials,
+    PlatformError, PlatformResult,
 };
 use super::version::{self, GUEST_VERSION_SCRIPT, INSTALL_SCRIPT};
 use super::{
@@ -43,10 +43,12 @@ pub(crate) struct FakeState {
     /// Pauses answer that the team's checkpoint storage is full.
     pub checkpoint_storage_full: bool,
     pub pauses: usize,
+    pub pause_options: Vec<(String, pa_sandbox::PauseOptions)>,
     /// New pause checkpoints stay pending (not durable).
     pub pause_checkpoints_pending: bool,
     /// Checkpoints that exist but are not durable yet.
     pub pending_checkpoints: std::collections::HashSet<String>,
+    pub failed_checkpoints: std::collections::HashSet<String>,
     /// Checkpoints whose upload finishes the moment their metadata is
     /// queried: the listing still reports them pending, the metadata
     /// query durable — the race between the two calls.
@@ -374,6 +376,17 @@ impl BotPlatform for FakePlatform {
         .boxed()
     }
 
+    fn pause_with<'a>(
+        &'a self,
+        sandbox_id: &'a str,
+        options: &'a pa_sandbox::PauseOptions,
+    ) -> BoxFuture<'a, PlatformResult<Option<String>>> {
+        self.state()
+            .pause_options
+            .push((sandbox_id.to_string(), options.clone()));
+        self.pause(sandbox_id)
+    }
+
     fn pause<'a>(&'a self, sandbox_id: &'a str) -> BoxFuture<'a, PlatformResult<Option<String>>> {
         async move {
             let mut state = self.state();
@@ -471,7 +484,9 @@ impl BotPlatform for FakePlatform {
                 })
                 .map(|(id, (_, created_at))| BotCheckpoint {
                     id: id.clone(),
-                    durable: !state.pending_checkpoints.contains(id),
+                    durable: !state.pending_checkpoints.contains(id)
+                        && !state.failed_checkpoints.contains(id),
+                    failed: state.failed_checkpoints.contains(id),
                     has_memory: !state.misreport_memory && state.memory_checkpoints.contains(id),
                     created_at: created_at.clone(),
                 })
@@ -528,13 +543,15 @@ impl BotPlatform for FakePlatform {
                 state.pending_checkpoints.remove(checkpoint_id);
             }
             let durable = state.checkpoints.contains_key(checkpoint_id)
-                && !state.pending_checkpoints.contains(checkpoint_id);
+                && !state.pending_checkpoints.contains(checkpoint_id)
+                && !state.failed_checkpoints.contains(checkpoint_id);
             if !durable {
                 return Ok(None);
             }
             Ok(Some(BotCheckpoint {
                 id: checkpoint_id.to_string(),
                 durable: true,
+                failed: false,
                 has_memory: !state.misreport_memory
                     && state.memory_checkpoints.contains(checkpoint_id),
                 created_at: state
@@ -564,6 +581,7 @@ impl BotPlatform for FakePlatform {
     fn exec<'a>(
         &'a self,
         sandbox_id: &'a str,
+        _run: &'a mut ExecRun,
         script: &'a str,
         env: &'a BTreeMap<String, String>,
         _stdin: Option<&'a [u8]>,
@@ -904,8 +922,8 @@ impl BotPlatform for FakePlatform {
         .boxed()
     }
 
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
-        async move { Some(self.state().secrets.contains_key(name)) }.boxed()
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
+        async move { Ok(self.state().secrets.keys().cloned().collect()) }.boxed()
     }
 
     fn set_network_rules<'a>(
@@ -1034,16 +1052,14 @@ async fn a_relay_configured_spawn_arms_the_guest_self_pause() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": {
-                    "url": format!("http://{address}"),
-                    "token": "relay-owner-token",
-                },
+                "relay": { "url": format!("http://{address}") },
                 "selfPauseMinutes": 3,
             }
         })
         .to_string(),
     )
     .unwrap();
+    super::manager::store_relay_token(dir.path(), Some("relay-owner-token")).unwrap();
 
     let spawned = manager.spawn(&spec("bot-relay")).await.unwrap();
     let sandbox_id = spawned.sandbox_id.clone().unwrap();
@@ -1201,15 +1217,13 @@ async fn deleting_a_bot_clears_its_relay_wakeups() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": {
-                    "url": format!("http://{address}"),
-                    "token": "relay-owner-token",
-                }
+                "relay": { "url": format!("http://{address}") }
             }
         })
         .to_string(),
     )
     .unwrap();
+    super::manager::store_relay_token(dir.path(), Some("relay-owner-token")).unwrap();
     let spawned = manager.spawn(&spec("bot-relay-delete")).await.unwrap();
     let bot_id = spawned.bot_id.clone();
 
@@ -1291,7 +1305,7 @@ async fn a_relay_host_already_in_use_fails_the_spawn() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "https://key0.example.com", "token": "t" },
+                "relay": { "url": "https://key0.example.com" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1323,7 +1337,7 @@ async fn a_relay_added_after_the_spawn_reaches_the_existing_sandbox() {
         dir.path().join("settings.json"),
         serde_json::json!({
             "bots": {
-                "relay": { "url": "https://relay.example", "token": "t" },
+                "relay": { "url": "https://relay.example" },
                 "selfPauseMinutes": 3,
             }
         })
@@ -1690,11 +1704,22 @@ async fn spawn_pause_resume_delete() {
     assert_eq!(paused.status, BotStatus::Paused);
     let checkpoint = paused.checkpoint_id.clone().unwrap();
 
-    // Same version: resume reuses the sandbox and the guest session, no reinstall.
+    // Same version: resume reuses the sandbox and the guest session, no
+    // reinstall and no version probe (the record's version is the guest's).
+    let version_probes = |platform: &FakePlatform| {
+        platform
+            .state()
+            .execs
+            .iter()
+            .filter(|(script, _)| script == version::GUEST_VERSION_SCRIPT)
+            .count()
+    };
+    let probes = version_probes(&platform);
     let resumed = manager.ensure_running("bot-a").await.unwrap();
     assert_eq!(resumed.sandbox_id.as_deref(), Some(sandbox_id.as_str()));
     assert_eq!(resumed.guest_session_file, spawned.guest_session_file);
     assert_eq!(platform.state().installs, 1);
+    assert_eq!(version_probes(&platform), probes);
 
     // The Mac upgraded while the bot slept: resume installs the Mac's version.
     manager.pause("bot-a").await.unwrap();
@@ -1706,6 +1731,9 @@ async fn spawn_pause_resume_delete() {
         .state()
         .guest_versions
         .insert(sandbox_id.clone(), "0.0.1".into());
+    manager
+        .update("bot-a", |record| record.version = "0.0.1".into())
+        .unwrap();
     let upgraded = manager.ensure_running("bot-a").await.unwrap();
     assert_eq!(platform.state().installs, 2);
     assert_eq!(
@@ -3696,6 +3724,39 @@ async fn a_failed_install_fails_spawn_and_cleans_up() {
     }
 }
 
+/// A replacement sandbox whose install failed installs on the next wake:
+/// the record's version names only a version a probe or install
+/// confirmed in its current sandbox, so the warm path never skips it.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() {
+    let (_dir, platform, manager) = setup();
+    manager.spawn(&spec("bot-a")).await.unwrap();
+    // The paused sandbox is lost; its checkpoint holds an older version.
+    let paused = manager.pause("bot-a").await.unwrap();
+    let lost = paused.sandbox_id.unwrap();
+    platform.state().sandboxes.get_mut(&lost).unwrap().status = BotStatus::Stopped;
+    platform
+        .state()
+        .checkpoints
+        .insert(paused.checkpoint_id.unwrap(), "0.0.1".into());
+    platform.state().install_exit_code = version::NO_GUEST_EXIT_CODE;
+    manager
+        .ensure_running("bot-a")
+        .await
+        .expect_err("the replacement's install fails");
+
+    platform.state().install_exit_code = 0;
+    let installs = platform.state().installs;
+    let woken = manager.ensure_running("bot-a").await.unwrap();
+    let sandbox_id = woken.sandbox_id.unwrap();
+    assert_ne!(sandbox_id, lost);
+    assert_eq!(platform.state().installs, installs + 1);
+    assert_eq!(
+        platform.state().guest_versions[&sandbox_id],
+        version::local_version()
+    );
+}
+
 /// A local tarball that appears only after the manager was created is
 /// used, and it rides the gateway transfer endpoint. A guest whose gateway
 /// refuses that endpoint still gets the build through the exec stream.
@@ -4252,6 +4313,7 @@ async fn github_live_push_and_draft_pr() {
         let guest_files = platform
             .exec(
                 bot.sandbox_id.as_deref().unwrap(),
+                &mut ExecRun::default(),
                 r#"cat "$HOME/.gitconfig" "$HOME/.prime-agent-git-credential""#,
                 &BTreeMap::new(),
                 None,
@@ -4333,11 +4395,12 @@ impl BotPlatform for ThrowawaySecret {
     fn exec<'a>(
         &'a self,
         sandbox_id: &'a str,
+        run: &'a mut ExecRun,
         script: &'a str,
         env: &'a BTreeMap<String, String>,
         stdin: Option<&'a [u8]>,
     ) -> BoxFuture<'a, PlatformResult<ExecOutput>> {
-        self.inner.exec(sandbox_id, script, env, stdin)
+        self.inner.exec(sandbox_id, run, script, env, stdin)
     }
     fn upload<'a>(
         &'a self,
@@ -4406,8 +4469,8 @@ impl BotPlatform for ThrowawaySecret {
     fn delete_secret<'a>(&'a self, name: &'a str) -> BoxFuture<'a, PlatformResult<()>> {
         self.inner.delete_secret(name)
     }
-    fn secret_present<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<bool>> {
-        self.inner.secret_present(name)
+    fn secret_names(&self) -> BoxFuture<'_, PlatformResult<Vec<String>>> {
+        self.inner.secret_names()
     }
     fn set_network_rules<'a>(
         &'a self,
@@ -5344,6 +5407,10 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     assert_eq!(merged.owner_session_id, "owner-1");
     assert_eq!(merged.running_ms, 1000);
     assert_eq!(merged.status, BotStatus::Running);
+    assert!(
+        manager.runs_child("bot-a"),
+        "the running child holds its parent's pause"
+    );
 
     // A row that never provisioned (no sandbox, no checkpoint) is skipped.
     let phantom = serde_json::json!({
@@ -5383,6 +5450,7 @@ async fn merged_child_rows_upsert_and_vanished_children_go() {
     manager.merge_children("bot-a", &[]).await.unwrap();
     assert!(manager.get("bot-c").is_none());
     assert!(manager.get("bot-a").is_some(), "the parent stays");
+    assert!(!manager.runs_child("bot-a"));
 
     // A vanished row with a LIVE sandbox is not a deletion: an older guest
     // snapshot must not delete a child that still runs.
@@ -5691,6 +5759,12 @@ async fn a_self_parented_sandbox_deletes_without_deadlocking() {
     );
 }
 
+/// A mirrored child row's ids are what its parent bot's guest reported,
+/// so they are claims, not facts. A forged row may adopt a record, but
+/// the row vanishing deletes only what the platform's labels confirm:
+/// another bot's sandbox and checkpoint survive, while a real child
+/// (the parent label names its sandbox) still goes. A row whose id is
+/// not a plain segment (the id names files and a relay URL) is dropped.
 #[tokio::test(start_paused = true)]
 async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
     let (dir, platform, manager) = setup();
@@ -5740,10 +5814,15 @@ async fn a_forged_child_row_cannot_delete_a_foreign_sandbox() {
             &[
                 row("bot-evil", &victim_sandbox, &checkpoint),
                 row("bot-real", &child, &child_checkpoint),
+                row("../../registry", &child, &child_checkpoint),
             ],
         )
         .await
         .unwrap();
+    assert!(
+        manager.get("../../registry").is_none(),
+        "an id that is not a plain segment never becomes a record"
+    );
     assert_eq!(
         manager.get("bot-evil").unwrap().sandbox_id.as_deref(),
         Some(victim_sandbox.as_str()),
@@ -5825,10 +5904,10 @@ async fn a_rules_refresh_skips_mirrored_children() {
     );
 }
 
-/// Deleting a bot deletes its descendants first: the registry's children
-/// and the ones only the parent label names.
+/// Deleting a bot deletes its descendants: the registry's children and
+/// the ones only the parent label names.
 #[tokio::test(start_paused = true)]
-async fn deleting_a_bot_deletes_its_children_first() {
+async fn deleting_a_bot_deletes_its_children() {
     let (_dir, platform, manager) = setup();
     manager.spawn(&spec("bot-a")).await.unwrap();
     // A child only the parent label names (no registry record).
@@ -5850,10 +5929,9 @@ async fn deleting_a_bot_deletes_its_children_first() {
     assert!(manager.get("bot-a").is_none());
 }
 
-/// The delete cascade sweeps until a parent-label listing finds nothing
-/// live. Terminated sandboxes stay listed, so the sweep skips them: the
-/// confirming listing comes back empty instead of redoing deletes for
-/// every pass.
+/// The delete cascade stops the parent first, so one parent-label sweep
+/// finds every child. Terminated sandboxes stay listed, so the sweep
+/// skips them instead of redoing their deletes.
 #[tokio::test(start_paused = true)]
 async fn a_delete_cascade_skips_terminated_sandboxes() {
     let (_dir, platform, manager) = setup();
@@ -5891,15 +5969,13 @@ async fn a_delete_cascade_skips_terminated_sandboxes() {
         BotStatus::Stopped,
         "the terminated child stays as it was"
     );
-    // One sweep that finds the live child, one confirming listing that
-    // finds nothing: no third redo pass over the terminated sandbox.
     let sweeps = platform
         .state()
         .label_lists
         .iter()
         .filter(|label| **label == super::parent_label("bot-a"))
         .count();
-    assert_eq!(sweeps, 2, "the sweep lists the parent label twice");
+    assert_eq!(sweeps, 1, "one sweep lists the parent label");
 }
 
 /// `allow_spawns` on a running bot: the merged policy keeps the plan's
@@ -6517,54 +6593,350 @@ async fn a_guest_child_row_with_a_control_bearing_name_is_dropped() {
     assert!(manager.get(&child_id).is_none());
 }
 
-#[tokio::test]
-async fn has_active_child_holds_pause_while_a_child_bot_runs() {
-    let (_dir, _platform, manager) = setup();
-    let parent_id = format!("parent-{}", uuid::Uuid::new_v4().simple());
-    let child_id = format!("child-{}", uuid::Uuid::new_v4().simple());
-    let mut parent_spec = spec(&parent_id);
-    parent_spec.bots = true;
-    let parent = manager.spawn(&parent_spec).await.unwrap();
-    assert!(!super::replies::has_active_child(&manager, &parent_id));
+#[tokio::test(start_paused = true)]
+async fn reconcile_prunes_relay_checkpoints_when_record_has_none() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+    assert!(manager.get(&bot_id).unwrap().checkpoint_id.is_none());
 
-    let mut child_spec = spec(&child_id);
-    child_spec.name = "active-child".into();
-    let _child = manager
-        .spawn_brokered_child(&child_spec, &parent)
-        .await
-        .unwrap();
-    assert!(super::replies::has_active_child(&manager, &parent_id));
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    let cp3 = platform.external_checkpoint(&sandbox_id, true);
 
-    manager.pause(&child_id).await.unwrap();
-    assert!(!super::replies::has_active_child(&manager, &parent_id));
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert!(
+        !platform.state().checkpoints.contains_key(&cp1),
+        "oldest relay checkpoint is pruned"
+    );
+    assert!(
+        !platform.state().checkpoints.contains_key(&cp2),
+        "intermediate relay checkpoint is pruned"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&cp3),
+        "newest durable relay checkpoint is kept"
+    );
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(cp3.as_str())
+    );
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_replacement_sandbox_whose_install_failed_installs_on_the_next_wake() {
+async fn reconcile_prunes_relay_checkpoints_newer_than_stale_record() {
     let (_dir, platform, manager) = setup();
     let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
     manager.spawn(&spec(&bot_id)).await.unwrap();
-    let paused = manager.pause(&bot_id).await.unwrap();
-    let lost = paused.sandbox_id.unwrap();
-    platform.state().sandboxes.get_mut(&lost).unwrap().status = BotStatus::Stopped;
+    let stale = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    let newest = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert!(
+        platform.state().checkpoints.contains_key(&stale),
+        "recorded durable head stays protected across repeated boot prunes"
+    );
+    assert!(!platform.state().checkpoints.contains_key(&cp1));
+    assert!(!platform.state().checkpoints.contains_key(&cp2));
+    assert!(platform.state().checkpoints.contains_key(&newest));
+    let record = manager.get(&bot_id).unwrap();
+    assert_eq!(record.checkpoint_id.as_deref(), Some(stale.as_str()));
+    assert!(record.older_checkpoint_ids.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_keeps_pending_head_while_sweeping_older_external_checkpoints() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().pause_checkpoints_pending = true;
+    let pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+
+    assert!(
+        !platform.state().checkpoints.contains_key(&cp1),
+        "older external durable checkpoint is pruned"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&cp2),
+        "newest durable checkpoint stays as fallback behind the pending head"
+    );
+    assert!(
+        platform.state().checkpoints.contains_key(&pending),
+        "pending head is never deleted"
+    );
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(pending.as_str())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_skips_checkpoint_prune_while_sandbox_is_creating() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+    let cp1 = platform.external_checkpoint(&sandbox_id, true);
+    let cp2 = platform.external_checkpoint(&sandbox_id, true);
     platform
         .state()
-        .checkpoints
-        .insert(paused.checkpoint_id.unwrap(), "0.0.1".into());
-    platform.state().install_exit_code = version::NO_GUEST_EXIT_CODE;
-    manager
-        .ensure_running(&bot_id)
-        .await
-        .expect_err("the replacement's install fails");
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Creating;
 
-    platform.state().install_exit_code = 0;
-    let installs = platform.state().installs;
-    let woken = manager.ensure_running(&bot_id).await.unwrap();
-    let sandbox_id = woken.sandbox_id.unwrap();
-    assert_ne!(sandbox_id, lost);
-    assert_eq!(platform.state().installs, installs + 1);
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert!(
+        platform.state().checkpoints.contains_key(&cp1),
+        "older fallback checkpoint stays intact while restore sandbox is Creating"
+    );
+    assert!(platform.state().checkpoints.contains_key(&cp2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_persists_adopted_checkpoint_even_when_nothing_is_pruned() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+    let sole = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
     assert_eq!(
-        platform.state().guest_versions[&sandbox_id],
-        version::local_version()
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(sole.as_str()),
+        "adopted checkpoint is persisted even when stale is empty"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_promotes_newer_durable_winner_over_older_pending_head_and_records_fallback() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    platform.state().pause_checkpoints_pending = true;
+    let older_pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let newer_durable = platform.external_checkpoint(&sandbox_id, true);
+
+    manager.reconcile_on_boot().await.unwrap();
+
+    assert_eq!(
+        manager.get(&bot_id).unwrap().checkpoint_id.as_deref(),
+        Some(newer_durable.as_str()),
+        "an older non-durable head does not block promoting a newer durable winner"
+    );
+    assert!(platform.state().checkpoints.contains_key(&older_pending));
+
+    // And when a newer pending head IS preserved, the newest durable winner is recorded behind it.
+    let newer_pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    let rec = manager.get(&bot_id).unwrap();
+    assert_eq!(rec.checkpoint_id.as_deref(), Some(newer_pending.as_str()));
+    assert!(
+        rec.older_checkpoint_ids.contains(&newer_durable),
+        "durable fallback winner is recorded behind a newer pending head"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prune_inserts_durable_winner_chronologically_before_newer_pending_checkpoint() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let winner = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().pause_checkpoints_pending = true;
+    let p1 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let p2 = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+
+    let rec = manager.get(&bot_id).unwrap();
+    assert_eq!(rec.checkpoint_id.as_deref(), Some(p2.as_str()));
+    assert_eq!(
+        rec.older_checkpoint_ids,
+        vec![winner, p1],
+        "older durable winner sits chronologically before newer pending p1"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_enables_wake_on_request_and_pause_with_forwards_schedule() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+
+    manager.pause(&bot_id).await.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let scheduled = pa_sandbox::PauseOptions {
+        resume_at: Some("2026-12-16T00:00:00Z".to_string()),
+        resume_after_seconds: None,
+        wake_on_request: true,
+    };
+    manager.pause_with(&bot_id, &scheduled).await.unwrap();
+
+    let recorded = platform.state().pause_options.clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, sandbox_id);
+    assert_eq!(
+        recorded[0].1,
+        pa_sandbox::PauseOptions {
+            resume_at: None,
+            resume_after_seconds: None,
+            wake_on_request: true,
+        }
+    );
+    assert_eq!(recorded[1], (sandbox_id, scheduled));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_with_rejects_invalid_options_without_deleting_running_sandbox() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+
+    let err = manager
+        .pause_with(
+            &bot_id,
+            &pa_sandbox::PauseOptions {
+                resume_at: None,
+                resume_after_seconds: Some(0),
+                wake_on_request: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("resume_after_seconds"), "{err}");
+    assert_eq!(
+        platform.state().sandboxes[&sandbox_id].status,
+        BotStatus::Running,
+        "invalid options must fail before touching the running sandbox"
+    );
+    assert_eq!(platform.state().pauses, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn spawn_configures_always_restart_policy_and_automatic_checkpoints_prune_cleanly_on_pause() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    let bot = manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = bot.sandbox_id.unwrap();
+
+    let create = platform.state().creates.last().unwrap().clone();
+    assert_eq!(create.restart_policy.as_deref(), Some("always"));
+    assert_eq!(
+        create.checkpoint_interval_minutes,
+        Some(super::manager::BOT_CHECKPOINT_INTERVAL_MINUTES)
+    );
+    assert_eq!(
+        create.checkpoint_retention,
+        Some(super::manager::BOT_CHECKPOINT_RETENTION)
+    );
+
+    // Pause, resume, then simulate two automatic filesystem checkpoints taken while running.
+    let first_pause = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    let auto_fs_1 = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().memory_checkpoints.remove(&auto_fs_1);
+    let auto_fs_2 = platform.external_checkpoint(&sandbox_id, true);
+    platform.state().memory_checkpoints.remove(&auto_fs_2);
+
+    // Boot reconcile keeps both the recorded pause checkpoint and the newest auto FS checkpoint,
+    // while pruning the superseded intermediate automatic checkpoint.
+    manager.reconcile_on_boot().await.unwrap();
+    assert!(platform.state().checkpoints.contains_key(&first_pause));
+    assert!(!platform.state().checkpoints.contains_key(&auto_fs_1));
+    assert!(platform.state().checkpoints.contains_key(&auto_fs_2));
+
+    // The next pause supersedes both the prior pause checkpoint and the automatic FS checkpoint.
+    let second_pause = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    assert!(platform.state().checkpoints.contains_key(&second_pause));
+    assert!(!platform.state().checkpoints.contains_key(&first_pause));
+    assert!(!platform.state().checkpoints.contains_key(&auto_fs_2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_waits_out_in_place_restart_of_running_bot_without_abandoning_sandbox() {
+    let (_dir, platform, mut manager) = setup();
+    manager.set_restore_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    manager.pause(&bot_id).await.unwrap();
+    let running = manager.ensure_running(&bot_id).await.unwrap();
+    let sandbox_id = running.sandbox_id.unwrap();
+    assert_eq!(running.status, BotStatus::Running);
+    assert!(running.checkpoint_id.is_some());
+
+    // Platform auto-restart under the same sandbox_id reports PROVISIONING (Creating).
+    platform
+        .state()
+        .sandboxes
+        .get_mut(&sandbox_id)
+        .unwrap()
+        .status = BotStatus::Creating;
+    let platform_bg = Arc::clone(&platform);
+    let sb_bg = sandbox_id.clone();
+    tokio::spawn(async move {
+        // Recover after checkpoint_restore_timeout (5s) but well inside operation_budget (30s).
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        platform_bg
+            .state()
+            .sandboxes
+            .get_mut(&sb_bg)
+            .unwrap()
+            .status = BotStatus::Running;
+    });
+
+    let woken = manager.ensure_running(&bot_id).await.unwrap();
+    assert_eq!(
+        woken.sandbox_id.as_deref(),
+        Some(sandbox_id.as_str()),
+        "in-place platform restart of a Running bot keeps the same sandbox_id instead of abandoning it"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_newest_checkpoint_keeps_the_paused_sandbox_instead_of_rolling_back() {
+    let (_dir, platform, mut manager) = setup();
+    let bot = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.set_restore_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+    manager.spawn(&spec(&bot)).await.unwrap();
+    let durable_older = manager.pause(&bot).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot).await.unwrap();
+    let paused = manager.pause(&bot).await.unwrap();
+    let sandbox_id = paused.sandbox_id.unwrap();
+    let failed_newer = paused.checkpoint_id.unwrap();
+    assert_ne!(durable_older, failed_newer);
+
+    // Newest pause checkpoint failed while the paused sandbox still holds the latest state.
+    platform.state().failed_checkpoints.insert(failed_newer);
+    platform.state().resume_refused = true;
+
+    let err = manager.ensure_running(&bot).await.unwrap_err();
+    assert!(
+        err.to_string().contains("resume"),
+        "expected resume refusal error, got: {err:#}"
+    );
+    assert!(
+        platform.state().sandboxes.contains_key(&sandbox_id),
+        "paused sandbox must remain intact when newest checkpoint failed"
     );
 }
