@@ -154,8 +154,11 @@ impl BusyWaitSpinDetector {
                     has_bg_work || repeated_skeleton
                 }
             }
-            CellClass::Tier2StatusCheck => {
-                if has_bg_work {
+            CellClass::Tier2StatusCheck { has_inbox_read } => {
+                if has_inbox_read && output_has_real_inbox_messages(trimmed_stdout, false) {
+                    real_inbox_delivery = true;
+                    false
+                } else if has_bg_work {
                     let key = (normalize_status_key(code), combined_status_out);
                     let already_seen = self.seen_status_outputs.contains(&key);
                     self.seen_status_outputs.insert(key);
@@ -296,7 +299,7 @@ pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
 enum CellClass {
     Tier1NoOp,
     Tier1Probe { has_inbox_read: bool },
-    Tier2StatusCheck,
+    Tier2StatusCheck { has_inbox_read: bool },
     Work,
 }
 
@@ -350,7 +353,7 @@ fn classify_cell(code: &str) -> CellClass {
             has_tier2_status = true;
             continue;
         }
-        if is_readonly_display_statement(stmt) || is_bare_await_ident(stmt) {
+        if is_readonly_display_statement(stmt) {
             continue;
         }
         return CellClass::Work;
@@ -360,7 +363,7 @@ fn classify_cell(code: &str) -> CellClass {
         return CellClass::Tier1NoOp;
     }
     if has_tier2_status {
-        return CellClass::Tier2StatusCheck;
+        return CellClass::Tier2StatusCheck { has_inbox_read };
     }
     if has_tier1_probe {
         return CellClass::Tier1Probe { has_inbox_read };
@@ -390,19 +393,6 @@ fn has_mutating_python_call(code: &str) -> bool {
 fn is_import_statement(statement: &str) -> bool {
     let trimmed = statement.trim();
     trimmed.starts_with("import ") || trimmed.starts_with("from ") && trimmed.contains(" import ")
-}
-
-fn is_bare_await_ident(statement: &str) -> bool {
-    let Some(rest) = statement.trim().strip_prefix("await ") else {
-        return false;
-    };
-    let ident = rest.trim();
-    !ident.is_empty()
-        && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && ident
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
 fn is_simple_ident(s: &str) -> bool {
@@ -444,31 +434,97 @@ const SAFE_DISPLAY_CALLS: [&str; 28] = [
     "count",
 ];
 
-fn has_fstring_interpolation(expr: &str) -> bool {
+fn fstring_interpolations_only_use_allowed_calls(expr: &str, extra_allowed: &[&str]) -> bool {
     let bytes = expr.as_bytes();
-    for i in 0..bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"') && i > 0 {
-            let mut p = i;
-            while p > 0 && bytes[p - 1].is_ascii_alphabetic() {
-                p -= 1;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if byte == b'#' {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
             }
-            let prefix = &expr[p..i];
-            if !prefix.is_empty()
-                && prefix.len() <= 2
-                && (p == 0 || !(bytes[p - 1].is_ascii_alphanumeric() || bytes[p - 1] == b'_'))
-                && prefix.bytes().any(|c| matches!(c, b'f' | b'F'))
-            {
-                return true;
+            continue;
+        }
+        if !matches!(byte, b'\'' | b'"') {
+            idx += 1;
+            continue;
+        }
+        let mut prefix_start = idx;
+        while prefix_start > 0 && bytes[prefix_start - 1].is_ascii_alphabetic() {
+            prefix_start -= 1;
+        }
+        let prefix = &expr[prefix_start..idx];
+        let is_fstring = !prefix.is_empty()
+            && prefix.len() <= 2
+            && (prefix_start == 0
+                || !(bytes[prefix_start - 1].is_ascii_alphanumeric()
+                    || bytes[prefix_start - 1] == b'_'))
+            && prefix.bytes().any(|c| matches!(c, b'f' | b'F'));
+        let is_raw = prefix.bytes().any(|c| matches!(c, b'r' | b'R'));
+        let triple = idx + 2 < bytes.len() && bytes[idx + 1] == byte && bytes[idx + 2] == byte;
+        let content_start = idx + if triple { 3 } else { 1 };
+        let mut end = content_start;
+        while end < bytes.len() {
+            if !is_raw && bytes[end] == b'\\' && end + 1 < bytes.len() {
+                end += 2;
+                continue;
+            }
+            if triple {
+                if end + 2 < bytes.len()
+                    && bytes[end] == byte
+                    && bytes[end + 1] == byte
+                    && bytes[end + 2] == byte
+                {
+                    break;
+                }
+            } else if bytes[end] == byte {
+                break;
+            }
+            end += 1;
+        }
+        if is_fstring {
+            let inner = &expr[content_start..end.min(bytes.len())];
+            let mut inner_idx = 0;
+            let ib = inner.as_bytes();
+            while inner_idx < ib.len() {
+                if ib[inner_idx] == b'{' {
+                    if inner_idx + 1 < ib.len() && ib[inner_idx + 1] == b'{' {
+                        inner_idx += 2;
+                        continue;
+                    }
+                    let expr_start = inner_idx + 1;
+                    let mut depth = 1usize;
+                    inner_idx += 1;
+                    while inner_idx < ib.len() && depth > 0 {
+                        if ib[inner_idx] == b'{' {
+                            depth += 1;
+                        } else if ib[inner_idx] == b'}' {
+                            depth -= 1;
+                        }
+                        inner_idx += 1;
+                    }
+                    let slot = &inner[expr_start..inner_idx.saturating_sub(1)];
+                    if !has_only_allowed_calls_inner(slot, extra_allowed) {
+                        return false;
+                    }
+                } else {
+                    inner_idx += 1;
+                }
             }
         }
+        idx = end + if triple { 3 } else { 1 };
     }
-    false
+    true
 }
 
 fn has_only_allowed_calls(expr: &str, extra_allowed: &[&str]) -> bool {
-    if has_fstring_interpolation(expr) {
+    if !fstring_interpolations_only_use_allowed_calls(expr, extra_allowed) {
         return false;
     }
+    has_only_allowed_calls_inner(expr, extra_allowed)
+}
+
+fn has_only_allowed_calls_inner(expr: &str, extra_allowed: &[&str]) -> bool {
     let blanked = blank_literals_and_comments(expr);
     let bytes = blanked.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
@@ -762,13 +818,41 @@ fn is_readonly_shell_status(command: &str) -> bool {
         } else if basename == "gh" {
             is_readonly_gh_segment(&tokens)
         } else {
-            READONLY_CMDS.contains(&basename)
+            READONLY_CMDS.contains(&basename) || is_passive_shell_peek_segment(segment)
         };
         if !ok {
             return false;
         }
     }
     saw_segment
+}
+
+fn is_empty_inbox_label(mut label: &str) -> bool {
+    if let Some(rest) = label.strip_prefix('[') {
+        if let Some((ts, after)) = rest.split_once(']') {
+            if !ts.is_empty()
+                && ts
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ':' | '-' | 't' | 'z' | '.'))
+            {
+                label = after.trim_start();
+            }
+        }
+    }
+    matches!(
+        label,
+        "inbox"
+            | "msgs"
+            | "messages"
+            | "checking inbox"
+            | "inbox count"
+            | "inbox status"
+            | "inbox msgs"
+            | "inbox messages"
+            | "new messages"
+            | "pending messages"
+            | "unread messages"
+    )
 }
 
 fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool {
@@ -791,20 +875,17 @@ fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool
     ) {
         return false;
     }
-    if let Some((label, value)) = normalized
-        .rsplit_once(':')
-        .or_else(|| normalized.rsplit_once('='))
-    {
-        let label = label.trim();
-        let value = value.trim();
-        let short_inbox_label = !normalized.contains('\n')
-            && label.len() <= 28
-            && label.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | ':' | '[' | ']')
-            })
-            && (label.contains("inbox") || label.contains("msgs") || label.contains("messages"));
-        if short_inbox_label && matches!(value, "0" | "[]" | "0 []" | "none" | "empty") {
-            return false;
+    if !normalized.contains('\n') {
+        if let Some((label, value)) = normalized
+            .rsplit_once(':')
+            .or_else(|| normalized.rsplit_once('='))
+        {
+            let value = value.trim();
+            if is_empty_inbox_label(label.trim())
+                && matches!(value, "0" | "[]" | "0 []" | "none" | "empty")
+            {
+                return false;
+            }
         }
     }
     true
@@ -1041,18 +1122,31 @@ fn contains_shell_peek(command: &str) -> bool {
     if has_mutating_shell_cmd(command) {
         return false;
     }
-    let mut saw_peek = false;
+    let mut saw_proc_peek = false;
+    let mut saw_sleep = false;
+    let mut saw_filter = false;
     for segment in split_shell_segments(command) {
         if segment.trim().is_empty() {
             continue;
         }
-        if is_passive_shell_peek_segment(segment) {
-            saw_peek = true;
-        } else if !is_readonly_shell_status(segment) {
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            return false;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if segment.contains("ls /proc") || matches!(basename, "ps" | "pgrep") {
+            saw_proc_peek = true;
+        } else if basename == "sleep" {
+            saw_sleep = true;
+        } else if matches!(basename, "wc" | "grep" | "head" | "tail") {
+            saw_filter = true;
+        } else {
             return false;
         }
     }
-    saw_peek
+    // `ps`/`pgrep`/`ls /proc` (with optional pipe filters) or pure `sleep` are Tier-1 peeks;
+    // `sleep N; cat/tail/grep <file>` stays on Tier-2 so changing log output resets the streak.
+    saw_proc_peek || (saw_sleep && !saw_filter)
 }
 
 /// The whole statement is a no-op: `pass`, `...`, or a bare literal
