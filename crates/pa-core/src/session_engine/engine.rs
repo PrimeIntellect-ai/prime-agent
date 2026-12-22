@@ -1303,8 +1303,20 @@ impl SessionEngine {
             &self.reload_config.agent_dir,
         );
         let prompt_settings = settings.reopen();
-        let (mcp_skill_overrides, mcp_generic_servers, _) =
-            crate::resources::mcp_gating(settings.global_settings(), &self.reload_config.agent_dir);
+        let (mcp_skill_overrides, mcp_generic_servers, _) = if tokio::runtime::Handle::try_current()
+            .is_ok()
+        {
+            let global_settings = settings.global_settings().clone();
+            let agent_dir = self.reload_config.agent_dir.clone();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(move || crate::resources::mcp_gating(&global_settings, &agent_dir))
+                    .join()
+                    .expect("mcp_gating thread")
+            })
+        } else {
+            crate::resources::mcp_gating(settings.global_settings(), &self.reload_config.agent_dir)
+        };
         let mut extra_builtin_skill_overrides =
             self.reload_config.explicit_builtin_skill_overrides.clone();
         extra_builtin_skill_overrides.extend(mcp_skill_overrides);
