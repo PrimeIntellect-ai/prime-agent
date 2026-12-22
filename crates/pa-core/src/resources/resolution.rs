@@ -64,8 +64,12 @@ pub(crate) fn find_source_info(
     file_path: &Path,
 ) -> Option<SkillSourceInfo> {
     let normalized = file_path.display().to_string();
+    let canonical_target = crate::skills::loader::canonicalize_path(file_path);
     for (key, info) in index {
-        if *key == normalized {
+        let key_path = Path::new(key);
+        if key_path == file_path
+            || crate::skills::loader::canonicalize_path(key_path) == canonical_target
+        {
             return Some(SkillSourceInfo {
                 path: normalized,
                 ..info.clone()
@@ -73,7 +77,10 @@ pub(crate) fn find_source_info(
         }
     }
     for (key, info) in index {
-        if normalized.starts_with(&format!("{key}/")) {
+        let key_path = Path::new(key);
+        if file_path.starts_with(key_path)
+            || canonical_target.starts_with(crate::skills::loader::canonicalize_path(key_path))
+        {
             return Some(SkillSourceInfo {
                 path: normalized,
                 ..info.clone()
@@ -81,6 +88,30 @@ pub(crate) fn find_source_info(
         }
     }
     None
+}
+
+fn index_additional_paths(index: &mut SourceInfoIndex, paths: &[PathBuf]) {
+    for path in paths {
+        let key = path.display().to_string();
+        let canonical = crate::skills::loader::canonicalize_path(path);
+        let already_indexed = index.iter().any(|(existing, _)| {
+            let existing_path = Path::new(existing);
+            existing_path == path
+                || crate::skills::loader::canonicalize_path(existing_path) == canonical
+        });
+        if !already_indexed {
+            index.push((
+                key.clone(),
+                SkillSourceInfo {
+                    path: key,
+                    source: "cli".to_string(),
+                    scope: SkillSourceScope::Temporary,
+                    origin: SkillSourceOrigin::TopLevel,
+                    base_dir: None,
+                },
+            ));
+        }
+    }
 }
 
 /// Auto-discovered and package skill resources that point at a directory
@@ -112,15 +143,14 @@ pub(crate) fn enabled_paths(resources: &[ResolvedResource]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Deduplicate by canonicalized path, preserving first-seen order.
-pub(crate) fn merge_paths(primary: &[String], additional: &[String], cwd: &Path) -> Vec<String> {
+/// Deduplicate by canonicalized path, preserving first-seen order without re-trimming.
+fn merge_resolved_paths(groups: &[&[PathBuf]]) -> Vec<String> {
     let mut merged: Vec<String> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for entry in primary.iter().chain(additional) {
-        let resolved = resolve_resource_path(entry, cwd);
-        let canonical = crate::skills::loader::canonicalize_path(&resolved);
+    for path in groups.iter().flat_map(|group| group.iter()) {
+        let canonical = crate::skills::loader::canonicalize_path(path);
         if seen.insert(canonical) {
-            merged.push(resolved.display().to_string());
+            merged.push(path.display().to_string());
         }
     }
     merged
@@ -129,7 +159,7 @@ pub(crate) fn merge_paths(primary: &[String], additional: &[String], cwd: &Path)
 /// Resolve a resource path: tilde expansion, then cwd-relative
 /// absolutization.
 fn resolve_resource_path(input: &str, cwd: &Path) -> PathBuf {
-    let expanded = pa_types::platform::expand_tilde(input.trim());
+    let expanded = pa_types::platform::expand_tilde(input);
     if expanded.is_absolute() {
         return expanded;
     }
@@ -144,13 +174,6 @@ pub(crate) struct ResolutionOutput {
     pub skill_paths: Vec<String>,
     pub prompt_paths: Vec<String>,
     pub source_infos: SourceInfoIndex,
-}
-
-fn as_strings(paths: &[PathBuf]) -> Vec<String> {
-    paths
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect()
 }
 
 pub(crate) fn resolve_session_resources(
@@ -171,7 +194,20 @@ pub(crate) fn resolve_session_resources(
     index_source_infos(&mut source_infos, &resolved.prompts);
     index_source_infos(&mut source_infos, &resolved.themes);
 
-    let enabled_prompts = as_strings(&enabled_paths(&resolved.prompts));
+    let additional_prompts: Vec<PathBuf> = options
+        .additional_prompt_paths
+        .iter()
+        .map(|entry| resolve_resource_path(entry, &options.cwd))
+        .collect();
+    let additional_skills: Vec<PathBuf> = options
+        .additional_skill_paths
+        .iter()
+        .map(|entry| resolve_resource_path(entry, &options.cwd))
+        .collect();
+    index_additional_paths(&mut source_infos, &additional_skills);
+    index_additional_paths(&mut source_infos, &additional_prompts);
+
+    let enabled_prompts = enabled_paths(&resolved.prompts);
     // Skill loading is first-wins by name, and bundled skills win every name
     // collision: they load ahead of every other source, explicit paths
     // included. The loser's collision diagnostic names the settings line
@@ -181,35 +217,22 @@ pub(crate) fn resolve_session_resources(
         .iter()
         .filter(|resource| resource.enabled())
         .partition(|resource| resource.metadata.source == MetadataSource::Builtin);
-    let skill_path_strings = |resources: Vec<&ResolvedResource>| -> Vec<String> {
-        resources
-            .into_iter()
-            .map(|resource| map_skill_path(resource).display().to_string())
-            .collect()
+    let skill_path_bufs = |resources: Vec<&ResolvedResource>| -> Vec<PathBuf> {
+        resources.into_iter().map(map_skill_path).collect()
     };
-    let builtin_skills = skill_path_strings(builtin_skills);
-    let other_skills = skill_path_strings(other_skills);
+    let builtin_skills = skill_path_bufs(builtin_skills);
+    let other_skills = skill_path_bufs(other_skills);
 
     let prompt_paths = if options.no_prompt_templates {
-        merge_paths(&[], &options.additional_prompt_paths, &options.cwd)
+        merge_resolved_paths(&[&additional_prompts])
     } else {
-        merge_paths(
-            &enabled_prompts,
-            &options.additional_prompt_paths,
-            &options.cwd,
-        )
+        merge_resolved_paths(&[&enabled_prompts, &additional_prompts])
     };
 
     let skill_paths = if options.no_skills {
-        merge_paths(&[], &options.additional_skill_paths, &options.cwd)
+        merge_resolved_paths(&[&additional_skills])
     } else {
-        let primary = [
-            builtin_skills,
-            options.additional_skill_paths.clone(),
-            other_skills,
-        ]
-        .concat();
-        merge_paths(&primary, &[], &options.cwd)
+        merge_resolved_paths(&[&builtin_skills, &additional_skills, &other_skills])
     };
 
     Ok(ResolutionOutput {

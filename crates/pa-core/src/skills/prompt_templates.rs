@@ -202,7 +202,7 @@ pub struct LoadPromptTemplatesOptions {
 }
 
 fn resolve_prompt_path(path: &str, cwd: &Path) -> PathBuf {
-    let normalized = pa_types::platform::expand_tilde(path.trim());
+    let normalized = pa_types::platform::expand_tilde(path);
     if normalized.is_absolute() {
         normalized
     } else {
