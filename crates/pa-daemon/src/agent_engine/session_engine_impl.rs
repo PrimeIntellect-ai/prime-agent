@@ -1341,7 +1341,7 @@ impl SessionEngine for AgentSessionEngine {
                 "prompts": prompts,
                 "themes": [],
                 "diagnostics": {
-                    "skills": engine.skill_diagnostics,
+                    "skills": engine.skill_diagnostics_snapshot(),
                     "prompts": [],
                     "themes": [],
                 },

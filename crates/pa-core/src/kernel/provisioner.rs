@@ -174,6 +174,7 @@ pub struct IpythonKernelProvisioner {
 struct ProvisionerInner {
     cwd: PathBuf,
     options: IpythonKernelProvisionerOptions,
+    python_skills: std::sync::RwLock<Vec<KernelPythonSkill>>,
     /// Written only by the owner task (see [`owner`]); the getters read it.
     state: Arc<Mutex<owner::OwnerState>>,
     commands: mpsc::UnboundedSender<owner::Command>,
@@ -203,6 +204,7 @@ impl IpythonKernelProvisioner {
         Self {
             inner: Arc::new(ProvisionerInner {
                 cwd: cwd.into(),
+                python_skills: std::sync::RwLock::new(options.python_skills.clone()),
                 options,
                 state: Arc::new(Mutex::new(owner::OwnerState::default())),
                 commands,
@@ -296,10 +298,22 @@ impl IpythonKernelProvisioner {
     }
 
     /// The Python skills pre-imported at kernel bootstrap.
+    pub fn replace_python_skills(&self, skills: Vec<KernelPythonSkill>) {
+        *self
+            .inner
+            .python_skills
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = skills;
+    }
+
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn python_skills(&self) -> &[KernelPythonSkill] {
-        &self.inner.options.python_skills
+    pub(crate) fn python_skills(&self) -> Vec<KernelPythonSkill> {
+        self.inner
+            .python_skills
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Result of reviving a prior session's namespace on the last kernel start.
@@ -589,8 +603,13 @@ async fn start_kernel_impl(
     let snapshot_dir = options.snapshot_dir.clone();
     // The bounded-await default keys on the bash.completed host handler:
     // one source of truth (the registry the daemon registers the notice in).
+    let live_python_skills = inner
+        .python_skills
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let bootstrap_code = build_rlm_bootstrap_code(
-        &options.python_skills,
+        &live_python_skills,
         options
             .host_handlers
             .get(BASH_COMPLETED_REQUEST_TYPE)
@@ -625,7 +644,7 @@ async fn start_kernel_impl(
         env,
         session_id: options.session_id.clone(),
         host_handlers: options.host_handlers.clone(),
-        python_skills: options.python_skills.clone(),
+        python_skills: live_python_skills,
         on_background_work_settled: options.on_background_work_settled.clone(),
         pending_detached_completions: Some(Arc::clone(&inner.pending_detached_completions)),
         snapshot,

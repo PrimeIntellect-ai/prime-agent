@@ -140,7 +140,7 @@ pub struct SessionEngineConfig {
 struct ResourceReloadConfig {
     cwd: PathBuf,
     agent_dir: PathBuf,
-    extra_builtin_skill_overrides: Vec<String>,
+    explicit_builtin_skill_overrides: Vec<String>,
     additional_skill_paths: Vec<String>,
     additional_prompt_paths: Vec<String>,
     hidden_controller_skills: Vec<&'static str>,
@@ -149,7 +149,9 @@ struct ResourceReloadConfig {
 pub struct ReloadedResources {
     pub skills: Vec<crate::skills::Skill>,
     pub model_visible_skills: Vec<crate::skills::Skill>,
+    pub skill_diagnostics: Vec<crate::skills::ResourceDiagnostic>,
     pub prompt_templates: Vec<PromptTemplate>,
+    pub generic_mcp_servers: Vec<String>,
     pub settings: crate::settings::SettingsManager,
 }
 
@@ -160,6 +162,7 @@ pub struct SessionEngine {
     /// Skill-loading diagnostics; the connection resource snapshot
     /// surfaces them.
     pub skill_diagnostics: Vec<crate::skills::ResourceDiagnostic>,
+    live_skill_diagnostics: std::sync::RwLock<Vec<crate::skills::ResourceDiagnostic>>,
     pub prompt_templates: Vec<PromptTemplate>,
     live_prompt_templates: std::sync::RwLock<Vec<PromptTemplate>>,
     pub agents_files: Vec<crate::resources::ContextFile>,
@@ -396,9 +399,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .mcp_manager
         .take()
         .unwrap_or_else(|| std::sync::Arc::new(std::sync::Mutex::new(built_manager)));
-    let mut extra_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
+    let explicit_builtin_skill_overrides = config.extra_builtin_skill_overrides.clone();
+    let mut extra_builtin_skill_overrides = explicit_builtin_skill_overrides.clone();
     extra_builtin_skill_overrides.extend(mcp_skill_overrides);
-    let reload_extra_builtin_skill_overrides = extra_builtin_skill_overrides.clone();
     let resources = load_resources(ResourceLoaderOptions {
         cwd: cwd.clone(),
         agent_dir: config.agent_dir.clone(),
@@ -1156,6 +1159,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         session,
         live_skills: std::sync::RwLock::new(resources.skills.clone()),
         skills: resources.skills,
+        live_skill_diagnostics: std::sync::RwLock::new(resources.skill_diagnostics.clone()),
         skill_diagnostics: resources.skill_diagnostics,
         live_prompt_templates: std::sync::RwLock::new(resources.prompts.clone()),
         prompt_templates: resources.prompts,
@@ -1165,7 +1169,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         reload_config: ResourceReloadConfig {
             cwd: config.cwd,
             agent_dir: config.agent_dir,
-            extra_builtin_skill_overrides: reload_extra_builtin_skill_overrides,
+            explicit_builtin_skill_overrides,
             additional_skill_paths: config.additional_skill_paths,
             additional_prompt_paths: config.additional_prompt_paths,
             hidden_controller_skills,
@@ -1271,6 +1275,14 @@ impl SessionEngine {
     }
 
     #[must_use]
+    pub fn skill_diagnostics_snapshot(&self) -> Vec<crate::skills::ResourceDiagnostic> {
+        self.live_skill_diagnostics
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[must_use]
     pub fn prompt_templates_snapshot(&self) -> Vec<PromptTemplate> {
         self.live_prompt_templates
             .read()
@@ -1278,9 +1290,9 @@ impl SessionEngine {
             .clone()
     }
 
-    /// Re-discover skills and prompt templates from disk using the session's
-    /// original resource-loader options and fresh settings. Synchronous so
-    /// callers can run it off the async runtime (`spawn_blocking`).
+    /// Re-discover skills, diagnostics, MCP gating, and prompt templates from
+    /// disk using the session's original explicit loader options and fresh
+    /// settings. Synchronous so callers can run it off the async runtime.
     ///
     /// # Errors
     ///
@@ -1291,11 +1303,17 @@ impl SessionEngine {
             &self.reload_config.agent_dir,
         );
         let prompt_settings = settings.reopen();
+        let (mcp_skill_overrides, mcp_generic_servers, _) =
+            crate::resources::mcp_gating(settings.global_settings(), &self.reload_config.agent_dir);
+        let mut extra_builtin_skill_overrides =
+            self.reload_config.explicit_builtin_skill_overrides.clone();
+        extra_builtin_skill_overrides.extend(mcp_skill_overrides);
+        let generic_mcp_servers = mcp_generic_servers;
         let resources = load_resources(ResourceLoaderOptions {
             cwd: self.reload_config.cwd.clone(),
             agent_dir: self.reload_config.agent_dir.clone(),
             settings: Some(settings),
-            extra_builtin_skill_overrides: self.reload_config.extra_builtin_skill_overrides.clone(),
+            extra_builtin_skill_overrides,
             additional_skill_paths: self.reload_config.additional_skill_paths.clone(),
             additional_prompt_paths: self.reload_config.additional_prompt_paths.clone(),
             no_skills: false,
@@ -1317,18 +1335,25 @@ impl SessionEngine {
         Ok(ReloadedResources {
             skills: resources.skills,
             model_visible_skills,
+            skill_diagnostics: resources.skill_diagnostics,
             prompt_templates: resources.prompts,
+            generic_mcp_servers,
             settings: prompt_settings,
         })
     }
 
-    /// Apply freshly discovered skills and prompt templates to the live engine,
-    /// `AgentSession` expansion tables, and system prompt (`<available_skills>`).
+    /// Apply freshly discovered skills, diagnostics, kernel Python skills, and
+    /// prompt templates to the live engine, `AgentSession`, provisioner, and
+    /// system prompt (`<available_skills>`).
     pub async fn apply_reloaded_skills_and_prompts(&self, reloaded: ReloadedResources) {
         self.live_skills
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone_from(&reloaded.skills);
+        self.live_skill_diagnostics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&reloaded.skill_diagnostics);
         self.live_prompt_templates
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1336,6 +1361,10 @@ impl SessionEngine {
         self.session.replace_skills(reloaded.skills);
         self.session
             .replace_prompt_templates(reloaded.prompt_templates);
+        self.provisioner
+            .replace_python_skills(super::runtime_wiring::kernel_python_skills(
+                &reloaded.model_visible_skills,
+            ));
 
         let model_info = self
             .current_model_info
@@ -1345,6 +1374,7 @@ impl SessionEngine {
         let (system_prompt, _) = {
             let mut inputs = self.system_prompt_inputs.lock().await;
             inputs.skills = reloaded.model_visible_skills;
+            inputs.generic_mcp_servers = reloaded.generic_mcp_servers;
             inputs.settings = reloaded.settings;
             inputs.build(&model_info)
         };
