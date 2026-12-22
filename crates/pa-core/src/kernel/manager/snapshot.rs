@@ -491,25 +491,15 @@ impl Inner {
                 return Some(self.refuse_restore(&detail, cfg.path.clone()));
             }
             Err(AuthFailure::Transient(detail)) => {
-                self.append_diagnostic(&format!("state restore deferred: {detail}"));
-                {
-                    let mut g = lock(&self.guarded);
-                    g.restore_failure = Some(detail.clone());
-                    g.pending_restore = false;
-                    if !protocol_repair {
-                        g.restore_boot_hold = Some(g.completed_executions);
-                    }
-                    g.restore_incomplete = true;
-                }
+                let deferred = self.defer_restore_over_verified_payload(
+                    &detail,
+                    cfg.path.clone(),
+                    protocol_repair,
+                );
                 return if protocol_repair {
                     None
                 } else {
-                    Some(RestoreResult {
-                        restored: Vec::new(),
-                        failed: Vec::new(),
-                        load_error: Some(detail),
-                        path: cfg.path,
-                    })
+                    Some(deferred)
                 };
             }
         }) else {
