@@ -951,8 +951,8 @@ fn conpty_bare_esc_and_shifted_punctuation_decode_shift_enter_and_bracketed_past
     let seq = vec![
         esc_press(),
         char_press('['),
-        char_press('1'),
-        char_press('3'),
+        Event::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::SHIFT)),
+        Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::SHIFT)),
         Event::Key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::SHIFT)),
         char_press('2'),
         char_press('u'),

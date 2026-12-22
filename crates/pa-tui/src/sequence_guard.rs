@@ -141,7 +141,8 @@ fn continuation_bytes(event: &Event) -> Option<Vec<u8>> {
         // (`char_code_to_event`), everything printable is itself.
         (KeyCode::Char(c), m)
             if m.is_empty()
-                || (m == KeyModifiers::SHIFT && (c.is_uppercase() || c.is_ascii_punctuation())) =>
+                || (m == KeyModifiers::SHIFT
+                    && (c.is_uppercase() || c.is_ascii_punctuation() || c.is_ascii_digit())) =>
         {
             Some(c.to_string().into_bytes())
         }
