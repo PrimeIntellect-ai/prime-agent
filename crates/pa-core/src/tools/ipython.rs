@@ -621,12 +621,17 @@ pub async fn execute_ipython(
 }
 
 fn foreground_spin_output(r: &ExecuteResult) -> String {
-    match (r.stdout.is_empty(), r.result.as_deref()) {
-        (true, None) => String::new(),
-        (false, None) => r.stdout.clone(),
-        (true, Some(res)) => res.to_string(),
-        (false, Some(res)) => format!("{}\n{res}", r.stdout),
+    let mut parts: Vec<&str> = Vec::new();
+    if !r.stdout.is_empty() {
+        parts.push(r.stdout.as_str());
     }
+    if !r.stderr.is_empty() {
+        parts.push(r.stderr.as_str());
+    }
+    if let Some(res) = r.result.as_deref().filter(|res| !res.is_empty()) {
+        parts.push(res);
+    }
+    parts.join("\n")
 }
 
 fn observe_spin(options: &IpythonToolOptions, code: &str, output: &str) -> busy_wait::SpinAction {

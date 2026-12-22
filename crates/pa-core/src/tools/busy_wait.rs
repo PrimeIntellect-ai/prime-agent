@@ -396,6 +396,58 @@ fn is_simple_ident(s: &str) -> bool {
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
 }
 
+fn has_only_readonly_display_calls(expr: &str) -> bool {
+    const SAFE_CALLS: [&str; 28] = [
+        "print",
+        "len",
+        "str",
+        "repr",
+        "type",
+        "bool",
+        "int",
+        "float",
+        "sorted",
+        "list",
+        "dict",
+        "tuple",
+        "min",
+        "max",
+        "poll",
+        "tail",
+        "output",
+        "get",
+        "keys",
+        "values",
+        "items",
+        "strip",
+        "splitlines",
+        "split",
+        "join",
+        "startswith",
+        "endswith",
+        "count",
+    ];
+    let blanked = blank_literals_and_comments(expr);
+    let bytes = blanked.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'(' {
+            continue;
+        }
+        let mut start = idx;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        if start == idx {
+            continue;
+        }
+        let callee = &blanked[start..idx];
+        if !SAFE_CALLS.contains(&callee) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_readonly_display_statement(statement: &str) -> bool {
     let trimmed = statement.trim();
     if bash_command_literals(trimmed)
@@ -405,7 +457,7 @@ fn is_readonly_display_statement(statement: &str) -> bool {
         return false;
     }
     if trimmed.starts_with("print(") && trimmed.ends_with(')') {
-        return !has_mutating_python_call(trimmed);
+        return !has_mutating_python_call(trimmed) && has_only_readonly_display_calls(trimmed);
     }
     if let Some(after_for) = trimmed.strip_prefix("for ") {
         if let Some((header, body)) = after_for.split_once(':') {
@@ -416,7 +468,10 @@ fn is_readonly_display_statement(statement: &str) -> bool {
                 }
                 return false;
             }
-            if body.starts_with("print(") && body.ends_with(')') && !has_mutating_python_call(body)
+            if body.starts_with("print(")
+                && body.ends_with(')')
+                && !has_mutating_python_call(body)
+                && has_only_readonly_display_calls(body)
             {
                 return true;
             }
@@ -471,10 +526,36 @@ fn is_readonly_git_segment(tokens: &[&str]) -> bool {
             break;
         }
     }
-    matches!(
-        tokens.get(i).copied(),
-        Some("status" | "diff" | "log" | "rev-parse" | "branch" | "show")
-    )
+    let Some(subcmd) = tokens.get(i).copied() else {
+        return false;
+    };
+    let rest = &tokens[i + 1..];
+    if rest
+        .iter()
+        .any(|arg| *arg == "--output" || arg.starts_with("--output="))
+    {
+        return false;
+    }
+    match subcmd {
+        "status" | "diff" | "log" | "rev-parse" | "show" => true,
+        "branch" => {
+            rest.is_empty()
+                || rest.iter().all(|arg| {
+                    matches!(
+                        *arg,
+                        "--show-current"
+                            | "--list"
+                            | "-a"
+                            | "-r"
+                            | "-v"
+                            | "-vv"
+                            | "--all"
+                            | "--remotes"
+                    )
+                })
+        }
+        _ => false,
+    }
 }
 
 fn is_readonly_gh_segment(tokens: &[&str]) -> bool {
@@ -526,22 +607,29 @@ fn is_readonly_shell_status(command: &str) -> bool {
     const READONLY_CMDS: [&str; 9] = [
         "ls", "stat", "wc", "date", "test", "tail", "head", "cat", "grep",
     ];
-    let first_seg = command
-        .split([';', '|', '&', '\n'])
-        .find(|seg| !seg.trim().is_empty())
-        .unwrap_or_default();
-    let tokens = segment_command_tokens(first_seg);
-    let Some(cmd) = tokens.first().copied() else {
-        return false;
-    };
-    let basename = cmd.rsplit('/').next().unwrap_or(cmd);
-    if basename == "git" {
-        return is_readonly_git_segment(&tokens);
+    let mut saw_segment = false;
+    for segment in command.split([';', '|', '&', '\n']) {
+        if segment.trim().is_empty() {
+            continue;
+        }
+        saw_segment = true;
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            return false;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        let ok = if basename == "git" {
+            is_readonly_git_segment(&tokens)
+        } else if basename == "gh" {
+            is_readonly_gh_segment(&tokens)
+        } else {
+            READONLY_CMDS.contains(&basename)
+        };
+        if !ok {
+            return false;
+        }
     }
-    if basename == "gh" {
-        return is_readonly_gh_segment(&tokens);
-    }
-    READONLY_CMDS.contains(&basename)
+    saw_segment
 }
 
 fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool {
@@ -561,11 +649,19 @@ fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool
     if matches!(
         normalized.as_str(),
         "[]" | "0" | "none" | "0 []" | "no messages" | "empty"
-    ) || normalized.ends_with(": 0")
-        || normalized.ends_with(": []")
-        || normalized.ends_with(": 0 []")
-        || normalized.ends_with("= 0")
-        || normalized.ends_with("= []")
+    ) {
+        return false;
+    }
+    let is_inbox_status_banner = !normalized.contains('\n')
+        && (normalized.contains("inbox")
+            || normalized.contains("msgs")
+            || normalized.contains("messages"));
+    if is_inbox_status_banner
+        && (normalized.ends_with(": 0")
+            || normalized.ends_with(": []")
+            || normalized.ends_with(": 0 []")
+            || normalized.ends_with("= 0")
+            || normalized.ends_with("= []"))
     {
         return false;
     }
@@ -1538,5 +1634,47 @@ mod tests {
             d.observe_with_output(poll, "checking inbox: 0 []", true),
             SpinAction::Warn
         );
+    }
+
+    #[test]
+    fn compound_shell_with_unknown_script_and_mutating_git_flags_are_work() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("await bash('cat status.txt; ./run-tests.sh')", "ok", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('git branch -D old-branch')", "Deleted", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('git diff --output=/tmp/a.patch')", "", true),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn print_with_arbitrary_side_effect_call_is_work_and_real_inbox_ending_in_zero_resets() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("print(next(chunks))\njob.poll()", "chunk", true),
+                SpinAction::None
+            );
+        }
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        let poll = "msgs = await rlm.inbox.read()\nfor m in msgs:\n    print(m.text)";
+        for _ in 0..3 {
+            assert_eq!(d2.observe_with_output(poll, "", true), SpinAction::None);
+        }
+        // Real message text ending in `: 0` must reset the streak rather than trip Warn!
+        assert_eq!(
+            d2.observe_with_output(poll, "worker finished: 0", true),
+            SpinAction::None
+        );
+        assert_eq!(d2.observe_with_output(poll, "", true), SpinAction::None);
     }
 }
