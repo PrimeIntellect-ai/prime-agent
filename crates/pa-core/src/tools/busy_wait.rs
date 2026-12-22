@@ -84,7 +84,7 @@ pub struct BusyWaitSpinDetector {
     streak: u32,
     warned: bool,
     last_skeleton: Option<String>,
-    seen_status_outputs: std::collections::HashSet<(String, String)>,
+    last_status_outputs: std::collections::HashMap<String, String>,
 }
 
 impl BusyWaitSpinDetector {
@@ -97,7 +97,7 @@ impl BusyWaitSpinDetector {
         self.streak = 0;
         self.warned = false;
         self.last_skeleton = None;
-        self.seen_status_outputs.clear();
+        self.last_status_outputs.clear();
     }
 
     pub fn observe(&mut self, code: &str, has_bg_work: bool) -> SpinAction {
@@ -138,11 +138,15 @@ impl BusyWaitSpinDetector {
             CellClass::Tier1NoOp => has_bg_work || repeated_skeleton,
             CellClass::Tier1Probe { has_inbox_read } => {
                 if has_inbox_read {
-                    let key = (normalize_status_key(code), trimmed_stdout.to_string());
-                    let repeated_inbox_out =
-                        !trimmed_stdout.is_empty() && self.seen_status_outputs.contains(&key);
+                    let key = normalize_status_key(code);
+                    let repeated_inbox_out = !trimmed_stdout.is_empty()
+                        && self
+                            .last_status_outputs
+                            .get(&key)
+                            .is_some_and(|prev| prev == trimmed_stdout);
                     if !trimmed_stdout.is_empty() {
-                        self.seen_status_outputs.insert(key);
+                        self.last_status_outputs
+                            .insert(key, trimmed_stdout.to_string());
                     }
                     if output_has_real_inbox_messages(trimmed_stdout, repeated_inbox_out) {
                         real_inbox_delivery = true;
@@ -155,13 +159,16 @@ impl BusyWaitSpinDetector {
                 }
             }
             CellClass::Tier2StatusCheck { has_inbox_read } => {
-                if has_inbox_read && output_has_real_inbox_messages(trimmed_stdout, false) {
+                if has_inbox_read && has_explicit_inbox_delivery_marker(trimmed_stdout) {
                     real_inbox_delivery = true;
                     false
                 } else if has_bg_work {
-                    let key = (normalize_status_key(code), combined_status_out);
-                    let already_seen = self.seen_status_outputs.contains(&key);
-                    self.seen_status_outputs.insert(key);
+                    let key = normalize_status_key(code);
+                    let already_seen = self
+                        .last_status_outputs
+                        .get(&key)
+                        .is_some_and(|prev| prev == &combined_status_out);
+                    self.last_status_outputs.insert(key, combined_status_out);
                     already_seen
                 } else {
                     false
@@ -176,7 +183,7 @@ impl BusyWaitSpinDetector {
             self.streak = 0;
             self.warned = false;
             if matches!(class, CellClass::Work) || real_inbox_delivery {
-                self.seen_status_outputs.clear();
+                self.last_status_outputs.clear();
             }
         }
         self.last_skeleton = Some(skeleton);
@@ -494,17 +501,32 @@ fn fstring_interpolations_only_use_allowed_calls(expr: &str, extra_allowed: &[&s
                     }
                     let expr_start = inner_idx + 1;
                     let mut depth = 1usize;
+                    let mut slot_quote: Option<u8> = None;
                     inner_idx += 1;
                     while inner_idx < ib.len() && depth > 0 {
-                        if ib[inner_idx] == b'{' {
+                        let ch = ib[inner_idx];
+                        if let Some(q) = slot_quote {
+                            if ch == b'\\' && inner_idx + 1 < ib.len() {
+                                inner_idx += 2;
+                                continue;
+                            }
+                            if ch == q {
+                                slot_quote = None;
+                            }
+                        } else if matches!(ch, b'\'' | b'"') {
+                            slot_quote = Some(ch);
+                        } else if ch == b'{' {
                             depth += 1;
-                        } else if ib[inner_idx] == b'}' {
+                        } else if ch == b'}' {
                             depth -= 1;
                         }
                         inner_idx += 1;
                     }
-                    let slot = &inner[expr_start..inner_idx.saturating_sub(1)];
-                    if !has_only_allowed_calls_inner(slot, extra_allowed) {
+                    if depth > 0 || inner_idx <= expr_start {
+                        return false;
+                    }
+                    let slot = &inner[expr_start..inner_idx - 1];
+                    if !has_only_allowed_calls(slot, extra_allowed) {
                         return false;
                     }
                 } else {
@@ -637,7 +659,10 @@ fn is_tier2_status_statement(statement: &str) -> bool {
         "os.listdir(",
     ];
     let commands = bash_command_literals(statement);
-    if commands.iter().any(|cmd| has_mutating_shell_cmd(cmd)) {
+    if commands
+        .iter()
+        .any(|cmd| has_mutating_shell_cmd(cmd) || !is_readonly_shell_status(cmd))
+    {
         return false;
     }
     if !has_only_readonly_status_calls(statement) {
@@ -650,7 +675,7 @@ fn is_tier2_status_statement(statement: &str) -> bool {
     if blanked.contains("open(") && blanked.contains(".read(") {
         return true;
     }
-    !commands.is_empty() && commands.iter().all(|cmd| is_readonly_shell_status(cmd))
+    !commands.is_empty()
 }
 
 fn split_shell_segments(command: &str) -> Vec<&str> {
@@ -855,14 +880,17 @@ fn is_empty_inbox_label(mut label: &str) -> bool {
     )
 }
 
+fn has_explicit_inbox_delivery_marker(trimmed_out: &str) -> bool {
+    trimmed_out.contains("<harness_notice")
+        || trimmed_out.contains("RLMInboxMessage(")
+        || trimmed_out.contains("inbox_class=")
+}
+
 fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool {
     if trimmed_out.is_empty() {
         return false;
     }
-    if trimmed_out.contains("<harness_notice")
-        || trimmed_out.contains("RLMInboxMessage(")
-        || trimmed_out.contains("inbox_class=")
-    {
+    if has_explicit_inbox_delivery_marker(trimmed_out) {
         return true;
     }
     if repeated_out {
@@ -2025,6 +2053,33 @@ mod tests {
                     &format!("step {i}"),
                     true,
                 ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_fstring_does_not_panic_and_alternating_tier2_status_resets() {
+        let mut d = BusyWaitSpinDetector::default();
+        assert_eq!(
+            d.observe_with_output("print(f'{')", "", true),
+            SpinAction::None
+        );
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    "if not os.path.exists('out'): await bash('./run-tests.sh')",
+                    "ok",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+        let mut d2 = BusyWaitSpinDetector::default();
+        for i in 0..10 {
+            let out = if i % 2 == 0 { "building" } else { "testing" };
+            assert_eq!(
+                d2.observe_with_output("await bash('cat /tmp/stage.txt')", out, true),
                 SpinAction::None
             );
         }
