@@ -234,6 +234,16 @@ pub fn transform_messages_with_normalizer(
                             if is_same_model {
                                 return vec![block.clone()];
                             }
+                            if model.api == "openai-completions" && model.reasoning {
+                                return vec![AssistantContent::Thinking(
+                                    crate::types::ThinkingContent {
+                                        thinking: thinking.thinking.clone(),
+                                        thinking_signature: None,
+                                        redacted: None,
+                                        rest: Map::default(),
+                                    },
+                                )];
+                            }
                             vec![AssistantContent::Text(TextContent {
                                 text: thinking.thinking.clone(),
                                 text_signature: None,
@@ -608,5 +618,74 @@ mod tests {
             user("again"),
         ];
         assert_eq!(transformed, expected);
+    }
+
+    #[test]
+    fn cross_model_switch_to_openai_completions_reasoning_preserves_thinking_without_foreign_sig() {
+        let target = Model {
+            id: "intellect-4".into(),
+            name: "INTELLECT-4".into(),
+            provider: "prime-inference".into(),
+            api: "openai-completions".into(),
+            reasoning: true,
+            ..test_model()
+        };
+        let sources = [
+            (
+                "glm-4.7",
+                "prime-inference",
+                "openai-completions",
+                Some("reasoning"),
+            ),
+            (
+                "claude-opus-4-6",
+                "anthropic",
+                "anthropic-messages",
+                Some("anthropic-sig"),
+            ),
+            (
+                "intellect-4-free",
+                "prime-inference",
+                "openai-completions",
+                None,
+            ),
+        ];
+        for (src_id, src_prov, src_api, sig) in sources {
+            let mut msg = assistant(
+                vec![
+                    AssistantContent::Thinking(crate::types::ThinkingContent {
+                        thinking: "INTERNAL_COT".into(),
+                        thinking_signature: sig.map(str::to_string),
+                        redacted: None,
+                        rest: Map::default(),
+                    }),
+                    text("Visible reply."),
+                ],
+                StopReason::Stop,
+            );
+            msg.model = src_id.into();
+            msg.provider = src_prov.into();
+            msg.api = src_api.into();
+            let out = transform_messages_with_normalizer(
+                &[Message::Assistant(msg)],
+                &target,
+                false,
+                &|_, _, _| None,
+            );
+            let Message::Assistant(replayed) = &out[0] else {
+                panic!("expected assistant message");
+            };
+            assert_eq!(replayed.content.len(), 2);
+            match &replayed.content[0] {
+                AssistantContent::Thinking(t) => {
+                    assert_eq!(t.thinking, "INTERNAL_COT");
+                    assert_eq!(t.thinking_signature, None);
+                }
+                other => panic!("expected Thinking block for {src_id}, got {other:?}"),
+            }
+            assert!(
+                matches!(&replayed.content[1], AssistantContent::Text(t) if t.text == "Visible reply.")
+            );
+        }
     }
 }
