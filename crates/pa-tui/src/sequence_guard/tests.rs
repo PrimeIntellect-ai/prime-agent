@@ -945,3 +945,36 @@ fn a_split_shift_enter_inserts_a_newline_in_the_editor() {
         "the newline press never submits"
     );
 }
+
+#[test]
+fn conpty_bare_esc_and_shifted_punctuation_decode_shift_enter_and_bracketed_paste() {
+    let seq = vec![
+        esc_press(),
+        char_press('['),
+        char_press('1'),
+        char_press('3'),
+        Event::Key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::SHIFT)),
+        char_press('2'),
+        char_press('u'),
+    ];
+    let outputs = run_guard(seq);
+    assert_eq!(
+        leaks(&outputs),
+        vec![Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT
+        ))]
+    );
+}
+
+#[test]
+fn single_line_altgr_characters_arrive_intact_in_editor() {
+    let line = r"A D:\src\repos\x @(y) [z] $v a|b ~c /p/q";
+    let mut editor = crate::editor::Editor::new();
+    for ch in line.chars() {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        let id = crate::keys::key_event_to_id(&key).expect("printable key id");
+        editor.handle_input(&id);
+    }
+    assert_eq!(editor.get_lines(), vec![line]);
+}
