@@ -87,8 +87,6 @@ fn editable_entries_budget_bytes(context_window: u64) -> usize {
     window_share.min(EDITABLE_FULL_ENTRIES_MAX_BYTES)
 }
 
-const EDITABLE_SUMMARY_RESERVE_BYTES: usize = 160;
-
 fn editable_entries_for_prompt(
     state: &HarnessState,
     requested_scope: HarnessScope,
@@ -97,7 +95,6 @@ fn editable_entries_for_prompt(
     if budget_bytes == 0 {
         return None;
     }
-    let entry_budget = budget_bytes.saturating_sub(EDITABLE_SUMMARY_RESERVE_BYTES);
     let mut blocks: Vec<String> = Vec::new();
     let mut used_bytes = 0usize;
     let mut unshown_omitted = 0usize;
@@ -136,7 +133,7 @@ fn editable_entries_for_prompt(
                 block.push_str("\narguments=");
                 block.push_str(&serialized);
             }
-            if !push_within(&mut blocks, &mut used_bytes, entry_budget, block) {
+            if !push_within(&mut blocks, &mut used_bytes, budget_bytes, block) {
                 let notice = format!(
                     "### [{kind}:{}] {} (path={}, v{}) [omitted: {} chars exceeds prompt budget; inspect full entry via rlm.get_harness_state(...) before updating]",
                     entry.id,
@@ -145,18 +142,26 @@ fn editable_entries_for_prompt(
                     entry.version,
                     entry.content.chars().count()
                 );
-                if !push_within(&mut blocks, &mut used_bytes, entry_budget, notice) {
+                if !push_within(&mut blocks, &mut used_bytes, budget_bytes, notice) {
                     unshown_omitted += 1;
                 }
             }
         }
         unshown_omitted += eligible.count();
     }
-    if unshown_omitted > 0 {
+    while unshown_omitted > 0 {
         let summary = format!(
             "+{unshown_omitted} more truncated editable entries omitted for prompt budget; inspect via rlm.get_harness_state(...) before updating"
         );
-        let _ = push_within(&mut blocks, &mut used_bytes, budget_bytes, summary);
+        if push_within(&mut blocks, &mut used_bytes, budget_bytes, summary) {
+            break;
+        }
+        let Some(removed) = blocks.pop() else {
+            break;
+        };
+        let sep = if blocks.is_empty() { 0 } else { 2 };
+        used_bytes = used_bytes.saturating_sub(removed.len() + sep);
+        unshown_omitted += 1;
     }
     (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
