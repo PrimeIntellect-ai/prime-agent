@@ -589,7 +589,7 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_o
 
     core.steering.push_back(QueuedItem {
         message: "stop now".to_string(),
-        priority: QueuePriority::Normal,
+        priority: QueuePriority::Human,
         preview: None,
         images: Vec::new(),
         policy: TurnPolicy::Queued,
