@@ -37,6 +37,87 @@ pub fn generate_refinement_id() -> String {
 
 /// Harness overview section for the refine prompt (per-kind, 40-entry cap,
 /// 240-char content/ref/args snippets).
+const OVERVIEW_PREVIEW_MAX_CHARS: usize = 240;
+const EDITABLE_FULL_ENTRIES_BUDGET_CHARS: usize = 32_000;
+
+fn format_preview(preview_source: &str, total_chars: usize, max_chars: usize) -> String {
+    if preview_source.chars().count() <= max_chars && total_chars <= max_chars {
+        return preview_source.to_string();
+    }
+    let head: String = preview_source.chars().take(max_chars).collect();
+    format!("{head}...[truncated, {total_chars} chars total]")
+}
+
+fn entry_is_truncated_in_overview(entry: &super::HarnessEntry) -> bool {
+    if entry.content.chars().count() > OVERVIEW_PREVIEW_MAX_CHARS {
+        return true;
+    }
+    if entry.kind == RefinementKind::Skill {
+        if !entry.arguments.is_empty() {
+            let serialized = serde_json::to_string(&entry.arguments).unwrap_or_default();
+            if serialized.chars().count() > OVERVIEW_PREVIEW_MAX_CHARS {
+                return true;
+            }
+        }
+        if !entry.reference.is_empty() {
+            let serialized = serde_json::to_string(&entry.reference).unwrap_or_default();
+            if serialized.chars().count() > OVERVIEW_PREVIEW_MAX_CHARS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn editable_entries_for_prompt(
+    state: &HarnessState,
+    requested_scope: HarnessScope,
+    budget_chars: usize,
+) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    for kind in REFINEMENT_KINDS {
+        let Some(records) = state.entries.get(&kind_value(kind)) else {
+            continue;
+        };
+        for entry in records.values() {
+            let scope = entry.scope.unwrap_or(HarnessScope::Global);
+            if scope != requested_scope || !entry_is_truncated_in_overview(entry) {
+                continue;
+            }
+            let mut block = format!(
+                "### [{kind}:{}] {} (path={}, v{})\n{}",
+                entry.id, entry.title, entry.path, entry.version, entry.content
+            );
+            if !entry.reference.is_empty() {
+                let serialized = serde_json::to_string(&entry.reference).unwrap_or_default();
+                block.push_str("\nreference=");
+                block.push_str(&serialized);
+            }
+            if !entry.arguments.is_empty() {
+                let serialized = serde_json::to_string(&entry.arguments).unwrap_or_default();
+                block.push_str("\narguments=");
+                block.push_str(&serialized);
+            }
+            let block_chars = block.chars().count();
+            if used_chars + block_chars <= budget_chars {
+                used_chars += block_chars;
+                blocks.push(block);
+            } else {
+                blocks.push(format!(
+                    "### [{kind}:{}] {} (path={}, v{}) [omitted: {} chars exceeds prompt budget; inspect full entry via rlm.get_harness_state(...) before updating]",
+                    entry.id,
+                    entry.title,
+                    entry.path,
+                    entry.version,
+                    entry.content.chars().count()
+                ));
+            }
+        }
+    }
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+}
+
 #[must_use]
 pub fn overview_for_prompt(state: &HarnessState) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -48,23 +129,34 @@ pub fn overview_for_prompt(state: &HarnessState) -> String {
             .unwrap_or_default();
         lines.push(format!("{kind}: {}", entries.len()));
         for entry in entries.iter().take(40) {
-            let content: String = entry
+            let orig_chars = entry.content.chars().count();
+            let normalized: String = entry
                 .content
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let content: String = content.chars().take(240).collect();
+            let content = format_preview(&normalized, orig_chars, OVERVIEW_PREVIEW_MAX_CHARS);
             let arguments_text =
                 if entry.kind == RefinementKind::Skill && !entry.arguments.is_empty() {
                     let serialized = serde_json::to_string(&entry.arguments).unwrap_or_default();
-                    format!(" args={}", &serialized[..serialized.len().min(240)])
+                    let preview = format_preview(
+                        &serialized,
+                        serialized.chars().count(),
+                        OVERVIEW_PREVIEW_MAX_CHARS,
+                    );
+                    format!(" args={preview}")
                 } else {
                     String::new()
                 };
             let reference_text =
                 if entry.kind == RefinementKind::Skill && !entry.reference.is_empty() {
                     let serialized = serde_json::to_string(&entry.reference).unwrap_or_default();
-                    format!(" ref={}", &serialized[..serialized.len().min(240)])
+                    let preview = format_preview(
+                        &serialized,
+                        serialized.chars().count(),
+                        OVERVIEW_PREVIEW_MAX_CHARS,
+                    );
+                    format!(" ref={preview}")
                 } else {
                     String::new()
                 };
@@ -255,18 +347,30 @@ pub fn planner_request(
         "Requested refinement scope: local. Prefer local continual harness edits for current task progress, temporary blockers, current-run coordination, and project facts that are not clearly reusable across Prime Agent sessions. Global entries in the overview are read-only context: do not propose update or delete edits for them; create a local entry instead if an override is needed."
     };
     let build_prompt = |conversation: &str| -> String {
-        let mut sections = vec![
-            format!(
-                "<current_harness_state>\n{}\n</current_harness_state>",
-                overview_for_prompt(state)
-            ),
-            format!(
-                "<refinement_history>\n{}\n</refinement_history>",
-                history_for_prompt(history)
-            ),
-            format!("<conversation>\n{conversation}\n</conversation>"),
-            format!("<scope_policy>\n{scope_instruction}\n</scope_policy>"),
-        ];
+        let requested_scope = if options.global {
+            HarnessScope::Global
+        } else {
+            HarnessScope::Local
+        };
+        let mut sections = vec![format!(
+            "<current_harness_state>\n{}\n</current_harness_state>",
+            overview_for_prompt(state)
+        )];
+        if let Some(full_entries) =
+            editable_entries_for_prompt(state, requested_scope, EDITABLE_FULL_ENTRIES_BUDGET_CHARS)
+        {
+            sections.push(format!(
+                "<editable_harness_entries_full>\n{full_entries}\n</editable_harness_entries_full>"
+            ));
+        }
+        sections.push(format!(
+            "<refinement_history>\n{}\n</refinement_history>",
+            history_for_prompt(history)
+        ));
+        sections.push(format!("<conversation>\n{conversation}\n</conversation>"));
+        sections.push(format!(
+            "<scope_policy>\n{scope_instruction}\nAn `update` replaces an entry's entire `content` (and `reference`/`arguments`). Never propose an `update` from a truncated overview snippet alone: use the full entry in `<editable_harness_entries_full>` or inspect it via `rlm.get_harness_state(...)` first.\n</scope_policy>"
+        ));
         if let Some(instructions) = &options.instructions {
             sections.push(format!(
                 "<user_refine_instructions>\n{instructions}\n</user_refine_instructions>"
@@ -744,5 +848,123 @@ mod tests {
             headers: None,
             compat: None,
         }
+    }
+
+    #[test]
+    fn planner_request_marks_truncated_previews_and_supplies_full_editable_entries() {
+        let mut state = super::super::empty_harness_state();
+        let long_local = format!("LOCAL-HEAD-{}-LOCAL-TAIL", "L".repeat(9_400));
+        let long_global = format!("GLOBAL-HEAD-{}-GLOBAL-TAIL", "G".repeat(500));
+        let short_local = "Short local note.".to_string();
+        let mk = |id: &str, content: String, scope: HarnessScope| super::super::HarnessEntry {
+            id: id.to_string(),
+            kind: RefinementKind::Memory,
+            title: id.to_string(),
+            content,
+            path: "general".to_string(),
+            scope: Some(scope),
+            reference: serde_json::Map::default(),
+            arguments: serde_json::Map::default(),
+            metadata: serde_json::Map::default(),
+            source: "agent".to_string(),
+            created_at: "2026-12-23T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-23T00:00:00.000Z".to_string(),
+            version: 1,
+        };
+        let memories = state.entries.entry(RefinementKind::Memory).or_default();
+        memories.insert(
+            "long_local".to_string(),
+            mk("long_local", long_local.clone(), HarnessScope::Local),
+        );
+        memories.insert(
+            "short_local".to_string(),
+            mk("short_local", short_local, HarnessScope::Local),
+        );
+        memories.insert(
+            "long_global".to_string(),
+            mk("long_global", long_global, HarnessScope::Global),
+        );
+
+        let overview = overview_for_prompt(&state);
+        assert!(overview.contains(&format!(
+            "...[truncated, {} chars total]",
+            long_local.chars().count()
+        )));
+        assert!(overview.contains("short_local (general, v1): Short local note."));
+        assert!(!overview.contains("Short local note....[truncated"));
+
+        let messages = vec![AgentMessage::Assistant(text_message("turn"))];
+        let local_req = planner_request(
+            &messages,
+            &state,
+            &[],
+            &test_model(),
+            &RefineOptions::default(),
+        )
+        .unwrap();
+        assert!(local_req
+            .user_prompt
+            .contains("<editable_harness_entries_full>\n"));
+        assert!(local_req.user_prompt.contains("LOCAL-TAIL"));
+        assert!(!local_req.user_prompt.contains("GLOBAL-TAIL"));
+
+        let global_req = planner_request(
+            &messages,
+            &state,
+            &[],
+            &test_model(),
+            &RefineOptions {
+                global: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(global_req
+            .user_prompt
+            .contains("<editable_harness_entries_full>\n"));
+        assert!(global_req.user_prompt.contains("GLOBAL-TAIL"));
+        assert!(!global_req.user_prompt.contains("LOCAL-TAIL"));
+
+        let mut small_state = super::super::empty_harness_state();
+        small_state
+            .entries
+            .entry(RefinementKind::Memory)
+            .or_default()
+            .insert(
+                "tiny".to_string(),
+                mk("tiny", "tiny".to_string(), HarnessScope::Local),
+            );
+        let small_req = planner_request(
+            &messages,
+            &small_state,
+            &[],
+            &test_model(),
+            &RefineOptions::default(),
+        )
+        .unwrap();
+        assert!(!small_req
+            .user_prompt
+            .contains("<editable_harness_entries_full>\n"));
+
+        let mut huge_state = super::super::empty_harness_state();
+        huge_state
+            .entries
+            .entry(RefinementKind::Memory)
+            .or_default()
+            .insert(
+                "huge".to_string(),
+                mk("huge", "H".repeat(40_000), HarnessScope::Local),
+            );
+        let huge_req = planner_request(
+            &messages,
+            &huge_state,
+            &[],
+            &test_model(),
+            &RefineOptions::default(),
+        )
+        .unwrap();
+        assert!(huge_req
+            .user_prompt
+            .contains("omitted: 40000 chars exceeds prompt budget"));
     }
 }
