@@ -540,11 +540,13 @@ async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arriva
 
 #[test]
 fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_arrival_notices_only() {
-    let mut core = SessionCore::new_for_tests("disarm-test");
+    let mut core = SessionCore::test_core(None, "/tmp".to_string());
     let arrival = pa_core::session_engine::inbox::create_inbox_notice_row(
         "heartbeat fired",
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
+        1,
         true,
+        false,
         false,
         false,
         1_000,
@@ -559,17 +561,15 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_arrival_notices_only
         queue_key: Some("heartbeat:hb-1".to_string()),
         done: None,
         queue_visible: true,
-        delivery_preview: None,
     });
     assert!(core.steering.iter().any(row_wakes_a_cell));
 
-    disarm_background_wake_rows(&mut core);
+    queue::disarm_background_wake_rows(&mut core);
     assert!(
         !core.steering.iter().any(row_wakes_a_cell),
         "disarmed arrival wake must not re-interrupt subsequent cells"
     );
 
-    // Real user steering messages (custom_message: None) remain armed.
     core.steering.push_back(QueuedItem {
         message: "stop now".to_string(),
         images: Vec::new(),
@@ -580,9 +580,8 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_arrival_notices_only
         queue_key: None,
         done: None,
         queue_visible: true,
-        delivery_preview: None,
     });
-    disarm_background_wake_rows(&mut core);
+    queue::disarm_background_wake_rows(&mut core);
     assert!(
         core.steering.iter().any(row_wakes_a_cell),
         "real user steering must stay armed for cell wakes"
