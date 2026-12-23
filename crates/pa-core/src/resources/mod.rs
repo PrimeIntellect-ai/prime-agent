@@ -506,7 +506,15 @@ mod tests {
         );
 
         // (c) Empty containment root normalizes to "." rather than failing canonicalize("").
-        assert!(resolve_contained_regular_file(&in_repo_agents, Some(&repo)).is_some());
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        if std::env::current_dir()
+            .ok()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .is_some_and(|cwd| std::fs::canonicalize(&manifest).is_ok_and(|m| m.starts_with(&cwd)))
+        {
+            assert!(resolve_contained_regular_file(&manifest, Some(Path::new(""))).is_some());
+        }
+        assert!(resolve_contained_regular_file(&in_repo_agents, Some(Path::new(""))).is_none());
     }
 
     struct IsolatedHome {
