@@ -4766,6 +4766,10 @@ async fn settled_child_with_active_heartbeat_reports_scheduled_roster_status() {
         )
         .await;
     assert_eq!(record.lock().await.roster_status(), "scheduled");
+    assert_eq!(
+        record.lock().await.outcome_summary().task_state,
+        "completed"
+    );
 
     sessions
         .inner

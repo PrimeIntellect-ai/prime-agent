@@ -262,7 +262,7 @@ impl ChildRecord {
         snapshot
     }
 
-    /// Kernel-roster status: `running` | `completed` | `error` |
+    /// Kernel-roster status: `running` | `scheduled` | `completed` | `error` |
     /// `cancelled` (TS keeps a cancelled run's status verbatim in the
     /// registry row).
     fn roster_status(&self) -> &'static str {
@@ -275,11 +275,24 @@ impl ChildRecord {
         }
     }
 
+    /// Task-outcome state for the supervisor roster classifier (`running` |
+    /// `completed` | `error` | `cancelled`): stays `"completed"` even when an
+    /// idle child carries an active heartbeat so renderer detail lines keep
+    /// classifying the settled turn as terminal.
+    fn outcome_task_state(&self) -> &'static str {
+        match self.run.verdict() {
+            None => "running",
+            Some(RunVerdict::Done) => "completed",
+            Some(RunVerdict::Error(_)) => "error",
+            Some(RunVerdict::Cancelled(_)) => "cancelled",
+        }
+    }
+
     /// Project the child registry's tracked outcome onto the canonical
     /// camelCase wire summary carried on the child's supervisor roster row.
     fn outcome_summary(&self) -> pa_types::daemon::agent_roster::ChildOutcomeSummary {
         pa_types::daemon::agent_roster::ChildOutcomeSummary {
-            task_state: self.roster_status().to_string(),
+            task_state: self.outcome_task_state().to_string(),
             replied_since_task: self.replied_since_task,
             answer_preview: self.answer_preview.clone(),
             error: self.run.error().map(str::to_string),
