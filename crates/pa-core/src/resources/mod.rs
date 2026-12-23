@@ -30,6 +30,11 @@ fn resolve_contained_regular_file(
         return None;
     }
     if let Some(root) = containment_root {
+        let root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
         let canonical_root = std::fs::canonicalize(root).ok()?;
         if !canonical_file.starts_with(&canonical_root) {
             return None;
@@ -70,7 +75,7 @@ pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFi
     }
 
     let mut ancestors = Vec::new();
-    let mut current = cwd.to_path_buf();
+    let mut current = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     loop {
         if let Some((resolved, found)) = load_context_file_from_dir(&current, Some(&current)) {
             if seen.insert(resolved) {
@@ -499,6 +504,9 @@ mod tests {
             resources_in_repo.system_prompt.as_deref(),
             Some("in-repo system")
         );
+
+        // (c) Empty containment root normalizes to "." rather than failing canonicalize("").
+        assert!(resolve_contained_regular_file(&in_repo_agents, Some(&repo)).is_some());
     }
 
     struct IsolatedHome {
