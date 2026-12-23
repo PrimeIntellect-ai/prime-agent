@@ -14,7 +14,7 @@ fn cut_and_tokens_computed_from_entries() {
 }
 
 #[test]
-fn message_extraction_skips_compaction_and_tool_results() {
+fn message_extraction_skips_compaction_and_keeps_tool_results() {
     let mut compaction = FileEntry::Compaction {
         payload: pa_types::session::CompactionEntry {
             summary: "s".to_string(),
@@ -39,8 +39,12 @@ fn message_extraction_skips_compaction_and_tool_results() {
     let tool_result = FileEntry::Message {
         message: AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
             tool_call_id: "c".to_string(),
-            tool_name: "bash".to_string(),
-            content: vec![],
+            tool_name: "python_repl".to_string(),
+            content: vec![UserContentBlock::Text(TextContent {
+                text: "RESULT-KEEP".to_string(),
+                text_signature: None,
+                rest: serde_json::Map::default(),
+            })],
             details: None,
             is_error: false,
             timestamp: 0,
@@ -53,11 +57,145 @@ fn message_extraction_skips_compaction_and_tool_results() {
             rest: serde_json::Map::default(),
         },
     };
-    assert!(message_from_entry(&tool_result).is_none());
+    assert!(matches!(
+        message_from_entry(&tool_result),
+        Some(AgentMessage::ToolResult(_))
+    ));
 }
 
-/// A usage-less error turn never anchors `tokensBefore`: the estimate uses
-/// the last settled usage plus a chars/4 estimate of what trails it.
+#[test]
+fn compaction_attempt_includes_tool_results_truncation_errors_and_file_ops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = SessionManager::in_memory(tmp.path());
+    session
+        .append_message(user_message("run early check"))
+        .unwrap();
+    session
+        .append_message(AgentMessage::Assistant(AssistantMessage {
+            content: vec![
+                pa_types::ai::AssistantContentBlock::ToolCall(pa_types::ai::ToolCall {
+                    id: "call_1".to_string(),
+                    name: "python_repl".to_string(),
+                    arguments: serde_json::Map::from_iter([(
+                        "code".to_string(),
+                        serde_json::json!("print('early')"),
+                    )]),
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                }),
+                pa_types::ai::AssistantContentBlock::ToolCall(pa_types::ai::ToolCall {
+                    id: "call_2".to_string(),
+                    name: "python_repl".to_string(),
+                    arguments: serde_json::Map::from_iter([(
+                        "code".to_string(),
+                        serde_json::json!("raise ValueError('boom')"),
+                    )]),
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                }),
+            ],
+            api: "openai-completions".to_string(),
+            provider: "test".to_string(),
+            model: "m".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pa_types::ai::Usage::default(),
+            stop_reason: pa_types::ai::StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        }))
+        .unwrap();
+    let oversized_output = format!("HEAD-MARKER-{}TAIL-MARKER", "x".repeat(3_000));
+    session
+        .append_message(AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
+            tool_call_id: "call_1".to_string(),
+            tool_name: "python_repl".to_string(),
+            content: vec![UserContentBlock::Text(TextContent {
+                text: oversized_output,
+                text_signature: None,
+                rest: serde_json::Map::default(),
+            })],
+            details: Some(serde_json::json!({
+                "diffs": [{ "path": "crates/pa-core/src/edited_by_repl.rs" }]
+            })),
+            is_error: false,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        }))
+        .unwrap();
+    session
+        .append_message(AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
+            tool_call_id: "call_2".to_string(),
+            tool_name: "python_repl".to_string(),
+            content: vec![UserContentBlock::Text(TextContent {
+                text: "ValueError: boom-marker".to_string(),
+                text_signature: None,
+                rest: serde_json::Map::default(),
+            })],
+            details: None,
+            is_error: true,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        }))
+        .unwrap();
+    for i in 0..4 {
+        session
+            .append_message(user_message(&format!("tail turn {i} {}", "z".repeat(400))))
+            .unwrap();
+    }
+
+    let registration = faux_registration();
+    let options = CompactOptions {
+        model: registration.get_model(),
+        api_key: None,
+        custom_instructions: None,
+        settings: super::super::compaction::CompactionSettings {
+            keep_recent_tokens: 200,
+            ..Default::default()
+        },
+        abort: None,
+        harness_digest: None,
+        auxiliary: None,
+        summary_delta: None,
+        semantic_edges: None,
+    };
+    let attempt = prepare_attempt(&session, &options).expect("compaction attempt");
+    assert_eq!(
+        attempt
+            .history
+            .iter()
+            .filter(|m| matches!(m, AgentMessage::ToolResult(_)))
+            .count(),
+        2,
+        "both early tool results must reach compaction history"
+    );
+    assert!(
+        attempt
+            .details
+            .modified_files
+            .contains(&"crates/pa-core/src/edited_by_repl.rs".to_string()),
+        "file ops from ToolResult diffs must populate compaction modified_files: {:?}",
+        attempt.details.modified_files
+    );
+
+    let req = build_summarization_request(&attempt.history, None, None, None, 16_384);
+    let AgentMessage::User(prompt) = &req[0] else {
+        panic!("expected summarization user prompt");
+    };
+    let text = prompt.content.text();
+    assert!(text.contains("[Tool result (python_repl) #1]: HEAD-MARKER-"));
+    assert!(text.contains("TAIL-MARKER"));
+    assert!(
+        text.contains("truncated"),
+        "oversized tool result must be truncated at TOOL_RESULT_MAX_CHARS"
+    );
+    assert!(text.contains("[Tool result (python_repl, error) #2]: ValueError: boom-marker"));
+    assert_eq!(text.matches("ValueError: boom-marker").count(), 1);
+}
+
 #[test]
 fn tokens_before_anchors_on_last_valid_usage_plus_trailing() {
     let reply = |usage: pa_types::ai::Usage, error: bool| {

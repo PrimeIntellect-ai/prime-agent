@@ -105,11 +105,7 @@ pub fn collect_entries_for_branch_summary(
 /// become their summary message; bookkeeping entries contribute nothing).
 fn get_message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
     match entry {
-        FileEntry::Message { message, .. } => match message {
-            // Tool results stay attached to their assistant tool call.
-            AgentMessage::ToolResult(_) => None,
-            _ => Some(message.clone()),
-        },
+        FileEntry::Message { message, .. } => Some(message.clone()),
         FileEntry::CustomMessage { payload, .. } => {
             if payload.custom_type == "harness_digest"
                 || payload.custom_type == super::ipython_state::IPYTHON_STATE_CUSTOM_TYPE
@@ -978,5 +974,93 @@ mod tests {
         let small_window =
             estimate_branch_summary_request_tokens(&wide, 100_000, 16_384, None, false);
         assert!(big_window > small_window);
+    }
+
+    #[test]
+    fn branch_summary_includes_tool_results_and_file_ops() {
+        let assistant_call = AgentMessage::Assistant(pa_types::ai::AssistantMessage {
+            content: vec![pa_types::ai::AssistantContentBlock::ToolCall(
+                pa_types::ai::ToolCall {
+                    id: "call_1".to_string(),
+                    name: "python_repl".to_string(),
+                    arguments: serde_json::Map::from_iter([(
+                        "code".to_string(),
+                        serde_json::json!("print('BRANCH-MARKER-42')"),
+                    )]),
+                    thought_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            api: "openai-completions".to_string(),
+            provider: "test".to_string(),
+            model: "m".to_string(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pa_types::ai::Usage::default(),
+            stop_reason: pa_types::ai::StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        });
+        let tool_ok = AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
+            tool_call_id: "call_1".to_string(),
+            tool_name: "python_repl".to_string(),
+            content: vec![pa_types::ai::UserContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: "BRANCH-MARKER-42".to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            details: Some(serde_json::json!({
+                "diffs": [{ "path": "src/branch_edited.rs" }]
+            })),
+            is_error: false,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        });
+        let tool_err = AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
+            tool_call_id: "call_2".to_string(),
+            tool_name: "python_repl".to_string(),
+            content: vec![pa_types::ai::UserContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: "BRANCH-ERR-99".to_string(),
+                    text_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            details: None,
+            is_error: true,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        });
+        let entries = vec![
+            entry("e0", None, user("inspect branch")),
+            entry("e1", Some("e0"), assistant_call),
+            entry("e2", Some("e1"), tool_ok),
+            entry("e3", Some("e2"), tool_err),
+        ];
+        let (request, prep) = build_branch_summary_request(&entries, 100_000, None, false);
+        assert_eq!(request.len(), 1);
+        let AgentMessage::User(prompt) = &request[0] else {
+            panic!("expected user summarization prompt");
+        };
+        let text = prompt.content.text();
+        assert_eq!(text.matches("BRANCH-MARKER-42").count(), 2);
+        assert!(text.contains("[Tool result (python_repl) #1]: BRANCH-MARKER-42"));
+        assert!(text.contains("[Tool result (python_repl, error)]: BRANCH-ERR-99"));
+        assert_eq!(text.matches("BRANCH-ERR-99").count(), 1);
+
+        let result = finalize_branch_summary(
+            "## Goal
+Checked branch.",
+            &prep,
+        );
+        assert_eq!(
+            result.modified_files,
+            vec!["src/branch_edited.rs".to_string()]
+        );
     }
 }
