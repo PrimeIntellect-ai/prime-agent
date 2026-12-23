@@ -81,6 +81,19 @@ fn commitments_survive_reopen_and_only_explicit_completion_hides_them() {
         )
         .is_err());
     assert_eq!(TaskStore::new(dir.path()).list(true).unwrap(), vec![done]);
+    assert!(
+        reopened
+            .update(
+                &task.id,
+                TaskUpdateInput {
+                    status: Some(TaskStatus::Active),
+                    completion_note: Some("should not survive reopen".to_string()),
+                    ..Default::default()
+                },
+            )
+            .is_err(),
+        "reopening a terminal task rejects a nonblank completion_note instead of discarding it"
+    );
     let active = reopened
         .update(
             &task.id,
