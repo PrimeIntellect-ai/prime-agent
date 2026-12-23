@@ -1,0 +1,1 @@
+- Isolated auxiliary LLM calls (compaction, branch summarization, side question, refine) onto distinct trace session IDs and added `X-Parent-Session` / `X-Root-Session` headers on inference requests for subagent lineage.
