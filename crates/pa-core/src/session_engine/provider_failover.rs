@@ -144,7 +144,7 @@ where
         std::collections::HashSet::new();
     loop {
         let total_attempts = total_retries + total_auth_retries;
-        let message = attempt().await?;
+        let mut message = attempt().await?;
         if message.stop_reason != StopReason::Error {
             if switched {
                 let restored_model = restore().await?;
@@ -233,6 +233,7 @@ where
                 end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await
             {
                 if switched {
+                    message = rejected;
                     advance_after_backup_auth = true;
                 } else {
                     emit(AutoRetryEvent::End {
