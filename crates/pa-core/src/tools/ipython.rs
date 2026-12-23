@@ -412,7 +412,7 @@ fn background_cell_message(detached: &crate::kernel::shared::DetachedCell) -> St
     let (cause, next_step) = match detached.reason {
         DetachReason::Interrupted => (
             "A new message interrupted the wait".to_string(),
-            "Call `await rlm.inbox.read()` to inspect any waiting inbox messages, then answer the incoming message or continue the turn",
+            "If your session has an inbox, call `await rlm.inbox.read()` to inspect waiting notices; then answer the incoming message or continue the turn",
         ),
         DetachReason::WaitBudget(ms) => (
             format!(
@@ -1084,13 +1084,13 @@ mod tests {
             reason: crate::kernel::shared::DetachReason::Interrupted,
         });
         assert!(interrupted.contains("A new message interrupted the wait"));
-        assert!(interrupted.contains("Call `await rlm.inbox.read()`"));
+        assert!(interrupted.contains("await rlm.inbox.read()"));
 
         let budget = background_cell_message(&crate::kernel::shared::DetachedCell {
             cell_id: "cell-2".to_string(),
             reason: crate::kernel::shared::DetachReason::WaitBudget(60_000),
         });
         assert!(budget.contains("wait budget"));
-        assert!(!budget.contains("Call `await rlm.inbox.read()`"));
+        assert!(!budget.contains("await rlm.inbox.read()"));
     }
 }

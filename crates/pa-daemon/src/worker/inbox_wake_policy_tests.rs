@@ -539,7 +539,7 @@ async fn unaccepted_inlined_agent_message_restores_steering_cut_on_queued_arriva
 }
 
 #[test]
-fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_arrival_notices_only() {
+fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_background_notices_only() {
     let mut core = SessionCore::test_core(None, "/tmp".to_string());
     let arrival = pa_core::session_engine::inbox::create_inbox_notice_row(
         "heartbeat fired",
@@ -551,27 +551,46 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_arrival_notices_only
         false,
         1_000,
     );
-    core.steering.push_back(QueuedItem {
-        message: "heartbeat".to_string(),
-        images: Vec::new(),
-        policy: TurnPolicy::Queued,
-        agent_message: None,
-        custom_message: Some(arrival),
-        admission_id: None,
-        queue_key: Some("heartbeat:hb-1".to_string()),
-        done: None,
-        queue_visible: true,
+    let direct_heartbeat = json!({
+        "customType": "heartbeat_prompt",
+        "content": "ping",
+        "display": true,
     });
+    for (msg, row, key) in [
+        ("heartbeat", arrival, Some("heartbeat:hb-1".to_string())),
+        (
+            "direct",
+            direct_heartbeat,
+            Some("heartbeat:hb-2".to_string()),
+        ),
+    ] {
+        core.steering.push_back(QueuedItem {
+            message: msg.to_string(),
+            priority: QueuePriority::Background,
+            preview: None,
+            images: Vec::new(),
+            policy: TurnPolicy::Queued,
+            agent_message: None,
+            custom_message: Some(row),
+            admission_id: None,
+            queue_key: key,
+            done: None,
+            queue_visible: true,
+            forced_batch: false,
+        });
+    }
     assert!(core.steering.iter().any(row_wakes_a_cell));
 
     queue::disarm_background_wake_rows(&mut core);
     assert!(
         !core.steering.iter().any(row_wakes_a_cell),
-        "disarmed arrival wake must not re-interrupt subsequent cells"
+        "disarmed background wakes must not re-interrupt subsequent cells"
     );
 
     core.steering.push_back(QueuedItem {
         message: "stop now".to_string(),
+        priority: QueuePriority::User,
+        preview: None,
         images: Vec::new(),
         policy: TurnPolicy::Queued,
         agent_message: None,
@@ -580,6 +599,7 @@ fn disarm_background_wake_rows_clears_repeat_cell_wakes_for_arrival_notices_only
         queue_key: None,
         done: None,
         queue_visible: true,
+        forced_batch: false,
     });
     queue::disarm_background_wake_rows(&mut core);
     assert!(

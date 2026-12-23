@@ -418,10 +418,8 @@ impl Worker {
                 queue::disarm_background_wake_rows(&mut core);
             });
         let worker_cell_wake = std::sync::Arc::new(
-            pa_core::kernel::cell_wake::CellWake::with_pending_and_on_interrupt(
-                cell_wake_pending,
-                on_cell_interrupt,
-            ),
+            pa_core::kernel::cell_wake::CellWake::with_pending(cell_wake_pending)
+                .with_on_interrupt(on_cell_interrupt),
         );
         let work_notify = Arc::new(WorkNotify::new(std::sync::Arc::clone(&worker_cell_wake)));
         let idle_notify = Arc::new(Notify::new());

@@ -79,15 +79,9 @@ impl CellWake {
     }
 
     #[must_use]
-    pub fn with_pending_and_on_interrupt(
-        pending: CellWakePending,
-        on_interrupt: CellWakeOnInterrupt,
-    ) -> Self {
-        Self {
-            sender: watch::channel(0_u64).0,
-            pending: Some(pending),
-            on_interrupt: Some(on_interrupt),
-        }
+    pub fn with_on_interrupt(mut self, on_interrupt: CellWakeOnInterrupt) -> Self {
+        self.on_interrupt = Some(on_interrupt);
+        self
     }
 
     pub fn notify_interrupted(&self) {
