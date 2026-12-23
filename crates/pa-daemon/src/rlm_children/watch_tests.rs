@@ -4759,7 +4759,8 @@ async fn ensure_child_kickoff_admitted_releases_held_prompt_mid_turn() {
         sessions.ensure_child_kickoff_admitted(&handle.rlm_child_id),
     )
     .await
-    .expect("ensure_child_kickoff_admitted must settle once kickoff is admitted");
+    .expect("ensure_child_kickoff_admitted must settle once kickoff is admitted")
+    .expect("kickoff admission must succeed");
     releaser.await.expect("releaser task");
 
     let record = Arc::clone(&sessions.inner.children.lock().await[0]);

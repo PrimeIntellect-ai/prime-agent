@@ -254,7 +254,9 @@ impl LinkAgentMessageController {
             anyhow::bail!("Agent messaging cannot target the sending session");
         }
         if let Some(children) = &self.children {
-            children.ensure_child_kickoff_admitted(&input.target).await;
+            children
+                .ensure_child_kickoff_admitted(&input.target)
+                .await?;
             if cancelled() {
                 anyhow::bail!("the agent message send was cancelled");
             }
