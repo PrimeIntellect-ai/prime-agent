@@ -184,22 +184,26 @@ where
         }
         let failure_kind = provider_stream_failure_kind(&message);
         let is_auth_failure = failure_kind.as_deref() == Some("auth");
+        let backup_auth_exhausted = switched && is_auth_failure && auth_retries_on_provider > 0;
         // Permanent and deterministic failures never walk the chain: a
-        // rejected request fails the same way on every provider.
+        // rejected request fails the same way on every provider. A backup
+        // provider exhausting its auth retry advances to the next candidate
+        // instead of ending the turn while healthy backups remain.
         let non_retryable = is_agent_lifecycle_failure(&message)
             // A context overflow fails identically on every provider (TS
             // `_isRetryableError`): the recovery owns it.
             || is_context_overflow_failure(&message, context_window)
             || is_unsupported_tool_failure(&message)
-            || is_permanent_provider_failure_kind(
-                failure_kind.as_deref(),
-                if is_auth_failure {
-                    auth_retries_on_provider
-                } else {
-                    total_retries
-                },
-                provider_stream_failure_status(&message),
-            );
+            || (!backup_auth_exhausted
+                && is_permanent_provider_failure_kind(
+                    failure_kind.as_deref(),
+                    if is_auth_failure {
+                        auth_retries_on_provider
+                    } else {
+                        total_retries
+                    },
+                    provider_stream_failure_status(&message),
+                ));
         if non_retryable {
             if switched {
                 let _ = restore().await?;
@@ -223,24 +227,30 @@ where
             }
             return Ok(message);
         }
-        if let Some(message) = end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await {
-            if switched {
-                let _ = restore().await?;
+        let mut advance_after_backup_auth = backup_auth_exhausted;
+        if !advance_after_backup_auth {
+            if let Some(rejected) =
+                end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await
+            {
+                if switched {
+                    advance_after_backup_auth = true;
+                } else {
+                    emit(AutoRetryEvent::End {
+                        aborted: false,
+                        success: false,
+                        attempt: total_attempts,
+                        final_error: Some(final_error_of(&rejected)),
+                        restored_model: None,
+                    })
+                    .await?;
+                    return Ok(rejected);
+                }
             }
-            emit(AutoRetryEvent::End {
-                aborted: false,
-                success: false,
-                attempt: total_attempts,
-                final_error: Some(final_error_of(&message)),
-                restored_model: None,
-            })
-            .await?;
-            return Ok(message);
         }
         // Auth recovery retries the current provider once under its own
         // counter so a `failover.max_retries = 0` budget does not skip the
         // refreshed credential and jump straight to a backup candidate.
-        let delay_attempt = if is_auth_failure {
+        let delay_attempt = if is_auth_failure && !advance_after_backup_auth {
             total_auth_retries += 1;
             auth_retries_on_provider += 1;
             auth_retries_on_provider
@@ -264,7 +274,7 @@ where
                 .await?;
                 return Ok(message);
             }
-            if retries_on_provider > failover.max_retries {
+            if advance_after_backup_auth || retries_on_provider > failover.max_retries {
                 let next_total_attempts = total_retries + total_auth_retries;
                 let mut next = None;
                 while let Some(candidate) = candidates.get(candidate_index) {
@@ -285,7 +295,11 @@ where
                     emit(AutoRetryEvent::End {
                         aborted: false,
                         success: false,
-                        attempt: next_total_attempts,
+                        attempt: if advance_after_backup_auth {
+                            total_attempts
+                        } else {
+                            next_total_attempts
+                        },
                         final_error: Some(final_error_of(&message)),
                         restored_model: None,
                     })
@@ -1473,5 +1487,83 @@ mod tests {
         assert_eq!(switches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(restores.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(message.error_message.as_deref(), Some("sign in again"));
+    }
+
+    fn auth_error_from(provider: &str, error: &str) -> AssistantMessage {
+        let mut msg = error_message(Some("auth"), Some(401), error);
+        msg.provider = provider.to_string();
+        msg
+    }
+
+    #[tokio::test]
+    async fn backup_auth_exhaustion_advances_to_next_backup_and_succeeds() {
+        let candidates = vec![model("backup-a"), model("backup-b")];
+        let script = vec![
+            error_message(Some("overloaded"), Some(529), "primary overloaded 1"),
+            error_message(Some("overloaded"), Some(529), "primary overloaded 2"),
+            error_message(Some("overloaded"), Some(529), "primary overloaded 3"),
+            auth_error_from("backup-a", "backup-a 401 first"),
+            auth_error_from("backup-a", "backup-a 401 after refresh"),
+            ok_message("recovered on backup-b"),
+        ];
+        let harness = drive(&fast_failover(), &candidates, script).await;
+        assert_eq!(harness.attempts, 6);
+        assert_eq!(
+            harness.switches,
+            vec!["backup-a/glm-5.3", "backup-b/glm-5.3"]
+        );
+        assert_eq!(harness.restores, vec![Some("primary/glm-5.3".to_string())]);
+        assert!(matches!(
+            harness.events.last(),
+            Some(AutoRetryEvent::End {
+                success: true,
+                restored_model: Some(model),
+                ..
+            }) if model == "primary/glm-5.3"
+        ));
+    }
+
+    #[tokio::test]
+    async fn primary_auth_exhaustion_retries_once_then_surfaces_without_failing_over() {
+        let candidates = vec![model("backup-a")];
+        let script = vec![
+            auth_error_from("primary", "primary 401 first"),
+            auth_error_from("primary", "primary 401 after refresh"),
+        ];
+        let harness = drive(&fast_failover(), &candidates, script).await;
+        assert_eq!(harness.attempts, 2);
+        assert!(harness.switches.is_empty());
+        assert!(matches!(
+            harness.events.last(),
+            Some(AutoRetryEvent::End {
+                success: false,
+                final_error: Some(err),
+                ..
+            }) if err == "primary 401 after refresh"
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_exhaustion_with_no_remaining_candidates_ends_turn_and_restores_primary() {
+        let candidates = vec![model("backup-a")];
+        let script = vec![
+            error_message(Some("overloaded"), Some(529), "primary overloaded 1"),
+            error_message(Some("overloaded"), Some(529), "primary overloaded 2"),
+            error_message(Some("overloaded"), Some(529), "primary overloaded 3"),
+            auth_error_from("backup-a", "backup-a 401 first"),
+            auth_error_from("backup-a", "backup-a 401 second"),
+        ];
+        let harness = drive(&fast_failover(), &candidates, script).await;
+        assert_eq!(harness.attempts, 5);
+        assert_eq!(harness.switches, vec!["backup-a/glm-5.3"]);
+        assert_eq!(harness.restores, vec![Some("primary/glm-5.3".to_string())]);
+        assert!(matches!(
+            harness.events.last(),
+            Some(AutoRetryEvent::End {
+                success: false,
+                final_error: Some(err),
+                ..
+            }) if err == "backup-a 401 second"
+        ));
     }
 }
