@@ -409,8 +409,19 @@ impl Worker {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 core.steering.iter().any(row_wakes_a_cell)
             });
+        let disarm_core = Arc::clone(&core);
+        let on_cell_interrupt: pa_core::kernel::cell_wake::CellWakeOnInterrupt =
+            std::sync::Arc::new(move || {
+                let mut core = disarm_core
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue::disarm_background_wake_rows(&mut core);
+            });
         let worker_cell_wake = std::sync::Arc::new(
-            pa_core::kernel::cell_wake::CellWake::with_pending(cell_wake_pending),
+            pa_core::kernel::cell_wake::CellWake::with_pending_and_on_interrupt(
+                cell_wake_pending,
+                on_cell_interrupt,
+            ),
         );
         let work_notify = Arc::new(WorkNotify::new(std::sync::Arc::clone(&worker_cell_wake)));
         let idle_notify = Arc::new(Notify::new());

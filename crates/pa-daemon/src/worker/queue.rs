@@ -1517,6 +1517,24 @@ fn is_bash_completion_row(row: &Value) -> bool {
 /// does not concern it and is read after it); an inbox arrival row carries
 /// its stored eligibility bit (a restored row without the bit is
 /// conservatively wakeable — one extra detach, never a lost steer).
+pub(crate) fn disarm_background_wake_rows(core: &mut SessionCore) {
+    for item in &mut core.steering {
+        let Some(row) = item.custom_message.as_mut() else {
+            continue;
+        };
+        let is_arrival_notice = row.get("customType").and_then(Value::as_str)
+            == Some(pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE)
+            && row.pointer("/details/class").and_then(Value::as_str)
+                == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL);
+        if !is_arrival_notice {
+            continue;
+        }
+        if let Some(details) = row.get_mut("details").and_then(Value::as_object_mut) {
+            details.insert("wakesCell".to_string(), json!(false));
+        }
+    }
+}
+
 pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     let Some(row) = item.custom_message.as_ref() else {
         return true;
