@@ -305,6 +305,8 @@ pub struct GenerateBranchSummaryOptions<'a> {
     /// The owning conversation's id (TS `branch-summarization.ts` passes `sessionId`), so
     /// providers that route by conversation (opencode's `x-opencode-session`) accept the call.
     pub session_id: Option<&'a str>,
+    /// The owning session's recorder, which gives the call its request id.
+    pub semantic_edges: Option<&'a super::semantic_edges::SemanticEdgeRecorder>,
 }
 
 /// The default reserve budget.
@@ -363,6 +365,7 @@ pub async fn generate_branch_summary(
         reserve_tokens,
         auxiliary,
         session_id,
+        semantic_edges,
     } = options;
     // The branch summary runs with its own prompt prefix, so on the session model it
     // re-reads the whole branch — route it to the auxiliary model when its known window fits.
@@ -458,6 +461,11 @@ pub async fn generate_branch_summary(
             .collect(),
         tools: None,
     };
+    let summary_headers = super::semantic_edges::side_request_headers(
+        semantic_edges,
+        super::semantic_edges::RequestPurpose::BranchSummary,
+        summary_headers,
+    );
     let mut stream_options =
         pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
             max_tokens: Some(BRANCH_SUMMARY_MAX_TOKENS),
@@ -736,6 +744,7 @@ mod tests {
                 reserve_tokens: DEFAULT_BRANCH_RESERVE_TOKENS,
                 auxiliary: None,
                 session_id: None,
+                semantic_edges: None,
             },
         )
         .await;
@@ -820,6 +829,7 @@ mod tests {
                 reserve_tokens: 100,
                 auxiliary: None,
                 session_id: None,
+                semantic_edges: None,
             },
         )
         .await;
@@ -848,6 +858,7 @@ mod tests {
                 reserve_tokens: DEFAULT_BRANCH_RESERVE_TOKENS,
                 auxiliary: None,
                 session_id: None,
+                semantic_edges: None,
             },
         )
         .await;
@@ -919,6 +930,7 @@ mod tests {
                     reserve_tokens: DEFAULT_BRANCH_RESERVE_TOKENS,
                     auxiliary: Some(&aux),
                     session_id: Some("conversation"),
+                    semantic_edges: None,
                 },
             )
             .await;

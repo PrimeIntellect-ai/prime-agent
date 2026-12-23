@@ -1,6 +1,7 @@
 //! The semantic-edge recorder battery: the ledger lifecycle and replay,
 //! retry parking, the torn-tail rule, and the stream wrapper.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use pa_agent::stream::{
@@ -10,10 +11,10 @@ use pa_agent::types::{AssistantMessage, Model, StopReason, Usage};
 use tempfile::TempDir;
 
 use super::{
-    fold_semantic_edges, is_valid_acp_id, model_request_headers, wrap_stream_fn,
-    ChildCancelledReason, CompactionStatus, SemanticEdge, SemanticEdgeIdentity,
+    fold_semantic_edges, is_valid_acp_id, side_request_headers, wrap_stream_fn,
+    ChildCancelledReason, CompactionStatus, RequestPurpose, SemanticEdge, SemanticEdgeIdentity,
     SemanticEdgeLedgerEvent, SemanticEdgeRecorder, AGENT_SESSION_ID_HEADER, IDEMPOTENCY_KEY_HEADER,
-    MODEL_REQUEST_ID_HEADER,
+    MODEL_REQUEST_ID_HEADER, REQUEST_PURPOSE_HEADER, SPAWNED_BY_REQUEST_ID_HEADER,
 };
 
 const FINGERPRINT_A: [u8; 32] = [1; 32];
@@ -342,6 +343,48 @@ async fn split_summary_slices_commit_in_resolve_order() {
 }
 
 #[test]
+fn a_side_request_is_ledgered_and_stays_out_of_the_conversation() {
+    let (identity, _dir) = identity("session-a");
+    let recorder = SemanticEdgeRecorder::open(identity.clone());
+    let first = recorder.start_turn_request(FINGERPRINT_A).unwrap();
+    recorder.finish_request(&first);
+    let headers = side_request_headers(
+        Some(&recorder),
+        RequestPurpose::SideQuestion,
+        Some(BTreeMap::from([("X-Team".to_string(), "t".to_string())])),
+    )
+    .unwrap();
+    let side = headers[MODEL_REQUEST_ID_HEADER].clone();
+    let mut expected =
+        expected_headers(&side, "session-a", Some("parent-request"), "side_question");
+    expected.insert("X-Team".to_string(), "t".to_string());
+    assert_eq!(headers, expected);
+    // A child spawned now still anchors to the turn.
+    assert_eq!(recorder.last_turn_request_id(), Some(first.clone()));
+    let second = recorder.start_turn_request(FINGERPRINT_B).unwrap();
+    recorder.finish_request(&second);
+
+    let events = read_ledger(&identity);
+    assert_eq!(
+        events[3],
+        SemanticEdgeLedgerEvent::SideRequest {
+            request_id: side,
+            session_id: "session-a".to_string(),
+            purpose: RequestPurpose::SideQuestion,
+        }
+    );
+    // The next turn continues the last one, as if nothing came between.
+    assert_eq!(
+        fold_semantic_edges(&[events]).edges,
+        vec![SemanticEdge {
+            source_request_id: first,
+            target_request_id: second,
+            edge_type: "continuation".to_string(),
+        }]
+    );
+}
+
+#[test]
 fn a_ledger_failure_drops_the_spawn_anchor() {
     let (identity, _dir) = identity("session-e");
     let recorder = SemanticEdgeRecorder::open(identity.clone());
@@ -441,26 +484,42 @@ fn terminal_event(reason: StopReason) -> AssistantMessageEvent {
     }
 }
 
-/// The request id a wrapped call carried (request id, idempotency key,
-/// and agent session id headers present).
-fn bound_request_id(captured: &Mutex<Vec<StreamRequestOptions>>, session_id: &str) -> String {
+/// Every header a request of the session carries.
+fn expected_headers(
+    id: &str,
+    session_id: &str,
+    spawned_by: Option<&str>,
+    purpose: &str,
+) -> BTreeMap<String, String> {
+    [
+        (MODEL_REQUEST_ID_HEADER, Some(id)),
+        (
+            IDEMPOTENCY_KEY_HEADER,
+            matches!(purpose, "turn" | "compaction").then_some(id),
+        ),
+        (AGENT_SESSION_ID_HEADER, Some(session_id)),
+        (SPAWNED_BY_REQUEST_ID_HEADER, spawned_by),
+        (REQUEST_PURPOSE_HEADER, Some(purpose)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_string(), value?.to_string())))
+    .collect()
+}
+
+/// The request id a wrapped call carried, with exactly the headers of a turn.
+fn bound_request_id(
+    captured: &Mutex<Vec<StreamRequestOptions>>,
+    session_id: &str,
+    spawned_by: Option<&str>,
+) -> String {
     let options = captured.lock().unwrap().first().expect("one call").clone();
     let headers = options.headers.expect("the wrapped call carries headers");
-    let id = headers
-        .get(MODEL_REQUEST_ID_HEADER)
-        .expect("the request-id header");
+    let id = headers[MODEL_REQUEST_ID_HEADER].clone();
     assert_eq!(
-        id,
-        headers
-            .get(IDEMPOTENCY_KEY_HEADER)
-            .expect("the idempotency key")
+        headers,
+        expected_headers(&id, session_id, spawned_by, "turn")
     );
-    assert_eq!(
-        headers.get(AGENT_SESSION_ID_HEADER).map(String::as_str),
-        Some(session_id)
-    );
-    assert_eq!(headers, model_request_headers(id, Some(session_id)));
-    id.clone()
+    id
 }
 
 async fn wrapped_call(
@@ -488,16 +547,16 @@ async fn turn_requests_carry_both_headers_and_settle_by_stop_reason() {
     let committed_id = {
         let mut stream = wrapped_call(&recorder, stop_fn).await;
         stream.result().await.expect("the stop result");
-        bound_request_id(&captured_stop, "session-d")
+        bound_request_id(&captured_stop, "session-d", Some("parent-request"))
     };
     let failed_id = {
         let mut stream = wrapped_call(&recorder, error_fn).await;
         stream.result().await.expect("the error result");
-        bound_request_id(&captured_error, "session-d")
+        bound_request_id(&captured_error, "session-d", Some("parent-request"))
     };
     let dropped_id = {
         let stream = wrapped_call(&recorder, dropped_fn).await;
-        let id = bound_request_id(&captured_dropped, "session-d");
+        let id = bound_request_id(&captured_dropped, "session-d", Some("parent-request"));
         drop(stream);
         id
     };
@@ -612,13 +671,13 @@ async fn in_memory_recorder_tracks_continuation_edges_without_ledger_file() {
     let req1 = {
         let mut s = wrapped_call(&recorder, fn1).await;
         s.result().await.expect("turn 1");
-        bound_request_id(&cap1, "ephemeral-session-1")
+        bound_request_id(&cap1, "ephemeral-session-1", None)
     };
     let (cap2, fn2) = capturing_stream_fn(vec![terminal_event(StopReason::Stop)]);
     let req2 = {
         let mut s = wrapped_call(&recorder, fn2).await;
         s.result().await.expect("turn 2");
-        bound_request_id(&cap2, "ephemeral-session-1")
+        bound_request_id(&cap2, "ephemeral-session-1", None)
     };
     let edge_set = fold_semantic_edges(&[recorder.events()]);
     assert_eq!(

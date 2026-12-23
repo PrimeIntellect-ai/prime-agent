@@ -996,9 +996,14 @@ pub(crate) async fn build_headless_engine_with(
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
                     session_id: session_manager.get_session_id().to_string(),
+                    // By the session file, as the trace upload finds it: a file
+                    // opened by path may lie outside the session dir.
                     ledger_path: pa_core::session_engine::semantic_edges::semantic_edge_ledger_path(
                         None,
-                        session_manager.get_session_artifact_dir().as_deref(),
+                        session_manager
+                            .get_session_file()
+                            .and_then(pa_core::session_engine::harness_digest::session_artifact_dir_for_log)
+                            .as_deref(),
                     ),
                     parent_session_id: None,
                     spawned_by_request_id: None,

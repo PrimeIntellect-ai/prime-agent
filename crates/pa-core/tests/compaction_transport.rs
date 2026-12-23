@@ -5,6 +5,9 @@ use pa_core::session_engine::branch_summarization::{
     generate_branch_summary, GenerateBranchSummaryOptions, DEFAULT_BRANCH_RESERVE_TOKENS,
 };
 use pa_core::session_engine::compaction_exec::complete_summary_call;
+use pa_core::session_engine::semantic_edges::{
+    RequestPurpose, SemanticEdgeIdentity, SemanticEdgeLedgerEvent, SemanticEdgeRecorder,
+};
 use pa_types::session::{AgentMessage, EntryBase, FileEntry};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -270,6 +273,12 @@ async fn branch_summary_respects_mandatory_thinking() {
             rest: serde_json::Map::default(),
         },
     }];
+    let recorder = SemanticEdgeRecorder::open(SemanticEdgeIdentity {
+        session_id: "synthetic-session".to_string(),
+        ledger_path: None,
+        parent_session_id: None,
+        spawned_by_request_id: None,
+    });
     let result = generate_branch_summary(
         &entries,
         GenerateBranchSummaryOptions {
@@ -280,6 +289,7 @@ async fn branch_summary_respects_mandatory_thinking() {
             reserve_tokens: DEFAULT_BRANCH_RESERVE_TOKENS,
             auxiliary: None,
             session_id: None,
+            semantic_edges: Some(&recorder),
         },
     )
     .await;
@@ -291,4 +301,14 @@ async fn branch_summary_respects_mandatory_thinking() {
         .contains("summary"));
     assert_eq!(request.await.unwrap()["enable_thinking"], json!(true));
     assert!(server.await.unwrap());
+    assert!(
+        matches!(
+            recorder.events().last(),
+            Some(SemanticEdgeLedgerEvent::SideRequest {
+                purpose: RequestPurpose::BranchSummary,
+                ..
+            })
+        ),
+        "the call is a side request of the session"
+    );
 }

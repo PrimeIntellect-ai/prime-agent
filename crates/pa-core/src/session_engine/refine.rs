@@ -822,6 +822,7 @@ pub(super) async fn session_refiner_call(
     model: &pa_types::ai::Model,
     api_key: Option<String>,
     session_id: String,
+    recorder: Option<std::sync::Arc<super::semantic_edges::SemanticEdgeRecorder>>,
 ) -> anyhow::Result<crate::refinement::executor::RefinerFn> {
     let (api_key, headers) = match auxiliary {
         Some(context) => {
@@ -834,7 +835,7 @@ pub(super) async fn session_refiner_call(
         }
         None => (api_key, None),
     };
-    Ok(default_refiner_call(api_key, headers, session_id))
+    Ok(default_refiner_call(api_key, headers, session_id, recorder))
 }
 
 /// The billed refiner seam for the background runs: the reply's usage row
@@ -880,6 +881,7 @@ async fn review_compact_refinement(
     usage_store: std::sync::Arc<dyn super::usage_store::UsageStore>,
     model: &pa_types::ai::Model,
     api_key: Option<String>,
+    recorder: Option<std::sync::Arc<super::semantic_edges::SemanticEdgeRecorder>>,
     stores: &RefinementStores,
     turns_since_last_review: u32,
     branch_version: u64,
@@ -917,7 +919,7 @@ async fn review_compact_refinement(
             turns_since_last_review,
         },
         recorded_refiner_call(
-            session_refiner_call(auxiliary, model, api_key, session_id).await?,
+            session_refiner_call(auxiliary, model, api_key, session_id, recorder).await?,
             "refine_review",
             std::sync::Arc::clone(session),
             usage_store,
@@ -984,6 +986,7 @@ impl AgentSession {
         let auxiliary = self.auxiliary_model.clone();
         let agent_dir = self.agent_dir.clone();
         let usage_store = std::sync::Arc::clone(&self.usage_store);
+        let recorder = self.semantic_edges();
         let cancel = self.refinement_signal();
         let Ok(stores) = self.refinement_stores() else {
             return tokio::spawn(async { Err(refinement_stores_missing_error()) });
@@ -997,6 +1000,7 @@ impl AgentSession {
                     std::sync::Arc::clone(&usage_store),
                     &model,
                     api_key.clone(),
+                    recorder.clone(),
                     &stores,
                     turns_since_last_review,
                     branch_version,
@@ -1016,7 +1020,8 @@ impl AgentSession {
                 rollback_id: None,
             };
             let session_id = session.lock().await.get_session_id().to_string();
-            let refiner = session_refiner_call(auxiliary, &model, api_key, session_id).await?;
+            let refiner =
+                session_refiner_call(auxiliary, &model, api_key, session_id, recorder).await?;
             let refiner = recorded_refiner_call(refiner, "refine", session.clone(), usage_store);
             run_refinement(
                 session,
@@ -1043,6 +1048,7 @@ pub fn default_refiner_call(
     api_key: Option<String>,
     headers: Option<std::collections::BTreeMap<String, String>>,
     session_id: String,
+    recorder: Option<std::sync::Arc<super::semantic_edges::SemanticEdgeRecorder>>,
 ) -> crate::refinement::executor::RefinerFn {
     Box::new(move |model, system_prompt, prompt| {
         Box::pin(async move {
@@ -1055,6 +1061,11 @@ pub fn default_refiner_call(
                 })],
                 tools: None,
             };
+            let headers = super::semantic_edges::side_request_headers(
+                recorder.as_deref(),
+                super::semantic_edges::RequestPurpose::Refinement,
+                headers,
+            );
             let mut stream_options =
                 pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
                     api_key,

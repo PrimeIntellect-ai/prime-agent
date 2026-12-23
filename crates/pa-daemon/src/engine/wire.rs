@@ -1,6 +1,11 @@
 //! The engine wire types: the prompt records, the event stream shape, the
 //! goal-continuation + bash-notice plumbing, the RLM session identity, and
 //! the compaction/branch-summary/side-question records.
+use std::path::Path;
+
+use pa_core::session_engine::harness_digest::session_artifact_dir_for_log;
+use pa_core::session_engine::semantic_edges::{semantic_edge_ledger_path, SemanticEdgeIdentity};
+
 use super::{json, json_round_trip, Arc, SideQuestionTurn, Value};
 
 /// One user prompt accepted by the engine.
@@ -290,6 +295,30 @@ pub struct RlmSessionIdentity {
     /// The create's runtime metadata kind is `refine`: the session is a
     /// refinement child.
     pub refine_child: bool,
+}
+
+impl RlmSessionIdentity {
+    /// The identity this session's semantic-edge recorder opens with (TS
+    /// `semanticEdgeLedgerPath` + provenance): a spawned child's ledger
+    /// lives in its rlm session dir (the session file's parent), a
+    /// top-level session's in its artifact dir; the durable session id is
+    /// the ledger identity (the in-memory engine manager's id is
+    /// per-build). A session without a durable id records nothing.
+    pub(crate) fn semantic_edges(&self) -> Option<SemanticEdgeIdentity> {
+        let session_file = self.session_file.as_deref().map(Path::new);
+        let spawn = self.semantic_spawn.as_ref();
+        Some(SemanticEdgeIdentity {
+            session_id: self.session_id.clone()?,
+            ledger_path: semantic_edge_ledger_path(
+                spawn.and(session_file.and_then(Path::parent)),
+                session_file
+                    .and_then(session_artifact_dir_for_log)
+                    .as_deref(),
+            ),
+            parent_session_id: spawn.and_then(|spawn| spawn.parent_session_id.clone()),
+            spawned_by_request_id: spawn.and_then(|spawn| spawn.spawned_by_request_id.clone()),
+        })
+    }
 }
 
 /// A created session's semantic-edge provenance (TS

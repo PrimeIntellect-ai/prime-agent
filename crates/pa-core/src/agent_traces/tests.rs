@@ -222,6 +222,104 @@ async fn the_upload_sends_the_ts_request_and_records_the_cursor() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn the_upload_ends_with_the_sessions_own_request_ledger() {
+    let _env = env_lock();
+    let _credentials = clear_trace_credentials();
+    std::env::set_var("PRIME_AGENT_TRACES_API_KEY", "trace-key");
+    let fixture = Fixture::new();
+    let session = fixture.write_session("sid.jsonl", "sid");
+    let file = std::fs::read_to_string(&session).unwrap();
+    let http = ScriptedTraceHttp::new((0..3).map(|_| Ok(response(200, "{}"))).collect());
+    let mut options = fixture.options(&http, Some(&session));
+
+    // Another session's events beside the file are not this session's.
+    let foreign = concat!(
+        r#"{"type":"request_started","request_id":"r0","session_id":"other"}"#,
+        "\n",
+        r#"{"type":"request_finished","request_id":"r0"}"#,
+        "\n",
+    );
+    std::fs::write(fixture.session_dir.join("semantic-edges.jsonl"), foreign).unwrap();
+    upload_trace_file(&options).await;
+    assert_eq!(http.last_request().2, file);
+
+    // The session's own go out as written, one of a type this build does not
+    // know included, and an uncommitted append stays home.
+    let ledger = fixture
+        .agent_dir
+        .join("session-artifacts/sid/semantic-edges.jsonl");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    let started = r#"{"type":"request_started","request_id":"r1","session_id":"sid"}"#;
+    let unknown = r#"{"type":"from_a_newer_build","request_id":"r1","detail":[1, 2]}"#;
+    let ledger_text = format!("{started}\n{foreign}{unknown}\n{started}");
+    std::fs::write(&ledger, ledger_text).unwrap();
+    crate::settings::SettingsManager::create(&fixture.cwd, &fixture.agent_dir)
+        .set_agent_traces_enabled(true)
+        .expect("the opt-in write");
+    // The session file did not change; its ledger did.
+    options.require_enabled = true;
+    let result = upload_trace_file(&options).await;
+    assert!(
+        matches!(result, TraceUploadResult::Uploaded { .. }),
+        "{result:?}"
+    );
+    assert_eq!(
+        http.last_request().2,
+        format!(
+            "{file}{{\"type\":\"semantic_edges\",\"session_id\":\"sid\",\"events\":[{started},{unknown}]}}\n"
+        )
+    );
+    assert_eq!(
+        upload_trace_file(&options).await,
+        TraceUploadResult::Unchanged
+    );
+}
+
+#[tokio::test]
+async fn the_ledger_line_follows_a_whole_row_and_never_a_torn_one() {
+    let fixture = Fixture::new();
+    let session = fixture.write_session("sid.jsonl", "sid");
+    let event = r#"{"type":"session_registered","session_id":"sid"}"#;
+    std::fs::write(
+        fixture.session_dir.join("semantic-edges.jsonl"),
+        format!("{event}\n"),
+    )
+    .unwrap();
+    let line = format!(r#"{{"type":"semantic_edges","session_id":"sid","events":[{event}]}}"#);
+    for (body, kept) in [
+        ("{\"a\":1}\n", "{\"a\":1}\n"),
+        ("{\"a\":1}\n{\"b\":2}", "{\"a\":1}\n{\"b\":2}\n"),
+        ("{\"a\":1}\n{\"b\":", "{\"a\":1}\n"),
+    ] {
+        let mut uploaded = body.to_string();
+        append_session_ledger(&mut uploaded, &session, "sid")
+            .await
+            .unwrap();
+        assert_eq!(uploaded, format!("{kept}{line}\n"));
+    }
+}
+
+#[test]
+fn a_cursor_from_before_ledgers_were_uploaded_still_covers_its_file() {
+    let current = TraceUploadSignature {
+        size: 5,
+        mtime_ms: 7,
+        ledger_bytes: Some(9),
+    };
+    let recorded = |size, ledger_bytes| {
+        Some(TraceUploadSignature {
+            size,
+            ledger_bytes,
+            ..current
+        })
+    };
+    assert!(signature_equals(recorded(5, None), current));
+    assert!(!signature_equals(recorded(6, None), current));
+    assert!(!signature_equals(recorded(5, Some(8)), current));
+}
+
+#[tokio::test]
 async fn the_disabled_requirement_gate_matches_ts() {
     let fixture = Fixture::new();
     let session = fixture.write_session("s.jsonl", "sid");

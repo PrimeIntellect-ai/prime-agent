@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use pa_agent::abort::AbortSignal;
 
-use super::{model_request_headers, SemanticEdgeLedgerEvent, SemanticEdgeRecorder};
+use super::{RequestPurpose, SemanticEdgeLedgerEvent, SemanticEdgeRecorder};
 
 impl SemanticEdgeRecorder {
     /// Begin one compaction and return its RAII guard (TS `beginCompaction`):
@@ -197,10 +197,11 @@ where
     // `{ ...summarization.headers, ...modelRequestHeaders(requestId) }`),
     // and they ride even a headerless target (the common direct-key case).
     let mut headers = summary_headers.unwrap_or_default();
-    headers.extend(model_request_headers(
-        &request_id,
-        Some(compaction.recorder.session_id()),
-    ));
+    headers.extend(
+        compaction
+            .recorder
+            .request_headers(&request_id, RequestPurpose::Compaction),
+    );
     let result = call(Some(headers)).await;
     match &result {
         Ok(_) => compaction.slice_resolved(&request_id),

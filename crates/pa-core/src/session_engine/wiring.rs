@@ -248,9 +248,9 @@ impl AgentSession {
             .clone()
     }
 
-    /// Install the pre-semantic stream fn calls outside session history run
-    /// on (TS `unwrapSemanticEdgeStreamFn`; the engine wires the
-    /// timing-instrumented fn it wrapped semantic edges around).
+    /// Install the stream fn calls outside session history run on: the
+    /// engine wires one whose requests are recorded as side requests, never
+    /// as turns.
     pub fn set_side_question_stream_fn(&self, stream_fn: pa_agent::stream::StreamFn) {
         *self
             .side_question_stream_fn
