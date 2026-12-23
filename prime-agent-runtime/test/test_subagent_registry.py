@@ -485,6 +485,27 @@ class RlmSubagentExtrasTest(unittest.TestCase):
                         asyncio.run(rlm_module.list_subagents())
 
 
+
+    def test_list_subagents_accepts_scheduled_status(self) -> None:
+        host_request = AsyncMock(
+            return_value={
+                "subagents": [
+                    {
+                        "rlm_child_id": "sub-sched",
+                        "active_session_id": "active-sched",
+                        "session_id": "sess-sched",
+                        "session_name": "watcher",
+                        "session_dir": "/tmp/sub-sched",
+                        "status": "scheduled",
+                    }
+                ]
+            }
+        )
+        with patch.object(rlm_module, "host_request", host_request):
+            rows = asyncio.run(rlm_module.rlm.list_subagents())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].status, "scheduled")
+
 if __name__ == "__main__":
     unittest.main()
 
