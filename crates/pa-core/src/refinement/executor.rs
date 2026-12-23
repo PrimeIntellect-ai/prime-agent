@@ -87,6 +87,8 @@ fn editable_entries_budget_bytes(context_window: u64) -> usize {
     window_share.min(EDITABLE_FULL_ENTRIES_MAX_BYTES)
 }
 
+const EDITABLE_SUMMARY_RESERVE_BYTES: usize = 160;
+
 fn editable_entries_for_prompt(
     state: &HarnessState,
     requested_scope: HarnessScope,
@@ -95,14 +97,15 @@ fn editable_entries_for_prompt(
     if budget_bytes == 0 {
         return None;
     }
+    let entry_budget = budget_bytes.saturating_sub(EDITABLE_SUMMARY_RESERVE_BYTES);
     let mut blocks: Vec<String> = Vec::new();
     let mut used_bytes = 0usize;
     let mut unshown_omitted = 0usize;
-    let push_within_budget =
-        |blocks: &mut Vec<String>, used_bytes: &mut usize, block: String| -> bool {
+    let push_within =
+        |blocks: &mut Vec<String>, used_bytes: &mut usize, limit: usize, block: String| -> bool {
             let sep = if blocks.is_empty() { 0 } else { 2 };
             let needed = sep + block.len();
-            if *used_bytes + needed <= budget_bytes {
+            if *used_bytes + needed <= limit {
                 *used_bytes += needed;
                 blocks.push(block);
                 true
@@ -114,11 +117,11 @@ fn editable_entries_for_prompt(
         let Some(records) = state.entries.get(&kind_value(kind)) else {
             continue;
         };
-        for entry in records.values().take(OVERVIEW_MAX_ENTRIES_PER_KIND) {
+        let mut eligible = records.values().filter(|entry| {
             let scope = entry.scope.unwrap_or(HarnessScope::Global);
-            if scope != requested_scope || !entry_is_truncated_in_overview(entry) {
-                continue;
-            }
+            scope == requested_scope && entry_is_truncated_in_overview(entry)
+        });
+        for entry in eligible.by_ref().take(OVERVIEW_MAX_ENTRIES_PER_KIND) {
             let mut block = format!(
                 "### [{kind}:{}] {} (path={}, v{})\n{}",
                 entry.id, entry.title, entry.path, entry.version, entry.content
@@ -133,7 +136,7 @@ fn editable_entries_for_prompt(
                 block.push_str("\narguments=");
                 block.push_str(&serialized);
             }
-            if !push_within_budget(&mut blocks, &mut used_bytes, block) {
+            if !push_within(&mut blocks, &mut used_bytes, entry_budget, block) {
                 let notice = format!(
                     "### [{kind}:{}] {} (path={}, v{}) [omitted: {} chars exceeds prompt budget; inspect full entry via rlm.get_harness_state(...) before updating]",
                     entry.id,
@@ -142,17 +145,18 @@ fn editable_entries_for_prompt(
                     entry.version,
                     entry.content.chars().count()
                 );
-                if !push_within_budget(&mut blocks, &mut used_bytes, notice) {
+                if !push_within(&mut blocks, &mut used_bytes, entry_budget, notice) {
                     unshown_omitted += 1;
                 }
             }
         }
+        unshown_omitted += eligible.count();
     }
     if unshown_omitted > 0 {
         let summary = format!(
             "+{unshown_omitted} more truncated editable entries omitted for prompt budget; inspect via rlm.get_harness_state(...) before updating"
         );
-        let _ = push_within_budget(&mut blocks, &mut used_bytes, summary);
+        let _ = push_within(&mut blocks, &mut used_bytes, budget_bytes, summary);
     }
     (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
@@ -1049,5 +1053,9 @@ mod tests {
         }
         let capped = editable_entries_for_prompt(&many_huge, HarnessScope::Local, 1_024).unwrap();
         assert!(capped.len() <= 1_024, "budget exceeded: {}", capped.len());
+        assert!(
+            capped.contains("more truncated editable entries omitted for prompt budget"),
+            "omission summary must always fit within reserved budget: {capped}"
+        );
     }
 }
