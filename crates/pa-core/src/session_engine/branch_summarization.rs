@@ -103,6 +103,27 @@ pub fn collect_entries_for_branch_summary(
 
 /// The message an entry contributes to summarizer input (compaction entries
 /// become their summary message; bookkeeping entries contribute nothing).
+fn estimate_branch_entry_tokens(message: &AgentMessage) -> u64 {
+    match message {
+        AgentMessage::ToolResult(result) => {
+            let chars: u64 = result
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    pa_types::ai::UserContentBlock::Text(text) => {
+                        Some(text.text.chars().count() as u64)
+                    }
+                    _ => None,
+                })
+                .sum();
+            chars
+                .min(super::compaction_utils::TOOL_RESULT_MAX_CHARS as u64)
+                .div_ceil(4)
+        }
+        _ => estimate_tokens(message),
+    }
+}
+
 fn get_message_from_entry(entry: &FileEntry) -> Option<AgentMessage> {
     match entry {
         FileEntry::Message { message, .. } => Some(message.clone()),
@@ -187,7 +208,7 @@ fn prepare_branch_entries_with_refinements(
             continue;
         };
         extract_file_ops_from_message(&message, &mut file_ops);
-        let tokens = estimate_tokens(&message);
+        let tokens = estimate_branch_entry_tokens(&message);
         if token_budget > 0 && total_tokens + tokens > token_budget {
             // Compaction/branch summaries squeeze in under 90% budget.
             let boundary = matches!(
@@ -1061,6 +1082,32 @@ Checked branch.",
         assert_eq!(
             result.modified_files,
             vec!["src/branch_edited.rs".to_string()]
+        );
+
+        let huge_tool = AgentMessage::ToolResult(pa_types::ai::ToolResultMessage {
+            tool_call_id: "call_huge".to_string(),
+            tool_name: "python_repl".to_string(),
+            content: vec![pa_types::ai::UserContentBlock::Text(
+                pa_types::ai::TextContent {
+                    text: "x".repeat(40_000),
+                    text_signature: None,
+                    rest: serde_json::Map::default(),
+                },
+            )],
+            details: None,
+            is_error: false,
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        });
+        let huge_entries = vec![
+            entry("e0", None, user("earlier goal before huge output")),
+            entry("e1", Some("e0"), huge_tool),
+        ];
+        let prep_huge = prepare_branch_entries(&huge_entries, 2_000);
+        assert_eq!(
+            prep_huge.messages.len(),
+            2,
+            "large tool result must be budgeted at truncated size so earlier messages are kept"
         );
     }
 }
