@@ -463,6 +463,10 @@ pub async fn generate_branch_summary(
             max_tokens: Some(BRANCH_SUMMARY_MAX_TOKENS),
             api_key,
             session_id: session_id.map(str::to_string),
+            trace_session_id: session_id.map(|session_id| {
+                super::trace_headers::auxiliary_trace_id(session_id, "branch-summary")
+            }),
+            parent_session_id: session_id.map(str::to_string),
             // One-off prompts ride SSE: they keep the conversation id (cache key, opencode routing)
             // but never take or replace the session's Codex WebSocket and its continuation.
             transport: Some(pa_ai::types::Transport::Sse),

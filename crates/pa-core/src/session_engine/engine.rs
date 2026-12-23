@@ -324,6 +324,21 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .and_then(Path::parent)
         .unwrap_or_else(|| session_manager.get_session_dir())
         .to_path_buf();
+    // Where this session sits in its spawn tree, resolved the way the trace upload does: the
+    // immediate parent and the root of the parent-session chain. A root session has neither. The
+    // durable file's header leads: a daemon worker's in-memory manager carries only the id.
+    let (root_session_id, parent_session_id) = session_manager
+        .get_session_file()
+        .or(config.conversation_log_path.as_deref())
+        .and_then(|file| {
+            let header = crate::session::manager::read_session_header(file)
+                .or_else(|| session_manager.get_header().cloned())?;
+            Some(crate::agent_traces::resolve_trace_context(file, &header))
+        })
+        .map_or((None, None), |(root, parent)| {
+            let root = parent.is_some().then_some(root);
+            (root, parent)
+        });
     let mut wiring = super::runtime_wiring::wire_session_runtime(
         session_manager,
         &config.agent_dir,
@@ -851,20 +866,39 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         std::sync::Arc::clone(&request_timing_wiring),
         stream_fn,
     );
+    // Inference requests declare their lineage to the gateway (`X-Parent-Session`,
+    // `X-Root-Session`); the side question traces separately from the conversation it reads.
+    let lineage_stream_fn = super::trace_headers::with_headers(
+        super::trace_headers::lineage_headers(
+            parent_session_id.as_deref(),
+            root_session_id.as_deref(),
+        ),
+        timing_stream_fn,
+    );
     // The side question's agent converts with the loop default, not the
     // session's `convert_to_llm`, so the image gate rides its stream fn.
     let side_question_stream_fn = super::image_gate::gate_stream_fn(
         refinement_settings.reopen(),
-        std::sync::Arc::clone(&timing_stream_fn),
+        super::trace_headers::with_headers(
+            super::trace_headers::auxiliary_headers(
+                &session_id,
+                root_session_id.as_deref(),
+                "side-question",
+            ),
+            std::sync::Arc::clone(&lineage_stream_fn),
+        ),
     );
     let semantic_recorder = config.semantic_edges.take().map(|identity| {
         std::sync::Arc::new(super::semantic_edges::SemanticEdgeRecorder::open(identity))
     });
     let agent_stream_fn = match &semantic_recorder {
         Some(recorder) => {
-            super::semantic_edges::wrap_stream_fn(std::sync::Arc::clone(recorder), timing_stream_fn)
+            super::semantic_edges::wrap_stream_fn(
+                std::sync::Arc::clone(recorder),
+                lineage_stream_fn,
+            )
         }
-        None => timing_stream_fn,
+        None => lineage_stream_fn,
     };
     let agent = Agent::new(AgentOptions {
         // Every request in the session carries this identity: providers key prompt caching

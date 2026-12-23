@@ -172,6 +172,11 @@ pub async fn complete_summary_call(
             signal: Some(cancel),
             max_tokens: Some(max_tokens),
             session_id: Some(session_id.to_string()),
+            trace_session_id: Some(super::trace_headers::auxiliary_trace_id(
+                session_id,
+                "compaction",
+            )),
+            parent_session_id: Some(session_id.to_string()),
             // One-off prompts ride SSE: they keep the conversation id (cache key, opencode routing)
             // but never take or replace the session's Codex WebSocket and its continuation.
             transport: Some(pa_ai::types::Transport::Sse),

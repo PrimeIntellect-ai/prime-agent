@@ -33,7 +33,8 @@ pub use providers::simple_options::{default_request_max_tokens, effective_reques
 pub use registry::{Provider, ProviderRegistry};
 pub use stream::{
     complete, complete_simple, context_contains_images, is_unsupported_image_input_error, stream,
-    stream_simple, stream_simple_with_image_downgrade_hook,
+    stream_simple, stream_simple_with_image_downgrade_hook, PARENT_SESSION_HEADER,
+    ROOT_SESSION_HEADER, SESSION_ID_HEADER,
 };
 
 // Cross-crate surface consumed by the agent layer (pa-ai owned).

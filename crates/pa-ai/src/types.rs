@@ -88,6 +88,14 @@ pub struct StreamOptions {
     pub service_tier: Option<ServiceTier>,
     pub cache_retention: Option<CacheRetention>,
     pub session_id: Option<String>,
+    /// Identity declared as `X-PI-Session-Id` in place of `session_id`. `session_id` stays the
+    /// conversation identity providers key caching and routing on; an auxiliary call sets this to
+    /// get its own remote trace without giving up its conversation's cache.
+    pub trace_session_id: Option<String>,
+    /// Immediate parent session, declared as `X-Parent-Session` when set.
+    pub parent_session_id: Option<String>,
+    /// Root session of the tree, declared as `X-Root-Session` when set.
+    pub root_session_id: Option<String>,
     pub on_payload: Option<OnPayloadHook>,
     pub on_response: Option<OnResponseHook>,
     pub headers: Option<std::collections::HashMap<String, String>>,
@@ -106,6 +114,9 @@ impl std::fmt::Debug for StreamOptions {
             .field("service_tier", &self.service_tier)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
+            .field("trace_session_id", &self.trace_session_id)
+            .field("parent_session_id", &self.parent_session_id)
+            .field("root_session_id", &self.root_session_id)
             .field("on_payload", &self.on_payload.is_some())
             .field("on_response", &self.on_response.is_some())
             .field("headers", &self.headers)

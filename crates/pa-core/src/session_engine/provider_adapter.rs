@@ -343,6 +343,9 @@ pub fn stream_once_with_image_downgrade_hook(
             service_tier,
             cache_retention: None,
             session_id: options.session_id.clone(),
+            trace_session_id: None,
+            parent_session_id: None,
+            root_session_id: None,
             // The loop-level request hooks cross the crate boundary here: the payload
             // hook may replace the wire payload, the response hook observes headers.
             on_payload: options.on_payload.map(agent_payload_hook_to_ai),

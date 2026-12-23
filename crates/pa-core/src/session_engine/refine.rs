@@ -1059,6 +1059,11 @@ pub fn default_refiner_call(
                 pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
                     api_key,
                     headers: headers.map(|headers| headers.into_iter().collect()),
+                    trace_session_id: Some(super::trace_headers::auxiliary_trace_id(
+                        &session_id,
+                        "refine",
+                    )),
+                    parent_session_id: Some(session_id.clone()),
                     session_id: Some(session_id),
                     // One-off prompts ride SSE: they keep the conversation id (cache key,
                     // opencode routing) but never take or replace the session's Codex

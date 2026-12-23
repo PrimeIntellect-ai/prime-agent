@@ -54,6 +54,7 @@ pub mod state_restore_notice;
 pub mod swarm_board;
 pub mod telemetry;
 pub mod tool_bridge;
+mod trace_headers;
 pub mod turn_boundary;
 pub mod usage_store;
 

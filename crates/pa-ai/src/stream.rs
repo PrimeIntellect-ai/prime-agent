@@ -240,31 +240,49 @@ fn clamp_output_budget(model: &Model, context: &Context, options: Option<&mut St
 /// its real session id, and the gateway aggregates one session's calls into one trace instead of
 /// fabricating a fallback id per request. The Prime Inference gateway keys its trace aggregation on
 /// this header.
-const SESSION_ID_HEADER: &str = "X-PI-Session-Id";
+pub const SESSION_ID_HEADER: &str = "X-PI-Session-Id";
 
-/// Declare the request's session identity on its caller headers. No session id means no header (a
-/// session-less one-off probe stays bare rather than carrying a fabricated id); an explicit caller
-/// value wins, like every caller header does over the provider's own.
+/// The header naming the immediate parent session of a spawned or auxiliary request. It matches the
+/// `X-Parent-Session` header the session trace upload sends.
+pub const PARENT_SESSION_HEADER: &str = "X-Parent-Session";
+
+/// The header naming the root session of the tree a request belongs to.
+pub const ROOT_SESSION_HEADER: &str = "X-Root-Session";
+
+/// Declare the request's session identity and lineage on its caller headers. No session id means no
+/// identity header (a session-less one-off probe stays bare rather than carrying a fabricated id);
+/// parent and root ids are declared only when set. An explicit caller value wins, like every caller
+/// header does over the provider's own.
 fn declare_session_identity(options: Option<&mut StreamOptions>) {
     let Some(options) = options else {
         return;
     };
-    let Some(session_id) = options.session_id.clone() else {
-        return;
-    };
-    let headers = options
-        .headers
-        .get_or_insert_with(std::collections::HashMap::new);
-    // Providers dedupe header names case-insensitively, so a caller entry in any casing is the
-    // same header as the injected one: its value always wins instead of racing the injected
-    // entry in the provider's header merging.
-    if headers
-        .keys()
-        .any(|key| key.eq_ignore_ascii_case(SESSION_ID_HEADER))
-    {
-        return;
+    let declared = [
+        (
+            SESSION_ID_HEADER,
+            options
+                .trace_session_id
+                .clone()
+                .or_else(|| options.session_id.clone()),
+        ),
+        (PARENT_SESSION_HEADER, options.parent_session_id.clone()),
+        (ROOT_SESSION_HEADER, options.root_session_id.clone()),
+    ];
+    for (name, value) in declared {
+        let Some(value) = value else {
+            continue;
+        };
+        let headers = options
+            .headers
+            .get_or_insert_with(std::collections::HashMap::new);
+        // Providers dedupe header names case-insensitively, so a caller entry in any casing is
+        // the same header as the injected one: its value always wins instead of racing the
+        // injected entry in the provider's header merging.
+        if headers.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        headers.insert(name.to_string(), value);
     }
-    headers.insert(SESSION_ID_HEADER.to_string(), session_id);
 }
 
 /// Return `true` when any user or tool-result message in `context` carries an
@@ -795,6 +813,119 @@ mod tests {
         assert_eq!(
             received.pop().flatten(),
             Some(header("X-PI-Session-Id", "session-1"))
+        );
+        registration.unregister();
+    }
+
+    /// Lineage rides the same seam as the session identity: a request that names its parent and
+    /// root declares `X-Parent-Session` and `X-Root-Session`, a trace identity replaces the
+    /// conversation's `X-PI-Session-Id` without touching `session_id`, and an explicit caller
+    /// header wins in any casing.
+    #[tokio::test]
+    async fn lineage_calls_declare_parent_root_and_trace_identity_headers() {
+        type Headers = Option<std::collections::HashMap<String, String>>;
+        let received: std::sync::Arc<std::sync::Mutex<Vec<Headers>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let factory =
+            crate::faux::FauxResponseStep::Factory(std::sync::Arc::new(move |_, options, _, _| {
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(options.and_then(|options| options.headers.clone()));
+                Ok(crate::faux::faux_assistant_text_message(
+                    "ok",
+                    crate::faux::FauxAssistantMessageOptions::default(),
+                ))
+            }));
+        let registration =
+            crate::faux::register_faux_provider(crate::faux::RegisterFauxProviderOptions {
+                api: Some("session-lineage-test".to_string()),
+                ..Default::default()
+            });
+        registration.set_responses((0..3).map(|_| factory.clone()).collect());
+        let model = registration.get_model();
+        let context = Context::default();
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        // A child declares its own id, its immediate parent, and the root.
+        complete_simple(
+            &model,
+            &context,
+            Some(crate::types::SimpleStreamOptions::from_base(
+                crate::types::StreamOptions {
+                    session_id: Some("child".into()),
+                    parent_session_id: Some("parent".into()),
+                    root_session_id: Some("root".into()),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await
+        .expect("stream settles");
+        // An auxiliary call keeps its conversation as `session_id` but traces under its own id.
+        complete_simple(
+            &model,
+            &context,
+            Some(crate::types::SimpleStreamOptions::from_base(
+                crate::types::StreamOptions {
+                    session_id: Some("conversation".into()),
+                    trace_session_id: Some("conversation:aux:summary".into()),
+                    parent_session_id: Some("conversation".into()),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await
+        .expect("stream settles");
+        // Explicit caller headers win over the declared lineage, whatever casing they carry.
+        complete_simple(
+            &model,
+            &context,
+            Some(crate::types::SimpleStreamOptions::from_base(
+                crate::types::StreamOptions {
+                    session_id: Some("child".into()),
+                    parent_session_id: Some("parent".into()),
+                    root_session_id: Some("root".into()),
+                    headers: Some(headers(&[
+                        ("x-parent-session", "explicit-parent"),
+                        ("X-ROOT-SESSION", "explicit-root"),
+                    ])),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await
+        .expect("stream settles");
+
+        let mut received = received.lock().unwrap();
+        assert_eq!(
+            received.pop().flatten(),
+            Some(headers(&[
+                ("X-PI-Session-Id", "child"),
+                ("x-parent-session", "explicit-parent"),
+                ("X-ROOT-SESSION", "explicit-root"),
+            ]))
+        );
+        assert_eq!(
+            received.pop().flatten(),
+            Some(headers(&[
+                ("X-PI-Session-Id", "conversation:aux:summary"),
+                ("X-Parent-Session", "conversation"),
+            ]))
+        );
+        assert_eq!(
+            received.pop().flatten(),
+            Some(headers(&[
+                ("X-PI-Session-Id", "child"),
+                ("X-Parent-Session", "parent"),
+                ("X-Root-Session", "root"),
+            ]))
         );
         registration.unregister();
     }

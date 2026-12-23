@@ -444,7 +444,7 @@ fn active_git_context(
 
 /// The trace id is the root of the parent chain (subagent sessions upload
 /// under their parent's id); the immediate parent feeds `X-Parent-Session`.
-fn resolve_trace_context(
+pub(crate) fn resolve_trace_context(
     session_file: &Path,
     header: &pa_types::session::SessionHeader,
 ) -> (String, Option<String>) {
