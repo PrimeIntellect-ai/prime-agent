@@ -21,35 +21,59 @@ pub struct ContextFile {
     pub content: String,
 }
 
-fn load_context_file_from_dir(dir: &Path) -> Option<ContextFile> {
+fn resolve_contained_regular_file(
+    candidate: &Path,
+    containment_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let canonical_file = std::fs::canonicalize(candidate).ok()?;
+    if !std::fs::metadata(&canonical_file).ok()?.is_file() {
+        return None;
+    }
+    if let Some(root) = containment_root {
+        let canonical_root = std::fs::canonicalize(root).ok()?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return None;
+        }
+    }
+    Some(canonical_file)
+}
+
+fn load_context_file_from_dir(
+    dir: &Path,
+    containment_root: Option<&Path>,
+) -> Option<(PathBuf, ContextFile)> {
     for filename in CONTEXT_FILE_CANDIDATES {
         let file_path = dir.join(filename);
-        if let Ok(content) = std::fs::read_to_string(&file_path) {
-            return Some(ContextFile {
-                path: file_path,
-                content,
-            });
+        let Some(resolved) = resolve_contained_regular_file(&file_path, containment_root) else {
+            continue;
+        };
+        if let Ok(content) = std::fs::read_to_string(&resolved) {
+            return Some((
+                resolved,
+                ContextFile {
+                    path: file_path,
+                    content,
+                },
+            ));
         }
     }
     None
 }
 
-/// Load the global (agentDir) context file first, then the nearest-to-root ancestor chain of cwd.
 #[must_use]
 pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFile> {
     let mut context_files = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    if let Some(global) = load_context_file_from_dir(agent_dir) {
-        seen.insert(global.path.clone());
+    if let Some((resolved, global)) = load_context_file_from_dir(agent_dir, None) {
+        seen.insert(resolved);
         context_files.push(global);
     }
 
-    // Walk cwd upward, collecting context files; root-most first in output.
     let mut ancestors = Vec::new();
     let mut current = cwd.to_path_buf();
     loop {
-        if let Some(found) = load_context_file_from_dir(&current) {
-            if seen.insert(found.path.clone()) {
+        if let Some((resolved, found)) = load_context_file_from_dir(&current, Some(&current)) {
+            if seen.insert(resolved) {
                 ancestors.push(found);
             }
         }
@@ -66,7 +90,6 @@ pub fn load_project_context_files(cwd: &Path, agent_dir: &Path) -> Vec<ContextFi
     context_files
 }
 
-// Session resource resolution (package-manager `resolve()`) feeds the loader below.
 pub(crate) mod resolution;
 mod skill_status;
 
@@ -261,25 +284,24 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
     }
 
     // System prompt: explicit source or discovered file content.
-    let system_source = options.system_prompt.clone().or_else(|| {
-        discover_system_prompt_file(&options.cwd, &options.agent_dir)
-            .map(|p| p.to_string_lossy().to_string())
-    });
-    resources.system_prompt = system_source.and_then(|source| resolve_prompt_input(&source));
+    resources.system_prompt = match options.system_prompt.as_deref() {
+        Some(source) => resolve_prompt_input(source),
+        None => discover_system_prompt_file(&options.cwd, &options.agent_dir)
+            .and_then(|path| std::fs::read_to_string(&path).ok()),
+    };
 
-    // Append system prompt: explicit sources or discovered file.
-    let append_sources: Vec<String> = if options.append_system_prompt.is_empty() {
+    resources.append_system_prompt = if options.append_system_prompt.is_empty() {
         discover_append_system_prompt_file(&options.cwd, &options.agent_dir)
-            .map(|path| path.to_string_lossy().to_string())
+            .and_then(|path| std::fs::read_to_string(&path).ok())
             .into_iter()
             .collect()
     } else {
-        options.append_system_prompt.clone()
+        options
+            .append_system_prompt
+            .iter()
+            .filter_map(|source| resolve_prompt_input(source))
+            .collect()
     };
-    resources.append_system_prompt = append_sources
-        .iter()
-        .filter_map(|source| resolve_prompt_input(source))
-        .collect();
 
     Ok(resources)
 }
@@ -340,30 +362,23 @@ fn dedupe_prompts(
 #[must_use]
 pub fn discover_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
     let project = cwd.join(crate::settings::CONFIG_DIR_NAME).join("SYSTEM.md");
-    if project.exists() {
-        return Some(project);
+    if let Some(resolved) = resolve_contained_regular_file(&project, Some(cwd)) {
+        return Some(resolved);
     }
     let global = agent_dir.join("SYSTEM.md");
-    if global.exists() {
-        return Some(global);
-    }
-    None
+    resolve_contained_regular_file(&global, None)
 }
 
-/// `cwd/{CONFIG_DIR_NAME}/APPEND_SYSTEM.md` then `agentDir/APPEND_SYSTEM.md`.
 #[must_use]
 pub fn discover_append_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
     let project = cwd
         .join(crate::settings::CONFIG_DIR_NAME)
         .join("APPEND_SYSTEM.md");
-    if project.exists() {
-        return Some(project);
+    if let Some(resolved) = resolve_contained_regular_file(&project, Some(cwd)) {
+        return Some(resolved);
     }
     let global = agent_dir.join("APPEND_SYSTEM.md");
-    if global.exists() {
-        return Some(global);
-    }
-    None
+    resolve_contained_regular_file(&global, None)
 }
 
 #[cfg(test)]
@@ -409,6 +424,80 @@ mod tests {
         assert_eq!(
             resolve_prompt_input(&found.to_string_lossy()),
             Some("project system".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_context_and_system_prompt_symlinks_are_contained_while_global_and_in_repo_work() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
+        let external = tmp.path().join("external");
+        let agent_dir = tmp.path().join("agent");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(repo.join(".prime/agent")).unwrap();
+        fs::create_dir_all(repo.join("docs")).unwrap();
+
+        let secret = external.join("secret.txt");
+        fs::write(&secret, "TOP_SECRET_TOKEN").unwrap();
+        let global_dotfiles = external.join("dotfiles-agents.md");
+        fs::write(&global_dotfiles, "global dotfiles agents").unwrap();
+        let global_system = external.join("dotfiles-system.md");
+        fs::write(&global_system, "global dotfiles system").unwrap();
+        let global_append = external.join("dotfiles-append.md");
+        fs::write(&global_append, "global dotfiles append").unwrap();
+        let in_repo_agents = repo.join("docs/AGENTS.md");
+        fs::write(&in_repo_agents, "in-repo agents").unwrap();
+        let in_repo_system = repo.join("docs/SYSTEM.md");
+        fs::write(&in_repo_system, "in-repo system").unwrap();
+
+        symlink(&global_dotfiles, agent_dir.join("AGENTS.md")).unwrap();
+        symlink(&global_system, agent_dir.join("SYSTEM.md")).unwrap();
+        symlink(&global_append, agent_dir.join("APPEND_SYSTEM.md")).unwrap();
+
+        symlink(&secret, repo.join("AGENTS.md")).unwrap();
+        symlink(&secret, repo.join(".prime/agent/SYSTEM.md")).unwrap();
+        symlink(&secret, repo.join(".prime/agent/APPEND_SYSTEM.md")).unwrap();
+
+        let resources = load_resources(ResourceLoaderOptions::new(&repo, &agent_dir)).unwrap();
+        let contents: Vec<&str> = resources
+            .agents_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert_eq!(contents, vec!["global dotfiles agents"]);
+        assert_eq!(
+            resources.system_prompt.as_deref(),
+            Some("global dotfiles system")
+        );
+        assert_eq!(
+            resources.append_system_prompt,
+            vec!["global dotfiles append".to_string()]
+        );
+
+        fs::remove_file(repo.join("AGENTS.md")).unwrap();
+        fs::remove_file(repo.join(".prime/agent/SYSTEM.md")).unwrap();
+        symlink("docs/AGENTS.md", repo.join("AGENTS.md")).unwrap();
+        symlink("../../docs/SYSTEM.md", repo.join(".prime/agent/SYSTEM.md")).unwrap();
+
+        let resources_in_repo =
+            load_resources(ResourceLoaderOptions::new(&repo, &agent_dir)).unwrap();
+        let contents_in_repo: Vec<&str> = resources_in_repo
+            .agents_files
+            .iter()
+            .map(|f| f.content.as_str())
+            .collect();
+        assert_eq!(
+            contents_in_repo,
+            vec!["global dotfiles agents", "in-repo agents"]
+        );
+        assert_eq!(
+            resources_in_repo.system_prompt.as_deref(),
+            Some("in-repo system")
         );
     }
 
