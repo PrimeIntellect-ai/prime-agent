@@ -24,6 +24,7 @@ fn fake_kernel(dir: &Path, env: HashMap<String, String>) -> ReplKernelManager {
         host_handlers: HostRequestHandlers::new(),
         python_skills: Vec::new(),
         snapshot: None,
+        snapshot_mac_key: None,
         bootstrap_code: Some("BOOT".to_string()),
         stderr_log_path: None,
         on_background_work_settled: None,

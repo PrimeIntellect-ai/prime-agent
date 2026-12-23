@@ -376,6 +376,8 @@ struct CaptureFreshness {
     payload_stat: Option<ManifestStat>,
     /// The manifest stat right after the commit, re-checked at every consult.
     manifest_stat: Option<ManifestStat>,
+    /// The MAC sidecar stat right after the commit, re-checked at every consult.
+    sidecar_stat: Option<ManifestStat>,
     /// The committed capture's result, replayed to callers while fresh: a
     /// fresh capture reports the same lists, except the prune, which finds nothing.
     result: SnapshotResult,
@@ -402,6 +404,10 @@ struct Guarded {
     /// A restore attempt failed or revived only part of the saved namespace;
     /// only a fully-successful restore clears it.
     restore_incomplete: bool,
+    /// The host-side failure of the last restore attempt (an authentication
+    /// refusal, a staging deferral, or a runtime load failure): `None` while
+    /// the saved namespace is intact or was never attempted.
+    restore_failure: Option<String>,
     /// The restore settle's execution count: the debounced auto-snapshot stays suppressed
     /// until a third execution settles, so a near-zero debounce cannot fire before the skip arm.
     restore_boot_hold: Option<u64>,
@@ -484,11 +490,19 @@ pub(crate) struct Inner {
     rebootstrap_memo: Mutex<Option<Arc<MemoSlot>>>,
     flush_memo: Mutex<Option<Arc<MemoSlot>>>,
     snapshot_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes snapshot MAC sidecar writes (read payload + write sidecar
+    /// under one lock) so two overlapping captures can never leave a sidecar
+    /// describing bytes a later commit already replaced.
+    snapshot_mac_lock: Arc<tokio::sync::Mutex<()>>,
     /// A capture that failed stays owed (the usual cause is a detached
     /// cell holding the kernel): the cell's settle (any status, kernel
     /// alive) retries it, so the last settled namespace cannot stay
     /// unsnapshotted behind a backgrounded cell.
     snapshot_owed: std::sync::atomic::AtomicBool,
+    /// Set only when a local capture succeeded on disk but its MAC sidecar
+    /// commit failed; cleared once a MAC commit succeeds. Prevents a failed
+    /// capture request from making dispose sign an existing refused snapshot.
+    snapshot_mac_owed: std::sync::atomic::AtomicBool,
     stderr_closed: Notify,
     stderr_closed_flag: AtomicBool,
     /// File receiving pre-ready kernel stderr, with its remaining write budget.
@@ -621,6 +635,7 @@ impl ReplKernelManager {
                 completed_executions: 0,
                 user_executions: 0,
                 restore_incomplete: false,
+                restore_failure: None,
                 restore_boot_hold: None,
                 restored_manifest_stat: None,
                 restored_namespace_skip: None,
@@ -650,7 +665,9 @@ impl ReplKernelManager {
             rebootstrap_memo: Mutex::new(None),
             flush_memo: Mutex::new(None),
             snapshot_timer: Mutex::new(None),
+            snapshot_mac_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_owed: std::sync::atomic::AtomicBool::new(false),
+            snapshot_mac_owed: std::sync::atomic::AtomicBool::new(false),
             stderr_closed: Notify::new(),
             stderr_closed_flag: AtomicBool::new(false),
             stderr_log: Mutex::new(None),
@@ -1105,6 +1122,14 @@ impl ReplKernelManager {
     /// call after the bootstrap succeeds. No-op when no non-repair restore was attempted.
     pub fn mark_restored_namespace_fresh(&self) {
         self.inner.mark_restored_namespace_fresh();
+    }
+
+    /// The host-side failure of the last restore attempt (an authentication
+    /// refusal, a staging deferral, or a runtime load failure), if one
+    /// happened: `None` while the saved namespace is intact.
+    #[must_use]
+    pub fn restore_failure(&self) -> Option<String> {
+        self.inner.restore_failure()
     }
 
     /// Live user-defined top-level names, or `None` if the kernel isn\'t running.

@@ -45,6 +45,9 @@ pub fn notice_content(result: &RestoreResult) -> String {
             "Your previous Python kernel state could not be revived; the kernel is starting fresh."
                 .to_string(),
         );
+        if let Some(error) = &result.load_error {
+            lines.push(format!("Reason: {error}."));
+        }
     } else {
         lines.push(format!(
             "Your Python kernel state was revived from your previous session. These names are available again: {}.",
@@ -105,6 +108,7 @@ mod tests {
                     reason: reason.to_string(),
                 })
                 .collect(),
+            load_error: None,
             path: std::path::PathBuf::from("/tmp/art/kernel-state.dill"),
         }
     }
