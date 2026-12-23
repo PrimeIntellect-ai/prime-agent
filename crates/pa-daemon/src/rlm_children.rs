@@ -977,6 +977,28 @@ impl SupervisorChildSessions {
 
     /// Release a refine child's held task prompt: its parent calls this once
     /// the child's flight is recorded, so the child's settle always finds it.
+    pub async fn ensure_child_kickoff_admitted(&self, target: &str) {
+        let record = {
+            let children = self.inner.children.lock().await.clone();
+            let mut matched = None;
+            for record in children {
+                let mut guard = record.lock().await;
+                if guard.matches(target) && !guard.run.prompt_admitted() {
+                    guard.run.apply(RunEvent::ReleasePrompt);
+                    matched = Some(Arc::clone(&record));
+                    break;
+                }
+            }
+            matched
+        };
+        let Some(record) = record else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let _ =
+            host::wait_for_prompt_state(&record, host::PromptWait::Admission, Some(deadline)).await;
+    }
+
     pub async fn release_child_prompt(&self, rlm_child_id: &str) {
         let children = self.inner.children.lock().await;
         for record in children.iter() {

@@ -4724,3 +4724,47 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     assert_eq!(received[1]["command"]["outcome"]["answerPreview"], "done");
     assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
 }
+
+#[tokio::test]
+async fn ensure_child_kickoff_admitted_releases_held_prompt_mid_turn() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let gate = Arc::new(FakePeerGate {
+        armed: AtomicBool::new(true),
+        ..FakePeerGate::default()
+    });
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
+        follow_up_tx,
+        0,
+        FakeKill::Success,
+        FakeChild::Healthy,
+        Arc::new(FakeChildSubagents {
+            prompt_gate: Some(Arc::clone(&gate)),
+            ..FakeChildSubagents::default()
+        }),
+    )
+    .await;
+    sessions.notify_turn_started();
+    let handle = spawn_child(&sessions).await;
+
+    let gate_release = Arc::clone(&gate);
+    let releaser = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), gate_release.copied.notified())
+            .await
+            .expect("ensure_child_kickoff_admitted must release held kickoff mid-turn");
+        gate_release.release.notify_one();
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sessions.ensure_child_kickoff_admitted(&handle.rlm_child_id),
+    )
+    .await
+    .expect("ensure_child_kickoff_admitted must settle once kickoff is admitted");
+    releaser.await.expect("releaser task");
+
+    let record = Arc::clone(&sessions.inner.children.lock().await[0]);
+    assert!(
+        record.lock().await.run.prompt_admitted(),
+        "kickoff prompt must be marked admitted before agent_message delivery proceeds"
+    );
+}
