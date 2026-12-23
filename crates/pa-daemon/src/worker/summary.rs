@@ -594,7 +594,19 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         }
         .to_string(),
         is_session_active: streaming || compacting || queued > 0,
-        has_registered_cron_job: Some(false),
+        has_registered_cron_job: Some(
+            store
+                .and_then(|store| {
+                    crate::scheduled_jobs::session_artifact_dir(&store.path, store.session_id())
+                })
+                .is_some_and(|dir| {
+                    pa_core::cron::store::read_scheduled_jobs_artifact(
+                        &dir.join("scheduled-jobs.json"),
+                    )
+                    .iter()
+                    .any(|job| job.status == pa_core::cron::JobStatus::Active)
+                }),
+        ),
         last_activity_at,
         rlm_depth: Some(core.rlm_depth),
         active_session_id: Some(core.active_session_id.clone()),

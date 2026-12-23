@@ -1,0 +1,1 @@
+- Compute `hasRegisteredCronJob` in `worker::summary::session_summary` from active jobs in `scheduled-jobs.json` (`read_scheduled_jobs_artifact`), propagate it into child roster observations, and report `status: "scheduled"` in `list_subagents()` for idle children with active heartbeats.

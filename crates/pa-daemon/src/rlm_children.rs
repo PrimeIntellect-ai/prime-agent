@@ -186,6 +186,7 @@ struct ChildRecord {
     /// The child's tool-call count as last observed live; `None` until a
     /// read saw one (the wire omits a zero count, TS parity).
     tool_use_count: Option<u64>,
+    has_registered_cron_job: bool,
     /// The child's own token usage as last observed live (the session
     /// summary's usage fold); `None` until a read saw one (the summary
     /// omits the object before any billable work).
@@ -267,6 +268,7 @@ impl ChildRecord {
     fn roster_status(&self) -> &'static str {
         match self.run.verdict() {
             None => "running",
+            Some(RunVerdict::Done) if self.has_registered_cron_job => "scheduled",
             Some(RunVerdict::Done) => "completed",
             Some(RunVerdict::Error(_)) => "error",
             Some(RunVerdict::Cancelled(_)) => "cancelled",
@@ -1133,6 +1135,7 @@ impl SupervisorChildSessions {
                 replied_since_task: false,
                 progress_note: None,
                 tool_use_count: None,
+                has_registered_cron_job: false,
                 input_tokens: None,
                 output_tokens: None,
                 cost_usd: None,
@@ -1483,6 +1486,7 @@ impl SupervisorChildSessionsInner {
             if observation.worker_instance_id != previous.worker_instance_id {
                 record.progress_note = None;
                 record.tool_use_count = None;
+                record.has_registered_cron_job = false;
                 record.input_tokens = None;
                 record.output_tokens = None;
                 record.cost_usd = None;
@@ -1493,6 +1497,9 @@ impl SupervisorChildSessionsInner {
             record.progress_note = Some(note.to_string());
         }
         // An omitted count is zero, including after a session replacement.
+        if let Some(has_cron) = summary.get("hasRegisteredCronJob").and_then(Value::as_bool) {
+            record.has_registered_cron_job = has_cron;
+        }
         record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
         // The summary's own-usage fold (`inputTokens`/`outputTokens`/`cost`)
         // is the per-child token telemetry the collect envelope serves; an

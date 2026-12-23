@@ -638,3 +638,59 @@ async fn get_state_reports_owed_background_completions_on_every_read() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn session_summary_reports_has_registered_cron_job_from_active_scheduled_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_path = dir.path().join("child-session.jsonl");
+    let cwd_str = dir.path().to_string_lossy().into_owned();
+    let mut store = crate::session_store::SessionFile::create(&cwd_str, None, 1);
+    store.path = session_path.clone();
+    let session_id = store.session_id().to_string();
+    let artifact_dir =
+        crate::scheduled_jobs::session_artifact_dir(&store.path, &session_id).unwrap();
+    std::fs::create_dir_all(&artifact_dir).unwrap();
+    let core = SessionCore::test_core(Some(store), cwd_str.clone());
+
+    assert_eq!(
+        session_summary(&core, inputs()).has_registered_cron_job,
+        Some(false)
+    );
+
+    let cron_store = pa_core::cron::store::AgentCronJobStore::for_session_artifacts();
+    cron_store.register_session_artifact(&session_id, &artifact_dir);
+    let created = cron_store
+        .create(&pa_core::cron::store::CreateAgentCronJobInput {
+            source: Some("rlm_heartbeat".to_string()),
+            runtime_kind: Some("rlm_child".to_string()),
+            delivery_mode: Some(pa_core::cron::DeliveryMode::FollowUp),
+            active_session_id: core.active_session_id.clone(),
+            session_id: session_id.clone(),
+            session_file: session_path.to_string_lossy().into_owned(),
+            cwd: cwd_str,
+            label: Some("check-in".to_string()),
+            prompt: "ping".to_string(),
+            schedule_text: "every 5m".to_string(),
+            now: Some(1_700_000_000_000),
+        })
+        .unwrap();
+    assert_eq!(
+        session_summary(&core, inputs()).has_registered_cron_job,
+        Some(true)
+    );
+
+    cron_store
+        .update_rlm_heartbeat(
+            &session_id,
+            &created.id,
+            &pa_core::cron::store::RlmHeartbeatUpdate {
+                status: Some(pa_core::cron::store::RlmHeartbeatStatusUpdate::Pause),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session_summary(&core, inputs()).has_registered_cron_job,
+        Some(false)
+    );
+}

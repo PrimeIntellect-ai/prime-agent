@@ -312,6 +312,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     replied_since_task: false,
                     progress_note: None,
                     tool_use_count: None,
+                has_registered_cron_job: false,
                     input_tokens: None,
                     output_tokens: None,
                     cost_usd: None,
