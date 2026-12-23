@@ -160,6 +160,13 @@ impl TaskStore {
             if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
                 && !matches!(status, TaskStatus::Done | TaskStatus::Cancelled)
             {
+                if input
+                    .completion_note
+                    .as_ref()
+                    .is_some_and(|note| !note.trim().is_empty())
+                {
+                    bail!("Reopening a task clears its completion note; omit completion_note");
+                }
                 task.completion_note.clear();
             } else if let Some(note) = input.completion_note {
                 task.completion_note = note;

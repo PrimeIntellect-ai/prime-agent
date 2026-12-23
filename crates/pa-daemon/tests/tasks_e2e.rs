@@ -158,6 +158,7 @@ impl Client {
 }
 
 #[test]
+// End-to-end daemon lifecycle test covering create, restart persistence, and explicit completion.
 #[allow(clippy::too_many_lines)]
 fn task_remains_open_until_outcome_is_explicitly_completed() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
