@@ -23,6 +23,10 @@ fn defaults_match_ts() {
     assert!(kb.matches("alt+backspace", "tui.editor.deleteWordBackward"));
     assert!(kb.matches("ctrl+-", "tui.editor.undo"));
     assert!(kb.matches("shift+enter", "tui.input.newLine"));
+    assert!(kb.matches("f9", "app.clipboard.pasteImage"));
+    if cfg!(windows) {
+        assert!(kb.matches("alt+v", "app.clipboard.pasteImage"));
+    }
     assert!(!kb.matches("ctrl+o", "app.clear"));
 }
 
