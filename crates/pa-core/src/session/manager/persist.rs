@@ -53,11 +53,26 @@ impl SessionManager {
         }
     }
 
+    fn unreadable_write_error(&self) -> Option<std::io::Error> {
+        if !self.persist {
+            return None;
+        }
+        self.unreadable_session_file.as_ref().map(|path| {
+            std::io::Error::other(format!(
+                "refusing to overwrite unreadable session file: {}",
+                path.display()
+            ))
+        })
+    }
+
     fn try_rewrite_file(&mut self) -> std::io::Result<()> {
         assert!(
             self.window.is_none(),
             "hydrate full session history before this operation"
         );
+        if let Some(err) = self.unreadable_write_error() {
+            return Err(err);
+        }
         let Some(session_file) = &self.session_file else {
             return Ok(());
         };
@@ -109,6 +124,9 @@ impl SessionManager {
     /// I/O error when the session file rewrite fails; unpersisted or
     /// already-flushed managers never touch the disk.
     pub fn flush_now(&mut self) -> std::io::Result<()> {
+        if let Some(err) = self.unreadable_write_error() {
+            return Err(err);
+        }
         if !self.persist || self.session_file.is_none() {
             return Ok(());
         }
@@ -120,6 +138,9 @@ impl SessionManager {
         Ok(())
     }
     pub(super) fn persist_entry(&mut self, index: usize) -> std::io::Result<()> {
+        if let Some(err) = self.unreadable_write_error() {
+            return Err(err);
+        }
         if !self.persist || self.session_file.is_none() {
             return Ok(());
         }

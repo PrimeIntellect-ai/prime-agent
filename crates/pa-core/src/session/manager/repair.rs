@@ -147,18 +147,34 @@ pub fn repair_jsonl_damage(file_path: &Path) {
 }
 
 /// Load entries from a session file (repairing damage first when persisting).
-#[must_use]
-pub fn load_entries_from_file(file_path: &Path, repair: bool) -> Vec<FileEntry> {
+pub(super) enum LoadEntriesOutcome {
+    Loaded(Vec<FileEntry>),
+    Unreadable,
+}
+
+pub(super) fn try_load_entries_from_file(file_path: &Path, repair: bool) -> LoadEntriesOutcome {
     if !file_path.exists() {
-        return Vec::new();
+        return LoadEntriesOutcome::Loaded(Vec::new());
     }
     if repair {
         repair_jsonl_damage(file_path);
     }
-    let Ok(content) = std::fs::read_to_string(file_path) else {
-        return Vec::new();
+    let Ok(bytes) = std::fs::read(file_path) else {
+        return LoadEntriesOutcome::Unreadable;
     };
-    finalize_loaded_entries(parse_session_entries(&content))
+    let entries = finalize_loaded_entries(crate::session::parse_session_entries_bytes(&bytes));
+    if entries.is_empty() && !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
+        return LoadEntriesOutcome::Unreadable;
+    }
+    LoadEntriesOutcome::Loaded(entries)
+}
+
+#[must_use]
+pub fn load_entries_from_file(file_path: &Path, repair: bool) -> Vec<FileEntry> {
+    match try_load_entries_from_file(file_path, repair) {
+        LoadEntriesOutcome::Loaded(entries) => entries,
+        LoadEntriesOutcome::Unreadable => Vec::new(),
+    }
 }
 
 /// Finalize: entries need a valid header first; attributions fold in.

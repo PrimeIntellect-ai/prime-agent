@@ -113,6 +113,7 @@ impl SessionManager {
         let mut manager = Self {
             session_id: String::new(),
             session_file: None,
+            unreadable_session_file: None,
             ephemeral_board_path: None,
             session_dir,
             cwd,
@@ -320,11 +321,26 @@ impl SessionManager {
         preloaded_entries: Option<Vec<FileEntry>>,
     ) {
         self.window = None;
+        self.unreadable_session_file = None;
         self.session_file = Some(session_file);
         if self.session_file.as_ref().is_some_and(|path| path.exists()) {
             let path = self.session_file.clone().unwrap();
-            let mut entries =
-                preloaded_entries.unwrap_or_else(|| load_entries_from_file(&path, self.persist));
+            let mut entries = match preloaded_entries {
+                Some(entries) => entries,
+                None => match super::repair::try_load_entries_from_file(&path, self.persist) {
+                    super::repair::LoadEntriesOutcome::Loaded(entries) => entries,
+                    super::repair::LoadEntriesOutcome::Unreadable => {
+                        // Preserve the unreadable file untouched on disk, avoid writing an
+                        // unleased replacement path, and fail closed on persisted writes
+                        // until a readable session file is opened.
+                        self.new_session(&NewSessionOptions::default());
+                        self.session_file = None;
+                        self.unreadable_session_file = Some(path);
+                        self.flushed = false;
+                        return;
+                    }
+                },
+            };
             self.refresh_has_assistant_entry(&entries);
 
             if entries.is_empty() {
@@ -420,6 +436,7 @@ impl SessionManager {
         };
         self.file_entries = vec![header];
         self.window = None;
+        self.unreadable_session_file = None;
         self.has_assistant_entry = false;
         self.by_id.clear();
         self.labels_by_id.clear();
@@ -444,6 +461,12 @@ impl SessionManager {
         if let Some(session_file) = self.session_file.clone() {
             return session_file;
         }
+        if self.persist {
+            if let Some(unreadable) = self.unreadable_session_file.clone() {
+                return unreadable;
+            }
+        }
+        self.unreadable_session_file = None;
         let dir = session_dir
             .or_else(|| {
                 (!self.session_dir.as_os_str().is_empty()).then(|| self.session_dir.clone())

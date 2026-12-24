@@ -116,12 +116,22 @@ fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
 /// Parse a session file body into entries; malformed lines are skipped.
 #[must_use]
 pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
+    parse_session_entries_bytes(content.as_bytes())
+}
+
+#[must_use]
+pub(crate) fn parse_session_entries_bytes(bytes: &[u8]) -> Vec<FileEntry> {
     let mut entries = Vec::new();
-    for line in content.trim().lines() {
-        if line.trim().is_empty() {
+    for raw_line in bytes.split(|&byte| byte == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if let Ok(entry) = serde_json::from_str::<FileEntry>(line) {
+        if let Ok(entry) = serde_json::from_str::<FileEntry>(trimmed) {
             entries.push(entry);
         }
     }
