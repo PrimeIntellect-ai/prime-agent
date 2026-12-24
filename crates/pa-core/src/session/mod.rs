@@ -51,39 +51,47 @@ pub fn timestamp_to_millis(timestamp: &str) -> u64 {
 }
 
 fn timeparse(timestamp: &str) -> Option<u64> {
-    // Minimal ISO-8601 parser for the formats the product writes:
-    // YYYY-MM-DDTHH:MM:SS(.fff)?(Z|+HH:MM|+HHMM)?
     let bytes = timestamp.as_bytes();
     if bytes.len() < 19 {
         return None;
     }
     let num = |from: usize, to: usize| -> Option<i64> {
-        std::str::from_utf8(&bytes[from..to]).ok()?.parse().ok()
+        let slice = &bytes[from..to];
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse().ok()
     };
     let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    // days from civil epoch
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
     let days = civil_days(year, month, day)?;
     let mut millis = ((days * 86_400) + hour * 3_600 + minute * 60 + second) * 1_000;
-    let mut rest = &timestamp[19..];
-    if rest.starts_with('.') {
-        let fraction_end = rest[1..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map_or(rest.len(), |idx| idx + 1);
-        let fraction = &rest[1..fraction_end];
-        let millis_part: u64 = fraction
-            .chars()
-            .take(3)
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0);
-        millis += millis_part as i64;
-        rest = &rest[fraction_end..];
+    let mut rest = timestamp.get(19..)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digit_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            return None;
+        }
+        let mut millis_part: i64 = 0;
+        let mut scale: i64 = 100;
+        for byte in after_dot.as_bytes()[..digit_len].iter().take(3) {
+            millis_part += i64::from(byte - b'0') * scale;
+            scale /= 10;
+        }
+        millis += millis_part;
+        rest = &after_dot[digit_len..];
     }
-    if let Some(offset) = rest.strip_prefix('+') {
+    let rest = rest.trim();
+    if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+        // UTC / naive timestamp.
+    } else if let Some(offset) = rest.strip_prefix('+') {
         let (h, m) = parse_offset(offset)?;
         millis -= h * 3_600_000 + m * 60_000;
-    } else if let Some(offset) = rest.strip_prefix('-') {
+    } else {
+        let offset = rest.strip_prefix('-')?;
         let (h, m) = parse_offset(offset)?;
         millis += h * 3_600_000 + m * 60_000;
     }
@@ -91,13 +99,32 @@ fn timeparse(timestamp: &str) -> Option<u64> {
 }
 
 fn parse_offset(offset: &str) -> Option<(i64, i64)> {
-    let offset = offset.trim_end_matches('Z').trim_end_matches('Z');
-    let offset = offset.trim();
-    if offset.is_empty() {
-        return Some((0, 0));
+    if !offset.is_ascii() {
+        return None;
     }
-    let (h, m) = offset.split_once(':').unwrap_or((offset, "0"));
-    Some((h.parse().ok()?, m.parse().ok()?))
+    let (h_str, m_str) = if let Some((h, m)) = offset.split_once(':') {
+        if h.len() != 2 || m.len() != 2 {
+            return None;
+        }
+        (h, m)
+    } else if offset.len() == 4 {
+        (offset.get(..2)?, offset.get(2..)?)
+    } else if offset.len() == 2 {
+        (offset, "00")
+    } else {
+        return None;
+    };
+    if !h_str.bytes().all(|byte| byte.is_ascii_digit())
+        || !m_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: i64 = h_str.parse().ok()?;
+    let m: i64 = m_str.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m))
 }
 
 fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
@@ -782,6 +809,76 @@ mod context_tests {
             assert_eq!(assistant.usage.input, 100);
         } else {
             panic!("assistant entry missing");
+        }
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::timestamp_to_millis;
+
+    #[test]
+    fn parses_short_fractions_and_compact_iso_offsets() {
+        let base = 1_704_067_200_000u64; // 2024-01-01T00:00:00Z
+        let cases = [
+            ("2024-01-01T00:00:00Z", base),
+            ("2024-01-01T00:00:00z", base),
+            ("2024-01-01T00:00:00.1Z", base + 100),
+            ("2024-01-01T00:00:00.100Z", base + 100),
+            ("2024-01-01T00:00:00.12Z", base + 120),
+            ("2024-01-01T00:00:00.120Z", base + 120),
+            ("2024-01-01T00:00:00.012Z", base + 12),
+            ("2024-01-01T00:00:00.123Z", base + 123),
+            ("2024-01-01T00:00:00.123456Z", base + 123),
+            (
+                "2024-01-01T00:00:00+05:30",
+                base - (5 * 3_600_000 + 30 * 60_000),
+            ),
+            (
+                "2024-01-01T00:00:00+0530",
+                base - (5 * 3_600_000 + 30 * 60_000),
+            ),
+            (
+                "2024-01-01T00:00:00-03:30",
+                base + (3 * 3_600_000 + 30 * 60_000),
+            ),
+            (
+                "2024-01-01T00:00:00-0330",
+                base + (3 * 3_600_000 + 30 * 60_000),
+            ),
+            (
+                "2024-01-01T00:00:00-0530",
+                base + (5 * 3_600_000 + 30 * 60_000),
+            ),
+            ("2024-01-01T00:00:00+05", base - 5 * 3_600_000),
+            (
+                "2024-01-01T00:00:00.5+0530",
+                base + 500 - (5 * 3_600_000 + 30 * 60_000),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(timestamp_to_millis(input), expected, "input={input}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_fractions_and_malformed_offsets() {
+        for invalid in [
+            "2024-01-01T00:00:00.Z",
+            "2024-01-01T00:00:00.abcZ",
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00+05:60",
+            "2024-01-01T00:00:00+2530",
+            "2024-01-01T00:00:00+053",
+            "2024-01-01T00:00:00+0530Z",
+            "2024-01-01T00:00:00+05:3",
+            "2024-01-01T00:00:00+-05:00",
+            "2024-01-01T00:00:00+0€",
+            "2024-01-01T00:00:00-😀",
+            "2024-01-01T00:00:00+05:€",
+            "2024-01-01T00:00:00garbage",
+        ] {
+            assert_eq!(timestamp_to_millis(invalid), 0, "invalid={invalid}");
         }
     }
 }
