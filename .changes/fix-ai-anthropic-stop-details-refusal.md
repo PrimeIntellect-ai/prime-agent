@@ -1,0 +1,1 @@
+- Parse `message_delta.delta.stop_details` (`category` and `explanation`) in the Anthropic stream provider (`pa-ai`), surface both in refusal error messages (`Model refused to respond (refusal, <category>): <explanation>`), and record bounded `stopDetails` in `provider_stream_failure` diagnostics and provider logs.
