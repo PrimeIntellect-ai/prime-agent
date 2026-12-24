@@ -1,0 +1,1 @@
+- Fixed Chinese and other non-ASCII text copied from the terminal UI turning into mojibake on Windows.
