@@ -305,7 +305,19 @@ pub(crate) fn openable_href(url: &str) -> Option<String> {
     }
     let parsed = url::Url::parse(url).ok()?;
     match parsed.scheme() {
-        "http" | "https" | "file" => Some(parsed.to_string()),
+        "http" | "https" => Some(parsed.to_string()),
+        "file"
+            if !url.contains('\\')
+                && url
+                    .get(..9)
+                    .is_none_or(|prefix| !prefix.eq_ignore_ascii_case("file:////"))
+                && parsed.host_str().is_none_or(|host| {
+                    host.is_empty() || host.eq_ignore_ascii_case("localhost")
+                })
+                && !parsed.path().starts_with("//") =>
+        {
+            Some(parsed.to_string())
+        }
         _ => None,
     }
 }
@@ -558,6 +570,19 @@ mod tests {
             openable_href("file:///home/user/notes"),
             Some("file:///home/user/notes".to_string())
         );
+        assert_eq!(
+            openable_href("file:///c:/src/main.rs"),
+            Some("file:///c:/src/main.rs".to_string())
+        );
+        assert_eq!(
+            openable_href("file://localhost/home/user/notes"),
+            Some("file:///home/user/notes".to_string())
+        );
+        assert_eq!(openable_href("file://evil.example/share/doc"), None);
+        assert_eq!(openable_href("file://10.0.0.1/share"), None);
+        assert_eq!(openable_href("file:////evil.example/share/doc"), None);
+        assert_eq!(openable_href("file://///evil.example/share/doc"), None);
+        assert_eq!(openable_href(r"file:///\\evil.example\share"), None);
         assert_eq!(openable_href("mailto:a@b.dev"), None);
         assert_eq!(openable_href("ftp://example.com/f"), None);
         assert_eq!(openable_href("not a url"), None);
