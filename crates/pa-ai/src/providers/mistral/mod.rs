@@ -142,15 +142,26 @@ fn uses_prompt_mode_reasoning(model: &Model) -> bool {
     model.reasoning && !uses_reasoning_effort(model)
 }
 
-fn map_reasoning_effort(model: &Model, level: ModelThinkingLevel) -> MistralReasoningEffort {
+fn map_reasoning_effort(
+    model: &Model,
+    level: ModelThinkingLevel,
+) -> Result<MistralReasoningEffort, String> {
     let mapped = model
         .thinking_level_map
         .as_ref()
         .and_then(|map| map.get(&level))
         .and_then(std::clone::Clone::clone);
     match mapped.as_deref() {
-        Some("none") => MistralReasoningEffort::None,
-        _ => MistralReasoningEffort::High,
+        None => Ok(MistralReasoningEffort::High),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "none" => Ok(MistralReasoningEffort::None),
+            "high" => Ok(MistralReasoningEffort::High),
+            _ => Err(format!(
+                "Invalid thinkingLevelMap target '{raw}' for model '{}' level '{}' (supported Mistral reasoning_effort values: none, high)",
+                model.id,
+                level.wire_name()
+            )),
+        },
     }
 }
 
@@ -200,6 +211,38 @@ pub fn stream_simple_mistral(
     };
     let should_use_reasoning = model.reasoning && reasoning.is_some();
 
+    let reasoning_effort = match reasoning
+        .filter(|_| should_use_reasoning && uses_reasoning_effort(model))
+        .map(|level| map_reasoning_effort(model, level))
+        .transpose()
+    {
+        Ok(effort) => effort,
+        Err(message) => {
+            let (writer, reader) = create_assistant_message_event_stream();
+            let error = AssistantMessage {
+                content: Vec::new(),
+                api: API_MISTRAL_CONVERSATIONS.to_string(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                response_model: None,
+                response_id: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::Error,
+                stop_reason_raw: None,
+                error_message: Some(message),
+                timestamp: now_ms(),
+                rest: Map::default(),
+            };
+            writer.push(AssistantMessageEvent::Error {
+                reason: error_reason(StopReason::Error),
+                error: error.clone(),
+            });
+            writer.end(Some(error));
+            return reader;
+        }
+    };
+
     let stream_options = MistralOptions {
         base,
         tool_choice: None,
@@ -208,9 +251,7 @@ pub fn stream_simple_mistral(
         } else {
             None
         },
-        reasoning_effort: reasoning
-            .filter(|_| should_use_reasoning && uses_reasoning_effort(model))
-            .map(|level| map_reasoning_effort(model, level)),
+        reasoning_effort,
     };
     stream_mistral(model, context, Some(&stream_options))
 }
@@ -338,7 +379,65 @@ mod tests {
         assert!(uses_reasoning_effort(&model));
         assert_eq!(
             map_reasoning_effort(&model, ModelThinkingLevel::High),
-            MistralReasoningEffort::High
+            Ok(MistralReasoningEffort::High)
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_rejects_unrecognized_target_and_honors_valid_alias() {
+        let mut model = Model {
+            id: "mistral-small-2603".into(),
+            name: "mistral-small".into(),
+            api: "mistral-conversations".into(),
+            provider: "mistral".into(),
+            base_url: "http://127.0.0.1:9".into(),
+            reasoning: true,
+            thinking_level_map: Some(std::collections::BTreeMap::from([
+                (ModelThinkingLevel::High, Some("none".to_string())),
+                (ModelThinkingLevel::Xhigh, Some("high".to_string())),
+                (ModelThinkingLevel::Max, Some("xhigh".to_string())),
+            ])),
+            input: vec![crate::types::ModelInput::Text],
+            cost: crate::types::zero_model_cost(),
+            context_window: 128_000,
+            max_tokens: 8192,
+            max_tokens_explicit: false,
+            featured: None,
+            headers: None,
+            compat: None,
+            serving: None,
+        };
+        assert_eq!(
+            map_reasoning_effort(&model, ModelThinkingLevel::High),
+            Ok(MistralReasoningEffort::None)
+        );
+        assert_eq!(
+            map_reasoning_effort(&model, ModelThinkingLevel::Xhigh),
+            Ok(MistralReasoningEffort::High)
+        );
+
+        let mut opts = SimpleStreamOptions::default();
+        opts.base.api_key = Some("test-key".to_string());
+        opts.reasoning = Some(ModelThinkingLevel::Max);
+        let result = stream_simple_mistral(&model, &Context::default(), Some(&opts))
+            .result()
+            .await;
+        assert_eq!(result.stop_reason, StopReason::Error);
+        let err = result.error_message.expect("error message present");
+        assert!(
+            err.contains("mistral-small-2603"),
+            "missing model id: {err}"
+        );
+        assert!(err.contains("max"), "missing level key: {err}");
+        assert!(err.contains("xhigh"), "missing bad value: {err}");
+
+        model.thinking_level_map = Some(std::collections::BTreeMap::from([(
+            ModelThinkingLevel::Low,
+            Some("NONE".to_string()),
+        )]));
+        assert_eq!(
+            map_reasoning_effort(&model, ModelThinkingLevel::Low),
+            Ok(MistralReasoningEffort::None)
         );
     }
 }
