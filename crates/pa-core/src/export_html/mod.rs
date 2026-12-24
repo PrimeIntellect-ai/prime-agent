@@ -611,4 +611,17 @@ mod tests {
         assert!(!raw.contains("renderedTools"));
         assert!(!raw.contains("\"tools\""));
     }
+
+    #[test]
+    fn template_escapes_attribute_quotes_and_blocks_control_char_schemes_and_unsafe_mimes() {
+        let js = include_str!("../../assets/export-html/template.js");
+        assert!(js.contains(r#".replace(/"/g, '&quot;')"#));
+        assert!(js.contains(".replace(/'/g, '&#39;')"));
+        assert!(js.contains("function isSafeUrl(raw)"));
+        assert!(js.contains("function safeImageMimeType(raw)"));
+        assert!(js.contains("candidate === 'image/svg+xml'"));
+        assert!(!js.contains("div.textContent = text"));
+        assert!(!js.contains("escapeHtml(img.mimeType || 'image/png')"));
+        assert!(!js.contains("/^\\s*(javascript|vbscript|data):/i"));
+    }
 }
