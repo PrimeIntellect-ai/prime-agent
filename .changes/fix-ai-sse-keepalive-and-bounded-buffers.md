@@ -1,0 +1,1 @@
+- Clear SSE keep-alive comment buffers on flush, enforce a 24 MiB cap on buffered SSE events (`StreamFailureKind::MalformedResponse`), and cap non-2xx HTTP/H2 provider error body reads at 1 MiB with single-pass UTF-8 decoding.
