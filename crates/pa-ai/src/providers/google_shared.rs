@@ -135,14 +135,68 @@ pub fn requires_tool_call_id(model_id: &str) -> bool {
     model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-")
 }
 
-fn get_gemini_major_version(model_id: &str) -> Option<u64> {
-    let lower = model_id.to_lowercase();
+fn get_gemini_version(model_id: &str) -> Option<(u64, u64)> {
+    let lower = model_id.to_ascii_lowercase();
     let stripped = lower.strip_prefix("gemini").map_or(lower.as_str(), |rest| {
         rest.strip_prefix("-live").unwrap_or(rest)
     });
     let digits = stripped.strip_prefix('-')?;
-    let major: String = digits.chars().take_while(char::is_ascii_digit).collect();
-    major.parse().ok()
+    let major_len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let major = digits[..major_len].parse::<u64>().ok()?;
+    let minor = digits[major_len..]
+        .strip_prefix('.')
+        .and_then(|after_dot| {
+            let minor_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            after_dot[..minor_len].parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+fn get_gemini_major_version(model_id: &str) -> Option<u64> {
+    get_gemini_version(model_id).map(|(major, _)| major)
+}
+
+fn is_thought_compatible_native_gemini_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    if !lower.starts_with("gemini-") || lower.contains("embedding") {
+        return false;
+    }
+    !matches!(get_gemini_version(&lower), Some(version) if version < (2, 5))
+}
+
+pub(crate) fn is_compatible_native_gemini_switch(
+    assistant_provider: &str,
+    assistant_api: &str,
+    assistant_model: &str,
+    target: &Model,
+) -> bool {
+    assistant_provider == target.provider
+        && assistant_api == target.api
+        && matches!(
+            target.api.as_str(),
+            API_GOOGLE_GENERATIVE_AI | API_GOOGLE_VERTEX
+        )
+        && is_thought_compatible_native_gemini_model(assistant_model)
+        && is_thought_compatible_native_gemini_model(&target.id)
+}
+
+fn preserves_google_thought_context(
+    assistant_provider: &str,
+    assistant_api: &str,
+    assistant_model: &str,
+    target: &Model,
+) -> bool {
+    if assistant_provider != target.provider || assistant_api != target.api {
+        return false;
+    }
+    assistant_model == target.id
+        || is_compatible_native_gemini_switch(
+            assistant_provider,
+            assistant_api,
+            assistant_model,
+            target,
+        )
 }
 
 fn supports_multimodal_function_response(model_id: &str) -> bool {
@@ -220,15 +274,19 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                 }
             },
             Message::Assistant(assistant) => {
-                let is_same_provider_and_model =
-                    assistant.provider == model.provider && assistant.model == model.id;
+                let preserve_thought_context = preserves_google_thought_context(
+                    &assistant.provider,
+                    &assistant.api,
+                    &assistant.model,
+                    model,
+                );
                 let mut parts: Vec<Value> = Vec::new();
 
                 for block in &assistant.content {
                     match block {
                         AssistantContent::Text(text) => {
                             let signature = resolve_thought_signature(
-                                is_same_provider_and_model,
+                                preserve_thought_context,
                                 text.text_signature.as_deref(),
                             );
                             if text.text.trim().is_empty() && signature.is_none() {
@@ -243,16 +301,14 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                         }
                         AssistantContent::Thinking(thinking) => {
                             let signature = resolve_thought_signature(
-                                is_same_provider_and_model,
+                                preserve_thought_context,
                                 thinking.thinking_signature.as_deref(),
                             );
                             if thinking.thinking.trim().is_empty() && signature.is_none() {
                                 continue;
                             }
-                            // Only keep as thinking block if same provider AND same model;
-                            // otherwise convert to plain text.
                             let mut part = Map::new();
-                            if is_same_provider_and_model {
+                            if preserve_thought_context {
                                 part.insert("thought".into(), json!(true));
                                 if let Some(signature) = signature {
                                     part.insert("thoughtSignature".into(), json!(signature));
@@ -275,7 +331,7 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                             let mut part = Map::new();
                             part.insert("functionCall".into(), Value::Object(function_call));
                             if let Some(signature) = resolve_thought_signature(
-                                is_same_provider_and_model,
+                                preserve_thought_context,
                                 tool_call.thought_signature.as_deref(),
                             ) {
                                 part.insert("thoughtSignature".into(), json!(signature));
@@ -697,5 +753,280 @@ mod tests {
                 } }] }),
             ]
         );
+    }
+
+    fn native_google_model(id: &str, provider: &str, api: &str) -> Model {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "api": api,
+            "provider": provider,
+            "baseUrl": "https://unused.invalid",
+            "reasoning": true,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 1_000_000,
+            "maxTokens": 8192
+        }))
+        .unwrap()
+    }
+
+    fn signed_assistant_turn(
+        model_id: &str,
+        provider: &str,
+        api: &str,
+        sig_prefix: &str,
+    ) -> crate::types::Message {
+        use crate::types::{
+            AssistantMessage, StopReason, TextContent, ThinkingContent, ToolCall, Usage,
+        };
+        let sig_think = format!("{sig_prefix}dGhpbms=");
+        let sig_call = format!("{sig_prefix}Y2FsbA==");
+        let sig_empty = format!("{sig_prefix}ZW1wdHk=");
+        crate::types::Message::Assistant(AssistantMessage {
+            content: vec![
+                AssistantContent::Thinking(ThinkingContent {
+                    thinking: "plan step".into(),
+                    thinking_signature: Some(sig_think),
+                    redacted: None,
+                    rest: Map::default(),
+                }),
+                AssistantContent::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "lookup".into(),
+                    arguments: Map::default(),
+                    thought_signature: Some(sig_call),
+                    rest: Map::default(),
+                }),
+                AssistantContent::Text(TextContent {
+                    text: String::new(),
+                    text_signature: Some(sig_empty),
+                    rest: Map::default(),
+                }),
+            ],
+            api: api.into(),
+            provider: provider.into(),
+            model: model_id.into(),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 1,
+            rest: Map::default(),
+        })
+    }
+
+    fn ok_tool_result(id: &str) -> crate::types::Message {
+        use crate::types::{TextContent, ToolResultMessage, UserOrToolContent};
+        crate::types::Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "lookup".into(),
+            content: vec![UserOrToolContent::Text(TextContent {
+                text: "ok".into(),
+                text_signature: None,
+                rest: Map::default(),
+            })],
+            details: None,
+            is_error: false,
+            timestamp: 2,
+            rest: Map::default(),
+        })
+    }
+
+    #[test]
+    fn same_provider_native_gemini_switch_preserves_thought_signatures_and_markers() {
+        let neon = native_google_model("gemini-4-neon", "google", API_GOOGLE_GENERATIVE_AI);
+        let helium = native_google_model("gemini-helium", "google", API_GOOGLE_GENERATIVE_AI);
+        let carbon = native_google_model("gemini-4-carbon", "google", API_GOOGLE_GENERATIVE_AI);
+        let hydrogen = native_google_model("gemini-4-hydrogen", "google", API_GOOGLE_GENERATIVE_AI);
+
+        // Unfinished/active tool chain switched Neon -> Helium keeps all signatures & thought:true.
+        let neon_turn =
+            signed_assistant_turn("gemini-4-neon", "google", API_GOOGLE_GENERATIVE_AI, "bmVv");
+        for system_prompt in [
+            Some("shared prompt".to_string()),
+            Some("helium prompt".to_string()),
+        ] {
+            let replay = convert_messages(
+                &helium,
+                &Context {
+                    system_prompt,
+                    messages: vec![neon_turn.clone(), ok_tool_result("call_1")],
+                    tools: None,
+                },
+            );
+            let parts = replay[0]["parts"].as_array().unwrap();
+            assert_eq!(parts.len(), 3);
+            assert_eq!(parts[0]["thought"], json!(true));
+            assert_eq!(parts[0]["thoughtSignature"], json!("bmVvdGhpbms="));
+            assert_eq!(parts[1]["thoughtSignature"], json!("bmVvY2FsbA=="));
+            assert_eq!(parts[2]["text"], json!(""));
+            assert_eq!(parts[2]["thoughtSignature"], json!("bmVvZW1wdHk="));
+        }
+
+        // Switching back Neon -> Helium -> Neon preserves both turns' signatures.
+        let helium_turn =
+            signed_assistant_turn("gemini-helium", "google", API_GOOGLE_GENERATIVE_AI, "aGVs");
+        let roundtrip = convert_messages(
+            &neon,
+            &Context {
+                system_prompt: Some("neon prompt".into()),
+                messages: vec![
+                    neon_turn,
+                    ok_tool_result("call_1"),
+                    helium_turn,
+                    ok_tool_result("call_1"),
+                ],
+                tools: None,
+            },
+        );
+        assert_eq!(
+            roundtrip[0]["parts"][1]["thoughtSignature"],
+            json!("bmVvY2FsbA==")
+        );
+        assert_eq!(roundtrip[2]["parts"][0]["thought"], json!(true));
+        assert_eq!(
+            roundtrip[2]["parts"][1]["thoughtSignature"],
+            json!("aGVsY2FsbA==")
+        );
+
+        // Carbon -> Hydrogen also preserves signatures and thought markers.
+        let carbon_turn = signed_assistant_turn(
+            "gemini-4-carbon",
+            "google",
+            API_GOOGLE_GENERATIVE_AI,
+            "Y2Fy",
+        );
+        let ch_replay = convert_messages(
+            &hydrogen,
+            &Context {
+                system_prompt: None,
+                messages: vec![carbon_turn, ok_tool_result("call_1")],
+                tools: None,
+            },
+        );
+        assert_eq!(ch_replay[0]["parts"][0]["thought"], json!(true));
+        assert_eq!(
+            ch_replay[0]["parts"][1]["thoughtSignature"],
+            json!("Y2FyY2FsbA==")
+        );
+        assert_eq!(carbon.provider, hydrogen.provider);
+
+        // Gemini 2.5 <-> Gemini 4 also preserves signatures and thought markers.
+        let flash25 = native_google_model("gemini-2.5-flash", "google", API_GOOGLE_GENERATIVE_AI);
+        let neon_to_25 = convert_messages(
+            &flash25,
+            &Context {
+                system_prompt: None,
+                messages: vec![
+                    signed_assistant_turn(
+                        "gemini-4-neon",
+                        "google",
+                        API_GOOGLE_GENERATIVE_AI,
+                        "bmVv",
+                    ),
+                    ok_tool_result("call_1"),
+                ],
+                tools: None,
+            },
+        );
+        assert_eq!(neon_to_25[0]["parts"][0]["thought"], json!(true));
+        assert_eq!(
+            neon_to_25[0]["parts"][1]["thoughtSignature"],
+            json!("bmVvY2FsbA==")
+        );
+    }
+
+    #[test]
+    fn custom_gemini_stub_without_reasoning_flag_still_preserves_thoughts() {
+        let mut custom_helium =
+            native_google_model("gemini-helium", "google", API_GOOGLE_GENERATIVE_AI);
+        custom_helium.reasoning = false;
+        let neon_to_custom = convert_messages(
+            &custom_helium,
+            &Context {
+                system_prompt: None,
+                messages: vec![
+                    signed_assistant_turn(
+                        "gemini-4-neon",
+                        "google",
+                        API_GOOGLE_GENERATIVE_AI,
+                        "bmVv",
+                    ),
+                    ok_tool_result("call_1"),
+                ],
+                tools: None,
+            },
+        );
+        assert_eq!(neon_to_custom[0]["parts"][0]["thought"], json!(true));
+        assert_eq!(
+            neon_to_custom[0]["parts"][1]["thoughtSignature"],
+            json!("bmVvY2FsbA==")
+        );
+    }
+
+    #[test]
+    fn cross_provider_cross_api_and_non_gemini_switches_still_strip_signatures() {
+        let neon_turn = signed_assistant_turn(
+            "gemini-4-neon",
+            "google-a",
+            API_GOOGLE_GENERATIVE_AI,
+            "bmVv",
+        );
+
+        let cases = [
+            native_google_model("gemini-helium", "google-b", API_GOOGLE_GENERATIVE_AI),
+            native_google_model("gemini-helium", "google-a", API_GOOGLE_VERTEX),
+            native_google_model("claude-sonnet-4", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model("gemma-4-31b-it", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model("gemini-1.5-flash", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model("gemini-2.0-flash", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model(
+                "gemini-2.0-flash-lite",
+                "google-a",
+                API_GOOGLE_GENERATIVE_AI,
+            ),
+            native_google_model("gemini-2-flash", "google-a", API_GOOGLE_GENERATIVE_AI),
+            native_google_model(
+                "gemini-live-2.0-flash",
+                "google-a",
+                API_GOOGLE_GENERATIVE_AI,
+            ),
+        ];
+        for target in cases {
+            let replay = convert_messages(
+                &target,
+                &Context {
+                    system_prompt: None,
+                    messages: vec![neon_turn.clone(), ok_tool_result("call_1")],
+                    tools: None,
+                },
+            );
+            let parts = replay[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                parts.len(),
+                2,
+                "empty signed text must drop for {}",
+                target.id
+            );
+            assert!(
+                parts[0].get("thought").is_none(),
+                "thought marker stripped for {}",
+                target.id
+            );
+            assert!(
+                parts[0].get("thoughtSignature").is_none(),
+                "thinking sig stripped for {}",
+                target.id
+            );
+            assert!(
+                parts[1].get("thoughtSignature").is_none(),
+                "toolCall sig stripped for {}",
+                target.id
+            );
+        }
     }
 }
