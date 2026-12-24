@@ -53,7 +53,11 @@ pub(crate) fn handle_key_event(
         }
         WindowsKeyEvent::Surrogate(new_surrogate) => {
             let ch = handle_surrogate(surrogate_buffer, new_surrogate)?;
-            let modifiers = KeyModifiers::from(&key_event.control_key_state);
+            let mut modifiers = KeyModifiers::from(&key_event.control_key_state);
+            let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+            if modifiers.contains(altgr) {
+                modifiers.remove(altgr);
+            }
             let key_event = KeyEvent::new(KeyCode::Char(ch), modifiers);
             Some(Event::Key(key_event))
         }
@@ -202,7 +206,7 @@ fn get_char_for_key(key_event: &KeyEventRecord) -> Option<char> {
 }
 
 fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent> {
-    let modifiers = KeyModifiers::from(&key_event.control_key_state);
+    let mut modifiers = KeyModifiers::from(&key_event.control_key_state);
     let virtual_key_code = key_event.virtual_key_code as i32;
 
     // We normally ignore all key release events, but we will make an exception for an Alt key
@@ -256,6 +260,14 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         _ => {
             let utf16 = key_event.u_char;
             match utf16 {
+                // ConPTY translates raw VT escape prefixes (such as Shift+Enter `ESC [ 13 ; 2 u`)
+                // as `virtual_key_code == 0, u_char == 0x1b`. Physical Escape uses `VK_ESCAPE`
+                // above and `Ctrl+[` has a non-zero virtual key code, so emit a bare `KeyCode::Esc`
+                // here instead of dropping it through `get_char_for_key(0)`.
+                0x1b if virtual_key_code == 0 => {
+                    modifiers = KeyModifiers::NONE;
+                    Some(KeyCode::Esc)
+                }
                 0x00..=0x1f => {
                     // Some key combinations generate either no u_char value or generate control
                     // codes. To deliver back a KeyCode::Char(...) event we want to know which
@@ -272,6 +284,14 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
                     // u16 values that are invalid when directly interpreted as unicode scalar
                     // values.
                     let ch = std::char::from_u32(unicode_scalar_value as u32).unwrap();
+                    // Windows synthesizes AltGr as `CONTROL | ALT` and populates `u_char` with the
+                    // printable layout character. Strip `CONTROL | ALT` for printable characters
+                    // (excluding space and DEL) while keeping modifiers on shortcuts that emit no
+                    // printable `u_char`.
+                    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+                    if modifiers.contains(altgr) && !matches!(ch, ' ' | '\x7f') {
+                        modifiers.remove(altgr);
+                    }
                     Some(KeyCode::Char(ch))
                 }
             }
@@ -413,6 +433,94 @@ mod tests {
                 KeyModifiers::NONE,
                 KeyEventKind::Release,
             )))
+        );
+    }
+
+
+    fn key_record(vk: u16, u_char: u16, control_key_state: u32, key_down: bool) -> KeyEventRecord {
+        use crossterm_winapi::InputRecord;
+        use winapi::um::wincon::{INPUT_RECORD, KEY_EVENT};
+        let mut raw: INPUT_RECORD = unsafe { std::mem::zeroed() };
+        raw.EventType = KEY_EVENT;
+        unsafe {
+            let key = raw.Event.KeyEvent_mut();
+            key.bKeyDown = i32::from(key_down);
+            key.wRepeatCount = 1;
+            key.wVirtualKeyCode = vk;
+            key.wVirtualScanCode = 0;
+            *key.uChar.UnicodeChar_mut() = u_char;
+            key.dwControlKeyState = control_key_state;
+        }
+        match InputRecord::from(raw) {
+            InputRecord::KeyEvent(record) => record,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn altgr_printable_chars_strip_ctrl_alt_while_shortcuts_keep_modifiers() {
+        let altgr_state = LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED;
+        for ch in ['/', '?', ']', '@', '\\', '{', '}', '|', '~', '$'] {
+            for vk in [0u16, 0x51u16] {
+                let record = key_record(vk, ch as u16, altgr_state, true);
+                assert_eq!(
+                    handle_key_event(record, &mut None),
+                    Some(Event::Key(KeyEvent::new(
+                        KeyCode::Char(ch),
+                        KeyModifiers::NONE
+                    )))
+                );
+            }
+        }
+
+        // Shift + AltGr printable character keeps SHIFT while stripping CONTROL | ALT.
+        let shifted_altgr = key_record(0x51, '?' as u16, altgr_state | SHIFT_PRESSED, true);
+        assert_eq!(
+            handle_key_event(shifted_altgr, &mut None),
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('?'),
+                KeyModifiers::SHIFT
+            )))
+        );
+
+        // Ctrl+Alt+Space, Ctrl+Alt+DEL, and Ctrl+Alt+Enter keep CONTROL | ALT intact.
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(
+            handle_key_event(key_record(0x20, b' ' as u16, altgr_state, true), &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Char(' '), ctrl_alt)))
+        );
+        assert_eq!(
+            handle_key_event(key_record(0x08, 0x7f, altgr_state, true), &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Backspace, ctrl_alt)))
+        );
+        assert_eq!(
+            handle_key_event(key_record(VK_RETURN as u16, b'\r' as u16, altgr_state, true), &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Enter, ctrl_alt)))
+        );
+        assert_eq!(
+            handle_key_event(key_record(0, 0x7f, altgr_state, true), &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Char('\x7f'), ctrl_alt)))
+        );
+    }
+
+    #[test]
+    fn conpty_raw_esc_with_vk_zero_emits_bare_esc_key() {
+        let raw_esc = key_record(0, 0x1b, 0, true);
+        assert_eq!(
+            handle_key_event(raw_esc, &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+        );
+        // Even if SHIFT_PRESSED leaks onto the console state during Shift+Enter, raw vk=0 ESC stays bare.
+        let shifted_raw_esc = key_record(0, 0x1b, SHIFT_PRESSED, true);
+        assert_eq!(
+            handle_key_event(shifted_raw_esc, &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+        );
+        // Physical VK_ESCAPE still preserves explicit modifiers.
+        let physical_esc = key_record(VK_ESCAPE as u16, 0x1b, SHIFT_PRESSED, true);
+        assert_eq!(
+            handle_key_event(physical_esc, &mut None),
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)))
         );
     }
 }

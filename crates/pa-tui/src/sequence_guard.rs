@@ -139,7 +139,11 @@ fn continuation_bytes(event: &Event) -> Option<Vec<u8>> {
     match (&key.code, key.modifiers) {
         // A bare byte's parse: uppercase bytes carry SHIFT
         // (`char_code_to_event`), everything printable is itself.
-        (KeyCode::Char(c), m) if m.is_empty() || (m == KeyModifiers::SHIFT && c.is_uppercase()) => {
+        (KeyCode::Char(c), m)
+            if m.is_empty()
+                || (m == KeyModifiers::SHIFT
+                    && (c.is_uppercase() || c.is_ascii_punctuation() || c.is_ascii_digit())) =>
+        {
             Some(c.to_string().into_bytes())
         }
         (KeyCode::Char(c), m) if m == KeyModifiers::CONTROL => control_byte(*c).map(|b| vec![b]),

@@ -1,0 +1,1 @@
+- Fix Windows AltGr printable character input and ConPTY raw ESC (`vk=0, u_char=0x1b`) handling in `vendor/crossterm` and `pa-tui` `sequence_guard`, so AltGr characters (`\`, `@`, `[`, `]`, `{`, `}`, `/`, `?`, `|`, `~`, `$`) arrive intact and `Shift+Enter` decodes cleanly instead of typing literal `[13;2u`.
