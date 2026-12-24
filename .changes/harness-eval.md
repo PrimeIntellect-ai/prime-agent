@@ -1,0 +1,1 @@
+- Added opt-in harness evaluation suites (`prime-agent eval validate|run`) with a starter suite under `evals/starter/`, and a `harnessEval` settings gate that scores `/refine` changes against held-out tasks before committing them.
