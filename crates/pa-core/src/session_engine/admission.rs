@@ -15,6 +15,11 @@ fn is_busy_slot_refusal(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.code == pa_agent::agent::AgentContinueErrorCode::Busy)
 }
 
+enum InjectedWait {
+    Registered,
+    Finished,
+}
+
 impl AgentSession {
     /// Submit a prompt. Session commands (compact/refine/goal/autonomous)
     /// are recognized before admission and never reach the model.
@@ -43,6 +48,15 @@ impl AgentSession {
         &self,
         message: &pa_types::session::CustomMessage,
     ) -> anyhow::Result<PromptOutcome> {
+        self.run_injected_message(message, InjectedWait::Finished)
+            .await
+    }
+
+    async fn run_injected_message(
+        &self,
+        message: &pa_types::session::CustomMessage,
+        wait: InjectedWait,
+    ) -> anyhow::Result<PromptOutcome> {
         let state = self.agent.state().await;
         let busy = state.is_streaming;
         if busy {
@@ -69,11 +83,12 @@ impl AgentSession {
         // model), so a route left by the previous turn clears here.
         self.apply_image_model_routing(&[], &[]).await?;
         prompt_messages.push(custom_row);
-        if let Err(error) = self
-            .agent
-            .prompt(pa_agent::agent::AgentPromptInput::Messages(prompt_messages))
-            .await
-        {
+        let input = pa_agent::agent::AgentPromptInput::Messages(prompt_messages);
+        let result = match wait {
+            InjectedWait::Registered => self.agent.prompt_until_accepted(input).await,
+            InjectedWait::Finished => self.agent.prompt(input).await,
+        };
+        if let Err(error) = result {
             // The rows never reached a run (the slot refusal): put them
             // back — a lost race must not lose the harness digest or the
             // queued restore notices (the queueing fallback then carries
@@ -108,6 +123,32 @@ impl AgentSession {
         message: &pa_types::session::CustomMessage,
         behavior: StreamingBehavior,
     ) -> anyhow::Result<PromptOutcome> {
+        self.deliver_injected_message(message, behavior, InjectedWait::Finished)
+            .await
+    }
+
+    /// Queue a busy delivery or return once the injected run registers.
+    /// Hosts can then release admission guards before waiting for idle.
+    /// Later run failures are reported through the agent events.
+    ///
+    /// # Errors
+    ///
+    /// Returns a digest, message conversion or admission failure.
+    pub async fn prompt_injected_message_until_accepted(
+        &self,
+        message: &pa_types::session::CustomMessage,
+        behavior: StreamingBehavior,
+    ) -> anyhow::Result<PromptOutcome> {
+        self.deliver_injected_message(message, behavior, InjectedWait::Registered)
+            .await
+    }
+
+    async fn deliver_injected_message(
+        &self,
+        message: &pa_types::session::CustomMessage,
+        behavior: StreamingBehavior,
+        wait: InjectedWait,
+    ) -> anyhow::Result<PromptOutcome> {
         let queue_row = |behavior: StreamingBehavior| -> anyhow::Result<()> {
             let row = session_message_to_loop(&SessionAgentMessage::Custom(message.clone()))
                 .ok_or_else(|| anyhow::anyhow!("injected custom message conversion failed"))?;
@@ -128,7 +169,7 @@ impl AgentSession {
             // for the running run and drains it).
             return Ok(PromptOutcome::Queued);
         }
-        match self.prompt_injected_message(message).await {
+        match self.run_injected_message(message, wait).await {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 // The idle admission can still lose the run slot to a

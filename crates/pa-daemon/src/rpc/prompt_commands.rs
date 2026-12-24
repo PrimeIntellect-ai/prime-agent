@@ -210,25 +210,18 @@ async fn run_session_command(
         return Err(error);
     }
     if let Some(continuation) = execution.continuation_message {
-        // An idle /goal runs inline. Its turn hook reads the handle again,
-        // which would deadlock behind a writer waiting for this guard.
-        drop(handle);
-        if !state.session.engine_is_live(&engine).await
-            || state.session.is_replacing()
-            || state.session.shutdown_fired()
-        {
-            return Err("Session changed before the goal could continue".to_string());
-        }
-        // The continuation is an internal wake: steer a busy session (the
-        // delivery queues into the running turn), never reject it.
+        // Keep replacements out until the goal is queued or its run is
+        // registered. The turn hook can then read the handle even when a
+        // writer is waiting. Never hold the read guard through idle.
         engine
             .session
-            .prompt_injected_message_with_behavior(
+            .prompt_injected_message_until_accepted(
                 &continuation,
                 pa_core::session_engine::StreamingBehavior::Steer,
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
+        drop(handle);
         // A continuation queued behind a running turn is the queue pump's to
         // deliver: `prompt` kicks it once this command settles.
         engine.session.agent().wait_for_idle().await;

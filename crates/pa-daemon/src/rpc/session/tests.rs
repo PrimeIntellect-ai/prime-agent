@@ -34,6 +34,7 @@ async fn engine_handle(
         max_tokens_explicit: false,
     };
     let provider = Arc::new(pa_agent::scripted::ScriptedProvider::new(model.clone()));
+    provider.push_text_turn("done");
     let engine = create_session(SessionEngineConfig {
         cwd: cwd.to_path_buf(),
         agent_dir: agent_dir.to_path_buf(),
@@ -271,6 +272,71 @@ impl pa_ai::registry::Provider for HeldPlanner {
     }
 }
 
+async fn rpc_state(
+    handle: RpcEngineHandle,
+    cwd: std::path::PathBuf,
+    agent_dir: std::path::PathBuf,
+) -> Arc<crate::rpc::commands::RpcState> {
+    let writer = LineWriter::spawn();
+    let last_goal = handle.engine.goal_state().await;
+    Arc::new(crate::rpc::commands::RpcState {
+        session: Arc::new(RpcSession::adopt(handle, None, writer.clone()).await),
+        writer,
+        cwd,
+        agent_dir,
+        compacting: Arc::default(),
+        autonomous: Arc::new(tokio::sync::Mutex::new(
+            pa_core::autonomous::create_autonomous_runtime_state(None, None),
+        )),
+        last_goal: Arc::new(tokio::sync::Mutex::new(last_goal)),
+        queue_pump: Arc::default(),
+        pump_suspended: Arc::default(),
+        model_ops: Arc::default(),
+        session_ops: Arc::default(),
+    })
+}
+
+#[tokio::test]
+async fn a_goal_keeps_the_session_until_its_continuation_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let agent_dir = cwd.join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let handle = engine_handle(&cwd, &agent_dir, SessionManager::in_memory(&cwd), None).await;
+    let engine = Arc::clone(&handle.engine);
+    let state = rpc_state(handle, cwd, agent_dir).await;
+    state.session.set_prompt_response_pending(true).await;
+    let admission = engine.session.agent().reserve_idle().await;
+    let goal = crate::rpc::protocol::RpcCommand {
+        id: None,
+        command: "prompt".to_string(),
+        payload: serde_json::json!({"message":"/goal check the marker"}),
+    };
+    let prompt = crate::rpc::commands::handle_command(&state, goal);
+    tokio::pin!(prompt);
+    // The objective is published, but the reserved slot prevents the run
+    // from starting. A replacement must not get the write guard here.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    tokio::select! {
+        () = tokio::time::sleep_until(deadline) => panic!("goal publication timed out"),
+        response = &mut prompt => panic!("goal settled before admission: {response}"),
+        () = async {
+            while !state.last_goal.lock().await.active {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    assert!(
+        state.session.handle.try_write().is_err(),
+        "unprotected goal admission"
+    );
+    drop(admission);
+    let response = tokio::time::timeout_at(deadline, prompt)
+        .await
+        .expect("goal continuation did not settle");
+    assert_eq!(response["success"], true, "{response}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_in_memory_fork_cancels_a_refinement_planned_on_the_abandoned_branch() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -301,22 +367,7 @@ async fn an_in_memory_fork_cancels_a_refinement_planned_on_the_abandoned_branch(
     handle.model.api = HELD_PLANNER_API.to_string();
     handle.model.context_window = 128_000;
     let engine = Arc::clone(&handle.engine);
-    let writer = LineWriter::spawn();
-    let state = Arc::new(crate::rpc::commands::RpcState {
-        session: Arc::new(RpcSession::adopt(handle, None, writer.clone()).await),
-        writer,
-        cwd,
-        agent_dir,
-        compacting: Arc::default(),
-        autonomous: Arc::new(tokio::sync::Mutex::new(
-            pa_core::autonomous::create_autonomous_runtime_state(None, None),
-        )),
-        last_goal: Arc::new(tokio::sync::Mutex::new(engine.goal_state().await)),
-        queue_pump: Arc::default(),
-        pump_suspended: Arc::default(),
-        model_ops: Arc::default(),
-        session_ops: Arc::default(),
-    });
+    let state = rpc_state(handle, cwd, agent_dir).await;
     let command = |command: &str, payload: serde_json::Value| crate::rpc::protocol::RpcCommand {
         id: None,
         command: command.to_string(),
