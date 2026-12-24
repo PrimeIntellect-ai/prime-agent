@@ -1,0 +1,1 @@
+- Added an optional workspace launcher that lets isolated Python kernels use authorized MCP tools without receiving server credentials.

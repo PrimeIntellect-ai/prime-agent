@@ -25,8 +25,9 @@ import os
 import re
 import threading
 import time
-from contextlib import AsyncExitStack
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 from . import host_request
@@ -596,6 +597,17 @@ class _Registry:
 
 _registry = _Registry()
 
+# In a workspace the REPL delegates live tool operations, not credential
+# resolution. Only its separate launcher binds a local config/inventory source.
+_delegate_tools = ContextVar("_delegate_tools", default=False)
+_Lookup = Callable[[str, dict[str, Any]], Awaitable[Any]]
+_local_lookup: ContextVar[_Lookup | None] = ContextVar("_local_lookup", default=None)
+
+
+async def _host_request(method: str, payload: dict[str, Any]) -> Any:
+    request = _local_lookup.get() or host_request
+    return await request(method, payload)
+
 
 async def _dispatch(
     operation: Callable[[], Awaitable[_T]], *, timeout: float | None = None
@@ -626,6 +638,8 @@ async def _dispatch(
 
 
 async def list_tools(server: str) -> list[dict[str, Any]]:
+    if _delegate_tools.get():
+        return await _host_request("mcp.tools", {"server": server})
     return await _dispatch(lambda: _registry.tools(server))
 
 
@@ -661,6 +675,8 @@ async def call_tool(server: str, tool: str, arguments: dict[str, Any] | None = N
     _validate_name(tool, "tool")
     if arguments is not None and not isinstance(arguments, dict):
         raise TypeError("arguments must be a dict or None")
+    if _delegate_tools.get():
+        return await _host_request("mcp.call", {"server": server, "tool": tool, "arguments": arguments})
     return await _dispatch(lambda: _registry.call(server, tool, arguments or {}))
 
 
@@ -752,6 +768,8 @@ async def search_tools(
     if not isinstance(query, str) or not query.strip():
         raise TypeError("query must be a non-empty string")
     _validate_limit(limit, "limit", _MAX_TOOL_SEARCH_LIMIT)
+    if _delegate_tools.get():
+        return await _host_request("mcp.search", {"query": query, "server": connection_id, "limit": limit})
     needle = query.strip()
     if connection_id is not None:
         _validate_name(connection_id, "connection")
@@ -788,6 +806,8 @@ async def describe_tool(connection_id: str, tool: str) -> dict[str, Any]:
     """
     _validate_name(connection_id, "connection")
     _validate_name(tool, "tool")
+    if _delegate_tools.get():
+        return await _host_request("mcp.describe", {"server": connection_id, "tool": tool})
     return await _dispatch(lambda: _registry.describe(connection_id, tool))
 
 
@@ -795,7 +815,7 @@ async def _host_inventory(request_type: str, payload: dict[str, Any]) -> dict[st
     outcome: str | None = None
     try:
         async with asyncio.timeout(_INVENTORY_TIMEOUT):
-            result = await host_request(request_type, payload)
+            result = await _host_request(request_type, payload)
     except TimeoutError:
         outcome = "timed out"
     except Exception:
@@ -911,7 +931,7 @@ def _validate_name(value: str, label: str) -> None:
 async def _config(server: str) -> dict[str, Any]:
     try:
         async with asyncio.timeout(_DEFAULT_STARTUP_TIMEOUT):
-            config = await host_request("mcp.config", {"server": server})
+            config = await _host_request("mcp.config", {"server": server})
     except Exception as exc:
         raise RuntimeError(f"Could not load MCP configuration for '{server}'") from exc
     if not config:
@@ -963,7 +983,7 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
         if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_SECONDS * 1000:
             refresh_error: Exception | None = None
             try:
-                await host_request("mcp.refresh", {"server": server})
+                await _host_request("mcp.refresh", {"server": server})
             except Exception as exc:
                 refresh_error = exc
             cred = _bound_auth(provider, config)
