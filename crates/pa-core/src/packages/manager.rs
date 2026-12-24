@@ -293,6 +293,9 @@ impl PackageManager {
                     manager.install_git_source(git_source, SourceScope::from(scope))
                 }
                 ParsedSource::Local(local) => {
+                    if !super::source::is_local_path(&local.path) {
+                        bail!("Invalid package source: {}", local.path);
+                    }
                     let resolved = manager.resolve_path(&local.path);
                     if !resolved.exists() {
                         bail!("Path does not exist: {}", resolved.display());
@@ -426,6 +429,9 @@ impl PackageManager {
                 path.exists().then_some(path)
             }
             ParsedSource::Local(local) => {
+                if !super::source::is_local_path(&local.path) {
+                    return None;
+                }
                 let base = self.base_dir_for_scope(SourceScope::from(scope));
                 let path = Self::resolve_path_from_base(&local.path, &base);
                 path.exists().then_some(path)
@@ -552,6 +558,9 @@ impl PackageManager {
         scope: SourceScope,
         temporary: bool,
     ) -> Result<()> {
+        if !super::source::is_safe_npm_name(&source.name) {
+            anyhow::bail!("Unsafe npm package name: {:?}", source.name);
+        }
         if scope == SourceScope::User && !temporary {
             self.run_npm_command(&["install", "-g", &source.spec], None)?;
             return Ok(());

@@ -1,0 +1,1 @@
+- Reject path traversal segments, backslashes, Windows drive prefixes, and leading `-` refs in Git and NPM package specs (`packages::source`), enforce lexical containment under the git install root before cloning or deleting directories, and guard `git clone` / `git checkout` arguments (`packages::git`).
