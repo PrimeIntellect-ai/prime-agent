@@ -179,6 +179,9 @@ pub fn build_fallback_model(
     };
     model.id = model_id.to_string();
     model.name = model_id.to_string();
+    // Unlisted fallback IDs must not inherit vision/video modalities from a
+    // multimodal template, which would falsely advertise image/video input.
+    model.input = vec![pa_types::ai::ModelInput::Text];
     Some(model)
 }
 
@@ -1233,5 +1236,38 @@ mod tests {
                 .expect("fallback model resolves");
         assert_eq!(rebuilt_default.id, "custom/public-id");
         assert_eq!(rebuilt_default.context_window, 1_048_576);
+    }
+
+    #[test]
+    fn fallback_models_stay_text_only_even_when_template_is_multimodal() {
+        let mut private_vision =
+            model("prime-inference", "internal/vision-route", "Vision Private");
+        private_vision.input = vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image,
+            pa_types::ai::ModelInput::Video,
+        ];
+        let mut public_vision = model(
+            "prime-inference",
+            PRIME_INFERENCE_DEFAULT_MODEL_ID,
+            "Vision Default",
+        );
+        public_vision.input = vec![
+            pa_types::ai::ModelInput::Text,
+            pa_types::ai::ModelInput::Image,
+        ];
+        let available = vec![private_vision, public_vision];
+
+        let private_fallback =
+            build_fallback_model("prime-inference", "internal/unlisted-text-only", &available)
+                .expect("private fallback resolves");
+        assert_eq!(private_fallback.id, "internal/unlisted-text-only");
+        assert_eq!(private_fallback.input, vec![pa_types::ai::ModelInput::Text]);
+
+        let public_fallback =
+            build_fallback_model("prime-inference", "custom/unlisted-public", &available)
+                .expect("public fallback resolves");
+        assert_eq!(public_fallback.id, "custom/unlisted-public");
+        assert_eq!(public_fallback.input, vec![pa_types::ai::ModelInput::Text]);
     }
 }
