@@ -210,18 +210,29 @@ async fn run_session_command(
         return Err(error);
     }
     if let Some(continuation) = execution.continuation_message {
-        // Keep replacements out until the goal is queued or its run is
-        // registered. The turn hook can then read the handle even when a
-        // writer is waiting. Never hold the read guard through idle.
-        engine
-            .session
-            .prompt_injected_message_until_accepted(
-                &continuation,
-                pa_core::session_engine::StreamingBehavior::Steer,
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        // Protect admission against replacement, then release the guard
+        // before the turn hook needs to read it behind a queued writer.
+        let (started, registered) = tokio::sync::oneshot::channel();
+        let delivery = engine.session.prompt_injected_message_with_start_signal(
+            &continuation,
+            pa_core::session_engine::StreamingBehavior::Steer,
+            Some(started),
+        );
+        tokio::pin!(delivery);
+        // Only cancel an unregistered delivery. After registration the
+        // signal handler aborts the run and we return its actual result.
+        let outcome = tokio::select! {
+            biased;
+            Ok(()) = registered => None,
+            () = state.session.shutdown_requested() => return Err("A signal exit is in progress".to_string()),
+            result = &mut delivery => Some(result),
+        };
         drop(handle);
+        match outcome {
+            Some(result) => result,
+            None => delivery.await,
+        }
+        .map_err(|error| format!("{error:#}"))?;
         // A continuation queued behind a running turn is the queue pump's to
         // deliver: `prompt` kicks it once this command settles.
         engine.session.agent().wait_for_idle().await;

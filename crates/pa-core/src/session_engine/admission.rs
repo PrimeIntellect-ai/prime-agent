@@ -15,11 +15,6 @@ fn is_busy_slot_refusal(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.code == pa_agent::agent::AgentContinueErrorCode::Busy)
 }
 
-enum InjectedWait {
-    Registered,
-    Finished,
-}
-
 impl AgentSession {
     /// Submit a prompt. Session commands (compact/refine/goal/autonomous)
     /// are recognized before admission and never reach the model.
@@ -48,14 +43,13 @@ impl AgentSession {
         &self,
         message: &pa_types::session::CustomMessage,
     ) -> anyhow::Result<PromptOutcome> {
-        self.run_injected_message(message, InjectedWait::Finished)
-            .await
+        self.run_injected_message(message, None).await
     }
 
     async fn run_injected_message(
         &self,
         message: &pa_types::session::CustomMessage,
-        wait: InjectedWait,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> anyhow::Result<PromptOutcome> {
         let state = self.agent.state().await;
         let busy = state.is_streaming;
@@ -84,11 +78,7 @@ impl AgentSession {
         self.apply_image_model_routing(&[], &[]).await?;
         prompt_messages.push(custom_row);
         let input = pa_agent::agent::AgentPromptInput::Messages(prompt_messages);
-        let result = match wait {
-            InjectedWait::Registered => self.agent.prompt_until_accepted(input).await,
-            InjectedWait::Finished => self.agent.prompt(input).await,
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.agent.prompt_with_start_signal(input, started).await {
             // The rows never reached a run (the slot refusal): put them
             // back — a lost race must not lose the harness digest or the
             // queued restore notices (the queueing fallback then carries
@@ -123,31 +113,22 @@ impl AgentSession {
         message: &pa_types::session::CustomMessage,
         behavior: StreamingBehavior,
     ) -> anyhow::Result<PromptOutcome> {
-        self.deliver_injected_message(message, behavior, InjectedWait::Finished)
+        self.prompt_injected_message_with_start_signal(message, behavior, None)
             .await
     }
 
-    /// Queue a busy delivery or return once the injected run registers.
-    /// Hosts can then release admission guards before waiting for idle.
-    /// Later run failures are reported through the agent events.
+    /// Deliver as in [`Self::prompt_injected_message_with_behavior`], signaling
+    /// registration only for a new run. A queued delivery closes the sender
+    /// without firing it. The result includes any failure of the new run.
     ///
     /// # Errors
     ///
-    /// Returns a digest, message conversion or admission failure.
-    pub async fn prompt_injected_message_until_accepted(
+    /// Returns a digest, message conversion, admission or run failure.
+    pub async fn prompt_injected_message_with_start_signal(
         &self,
         message: &pa_types::session::CustomMessage,
         behavior: StreamingBehavior,
-    ) -> anyhow::Result<PromptOutcome> {
-        self.deliver_injected_message(message, behavior, InjectedWait::Registered)
-            .await
-    }
-
-    async fn deliver_injected_message(
-        &self,
-        message: &pa_types::session::CustomMessage,
-        behavior: StreamingBehavior,
-        wait: InjectedWait,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> anyhow::Result<PromptOutcome> {
         let queue_row = |behavior: StreamingBehavior| -> anyhow::Result<()> {
             let row = session_message_to_loop(&SessionAgentMessage::Custom(message.clone()))
@@ -169,7 +150,7 @@ impl AgentSession {
             // for the running run and drains it).
             return Ok(PromptOutcome::Queued);
         }
-        match self.run_injected_message(message, wait).await {
+        match self.run_injected_message(message, started).await {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 // The idle admission can still lose the run slot to a

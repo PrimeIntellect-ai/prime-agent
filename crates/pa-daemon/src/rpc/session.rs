@@ -229,6 +229,10 @@ impl RpcSession {
         self.signal_shutdown.is_cancelled()
     }
 
+    pub(super) async fn shutdown_requested(&self) {
+        self.signal_shutdown.cancelled().await;
+    }
+
     /// Whole-session replacement with the lease already held by the caller.
     ///
     /// # Errors
