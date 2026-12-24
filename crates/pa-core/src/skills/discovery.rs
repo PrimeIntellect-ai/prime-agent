@@ -279,13 +279,61 @@ pub struct LoadSkillsFromDirResult {
 /// - a directory containing SKILL.md is a skill root; no further recursion
 /// - otherwise direct .md children of the root count as skills
 /// - recurse into subdirectories looking for SKILL.md
+const MAX_DISCOVERY_DEPTH: usize = 32;
+const MAX_ALIAS_REVISITS: usize = 256;
+
+struct SkillWalkBudget {
+    ancestors: std::collections::HashSet<PathBuf>,
+    seen: std::collections::HashSet<PathBuf>,
+    alias_revisits: usize,
+}
+
+impl SkillWalkBudget {
+    fn new(root: &Path) -> Self {
+        let mut ancestors = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Ok(canonical) = std::fs::canonicalize(root) {
+            ancestors.insert(canonical.clone());
+            seen.insert(canonical);
+        }
+        Self {
+            ancestors,
+            seen,
+            alias_revisits: 0,
+        }
+    }
+
+    fn enter(&mut self, path: &Path, depth: usize) -> Option<PathBuf> {
+        if depth >= MAX_DISCOVERY_DEPTH {
+            return None;
+        }
+        let canonical = std::fs::canonicalize(path).ok()?;
+        if self.ancestors.contains(&canonical) {
+            return None;
+        }
+        if !self.seen.insert(canonical.clone()) {
+            if self.alias_revisits >= MAX_ALIAS_REVISITS {
+                return None;
+            }
+            self.alias_revisits += 1;
+        }
+        self.ancestors.insert(canonical.clone());
+        Some(canonical)
+    }
+
+    fn leave(&mut self, canonical: &Path) {
+        self.ancestors.remove(canonical);
+    }
+}
+
 #[must_use]
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsFromDirResult {
     let state = DiscoveryState {
         root: dir.to_path_buf(),
         lines: Vec::new(),
     };
-    load_skills_from_dir_internal(dir, source, true, state)
+    let mut budget = SkillWalkBudget::new(dir);
+    load_skills_from_dir_internal(dir, source, true, state, &mut budget, 0)
 }
 
 fn load_skills_from_dir_internal(
@@ -293,6 +341,8 @@ fn load_skills_from_dir_internal(
     source: &str,
     include_root_files: bool,
     mut state: DiscoveryState,
+    budget: &mut SkillWalkBudget,
+    depth: usize,
 ) -> LoadSkillsFromDirResult {
     let mut result = LoadSkillsFromDirResult {
         skills: Vec::new(),
@@ -346,7 +396,18 @@ fn load_skills_from_dir_internal(
             continue;
         }
         if is_dir {
-            let sub = load_skills_from_dir_internal(&path, source, false, state.clone());
+            let Some(canonical) = budget.enter(&path, depth) else {
+                continue;
+            };
+            let sub = load_skills_from_dir_internal(
+                &path,
+                source,
+                false,
+                state.clone(),
+                budget,
+                depth + 1,
+            );
+            budget.leave(&canonical);
             result.skills.extend(sub.skills);
             result.diagnostics.extend(sub.diagnostics);
             continue;
@@ -484,5 +545,107 @@ mod tests {
         write_skill(&dir.path().join("group/visible-demo"), "visible-demo");
 
         assert_eq!(skill_names(dir.path()), vec!["visible-demo"]);
+    }
+}
+
+#[cfg(test)]
+mod discovery_bounds_tests {
+    #[cfg(unix)]
+    use super::MAX_ALIAS_REVISITS;
+    use super::{load_skills_from_dir, MAX_DISCOVERY_DEPTH};
+
+    #[cfg(unix)]
+    #[test]
+    fn load_skills_from_dir_breaks_cyclic_symlinks_and_keeps_valid_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("valid-skill");
+        std::fs::create_dir(&valid).unwrap();
+        std::fs::write(
+            valid.join("SKILL.md"),
+            "---
+name: valid-skill
+description: Valid skill
+---
+body
+",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop-b")).unwrap();
+
+        let result = load_skills_from_dir(dir.path(), "user");
+        assert_eq!(result.skills.len(), 1);
+        assert_eq!(result.skills[0].name, "valid-skill");
+    }
+
+    #[test]
+    fn load_skills_from_dir_stops_past_max_discovery_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cursor = dir.path().to_path_buf();
+        for i in 0..=(MAX_DISCOVERY_DEPTH + 4) {
+            cursor = cursor.join(format!("d{i}"));
+            std::fs::create_dir(&cursor).unwrap();
+        }
+        std::fs::write(
+            cursor.join("SKILL.md"),
+            "---
+name: too-deep
+description: Too deep
+---
+body
+",
+        )
+        .unwrap();
+
+        let result = load_skills_from_dir(dir.path(), "user");
+        assert!(result.skills.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_revisit_budget_caps_repeated_aliases_without_starving_unique_skills() {
+        let workspace = tempfile::tempdir().unwrap();
+        let shared = workspace.path().join("shared-skill");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(
+            shared.join("SKILL.md"),
+            "---
+name: shared-skill
+description: Shared
+---
+body
+",
+        )
+        .unwrap();
+
+        let root = workspace.path().join("scan");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..(MAX_ALIAS_REVISITS + 10) {
+            std::os::unix::fs::symlink(&shared, root.join(format!("a-{i:04}"))).unwrap();
+        }
+        let unique = root.join("z-unique");
+        std::fs::create_dir(&unique).unwrap();
+        std::fs::write(
+            unique.join("SKILL.md"),
+            "---
+name: z-unique
+description: Unique
+---
+body
+",
+        )
+        .unwrap();
+
+        let result = load_skills_from_dir(&root, "user");
+        assert!(
+            result.skills.iter().any(|skill| skill.name == "z-unique"),
+            "exhausting alias_revisits must never starve unique skills"
+        );
+        let shared_count = result
+            .skills
+            .iter()
+            .filter(|skill| skill.name == "shared-skill")
+            .count();
+        assert_eq!(shared_count, MAX_ALIAS_REVISITS + 1);
     }
 }
