@@ -1,0 +1,1 @@
+- Validate bounds and status entry variant before calling `prepare_entry_mutation` in `AgentView::update_status_row`, preventing an out-of-range panic in `count_entry_rows` and avoiding stray mutation state on non-status rows.
