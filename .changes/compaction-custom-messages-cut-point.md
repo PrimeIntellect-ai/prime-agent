@@ -1,0 +1,1 @@
+- Fixed compaction cut-point calculation to count custom messages and avoid getting stuck on `firstKeptEntryId`.
