@@ -566,13 +566,12 @@ impl<T: Clone + Send + Sync + 'static> Drop for SettleOnDrop<'_, T> {
 async fn await_inflight<T: Clone>(inflight: Arc<InFlight<T>>) -> RefreshResult<T> {
     loop {
         let notified = inflight.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(result) = inflight.result.get() {
             return result.clone();
         }
         notified.await;
-        if let Some(result) = inflight.result.get() {
-            return result.clone();
-        }
     }
 }
 
@@ -747,5 +746,38 @@ mod tests {
                 ParseOrigin::Disk,
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn await_inflight_never_loses_wakeup_under_concurrent_settle() {
+        for iteration in 0..500 {
+            let inflight = Arc::new(InFlight::<usize>::new());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let waiter_inflight = Arc::clone(&inflight);
+            let waiter_barrier = Arc::clone(&barrier);
+            let waiter = tokio::spawn(async move {
+                waiter_barrier.wait().await;
+                await_inflight(waiter_inflight).await
+            });
+
+            let notifier_inflight = Arc::clone(&inflight);
+            let notifier_barrier = Arc::clone(&barrier);
+            let notifier = tokio::spawn(async move {
+                notifier_barrier.wait().await;
+                let _ = notifier_inflight
+                    .result
+                    .set(RefreshResult::ok(Some(iteration)));
+                notifier_inflight.notify.notify_waiters();
+            });
+
+            let (res, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let (w, n) = tokio::join!(waiter, notifier);
+                (w.unwrap(), n.unwrap())
+            })
+            .await
+            .expect("await_inflight must not lose a concurrent notify_waiters wakeup");
+            assert_eq!(res.value, Some(iteration));
+        }
     }
 }

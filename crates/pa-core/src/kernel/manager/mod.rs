@@ -301,10 +301,13 @@ impl MemoSlot {
 
     async fn wait(&self) -> anyhow::Result<()> {
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.done.load(Ordering::SeqCst) {
                 return self.outcome();
             }
-            self.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -1298,5 +1301,42 @@ impl ReplKernelManager {
             .transition(Lifecycle::Defunct);
         live_kernels::remove_inner(&self.inner);
         self.inner.cleanup_resources(Signal::Term);
+    }
+}
+
+#[cfg(test)]
+mod memo_slot_tests {
+    use super::MemoSlot;
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn memo_slot_wait_never_loses_wakeup_under_concurrent_finish() {
+        for _ in 0..500 {
+            let slot = Arc::new(MemoSlot::new());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let waiter_slot = Arc::clone(&slot);
+            let waiter_barrier = Arc::clone(&barrier);
+            let waiter = tokio::spawn(async move {
+                waiter_barrier.wait().await;
+                waiter_slot.wait().await
+            });
+
+            let notifier_slot = Arc::clone(&slot);
+            let notifier_barrier = Arc::clone(&barrier);
+            let notifier = tokio::spawn(async move {
+                notifier_barrier.wait().await;
+                notifier_slot.finish(None);
+            });
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let (w, n) = tokio::join!(waiter, notifier);
+                n.unwrap();
+                w.unwrap()
+            })
+            .await
+            .expect("MemoSlot::wait must not lose a concurrent finish wakeup");
+            assert!(outcome.is_ok());
+        }
     }
 }

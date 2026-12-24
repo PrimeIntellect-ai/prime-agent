@@ -604,4 +604,40 @@ mod tests {
             .unwrap();
         assert_eq!(second.redirect_uri(), redirect_uri_for(port));
     }
+
+    #[tokio::test]
+    async fn wait_for_code_registers_notify_waiter_before_result_lock_check() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let server = CallbackServer::start("Linear", None, "state")
+            .await
+            .unwrap();
+        let mut guard = server.shared.result.try_lock().expect("result lock");
+        let mut wait = Box::pin(server.wait_for_code());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            Pin::new(&mut wait).poll(&mut cx),
+            Poll::Pending,
+            "first poll registers enabled waiter and suspends at result.lock().await"
+        );
+
+        server.shared.notify.notify_one();
+        let mut probe = Box::pin(server.shared.notify.notified());
+        assert_eq!(
+            Pin::new(&mut probe).poll(&mut cx),
+            Poll::Pending,
+            "wait_for_code must already be registered in shared.notify before awaiting result.lock()"
+        );
+
+        drop(probe);
+        let code = CallbackCode {
+            code: "ok".to_string(),
+            state: "state".to_string(),
+        };
+        *guard = Some(Some(code.clone()));
+        drop(guard);
+        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(Some(code)));
+    }
 }

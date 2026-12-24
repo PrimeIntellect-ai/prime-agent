@@ -234,6 +234,8 @@ impl TraceUploadCancel {
     pub async fn wait(&self) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
@@ -740,4 +742,40 @@ pub fn log_agent_trace_outcome(
             crate::session::manager::format_iso_now()
         ),
     );
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::TraceUploadCancel;
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trace_upload_cancel_wait_never_loses_wakeup_under_concurrent_cancel() {
+        for _ in 0..500 {
+            let cancel = TraceUploadCancel::new();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+            let waiter_cancel = cancel.clone();
+            let waiter_barrier = Arc::clone(&barrier);
+            let waiter = tokio::spawn(async move {
+                waiter_barrier.wait().await;
+                waiter_cancel.wait().await;
+            });
+
+            let notifier_cancel = cancel.clone();
+            let notifier_barrier = Arc::clone(&barrier);
+            let notifier = tokio::spawn(async move {
+                notifier_barrier.wait().await;
+                notifier_cancel.cancel();
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                let (w, n) = tokio::join!(waiter, notifier);
+                w.unwrap();
+                n.unwrap();
+            })
+            .await
+            .expect("TraceUploadCancel::wait must not lose a concurrent cancel wakeup");
+        }
+    }
 }

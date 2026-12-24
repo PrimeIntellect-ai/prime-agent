@@ -1,0 +1,1 @@
+- Pin and enable `Notify::notified()` waiters before state checks in `pa-models` `await_inflight` and `pa-core` `MemoSlot::wait` and `TraceUploadCancel::wait`.
