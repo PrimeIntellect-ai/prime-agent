@@ -190,7 +190,10 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                             if compat.requires_reasoning_content_on_assistant_messages {
                                 Some("reasoning_content")
                             } else {
-                                non_empty_thinking_blocks[0].thinking_signature.as_deref()
+                                non_empty_thinking_blocks[0]
+                                    .thinking_signature
+                                    .as_deref()
+                                    .or(model.reasoning.then_some("reasoning_content"))
                             };
                         match reasoning_field {
                             Some(field) => {
@@ -990,5 +993,93 @@ mod tests {
             },
             ..model("openrouter", 0.0, 0.0)
         }
+    }
+
+    #[test]
+    fn signatureless_and_cross_model_thinking_routes_to_reasoning_content_on_reasoning_models() {
+        let mut target = cache_priced_model();
+        target.id = "intellect-4".into();
+        target.name = "INTELLECT-4".into();
+        target.api = "openai-completions".into();
+        target.provider = "prime-inference".into();
+        target.reasoning = true;
+
+        let make_assistant = |src_model: &str, src_prov: &str, src_api: &str, sig: Option<&str>| {
+            crate::types::Message::Assistant(crate::types::AssistantMessage {
+                content: vec![
+                    AssistantContent::Thinking(ThinkingContent {
+                        thinking: "STEP_BY_STEP_COT".into(),
+                        thinking_signature: sig.map(str::to_string),
+                        redacted: None,
+                        rest: Map::default(),
+                    }),
+                    AssistantContent::Text(TextContent {
+                        text: "Clean answer.".into(),
+                        text_signature: None,
+                        rest: Map::default(),
+                    }),
+                ],
+                api: src_api.into(),
+                provider: src_prov.into(),
+                model: src_model.into(),
+                response_id: None,
+                response_model: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                stop_reason_raw: None,
+                error_message: None,
+                diagnostics: None,
+                timestamp: 1,
+                rest: Map::default(),
+            })
+        };
+
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![
+                make_assistant("intellect-4", "prime-inference", "openai-completions", None),
+                make_assistant(
+                    "claude-opus-4-6",
+                    "anthropic",
+                    "anthropic-messages",
+                    Some("foreign-sig"),
+                ),
+                make_assistant(
+                    "glm-4.7",
+                    "prime-inference",
+                    "openai-completions",
+                    Some("reasoning"),
+                ),
+            ],
+            tools: None,
+        };
+
+        let mut compat = crate::providers::openai_completions::get_compat(&target);
+        compat.requires_reasoning_content_on_assistant_messages = false;
+        compat.requires_thinking_as_text = false;
+        let out = convert_messages(&target, &ctx, &compat);
+        assert_eq!(out.len(), 3);
+        for msg in &out {
+            assert_eq!(msg["content"], "Clean answer.");
+            assert_eq!(msg["reasoning_content"], "STEP_BY_STEP_COT");
+        }
+
+        // Non-reasoning model preserves existing content fallback.
+        let mut non_reasoning = target.clone();
+        non_reasoning.reasoning = false;
+        let out_non = convert_messages(&non_reasoning, &ctx, &compat);
+        assert_eq!(out_non.len(), 3);
+        assert!(out_non[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("STEP_BY_STEP_COT"));
+        assert!(out_non[0].get("reasoning_content").is_none());
+
+        // requires_thinking_as_text preserves array text-block fallback.
+        let mut compat_as_text = compat;
+        compat_as_text.requires_thinking_as_text = true;
+        let out_as_text = convert_messages(&target, &ctx, &compat_as_text);
+        assert!(out_as_text[0]["content"].is_array());
+        assert_eq!(out_as_text[0]["content"][0]["text"], "STEP_BY_STEP_COT");
     }
 }
