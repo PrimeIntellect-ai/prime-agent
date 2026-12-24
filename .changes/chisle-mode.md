@@ -1,0 +1,1 @@
+- Added native Chisle maximum-efficiency mode for terse prose and minimal-abstraction code.
