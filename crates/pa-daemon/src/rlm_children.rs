@@ -159,6 +159,7 @@ struct ChildRecord {
     active_session_id: String,
     session_id: Option<String>,
     session_dir: String,
+    worktree: Option<pa_core::session_engine::rlm_worktree::ProvisionedWorktree>,
     model: String,
     label: String,
     started_at_ms: u64,
@@ -325,6 +326,7 @@ struct DeletedChild {
     session_id: Option<String>,
     session_name: String,
     session_dir: String,
+    worktree: Option<String>,
     started_at_ms: u64,
     /// The roster status the row carried at its delete (the idempotent
     /// re-delete receipt reports it verbatim, so a repeated retire reads
@@ -1122,6 +1124,7 @@ impl SupervisorChildSessions {
                 active_session_id: identity.active_session_id,
                 session_id: identity.session_id,
                 session_dir: String::new(),
+                worktree: None,
                 model: String::new(),
                 label: String::new(),
                 started_at_ms: 0,
@@ -1212,6 +1215,10 @@ impl SupervisorChildSessions {
             replied_since_task: Some(record.replied_since_task),
             progress_note: record.progress_note.clone(),
             label: (!record.label.is_empty()).then(|| record.label.clone()),
+            worktree: record
+                .worktree
+                .as_ref()
+                .map(|wt| wt.worktree_root.to_string_lossy().into_owned()),
             last_activity_at: Some(record.started_at_ms),
             activity_stale_ms: None,
         }
@@ -1619,3 +1626,6 @@ mod spawn_name_reservation_tests;
 
 #[cfg(test)]
 mod subagent_effort_tests;
+
+#[cfg(test)]
+mod worktree_tests;

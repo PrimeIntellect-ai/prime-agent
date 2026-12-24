@@ -41,6 +41,8 @@ pub struct RlmSpawnHandle {
     pub name: String,
     pub session_dir: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 /// `rlm.create_session` handle: one resident depth-0 daemon session.
@@ -78,6 +80,8 @@ pub struct RlmSubagentEntry {
     pub progress_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,6 +190,8 @@ pub struct RlmSpawnRequest {
     pub kind: RlmSpawnKind,
     /// Working directory; the host resolves relative paths against the session cwd.
     pub cwd: Option<String>,
+    /// Start the child in a detached git worktree at HEAD under its session dir.
+    pub worktree: bool,
     /// The parent's in-flight turn request the spawn anchors to (TS
     /// `spawnedByRequestId`): `None` for a spawn outside an active run.
     pub spawned_by_request_id: Option<String>,
@@ -758,6 +764,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "factoryContract",
             "kind",
             "subagentEffort",
+            "worktree",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -793,6 +800,11 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let subagent_effort = normalize_requested_rlm_subagent_effort(subagent_effort, OPERATION)?
         .and_then(pa_types::ai::subagent_effort_from_str);
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
+    let worktree = match kwargs.get("worktree") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(worktree)) => *worktree,
+        Some(_) => anyhow::bail!("{OPERATION} worktree must be a bool"),
+    };
     let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
         Some(tag) => Some(serde_json::from_value(tag.clone()).map_err(|_| {
@@ -817,6 +829,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         subagent_effort,
         kind,
         cwd,
+        worktree,
         spawned_by_request_id: None,
         factory,
     })
@@ -1108,12 +1121,14 @@ mod tests {
         fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
             let requests = Arc::clone(&self.spawn_requests);
             Box::pin(async move {
+                let worktree = request.worktree.then(|| "/tmp/sub-1/worktree".to_string());
                 requests.lock().await.push(request);
                 Ok(RlmSpawnHandle {
                     rlm_child_id: "sub-1".into(),
                     name: "worker".into(),
                     session_dir: "/tmp/sub-1".into(),
                     model: "p/m".into(),
+                    worktree,
                 })
             })
         }
@@ -1152,6 +1167,7 @@ mod tests {
                     replied_since_task: Some(false),
                     progress_note: Some("halfway".into()),
                     label: Some("child agent".into()),
+                    worktree: None,
                     last_activity_at: Some(1_000),
                     activity_stale_ms: None,
                 }])
@@ -1176,6 +1192,7 @@ mod tests {
                         replied_since_task: None,
                         progress_note: None,
                         label: None,
+                        worktree: None,
                         last_activity_at: None,
                         activity_stale_ms: None,
                     },
@@ -2005,5 +2022,27 @@ mod tests {
             error.to_string(),
             "rlm.spawn requires a daemon-backed session: this session has no RLM child runtime"
         );
+    }
+
+    #[test]
+    fn spawn_request_parses_worktree_kwarg() {
+        let req = spawn_request_from_payload(
+            "edit files",
+            &json!({"kwargs": {"name": "w1", "worktree": true}}),
+        )
+        .expect("worktree=true parses");
+        assert!(req.worktree);
+
+        let default_req =
+            spawn_request_from_payload("edit files", &json!({"kwargs": {"name": "w2"}}))
+                .expect("omitted worktree defaults to false");
+        assert!(!default_req.worktree);
+
+        let bad_type = spawn_request_from_payload(
+            "edit files",
+            &json!({"kwargs": {"name": "w3", "worktree": "yes"}}),
+        )
+        .unwrap_err();
+        assert!(bad_type.to_string().contains("worktree must be a bool"));
     }
 }
