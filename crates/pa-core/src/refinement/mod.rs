@@ -201,16 +201,10 @@ pub fn factory_enabled(agent_dir: &Path) -> bool {
 /// # Panics
 ///
 /// The `get_mut(kind).unwrap()` cannot panic: the empty state pre-populates every kind map.
-pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> HarnessState {
-    let state_path = get_harness_state_path(harness_state_dir);
-    let Ok(raw) = std::fs::read_to_string(&state_path) else {
-        return empty_harness_state();
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return empty_harness_state();
-    };
+fn parse_harness_state(raw: &str, scope: HarnessScope) -> anyhow::Result<HarnessState> {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw)?;
     let Some(parsed_obj) = parsed.as_object() else {
-        return empty_harness_state();
+        anyhow::bail!("expected top-level JSON object");
     };
     let mut state = empty_harness_state();
     state.schema = parsed_obj
@@ -247,7 +241,48 @@ pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> Harn
             .filter_map(|event| serde_json::from_value(event.clone()).ok())
             .collect();
     }
-    state
+    Ok(state)
+}
+
+/// Load `harness_state.json` for a mutating update. Returns an empty state only
+/// when the file does not exist (`NotFound`); I/O errors, malformed JSON, and
+/// non-object documents return `Err` so updates never overwrite corrupt files
+/// with empty state.
+///
+/// # Errors
+///
+/// Returns an error if reading or parsing an existing `harness_state.json` fails.
+///
+/// # Panics
+///
+/// The `get_mut(kind).unwrap()` cannot panic: the empty state pre-populates every kind map.
+pub fn try_load_harness_state_for_update(
+    harness_state_dir: &Path,
+    scope: HarnessScope,
+) -> anyhow::Result<HarnessState> {
+    let state_path = get_harness_state_path(harness_state_dir);
+    let raw = match std::fs::read_to_string(&state_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(empty_harness_state()),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "Failed to read harness state {}: {err}",
+                state_path.display()
+            ));
+        }
+    };
+    parse_harness_state(&raw, scope).map_err(|err| {
+        anyhow::anyhow!(
+            "Refusing to overwrite unreadable harness state {}: {err}",
+            state_path.display()
+        )
+    })
+}
+
+#[must_use]
+pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> HarnessState {
+    try_load_harness_state_for_update(harness_state_dir, scope)
+        .unwrap_or_else(|_| empty_harness_state())
 }
 
 /// Merge global + local states: local ids conflict-prefixed with their scope.
@@ -352,7 +387,7 @@ pub(crate) fn try_update_harness_state<R>(
         50,
         std::time::Duration::from_millis(20),
     )?;
-    let mut state = load_harness_state(harness_state_dir, scope);
+    let mut state = try_load_harness_state_for_update(harness_state_dir, scope)?;
     let result = update(&mut state)?;
     lock.ensure_owned()?;
     let written = save_harness_state(harness_state_dir, &state)?;
@@ -630,6 +665,34 @@ mod tests {
             created_at: "2024-01-01T00:00:00.000Z".to_string(),
             updated_at: "2024-01-01T00:00:00.000Z".to_string(),
             version: 1,
+        }
+    }
+
+    #[test]
+    fn try_update_harness_state_refuses_corrupt_or_non_object_file_without_overwriting() {
+        for raw in [b"not valid json".as_slice(), b"[1, 2, 3]".as_slice()] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = get_harness_state_path(dir.path());
+            std::fs::write(&path, raw).unwrap();
+            let result = update_harness_state(dir.path(), HarnessScope::Global, |state| {
+                state
+                    .entries
+                    .get_mut(&RefinementKind::Memory)
+                    .unwrap()
+                    .insert(
+                        "m1".to_string(),
+                        entry("m1", RefinementKind::Memory, HarnessScope::Global, "fact"),
+                    );
+            });
+            assert!(
+                result.is_err(),
+                "must refuse to overwrite corrupt harness_state.json"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                raw,
+                "corrupt harness_state.json bytes must remain untouched on disk"
+            );
         }
     }
 
