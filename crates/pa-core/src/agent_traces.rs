@@ -34,6 +34,10 @@ pub use upload::{upload_trace_file, TraceUploadOptions};
 
 pub const MAX_TRACE_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
+const OUTBOX_PENDING_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const MAX_PERSISTED_ATTEMPTS: u32 = 6;
+const PERSISTED_BACKOFF_BASE_MS: u64 = 60_000;
+const PERSISTED_BACKOFF_MAX_MS: u64 = 6 * 60 * 60 * 1_000;
 const TRACE_UPLOAD_RETRY_BASE_DELAY_MS: u64 = 500;
 const TRACE_UPLOAD_RETRY_MAX_DELAY_MS: u64 = 10_000;
 /// 3 retries means up to 4 requests.
@@ -505,7 +509,48 @@ fn agent_trace_outbox_entry_path(agent_dir: &Path, session_file: &Path) -> PathB
     agent_trace_outbox_dir(agent_dir).join(format!("{}.json", &key[..32]))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutboxFailureState {
+    failed_size: u64,
+    failed_mtime_ms: u64,
+    attempts: u32,
+    next_retry_at_ms: u64,
+    dead_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutboxRecord {
+    session_file: String,
+    uploaded: Option<TraceUploadSignature>,
+    first_seen_at_ms: Option<u64>,
+    failure: Option<OutboxFailureState>,
+}
+
+impl OutboxRecord {
+    fn failure_for(&self, sig: TraceUploadSignature) -> Option<&OutboxFailureState> {
+        self.failure
+            .as_ref()
+            .filter(|f| f.failed_size == sig.size && f.failed_mtime_ms == sig.mtime_ms)
+    }
+
+    fn effective_first_seen_ms(&self, file_mtime_ms: Option<u64>) -> Option<u64> {
+        self.first_seen_at_ms.or(file_mtime_ms)
+    }
+
+    fn is_expired_pending(&self, file_mtime_ms: Option<u64>, now: u64) -> bool {
+        self.uploaded.is_none()
+            && self
+                .effective_first_seen_ms(file_mtime_ms)
+                .is_some_and(|seen| now.saturating_sub(seen) >= OUTBOX_PENDING_TTL_MS)
+    }
+}
+
+#[cfg(test)]
 fn parse_outbox_entry(raw: &str) -> Option<(String, Option<TraceUploadSignature>)> {
+    parse_outbox_record(raw).map(|r| (r.session_file, r.uploaded))
+}
+
+fn parse_outbox_record(raw: &str) -> Option<OutboxRecord> {
     let parsed: Value = serde_json::from_str(raw).ok()?;
     if !parsed.is_object() {
         return None;
@@ -521,13 +566,39 @@ fn parse_outbox_entry(raw: &str) -> Option<(String, Option<TraceUploadSignature>
         (Some(size), Some(mtime_ms)) => Some(TraceUploadSignature { size, mtime_ms }),
         _ => None,
     };
-    Some((session_file, uploaded))
+    let first_seen_at_ms = parsed.get("firstSeenAtMs").and_then(Value::as_u64);
+    let failure = match (
+        parsed.get("failedSize").and_then(Value::as_u64),
+        parsed.get("failedMtimeMs").and_then(Value::as_u64),
+    ) {
+        (Some(failed_size), Some(failed_mtime_ms)) => Some(OutboxFailureState {
+            failed_size,
+            failed_mtime_ms,
+            attempts: parsed
+                .get("attempts")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0),
+            next_retry_at_ms: parsed
+                .get("nextRetryAtMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            dead_reason: parsed
+                .get("deadReason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }),
+        _ => None,
+    };
+    Some(OutboxRecord {
+        session_file,
+        uploaded,
+        first_seen_at_ms,
+        failure,
+    })
 }
 
-fn read_agent_trace_outbox_entry(
-    agent_dir: &Path,
-    session_file: &Path,
-) -> Option<TraceUploadSignature> {
+fn read_agent_trace_outbox_record(agent_dir: &Path, session_file: &Path) -> Option<OutboxRecord> {
     use std::io::Read;
     let entry_path = agent_trace_outbox_entry_path(agent_dir, session_file);
     let mut raw = String::new();
@@ -539,11 +610,205 @@ fn read_agent_trace_outbox_entry(
     if raw.len() > 64 * 1024 {
         return None;
     }
-    let (recorded_file, uploaded) = parse_outbox_entry(&raw)?;
-    if recorded_file != session_file.to_string_lossy() {
+    let record = parse_outbox_record(&raw)?;
+    if record.session_file != session_file.to_string_lossy() {
         return None;
     }
-    uploaded
+    Some(record)
+}
+
+fn read_agent_trace_outbox_entry(
+    agent_dir: &Path,
+    session_file: &Path,
+) -> Option<TraceUploadSignature> {
+    read_agent_trace_outbox_record(agent_dir, session_file).and_then(|record| record.uploaded)
+}
+
+fn is_retriable_http_status(status: u16) -> bool {
+    status == 429 || RETRIABLE_HTTP_STATUSES.contains(&status)
+}
+
+fn is_terminal_http_status(status: u16) -> bool {
+    (400..500).contains(&status) && !is_retriable_http_status(status)
+}
+
+fn persisted_backoff_ms(attempts: u32, retry_after_ms: Option<u64>) -> u64 {
+    let shift = attempts.saturating_sub(1).min(16);
+    let exp = PERSISTED_BACKOFF_BASE_MS
+        .saturating_mul(1_u64 << shift)
+        .min(PERSISTED_BACKOFF_MAX_MS);
+    retry_after_ms
+        .map_or(exp, |ra| exp.max(ra))
+        .min(MAX_TIMER_DELAY_MS)
+}
+
+fn serialize_outbox_record(record: &OutboxRecord) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("sessionFile".into(), json!(record.session_file));
+    if let Some(uploaded) = record.uploaded {
+        map.insert("size".into(), json!(uploaded.size));
+        map.insert("mtimeMs".into(), json!(uploaded.mtime_ms));
+    }
+    if let Some(first_seen) = record.first_seen_at_ms {
+        map.insert("firstSeenAtMs".into(), json!(first_seen));
+    }
+    if let Some(failure) = &record.failure {
+        map.insert("failedSize".into(), json!(failure.failed_size));
+        map.insert("failedMtimeMs".into(), json!(failure.failed_mtime_ms));
+        map.insert("attempts".into(), json!(failure.attempts));
+        map.insert("nextRetryAtMs".into(), json!(failure.next_retry_at_ms));
+        if let Some(reason) = &failure.dead_reason {
+            map.insert("deadReason".into(), json!(reason));
+        }
+    }
+    Value::Object(map)
+}
+
+fn write_outbox_record_locked(entry_path: &Path, record: &OutboxRecord) -> std::io::Result<()> {
+    let temp = entry_path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(
+        &temp,
+        format!(
+            "{}
+",
+            serialize_outbox_record(record)
+        ),
+    )?;
+    std::fs::rename(temp, entry_path)?;
+    Ok(())
+}
+
+/// Outcome of persisting a failed/skipped background upload attempt into the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PersistedFailureOutcome {
+    DeadLettered(String),
+    RetryAt(u64),
+    NotRecorded,
+}
+
+fn read_existing_outbox_record_checked(
+    entry_path: &Path,
+    session_file: &Path,
+) -> std::io::Result<Option<OutboxRecord>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(entry_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut raw = String::new();
+    file.take(64 * 1024 + 1).read_to_string(&mut raw)?;
+    if raw.len() > 64 * 1024 {
+        return Err(std::io::Error::other("outbox entry exceeds size limit"));
+    }
+    Ok(parse_outbox_record(&raw)
+        .filter(|record| record.session_file == session_file.to_string_lossy()))
+}
+
+fn record_agent_trace_outbox_failure(
+    agent_dir: &Path,
+    session_file: &Path,
+    signature: TraceUploadSignature,
+    result: &TraceUploadResult,
+    now: u64,
+) -> PersistedFailureOutcome {
+    let terminal_reason: Option<String> = match result {
+        TraceUploadResult::TooLarge { .. } => Some("too_large".to_string()),
+        TraceUploadResult::InvalidSession { .. } => Some("invalid_session".to_string()),
+        TraceUploadResult::EmptySession => Some("empty_session".to_string()),
+        TraceUploadResult::Failed {
+            status_code: None,
+            message,
+            ..
+        } if message == "Trace upload cancelled" => {
+            return PersistedFailureOutcome::NotRecorded;
+        }
+        TraceUploadResult::Failed {
+            status_code: Some(status),
+            ..
+        } if is_terminal_http_status(*status) => Some(format!("http_{status}")),
+        TraceUploadResult::Failed { .. } => None,
+        _ => return PersistedFailureOutcome::NotRecorded,
+    };
+
+    if std::fs::create_dir_all(agent_trace_outbox_dir(agent_dir)).is_err() {
+        return PersistedFailureOutcome::NotRecorded;
+    }
+    let entry_path = agent_trace_outbox_entry_path(agent_dir, session_file);
+    let Ok(mutation) = outbox_mutation_lock(&entry_path) else {
+        return PersistedFailureOutcome::NotRecorded;
+    };
+    if crate::platform::lock_exclusive(&mutation).is_err() {
+        return PersistedFailureOutcome::NotRecorded;
+    }
+
+    let Ok(existing) = read_existing_outbox_record_checked(&entry_path, session_file) else {
+        return PersistedFailureOutcome::NotRecorded;
+    };
+    let uploaded = existing.as_ref().and_then(|r| r.uploaded);
+    let first_seen_at_ms = existing
+        .as_ref()
+        .and_then(|r| r.first_seen_at_ms)
+        .or(Some(now));
+    let prev_attempts = existing
+        .as_ref()
+        .and_then(|r| r.failure_for(signature))
+        .map_or(0, |f| f.attempts);
+
+    let (failure, outcome) = if let Some(reason) = terminal_reason {
+        let f = OutboxFailureState {
+            failed_size: signature.size,
+            failed_mtime_ms: signature.mtime_ms,
+            attempts: prev_attempts.saturating_add(1),
+            next_retry_at_ms: 0,
+            dead_reason: Some(reason.clone()),
+        };
+        (f, PersistedFailureOutcome::DeadLettered(reason))
+    } else {
+        let attempts = prev_attempts.saturating_add(1);
+        if attempts >= MAX_PERSISTED_ATTEMPTS {
+            let reason = "max_attempts".to_string();
+            let f = OutboxFailureState {
+                failed_size: signature.size,
+                failed_mtime_ms: signature.mtime_ms,
+                attempts,
+                next_retry_at_ms: 0,
+                dead_reason: Some(reason.clone()),
+            };
+            (f, PersistedFailureOutcome::DeadLettered(reason))
+        } else {
+            let retry_after_ms = match result {
+                TraceUploadResult::Failed { retry_after_ms, .. } => *retry_after_ms,
+                _ => None,
+            };
+            let delay_ms = persisted_backoff_ms(attempts, retry_after_ms);
+            let next_retry = now.saturating_add(delay_ms);
+            let f = OutboxFailureState {
+                failed_size: signature.size,
+                failed_mtime_ms: signature.mtime_ms,
+                attempts,
+                next_retry_at_ms: next_retry,
+                dead_reason: None,
+            };
+            (f, PersistedFailureOutcome::RetryAt(next_retry))
+        }
+    };
+
+    let record = OutboxRecord {
+        session_file: session_file.to_string_lossy().into_owned(),
+        uploaded,
+        first_seen_at_ms,
+        failure: Some(failure),
+    };
+    if write_outbox_record_locked(&entry_path, &record).is_err() {
+        return PersistedFailureOutcome::NotRecorded;
+    }
+    let _ = std::fs::remove_file(entry_path.with_extension("pending.json"));
+    outcome
 }
 
 fn signature_equals(recorded: Option<TraceUploadSignature>, current: TraceUploadSignature) -> bool {
@@ -578,23 +843,14 @@ fn record_agent_trace_outbox_upload(
     let entry_path = agent_trace_outbox_entry_path(agent_dir, session_file);
     let mutation = outbox_mutation_lock(&entry_path)?;
     crate::platform::lock_exclusive(&mutation)?;
-    let temp = entry_path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::write(
-        &temp,
-        format!(
-            "{}\n",
-            json!({
-                "sessionFile": session_file.to_string_lossy(),
-                "size": signature.size,
-                "mtimeMs": signature.mtime_ms,
-            })
-        ),
-    )?;
-    std::fs::rename(temp, entry_path)?;
+    let record = OutboxRecord {
+        session_file: session_file.to_string_lossy().into_owned(),
+        uploaded: Some(signature),
+        first_seen_at_ms: None,
+        failure: None,
+    };
+    write_outbox_record_locked(&entry_path, &record)?;
+    let _ = std::fs::remove_file(entry_path.with_extension("pending.json"));
     Ok(())
 }
 
