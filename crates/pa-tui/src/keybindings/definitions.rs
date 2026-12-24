@@ -1,4 +1,14 @@
 use super::KeybindingDefinition;
+
+// Windows Terminal reserves Ctrl+V (and Ctrl+Shift+V / Shift+Insert) for its own
+// paste action. Alt+V is the Windows image chord; F9 is the modifier-free fallback
+// for Windows Terminal builds that swallow Alt+V too. F9 also gives WSL users a
+// working chord while Windows Terminal keeps Ctrl+V for itself.
+#[cfg(windows)]
+const PASTE_IMAGE_KEYS: &[&str] = &["ctrl+v", "alt+v", "f9"];
+#[cfg(not(windows))]
+const PASTE_IMAGE_KEYS: &[&str] = &["ctrl+v", "f9"];
+
 /// TUI-level bindings (`TUI_KEYBINDINGS`).
 pub const TUI_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     (
@@ -344,7 +354,7 @@ pub const APP_KEYBINDINGS: &[(&str, KeybindingDefinition)] = &[
     ),
     (
         "app.clipboard.pasteImage",
-        def!(&["ctrl+v"], "Paste image from clipboard"),
+        def!(PASTE_IMAGE_KEYS, "Paste image from clipboard"),
     ),
     (
         "app.clipboard.copyLoginUrl",

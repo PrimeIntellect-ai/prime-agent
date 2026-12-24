@@ -1240,7 +1240,7 @@ async fn run_interactive_surface(
                     }
                     UiInput::Paste(text) => {
                         session.stop_selection_auto_scroll();
-                        session.handle_paste(&text, &mut view);
+                        session.handle_paste(&text, &mut view).await;
                     }
                     // A mouse report reaches the transcript scroll dispatch's wheel branch;
                     // non-wheel reports are consumed inside.

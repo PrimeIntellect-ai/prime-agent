@@ -279,8 +279,10 @@ impl SessionUi {
         self.dirty = true;
     }
 
-    /// A bracketed paste goes to the focused input.
-    pub(crate) fn handle_paste(&mut self, text: &str, view: &mut AgentView) {
+    /// A bracketed paste goes to the focused input. An empty bracketed paste is
+    /// the signal several terminals send for an image-only clipboard, so ask
+    /// the system clipboard for an image instead of dropping it.
+    pub(crate) async fn handle_paste(&mut self, text: &str, view: &mut AgentView) {
         if view.has_selection() {
             view.clear_selection();
             self.dirty = true;
@@ -291,6 +293,10 @@ impl SessionUi {
         // prompt behind.
         if view.route_paste(text) {
             self.dirty = true;
+            return;
+        }
+        if text.is_empty() {
+            self.handle_clipboard_image_paste(view).await;
             return;
         }
         let _ = view.editor.handle_paste(text);
