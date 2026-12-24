@@ -1234,6 +1234,9 @@ impl TimedRpcChild {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if models.is_some() {
+            command.env("PRIME_AGENT_KERNEL_PYTHON", RpcChild::kernel_python());
+        }
         if let Some(script) = script {
             command.env("PRIME_AGENT_FAUX_SCRIPT", script.to_string());
         } else {
@@ -1380,11 +1383,16 @@ impl Drop for TimedRpcChild {
 struct GatedSummarizerMock {
     url: String,
     gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-    entered: std::sync::mpsc::Receiver<()>,
+    entered: std::sync::mpsc::Receiver<Vec<u8>>,
+}
+
+enum Reply {
+    Text(&'static str),
+    ToolAtThreshold,
 }
 
 impl GatedSummarizerMock {
-    fn start(answers: Vec<&'static str>) -> Self {
+    fn start(answers: Vec<Reply>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind summarizer mock");
         let url = format!(
             "http://127.0.0.1:{}/v1",
@@ -1410,6 +1418,26 @@ impl GatedSummarizerMock {
         Self { url, gate, entered }
     }
 
+    fn client(&self, fixture: &std::path::Path) -> TimedRpcChild {
+        let models = json!({
+            "providers": {
+                "prime-inference": {
+                    "api": "openai-completions",
+                    "baseUrl": self.url,
+                    "apiKey": "sk-rpc-compact",
+                    "models": [{
+                        "id": "mock-1",
+                        "name": "Mock 1",
+                        "api": "openai-completions",
+                        "contextWindow": 128_000,
+                        "maxTokens": 4096
+                    }]
+                }
+            }
+        });
+        TimedRpcChild::spawn_with_models(fixture, &models)
+    }
+
     fn release(&self) {
         let (released, wake) = &*self.gate;
         let mut released = released.lock().unwrap();
@@ -1420,8 +1448,8 @@ impl GatedSummarizerMock {
     fn serve(
         mut stream: std::net::TcpStream,
         gate: &(std::sync::Mutex<bool>, std::sync::Condvar),
-        answers: &std::sync::Mutex<std::collections::VecDeque<&'static str>>,
-        entered_tx: &std::sync::mpsc::Sender<()>,
+        answers: &std::sync::Mutex<std::collections::VecDeque<Reply>>,
+        entered_tx: &std::sync::mpsc::Sender<Vec<u8>>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut content_length = 0usize;
@@ -1439,7 +1467,7 @@ impl GatedSummarizerMock {
         }
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body)?;
-        let _ = entered_tx.send(());
+        let _ = entered_tx.send(body);
         {
             let (released, wake) = gate;
             let mut released = released.lock().unwrap();
@@ -1451,16 +1479,26 @@ impl GatedSummarizerMock {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or("unexpected summarizer call");
-        let mut payload = String::new();
-        for (delta, finish_reason) in [
-            (
-                json!({ "role": "assistant", "content": answer }),
+            .unwrap_or(Reply::Text("unexpected summarizer call"));
+        let (delta, finish, usage) = match answer {
+            Reply::Text(text) => (
+                json!({"role":"assistant","content":text}),
+                "stop",
                 Value::Null,
             ),
-            (json!({}), json!("stop")),
-        ] {
+            Reply::ToolAtThreshold => (
+                json!({"role":"assistant", "tool_calls":[{
+                    "index":0,"id":"call_check","type":"function",
+                    "function":{"name":"python_repl","arguments":json!({"code":"print('rpc-tool-' + 'marker')"}).to_string()}
+                }]}),
+                "tool_calls",
+                json!({"prompt_tokens":124_000,"completion_tokens":10,"total_tokens":124_010}),
+            ),
+        };
+        let mut payload = String::new();
+        for (delta, finish_reason) in [(delta, Value::Null), (json!({}), json!(finish))] {
             let chunk = json!({
+                "usage": if finish_reason.is_null() { Value::Null } else { usage.clone() },
                 "id": "chatcmpl-rpc-compact",
                 "object": "chat.completion.chunk",
                 "created": 1_750_000_000,
@@ -1479,6 +1517,9 @@ impl GatedSummarizerMock {
     }
 }
 
+#[path = "rpc_mode_e2e/auto_compaction.rs"]
+mod auto_compaction;
+
 /// The `compaction_start` frame must reach the client BEFORE the pipeline
 /// completes: hold the mock summarizer behind a deterministic causal barrier
 /// until the client has observed `compaction_start`, then release it and verify
@@ -1491,26 +1532,10 @@ fn rpc_compact_flushes_the_start_frame_before_the_pipeline() {
     // The split-turn cut makes two concurrent summarizer calls; the mock
     // holds both behind `release()` and answers one summary each.
     let mock = GatedSummarizerMock::start(vec![
-        "corpus history summary: the scale corpus ran",
-        "corpus turn-prefix summary: the final marker",
+        Reply::Text("corpus history summary: the scale corpus ran"),
+        Reply::Text("corpus turn-prefix summary: the final marker"),
     ]);
-    let models = json!({
-        "providers": {
-            "prime-inference": {
-                "api": "openai-completions",
-                "baseUrl": mock.url,
-                "apiKey": "sk-rpc-compact",
-                "models": [{
-                    "id": "mock-1",
-                    "name": "Mock 1",
-                    "api": "openai-completions",
-                    "contextWindow": 128_000,
-                    "maxTokens": 4096
-                }]
-            }
-        }
-    });
-    let mut client = TimedRpcChild::spawn_with_models(&fixture, &models);
+    let mut client = mock.client(&fixture);
     let (ready, _) = client.command(&json!({ "type": "get_state" }));
     let (_, _) = client.wait_response(&ready, TIMEOUT);
     let (id, _) = client.command(&json!({ "type": "compact" }));

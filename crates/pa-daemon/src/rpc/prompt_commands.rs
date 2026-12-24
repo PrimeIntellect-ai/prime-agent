@@ -34,6 +34,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
     let behavior = protocol::command_streaming_behavior(payload);
     let handle = state.session.handle().await;
     let engine = handle.engine.clone();
+    state.arm_auto_compaction(&engine);
     let admission = engine
         .session
         .prompt_with_images(
@@ -54,15 +55,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
         kick_queue_pump(state, &engine);
         return Ok(ResponseData::Absent);
     };
-    // The handle guard stays held through the command's execution: a
-    // replacement can never dispose the kernel mid-command. The model
-    // and key pass THROUGH: a re-acquisition behind a waiting writer
-    // would deadlock.
-    let model = handle.model.clone();
-    let api_key = handle.api_key.clone();
-    let command_result =
-        run_session_command(state, engine.clone(), &command, model, api_key, &images).await;
-    drop(handle);
+    let command_result = run_session_command(state, handle, &command, &images).await;
     // The pump is scheduled only after the command settles: an earlier
     // kick would deliver parked rows into the rebuild's window.
     kick_queue_pump(state, &engine);
@@ -72,7 +65,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
 
 /// One durable session-command row as its `message_start`/`message_end`
 /// pair (the loop's event shape for persisted rows).
-async fn write_command_row(state: &RpcState, message: &CustomMessage) {
+pub(super) async fn write_command_row(state: &RpcState, message: &CustomMessage) {
     // The row's loop shape: the `custom` role rides BESIDE the row's
     // own fields (a bare round-trip cannot recover it, the session row
     // type carries no role).
@@ -98,12 +91,12 @@ async fn write_command_row(state: &RpcState, message: &CustomMessage) {
 /// persists the echo/result rows; the goal publishes on change.
 async fn run_session_command(
     state: &Arc<RpcState>,
-    engine: Arc<pa_core::session_engine::engine::SessionEngine>,
+    handle: tokio::sync::RwLockReadGuard<'_, super::session::RpcEngineHandle>,
     command: &pa_core::session_engine::slash_commands::SessionSlashCommand,
-    model: pa_types::ai::Model,
-    api_key: Option<String>,
     images: &[pa_agent::types::ImageContent],
 ) -> Result<(), String> {
+    // Keep the kernel alive through command execution and goal publication.
+    let engine = Arc::clone(&handle.engine);
     let is_compact = command.name == "compact";
     // The compact frames carry the command's arguments as the
     // `customInstructions` they compact under.
@@ -140,9 +133,9 @@ async fn run_session_command(
         let _ops = state.session_ops.lock().await;
         let mut autonomous = state.autonomous.lock().await;
         let mut params = SessionCommandParams {
-            model: &model,
+            model: &handle.model,
             compaction_abort: None,
-            api_key: api_key.clone(),
+            api_key: handle.api_key.clone(),
             autonomous: &mut autonomous,
         };
         // The executor never errors out of the call: failures ride
@@ -213,20 +206,33 @@ async fn run_session_command(
     // engine's goal state avoids re-acquiring behind a queued writer.
     let goal = engine.goal_state().await;
     state.publish_goal_update_for(&goal).await;
-    if let Some(error) = &execution.error {
-        return Err(error.clone());
+    if let Some(error) = execution.error {
+        return Err(error);
     }
     if let Some(continuation) = execution.continuation_message {
-        // The continuation is an internal wake: steer a busy session (the
-        // delivery queues into the running turn), never reject it.
-        engine
-            .session
-            .prompt_injected_message_with_behavior(
-                &continuation,
-                pa_core::session_engine::StreamingBehavior::Steer,
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        // Protect admission against replacement, then release the guard
+        // before the turn hook needs to read it behind a queued writer.
+        let (started, registered) = tokio::sync::oneshot::channel();
+        let delivery = engine.session.prompt_injected_message_with_start_signal(
+            &continuation,
+            pa_core::session_engine::StreamingBehavior::Steer,
+            Some(started),
+        );
+        tokio::pin!(delivery);
+        // Only cancel an unregistered delivery. After registration the
+        // signal handler aborts the run and we return its actual result.
+        let outcome = tokio::select! {
+            biased;
+            Ok(()) = registered => None,
+            () = state.session.shutdown_requested() => return Err("A signal exit is in progress".to_string()),
+            result = &mut delivery => Some(result),
+        };
+        drop(handle);
+        match outcome {
+            Some(result) => result,
+            None => delivery.await,
+        }
+        .map_err(|error| format!("{error:#}"))?;
         // A continuation queued behind a running turn is the queue pump's to
         // deliver: `prompt` kicks it once this command settles.
         engine.session.agent().wait_for_idle().await;

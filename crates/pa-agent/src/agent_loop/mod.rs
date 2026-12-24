@@ -35,6 +35,11 @@ pub type TransformContextFn = Arc<
         + Sync,
 >;
 
+/// Refresh the run's history from a durable rebuild before adding the
+/// turn's new inputs. Returning `None` leaves the current history intact.
+pub type RefreshContextFn =
+    Arc<dyn Fn(AbortSignal) -> crate::BoxFut<'static, Option<Vec<AgentMessage>>> + Send + Sync>;
+
 /// Resolves the system prompt immediately before each LLM call.
 pub type GetSystemPromptFn = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -106,6 +111,7 @@ pub struct AgentLoopConfig {
     /// request; `None` until a host supplies one.
     pub service_tier: Option<crate::types::ServiceTier>,
     pub convert_to_llm: ConvertToLlmFn,
+    pub refresh_context: Option<RefreshContextFn>,
     pub transform_context: Option<TransformContextFn>,
     pub get_system_prompt: Option<GetSystemPromptFn>,
     pub get_api_key: Option<GetApiKeyFn>,
@@ -123,6 +129,23 @@ pub struct AgentLoopConfig {
 }
 
 impl AgentLoopConfig {
+    async fn start_turn(
+        &self,
+        messages: &mut Vec<AgentMessage>,
+        emit: &AgentEventSink,
+        signal: Option<&AbortSignal>,
+    ) -> anyhow::Result<()> {
+        emit(AgentEvent::TurnStart).await?;
+        if let Some(refresh) = &self.refresh_context {
+            // The owner handles cancellation. A committed rebuild must
+            // finish even if the turn was aborted during persistence.
+            if let Some(rebuilt) = refresh(signal.cloned().unwrap_or_default()).await {
+                *messages = rebuilt;
+            }
+        }
+        Ok(())
+    }
+
     /// Config with a pass-through `convert_to_llm` (keeps user/assistant/
     /// toolResult messages, filters everything else) and no hooks.
     pub fn new(model: Model, convert_to_llm: ConvertToLlmFn) -> Self {
@@ -136,6 +159,7 @@ impl AgentLoopConfig {
             transport: None,
             service_tier: None,
             convert_to_llm,
+            refresh_context: None,
             transform_context: None,
             get_system_prompt: None,
             get_api_key: None,
