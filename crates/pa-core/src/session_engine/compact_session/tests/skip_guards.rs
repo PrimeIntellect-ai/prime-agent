@@ -29,6 +29,8 @@ async fn execute_compaction_with_pre_aborted_signal_never_runs_the_summarizer() 
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -82,6 +84,8 @@ async fn execute_compaction_with_late_abort_cancels_before_the_commit() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -221,6 +225,8 @@ async fn execute_compaction_skips_short_sessions() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await
@@ -262,6 +268,8 @@ async fn execute_compaction_skips_when_already_compacted() {
             auxiliary: None,
             semantic_edges: None,
             summary_delta: None,
+            summary_reset: None,
+            live_context: None,
         },
     )
     .await

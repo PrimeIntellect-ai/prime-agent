@@ -182,6 +182,7 @@ pub struct AgentSession {
     /// daemon can install it after the build; `None` (the default)
     /// keeps the one-shot summarizer completion.
     compaction_summary_sink: std::sync::Mutex<Option<compaction_exec::SummaryDeltaSink>>,
+    compaction_summary_reset_sink: std::sync::Mutex<Option<compaction_exec::SummaryResetSink>>,
     /// One compaction at a time: a second `compact` waits for the
     /// in-flight run and prepares against its result; reads and writes
     /// keep using the session lock meanwhile.
@@ -279,6 +280,7 @@ impl AgentSession {
             skill_telemetry: None,
             image_model_router: None,
             compaction_summary_sink: std::sync::Mutex::new(None),
+            compaction_summary_reset_sink: std::sync::Mutex::new(None),
             semantic_edges: std::sync::Mutex::new(None),
             side_question_stream_fn: std::sync::Mutex::new(None),
             agent_dir: None,
