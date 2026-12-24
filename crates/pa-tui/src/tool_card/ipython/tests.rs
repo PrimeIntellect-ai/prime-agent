@@ -692,6 +692,36 @@ fn bash_minority_cell_stays_python() {
     assert_eq!(bash_dominated_stats(&card), None);
 }
 
+#[test]
+fn bash_call_with_polling_loop_summarizes_as_the_bash_command() {
+    let code = "h1 = bash(\"\"\"rg -n -C 10 \"Finalize\\(\" ~/src/dart-lang-sdk/runtime/vm/dart_api_state.h ~/src/dart-lang-sdk/runtime/vm/dart_api_state.cc\"\"\")\nr1 = await h1\nwhile r1.running:\n    await asyncio.sleep(0.2)\n    r1 = r1.handle.poll() or r1\nprint(r1.output[:3500])";
+    let card = cell_card(
+        code,
+        json!({
+            "status": "ok",
+            "durationMs": 42,
+            "stdout": "match\n",
+            "bashCommands": {
+                "first": "rg -n -C 10 \"Finalize\\(\" ~/src/dart-lang-sdk/runtime/vm/dart_api_state.h ~/src/dart-lang-sdk/runtime/vm/dart_api_state.cc",
+                "count": 1,
+                "lines": 1,
+            },
+        }),
+        false,
+        false,
+    );
+    let lines = render_card(&card, Detail::Overview);
+    let summary = text_of(&lines[0]);
+    assert!(
+        summary.contains("bash \u{00b7} rg -n -C 10"),
+        "expected bash command in summary, got: {summary}"
+    );
+    assert!(
+        !summary.contains("asyncio.sleep"),
+        "polling sleep must not win the summary: {summary}"
+    );
+}
+
 fn edit_cell_card() -> ToolCallCard {
     cell_card(
         "await edit.run('src/app.py', 'x = 1', 'x = 2')",

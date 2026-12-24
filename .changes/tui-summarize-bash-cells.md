@@ -1,0 +1,1 @@
+- Summarized `bash()` REPL cells in the TUI by their bash command instead of `asyncio.sleep`.
