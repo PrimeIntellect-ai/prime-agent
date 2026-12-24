@@ -32,6 +32,10 @@ pub const END_STREAK: u32 = 6;
 /// keeps distinct skeletons.
 const SHORT_LITERAL_CHARS: usize = 32;
 
+/// Constant bare `print(...)` string literals at or under this length count
+/// as no-op prints (`print("wait")`, `print("dump running, will analyze when done")`).
+const NO_OP_PRINT_LITERAL_CHARS: usize = 64;
+
 /// The maximum number of lines a cell may span and still classify as a
 /// polling cell.
 const MAX_POLLING_CELL_LINES: usize = 8;
@@ -80,6 +84,7 @@ pub struct BusyWaitSpinDetector {
     streak: u32,
     warned: bool,
     last_skeleton: Option<String>,
+    last_status_outputs: std::collections::HashMap<String, String>,
 }
 
 impl BusyWaitSpinDetector {
@@ -92,19 +97,94 @@ impl BusyWaitSpinDetector {
         self.streak = 0;
         self.warned = false;
         self.last_skeleton = None;
+        self.last_status_outputs.clear();
     }
 
     pub fn observe(&mut self, code: &str, has_bg_work: bool) -> SpinAction {
-        let polling = is_polling_cell(code, has_bg_work);
+        self.observe_with_output(code, "", has_bg_work)
+    }
+
+    pub fn observe_with_output(
+        &mut self,
+        code: &str,
+        output: &str,
+        has_bg_work: bool,
+    ) -> SpinAction {
+        self.observe_with_streams(code, output, "", has_bg_work)
+    }
+
+    pub fn observe_with_streams(
+        &mut self,
+        code: &str,
+        stdout: &str,
+        stderr: &str,
+        has_bg_work: bool,
+    ) -> SpinAction {
         let short = code.len() <= MAX_POLLING_CELL_CHARS;
         let skeleton = normalize_for_spin(code);
         let repeated_skeleton = short && self.last_skeleton.as_deref() == Some(skeleton.as_str());
-        let idle_or_probe = is_idle_or_probe_cell(code);
-        if polling || (repeated_skeleton && idle_or_probe) {
+        let trimmed_stdout = stdout.trim();
+        let trimmed_stderr = stderr.trim();
+        let combined_status_out = match (trimmed_stdout.is_empty(), trimmed_stderr.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => trimmed_stdout.to_string(),
+            (true, false) => format!("stderr:{trimmed_stderr}"),
+            (false, false) => format!("{trimmed_stdout}\nstderr:{trimmed_stderr}"),
+        };
+
+        let class = classify_cell(code);
+        let mut real_inbox_delivery = false;
+        let advances = match class {
+            CellClass::Tier1NoOp => has_bg_work || repeated_skeleton,
+            CellClass::Tier1Probe { has_inbox_read } => {
+                if has_inbox_read {
+                    let key = normalize_status_key(code);
+                    let repeated_inbox_out = !trimmed_stdout.is_empty()
+                        && self
+                            .last_status_outputs
+                            .get(&key)
+                            .is_some_and(|prev| prev == trimmed_stdout);
+                    if !trimmed_stdout.is_empty() {
+                        self.last_status_outputs
+                            .insert(key, trimmed_stdout.to_string());
+                    }
+                    if output_has_real_inbox_messages(trimmed_stdout, repeated_inbox_out) {
+                        real_inbox_delivery = true;
+                        false
+                    } else {
+                        has_bg_work || repeated_skeleton
+                    }
+                } else {
+                    has_bg_work || repeated_skeleton
+                }
+            }
+            CellClass::Tier2StatusCheck { has_inbox_read } => {
+                if has_inbox_read && has_explicit_inbox_delivery_marker(trimmed_stdout) {
+                    real_inbox_delivery = true;
+                    false
+                } else if has_bg_work {
+                    let key = normalize_status_key(code);
+                    let already_seen = self
+                        .last_status_outputs
+                        .get(&key)
+                        .is_some_and(|prev| prev == &combined_status_out);
+                    self.last_status_outputs.insert(key, combined_status_out);
+                    already_seen
+                } else {
+                    false
+                }
+            }
+            CellClass::Work => false,
+        };
+
+        if advances {
             self.streak += 1;
         } else {
             self.streak = 0;
             self.warned = false;
+            if matches!(class, CellClass::Work) || real_inbox_delivery {
+                self.last_status_outputs.clear();
+            }
         }
         self.last_skeleton = Some(skeleton);
         if self.streak >= END_STREAK {
@@ -207,6 +287,7 @@ pub fn normalize_for_spin(code: &str) -> String {
 /// `asyncio.sleep`). A cell doing real work — distinct code, edits, test
 /// runs — never classifies as polling, even when it mentions a marker in
 /// a string literal, a comment, or beside substantive statements.
+#[cfg(test)]
 #[must_use]
 pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
     if !has_bg_work {
@@ -221,17 +302,625 @@ pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
 /// literal `print(...)`) or a liveness probe. A marker inside a string
 /// literal or a comment is data, not a probe; a mixed cell — a probe
 /// beside substantive work — is real work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellClass {
+    Tier1NoOp,
+    Tier1Probe { has_inbox_read: bool },
+    Tier2StatusCheck { has_inbox_read: bool },
+    Work,
+}
+
+#[cfg(test)]
 fn is_idle_or_probe_cell(code: &str) -> bool {
+    matches!(
+        classify_cell(code),
+        CellClass::Tier1NoOp | CellClass::Tier1Probe { .. }
+    )
+}
+
+fn classify_cell(code: &str) -> CellClass {
     let trimmed = code.trim();
     if trimmed.len() > MAX_POLLING_CELL_CHARS || trimmed.lines().count() > MAX_POLLING_CELL_LINES {
-        return false;
+        return CellClass::Work;
     }
     if trimmed.is_empty() {
+        return CellClass::Tier1NoOp;
+    }
+    if has_mutating_python_call(trimmed) {
+        return CellClass::Work;
+    }
+    let stmts = statements(trimmed);
+    if stmts.is_empty() {
+        return CellClass::Tier1NoOp;
+    }
+
+    let mut has_tier1_probe = false;
+    let mut has_inbox_read = false;
+    let mut has_tier2_status = false;
+    let mut has_no_op = false;
+    let mut all_no_op_or_import = true;
+
+    for stmt in &stmts {
+        if is_no_op_statement(stmt) {
+            has_no_op = true;
+            continue;
+        }
+        if is_import_statement(stmt) {
+            continue;
+        }
+        all_no_op_or_import = false;
+        if is_probe_statement(stmt) {
+            has_tier1_probe = true;
+            if blank_literals_and_comments(stmt).contains("rlm.inbox.read(") {
+                has_inbox_read = true;
+            }
+            continue;
+        }
+        if is_tier2_status_statement(stmt) {
+            has_tier2_status = true;
+            continue;
+        }
+        if is_readonly_display_statement(stmt) {
+            continue;
+        }
+        return CellClass::Work;
+    }
+
+    if all_no_op_or_import && has_no_op {
+        return CellClass::Tier1NoOp;
+    }
+    if has_tier2_status {
+        return CellClass::Tier2StatusCheck { has_inbox_read };
+    }
+    if has_tier1_probe {
+        return CellClass::Tier1Probe { has_inbox_read };
+    }
+    CellClass::Work
+}
+
+fn has_mutating_python_call(code: &str) -> bool {
+    const MUTATORS: [&str; 12] = [
+        "edit(",
+        "apply_patch(",
+        ".write_text(",
+        ".write_bytes(",
+        ".write(",
+        ".unlink(",
+        ".mkdir(",
+        "os.remove(",
+        "shutil.",
+        "rlm.spawn(",
+        "rlm.delete_subagent(",
+        "agent_message.send(",
+    ];
+    let blanked = blank_literals_and_comments(code);
+    MUTATORS.iter().any(|m| blanked.contains(m))
+}
+
+fn is_import_statement(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    trimmed.starts_with("import ") || trimmed.starts_with("from ") && trimmed.contains(" import ")
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+const SAFE_DISPLAY_CALLS: [&str; 28] = [
+    "print",
+    "len",
+    "str",
+    "repr",
+    "type",
+    "bool",
+    "int",
+    "float",
+    "sorted",
+    "list",
+    "dict",
+    "tuple",
+    "min",
+    "max",
+    "poll",
+    "tail",
+    "output",
+    "get",
+    "keys",
+    "values",
+    "items",
+    "strip",
+    "splitlines",
+    "split",
+    "join",
+    "startswith",
+    "endswith",
+    "count",
+];
+
+fn fstring_interpolations_only_use_allowed_calls(expr: &str, extra_allowed: &[&str]) -> bool {
+    let bytes = expr.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if byte == b'#' {
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if !matches!(byte, b'\'' | b'"') {
+            idx += 1;
+            continue;
+        }
+        let mut prefix_start = idx;
+        while prefix_start > 0 && bytes[prefix_start - 1].is_ascii_alphabetic() {
+            prefix_start -= 1;
+        }
+        let prefix = &expr[prefix_start..idx];
+        let is_fstring = !prefix.is_empty()
+            && prefix.len() <= 2
+            && (prefix_start == 0
+                || !(bytes[prefix_start - 1].is_ascii_alphanumeric()
+                    || bytes[prefix_start - 1] == b'_'))
+            && prefix.bytes().any(|c| matches!(c, b'f' | b'F'));
+        let is_raw = prefix.bytes().any(|c| matches!(c, b'r' | b'R'));
+        let triple = idx + 2 < bytes.len() && bytes[idx + 1] == byte && bytes[idx + 2] == byte;
+        let content_start = idx + if triple { 3 } else { 1 };
+        let mut end = content_start;
+        while end < bytes.len() {
+            if !is_raw && bytes[end] == b'\\' && end + 1 < bytes.len() {
+                end += 2;
+                continue;
+            }
+            if triple {
+                if end + 2 < bytes.len()
+                    && bytes[end] == byte
+                    && bytes[end + 1] == byte
+                    && bytes[end + 2] == byte
+                {
+                    break;
+                }
+            } else if bytes[end] == byte {
+                break;
+            }
+            end += 1;
+        }
+        if is_fstring {
+            let inner = &expr[content_start..end.min(bytes.len())];
+            let mut inner_idx = 0;
+            let ib = inner.as_bytes();
+            while inner_idx < ib.len() {
+                if ib[inner_idx] == b'{' {
+                    if inner_idx + 1 < ib.len() && ib[inner_idx + 1] == b'{' {
+                        inner_idx += 2;
+                        continue;
+                    }
+                    let expr_start = inner_idx + 1;
+                    let mut depth = 1usize;
+                    let mut slot_quote: Option<u8> = None;
+                    inner_idx += 1;
+                    while inner_idx < ib.len() && depth > 0 {
+                        let ch = ib[inner_idx];
+                        if let Some(q) = slot_quote {
+                            if ch == b'\\' && inner_idx + 1 < ib.len() {
+                                inner_idx += 2;
+                                continue;
+                            }
+                            if ch == q {
+                                slot_quote = None;
+                            }
+                        } else if matches!(ch, b'\'' | b'"') {
+                            slot_quote = Some(ch);
+                        } else if ch == b'{' {
+                            depth += 1;
+                        } else if ch == b'}' {
+                            depth -= 1;
+                        }
+                        inner_idx += 1;
+                    }
+                    if depth > 0 || inner_idx <= expr_start {
+                        return false;
+                    }
+                    let slot = &inner[expr_start..inner_idx - 1];
+                    if !has_only_allowed_calls(slot, extra_allowed) {
+                        return false;
+                    }
+                } else {
+                    inner_idx += 1;
+                }
+            }
+        }
+        idx = end + if triple { 3 } else { 1 };
+    }
+    true
+}
+
+fn has_only_allowed_calls(expr: &str, extra_allowed: &[&str]) -> bool {
+    if !fstring_interpolations_only_use_allowed_calls(expr, extra_allowed) {
+        return false;
+    }
+    has_only_allowed_calls_inner(expr, extra_allowed)
+}
+
+fn has_only_allowed_calls_inner(expr: &str, extra_allowed: &[&str]) -> bool {
+    let blanked = blank_literals_and_comments(expr);
+    let bytes = blanked.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'(' {
+            continue;
+        }
+        let mut end = idx;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        if end == 0 {
+            continue;
+        }
+        if matches!(bytes[end - 1], b')' | b']') {
+            return false;
+        }
+        let mut start = end;
+        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+            start -= 1;
+        }
+        if start == end {
+            continue;
+        }
+        let callee = &blanked[start..end];
+        if matches!(
+            callee,
+            "if" | "elif" | "while" | "return" | "yield" | "assert" | "not" | "and" | "or" | "in"
+        ) {
+            continue;
+        }
+        if !SAFE_DISPLAY_CALLS.contains(&callee) && !extra_allowed.contains(&callee) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_only_readonly_display_calls(expr: &str) -> bool {
+    has_only_allowed_calls(expr, &[])
+}
+
+fn is_readonly_display_statement(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    if bash_command_literals(trimmed)
+        .iter()
+        .any(|command| has_mutating_shell_cmd(command))
+    {
+        return false;
+    }
+    if trimmed.starts_with("print(") && trimmed.ends_with(')') {
+        return !has_mutating_python_call(trimmed) && has_only_readonly_display_calls(trimmed);
+    }
+    if let Some(after_for) = trimmed.strip_prefix("for ") {
+        if let Some((header, body)) = after_for.split_once(':') {
+            let Some((var, iter)) = header.split_once(" in ") else {
+                return false;
+            };
+            if !is_simple_ident(var.trim()) || !is_simple_ident(iter.trim()) {
+                return false;
+            }
+            let body = body.trim();
+            if body.is_empty() {
+                return true;
+            }
+            if body.starts_with("print(")
+                && body.ends_with(')')
+                && !has_mutating_python_call(body)
+                && has_only_readonly_display_calls(body)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_only_readonly_status_calls(statement: &str) -> bool {
+    const EXTRA_STATUS_CALLS: [&str; 16] = [
+        "open",
+        "read",
+        "readline",
+        "readlines",
+        "read_text",
+        "exists",
+        "getsize",
+        "getmtime",
+        "isfile",
+        "stat",
+        "glob",
+        "listdir",
+        "Path",
+        "bash",
+        "format",
+        "sum",
+    ];
+    has_only_allowed_calls(statement, &EXTRA_STATUS_CALLS)
+}
+
+/// Returns `true` if `statement` is a Tier-2 read-only file/log/shell status
+/// check with no mutating shell or Python calls.
+fn is_tier2_status_statement(statement: &str) -> bool {
+    const EXISTENCE_MARKERS: [&str; 8] = [
+        "os.path.exists(",
+        "os.path.getsize(",
+        "os.path.getmtime(",
+        "os.path.isfile(",
+        ".exists()",
+        ".stat()",
+        "glob.glob(",
+        "os.listdir(",
+    ];
+    let commands = bash_command_literals(statement);
+    if commands
+        .iter()
+        .any(|cmd| has_mutating_shell_cmd(cmd) || !is_readonly_shell_status(cmd))
+    {
+        return false;
+    }
+    if !has_only_readonly_status_calls(statement) {
+        return false;
+    }
+    let blanked = blank_literals_and_comments(statement);
+    if EXISTENCE_MARKERS.iter().any(|m| blanked.contains(m)) {
         return true;
     }
-    statements(trimmed)
+    if blanked.contains("open(") && blanked.contains(".read(") {
+        return true;
+    }
+    !commands.is_empty()
+}
+
+fn split_shell_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
+            segments.push(&command[start..i]);
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if matches!(b, b';' | b'|' | b'&' | b'\n') {
+            segments.push(&command[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    segments.push(&command[start..]);
+    segments
+}
+
+fn segment_command_tokens(segment: &str) -> Vec<&str> {
+    segment
+        .split_whitespace()
+        .skip_while(|tok| tok.contains('=') || *tok == "env" || *tok == "sudo")
+        .collect()
+}
+
+fn is_readonly_git_segment(tokens: &[&str]) -> bool {
+    let mut i = 1;
+    while i < tokens.len() {
+        let t = tokens[i];
+        if t == "-C" || t == "-c" || t == "--git-dir" || t == "--work-tree" {
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(subcmd) = tokens.get(i).copied() else {
+        return false;
+    };
+    let rest = &tokens[i + 1..];
+    if rest
         .iter()
-        .all(|statement| is_no_op_statement(statement) || is_probe_statement(statement))
+        .any(|arg| *arg == "--output" || arg.starts_with("--output="))
+    {
+        return false;
+    }
+    match subcmd {
+        "status" | "diff" | "log" | "rev-parse" | "show" => true,
+        "branch" => {
+            rest.is_empty()
+                || rest.iter().all(|arg| {
+                    matches!(
+                        *arg,
+                        "--show-current"
+                            | "--list"
+                            | "-a"
+                            | "-r"
+                            | "-v"
+                            | "-vv"
+                            | "--all"
+                            | "--remotes"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_readonly_gh_segment(tokens: &[&str]) -> bool {
+    matches!(
+        (tokens.get(1).copied(), tokens.get(2).copied()),
+        (Some("status"), _)
+            | (
+                Some("pr" | "run" | "issue" | "release" | "workflow"),
+                Some("view" | "list" | "checks" | "status" | "diff"),
+            )
+    )
+}
+
+fn has_mutating_shell_cmd(command: &str) -> bool {
+    const MUTATING_CMDS: [&str; 22] = [
+        "kill", "pkill", "killall", "rm", "mv", "cp", "cargo", "pytest", "unittest", "python",
+        "python3", "uv", "npm", "make", "chmod", "chown", "touch", "mkdir", "sed", "tee", "curl",
+        "wget",
+    ];
+    if command.contains('>') {
+        return true;
+    }
+    for segment in split_shell_segments(command) {
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            continue;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if basename == "git" {
+            if !is_readonly_git_segment(&tokens) {
+                return true;
+            }
+            continue;
+        }
+        if basename == "gh" {
+            if !is_readonly_gh_segment(&tokens) {
+                return true;
+            }
+            continue;
+        }
+        if MUTATING_CMDS.contains(&basename) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_readonly_shell_status(command: &str) -> bool {
+    const READONLY_CMDS: [&str; 9] = [
+        "ls", "stat", "wc", "date", "test", "tail", "head", "cat", "grep",
+    ];
+    let mut saw_segment = false;
+    for segment in split_shell_segments(command) {
+        if segment.trim().is_empty() {
+            continue;
+        }
+        saw_segment = true;
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            return false;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        let ok = if basename == "git" {
+            is_readonly_git_segment(&tokens)
+        } else if basename == "gh" {
+            is_readonly_gh_segment(&tokens)
+        } else {
+            READONLY_CMDS.contains(&basename) || is_passive_shell_peek_segment(segment)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    saw_segment
+}
+
+fn is_empty_inbox_label(mut label: &str) -> bool {
+    if let Some(rest) = label.strip_prefix('[') {
+        if let Some((ts, after)) = rest.split_once(']') {
+            if !ts.is_empty()
+                && ts
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ':' | '-' | 't' | 'z' | '.'))
+            {
+                label = after.trim_start();
+            }
+        }
+    }
+    matches!(
+        label,
+        "inbox"
+            | "msgs"
+            | "messages"
+            | "checking inbox"
+            | "inbox count"
+            | "inbox status"
+            | "inbox msgs"
+            | "inbox messages"
+            | "new messages"
+            | "pending messages"
+            | "unread messages"
+    )
+}
+
+fn has_explicit_inbox_delivery_marker(trimmed_out: &str) -> bool {
+    trimmed_out.contains("<harness_notice")
+        || trimmed_out.contains("RLMInboxMessage(")
+        || trimmed_out.contains("inbox_class=")
+}
+
+fn output_has_real_inbox_messages(trimmed_out: &str, repeated_out: bool) -> bool {
+    if trimmed_out.is_empty() {
+        return false;
+    }
+    if has_explicit_inbox_delivery_marker(trimmed_out) {
+        return true;
+    }
+    if repeated_out {
+        return false;
+    }
+    let normalized = trimmed_out.to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "[]" | "0" | "none" | "0 []" | "no messages" | "empty"
+    ) {
+        return false;
+    }
+    if !normalized.contains('\n') {
+        if let Some((label, value)) = normalized
+            .rsplit_once(':')
+            .or_else(|| normalized.rsplit_once('='))
+        {
+            let value = value.trim();
+            if is_empty_inbox_label(label.trim())
+                && matches!(value, "0" | "[]" | "0 []" | "none" | "empty")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn normalize_status_key(code: &str) -> String {
+    code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Split a cell into top-level statements: semicolons and newlines at
@@ -442,15 +1131,50 @@ fn collect_bash_argument_literals(
     i
 }
 
-/// A shell command that only peeks at processes: `ls /proc`, `pgrep`, or
-/// the `ps` command as a whole word (so "steps" and paths never match).
-fn contains_shell_peek(command: &str) -> bool {
-    if command.contains("ls /proc") || command.contains("pgrep") {
+/// A shell command that only peeks at processes or sleeps: `ls /proc`,
+/// `pgrep`, `sleep`, or `ps` as a whole word — guarded against mutating
+/// commands (`pkill`, `kill`, `rm`, `git`, etc.).
+fn is_passive_shell_peek_segment(segment: &str) -> bool {
+    if segment.contains("ls /proc") {
         return true;
     }
-    command
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|token| token == "ps")
+    let tokens = segment_command_tokens(segment);
+    let Some(cmd) = tokens.first().copied() else {
+        return false;
+    };
+    let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+    matches!(basename, "ps" | "pgrep" | "sleep")
+}
+
+fn contains_shell_peek(command: &str) -> bool {
+    if has_mutating_shell_cmd(command) {
+        return false;
+    }
+    let mut saw_proc_peek = false;
+    let mut saw_sleep = false;
+    let mut saw_filter = false;
+    for segment in split_shell_segments(command) {
+        if segment.trim().is_empty() {
+            continue;
+        }
+        let tokens = segment_command_tokens(segment);
+        let Some(cmd) = tokens.first().copied() else {
+            return false;
+        };
+        let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+        if segment.contains("ls /proc") || matches!(basename, "ps" | "pgrep") {
+            saw_proc_peek = true;
+        } else if basename == "sleep" {
+            saw_sleep = true;
+        } else if matches!(basename, "wc" | "grep" | "head" | "tail") {
+            saw_filter = true;
+        } else {
+            return false;
+        }
+    }
+    // `ps`/`pgrep`/`ls /proc` (with optional pipe filters) or pure `sleep` are Tier-1 peeks;
+    // `sleep N; cat/tail/grep <file>` stays on Tier-2 so changing log output resets the streak.
+    saw_proc_peek || (saw_sleep && !saw_filter)
 }
 
 /// The whole statement is a no-op: `pass`, `...`, or a bare literal
@@ -529,7 +1253,7 @@ fn is_literal_value(value: &str) -> bool {
     if let Some(quote) = body.chars().next() {
         if (quote == '\'' || quote == '"') && body.ends_with(quote) && body.len() >= 2 {
             let inner = &body[1..body.len() - 1];
-            return inner.chars().count() <= SHORT_LITERAL_CHARS
+            return inner.chars().count() <= NO_OP_PRINT_LITERAL_CHARS
                 && !has_unescaped_quote(inner, quote);
         }
     }
@@ -897,5 +1621,467 @@ mod tests {
         );
         assert_eq!(detector.observe("h.poll()", true), SpinAction::None);
         assert_eq!(detector.observe("h.tail(50)", true), SpinAction::None);
+    }
+
+    #[test]
+    fn catches_inbox_display_loop_and_resets_when_real_messages_arrive() {
+        let mut detector = BusyWaitSpinDetector::new();
+        let cell = "msgs = await rlm.inbox.read()\nfor m in msgs: print(m.text[:700])";
+        assert_eq!(
+            detector.observe_with_output(cell, "", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(cell, "[]", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(cell, "", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(cell, "", true),
+            SpinAction::Warn
+        );
+        assert_eq!(detector.streak(), 4);
+
+        // Real inbox message arrival resets the streak immediately (zero FP).
+        assert_eq!(
+            detector.observe_with_output(
+                cell,
+                "<harness_notice kind=\"bash_completed\" pid=\"123\" exit_code=\"0\">done</harness_notice>",
+                true
+            ),
+            SpinAction::None
+        );
+        assert_eq!(detector.streak(), 0);
+    }
+
+    #[test]
+    fn catches_64_char_constant_wait_prints_and_poll_with_print_and_imports() {
+        let mut detector = BusyWaitSpinDetector::new();
+        assert_eq!(detector.observe("print(\"wait\")", true), SpinAction::None);
+        assert_eq!(
+            detector.observe("print(\"dump running, will analyze when done\")", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe("job5.poll(); print('still going')", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe("import os\nprint(os.path.exists('p1_dump.json'))", false),
+            SpinAction::None
+        );
+
+        let mut d2 = BusyWaitSpinDetector::new();
+        // First observation records the check; the 4th identical repeat warns.
+        for _ in 0..4 {
+            assert_eq!(
+                d2.observe_with_output(
+                    "import os\nprint(os.path.exists('p1_dump.json'))",
+                    "False",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_output(
+                "import os\nprint(os.path.exists('p1_dump.json'))",
+                "False",
+                true
+            ),
+            SpinAction::Warn
+        );
+        assert_eq!(
+            d2.observe_with_output("job5.poll(); print('still going')", "", true),
+            SpinAction::None
+        );
+        assert_eq!(
+            d2.observe_with_output("print(\"dump running, will analyze when done\")", "", true),
+            SpinAction::EndTurn
+        );
+    }
+
+    #[test]
+    fn tier2_repeated_ls_same_output_trips_while_mutating_shell_and_distinct_cats_never_trip() {
+        // Repeated unchanged `ls -la p1_dump.json` trips at 4 (Warn) and 6 (EndTurn).
+        let mut detector = BusyWaitSpinDetector::new();
+        let ls_cell = "r = await bash('ls -la p1_dump.json'); print(r.output)";
+        let same_out = "-rw-r--r-- 1 root root 1024 Dec 21 p1_dump.json";
+        // First call records the baseline; repeats 2..=7 advance streak 1..=6.
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(detector.streak(), 0);
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::Warn
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::None
+        );
+        assert_eq!(
+            detector.observe_with_output(ls_cell, same_out, true),
+            SpinAction::EndTurn
+        );
+
+        // Mutating shell command containing `ps` (`pkill -f runner.py; ps`) NEVER matches!
+        assert!(!is_polling_cell(
+            "await bash('pkill -f runner.py; ps')",
+            true
+        ));
+        let mut d_kill = BusyWaitSpinDetector::new();
+        for _ in 0..6 {
+            assert_eq!(
+                d_kill.observe_with_output("await bash('pkill -f runner.py; ps')", "ok", true),
+                SpinAction::None
+            );
+            assert_eq!(d_kill.streak(), 0);
+        }
+
+        // 1-3 deliberate asyncio.sleep calls NEVER warn (Seth 2026-12-10 directive).
+        let mut d_sleep = BusyWaitSpinDetector::new();
+        for _ in 0..3 {
+            assert_eq!(
+                d_sleep.observe_with_output("await asyncio.sleep(5)", "", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(d_sleep.streak(), 3);
+    }
+
+    #[test]
+    fn sleep_in_file_path_is_not_classified_as_shell_sleep_probe() {
+        let mut d = BusyWaitSpinDetector::default();
+        for i in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    "await bash('cat /tmp/sleep/results.log')",
+                    &format!("line {i}"),
+                    true,
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn print_wrapping_mutating_shell_command_is_work_not_readonly_display() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    "await asyncio.sleep(1)\nprint(await bash('pytest'))",
+                    "ok",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_existence_checks_returning_false_do_not_advance_streak() {
+        let mut d = BusyWaitSpinDetector::default();
+        for i in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    &format!("os.path.exists('candidate_{i}.py')"),
+                    "False",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_inbox_display_loop_and_import_preamble_noop_advance_streak() {
+        let mut d = BusyWaitSpinDetector::default();
+        let multiline_inbox =
+            "msgs = await rlm.inbox.read()\nfor m in msgs:\n    print(m.text[:400])";
+        for _ in 0..3 {
+            assert_eq!(
+                d.observe_with_output(multiline_inbox, "", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d.observe_with_output(multiline_inbox, "", true),
+            SpinAction::Warn
+        );
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_output(
+                    "import time\nprint('still waiting...')",
+                    "still waiting...",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_output(
+                "import time\nprint('still waiting...')",
+                "still waiting...",
+                true
+            ),
+            SpinAction::Warn
+        );
+    }
+
+    #[test]
+    fn existence_check_combined_with_mutating_bash_is_work_and_readonly_git_gh_poll_is_tier2() {
+        let mut d = BusyWaitSpinDetector::default();
+        let combined = "if not os.path.exists('out.txt'): await bash('rm -f out.tmp')";
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output(combined, "False", true),
+                SpinAction::None
+            );
+        }
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        let git_poll = "await bash('git status --short')";
+        assert_eq!(
+            d2.observe_with_output(git_poll, "M a.rs", true),
+            SpinAction::None
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_output(git_poll, "M a.rs", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_output(git_poll, "M a.rs", true),
+            SpinAction::Warn
+        );
+
+        let mut d3 = BusyWaitSpinDetector::default();
+        let gh_poll = "await bash('gh pr checks 123')";
+        assert_eq!(
+            d3.observe_with_output(gh_poll, "pending", true),
+            SpinAction::None
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                d3.observe_with_output(gh_poll, "pending", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d3.observe_with_output(gh_poll, "pending", true),
+            SpinAction::Warn
+        );
+    }
+
+    #[test]
+    fn repeated_empty_inbox_status_banner_still_advances_streak() {
+        let mut d = BusyWaitSpinDetector::default();
+        let poll = "msgs = await rlm.inbox.read()\nprint('checking inbox:', len(msgs), msgs)";
+        for _ in 0..3 {
+            assert_eq!(
+                d.observe_with_output(poll, "checking inbox: 0 []", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d.observe_with_output(poll, "checking inbox: 0 []", true),
+            SpinAction::Warn
+        );
+    }
+
+    #[test]
+    fn compound_shell_with_unknown_script_and_mutating_git_flags_are_work() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("await bash('cat status.txt; ./run-tests.sh')", "ok", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('git branch -D old-branch')", "Deleted", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('git diff --output=/tmp/a.patch')", "", true),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn print_with_arbitrary_side_effect_call_is_work_and_real_inbox_ending_in_zero_resets() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("print(next(chunks))\njob.poll()", "chunk", true),
+                SpinAction::None
+            );
+        }
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        let poll = "msgs = await rlm.inbox.read()\nfor m in msgs:\n    print(m.text)";
+        for _ in 0..3 {
+            assert_eq!(d2.observe_with_output(poll, "", true), SpinAction::None);
+        }
+        // Real message text ending in `: 0` must reset the streak rather than trip Warn!
+        assert_eq!(
+            d2.observe_with_output(poll, "worker finished: 0", true),
+            SpinAction::None
+        );
+        assert_eq!(d2.observe_with_output(poll, "", true), SpinAction::None);
+    }
+
+    #[test]
+    fn mutating_open_read_and_inline_loop_with_call_iterable_are_work() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("results.append(open('data.txt').read())", "", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output(
+                    "for x in [next(chunks)]: print(x)\njob.poll()",
+                    "chunk",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_shell_separators_stderr_and_real_inbox_body_behave_cleanly() {
+        let mut d = BusyWaitSpinDetector::default();
+        let grep_poll = "await bash(\"grep -E 'DONE|READY' /tmp/run.log\")";
+        assert_eq!(d.observe_with_output(grep_poll, "", true), SpinAction::None);
+        for _ in 0..3 {
+            assert_eq!(d.observe_with_output(grep_poll, "", true), SpinAction::None);
+        }
+        assert_eq!(d.observe_with_output(grep_poll, "", true), SpinAction::Warn);
+
+        let mut d2 = BusyWaitSpinDetector::default();
+        let inbox_poll = "msgs = await rlm.inbox.read()\nprint(len(msgs))";
+        for _ in 0..3 {
+            assert_eq!(
+                d2.observe_with_streams(inbox_poll, "0", "warning: slow", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d2.observe_with_streams(inbox_poll, "0", "warning: slow", true),
+            SpinAction::Warn
+        );
+
+        let mut d3 = BusyWaitSpinDetector::default();
+        for _ in 0..3 {
+            assert_eq!(
+                d3.observe_with_streams(inbox_poll, "", "", true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(
+            d3.observe_with_streams(
+                inbox_poll,
+                "inbox worker finished build #42 with exit code: 0",
+                "",
+                true
+            ),
+            SpinAction::None
+        );
+        assert_eq!(
+            d3.observe_with_streams(inbox_poll, "", "", true),
+            SpinAction::None
+        );
+    }
+
+    #[test]
+    fn fstring_spaced_and_parenthesized_calls_and_compound_sleep_script_are_work() {
+        let mut d = BusyWaitSpinDetector::default();
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output("print(f'{next(chunks)}')\njob.poll()", "a", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("print(next (chunks))\njob.poll()", "a", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("results.append (open('data.txt').read())", "", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("(results.append)(open('data.txt').read())", "", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('sleep 1; ./run-tests.sh')", "ok", true),
+                SpinAction::None
+            );
+            assert_eq!(
+                d.observe_with_output("await bash('# don\\'t skip\\nrm -f /tmp/out')", "", true),
+                SpinAction::None
+            );
+        }
+        let mut d2 = BusyWaitSpinDetector::default();
+        for i in 0..8 {
+            assert_eq!(
+                d2.observe_with_output(
+                    "await asyncio.sleep(1)\nprint(open('run.log').read())",
+                    &format!("step {i}"),
+                    true,
+                ),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn unclosed_fstring_does_not_panic_and_alternating_tier2_status_resets() {
+        let mut d = BusyWaitSpinDetector::default();
+        assert_eq!(
+            d.observe_with_output("print(f'{')", "", true),
+            SpinAction::None
+        );
+        for _ in 0..8 {
+            assert_eq!(
+                d.observe_with_output(
+                    "if not os.path.exists('out'): await bash('./run-tests.sh')",
+                    "ok",
+                    true
+                ),
+                SpinAction::None
+            );
+        }
+        let mut d2 = BusyWaitSpinDetector::default();
+        for i in 0..10 {
+            let out = if i % 2 == 0 { "building" } else { "testing" };
+            assert_eq!(
+                d2.observe_with_output("await bash('cat /tmp/stage.txt')", out, true),
+                SpinAction::None
+            );
+        }
     }
 }

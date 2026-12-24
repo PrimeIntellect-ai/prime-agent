@@ -562,7 +562,8 @@ pub async fn execute_ipython(
     }
     // The sanctioned turn-end confirmation: short, and it lands in the
     // transcript for replay of the ended turn.
-    let spin_action = observe_spin(options, code);
+    let foreground_stdout = foreground_spin_stdout(&r);
+    let spin_action = observe_spin(options, code, &foreground_stdout, &r.stderr);
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
@@ -619,7 +620,24 @@ pub async fn execute_ipython(
     })
 }
 
-fn observe_spin(options: &IpythonToolOptions, code: &str) -> busy_wait::SpinAction {
+fn foreground_spin_stdout(r: &ExecuteResult) -> String {
+    match (
+        r.stdout.is_empty(),
+        r.result.as_deref().filter(|res| !res.is_empty()),
+    ) {
+        (true, None) => String::new(),
+        (false, None) => r.stdout.clone(),
+        (true, Some(res)) => res.to_string(),
+        (false, Some(res)) => format!("{}\n{res}", r.stdout),
+    }
+}
+
+fn observe_spin(
+    options: &IpythonToolOptions,
+    code: &str,
+    stdout: &str,
+    stderr: &str,
+) -> busy_wait::SpinAction {
     let Some(detector) = options.spin_detector.as_ref() else {
         return SpinAction::None;
     };
@@ -627,7 +645,7 @@ fn observe_spin(options: &IpythonToolOptions, code: &str) -> busy_wait::SpinActi
     let mut detector = detector
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    detector.observe(code, has_bg_work)
+    detector.observe_with_streams(code, stdout, stderr, has_bg_work)
 }
 
 /// The `python_repl` tool definition: exact name, schema, and description.
