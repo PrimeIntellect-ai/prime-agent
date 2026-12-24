@@ -321,6 +321,9 @@ impl SessionUi {
                     ChoicePurpose::Effort => {
                         self.apply_thinking_level(&key);
                     }
+                    ChoicePurpose::SubagentEffort => {
+                        self.apply_subagent_effort(&key);
+                    }
                 }
             }
         }

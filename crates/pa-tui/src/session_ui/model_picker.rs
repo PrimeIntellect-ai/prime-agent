@@ -594,6 +594,73 @@ impl SessionUi {
         });
     }
 
+    /// `/subagent-effort`: open the picker seeded from the live state off the UI loop, or validate
+    /// and apply a named tier directly.
+    pub(super) fn run_subagent_effort_command(&mut self, args: String, view: &mut AgentView) {
+        if args.trim().is_empty() {
+            let client = self.client.clone();
+            let request = DaemonCommand::GetConnectionState {
+                id: None,
+                active_session_id: self.active_session_id.clone(),
+                rest: Map::default(),
+            };
+            self.run_off_loop("Loading subagent effort…", async move {
+                let reply = super::ui_request(&client, request).await;
+                move |ui: &mut SessionUi, view: &mut AgentView| {
+                    if let Some(state) = ui.apply_connection_state(reply, view) {
+                        ui.fold_subagent_effort_command(&state, &args, view);
+                    }
+                }
+            });
+            return;
+        }
+        self.fold_subagent_effort_command(&Value::Null, &args, view);
+    }
+
+    fn fold_subagent_effort_command(&mut self, state: &Value, args: &str, view: &mut AgentView) {
+        let current = state.get("subagentEffort").and_then(Value::as_str);
+        match effort_picker::subagent_effort_command(current, args) {
+            effort_picker::EffortCommandOutcome::Open(picker) => {
+                view.overlay = Some(Overlay::ChoicePicker(picker));
+                self.track_feature_outcome("subagent-effort", "initiated", None);
+                self.dirty = true;
+            }
+            effort_picker::EffortCommandOutcome::Unsupported => {}
+            effort_picker::EffortCommandOutcome::Unknown { requested, levels } => {
+                self.error_row(
+                    &format!(
+                        "Unknown subagent effort '{requested}'. Available: {}",
+                        levels.join(", ")
+                    ),
+                    view,
+                );
+            }
+            effort_picker::EffortCommandOutcome::Apply { level } => {
+                self.apply_subagent_effort(&level);
+            }
+        }
+    }
+
+    /// Apply a subagent effort tier off the UI loop: the daemon `set_subagent_effort` command
+    /// switches the session's tier, then the client records the `Subagent effort: <level>` row.
+    pub(super) fn apply_subagent_effort(&mut self, level: &str) {
+        let client = self.client.clone();
+        let request = DaemonCommand::SetSubagentEffort {
+            id: None,
+            active_session_id: self.active_session_id.clone(),
+            level: level.to_string(),
+            rest: Map::default(),
+        };
+        let level = level.to_string();
+        self.run_off_loop("Setting subagent effort…", async move {
+            let switched = super::ui_request(&client, request).await;
+            move |ui: &mut SessionUi, view: &mut AgentView| match switched {
+                Ok(_) => ui.note(&format!("Subagent effort: {level}"), view),
+                Err(error) => ui.error_row(&format!("{error:#}"), view),
+            }
+        });
+    }
+
     /// The chrome model label after a live switch: the state's model wins, a state that omits it
     /// falls back to the picked model — the switch already succeeded, so the label must move; the
     /// provider follows the same ladder.

@@ -96,6 +96,10 @@ impl Worker {
             cwd: core.cwd.clone(),
             model: inputs.model,
             thinking_level: inputs.thinking_level,
+            subagent_effort: inputs
+                .subagent_effort
+                .or(core.subagent_effort)
+                .map(|effort| effort.wire_name().to_string()),
             // The ACTIVE tier: the preference clamped to the model's tier support.
             service_tier: crate::setting_switches::service_tier_wire_name(
                 core.active_service_tier
@@ -489,6 +493,7 @@ impl SummaryInputs {
 pub(crate) struct ConnectionStateInputs {
     model: Option<Value>,
     thinking_level: String,
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
     available_thinking_levels: Vec<String>,
     is_bash_running: bool,
     goal: Value,
@@ -524,6 +529,7 @@ impl ConnectionStateInputs {
             thinking_level: engine
                 .effective_thinking_level()
                 .unwrap_or_else(|| "default".to_string()),
+            subagent_effort: engine.effective_subagent_effort(),
             available_thinking_levels: details
                 .available_thinking_levels
                 .unwrap_or_else(|| vec!["off".to_string()]),

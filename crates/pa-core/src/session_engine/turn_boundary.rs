@@ -113,6 +113,12 @@ impl TurnBoundaryRequests {
 
     /// Re-bind the model facts after a live model switch (the agent and
     /// session cells stay).
+    /// The live session's current model metadata, when bound.
+    #[must_use]
+    pub fn current_model_info(&self) -> Option<ModelInfo> {
+        self.bound().map(|runtime| runtime.model_info.clone())
+    }
+
     pub fn rebind_model_facts(&self, model_info: ModelInfo, context_window: Option<u64>) {
         let Some(current) = self.bound() else {
             return;

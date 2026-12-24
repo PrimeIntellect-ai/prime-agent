@@ -53,6 +53,8 @@ pub enum SelectorKind {
     ResourceConfig,
     /// The `/effort` picker: single-select semantics, Enter applies.
     Effort,
+    /// The `/subagent-effort` picker: single-select semantics, Enter applies.
+    SubagentEffort,
 }
 
 impl SelectorKind {
@@ -65,6 +67,10 @@ impl SelectorKind {
             ),
             SelectorKind::Effort => (
                 "Thinking Level",
+                &[("enter", "select"), ("escape", "close")],
+            ),
+            SelectorKind::SubagentEffort => (
+                "Subagent Effort",
                 &[("enter", "select"), ("escape", "close")],
             ),
         }
@@ -473,7 +479,7 @@ impl ConfigSelector {
     fn search_placeholder(&self) -> &'static str {
         match self.kind {
             SelectorKind::ResourceConfig => "Type to filter resources",
-            SelectorKind::Effort => "Type to filter levels",
+            SelectorKind::Effort | SelectorKind::SubagentEffort => "Type to filter levels",
         }
     }
 
@@ -481,7 +487,7 @@ impl ConfigSelector {
     fn no_match_text(&self) -> &'static str {
         match self.kind {
             SelectorKind::ResourceConfig => "No resources found",
-            SelectorKind::Effort => "No matching levels",
+            SelectorKind::Effort | SelectorKind::SubagentEffort => "No matching levels",
         }
     }
 

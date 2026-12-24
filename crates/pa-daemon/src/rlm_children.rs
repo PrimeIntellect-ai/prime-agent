@@ -842,6 +842,14 @@ impl SupervisorChildSessions {
         *self.inner.identity.lock().expect("identity lock") = identity;
     }
 
+    pub fn set_subagent_effort(&self, effort: Option<pa_types::ai::SubagentEffort>) {
+        self.inner
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .subagent_effort = effort;
+    }
+
     /// Set the tree-scoped ephemeral swarm board path inherited by spawned
     /// descendants of a `--no-session` session.
     pub fn set_board_path(&self, path: Option<std::path::PathBuf>) {
