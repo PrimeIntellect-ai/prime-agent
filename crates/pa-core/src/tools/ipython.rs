@@ -409,18 +409,22 @@ fn cumulative_stream_handler(on_update: OnUpdate, max_chars: usize) -> StreamHan
 /// stoppable.
 fn background_cell_message(detached: &crate::kernel::shared::DetachedCell) -> String {
     use crate::kernel::shared::DetachReason;
-    let cause = match detached.reason {
-        DetachReason::Interrupted => "A new message interrupted the wait".to_string(),
-        DetachReason::WaitBudget(ms) => {
+    let (cause, next_step) = match detached.reason {
+        DetachReason::Interrupted => (
+            "A new message interrupted the wait".to_string(),
+            "If your session has an inbox, call `await rlm.inbox.read()` to inspect waiting notices; then answer the incoming message or continue the turn",
+        ),
+        DetachReason::WaitBudget(ms) => (
             format!(
                 "The cell outlived this call's {} wait budget",
                 humanize_ms(ms)
-            )
-        }
+            ),
+            "Answer the incoming message or continue the turn",
+        ),
     };
     format!(
         "{cause}; the cell was auto-backgrounded (cell {}) and keeps running — nothing was killed. \
-Answer the incoming message or continue the turn: a new cell can run while it waits at an await \
+{next_step}: a new cell can run while it waits at an await \
 point, but not while it runs synchronous code. Read the cell's results only after its completion notice arrives (the inbox carries it, or a full \
 session row when it carries rich output). The user can cancel \
 backgrounded work; a cell that ignores the cancel's interrupt has its kernel retired, which may \
@@ -1071,5 +1075,22 @@ mod tests {
                 .observe("msgs = await rlm.inbox.read()", true),
             SpinAction::None
         );
+    }
+
+    #[test]
+    fn interrupted_background_cell_message_points_to_inbox_read() {
+        let interrupted = background_cell_message(&crate::kernel::shared::DetachedCell {
+            cell_id: "cell-1".to_string(),
+            reason: crate::kernel::shared::DetachReason::Interrupted,
+        });
+        assert!(interrupted.contains("A new message interrupted the wait"));
+        assert!(interrupted.contains("await rlm.inbox.read()"));
+
+        let budget = background_cell_message(&crate::kernel::shared::DetachedCell {
+            cell_id: "cell-2".to_string(),
+            reason: crate::kernel::shared::DetachReason::WaitBudget(60_000),
+        });
+        assert!(budget.contains("wait budget"));
+        assert!(!budget.contains("await rlm.inbox.read()"));
     }
 }

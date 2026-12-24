@@ -880,6 +880,13 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             Some(earlier) if coalescing => earlier.min(due),
             _ => due,
         });
+        let incoming_wakes_cell = message.class != pa_types::inbox_notice::INBOX_CLASS_CELL_DONE;
+        let existing_disarmed = core_guard
+            .steering
+            .iter()
+            .chain(core_guard.follow_up.iter())
+            .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+            .any(|item| !row_wakes_a_cell(item));
         arrivals.push(message);
         // The wake eligibility and the cell-delivery bit, derived once at
         // the row render: only a batch that contains something besides
@@ -887,8 +894,13 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         // cell-done-only arrival waits for its own turn boundary), and a
         // batch that contains a cell completion is that cell's pending
         // delivery. Both bits ride the row; a later cell's wake predicate
-        // reads one, the quiescence observation reads the other.
-        let wakes_cell = batch_wakes_a_cell(&arrivals);
+        // reads one, the quiescence observation reads the other. A bare
+        // cell-done coalescing onto an already-disarmed row must not re-arm it.
+        let wakes_cell = if existing_disarmed && !incoming_wakes_cell {
+            false
+        } else {
+            batch_wakes_a_cell(&arrivals)
+        };
         let covers_cell_done = batch_covers_cell_done(&arrivals);
         let covers_bash_done = batch_covers_bash_done(&arrivals);
         let delivers_agent_message = batch_delivers_agent_message(
@@ -1005,7 +1017,13 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         // The trimmed batch's wake eligibility and cell-delivery bit
         // re-render with the row (a consumed message can be the batch's
         // only wakeable input; the cell completions it leaves stay covered).
-        let wakes_cell = batch_wakes_a_cell(&batch);
+        let existing_disarmed = core_guard
+            .steering
+            .iter()
+            .chain(core_guard.follow_up.iter())
+            .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
+            .any(|item| !row_wakes_a_cell(item));
+        let wakes_cell = batch_wakes_a_cell(&batch) && !existing_disarmed;
         let covers_cell_done = batch_covers_cell_done(&batch);
         let covers_bash_done = batch_covers_bash_done(&batch);
         let shown = core_guard.inbox_shown_unaccepted.clone();
@@ -1517,10 +1535,32 @@ fn is_bash_completion_row(row: &Value) -> bool {
 /// does not concern it and is read after it); an inbox arrival row carries
 /// its stored eligibility bit (a restored row without the bit is
 /// conservatively wakeable — one extra detach, never a lost steer).
+pub(crate) fn disarm_background_wake_rows(core: &mut SessionCore) {
+    for item in &mut core.steering {
+        if item.admission_id.is_some() || item.agent_message.is_some() {
+            continue;
+        }
+        let Some(row) = item.custom_message.as_mut() else {
+            continue;
+        };
+        if let Some(object) = row.as_object_mut() {
+            let details = object
+                .entry("details".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(details_map) = details.as_object_mut() {
+                details_map.insert("wakesCell".to_string(), json!(false));
+            }
+        }
+    }
+}
+
 pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     let Some(row) = item.custom_message.as_ref() else {
         return true;
     };
+    if row.pointer("/details/wakesCell").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
     let custom_type = row
         .get("customType")
         .and_then(Value::as_str)
@@ -1529,15 +1569,6 @@ pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
         == pa_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
     {
         return false;
-    }
-    if custom_type == pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
-        && row.pointer("/details/class").and_then(Value::as_str)
-            == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
-    {
-        return row
-            .pointer("/details/wakesCell")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
     }
     true
 }

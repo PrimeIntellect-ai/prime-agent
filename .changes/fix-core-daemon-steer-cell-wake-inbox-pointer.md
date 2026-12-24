@@ -1,0 +1,1 @@
+- Disarm queued background arrival wake rows (`details.wakesCell = false`) after they interrupt a waiting `python_repl` cell (`CellWake::notify_interrupted` + `disarm_background_wake_rows`), and point interrupted cells to `await rlm.inbox.read()` in `background_cell_message`.
