@@ -1,0 +1,1 @@
+- Fixed Option+C not copying the sign-in URL in the macOS login dialog: terminals deliver it as the composed character `ç`, which the login panel now reads as the copy key.
