@@ -274,6 +274,15 @@ impl Inner {
                 );
             }
             let done_fields = buffers.done_fields.take();
+            let opened_paths = done_fields
+                .as_ref()
+                .and_then(|fields| fields.get("opened"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
             let result = ExecuteResult {
                 stdout,
                 stderr,
@@ -296,6 +305,7 @@ impl Inner {
                 // A detached execution's marker is stamped on the outcome by
                 // its continuation; a settled call waits, so it never detaches.
                 detached: None,
+                opened_paths,
             };
             drop(buffers);
             if let Some(tx) = lock(&execution.result_tx).take() {
