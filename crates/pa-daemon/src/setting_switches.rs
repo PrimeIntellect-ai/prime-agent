@@ -45,17 +45,13 @@ pub(crate) fn service_tier_wire_name(tier: ServiceTier) -> &'static str {
     }
 }
 
-/// A tier the current model does not support degrades to `default`; an
-/// unset preference passes through, and `None` on the wire reads as `auto`.
 pub(crate) fn effective_service_tier(
     tier: Option<ServiceTier>,
     engine: &dyn crate::engine::SessionEngine,
 ) -> Option<ServiceTier> {
     match tier {
-        None | Some(ServiceTier::Default) => tier,
-        Some(tier) => engine_supports_service_tier(engine, tier)
-            .then_some(tier)
-            .or(Some(ServiceTier::Default)),
+        None | Some(ServiceTier::Default) => None,
+        Some(tier) => engine_supports_service_tier(engine, tier).then_some(tier),
     }
 }
 
@@ -171,7 +167,7 @@ impl Worker {
                     .effective_thinking_level()
                     .unwrap_or_else(|| "off".to_string()),
                 effective_service_tier(core.service_tier, self.engine.as_ref())
-                    .unwrap_or(ServiceTier::Auto),
+                    .unwrap_or(ServiceTier::Default),
             )
         };
         response_success(
@@ -202,7 +198,7 @@ impl Worker {
         if changed {
             self.emit_worker_event(json!({
                 "type": "service_tier_changed",
-                "serviceTier": service_tier_wire_name(clamped.unwrap_or(ServiceTier::Auto)),
+                "serviceTier": service_tier_wire_name(clamped.unwrap_or(ServiceTier::Default)),
             }));
         }
     }
@@ -220,10 +216,10 @@ impl Worker {
             (restored, core.cwd.clone())
         };
         let default_tier = pa_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir)
-            .get_default_service_tier();
+            .get_configured_default_service_tier();
         {
             let mut core = self.core.lock().unwrap();
-            core.service_tier = restored.unwrap_or(Some(default_tier));
+            core.service_tier = restored.unwrap_or(default_tier);
         }
         self.clamp_service_tier_for_model();
     }
@@ -289,17 +285,17 @@ impl Worker {
                 None,
             );
         };
-        let effective = effective_service_tier(Some(tier), self.engine.as_ref()).unwrap_or(tier);
+        let effective = effective_service_tier(Some(tier), self.engine.as_ref());
         let (preference_changed, effective_changed, cwd) = {
             let mut core = self.core.lock().unwrap();
             // The engine's request slot moves under the SAME lock as the core publish:
             // a concurrent turn must never read the new state with the old-tier target.
-            self.engine.configure_service_tier(Some(effective));
+            self.engine.configure_service_tier(effective);
             let preference = core.service_tier;
             let previous_active = core.active_service_tier;
             core.service_tier = Some(tier);
-            core.active_service_tier = Some(effective);
-            let effective_changed = previous_active != Some(effective);
+            core.active_service_tier = effective;
+            let effective_changed = previous_active != effective;
             let preference_changed = preference != Some(tier);
             let mut cwd = core.cwd.clone();
             if preference_changed {
@@ -321,7 +317,7 @@ impl Worker {
         if effective_changed {
             self.emit_worker_event(json!({
                 "type": "service_tier_changed",
-                "serviceTier": service_tier_wire_name(effective),
+                "serviceTier": service_tier_wire_name(effective.unwrap_or(ServiceTier::Default)),
             }));
         }
         response_success(None, "set_service_tier", None)
@@ -716,8 +712,8 @@ mod tests {
             let core = worker.core.lock().unwrap();
             (core.service_tier, core.active_service_tier)
         };
-        assert_eq!(preference, Some(ServiceTier::Default));
-        assert_eq!(active, Some(ServiceTier::Default));
+        assert_eq!(preference, None);
+        assert_eq!(active, None);
         {
             let mut core = worker.core.lock().unwrap();
             if let Some(store) = core.store.as_mut() {
@@ -731,7 +727,7 @@ mod tests {
             (core.service_tier, core.active_service_tier)
         };
         assert_eq!(preference, Some(ServiceTier::Priority));
-        assert_eq!(active, Some(ServiceTier::Default));
+        assert_eq!(active, None);
         let state = worker
             .dispatch(
                 "get_connection_state",
