@@ -943,7 +943,7 @@ async fn recover_with_io(
         };
         // Fulfilled cursor entries owe no bytes even when their owner opted out.
         if TraceUploadSignature::of(&path).is_some_and(|signature| {
-            read_agent_trace_outbox_entry(&agent_dir, &path) == Some(signature)
+            signature_equals(read_agent_trace_outbox_entry(&agent_dir, &path), signature)
         }) {
             continue;
         }

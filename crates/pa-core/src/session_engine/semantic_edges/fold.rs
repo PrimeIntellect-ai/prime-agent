@@ -327,7 +327,7 @@ pub fn fold_semantic_edges(ledgers: &[Vec<SemanticEdgeLedgerEvent>]) -> Semantic
                 } => {
                     child_cancellations.push((request_id.clone(), child_session_id.clone()));
                 }
-                SemanticEdgeLedgerEvent::Unknown => {}
+                SemanticEdgeLedgerEvent::SideRequest { .. } | SemanticEdgeLedgerEvent::Unknown => {}
             }
         }
     }

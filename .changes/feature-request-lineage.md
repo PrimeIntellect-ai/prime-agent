@@ -1,0 +1,1 @@
+- Side questions, compactions, refinements, branch summaries and decisions now carry their own request ID and purpose to the provider, a subagent's requests name the request that spawned it, and trace uploads include the session's request ledger.

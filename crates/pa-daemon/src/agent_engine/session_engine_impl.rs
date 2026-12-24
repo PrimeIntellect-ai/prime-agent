@@ -797,6 +797,9 @@ impl SessionEngine for AgentSessionEngine {
                 }
             }
         };
+        // The session records the summary's request, so it is built first. A
+        // failed build only leaves the request without ids.
+        let _ = self.ensure_core_session(&model);
         let (model, api_key) = self.resolve_request_target(model);
         let settings =
             pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
@@ -812,6 +815,11 @@ impl SessionEngine for AgentSessionEngine {
         let custom_instructions = request.custom_instructions;
         let replace_instructions = request.replace_instructions;
         let session_id = request.session_id;
+        let semantic_edges = self
+            .session
+            .blocking_lock()
+            .as_deref()
+            .and_then(|engine| engine.session.semantic_edges());
         // TS #2411: the branch summary resolves its model through the
         // `auxiliaryModel` setting, keeping its one-off prompt off the
         // prompt-cache prefix.
@@ -830,6 +838,7 @@ impl SessionEngine for AgentSessionEngine {
                     reserve_tokens,
                     auxiliary: Some(&auxiliary),
                     session_id: Some(&session_id),
+                    semantic_edges: semantic_edges.as_deref(),
                 },
             )
             .await
@@ -981,46 +990,10 @@ impl SessionEngine for AgentSessionEngine {
             &self.config.agent_dir,
         );
         *self.rlm_max_depth_source.lock().expect("depth source lock") = source;
-        // The semantic-edge identity (TS `semanticEdgeLedgerPath` +
-        // provenance): a spawned child's ledger lives in its rlm session
-        // dir (the session file's parent), a top-level session's in its
-        // artifact dir; the durable session id is the ledger identity
-        // (the in-memory engine manager's id is per-build). A session
-        // without a durable id records nothing.
-        let semantic_identity = identity.session_id.clone().map(|session_id| {
-            let rlm_session_dir = match &identity.semantic_spawn {
-                Some(_) => identity
-                    .session_file
-                    .as_deref()
-                    .map(std::path::Path::new)
-                    .and_then(std::path::Path::parent),
-                None => None,
-            };
-            let artifact_dir = identity
-                .session_file
-                .as_deref()
-                .map(std::path::Path::new)
-                .and_then(pa_core::session_engine::harness_digest::session_artifact_dir_for_log);
-            pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
-                session_id,
-                ledger_path: pa_core::session_engine::semantic_edges::semantic_edge_ledger_path(
-                    rlm_session_dir,
-                    artifact_dir.as_deref(),
-                ),
-                parent_session_id: identity
-                    .semantic_spawn
-                    .as_ref()
-                    .and_then(|spawn| spawn.parent_session_id.clone()),
-                spawned_by_request_id: identity
-                    .semantic_spawn
-                    .as_ref()
-                    .and_then(|spawn| spawn.spawned_by_request_id.clone()),
-            }
-        });
         *self
             .semantic_identity
             .lock()
-            .expect("semantic identity lock") = semantic_identity;
+            .expect("semantic identity lock") = identity.semantic_edges();
         if let Some(children) = &self.children {
             let parent = ParentIdentity {
                 rlm_depth: identity.rlm_depth,
@@ -1098,11 +1071,10 @@ impl SessionEngine for AgentSessionEngine {
         let question = request.question.clone();
         let previous_turns = request.previous_turns;
         let retry_policy = pa_core::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY;
-        // TS `unwrapSemanticEdgeStreamFn`: the side call runs on the
-        // session's pre-semantic stream fn, so it carries no request id
-        // and the ledger records nothing. The engine build always wires
-        // it; no fallback to the agent's own fn, which would leak the
-        // id-carrying wrapper into the side call.
+        // The side call runs on its own stream fn, whose requests the ledger
+        // records as side requests. The engine build always wires it; no
+        // fallback to the agent's own fn, which would record the side call
+        // as a turn of the conversation.
         // The run bills the engine it started on: a replace during the run must
         // not move the bill to the replacement.
         let built = self.session.blocking_lock().clone();

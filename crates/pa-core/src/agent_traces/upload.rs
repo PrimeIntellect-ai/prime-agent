@@ -3,12 +3,12 @@
 //! resolution, and the retriable `fetch_with_retry` loop.
 
 use super::{
-    active_git_context, delay, encode_uri_component, is_retriable_transport_error,
-    log_agent_trace_outcome, read_agent_trace_outbox_entry, read_response_message,
-    read_trace_session_header, record_agent_trace_outbox_upload, resolve_trace_context,
-    resolve_traces_base_url, retry_after_delay, signature_equals, trace_credential,
-    trace_upload_retry_delay, Path, TraceHttp, TraceHttpError, TraceHttpResponse, TraceRequestGate,
-    TraceUploadCancel, TraceUploadDelay, TraceUploadDelaySink, TraceUploadResult,
+    active_git_context, append_session_ledger, delay, encode_uri_component,
+    is_retriable_transport_error, log_agent_trace_outcome, read_agent_trace_outbox_entry,
+    read_response_message, read_trace_session_header, record_agent_trace_outbox_upload,
+    resolve_trace_context, resolve_traces_base_url, retry_after_delay, signature_equals,
+    trace_credential, trace_upload_retry_delay, Path, TraceHttp, TraceHttpError, TraceHttpResponse,
+    TraceRequestGate, TraceUploadCancel, TraceUploadDelay, TraceUploadDelaySink, TraceUploadResult,
     TraceUploadSignature, Value, MAX_TIMER_DELAY_MS, MAX_TRACE_BYTES, RETRIABLE_HTTP_STATUSES,
     TRACE_UPLOAD_MAX_RETRIES, TRACE_UPLOAD_RATE_LIMIT_WINDOW_MS,
 };
@@ -104,7 +104,7 @@ pub(super) async fn perform_agent_trace_upload(
             .await?;
         Ok::<_, std::io::Error>(body)
     };
-    let body = match read_body.await {
+    let mut body = match read_body.await {
         Ok(body) => body,
         Err(error) => {
             return TraceUploadResult::Failed {
@@ -124,6 +124,14 @@ pub(super) async fn perform_agent_trace_upload(
         return TraceUploadResult::EmptySession;
     }
     let (trace_id, parent_session_id) = resolve_trace_context(session_file, &header);
+    let (git_repo, git_commit) = active_git_context(&body, &header);
+    if let Err(error) = append_session_ledger(&mut body, session_file, &header.id).await {
+        return TraceUploadResult::Failed {
+            status_code: None,
+            message: error.to_string(),
+            retry_after_ms: None,
+        };
+    }
     let body_bytes = body.len() as u64;
     let mut headers: Vec<(String, String)> = vec![
         (
@@ -145,7 +153,6 @@ pub(super) async fn perform_agent_trace_upload(
     if let Some(parent) = &parent_session_id {
         headers.push(("X-Parent-Session".to_string(), parent.clone()));
     }
-    let (git_repo, git_commit) = active_git_context(&body, &header);
     if let Some(repo) = git_repo {
         headers.push(("X-Git-Repo".to_string(), repo));
     }
