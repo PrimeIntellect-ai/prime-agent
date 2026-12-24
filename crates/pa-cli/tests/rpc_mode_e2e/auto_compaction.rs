@@ -4,6 +4,29 @@ use serde_json::{json, Value};
 use super::{write_corpus_fixture, GatedSummarizerMock, Reply, TIMEOUT};
 
 #[test]
+fn rpc_goal_continuation_allows_a_concurrent_thinking_level_change() {
+    let home = tempfile::TempDir::new().unwrap();
+    let fixture = home.path().join("sess").join("fixture.jsonl");
+    write_corpus_fixture(&fixture, 1);
+    let mock = GatedSummarizerMock::start(vec![Reply::Text("done")]);
+    let mut client = mock.client(&fixture);
+    let (goal, _) = client.command(&json!({"type":"prompt","message":"/goal check the marker"}));
+    mock.entered
+        .recv_timeout(TIMEOUT)
+        .expect("goal turn started");
+
+    // Hold the provider response so the handle writer must finish during
+    // the continuation, before another turn can request its read guard.
+    let (change, _) = client.command(&json!({"type":"set_thinking_level","level":"high"}));
+    let (response, _) = client.wait_response(&change, std::time::Duration::from_secs(5));
+    mock.release();
+    assert_eq!(response["success"], true, "{response}");
+    let (response, _) = client.wait_response(&goal, TIMEOUT);
+    assert_eq!(response["success"], true, "{response}");
+    client.wait_event("agent_end", TIMEOUT);
+}
+
+#[test]
 fn rpc_compacts_between_a_tool_and_the_next_provider_request() {
     let home = tempfile::TempDir::new().unwrap();
     let fixture = home.path().join("sess").join("fixture.jsonl");
@@ -124,13 +147,17 @@ fn rpc_can_abort_threshold_compaction_on_resume() {
     client.command(&json!({"type":"abort"}));
     let (end, _) = client.wait_event("compaction_end", TIMEOUT);
     assert_eq!(end["aborted"], true);
-    client.wait_event("agent_end", TIMEOUT);
-    mock.release();
+    // Query at compaction_end, without waiting for the turn to settle.
     let (state, _) = client.command(&json!({"type":"get_state"}));
-    assert_eq!(
-        client.wait_response(&state, TIMEOUT).0["data"]["isCompacting"],
-        false
-    );
+    let (response, earlier) = client.wait_response(&state, TIMEOUT);
+    assert_eq!(response["data"]["isCompacting"], false);
+    if !earlier
+        .iter()
+        .any(|(_, frame)| frame["type"] == "agent_end")
+    {
+        client.wait_event("agent_end", TIMEOUT);
+    }
+    mock.release();
     let transcript = std::fs::read_to_string(fixture).unwrap();
     assert!(!transcript
         .lines()

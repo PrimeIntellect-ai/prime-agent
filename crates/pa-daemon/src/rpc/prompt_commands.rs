@@ -55,15 +55,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
         kick_queue_pump(state, &engine);
         return Ok(ResponseData::Absent);
     };
-    // The handle guard stays held through the command's execution: a
-    // replacement can never dispose the kernel mid-command. The model
-    // and key pass THROUGH: a re-acquisition behind a waiting writer
-    // would deadlock.
-    let model = handle.model.clone();
-    let api_key = handle.api_key.clone();
-    let command_result =
-        run_session_command(state, engine.clone(), &command, model, api_key, &images).await;
-    drop(handle);
+    let command_result = run_session_command(state, handle, &command, &images).await;
     // The pump is scheduled only after the command settles: an earlier
     // kick would deliver parked rows into the rebuild's window.
     kick_queue_pump(state, &engine);
@@ -99,12 +91,12 @@ pub(super) async fn write_command_row(state: &RpcState, message: &CustomMessage)
 /// persists the echo/result rows; the goal publishes on change.
 async fn run_session_command(
     state: &Arc<RpcState>,
-    engine: Arc<pa_core::session_engine::engine::SessionEngine>,
+    handle: tokio::sync::RwLockReadGuard<'_, super::session::RpcEngineHandle>,
     command: &pa_core::session_engine::slash_commands::SessionSlashCommand,
-    model: pa_types::ai::Model,
-    api_key: Option<String>,
     images: &[pa_agent::types::ImageContent],
 ) -> Result<(), String> {
+    // Keep the kernel alive through command execution and goal publication.
+    let engine = Arc::clone(&handle.engine);
     let is_compact = command.name == "compact";
     // The compact frames carry the command's arguments as the
     // `customInstructions` they compact under.
@@ -141,9 +133,9 @@ async fn run_session_command(
         let _ops = state.session_ops.lock().await;
         let mut autonomous = state.autonomous.lock().await;
         let mut params = SessionCommandParams {
-            model: &model,
+            model: &handle.model,
             compaction_abort: None,
-            api_key: api_key.clone(),
+            api_key: handle.api_key.clone(),
             autonomous: &mut autonomous,
         };
         // The executor never errors out of the call: failures ride
@@ -214,10 +206,19 @@ async fn run_session_command(
     // engine's goal state avoids re-acquiring behind a queued writer.
     let goal = engine.goal_state().await;
     state.publish_goal_update_for(&goal).await;
-    if let Some(error) = &execution.error {
-        return Err(error.clone());
+    if let Some(error) = execution.error {
+        return Err(error);
     }
     if let Some(continuation) = execution.continuation_message {
+        // An idle /goal runs inline. Its turn hook reads the handle again,
+        // which would deadlock behind a writer waiting for this guard.
+        drop(handle);
+        if !state.session.engine_is_live(&engine).await
+            || state.session.is_replacing()
+            || state.session.shutdown_fired()
+        {
+            return Err("Session changed before the goal could continue".to_string());
+        }
         // The continuation is an internal wake: steer a busy session (the
         // delivery queues into the running turn), never reject it.
         engine

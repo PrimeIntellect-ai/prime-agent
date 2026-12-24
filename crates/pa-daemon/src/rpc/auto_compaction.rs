@@ -121,8 +121,8 @@ impl RpcState {
                 crate::compaction_outcome::unsuccessful_event(reason, kind, &message, None)
             }
         };
-        self.session.write_connection_output(end).await;
         self.compacting.fetch_sub(1, Ordering::SeqCst);
+        self.session.write_connection_output(end).await;
         // The owner has replaced its stored history or appended an
         // outcome row. Carry it into the in-flight loop snapshot too.
         Some(session.agent().state().await.messages)
