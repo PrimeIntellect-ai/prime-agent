@@ -17,6 +17,10 @@ const MODEL_PROMPT_FILES: &[(&str, &str)] = &[
         include_str!("layers/bash-over-subprocess.md"),
     ),
     ("neon-async-v2.md", include_str!("layers/neon-async-v2.md")),
+    (
+        "intellect-4-discipline.md",
+        include_str!("layers/intellect-4-discipline.md"),
+    ),
 ];
 
 const USER_MODEL_PROMPTS_TOML: &str = "model-prompts.toml";
@@ -661,6 +665,41 @@ files = ["shared.md", "user-only.md"]
                 .expect("gemini-4-neon* should get neon-async-v2.md");
             assert!(extras.contains("# Background jobs vs single-reply completion"));
             assert!(!extras.contains("Never run shell commands through `subprocess`"));
+        }
+    }
+
+    #[test]
+    fn shipped_intellect_4_discipline_rule_applies_to_intellect_4_models_only() {
+        let empty = tempfile::tempdir().unwrap();
+        let expected = MODEL_PROMPT_FILES
+            .iter()
+            .find(|(name, _)| *name == "intellect-4-discipline.md")
+            .map(|(_, content)| (*content).trim())
+            .expect("the shipped file table names intellect-4-discipline.md");
+        for selector in [
+            "PrimeIntellect/INTELLECT-4",
+            "prime-inference/PrimeIntellect/INTELLECT-4:high",
+            "PrimeIntellect/INTELLECT-4-free",
+        ] {
+            let resolution = load_model_prompts(Some(selector), empty.path());
+            assert!(
+                resolution.errors.is_empty(),
+                "{selector}: {:?}",
+                resolution.errors
+            );
+            assert_eq!(
+                resolution.extras.as_deref(),
+                Some(expected),
+                "{selector} should load intellect-4-discipline.md"
+            );
+        }
+        for selector in ["anthropic/claude-opus-4-6", "deepseek/deepseek-chat"] {
+            let resolution = load_model_prompts(Some(selector), empty.path());
+            assert_eq!(
+                resolution,
+                ModelPromptResolution::default(),
+                "{selector} must not receive intellect-4-discipline.md"
+            );
         }
     }
 }
