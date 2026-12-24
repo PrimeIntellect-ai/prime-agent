@@ -131,8 +131,19 @@ fn resolve_thought_signature(
 }
 
 /// Whether this Google API model requires tool-call IDs on function calls.
+pub(crate) const GOOGLE_SERVER_TOOL_CALL_ID_KEY: &str = "googleServerToolCallId";
+
 pub fn requires_tool_call_id(model_id: &str) -> bool {
     model_id.starts_with("claude-") || model_id.starts_with("gpt-oss-")
+}
+
+fn has_google_server_tool_call_id(tool_call: &crate::types::ToolCall) -> bool {
+    !tool_call.id.is_empty()
+        && tool_call
+            .rest
+            .get(GOOGLE_SERVER_TOOL_CALL_ID_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
 }
 
 fn get_gemini_major_version(model_id: &str) -> Option<u64> {
@@ -159,6 +170,8 @@ fn supports_multimodal_function_response(model_id: &str) -> bool {
 pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
     use crate::types::{Message, UserMessageContent, UserOrToolContent};
     let mut contents: Vec<Value> = Vec::new();
+    let mut pending_emitted_tool_call_ids: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let normalize_tool_call_id = |id: &str| -> String {
         if !requires_tool_call_id(&model.id) {
             return id.to_string();
@@ -184,42 +197,50 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
 
     for msg in &transformed {
         match msg {
-            Message::User(user) => match &user.content {
-                UserMessageContent::Text(text) => contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "text": sanitize_surrogates(text) }],
-                })),
-                UserMessageContent::Blocks(blocks) => {
-                    let parts: Vec<Value> = blocks
-                        .iter()
-                        .map(|item| match crate::types::user_block_payload(item) {
-                            crate::types::UserBlockPayload::Text(text) => {
-                                json!({ "text": sanitize_surrogates(text) })
-                            }
-                            crate::types::UserBlockPayload::Image { data, mime_type } => json!({
-                                "inlineData": {
-                                    "mimeType": mime_type,
-                                    "data": data,
-                                },
-                            }),
-                            crate::types::UserBlockPayload::Video { .. } => {
-                                json!({ "text": crate::types::UNSUPPORTED_VIDEO_PLACEHOLDER })
-                            }
-                            crate::types::UserBlockPayload::Opaque(json) => {
-                                json!({ "text": sanitize_surrogates(&json) })
-                            }
-                        })
-                        .collect();
-                    if parts.is_empty() {
-                        continue;
-                    }
-                    contents.push(json!({
+            Message::User(user) => {
+                pending_emitted_tool_call_ids.clear();
+                match &user.content {
+                    UserMessageContent::Text(text) => contents.push(json!({
                         "role": "user",
-                        "parts": parts,
-                    }));
+                        "parts": [{ "text": sanitize_surrogates(text) }],
+                    })),
+                    UserMessageContent::Blocks(blocks) => {
+                        let parts: Vec<Value> = blocks
+                            .iter()
+                            .map(|item| match crate::types::user_block_payload(item) {
+                                crate::types::UserBlockPayload::Text(text) => {
+                                    json!({ "text": sanitize_surrogates(text) })
+                                }
+                                crate::types::UserBlockPayload::Image { data, mime_type } => {
+                                    json!({
+                                        "inlineData": {
+                                            "mimeType": mime_type,
+                                            "data": data,
+                                        },
+                                    })
+                                }
+                                crate::types::UserBlockPayload::Video { .. } => {
+                                    json!({ "text": crate::types::UNSUPPORTED_VIDEO_PLACEHOLDER })
+                                }
+                                crate::types::UserBlockPayload::Opaque(json) => {
+                                    json!({ "text": sanitize_surrogates(&json) })
+                                }
+                            })
+                            .collect();
+                        if parts.is_empty() {
+                            continue;
+                        }
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": parts,
+                        }));
+                    }
                 }
-            },
+            }
             Message::Assistant(assistant) => {
+                pending_emitted_tool_call_ids.clear();
+                let is_same_provider_and_api =
+                    assistant.provider == model.provider && assistant.api == model.api;
                 let is_same_provider_and_model =
                     assistant.provider == model.provider && assistant.model == model.id;
                 let mut parts: Vec<Value> = Vec::new();
@@ -269,8 +290,14 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                             function_call.insert("name".into(), json!(tool_call.name));
                             function_call
                                 .insert("args".into(), Value::Object(tool_call.arguments.clone()));
-                            if requires_tool_call_id(&model.id) {
+                            if requires_tool_call_id(&model.id)
+                                || (is_same_provider_and_api
+                                    && has_google_server_tool_call_id(tool_call))
+                            {
                                 function_call.insert("id".into(), json!(tool_call.id));
+                                *pending_emitted_tool_call_ids
+                                    .entry(tool_call.id.clone())
+                                    .or_insert(0) += 1;
                             }
                             let mut part = Map::new();
                             part.insert("functionCall".into(), Value::Object(function_call));
@@ -351,7 +378,17 @@ pub fn convert_messages(model: &Model, context: &Context) -> Vec<Value> {
                 if has_images && model_supports_multimodal_function_response {
                     function_response.insert("parts".into(), json!(image_content));
                 }
-                if requires_tool_call_id(&model.id) {
+                let matched_emitted_id = pending_emitted_tool_call_ids
+                    .get_mut(&tool_result.tool_call_id)
+                    .is_some_and(|remaining| {
+                        if *remaining == 0 {
+                            false
+                        } else {
+                            *remaining -= 1;
+                            true
+                        }
+                    });
+                if requires_tool_call_id(&model.id) || matched_emitted_id {
                     function_response.insert("id".into(), json!(tool_result.tool_call_id));
                 }
                 let function_response_part = json!({
@@ -697,5 +734,135 @@ mod tests {
                 } }] }),
             ]
         );
+    }
+
+    #[test]
+    fn function_response_omits_id_when_later_turn_reuses_earlier_emitted_id() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-4-neon", "name": "Gemini",
+            "api": "google-generative-ai", "provider": "google",
+            "baseUrl": "https://example.invalid", "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000, "maxTokens": 8192,
+        }))
+        .unwrap();
+        let context: Context = serde_json::from_value(json!({ "messages": [
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "id": "shared_id",
+                    "name": "lookup",
+                    "arguments": { "turn": 1 },
+                    "googleServerToolCallId": true,
+                }],
+                "api": "google-generative-ai", "provider": "google", "model": "gemini-4-neon",
+                "usage": crate::types::Usage::default(), "stopReason": "toolUse", "timestamp": 1,
+            },
+            {
+                "role": "toolResult", "toolCallId": "shared_id", "toolName": "lookup",
+                "content": [{ "type": "text", "text": "r1" }],
+                "isError": false, "timestamp": 2,
+            },
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "id": "shared_id",
+                    "name": "lookup",
+                    "arguments": { "turn": 2 },
+                    "googleServerToolCallId": true,
+                }],
+                "api": "google-generative-ai", "provider": "google-other", "model": "gemini-4-neon",
+                "usage": crate::types::Usage::default(), "stopReason": "toolUse", "timestamp": 3,
+            },
+            {
+                "role": "toolResult", "toolCallId": "shared_id", "toolName": "lookup",
+                "content": [{ "type": "text", "text": "r2" }],
+                "isError": false, "timestamp": 4,
+            },
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "id": "shared_id",
+                    "name": "lookup",
+                    "arguments": { "turn": 3 },
+                }],
+                "api": "google-generative-ai", "provider": "google", "model": "gemini-4-neon",
+                "usage": crate::types::Usage::default(), "stopReason": "toolUse", "timestamp": 5,
+            },
+            {
+                "role": "toolResult", "toolCallId": "shared_id", "toolName": "lookup",
+                "content": [{ "type": "text", "text": "r3" }],
+                "isError": false, "timestamp": 6,
+            },
+        ] }))
+        .unwrap();
+
+        let replay = convert_messages(&model, &context);
+        assert_eq!(
+            replay[0]["parts"][0]["functionCall"]["id"],
+            json!("shared_id")
+        );
+        assert_eq!(
+            replay[1]["parts"][0]["functionResponse"]["id"],
+            json!("shared_id")
+        );
+        assert!(replay[2]["parts"][0]["functionCall"].get("id").is_none());
+        assert!(replay[3]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none());
+        assert!(replay[4]["parts"][0]["functionCall"].get("id").is_none());
+        assert!(replay[5]["parts"][0]["functionResponse"]
+            .get("id")
+            .is_none());
+    }
+
+    #[test]
+    fn function_response_emits_id_only_up_to_matching_emitted_call_count() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-4-neon", "name": "Gemini",
+            "api": "google-generative-ai", "provider": "google",
+            "baseUrl": "https://example.invalid", "reasoning": true,
+            "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1_000_000, "maxTokens": 8192,
+        }))
+        .unwrap();
+        let context: Context = serde_json::from_value(json!({ "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    { "type": "toolCall", "id": "dup_id", "name": "lookup", "arguments": {}, "googleServerToolCallId": true },
+                    { "type": "toolCall", "id": "dup_id", "name": "lookup", "arguments": {} },
+                ],
+                "api": "google-generative-ai", "provider": "google", "model": "gemini-4-neon",
+                "usage": crate::types::Usage::default(), "stopReason": "toolUse", "timestamp": 1,
+            },
+            {
+                "role": "toolResult", "toolCallId": "dup_id", "toolName": "lookup",
+                "content": [{ "type": "text", "text": "r1" }],
+                "isError": false, "timestamp": 2,
+            },
+            {
+                "role": "toolResult", "toolCallId": "dup_id", "toolName": "lookup",
+                "content": [{ "type": "text", "text": "r2" }],
+                "isError": false, "timestamp": 3,
+            },
+        ] }))
+        .unwrap();
+
+        let replay = convert_messages(&model, &context);
+        assert_eq!(replay[0]["parts"][0]["functionCall"]["id"], json!("dup_id"));
+        assert!(replay[0]["parts"][1]["functionCall"].get("id").is_none());
+        assert_eq!(
+            replay[1]["parts"][0]["functionResponse"]["id"],
+            json!("dup_id")
+        );
+        assert!(replay[1]["parts"][1]["functionResponse"]
+            .get("id")
+            .is_none());
     }
 }
