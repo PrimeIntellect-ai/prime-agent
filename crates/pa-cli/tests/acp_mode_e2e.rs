@@ -4493,3 +4493,153 @@ fn acp_cancel_while_an_awaited_bash_snapshot_holds_the_settle() {
         cancelled_at.elapsed()
     );
 }
+
+#[test]
+fn acp_default_prompt_settles_immediately_for_non_awaited_background_bash() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                    "from rlm import bash\nh = bash('sleep 30; echo SHOULD_NOT_HOLD_DEFAULT')\nprint('launched', h.running)" } },
+            ] },
+            { "text": "default interactive handoff done" },
+            { "content": [
+                { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                    "h.kill(grace=0.1)\nawait h\nprint('cleaned')" } },
+            ] },
+            { "text": "cleaned up" },
+        ],
+    });
+    let mut client = AcpChild::spawn_with_kernel(&["--mode", "acp"], &script, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start detached job" }] }),
+    );
+    let started = Instant::now();
+    let (response, _) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&response);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "default ACP mode must preserve fast-settle for non-awaited bash() ({:?})",
+        started.elapsed()
+    );
+
+    let cleanup = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "clean up job" }] }),
+    );
+    let (cleanup_resp, _) = client.wait_response(cleanup, TIMEOUT);
+    assert_end_turn(&cleanup_resp);
+}
+
+#[test]
+fn acp_busy_wait_end_turn_holds_open_for_non_awaited_background_bash() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                    "from rlm import bash\nh = bash('sleep 2; echo SPIN_HELD_DONE')\nprint('launched', h.running)" } },
+            ] },
+            { "content": [{ "type": "toolCall", "name": "python_repl", "arguments": { "code": "print(h.running)" } }] },
+            { "content": [{ "type": "toolCall", "name": "python_repl", "arguments": { "code": "print(h.running)" } }] },
+            { "content": [{ "type": "toolCall", "name": "python_repl", "arguments": { "code": "print(h.running)" } }] },
+            { "content": [{ "type": "toolCall", "name": "python_repl", "arguments": { "code": "print(h.running)" } }] },
+            { "content": [{ "type": "toolCall", "name": "python_repl", "arguments": { "code": "print(h.running)" } }] },
+            { "content": [{ "type": "toolCall", "name": "python_repl", "arguments": { "code": "print(h.running)" } }] },
+            { "text": "spin-held wake seen" },
+        ],
+    });
+    let mut client = AcpChild::spawn_with_kernel(&["--mode", "acp"], &script, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "launch and poll" }] }),
+    );
+    let started = Instant::now();
+    let (prompt_response, updates) = client.wait_response(prompt, TIMEOUT);
+    assert_end_turn(&prompt_response);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "SpinAction::EndTurn must automatically hold until the running non-persistent bash() job exits ({:?})",
+        started.elapsed()
+    );
+    assert!(
+        updates.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("spin-held wake seen"))
+        }),
+        "continuation turn after SpinAction::EndTurn must drain inside the prompt: {updates:?}"
+    );
+    let terminal = updates
+        .iter()
+        .rev()
+        .find(|frame| update_meta(frame)["phase"] == "terminalQuiescence")
+        .expect("terminalQuiescence frame present");
+    assert_eq!(
+        update_meta(terminal)["quiescence"]["outstandingBackgroundJobs"],
+        0
+    );
+    assert!(update_meta(terminal)["autonomous"].is_null());
+}
+
+#[test]
+fn acp_autonomous_prompt_holds_open_and_cancels_non_awaited_background_bash() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let script = json!({
+        "engine": "faux",
+        "responses": [
+            { "content": [
+                { "type": "toolCall", "name": "python_repl", "arguments": { "code":
+                    "from rlm import bash\nh = bash('sleep 30; echo SHOULD_NOT_FINISH')\nprint('launched', h.running)" } },
+            ] },
+            { "text": "waiting on unawaited job" },
+            { "text": "notice seen" },
+        ],
+    });
+    let mut client =
+        AcpChild::spawn_with_kernel(&["--mode", "acp", "--autonomous"], &script, &kernel_python);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let session_id = new_session(&mut client);
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "start long unawaited job" }] }),
+    );
+    client.wait_frame(TIMEOUT, |frame| {
+        frame["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("waiting on unawaited job"))
+    });
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let cancelled_at = Instant::now();
+    let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        prompt_response["result"],
+        json!({ "stopReason": "cancelled" }),
+        "cancel must settle promptly: {prompt_response}"
+    );
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(15),
+        "cancel wedged on held non-awaited bash job ({:?})",
+        cancelled_at.elapsed()
+    );
+}

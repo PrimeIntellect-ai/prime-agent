@@ -186,6 +186,10 @@ pub trait IpythonKernelProvisioner: Send + Sync {
     fn has_background_work(&self) -> bool {
         false
     }
+
+    fn mark_background_bash_handles_held(&self) -> usize {
+        0
+    }
 }
 
 /// The outcome of a `stop_cell` request.
@@ -566,6 +570,9 @@ pub async fn execute_ipython(
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
+    }
+    if spin_action == SpinAction::EndTurn {
+        let _ = options.provisioner.mark_background_bash_handles_held();
     }
     let spin_note = match spin_action {
         SpinAction::None => "",

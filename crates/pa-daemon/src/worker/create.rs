@@ -108,8 +108,12 @@ impl Worker {
         };
         if let Some(agent_engine) = &self.agent_engine {
             if let Some(autonomous) = &resources.autonomous {
-                *agent_engine.autonomous.lock().await =
+                let state =
                     pa_core::autonomous::create_autonomous_runtime_state(Some(autonomous), None);
+                agent_engine
+                    .autonomous_enabled
+                    .store(state.enabled, std::sync::atomic::Ordering::Release);
+                *agent_engine.autonomous.lock().await = state;
             }
             *agent_engine
                 .create_resources
