@@ -1941,6 +1941,7 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         replied_since_task: true,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4113,6 +4114,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4186,6 +4188,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4268,6 +4271,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4301,6 +4305,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4395,6 +4400,7 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         replied_since_task: false,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4658,6 +4664,7 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         replied_since_task: true,
         progress_note: None,
         tool_use_count: None,
+        has_registered_cron_job: false,
         input_tokens: None,
         output_tokens: None,
         cost_usd: None,
@@ -4723,4 +4730,58 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     assert_eq!(received[1]["command"]["outcome"]["taskState"], "completed");
     assert_eq!(received[1]["command"]["outcome"]["answerPreview"], "done");
     assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
+}
+
+#[tokio::test]
+async fn settled_child_with_active_heartbeat_reports_scheduled_roster_status() {
+    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    let _handle = spawn_child(&sessions).await;
+    sessions.notify_turn_done();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entries = sessions.list_subagents().await.expect("child roster");
+        if entries.iter().any(|entry| entry.status == "completed") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child never settled: {entries:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let record = Arc::clone(&sessions.inner.children.lock().await[0]);
+    sessions
+        .inner
+        .observe_live_state(
+            &record,
+            &json!({
+                "activeSessionId": "child-live",
+                "hasRegisteredCronJob": true,
+            }),
+            999,
+            ChildObservationSource::Direct,
+        )
+        .await;
+    assert_eq!(record.lock().await.roster_status(), "scheduled");
+    assert_eq!(
+        record.lock().await.outcome_summary().task_state,
+        "completed"
+    );
+
+    sessions
+        .inner
+        .observe_live_state(
+            &record,
+            &json!({
+                "activeSessionId": "child-live",
+                "hasRegisteredCronJob": false,
+            }),
+            1000,
+            ChildObservationSource::Direct,
+        )
+        .await;
+    assert_eq!(record.lock().await.roster_status(), "completed");
 }

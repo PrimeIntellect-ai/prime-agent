@@ -186,6 +186,7 @@ struct ChildRecord {
     /// The child's tool-call count as last observed live; `None` until a
     /// read saw one (the wire omits a zero count, TS parity).
     tool_use_count: Option<u64>,
+    has_registered_cron_job: bool,
     /// The child's own token usage as last observed live (the session
     /// summary's usage fold); `None` until a read saw one (the summary
     /// omits the object before any billable work).
@@ -261,10 +262,24 @@ impl ChildRecord {
         snapshot
     }
 
-    /// Kernel-roster status: `running` | `completed` | `error` |
+    /// Kernel-roster status: `running` | `scheduled` | `completed` | `error` |
     /// `cancelled` (TS keeps a cancelled run's status verbatim in the
     /// registry row).
     fn roster_status(&self) -> &'static str {
+        match self.run.verdict() {
+            None => "running",
+            Some(RunVerdict::Done) if self.has_registered_cron_job => "scheduled",
+            Some(RunVerdict::Done) => "completed",
+            Some(RunVerdict::Error(_)) => "error",
+            Some(RunVerdict::Cancelled(_)) => "cancelled",
+        }
+    }
+
+    /// Task-outcome state for the supervisor roster classifier (`running` |
+    /// `completed` | `error` | `cancelled`): stays `"completed"` even when an
+    /// idle child carries an active heartbeat so renderer detail lines keep
+    /// classifying the settled turn as terminal.
+    fn outcome_task_state(&self) -> &'static str {
         match self.run.verdict() {
             None => "running",
             Some(RunVerdict::Done) => "completed",
@@ -277,7 +292,7 @@ impl ChildRecord {
     /// camelCase wire summary carried on the child's supervisor roster row.
     fn outcome_summary(&self) -> pa_types::daemon::agent_roster::ChildOutcomeSummary {
         pa_types::daemon::agent_roster::ChildOutcomeSummary {
-            task_state: self.roster_status().to_string(),
+            task_state: self.outcome_task_state().to_string(),
             replied_since_task: self.replied_since_task,
             answer_preview: self.answer_preview.clone(),
             error: self.run.error().map(str::to_string),
@@ -1133,6 +1148,7 @@ impl SupervisorChildSessions {
                 replied_since_task: false,
                 progress_note: None,
                 tool_use_count: None,
+                has_registered_cron_job: false,
                 input_tokens: None,
                 output_tokens: None,
                 cost_usd: None,
@@ -1483,6 +1499,7 @@ impl SupervisorChildSessionsInner {
             if observation.worker_instance_id != previous.worker_instance_id {
                 record.progress_note = None;
                 record.tool_use_count = None;
+                record.has_registered_cron_job = false;
                 record.input_tokens = None;
                 record.output_tokens = None;
                 record.cost_usd = None;
@@ -1493,6 +1510,9 @@ impl SupervisorChildSessionsInner {
             record.progress_note = Some(note.to_string());
         }
         // An omitted count is zero, including after a session replacement.
+        if let Some(has_cron) = summary.get("hasRegisteredCronJob").and_then(Value::as_bool) {
+            record.has_registered_cron_job = has_cron;
+        }
         record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
         // The summary's own-usage fold (`inputTokens`/`outputTokens`/`cost`)
         // is the per-child token telemetry the collect envelope serves; an

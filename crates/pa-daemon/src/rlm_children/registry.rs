@@ -545,6 +545,14 @@ fn ledger_child_records(
             .parent()
             .and_then(crate::rlm_ledger::read_rlm_subagent_display)
             .filter(|display| display.child_id == edge.child_id);
+        let has_registered_cron_job = session_id
+            .as_deref()
+            .and_then(|sid| crate::scheduled_jobs::session_artifact_dir(&child, sid))
+            .is_some_and(|dir| {
+                pa_core::cron::store::read_scheduled_jobs_artifact(&dir.join("scheduled-jobs.json"))
+                    .iter()
+                    .any(|job| job.status == pa_core::cron::JobStatus::Active)
+            });
         records.push(ChildRecord {
             rlm_child_id: edge.child_id,
             session_name: edge.name,
@@ -604,6 +612,7 @@ fn ledger_child_records(
             replied_since_task: false,
             progress_note: None,
             tool_use_count: None,
+            has_registered_cron_job,
             input_tokens: None,
             output_tokens: None,
             cost_usd: None,
