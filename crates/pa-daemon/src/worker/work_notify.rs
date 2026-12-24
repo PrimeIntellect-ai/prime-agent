@@ -28,11 +28,6 @@ impl WorkNotify {
         self.cell_wake.request();
     }
 
-    pub(crate) fn notify_waiters(&self) {
-        self.runner.notify_waiters();
-        self.cell_wake.request();
-    }
-
     pub(crate) fn notified(&self) -> Notified<'_> {
         self.runner.notified()
     }

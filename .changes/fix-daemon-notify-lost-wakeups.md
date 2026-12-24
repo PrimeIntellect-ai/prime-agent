@@ -1,0 +1,1 @@
+- Pin and enable `Notify::notified()` waiters before state checks in worker lifecycle and update-restore waits, and use `notify_one()` in `admit_autonomous_follow_up` to prevent lost wakeups.

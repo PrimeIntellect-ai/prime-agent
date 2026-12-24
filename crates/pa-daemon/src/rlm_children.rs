@@ -801,6 +801,59 @@ impl SupervisorChildSessions {
         self.inner.any_running().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_lock_and_seed_running_child(&self) -> impl Drop + '_ {
+        let mut guard = self.inner.children.try_lock().expect("children lock");
+        guard.push(Arc::new(Mutex::new(ChildRecord {
+            rlm_child_id: "child-wakeup".to_string(),
+            session_name: "wakeup-lane".to_string(),
+            active_session_id: "child-live".to_string(),
+            session_id: Some("child-file".to_string()),
+            session_dir: "/tmp".to_string(),
+            model: String::new(),
+            label: "task".to_string(),
+            started_at_ms: 0,
+            run: RunState::admitted(),
+            decision_child: false,
+            answer_preview: None,
+            answer_text: None,
+            answer_captured: false,
+            replied_since_task: false,
+            progress_note: None,
+            tool_use_count: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            live_observation: None,
+            direct_observation: Arc::new(Mutex::new(())),
+            notice_delivered: false,
+            factory: false,
+            factory_task_busy: None,
+            refine_child: false,
+            retirement: Retirement::live(),
+            session_file: None,
+            last_emitted_status: None,
+            last_published_outcome: None,
+            outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        })));
+        guard
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_clear_children(&self) {
+        self.inner
+            .children
+            .try_lock()
+            .expect("children lock")
+            .clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_notify_settled(&self) {
+        self.inner.settle_notify.notify_waiters();
+    }
+
     /// The last [`Self::any_running`] verdict, without awaiting the
     /// registry: the session summary counts this session as working
     /// while any of its children still runs.

@@ -502,7 +502,7 @@ pub(crate) fn admit_autonomous_follow_up(
             operation: "follow_up_queued",
         },
     );
-    work_notify.notify_waiters();
+    work_notify.notify_one();
 }
 
 pub(crate) fn admit_goal_follow_up(
@@ -1601,4 +1601,33 @@ pub(crate) fn queued_completion_delivery_rows(core: &SessionCore) -> usize {
             })
         })
         .count()
+}
+
+#[cfg(test)]
+mod autonomous_wakeup_tests {
+    use super::admit_autonomous_follow_up;
+    use crate::worker::session_core::SessionCore;
+    use crate::worker::WorkNotify;
+    use pa_core::kernel::cell_wake::CellWake;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn admit_autonomous_follow_up_stores_a_wakeup_permit_for_an_unparked_runner() {
+        let recovery = Mutex::new(None);
+        let core = Arc::new(Mutex::new(SessionCore::test_core(None, "/tmp".to_string())));
+        let work_notify = Arc::new(WorkNotify::new(Arc::new(CellWake::new())));
+
+        admit_autonomous_follow_up(&recovery, &core, &work_notify, "keep going".to_string());
+
+        let mut notified = Box::pin(work_notify.notified());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            Pin::new(&mut notified).poll(&mut cx),
+            Poll::Ready(()),
+            "notify_one() must store a permit when the runner is not yet parked on notified()"
+        );
+    }
 }
