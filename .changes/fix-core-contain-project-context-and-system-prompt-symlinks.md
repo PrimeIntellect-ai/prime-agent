@@ -1,0 +1,1 @@
+- Contain project context files (`AGENTS.md`/`CLAUDE.md`) within each ancestor directory and project `.prime/agent/{SYSTEM,APPEND_SYSTEM}.md` files within `cwd` (requiring canonical regular files), blocking escaping repository symlinks while preserving in-repo symlinks and global `~/.prime/agent/` dotfiles symlinks.
