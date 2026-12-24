@@ -846,6 +846,26 @@ fn transport_debug_name(transport: Transport) -> &'static str {
     }
 }
 
+fn resolve_simple_codex_reasoning_effort(
+    model: &Model,
+    reasoning: Option<ModelThinkingLevel>,
+) -> Option<ModelThinkingLevel> {
+    let clamped = reasoning.map(|level| clamp_thinking_level(model, level))?;
+    if clamped == ModelThinkingLevel::Off {
+        // Keep `Off` only when `thinkingLevelMap` explicitly maps `off` to a
+        // string so custom endpoints can send it while unmapped `Off` omits
+        // `reasoning`.
+        let has_explicit_off_mapping = model
+            .thinking_level_map
+            .as_ref()
+            .and_then(|map| map.get(&ModelThinkingLevel::Off))
+            .and_then(Option::as_ref)
+            .is_some();
+        return has_explicit_off_mapping.then_some(ModelThinkingLevel::Off);
+    }
+    Some(clamped)
+}
+
 pub fn stream_simple_openai_codex_responses(
     model: &Model,
     context: &Context,
@@ -882,9 +902,7 @@ pub fn stream_simple_openai_codex_responses(
 
     let base = build_base_options(model, options, Some(&api_key));
     let reasoning = options.and_then(|options| options.reasoning);
-    let reasoning_effort = reasoning
-        .map(|reasoning| clamp_thinking_level(model, reasoning))
-        .filter(|level| *level != ModelThinkingLevel::Off);
+    let reasoning_effort = resolve_simple_codex_reasoning_effort(model, reasoning);
 
     let stream_options = OpenAICodexResponsesOptions {
         base,
@@ -2194,5 +2212,104 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn simple_stream_honors_explicit_off_thinking_level_map_on_custom_endpoints() {
+        let capture = |model: &Model, reasoning: Option<ModelThinkingLevel>| {
+            let model = model.clone();
+            async move {
+                let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+                let captured_for_hook = std::sync::Arc::clone(&captured);
+                let signal = tokio_util::sync::CancellationToken::new();
+                let signal_for_hook = signal.clone();
+                let mut options = SimpleStreamOptions::default();
+                options.base.api_key = Some(mock_codex_token());
+                options.base.signal = Some(signal);
+                options.reasoning = reasoning;
+                options.base.on_payload = Some(std::sync::Arc::new(move |payload, _| {
+                    *captured_for_hook.lock().unwrap() = Some(payload);
+                    signal_for_hook.cancel();
+                    None
+                }));
+                let result = stream_simple_openai_codex_responses(
+                    &model,
+                    &Context {
+                        system_prompt: Some("sys".into()),
+                        messages: vec![Message::User(UserMessage {
+                            content: UserMessageContent::Text("hi".into()),
+                            timestamp: 0,
+                            rest: Map::default(),
+                        })],
+                        tools: None,
+                    },
+                    Some(&options),
+                )
+                .result()
+                .await;
+                assert_eq!(result.stop_reason, StopReason::Aborted);
+                let payload = captured
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("on_payload captured outgoing JSON");
+                payload
+            }
+        };
+
+        let mut custom = codex_test_model(1);
+        custom.id = "example-reasoner".to_string();
+        custom.base_url = "http://127.0.0.1:9/v1".to_string();
+        custom.thinking_level_map = Some(std::collections::BTreeMap::from([
+            (ModelThinkingLevel::Off, Some("none".to_string())),
+            (ModelThinkingLevel::Minimal, Some("none".to_string())),
+            (ModelThinkingLevel::Low, Some("low".to_string())),
+        ]));
+
+        assert_eq!(
+            capture(&custom, Some(ModelThinkingLevel::Off)).await["reasoning"]["effort"],
+            json!("none")
+        );
+        assert_eq!(
+            capture(&custom, Some(ModelThinkingLevel::Minimal)).await["reasoning"]["effort"],
+            json!("none")
+        );
+        assert_eq!(
+            capture(&custom, Some(ModelThinkingLevel::Low)).await["reasoning"]["effort"],
+            json!("low")
+        );
+        assert!(capture(&custom, None).await.get("reasoning").is_none());
+
+        // Omitted `off` key continues omitting `reasoning`.
+        let mut unmapped_off = custom.clone();
+        unmapped_off.thinking_level_map = Some(std::collections::BTreeMap::from([(
+            ModelThinkingLevel::Low,
+            Some("low".to_string()),
+        )]));
+        assert!(capture(&unmapped_off, Some(ModelThinkingLevel::Off))
+            .await
+            .get("reasoning")
+            .is_none());
+
+        // Explicit `off: null` keeps `off` unavailable and clamps to the lowest supported level.
+        let mut null_off = custom.clone();
+        null_off.thinking_level_map = Some(std::collections::BTreeMap::from([
+            (ModelThinkingLevel::Off, None),
+            (ModelThinkingLevel::Minimal, None),
+            (ModelThinkingLevel::Low, Some("low".to_string())),
+        ]));
+        assert_eq!(
+            capture(&null_off, Some(ModelThinkingLevel::Off)).await["reasoning"]["effort"],
+            json!("low")
+        );
+
+        // Existing ChatGPT Astra/Sol guard still omits literal `"none"`.
+        let mut chatgpt_astra = custom.clone();
+        chatgpt_astra.id = "gpt-6.3-astra".to_string();
+        chatgpt_astra.base_url = "https://chatgpt.com/backend-api".to_string();
+        assert!(capture(&chatgpt_astra, Some(ModelThinkingLevel::Off))
+            .await
+            .get("reasoning")
+            .is_none());
     }
 }
