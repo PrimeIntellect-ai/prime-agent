@@ -215,16 +215,43 @@ pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<To
     blocks
 }
 
-/// Turn kernel image attachments into image blocks; non-images are dropped.
+/// Turn kernel image attachments into tool content blocks; non-images are dropped.
+/// When any image carries a non-empty source path, precedes each image with a 1-based
+/// `[Image N: <path>]` (or `[Image N]` for anonymous images) text label so flattened
+/// providers preserve exact image-to-path alignment.
 pub fn image_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
-    attachments
+    let images: Vec<&KernelAttachment> = attachments
         .iter()
         .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .map(|a| ToolContentBlock::Image {
-            data: a.data.clone(),
-            mime_type: a.mime_type.clone(),
-        })
-        .collect()
+        .collect();
+    let label_images = images.iter().any(|attachment| {
+        attachment
+            .path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|path| !path.is_empty())
+    });
+    let mut blocks = Vec::new();
+    for (idx, attachment) in images.into_iter().enumerate() {
+        if label_images {
+            let ordinal = idx + 1;
+            let label = match attachment
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                Some(path) => format!("[Image {ordinal}: {path}]"),
+                None => format!("[Image {ordinal}]"),
+            };
+            blocks.push(ToolContentBlock::text(label));
+        }
+        blocks.push(ToolContentBlock::Image {
+            data: attachment.data.clone(),
+            mime_type: attachment.mime_type.clone(),
+        });
+    }
+    blocks
 }
 
 /// Turn kernel video attachments into video blocks; non-videos are dropped.
@@ -1070,6 +1097,52 @@ mod tests {
                 .unwrap()
                 .observe("msgs = await rlm.inbox.read()", true),
             SpinAction::None
+        );
+    }
+
+    #[test]
+    fn image_blocks_from_attachments_labels_each_image_with_its_source_path() {
+        let mixed = vec![
+            KernelAttachment {
+                mime_type: "image/webp".to_string(),
+                data: "CCC=".to_string(),
+                path: None,
+            },
+            KernelAttachment {
+                mime_type: "image/png".to_string(),
+                data: "AAA=".to_string(),
+                path: Some("/tmp/before.png".to_string()),
+            },
+            KernelAttachment {
+                mime_type: "image/jpeg".to_string(),
+                data: "BBB=".to_string(),
+                path: Some("/tmp/after.jpg".to_string()),
+            },
+        ];
+        let blocks = image_blocks_from_attachments(&mixed);
+        assert_eq!(blocks.len(), 6);
+        assert_eq!(blocks[0], ToolContentBlock::text("[Image 1]"));
+        assert!(matches!(blocks[1], ToolContentBlock::Image { ref data, .. } if data == "CCC="));
+        assert_eq!(
+            blocks[2],
+            ToolContentBlock::text("[Image 2: /tmp/before.png]")
+        );
+        assert!(matches!(blocks[3], ToolContentBlock::Image { ref data, .. } if data == "AAA="));
+        assert_eq!(
+            blocks[4],
+            ToolContentBlock::text("[Image 3: /tmp/after.jpg]")
+        );
+        assert!(matches!(blocks[5], ToolContentBlock::Image { ref data, .. } if data == "BBB="));
+
+        let anon_only = vec![KernelAttachment {
+            mime_type: "image/png".to_string(),
+            data: "DDD=".to_string(),
+            path: None,
+        }];
+        let anon_blocks = image_blocks_from_attachments(&anon_only);
+        assert_eq!(anon_blocks.len(), 1);
+        assert!(
+            matches!(anon_blocks[0], ToolContentBlock::Image { ref data, .. } if data == "DDD=")
         );
     }
 }
