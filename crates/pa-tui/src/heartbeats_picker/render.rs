@@ -10,7 +10,7 @@ use super::{
 /// The table's column width caps: the schedule expression and the label
 /// shrink to their content, the next-run column is the fixed cell, and
 /// the status word keeps its own width.
-const INTERVAL_CAP: usize = 18;
+const INTERVAL_CAP: usize = 20;
 const LABEL_CAP: usize = 32;
 /// The next-run column's fixed cell: wide enough for its header and every
 /// countdown the schedule can produce (the next run is bounded within a
