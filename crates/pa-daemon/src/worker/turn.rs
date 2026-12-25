@@ -92,7 +92,10 @@ impl TurnRunner {
                     if picked.len() > 1 {
                         core.unaccepted_turn_tail = Some((
                             Lane::Steering,
-                            crate::worker::queue::queue_item_records(&picked),
+                            crate::worker::queue::queue_item_records(&picked)
+                                .into_iter()
+                                .map(Some)
+                                .collect(),
                         ));
                     }
                     Some((Lane::Steering, picked))
@@ -101,7 +104,10 @@ impl TurnRunner {
                     if picked.len() > 1 {
                         core.unaccepted_turn_tail = Some((
                             Lane::FollowUp,
-                            crate::worker::queue::queue_item_records(&picked),
+                            crate::worker::queue::queue_item_records(&picked)
+                                .into_iter()
+                                .map(Some)
+                                .collect(),
                         ));
                     }
                     Some((Lane::FollowUp, picked))
@@ -572,7 +578,6 @@ impl TurnRunner {
         let herdr_run_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let herdr_run_end_seen = Arc::clone(&herdr_run_end);
         let batch_len = items.len();
-        let batch_records = crate::worker::queue::queue_item_records(&items);
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
         // injected row or a session command's echo row is a host custom row.
@@ -599,7 +604,6 @@ impl TurnRunner {
             // The picked batch's accepted rows (primary, then one per
             // batched item) that passed the abort gate and persisted.
             let mut accepted_rows = 0usize;
-            let mut batch_input_persisted = true;
             let mut active_running = false;
             // Restored next-turn rows are PREFIX rows: the "Starting" row
             // drops at the accepted row. The flip closure reads the flag
@@ -783,6 +787,7 @@ impl TurnRunner {
                         );
                     }
                 }
+                let mut row_persisted = true;
                 match &event {
                     EngineEvent::ModelChange(change) => {
                         if let Some(Err(error)) = core.store.as_mut().map(|store| {
@@ -809,7 +814,7 @@ impl TurnRunner {
                                 && accepted_rows < batch_len
                                 && matches!(event, EngineEvent::UserMessage(_))
                             {
-                                batch_input_persisted = false;
+                                row_persisted = false;
                             }
                         }
                     }
@@ -842,7 +847,7 @@ impl TurnRunner {
                                 && accepted_rows < batch_len
                                 && custom_accepted_row
                             {
-                                batch_input_persisted = false;
+                                row_persisted = false;
                             }
                         }
                     }
@@ -896,13 +901,15 @@ impl TurnRunner {
                         }
                         action_frame = Some(session_snapshot(&core));
                     }
-                    if batch_input_persisted && !is_session_command {
-                        let tail_start = accepted_rows.min(batch_records.len());
-                        core.unaccepted_turn_tail = if tail_start < batch_records.len() {
-                            Some((lane, batch_records[tail_start..].to_vec()))
-                        } else {
-                            None
-                        };
+                    if row_persisted && !is_session_command {
+                        if let Some((_, tail)) = core.unaccepted_turn_tail.as_mut() {
+                            if let Some(slot) = tail.get_mut(accepted_rows - 1) {
+                                *slot = None;
+                            }
+                            if tail.iter().all(Option::is_none) {
+                                core.unaccepted_turn_tail = None;
+                            }
+                        }
                         core.turn_started = true;
                         checkpoint_turn_started = true;
                     }
@@ -921,6 +928,9 @@ impl TurnRunner {
                 let mut checkpoint_turn_settled = false;
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
+                        if !core.shutdown_requested || core.turn_cancelled {
+                            core.unaccepted_turn_tail = None;
+                        }
                         if core.turn_started {
                             core.turn_started = false;
                             checkpoint_turn_settled = true;
@@ -948,6 +958,9 @@ impl TurnRunner {
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
+                        if !core.shutdown_requested || core.turn_cancelled {
+                            core.unaccepted_turn_tail = None;
+                        }
                         if core.turn_started {
                             core.turn_started = false;
                             checkpoint_turn_settled = true;

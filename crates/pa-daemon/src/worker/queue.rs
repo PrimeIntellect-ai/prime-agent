@@ -373,13 +373,15 @@ pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {
     let mut steering = items(&core.steering);
     let mut follow_up = items(&core.follow_up);
     if let Some((lane, tail)) = &core.unaccepted_turn_tail {
-        if !tail.is_empty() {
+        let remaining: Vec<crate::journal::WorkerQueueItemRecord> =
+            tail.iter().flatten().cloned().collect();
+        if !remaining.is_empty() {
             let target = match lane {
                 Lane::Steering => &mut steering,
                 Lane::FollowUp => &mut follow_up,
             };
-            let mut combined = Vec::with_capacity(tail.len() + target.len());
-            combined.extend_from_slice(tail);
+            let mut combined = Vec::with_capacity(remaining.len() + target.len());
+            combined.extend(remaining);
             combined.append(target);
             *target = combined;
         }

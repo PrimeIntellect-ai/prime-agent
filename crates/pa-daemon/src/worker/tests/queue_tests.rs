@@ -822,7 +822,7 @@ fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
     core.turn_started = true;
     core.unaccepted_turn_tail = Some((
         crate::worker::Lane::Steering,
-        vec![crate::journal::WorkerQueueItemRecord {
+        vec![Some(crate::journal::WorkerQueueItemRecord {
             message: "unaccepted batch tail".to_string(),
             priority: Some(QueuePriority::Human),
             preview: None,
@@ -832,7 +832,7 @@ fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
             policy: "queued".to_string(),
             forced_batch: false,
             images: Vec::new(),
-        }],
+        })],
     ));
     let core_lock = std::sync::Mutex::new(core);
 
