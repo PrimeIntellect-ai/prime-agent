@@ -870,6 +870,7 @@ impl TurnRunner {
                     turn_coalescer.send_direct(&direct, &events);
                     drop(core);
                     *turn_outcome_slot.lock().unwrap() = Some(TurnSettle::Failed(error));
+                    engine.on_turn_done();
                     engine.abort_in_flight_turn();
                     return false;
                 }
@@ -1224,6 +1225,7 @@ impl TurnRunner {
                                 drop(core);
                                 *turn_outcome_slot.lock().unwrap() =
                                     Some(TurnSettle::Failed(persist_error));
+                                engine.on_turn_done();
                                 engine.abort_in_flight_turn();
                                 return false;
                             }
