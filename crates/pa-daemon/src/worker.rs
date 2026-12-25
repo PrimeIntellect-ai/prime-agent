@@ -317,6 +317,7 @@ impl Worker {
             follow_up: VecDeque::new(),
             busy: false,
             turn_started: false,
+            unaccepted_turn_tail: None,
             created: false,
             attached_client_ids: Vec::new(),
             abort_requested: false,

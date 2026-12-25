@@ -815,16 +815,19 @@ fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
     let recovery = std::sync::Mutex::new(Some(
         WorkerRecoveryJournal::open(&path).expect("open journal"),
     ));
-    let mut core = crate::worker::SessionCore::new("s-mid", dir.path(), dir.path());
+    let mut core =
+        crate::worker::SessionCore::test_core(None, dir.path().to_string_lossy().into_owned());
+    core.active_session_id = "s-mid".to_string();
     core.busy = true;
     core.turn_started = true;
     let core_lock = std::sync::Mutex::new(core);
 
-    crate::worker::queue::checkpoint_turn_started_with_unaccepted(
+    crate::worker::checkpoint_queue_recovery(
         &recovery,
         &core_lock,
-        crate::worker::Lane::Steering,
-        &[],
+        crate::worker::QueueCheckpoint::Admitted {
+            operation: "turn_started",
+        },
     );
     // Simulate mid-turn queue withdrawal / edit calling QueueCheckpoint::Settle while turn_in_flight=true.
     crate::worker::checkpoint_queue_recovery(

@@ -581,8 +581,13 @@ impl TurnRunner {
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
         // injected row or a session command's echo row is a host custom row.
-        let custom_accepted_row = request.custom_message.is_some()
-            || crate::session_commands::parse_prompt_session_command(&request.message).is_some();
+        let is_session_command =
+            crate::session_commands::parse_prompt_session_command(&request.message).is_some();
+        let custom_accepted_row = request.custom_message.is_some() || is_session_command;
+        {
+            let mut core = self.core.lock().unwrap();
+            core.unaccepted_turn_tail = Some((lane, batch_records.clone()));
+        }
         // The arrival row's accepted transcript row consumes what it shows.
         let arrival_row = items
             .iter()
@@ -900,7 +905,13 @@ impl TurnRunner {
                         }
                         action_frame = Some(session_snapshot(&core));
                     }
-                    if batch_input_persisted {
+                    let tail_start = accepted_rows.min(batch_records.len());
+                    core.unaccepted_turn_tail = if tail_start < batch_records.len() {
+                        Some((lane, batch_records[tail_start..].to_vec()))
+                    } else {
+                        None
+                    };
+                    if batch_input_persisted && !is_session_command {
                         core.turn_started = true;
                         checkpoint_turn_started = true;
                     }
@@ -919,6 +930,7 @@ impl TurnRunner {
                 let mut checkpoint_turn_settled = false;
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
+                        core.unaccepted_turn_tail = None;
                         if core.turn_started {
                             core.turn_started = false;
                             checkpoint_turn_settled = true;
@@ -946,6 +958,7 @@ impl TurnRunner {
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
+                        core.unaccepted_turn_tail = None;
                         if core.turn_started {
                             core.turn_started = false;
                             checkpoint_turn_settled = true;
@@ -1295,12 +1308,12 @@ impl TurnRunner {
                 }
                 drop(core);
                 if checkpoint_turn_started {
-                    let unaccepted_tail = &batch_records[accepted_rows.min(batch_records.len())..];
-                    super::queue::checkpoint_turn_started_with_unaccepted(
+                    checkpoint_queue_recovery(
                         &turn_recovery,
                         &turn_core,
-                        lane,
-                        unaccepted_tail,
+                        QueueCheckpoint::Admitted {
+                            operation: "turn_started",
+                        },
                     );
                 } else if checkpoint_turn_settled {
                     checkpoint_queue_recovery(
@@ -1405,6 +1418,7 @@ impl TurnRunner {
             }
             core.busy = false;
             core.turn_started = false;
+            core.unaccepted_turn_tail = None;
             core.active_action = None;
             core.running_admission_ids.clear();
             more_queued

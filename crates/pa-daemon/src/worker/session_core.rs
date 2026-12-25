@@ -20,6 +20,8 @@ pub(crate) struct SessionCore {
     pub(crate) follow_up: VecDeque<QueuedItem>,
     pub(crate) busy: bool,
     pub(crate) turn_started: bool,
+    pub(crate) unaccepted_turn_tail:
+        Option<(super::Lane, Vec<crate::journal::WorkerQueueItemRecord>)>,
     pub(crate) created: bool,
     pub(crate) attached_client_ids: Vec<String>,
     pub(crate) abort_requested: bool,
@@ -190,6 +192,7 @@ impl SessionCore {
             follow_up: VecDeque::new(),
             busy: false,
             turn_started: false,
+            unaccepted_turn_tail: None,
             created: true,
             attached_client_ids: Vec::new(),
             abort_requested: false,
