@@ -947,14 +947,18 @@ impl SupervisorChildSessionsInner {
     /// refinement child's terminal outcome goes to the engine's refine
     /// terminal hook instead: the child's end is its refinement's outcome,
     /// never a conversation turn.
-    pub(super) async fn notify_child_terminated(
+    pub(super) async fn notify_child_terminated<F>(
         &self,
         child_id: &str,
         active_session_id: &str,
         session_name: &str,
         kind: &str,
         reason: &str,
-    ) -> Option<(std::path::PathBuf, String, CustomMessage)> {
+        admit_notice: F,
+    ) -> bool
+    where
+        F: FnOnce(CustomMessage) -> bool,
+    {
         let record = {
             let children = self.children.lock().await;
             let mut found = None;
@@ -970,7 +974,9 @@ impl SupervisorChildSessionsInner {
             }
             found
         };
-        let record = record?;
+        let Some(record) = record else {
+            return false;
+        };
         let (session_file_for_text, pre_session_dir, pre_child_id) = {
             let guard = record.lock().await;
             let file = if guard.answer_captured && guard.answer_preview.is_some() {
@@ -1050,14 +1056,13 @@ impl SupervisorChildSessionsInner {
                 })
                 .await;
             }
-            return None;
+            return false;
         }
-        let keep_pending_until_admitted = message.is_some();
-        let return_dir = std::path::PathBuf::from(&session_dir);
-        let return_child_id = resolved_child_id.clone();
+        let admitted = message.is_some_and(admit_notice);
+        let keep_pending = !admitted && !is_factory && !is_refine;
         if !session_dir.is_empty() {
             let reason_owned = reason.to_string();
-            let pending_kind = keep_pending_until_admitted.then(|| kind.to_string());
+            let pending_kind = keep_pending.then(|| kind.to_string());
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
                     Path::new(&session_dir),
@@ -1065,7 +1070,7 @@ impl SupervisorChildSessionsInner {
                     &reason_owned,
                     pending_kind.as_deref(),
                 );
-                if !keep_pending_until_admitted {
+                if !keep_pending {
                     let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
                         Path::new(&session_dir),
                         &resolved_child_id,
@@ -1079,10 +1084,12 @@ impl SupervisorChildSessionsInner {
         if is_refine && !is_factory {
             let _ = self.deliver_refine_outcome(&record).await;
         }
+        // Admitted notice is already queued BEFORE firing the settle hook,
+        // matching `watch_child_settle` (`deliver_settle_notice` -> `fire_settle_hook`).
         self.fire_settle_hook(&record).await;
         self.settle_notify.notify_waiters();
         self.retire_refine_child_record(&record).await;
-        message.map(|msg| (return_dir, return_child_id, msg))
+        admitted
     }
 
     pub(super) async fn deliver_terminal_notice(

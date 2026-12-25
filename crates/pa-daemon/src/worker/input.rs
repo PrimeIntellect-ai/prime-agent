@@ -429,29 +429,21 @@ impl Worker {
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("Child worker exited unexpectedly");
-        let notice = if let Some(children) = self
+        let delivered = if let Some(children) = self
             .agent_engine
             .as_ref()
             .and_then(|engine| engine.children.clone())
         {
             children
-                .notify_child_terminated(child_id, active_session_id, session_name, kind, reason)
+                .notify_child_terminated(
+                    child_id,
+                    active_session_id,
+                    session_name,
+                    kind,
+                    reason,
+                    |message| self.admit_internal_child_status_notice(message, false),
+                )
                 .await
-        } else {
-            None
-        };
-        let delivered = if let Some((child_dir, resolved_child_id, message)) = notice {
-            let admitted = self.admit_internal_child_status_notice(message, false);
-            if admitted && !child_dir.as_os_str().is_empty() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
-                        &child_dir,
-                        &resolved_child_id,
-                    );
-                })
-                .await;
-            }
-            admitted
         } else {
             false
         };

@@ -876,16 +876,27 @@ impl SupervisorChildSessions {
         self.inner.reseed_from_ledger().await
     }
 
-    pub async fn notify_child_terminated(
+    pub async fn notify_child_terminated<F>(
         &self,
         child_id: &str,
         active_session_id: &str,
         session_name: &str,
         kind: &str,
         reason: &str,
-    ) -> Option<(std::path::PathBuf, String, pa_types::session::CustomMessage)> {
+        admit_notice: F,
+    ) -> bool
+    where
+        F: FnOnce(pa_types::session::CustomMessage) -> bool,
+    {
         self.inner
-            .notify_child_terminated(child_id, active_session_id, session_name, kind, reason)
+            .notify_child_terminated(
+                child_id,
+                active_session_id,
+                session_name,
+                kind,
+                reason,
+                admit_notice,
+            )
             .await
     }
 
