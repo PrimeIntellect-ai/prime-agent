@@ -319,6 +319,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     direct_observation: Arc::new(Mutex::new(())),
                     notice_delivered: false,
         terminated_by_supervisor: false,
+            return_recorded: false,
                     factory: request.factory.is_some(),
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,
@@ -422,7 +423,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     let _ = wake.as_mut().enable();
                     let guard = rename_lock.lock().await;
                     let record = watcher_record.lock().await;
-                    if record.retirement.closed_by_parent() || !record.run.is_running() {
+                    if record.retirement.closed_by_parent() || record.terminated_by_supervisor {
                         return;
                     }
                     if !record.retirement.retiring() {

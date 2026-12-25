@@ -749,17 +749,21 @@ impl SupervisorChildSessionsInner {
             return;
         };
         let (child_session_id, child_dir) = {
-            let record = record.lock().await;
+            let mut record = record.lock().await;
             // A delete in flight owns this child's terminal edge: the
             // delete records a cancel line, so a watcher that wakes inside
             // the kill window must not append a clean return beside it.
-            if record.retirement.retiring()
+            if record.return_recorded
+                || record.retirement.retiring()
                 || !matches!(
                     record.run.verdict(),
                     Some(RunVerdict::Done | RunVerdict::Error(_))
                 )
             {
                 return;
+            }
+            if record.session_id.is_some() {
+                record.return_recorded = true;
             }
             (record.session_id.clone(), record.session_dir.clone())
         };
