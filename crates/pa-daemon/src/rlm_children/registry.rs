@@ -617,7 +617,7 @@ fn ledger_child_records(
             live_observation: None,
             direct_observation: Arc::new(Mutex::new(())),
             notice_delivered: true,
-            settle_tail_claimed: true,
+            terminated_by_supervisor: false,
             factory: edge.factory.is_some(),
             factory_task_busy: None,
             // A reseeded row is settled by construction (its watcher is

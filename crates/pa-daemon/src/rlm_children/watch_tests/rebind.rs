@@ -123,7 +123,7 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
-        settle_tail_claimed: false,
+        terminated_by_supervisor: false,
         factory: false,
         factory_task_busy: None,
         refine_child: false,
