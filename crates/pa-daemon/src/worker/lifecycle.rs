@@ -111,6 +111,7 @@ impl Worker {
             let mut core = self.core.lock().unwrap();
             let still_interrupted = !core.turn_cancelled && !core.turn_completed;
             if still_interrupted {
+                core.turn_started = false;
                 core.steering.push_front(QueuedItem {
                     priority: QueuePriority::Human,
                     preview: None,

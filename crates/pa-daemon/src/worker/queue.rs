@@ -268,6 +268,8 @@ pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value
 pub(crate) enum QueueCheckpoint {
     /// The lanes hold admitted live work: `busy = true`.
     Admitted { operation: &'static str },
+    /// The active turn committed its input row: `busy = true`, `turn_started = true`.
+    TurnStarted { operation: &'static str },
     /// The verdict follows the lanes (`busy = lanes remain queued`); mutations
     /// with no TS record use it too, so the journal keeps no stale verdict.
     Settle { operation: &'static str },
@@ -297,7 +299,15 @@ pub(crate) fn checkpoint_queue_recovery(
     };
     // The lanes are read under the recovery lock (a microsecond core hold —
     // never across the journal's fsyncs): no persist interleaves this read.
-    let (active_session_id, session_id, session_file, lanes, turn_in_flight, suspended) = {
+    let (
+        active_session_id,
+        session_id,
+        session_file,
+        lanes,
+        turn_in_flight,
+        active_turn_started,
+        suspended,
+    ) = {
         let core = core_lock.lock().unwrap();
         (
             core.active_session_id.clone(),
@@ -310,22 +320,25 @@ pub(crate) fn checkpoint_queue_recovery(
                 .map(|s| s.path.to_string_lossy().to_string()),
             queue_lanes(&core),
             core.busy,
+            core.turn_started,
             core.queued_input_suspended,
         )
     };
-    let (busy, operation) = match checkpoint {
-        QueueCheckpoint::Admitted { operation } => (true, operation),
+    let (busy, turn_started, operation) = match checkpoint {
+        QueueCheckpoint::Admitted { operation } => (true, active_turn_started, operation),
+        QueueCheckpoint::TurnStarted { operation } => (true, true, operation),
         // A settled verdict never comes from the lanes alone: a withdrawal landing
         // mid-turn must not flip the journal to idle while the turn still streams,
         // or a crash in that window parks live work.
         QueueCheckpoint::Settle { operation } => (
             turn_in_flight || !lanes.steering.is_empty() || !lanes.follow_up.is_empty(),
+            false,
             operation,
         ),
     };
     // The verdict never publishes over a snapshot that did not
     // persist: the pair rides ONE durable append.
-    let _ = journal.record_queue_checkpoint(
+    let _ = journal.record_queue_checkpoint_with_turn_started(
         &active_session_id,
         &session_id,
         session_file.as_deref(),
@@ -334,6 +347,7 @@ pub(crate) fn checkpoint_queue_recovery(
         &lanes.steering,
         &lanes.follow_up,
         suspended,
+        turn_started,
     );
 }
 
@@ -462,7 +476,28 @@ pub(crate) fn restore_queue_snapshot(
 
     match journal.latest_queue_snapshot(active_session_id) {
         Some((steering, follow_up, suspended)) => {
-            (pending(steering), pending(follow_up), suspended)
+            let mut steering = pending(steering);
+            let follow_up = pending(follow_up);
+            if journal.latest_queue_snapshot_turn_started(active_session_id)
+                && steering.front().map(|item| item.message.as_str())
+                    != Some(crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT)
+            {
+                steering.push_front(QueuedItem {
+                    priority: QueuePriority::Human,
+                    preview: None,
+                    message: crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT.to_string(),
+                    custom_message: None,
+                    agent_message: None,
+                    queue_key: None,
+                    admission_id: None,
+                    images: Vec::new(),
+                    done: None,
+                    queue_visible: false,
+                    policy: TurnPolicy::Direct,
+                    forced_batch: false,
+                });
+            }
+            (steering, follow_up, suspended)
         }
         None => (VecDeque::new(), VecDeque::new(), false),
     }

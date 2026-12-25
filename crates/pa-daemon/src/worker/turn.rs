@@ -511,6 +511,8 @@ impl TurnRunner {
         let events = self.events.clone();
         let turn_coalescer = Arc::clone(&coalescer);
         let herdr = std::sync::Arc::clone(&self.herdr);
+        let turn_recovery = std::sync::Arc::clone(&self.recovery);
+        let turn_core = Arc::clone(&self.core);
         let agent_dir = crate::paths::agent_dir().unwrap_or_default();
         // Own engine clone, fenced on the session identity it serviced:
         // a branch move or replacement swaps the store mid-review.
@@ -847,6 +849,7 @@ impl TurnRunner {
                 }
                 // The `committing`/`running` transitions ride the events that mark the moments.
                 let mut action_frame: Option<SessionActionSnapshot> = None;
+                let mut checkpoint_turn_started = false;
                 if !emitting_prefix_rows.get()
                     && accepted_rows < batch_len
                     && (matches!(event, EngineEvent::UserMessage(_))
@@ -861,6 +864,8 @@ impl TurnRunner {
                         consume_shown_inbox_items_locked(&mut core, &inbox_arrivals, inbox);
                     }
                     if accepted_rows == 1 {
+                        core.turn_started = true;
+                        checkpoint_turn_started = true;
                         if let Some(active) = core.active_action.as_mut() {
                             active.phase = "committing".to_string();
                         }
@@ -1247,6 +1252,15 @@ impl TurnRunner {
                     turn_coalescer.send_direct(&direct_payloads, &events);
                 }
                 drop(core);
+                if checkpoint_turn_started {
+                    checkpoint_queue_recovery(
+                        &turn_recovery,
+                        &turn_core,
+                        QueueCheckpoint::TurnStarted {
+                            operation: "turn_started",
+                        },
+                    );
+                }
                 // The waiting response must observe the frames'
                 // sequences and resolves only after the idle flip.
                 if let Some(result) = done_result {
@@ -1340,6 +1354,7 @@ impl TurnRunner {
                 settle_engine.clear_progress_note();
             }
             core.busy = false;
+            core.turn_started = false;
             core.active_action = None;
             core.running_admission_ids.clear();
             more_queued
