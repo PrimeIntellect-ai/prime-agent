@@ -807,3 +807,49 @@ fn settled_turn_clears_turn_started_recovery_marker() {
     assert!(steering.is_empty());
     assert!(follow_up.is_empty());
 }
+
+#[test]
+fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("mid-turn-settle.recovery.jsonl");
+    let recovery = std::sync::Mutex::new(Some(
+        WorkerRecoveryJournal::open(&path).expect("open journal"),
+    ));
+    let mut core = crate::worker::SessionCore::new("s-mid", dir.path(), dir.path());
+    core.busy = true;
+    core.turn_started = true;
+    let core_lock = std::sync::Mutex::new(core);
+
+    crate::worker::queue::checkpoint_turn_started_with_unaccepted(
+        &recovery,
+        &core_lock,
+        crate::worker::Lane::Steering,
+        &[],
+    );
+    // Simulate mid-turn queue withdrawal / edit calling QueueCheckpoint::Settle while turn_in_flight=true.
+    crate::worker::checkpoint_queue_recovery(
+        &recovery,
+        &core_lock,
+        crate::worker::QueueCheckpoint::Settle {
+            operation: "queue_edit",
+        },
+    );
+    // Simulate mid-turn update_snapshot calling record_queue_snapshot.
+    recovery
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_queue_snapshot("s-mid", &[], &[], false)
+        .expect("record queue snapshot");
+    drop(recovery);
+
+    let reopened = WorkerRecoveryJournal::open(&path).expect("reopen journal");
+    let (steering, follow_up, _) = restore_queue_snapshot(&reopened, "s-mid");
+    assert!(follow_up.is_empty());
+    assert_eq!(steering.len(), 1);
+    assert_eq!(
+        steering[0].message,
+        crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT
+    );
+}

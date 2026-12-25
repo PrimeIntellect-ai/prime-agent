@@ -268,8 +268,7 @@ pub(crate) fn parse_custom_message(value: Option<&Value>) -> Result<Option<Value
 pub(crate) enum QueueCheckpoint {
     /// The lanes hold admitted live work: `busy = true`.
     Admitted { operation: &'static str },
-    /// The active turn committed its input row: `busy = true`, `turn_started = true`.
-    TurnStarted { operation: &'static str },
+
     /// The verdict follows the lanes (`busy = lanes remain queued`); mutations
     /// with no TS record use it too, so the journal keeps no stale verdict.
     Settle { operation: &'static str },
@@ -326,7 +325,6 @@ pub(crate) fn checkpoint_queue_recovery(
     };
     let (busy, turn_started, operation) = match checkpoint {
         QueueCheckpoint::Admitted { operation } => (true, active_turn_started, operation),
-        QueueCheckpoint::TurnStarted { operation } => (true, true, operation),
         // A settled verdict never comes from the lanes alone: a withdrawal landing
         // mid-turn must not flip the journal to idle while the turn still streams,
         // or a crash in that window parks live work.
@@ -348,6 +346,54 @@ pub(crate) fn checkpoint_queue_recovery(
         &lanes.follow_up,
         suspended,
         turn_started,
+    );
+}
+
+pub(crate) fn checkpoint_turn_started_with_unaccepted(
+    recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
+    core_lock: &std::sync::Mutex<SessionCore>,
+    lane: Lane,
+    unaccepted_tail: &[crate::journal::WorkerQueueItemRecord],
+) {
+    let mut guard = recovery.lock().unwrap();
+    let Some(journal) = guard.as_mut() else {
+        return;
+    };
+    let (active_session_id, session_id, session_file, mut lanes, suspended) = {
+        let core = core_lock.lock().unwrap();
+        (
+            core.active_session_id.clone(),
+            core.store
+                .as_ref()
+                .map(|s| s.session_id().to_string())
+                .unwrap_or_default(),
+            core.store
+                .as_ref()
+                .map(|s| s.path.to_string_lossy().to_string()),
+            queue_lanes(&core),
+            core.queued_input_suspended,
+        )
+    };
+    if !unaccepted_tail.is_empty() {
+        let target = match lane {
+            Lane::Steering => &mut lanes.steering,
+            Lane::FollowUp => &mut lanes.follow_up,
+        };
+        let mut combined = Vec::with_capacity(unaccepted_tail.len() + target.len());
+        combined.extend_from_slice(unaccepted_tail);
+        combined.append(target);
+        *target = combined;
+    }
+    let _ = journal.record_queue_checkpoint(
+        &active_session_id,
+        &session_id,
+        session_file.as_deref(),
+        true,
+        "turn_started",
+        &lanes.steering,
+        &lanes.follow_up,
+        suspended,
+        true,
     );
 }
 

@@ -564,6 +564,20 @@ impl TurnRunner {
         let herdr_run_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let herdr_run_end_seen = Arc::clone(&herdr_run_end);
         let batch_len = items.len();
+        let batch_records: Vec<crate::journal::WorkerQueueItemRecord> = items
+            .iter()
+            .map(|item| crate::journal::WorkerQueueItemRecord {
+                message: item.message.clone(),
+                priority: Some(item.priority),
+                preview: item.preview.clone(),
+                custom_message: item.custom_message.clone(),
+                queue_key: item.queue_key.clone(),
+                queue_visible: item.queue_visible,
+                policy: item.policy.journal_value().to_string(),
+                forced_batch: item.forced_batch,
+                images: item.images.clone(),
+            })
+            .collect();
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
         // injected row or a session command's echo row is a host custom row.
@@ -795,6 +809,8 @@ impl TurnRunner {
                             if store
                                 .persist_entry("message", json!({ "message": message }))
                                 .is_err()
+                                && !emitting_prefix_rows.get()
+                                && accepted_rows < batch_len
                                 && matches!(event, EngineEvent::UserMessage(_))
                             {
                                 batch_input_persisted = false;
@@ -826,6 +842,8 @@ impl TurnRunner {
                                     }),
                                 )
                                 .is_err()
+                                && !emitting_prefix_rows.get()
+                                && accepted_rows < batch_len
                                 && custom_accepted_row
                             {
                                 batch_input_persisted = false;
@@ -882,7 +900,7 @@ impl TurnRunner {
                         }
                         action_frame = Some(session_snapshot(&core));
                     }
-                    if accepted_rows == batch_len && batch_input_persisted {
+                    if batch_input_persisted {
                         core.turn_started = true;
                         checkpoint_turn_started = true;
                     }
@@ -1277,12 +1295,12 @@ impl TurnRunner {
                 }
                 drop(core);
                 if checkpoint_turn_started {
-                    checkpoint_queue_recovery(
+                    let unaccepted_tail = &batch_records[accepted_rows.min(batch_records.len())..];
+                    super::queue::checkpoint_turn_started_with_unaccepted(
                         &turn_recovery,
                         &turn_core,
-                        QueueCheckpoint::TurnStarted {
-                            operation: "turn_started",
-                        },
+                        lane,
+                        unaccepted_tail,
                     );
                 } else if checkpoint_turn_settled {
                     checkpoint_queue_recovery(
