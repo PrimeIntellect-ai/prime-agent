@@ -285,14 +285,14 @@ fn the_next_run_label_is_natural_language() {
 #[test]
 fn the_interval_column_is_human_readable() {
     assert_eq!(human_schedule("*/2 * * * *"), "every 2 minutes");
-    assert_eq!(human_schedule("0 9 * * 1"), "Mondays 09:00");
+    assert_eq!(human_schedule("0 9 * * 1"), "Mondays 09:00 UTC");
     assert_eq!(human_schedule("@hourly"), "hourly");
     assert_eq!(human_schedule("0 * * * *"), "hourly");
-    assert_eq!(human_schedule("0 0 * * *"), "daily 00:00");
+    assert_eq!(human_schedule("0 0 * * *"), "daily 00:00 UTC");
     assert_eq!(human_schedule("0 */3 * * *"), "every 3 hours");
     assert_eq!(human_schedule("*/1 * * * *"), "every minute");
     assert_eq!(human_schedule("30 * * * *"), "hourly at :30");
-    assert_eq!(human_schedule("0 0 1 * *"), "monthly 00:00");
+    assert_eq!(human_schedule("0 0 1 * *"), "monthly 00:00 UTC");
     assert_eq!(human_schedule("*/2 9-17 * * 1-5"), "*/2 9-17 * * 1-5");
     assert_eq!(human_schedule("every 10m"), "every 10m");
     assert_eq!(human_schedule("0 9 * * 8"), "0 9 * * 8");

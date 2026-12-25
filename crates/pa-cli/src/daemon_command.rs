@@ -611,7 +611,7 @@ fn format_agent_cron_job(job: &Value) -> String {
 }
 
 /// `toLocaleString()` for a cron timestamp: en-US date with a 12-hour clock,
-/// e.g. `9/16/2026, 6:36:59 PM`. Rendered in UTC.
+/// e.g. `9/16/2026, 6:36:59 PM UTC`. Rendered in UTC.
 fn cron_datetime(value: Option<&Value>) -> String {
     let Some(value) = value.and_then(Value::as_str) else {
         return "-".to_string();
@@ -629,7 +629,7 @@ fn cron_datetime(value: Option<&Value>) -> String {
     };
     let days = (ms / 1000) / 86_400;
     let (year, month, day) = civil_from_days(days);
-    format!("{month}/{day}/{year}, {hour12}:{minute:02}:{second:02} {meridiem}")
+    format!("{month}/{day}/{year}, {hour12}:{minute:02}:{second:02} {meridiem} UTC")
 }
 
 /// Civil date from days since the epoch (Howard Hinnant's algorithm).
@@ -726,7 +726,17 @@ mod tests {
         });
         assert_eq!(
             format_agent_cron_job(&job),
-            "0451e5a9-951c-457b-ae76-ea3142ea5d25 active next=9/16/2026, 6:36:59 PM last=- runs=0 schedule=\"every 5 minutes\" prompt=\"do the thing\""
+            "0451e5a9-951c-457b-ae76-ea3142ea5d25 active next=9/16/2026, 6:36:59 PM UTC last=- runs=0 schedule=\"every 5 minutes\" prompt=\"do the thing\""
         );
+    }
+
+    #[test]
+    fn cron_datetime_labels_utc_and_handles_missing_or_invalid_values() {
+        assert_eq!(
+            cron_datetime(Some(&json!("2026-12-25T09:20:00.000Z"))),
+            "12/25/2026, 9:20:00 AM UTC"
+        );
+        assert_eq!(cron_datetime(None), "-");
+        assert_eq!(cron_datetime(Some(&json!("not-a-timestamp"))), "-");
     }
 }

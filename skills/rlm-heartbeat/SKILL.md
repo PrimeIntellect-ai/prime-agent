@@ -20,7 +20,7 @@ await rlm_heartbeat.delete("job-id")
 ## API
 
 - `await rlm_heartbeat.list(include_inactive=False)` — list this session's internal RLM heartbeats. By default this includes active and paused entries.
-- `await rlm_heartbeat.create(instruction, interval=None, label=None, delivery_mode=None)` — create a recurring heartbeat for this session. The default interval is every 5 minutes. Multiple RLM heartbeats may run at once; use labels to distinguish them. `delivery_mode` is `"steer"` (default) or `"follow_up"`.
+- `await rlm_heartbeat.create(instruction, interval=None, label=None, delivery_mode=None)` — create a recurring heartbeat for this session. The default interval is every 5 minutes. Cron expressions passed to `interval` are evaluated in UTC. Multiple RLM heartbeats may run at once; use labels to distinguish them. `delivery_mode` is `"steer"` (default) or `"follow_up"`.
 - `await rlm_heartbeat.update(id, instruction=None, interval=None, label=None, status=None, delivery_mode=None)` — update one RLM heartbeat by id. `status` may be `"pause"` or `"resume"`; `delivery_mode` may be `"steer"` or `"follow_up"`.
 - `await rlm_heartbeat.delete(id)` — cancel one RLM heartbeat by id.
 
