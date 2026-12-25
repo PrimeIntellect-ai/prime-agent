@@ -917,9 +917,12 @@ impl Supervisor {
                         // never publish over this invalidation), and every client re-reads.
                         reader_resident
                             .heartbeat_snapshot_generation
-                            .fetch_add(1, Ordering::Relaxed);
+                            .fetch_add(1, Ordering::SeqCst);
+                        reader_resident.invalidate_cron_snapshot();
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
+                    } else if outbound_type == "cron_jobs_changed" {
+                        reader_resident.invalidate_cron_snapshot();
                     } else if outbound_type == "model_catalog_changed" {
                         // A worker's background catalog refresh changed the served snapshot:
                         // every client re-fetches (the pickers fold the fresh catalog

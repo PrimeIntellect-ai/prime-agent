@@ -1,0 +1,1 @@
+- Invalidate the daemon supervisor's per-worker `cron_snapshot` cache on all cron job mutations (not only heartbeat-signature changes) so `prime-agent schedule list` immediately reflects plain `schedule add` and `schedule cancel` operations.

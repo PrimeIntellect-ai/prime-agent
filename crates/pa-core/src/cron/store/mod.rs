@@ -55,6 +55,7 @@ pub struct AgentCronJobStore {
     /// artifact partition as sessions bind.
     session_artifact_files: std::sync::Mutex<HashMap<String, PathBuf>>,
     heartbeat_change_listeners: Vec<Box<dyn Fn() + Send + Sync>>,
+    jobs_change_listeners: Vec<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) fn now_millis() -> u64 {
@@ -85,6 +86,7 @@ impl AgentCronJobStore {
             session_artifact_mode: false,
             session_artifact_files: std::sync::Mutex::new(HashMap::new()),
             heartbeat_change_listeners: Vec::new(),
+            jobs_change_listeners: Vec::new(),
         }
     }
 
@@ -96,6 +98,7 @@ impl AgentCronJobStore {
             session_artifact_mode: true,
             session_artifact_files: std::sync::Mutex::new(HashMap::new()),
             heartbeat_change_listeners: Vec::new(),
+            jobs_change_listeners: Vec::new(),
         }
     }
 
@@ -103,10 +106,26 @@ impl AgentCronJobStore {
         self.heartbeat_change_listeners.push(listener);
     }
 
+    pub fn on_jobs_change(&mut self, listener: Box<dyn Fn() + Send + Sync>) {
+        self.jobs_change_listeners.push(listener);
+    }
+
     pub(crate) fn notify_heartbeat_change(&self) {
         for listener in &self.heartbeat_change_listeners {
             listener();
         }
+    }
+
+    pub(crate) fn notify_jobs_change(&self) {
+        for listener in &self.jobs_change_listeners {
+            listener();
+        }
+    }
+
+    pub(crate) fn jobs_catalog_signature(jobs: &[AgentCronJob]) -> String {
+        let mut ordered: Vec<&AgentCronJob> = jobs.iter().collect();
+        ordered.sort_by(|left, right| left.id.cmp(&right.id));
+        serde_json::to_string(&ordered).unwrap_or_default()
     }
 
     /// The listed heartbeat rows as one comparable string: any change a client renders (a fire
@@ -204,5 +223,57 @@ pub(crate) fn input(prompt: &str, schedule_text: &str, now: u64) -> CreateAgentC
         schedule_text: schedule_text.to_string(),
         now: Some(now),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod jobs_change_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn plain_cron_add_and_cancel_notify_jobs_change_without_heartbeat_broadcast() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = AgentCronJobStore::new(dir.path().join("jobs.json"));
+        let jobs_hits = Arc::new(AtomicUsize::new(0));
+        let hb_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let jobs_hits = Arc::clone(&jobs_hits);
+            store.on_jobs_change(Box::new(move || {
+                jobs_hits.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        {
+            let hb_hits = Arc::clone(&hb_hits);
+            store.on_heartbeat_change(Box::new(move || {
+                hb_hits.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        let job = store
+            .create(&CreateAgentCronJobInput {
+                active_session_id: "sess-1".into(),
+                session_id: "sess-1".into(),
+                session_file: dir.path().join("sess-1.jsonl").display().to_string(),
+                cwd: dir.path().display().to_string(),
+                label: None,
+                prompt: "job-A".into(),
+                schedule_text: "20 9 * * *".into(),
+                source: Some("cron".into()),
+                runtime_kind: None,
+                delivery_mode: None,
+                now: Some(1_766_600_000_000),
+            })
+            .expect("create plain cron job");
+        assert_eq!(jobs_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hb_hits.load(Ordering::SeqCst), 0);
+
+        let canceled = store
+            .cancel(&job.id, 1_766_600_001_000)
+            .expect("cancel plain cron job");
+        assert!(canceled.is_some());
+        assert_eq!(jobs_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hb_hits.load(Ordering::SeqCst), 0);
     }
 }
