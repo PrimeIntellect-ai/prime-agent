@@ -1389,7 +1389,11 @@ impl TurnRunner {
             // A shutdown never loses admitted input: the batch items whose
             // transcript row never persisted exist nowhere else, so they
             // return to the front of their lane, in order.
-            if core.shutdown_requested && !core.turn_cancelled {
+            if core.shutdown_requested
+                && !core.turn_cancelled
+                && !core.turn_completed
+                && core.last_turn_error.is_none()
+            {
                 let lane_items = match lane {
                     Lane::Steering => &mut core.steering,
                     Lane::FollowUp => &mut core.follow_up,
