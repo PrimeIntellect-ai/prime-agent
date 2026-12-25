@@ -643,6 +643,11 @@ impl SupervisorChildSessionsInner {
                 if busy {
                     continue;
                 }
+                // If an external termination notification already claimed and
+                // ran the settle tail, do not duplicate the return edge or hook.
+                if record.lock().await.notice_delivered {
+                    return;
+                }
                 // TS records the return before delivering the notice: the
                 // pending edge must be on the parent's ledger before the
                 // notice's follow-up turn mints its own request.
@@ -1058,6 +1063,15 @@ impl SupervisorChildSessionsInner {
             }
             return false;
         }
+        // Mirror `watch_child_settle` ordering: record the return edge and
+        // publish the roster update BEFORE admitting the parent notice (which
+        // can wake an idle parent turn), and admit the notice BEFORE firing
+        // the settle hook.
+        self.record_child_return(&record).await;
+        self.emit_child_update(&record).await;
+        if is_refine && !is_factory {
+            let _ = self.deliver_refine_outcome(&record).await;
+        }
         let admitted = message.is_some_and(admit_notice);
         let keep_pending = !admitted && !is_factory && !is_refine;
         if !session_dir.is_empty() {
@@ -1079,13 +1093,6 @@ impl SupervisorChildSessionsInner {
             })
             .await;
         }
-        self.emit_child_update(&record).await;
-        self.record_child_return(&record).await;
-        if is_refine && !is_factory {
-            let _ = self.deliver_refine_outcome(&record).await;
-        }
-        // Admitted notice is already queued BEFORE firing the settle hook,
-        // matching `watch_child_settle` (`deliver_settle_notice` -> `fire_settle_hook`).
         self.fire_settle_hook(&record).await;
         self.settle_notify.notify_waiters();
         self.retire_refine_child_record(&record).await;
