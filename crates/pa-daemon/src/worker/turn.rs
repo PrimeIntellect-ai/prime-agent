@@ -928,7 +928,7 @@ impl TurnRunner {
                 let mut checkpoint_turn_settled = false;
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
-                        if !core.shutdown_requested || core.turn_cancelled {
+                        if core.turn_cancelled {
                             core.unaccepted_turn_tail = None;
                         }
                         if core.turn_started {
@@ -958,7 +958,7 @@ impl TurnRunner {
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
-                        if !core.shutdown_requested || core.turn_cancelled {
+                        if core.turn_cancelled {
                             core.unaccepted_turn_tail = None;
                         }
                         if core.turn_started {
@@ -1389,11 +1389,7 @@ impl TurnRunner {
             // A shutdown never loses admitted input: the batch items whose
             // transcript row never persisted exist nowhere else, so they
             // return to the front of their lane, in order.
-            if core.shutdown_requested
-                && !core.turn_cancelled
-                && !core.turn_completed
-                && core.last_turn_error.is_none()
-            {
+            if core.shutdown_requested && !core.turn_cancelled {
                 let lane_items = match lane {
                     Lane::Steering => &mut core.steering,
                     Lane::FollowUp => &mut core.follow_up,
