@@ -98,6 +98,7 @@ pub fn record_rlm_subagent_display_error(
     error: &str,
     pending_parent_notice: bool,
 ) -> Result<bool> {
+    let _lock = lock_rlm_subagent_display(child_session_dir)?;
     let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
         return Ok(false);
     };
@@ -109,7 +110,7 @@ pub fn record_rlm_subagent_display_error(
     if pending_parent_notice {
         display.pending_parent_notice = true;
     }
-    write_rlm_subagent_display(&display)
+    write_rlm_subagent_display_locked(&display)
 }
 
 /// # Errors
@@ -117,6 +118,7 @@ pub fn clear_rlm_subagent_pending_parent_notice(
     child_session_dir: &Path,
     child_id: &str,
 ) -> Result<bool> {
+    let _lock = lock_rlm_subagent_display(child_session_dir)?;
     let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
         return Ok(false);
     };
@@ -124,19 +126,46 @@ pub fn clear_rlm_subagent_pending_parent_notice(
         return Ok(false);
     }
     display.pending_parent_notice = false;
-    write_rlm_subagent_display(&display)
+    write_rlm_subagent_display_locked(&display)
 }
 
-/// Atomically write one child's display entry (a tombstone refusal keeps the
-/// deleted child deleted).
+fn lock_rlm_subagent_display(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("rlm-subagent.json.lock"))?;
+    pa_core::platform::lock_exclusive(&lock_file)?;
+    Ok(lock_file)
+}
+
+/// Atomically write one child's display entry (tombstone and completion guards
+/// prevent overwriting deleted or completed children).
 ///
 /// # Errors
 ///
-/// Returns an error on a display-dir, serialization, or temp-write failure.
+/// Returns an error on a display-dir, lock, serialization, or temp-write failure.
 pub fn write_rlm_subagent_display(entry: &RlmSubagentDisplayEntry) -> Result<bool> {
+    let dir = Path::new(&entry.session_dir);
+    let _lock = lock_rlm_subagent_display(dir)?;
+    write_rlm_subagent_display_locked(entry)
+}
+
+fn write_rlm_subagent_display_locked(entry: &RlmSubagentDisplayEntry) -> Result<bool> {
+    let current = read_rlm_subagent_display(Path::new(&entry.session_dir));
     if entry.status != "deleted"
-        && read_rlm_subagent_display(Path::new(&entry.session_dir))
-            .is_some_and(|current| current.status == "deleted")
+        && current
+            .as_ref()
+            .is_some_and(|existing| existing.status == "deleted")
+    {
+        return Ok(false);
+    }
+    if entry.status == "error"
+        && current
+            .as_ref()
+            .is_some_and(|existing| existing.status == "completed")
     {
         return Ok(false);
     }

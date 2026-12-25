@@ -199,6 +199,15 @@ impl Worker {
     }
 
     pub(crate) fn handle_queue(&self, payload: &Value, lane: Lane) -> DaemonResponse {
+        self.handle_queue_with_resume(payload, lane, true)
+    }
+
+    fn handle_queue_with_resume(
+        &self,
+        payload: &Value,
+        lane: Lane,
+        resume_suspended: bool,
+    ) -> DaemonResponse {
         if let Err(response) = self.require_created(lane.as_str()) {
             return response;
         }
@@ -212,7 +221,7 @@ impl Worker {
         };
         // These commands are resume sites: an admitted turn with
         // `wake: "immediate"` resumes the suspension.
-        if !require_busy {
+        if !require_busy && resume_suspended {
             self.resume_queued_input();
         }
         let message = payload
@@ -383,39 +392,15 @@ impl Worker {
         }
         let wire = serde_json::to_value(pa_types::session::AgentMessage::Custom(message))
             .unwrap_or(Value::Null);
-        if preserve_suspended {
-            let mut core = self.core.lock().unwrap();
-            if core.queued_input_suspended {
-                core.follow_up.push_back(QueuedItem {
-                    priority: QueuePriority::Background,
-                    preview: None,
-                    message: content,
-                    custom_message: Some(wire),
-                    agent_message: None,
-                    queue_key: None,
-                    admission_id: None,
-                    images: Vec::new(),
-                    done: None,
-                    queue_visible: true,
-                    policy: TurnPolicy::Injected,
-                    forced_batch: false,
-                });
-                drop(core);
-                self.checkpoint_queue(QueueCheckpoint::Admitted {
-                    operation: "follow_up",
-                });
-                let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
-                return true;
-            }
-        }
         let nonce = crate::child_status_notices::mint();
-        self.handle_queue(
+        self.handle_queue_with_resume(
             &json!({
                 "message": content,
                 "customMessage": wire,
                 "rlmNoticeNonce": nonce,
             }),
             Lane::FollowUp,
+            !preserve_suspended,
         )
         .success
     }

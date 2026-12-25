@@ -1188,7 +1188,8 @@ impl Supervisor {
                         let worker_already_gone =
                             super::worker_lifecycle::worker_process_gone(pid, start_id).await;
                         let stopped = self.finish_plain_kill_stop(&resident, rest).await;
-                        if stopped && !rest.contains_key("rlmLedgerDelete") {
+                        if (stopped || worker_already_gone) && !rest.contains_key("rlmLedgerDelete")
+                        {
                             self.notify_parent_of_child_termination(
                                 &child_descriptor,
                                 "exited",
