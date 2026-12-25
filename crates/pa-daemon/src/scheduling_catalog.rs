@@ -1276,9 +1276,10 @@ mod tests {
             dir.path().join("w-cron-cache.descriptor.json"),
         );
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
-        *resident.cmd_tx.lock().await = Some(cmd_tx);
-        resident.note_connection_live();
-        resident.note_session_ready();
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        resident.transition(crate::registry::WorkerTransition::SessionReady);
         supervisor.registry.insert(Arc::clone(&resident)).await;
 
         let forward_count = Arc::new(AtomicUsize::new(0));
