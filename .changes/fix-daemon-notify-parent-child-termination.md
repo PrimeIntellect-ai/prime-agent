@@ -1,0 +1,1 @@
+- Notify the parent session immediately and persist concrete failure reasons in `rlm-subagent.json` when an RLM child hits supervisor crash give-up, is stopped externally, or is closed on parent death so `rlm.collect()` preserves `error` and parents receive terminal notices without duplicates.

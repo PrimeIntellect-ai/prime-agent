@@ -199,6 +199,15 @@ impl Worker {
     }
 
     pub(crate) fn handle_queue(&self, payload: &Value, lane: Lane) -> DaemonResponse {
+        self.handle_queue_with_resume(payload, lane, true)
+    }
+
+    fn handle_queue_with_resume(
+        &self,
+        payload: &Value,
+        lane: Lane,
+        resume_suspended: bool,
+    ) -> DaemonResponse {
         if let Err(response) = self.require_created(lane.as_str()) {
             return response;
         }
@@ -212,7 +221,7 @@ impl Worker {
         };
         // These commands are resume sites: an admitted turn with
         // `wake: "immediate"` resumes the suspension.
-        if !require_busy {
+        if !require_busy && resume_suspended {
             self.resume_queued_input();
         }
         let message = payload
@@ -362,6 +371,89 @@ impl Worker {
     /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue
     /// it on the requested lane with the `agent_message` custom row (the turn renders
     /// the collapsed card). Answers `queued` when running, else `delivered`.
+    pub(crate) fn admit_internal_child_status_notice(
+        &self,
+        message: pa_types::session::CustomMessage,
+        preserve_suspended: bool,
+    ) -> bool {
+        let content = match &message.content {
+            pa_types::ai::UserContent::Text(text) => text.clone(),
+            pa_types::ai::UserContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    pa_types::ai::UserContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        if content.is_empty() {
+            return false;
+        }
+        let wire = serde_json::to_value(pa_types::session::AgentMessage::Custom(message))
+            .unwrap_or(Value::Null);
+        let nonce = crate::child_status_notices::mint();
+        self.handle_queue_with_resume(
+            &json!({
+                "message": content,
+                "customMessage": wire,
+                "rlmNoticeNonce": nonce,
+            }),
+            Lane::FollowUp,
+            !preserve_suspended,
+        )
+        .success
+    }
+
+    pub(crate) async fn handle_worker_child_terminated(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("worker_child_terminated") {
+            return response;
+        }
+        let child_id = payload
+            .get("childId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let active_session_id = payload
+            .get("activeSessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let session_name = payload
+            .get("sessionName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let kind = payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let reason = payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Child worker exited unexpectedly");
+        let delivered = if let Some(children) = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.children.clone())
+        {
+            children
+                .notify_child_terminated(
+                    child_id,
+                    active_session_id,
+                    session_name,
+                    kind,
+                    reason,
+                    |message| self.admit_internal_child_status_notice(message, false),
+                )
+                .await
+        } else {
+            false
+        };
+        response_success(
+            None,
+            "worker_child_terminated",
+            Some(json!({ "delivered": delivered })),
+        )
+    }
+
     pub(crate) fn handle_worker_deliver_message(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("worker_deliver_message") {
             return response;

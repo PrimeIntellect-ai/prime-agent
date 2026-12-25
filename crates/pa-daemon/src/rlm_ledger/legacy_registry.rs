@@ -68,6 +68,12 @@ pub struct RlmSubagentDisplayEntry {
     pub status: String,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_parent_notice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_parent_notice_kind: Option<String>,
 }
 
 /// Read one child's display entry; `None` when absent, unreadable, or not
@@ -77,23 +83,100 @@ pub fn read_rlm_subagent_display(child_session_dir: &Path) -> Option<RlmSubagent
     let content = fs::read_to_string(child_session_dir.join("rlm-subagent.json")).ok()?;
     let entry: RlmSubagentDisplayEntry = serde_json::from_str(&content).ok()?;
     if entry.type_tag != "rlm_subagent"
-        || !matches!(entry.status.as_str(), "running" | "completed" | "deleted")
+        || !matches!(
+            entry.status.as_str(),
+            "running" | "completed" | "error" | "deleted"
+        )
     {
         return None;
     }
     Some(entry)
 }
 
-/// Atomically write one child's display entry (a tombstone refusal keeps the
-/// deleted child deleted).
+/// # Errors
+pub fn record_rlm_subagent_display_error(
+    child_session_dir: &Path,
+    child_id: &str,
+    error: &str,
+    pending_parent_notice_kind: Option<&str>,
+) -> Result<bool> {
+    let _lock = lock_rlm_subagent_display(child_session_dir)?;
+    let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
+        return Ok(false);
+    };
+    if display.child_id != child_id || matches!(display.status.as_str(), "completed" | "deleted") {
+        return Ok(false);
+    }
+    display.status = "error".to_string();
+    display.error = Some(error.to_string());
+    if let Some(kind) = pending_parent_notice_kind {
+        display.pending_parent_notice = true;
+        display.pending_parent_notice_kind = Some(kind.to_string());
+    }
+    write_rlm_subagent_display_locked(&display)
+}
+
+/// # Errors
+pub fn clear_rlm_subagent_pending_parent_notice(
+    child_session_dir: &Path,
+    child_id: &str,
+) -> Result<bool> {
+    let _lock = lock_rlm_subagent_display(child_session_dir)?;
+    let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
+        return Ok(false);
+    };
+    if display.child_id != child_id || !display.pending_parent_notice {
+        return Ok(false);
+    }
+    display.pending_parent_notice = false;
+    display.pending_parent_notice_kind = None;
+    write_rlm_subagent_display_locked(&display)
+}
+
+fn lock_rlm_subagent_display(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("rlm-subagent.json.lock"))?;
+    pa_core::platform::lock_exclusive(&lock_file)?;
+    Ok(lock_file)
+}
+
+/// Atomically write one child's display entry (tombstone and completion guards
+/// prevent overwriting deleted or completed children).
 ///
 /// # Errors
 ///
-/// Returns an error on a display-dir, serialization, or temp-write failure.
+/// Returns an error on a display-dir, lock, serialization, or temp-write failure.
 pub fn write_rlm_subagent_display(entry: &RlmSubagentDisplayEntry) -> Result<bool> {
+    let dir = Path::new(&entry.session_dir);
+    let _lock = lock_rlm_subagent_display(dir)?;
+    write_rlm_subagent_display_locked(entry)
+}
+
+fn write_rlm_subagent_display_locked(entry: &RlmSubagentDisplayEntry) -> Result<bool> {
+    let current = read_rlm_subagent_display(Path::new(&entry.session_dir));
     if entry.status != "deleted"
-        && read_rlm_subagent_display(Path::new(&entry.session_dir))
-            .is_some_and(|current| current.status == "deleted")
+        && current
+            .as_ref()
+            .is_some_and(|existing| existing.status == "deleted")
+    {
+        return Ok(false);
+    }
+    if entry.status == "error"
+        && current
+            .as_ref()
+            .is_some_and(|existing| existing.status == "completed")
+    {
+        return Ok(false);
+    }
+    if matches!(entry.status.as_str(), "running" | "completed")
+        && current
+            .as_ref()
+            .is_some_and(|existing| existing.status == "error")
     {
         return Ok(false);
     }

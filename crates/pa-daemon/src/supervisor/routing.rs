@@ -771,7 +771,17 @@ impl Supervisor {
                     (descriptor.pid, descriptor.process_start_id.clone())
                 };
                 if super::worker_lifecycle::worker_process_gone(pid, start_id).await {
+                    let child_descriptor = resident.descriptor.lock().await.clone();
                     let _ = self.finish_plain_kill_stop(&resident, rest).await;
+                    if !rest.contains_key("rlmLedgerDelete") {
+                        self.notify_parent_of_child_termination(
+                            &child_descriptor,
+                            "exited",
+                            "Child worker stopped externally".to_string(),
+                            true,
+                        )
+                        .await;
+                    }
                     return (
                         vec![response_line(&response_success(
                             Some(&command_id),
@@ -1092,7 +1102,17 @@ impl Supervisor {
                     // TS's root-kill `finally`: the stop completes on a rejected or timed-out
                     // forward too; the marker-carrying child closes keep the success gate.
                     if plain_kill {
+                        let child_descriptor = resident.descriptor.lock().await.clone();
                         let _ = self.finish_plain_kill_stop(&resident, rest).await;
+                        if !rest.contains_key("rlmLedgerDelete") {
+                            self.notify_parent_of_child_termination(
+                                &child_descriptor,
+                                "exited",
+                                "Child worker stopped externally".to_string(),
+                                true,
+                            )
+                            .await;
+                        }
                     } else if response.success {
                         // A cascade-stop failure is observable (logged) instead of silently
                         // skipping the retire/registry/passivation tail.
@@ -1164,9 +1184,20 @@ impl Supervisor {
                             let descriptor = resident.descriptor.lock().await;
                             (descriptor.pid, descriptor.process_start_id.clone())
                         };
+                        let child_descriptor = resident.descriptor.lock().await.clone();
                         let worker_already_gone =
                             super::worker_lifecycle::worker_process_gone(pid, start_id).await;
                         let stopped = self.finish_plain_kill_stop(&resident, rest).await;
+                        if (stopped || worker_already_gone) && !rest.contains_key("rlmLedgerDelete")
+                        {
+                            self.notify_parent_of_child_termination(
+                                &child_descriptor,
+                                "exited",
+                                "Child worker stopped externally".to_string(),
+                                true,
+                            )
+                            .await;
+                        }
                         if worker_already_gone && stopped {
                             return (
                                 vec![response_line(&response_success(

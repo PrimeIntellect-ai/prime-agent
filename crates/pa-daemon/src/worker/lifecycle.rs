@@ -275,7 +275,17 @@ impl Worker {
             .as_ref()
             .and_then(|engine| engine.children.clone())
         {
-            children.reseed_from_ledger().await;
+            let pending_notices = children.reseed_from_ledger().await;
+            for (child_dir, child_id, notice) in pending_notices {
+                if self.admit_internal_child_status_notice(notice, true) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                            &child_dir, &child_id,
+                        );
+                    })
+                    .await;
+                }
+            }
         }
     }
 

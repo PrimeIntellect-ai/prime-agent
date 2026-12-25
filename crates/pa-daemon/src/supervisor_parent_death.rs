@@ -40,6 +40,14 @@ impl Supervisor {
         let mut closed = 0usize;
         let mut unclosed: Vec<Arc<ResidentWorker>> = Vec::new();
         for child in children {
+            let child_descriptor = child.descriptor.lock().await.clone();
+            self.notify_parent_of_child_termination(
+                &child_descriptor,
+                "failed",
+                "Closed because parent worker exited unexpectedly".to_string(),
+                false,
+            )
+            .await;
             if self.close_dead_child(&child).await {
                 closed += 1;
             } else {
@@ -140,6 +148,56 @@ impl Supervisor {
     /// The resident workers whose durable create names the dead worker as their RLM
     /// parent. The join is the metadata's `parentActiveSessionId` alone: a resumed or
     /// forked copy of the parent's session must never adopt another worker's children.
+    pub(crate) async fn notify_parent_of_child_termination(
+        self: &Arc<Self>,
+        child_descriptor: &DaemonWorkerDescriptor,
+        kind: &'static str,
+        reason: String,
+        parent_is_alive: bool,
+    ) {
+        let Some(info) = child_termination_target(child_descriptor) else {
+            return;
+        };
+        if let Some(child_dir) = info.child_session_dir.clone() {
+            let child_id = info.child_id.clone();
+            let reason_disk = reason.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
+                    std::path::Path::new(&child_dir),
+                    &child_id,
+                    &reason_disk,
+                    Some(kind),
+                );
+            })
+            .await;
+        }
+        if !parent_is_alive {
+            return;
+        }
+        let Ok(parent) = self.registry.resolve(&info.parent_active_session_id).await else {
+            return;
+        };
+        let supervisor = Arc::clone(self);
+        let payload = json!({
+            "childId": info.child_id,
+            "activeSessionId": info.child_active_session_id,
+            "sessionName": info.session_name,
+            "kind": kind,
+            "reason": reason,
+        });
+        tokio::spawn(async move {
+            let _ = supervisor
+                .route_command_typed(
+                    &parent,
+                    "worker_child_terminated",
+                    payload,
+                    ROUTE_TIMEOUT_MS,
+                    RouteAdmission::SupervisorInternal,
+                )
+                .await;
+        });
+    }
+
     async fn resident_children_of(&self, parent: &Arc<ResidentWorker>) -> Vec<Arc<ResidentWorker>> {
         let parent_id = {
             let descriptor = parent.descriptor.lock().await;
@@ -162,6 +220,49 @@ impl Supervisor {
 
 /// Whether one resident's durable create names `parent_id` as its RLM parent. Top-level
 /// and depth-0 roots never match.
+struct ChildTerminationTarget {
+    parent_active_session_id: String,
+    child_id: String,
+    child_active_session_id: String,
+    session_name: String,
+    child_session_dir: Option<String>,
+}
+
+fn child_termination_target(descriptor: &DaemonWorkerDescriptor) -> Option<ChildTerminationTarget> {
+    let rest = &descriptor.create_command.rest;
+    let meta = rest.get("runtimeMetadata")?;
+    let parent_active_session_id = meta
+        .get("parentActiveSessionId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let child_id = rest
+        .get("rlmChildId")
+        .or_else(|| meta.get("rlmChildId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?
+        .to_string();
+    let session_name = rest
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&child_id)
+        .to_string();
+    let child_session_dir = descriptor
+        .create_command
+        .session_path
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).parent())
+        .map(|dir| dir.to_string_lossy().into_owned());
+    Some(ChildTerminationTarget {
+        parent_active_session_id,
+        child_id,
+        child_active_session_id: descriptor.root_active_session_id.clone(),
+        session_name,
+        child_session_dir,
+    })
+}
+
 fn child_names_parent(descriptor: &DaemonWorkerDescriptor, parent_id: &str) -> bool {
     descriptor
         .create_command
@@ -228,5 +329,135 @@ mod tests {
         // parent link.
         let root = descriptor(Some(json!({ "kind": "root" })));
         assert!(!child_names_parent(&root, "parent-root"));
+    }
+
+    #[tokio::test]
+    async fn notify_parent_of_child_termination_persists_error_and_reseed_delivers_notice_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        let child_dir = dir.path().join("child-session");
+        std::fs::create_dir_all(&child_dir).expect("child dir");
+        let child_file = child_dir.join("child.jsonl");
+        let display = crate::rlm_ledger::RlmSubagentDisplayEntry {
+            type_tag: "rlm_subagent".to_string(),
+            child_id: "sub-crash-1".to_string(),
+            session_name: "worker-crash".to_string(),
+            session_dir: child_dir.to_string_lossy().into_owned(),
+            session_file: child_file.to_string_lossy().into_owned(),
+            rlm_parent_node_id: None,
+            prompt: Some("work".to_string()),
+            spawn_code: None,
+            model: None,
+            status: "running".to_string(),
+            created_at: 1,
+            error: None,
+            pending_parent_notice: false,
+            pending_parent_notice_kind: None,
+        };
+        crate::rlm_ledger::write_rlm_subagent_display(&display).expect("write display");
+
+        let supervisor = Arc::new(
+            Supervisor::new(crate::supervisor::SupervisorOptions {
+                socket_path: dir.path().join("daemon.sock"),
+                agent_dir,
+            })
+            .expect("supervisor"),
+        );
+
+        let mut child_desc = descriptor(Some(json!({
+            "parentActiveSessionId": "parent-root",
+            "rlmChildId": "sub-crash-1",
+        })));
+        child_desc.create_command.session_path = Some(child_file.to_string_lossy().into_owned());
+        child_desc
+            .create_command
+            .rest
+            .insert("rlmChildId".to_string(), json!("sub-crash-1"));
+        child_desc
+            .create_command
+            .rest
+            .insert("name".to_string(), json!("worker-crash"));
+
+        supervisor
+            .notify_parent_of_child_termination(
+                &child_desc,
+                "failed",
+                "Closed because parent worker exited unexpectedly".to_string(),
+                false,
+            )
+            .await;
+        let saved =
+            crate::rlm_ledger::read_rlm_subagent_display(&child_dir).expect("read updated display");
+        assert_eq!(saved.status, "error");
+        assert_eq!(
+            saved.error.as_deref(),
+            Some("Closed because parent worker exited unexpectedly")
+        );
+        assert!(saved.pending_parent_notice);
+
+        assert!(crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+            &child_dir,
+            "sub-crash-1"
+        )
+        .expect("clear pending"));
+        let after_clear =
+            crate::rlm_ledger::read_rlm_subagent_display(&child_dir).expect("read cleared display");
+        assert_eq!(after_clear.status, "error");
+        assert_eq!(
+            after_clear.error.as_deref(),
+            Some("Closed because parent worker exited unexpectedly")
+        );
+        assert!(!after_clear.pending_parent_notice);
+        assert!(
+            !crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(&child_dir, "sub-crash-1")
+                .expect("second clear is no-op")
+        );
+
+        // Error entries cannot be overwritten by stale completed writes.
+        let mut stale_completed = after_clear;
+        stale_completed.status = "completed".to_string();
+        stale_completed.error = None;
+        assert!(
+            !crate::rlm_ledger::write_rlm_subagent_display(&stale_completed)
+                .expect("stale completed rejected over error")
+        );
+
+        // Completed children must never be overwritten as failures.
+        let completed_dir = dir.path().join("completed-child");
+        std::fs::create_dir_all(&completed_dir).expect("completed dir");
+        let completed_entry = crate::rlm_ledger::RlmSubagentDisplayEntry {
+            type_tag: "rlm_subagent".to_string(),
+            child_id: "sub-done-1".to_string(),
+            session_name: "worker-done".to_string(),
+            session_dir: completed_dir.to_string_lossy().into_owned(),
+            session_file: completed_dir
+                .join("child.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            rlm_parent_node_id: None,
+            prompt: Some("work".to_string()),
+            spawn_code: None,
+            model: None,
+            status: "completed".to_string(),
+            created_at: 2,
+            error: None,
+            pending_parent_notice: false,
+            pending_parent_notice_kind: None,
+        };
+        assert!(
+            crate::rlm_ledger::write_rlm_subagent_display(&completed_entry)
+                .expect("write completed")
+        );
+        assert!(!crate::rlm_ledger::record_rlm_subagent_display_error(
+            &completed_dir,
+            "sub-done-1",
+            "Child worker stopped externally",
+            Some("exited"),
+        )
+        .expect("completed guard"));
+        let kept = crate::rlm_ledger::read_rlm_subagent_display(&completed_dir).expect("read kept");
+        assert_eq!(kept.status, "completed");
+        assert!(kept.error.is_none());
+        assert!(!kept.pending_parent_notice);
     }
 }

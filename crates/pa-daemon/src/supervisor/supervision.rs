@@ -261,6 +261,7 @@ impl Supervisor {
                 let owner_pid = descriptor.pid as u32;
                 let owner_start_id = descriptor.process_start_id.clone();
                 let _ = persist_worker(&resident.descriptor_path, &descriptor);
+                let give_up_descriptor = descriptor.clone();
                 drop(descriptor);
                 // The give-up settles its own revival evidence: the journal's busy records
                 // are what a later boot reads as "interrupted live work" — the give-up
@@ -305,6 +306,13 @@ impl Supervisor {
                     "session worker {} failed after {failures} consecutive failures",
                     resident.worker_id
                 ));
+                self.notify_parent_of_child_termination(
+                    &give_up_descriptor,
+                    "failed",
+                    format!("Child worker failed after {failures} consecutive crashes"),
+                    true,
+                )
+                .await;
                 return;
             }
             let backoff_ms = (BASE_BACKOFF_MS << (failures - 1).min(7)).min(MAX_BACKOFF_MS);
