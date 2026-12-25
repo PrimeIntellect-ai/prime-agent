@@ -820,6 +820,20 @@ fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
     core.active_session_id = "s-mid".to_string();
     core.busy = true;
     core.turn_started = true;
+    core.unaccepted_turn_tail = Some((
+        crate::worker::Lane::Steering,
+        vec![crate::journal::WorkerQueueItemRecord {
+            message: "unaccepted batch tail".to_string(),
+            priority: Some(QueuePriority::Human),
+            preview: None,
+            custom_message: None,
+            queue_key: None,
+            queue_visible: true,
+            policy: "queued".to_string(),
+            forced_batch: false,
+            images: Vec::new(),
+        }],
+    ));
     let core_lock = std::sync::Mutex::new(core);
 
     crate::worker::checkpoint_queue_recovery(
@@ -837,22 +851,26 @@ fn mid_turn_settle_checkpoint_and_queue_snapshot_preserve_turn_started() {
             operation: "queue_edit",
         },
     );
-    // Simulate mid-turn update_snapshot calling record_queue_snapshot.
+    // Simulate mid-turn update_snapshot calling record_queue_snapshot with current queue_lanes(&core).
+    let lanes = crate::worker::queue_lanes(&core_lock.lock().unwrap());
     recovery
         .lock()
         .unwrap()
         .as_mut()
         .unwrap()
-        .record_queue_snapshot("s-mid", &[], &[], false)
+        .record_queue_snapshot("s-mid", &lanes.steering, &lanes.follow_up, false)
         .expect("record queue snapshot");
     drop(recovery);
 
     let reopened = WorkerRecoveryJournal::open(&path).expect("reopen journal");
     let (steering, follow_up, _) = restore_queue_snapshot(&reopened, "s-mid");
     assert!(follow_up.is_empty());
-    assert_eq!(steering.len(), 1);
+    let messages: Vec<&str> = steering.iter().map(|item| item.message.as_str()).collect();
     assert_eq!(
-        steering[0].message,
-        crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT
+        messages,
+        vec![
+            crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT,
+            "unaccepted batch tail",
+        ]
     );
 }

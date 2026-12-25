@@ -88,15 +88,23 @@ impl TurnRunner {
                     inbox_hold = Some(due);
                     None
                 } else if core.steering.front().is_some() {
-                    Some((
-                        Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
-                    ))
+                    let picked = self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline);
+                    if picked.len() > 1 {
+                        core.unaccepted_turn_tail = Some((
+                            Lane::Steering,
+                            crate::worker::queue::queue_item_records(&picked),
+                        ));
+                    }
+                    Some((Lane::Steering, picked))
                 } else if core.follow_up.front().is_some() {
-                    Some((
-                        Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
-                    ))
+                    let picked = self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline);
+                    if picked.len() > 1 {
+                        core.unaccepted_turn_tail = Some((
+                            Lane::FollowUp,
+                            crate::worker::queue::queue_item_records(&picked),
+                        ));
+                    }
+                    Some((Lane::FollowUp, picked))
                 } else {
                     core.busy = false;
                     None
@@ -564,30 +572,13 @@ impl TurnRunner {
         let herdr_run_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let herdr_run_end_seen = Arc::clone(&herdr_run_end);
         let batch_len = items.len();
-        let batch_records: Vec<crate::journal::WorkerQueueItemRecord> = items
-            .iter()
-            .map(|item| crate::journal::WorkerQueueItemRecord {
-                message: item.message.clone(),
-                priority: Some(item.priority),
-                preview: item.preview.clone(),
-                custom_message: item.custom_message.clone(),
-                queue_key: item.queue_key.clone(),
-                queue_visible: item.queue_visible,
-                policy: item.policy.journal_value().to_string(),
-                forced_batch: item.forced_batch,
-                images: item.images.clone(),
-            })
-            .collect();
+        let batch_records = crate::worker::queue::queue_item_records(&items);
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
         // injected row or a session command's echo row is a host custom row.
         let is_session_command =
             crate::session_commands::parse_prompt_session_command(&request.message).is_some();
         let custom_accepted_row = request.custom_message.is_some() || is_session_command;
-        {
-            let mut core = self.core.lock().unwrap();
-            core.unaccepted_turn_tail = Some((lane, batch_records.clone()));
-        }
         // The arrival row's accepted transcript row consumes what it shows.
         let arrival_row = items
             .iter()
@@ -905,13 +896,13 @@ impl TurnRunner {
                         }
                         action_frame = Some(session_snapshot(&core));
                     }
-                    let tail_start = accepted_rows.min(batch_records.len());
-                    core.unaccepted_turn_tail = if tail_start < batch_records.len() {
-                        Some((lane, batch_records[tail_start..].to_vec()))
-                    } else {
-                        None
-                    };
                     if batch_input_persisted && !is_session_command {
+                        let tail_start = accepted_rows.min(batch_records.len());
+                        core.unaccepted_turn_tail = if tail_start < batch_records.len() {
+                            Some((lane, batch_records[tail_start..].to_vec()))
+                        } else {
+                            None
+                        };
                         core.turn_started = true;
                         checkpoint_turn_started = true;
                     }
@@ -930,7 +921,6 @@ impl TurnRunner {
                 let mut checkpoint_turn_settled = false;
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
-                        core.unaccepted_turn_tail = None;
                         if core.turn_started {
                             core.turn_started = false;
                             checkpoint_turn_settled = true;
@@ -958,7 +948,6 @@ impl TurnRunner {
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
-                        core.unaccepted_turn_tail = None;
                         if core.turn_started {
                             core.turn_started = false;
                             checkpoint_turn_settled = true;
