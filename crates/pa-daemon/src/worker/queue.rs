@@ -332,13 +332,13 @@ pub(crate) fn checkpoint_queue_recovery(
         // or a crash in that window parks live work.
         QueueCheckpoint::Settle { operation } => (
             turn_in_flight || !lanes.steering.is_empty() || !lanes.follow_up.is_empty(),
-            false,
+            active_turn_started && turn_in_flight,
             operation,
         ),
     };
     // The verdict never publishes over a snapshot that did not
     // persist: the pair rides ONE durable append.
-    let _ = journal.record_queue_checkpoint_with_turn_started(
+    let _ = journal.record_queue_checkpoint(
         &active_session_id,
         &session_id,
         session_file.as_deref(),

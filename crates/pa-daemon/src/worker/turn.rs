@@ -589,6 +589,7 @@ impl TurnRunner {
             // The picked batch's accepted rows (primary, then one per
             // batched item) that passed the abort gate and persisted.
             let mut accepted_rows = 0usize;
+            let mut batch_input_persisted = true;
             let mut active_running = false;
             // Restored next-turn rows are PREFIX rows: the "Starting" row
             // drops at the accepted row. The flip closure reads the flag
@@ -791,7 +792,13 @@ impl TurnRunner {
                     | EngineEvent::AssistantMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry("message", json!({ "message": message }));
+                            if store
+                                .persist_entry("message", json!({ "message": message }))
+                                .is_err()
+                                && matches!(event, EngineEvent::UserMessage(_))
+                            {
+                                batch_input_persisted = false;
+                            }
                         }
                     }
                     // The in-flight tool-call set, updated under the same core lock
@@ -808,15 +815,21 @@ impl TurnRunner {
                     }
                     EngineEvent::CustomMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry(
-                                "custom_message",
-                                json!({
-                                    "customType": message.get("customType").cloned().unwrap_or(Value::Null),
-                                    "content": message.get("content").cloned().unwrap_or(Value::Null),
-                                    "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
-                                    "details": message.get("details").cloned().unwrap_or(Value::Null),
-                                }),
-                            );
+                            if store
+                                .persist_entry(
+                                    "custom_message",
+                                    json!({
+                                        "customType": message.get("customType").cloned().unwrap_or(Value::Null),
+                                        "content": message.get("content").cloned().unwrap_or(Value::Null),
+                                        "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
+                                        "details": message.get("details").cloned().unwrap_or(Value::Null),
+                                    }),
+                                )
+                                .is_err()
+                                && custom_accepted_row
+                            {
+                                batch_input_persisted = false;
+                            }
                         }
                     }
                     EngineEvent::Compaction { entry, .. } => {
@@ -864,12 +877,14 @@ impl TurnRunner {
                         consume_shown_inbox_items_locked(&mut core, &inbox_arrivals, inbox);
                     }
                     if accepted_rows == 1 {
-                        core.turn_started = true;
-                        checkpoint_turn_started = true;
                         if let Some(active) = core.active_action.as_mut() {
                             active.phase = "committing".to_string();
                         }
                         action_frame = Some(session_snapshot(&core));
+                    }
+                    if accepted_rows == batch_len && batch_input_persisted {
+                        core.turn_started = true;
+                        checkpoint_turn_started = true;
                     }
                 } else if !active_running
                     && matches!(
@@ -883,8 +898,13 @@ impl TurnRunner {
                     }
                     action_frame = Some(session_snapshot(&core));
                 }
+                let mut checkpoint_turn_settled = false;
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
+                        if core.turn_started {
+                            core.turn_started = false;
+                            checkpoint_turn_settled = true;
+                        }
                         match result {
                             Ok(()) => {
                                 core.turn_completed = true;
@@ -908,6 +928,10 @@ impl TurnRunner {
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
+                        if core.turn_started {
+                            core.turn_started = false;
+                            checkpoint_turn_settled = true;
+                        }
                         core.last_turn_error = None;
                         Some(TurnSettle::Aborted)
                     }
@@ -1258,6 +1282,14 @@ impl TurnRunner {
                         &turn_core,
                         QueueCheckpoint::TurnStarted {
                             operation: "turn_started",
+                        },
+                    );
+                } else if checkpoint_turn_settled {
+                    checkpoint_queue_recovery(
+                        &turn_recovery,
+                        &turn_core,
+                        QueueCheckpoint::Settle {
+                            operation: "turn_end",
                         },
                     );
                 }

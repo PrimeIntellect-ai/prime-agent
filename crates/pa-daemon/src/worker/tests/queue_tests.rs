@@ -681,10 +681,11 @@ fn crash_after_turn_started_restores_continuation_prompt_and_preserves_unstarted
                 &[prompt1],
                 &[],
                 false,
+                false,
             )
             .expect("admit prompt1");
         journal
-            .record_queue_checkpoint_with_turn_started(
+            .record_queue_checkpoint(
                 "s-crash",
                 "sess-1",
                 None,
@@ -697,7 +698,7 @@ fn crash_after_turn_started_restores_continuation_prompt_and_preserves_unstarted
             )
             .expect("turn started");
         journal
-            .record_queue_checkpoint_with_turn_started(
+            .record_queue_checkpoint(
                 "s-crash",
                 "sess-1",
                 None,
@@ -755,6 +756,7 @@ fn crash_before_turn_started_replays_original_unstarted_prompt_verbatim() {
                 &[prompt1],
                 &[],
                 false,
+                false,
             )
             .expect("admit prompt");
     }
@@ -773,7 +775,7 @@ fn settled_turn_clears_turn_started_recovery_marker() {
     {
         let mut journal = WorkerRecoveryJournal::open(&path).expect("open journal");
         journal
-            .record_queue_checkpoint_with_turn_started(
+            .record_queue_checkpoint(
                 "s-settled",
                 "sess-3",
                 None,
@@ -786,7 +788,7 @@ fn settled_turn_clears_turn_started_recovery_marker() {
             )
             .expect("turn started");
         journal
-            .record_queue_checkpoint_with_turn_started(
+            .record_queue_checkpoint(
                 "s-settled",
                 "sess-3",
                 None,

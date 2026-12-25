@@ -458,6 +458,7 @@ impl Worker {
                     &lanes.steering,
                     &lanes.follow_up,
                     /*suspended*/ false,
+                    /*turn_started*/ core.turn_started,
                 ) {
                     eprintln!("pa-daemon: queue resume checkpoint failed: {error:#}");
                     return response_failure(
