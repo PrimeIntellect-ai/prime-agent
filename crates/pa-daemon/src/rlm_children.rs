@@ -870,7 +870,9 @@ impl SupervisorChildSessions {
 
     /// Rebuild the children registry from the spawn ledger (a restarted
     /// parent lists its ledger children again).
-    pub async fn reseed_from_ledger(&self) -> Vec<pa_types::session::CustomMessage> {
+    pub async fn reseed_from_ledger(
+        &self,
+    ) -> Vec<(std::path::PathBuf, String, pa_types::session::CustomMessage)> {
         self.inner.reseed_from_ledger().await
     }
 

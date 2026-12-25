@@ -365,7 +365,8 @@ impl Worker {
     pub(crate) fn admit_internal_child_status_notice(
         &self,
         message: pa_types::session::CustomMessage,
-    ) {
+        preserve_suspended: bool,
+    ) -> bool {
         let content = match &message.content {
             pa_types::ai::UserContent::Text(text) => text.clone(),
             pa_types::ai::UserContent::Blocks(blocks) => blocks
@@ -378,19 +379,45 @@ impl Worker {
                 .join("\n"),
         };
         if content.is_empty() {
-            return;
+            return false;
         }
         let wire = serde_json::to_value(pa_types::session::AgentMessage::Custom(message))
             .unwrap_or(Value::Null);
+        if preserve_suspended {
+            let mut core = self.core.lock().unwrap();
+            if core.queued_input_suspended {
+                core.follow_up.push_back(QueuedItem {
+                    priority: QueuePriority::Background,
+                    preview: None,
+                    message: content,
+                    custom_message: Some(wire),
+                    agent_message: None,
+                    queue_key: None,
+                    admission_id: None,
+                    images: Vec::new(),
+                    done: None,
+                    queue_visible: true,
+                    policy: TurnPolicy::Injected,
+                    forced_batch: false,
+                });
+                drop(core);
+                self.checkpoint_queue(QueueCheckpoint::Admitted {
+                    operation: "follow_up",
+                });
+                let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
+                return true;
+            }
+        }
         let nonce = crate::child_status_notices::mint();
-        let _ = self.handle_queue(
+        self.handle_queue(
             &json!({
                 "message": content,
                 "customMessage": wire,
                 "rlmNoticeNonce": nonce,
             }),
             Lane::FollowUp,
-        );
+        )
+        .success
     }
 
     pub(crate) async fn handle_worker_child_terminated(&self, payload: &Value) -> DaemonResponse {
@@ -430,7 +457,7 @@ impl Worker {
         };
         let delivered = notice.is_some();
         if let Some(message) = notice {
-            self.admit_internal_child_status_notice(message);
+            self.admit_internal_child_status_notice(message, false);
         }
         response_success(
             None,

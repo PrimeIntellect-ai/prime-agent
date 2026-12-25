@@ -971,39 +971,87 @@ impl SupervisorChildSessionsInner {
             found
         };
         let record = record?;
-        let (session_dir, resolved_child_id, message) = {
-            let mut guard = record.lock().await;
-            if !should_mark_error(&guard) || guard.notice_delivered || guard.factory {
-                return None;
-            }
-            guard.notice_delivered = true;
-            guard.run.apply(RunEvent::Failed(reason.to_string()));
-            let effective_name = if guard.session_name.is_empty() {
-                session_name
+        let (session_file_for_text, pre_session_dir, pre_child_id) = {
+            let guard = record.lock().await;
+            let file = if guard.answer_captured && guard.answer_preview.is_some() {
+                None
             } else {
-                guard.session_name.as_str()
+                guard.session_file.clone().filter(|path| !path.is_empty())
             };
-            let message = if kind == "exited" {
-                let notice = RlmChildTerminalNotice::Cancelled {
-                    child_id: guard.rlm_child_id.clone(),
-                    session_name: effective_name.to_string(),
-                    reason: Some(reason.to_string()),
-                };
-                create_rlm_child_terminal_notice(&notice, now_ms())
-            } else {
-                create_rlm_child_failure_message(
-                    &guard.rlm_child_id,
-                    effective_name,
-                    reason,
-                    now_ms(),
-                )
-            };
-            (
-                guard.session_dir.clone(),
-                guard.rlm_child_id.clone(),
-                message,
-            )
+            (file, guard.session_dir.clone(), guard.rlm_child_id.clone())
         };
+        let exit_text = match session_file_for_text {
+            Some(path) => tokio::task::spawn_blocking(move || last_assistant_text_from_file(&path))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let (claimed, session_dir, resolved_child_id, is_factory, is_refine, message) = {
+            let mut guard = record.lock().await;
+            if !should_mark_error(&guard) || guard.notice_delivered {
+                (
+                    false,
+                    pre_session_dir,
+                    pre_child_id,
+                    guard.factory,
+                    guard.refine_child,
+                    None,
+                )
+            } else {
+                guard.notice_delivered = true;
+                if let Some(text) = exit_text {
+                    if !guard.answer_captured || guard.answer_preview.is_none() {
+                        guard.answer_preview = Some(compact_rlm_text(&text));
+                        guard.answer_text = Some(cap_text(&text, ANSWER_TEXT_MAX_CHARS));
+                        guard.answer_captured = true;
+                    }
+                }
+                guard.run.apply(RunEvent::Failed(reason.to_string()));
+                let effective_name = if guard.session_name.is_empty() {
+                    session_name
+                } else {
+                    guard.session_name.as_str()
+                };
+                let message = if guard.factory || guard.refine_child {
+                    None
+                } else if kind == "exited" {
+                    let notice = RlmChildTerminalNotice::Cancelled {
+                        child_id: guard.rlm_child_id.clone(),
+                        session_name: effective_name.to_string(),
+                        reason: Some(reason.to_string()),
+                    };
+                    Some(create_rlm_child_terminal_notice(&notice, now_ms()))
+                } else {
+                    Some(create_rlm_child_failure_message(
+                        &guard.rlm_child_id,
+                        effective_name,
+                        reason,
+                        now_ms(),
+                    ))
+                };
+                (
+                    true,
+                    guard.session_dir.clone(),
+                    guard.rlm_child_id.clone(),
+                    guard.factory,
+                    guard.refine_child,
+                    message,
+                )
+            }
+        };
+        if !claimed {
+            if !session_dir.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                        Path::new(&session_dir),
+                        &resolved_child_id,
+                    );
+                })
+                .await;
+            }
+            return None;
+        }
         if !session_dir.is_empty() {
             let reason_owned = reason.to_string();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1022,10 +1070,13 @@ impl SupervisorChildSessionsInner {
         }
         self.emit_child_update(&record).await;
         self.record_child_return(&record).await;
+        if is_refine && !is_factory {
+            let _ = self.deliver_refine_outcome(&record).await;
+        }
         self.fire_settle_hook(&record).await;
         self.settle_notify.notify_waiters();
         self.retire_refine_child_record(&record).await;
-        Some(message)
+        message
     }
 
     pub(super) async fn deliver_terminal_notice(

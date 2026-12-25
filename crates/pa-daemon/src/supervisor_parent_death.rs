@@ -411,5 +411,22 @@ mod tests {
             !crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(&child_dir, "sub-crash-1")
                 .expect("second clear is no-op")
         );
+
+        // Completed children must never be overwritten as failures.
+        let mut completed = after_clear;
+        completed.status = "completed".to_string();
+        completed.error = None;
+        crate::rlm_ledger::write_rlm_subagent_display(&completed).expect("write completed");
+        assert!(!crate::rlm_ledger::record_rlm_subagent_display_error(
+            &child_dir,
+            "sub-crash-1",
+            "Child worker stopped externally",
+            true,
+        )
+        .expect("completed guard"));
+        let kept = crate::rlm_ledger::read_rlm_subagent_display(&child_dir).expect("read kept");
+        assert_eq!(kept.status, "completed");
+        assert!(kept.error.is_none());
+        assert!(!kept.pending_parent_notice);
     }
 }

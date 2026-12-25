@@ -471,7 +471,9 @@ impl SupervisorChildSessionsInner {
     /// `listPassiveRlmSubagents`): a restarted parent worker lists its
     /// non-deleted ledger children again, addressed by their durable
     /// session ids. Every reseeded row is settled (nothing is owed).
-    pub(super) async fn reseed_from_ledger(&self) -> Vec<pa_types::session::CustomMessage> {
+    pub(super) async fn reseed_from_ledger(
+        &self,
+    ) -> Vec<(PathBuf, String, pa_types::session::CustomMessage)> {
         let Some(parent_file) = self
             .identity
             .lock()
@@ -519,7 +521,10 @@ fn ledger_child_records(
     agent_dir: &Path,
     supervisor_socket: &Path,
     parent_file: &Path,
-) -> (Vec<ChildRecord>, Vec<pa_types::session::CustomMessage>) {
+) -> (
+    Vec<ChildRecord>,
+    Vec<(PathBuf, String, pa_types::session::CustomMessage)>,
+) {
     let Some(sessions_dir) = crate::descriptor::load_supervisor_config(
         &crate::descriptor::descriptor_dir(agent_dir, supervisor_socket)
             .join(crate::descriptor::SUPERVISOR_CONFIG_FILE_NAME),
@@ -628,21 +633,21 @@ fn ledger_child_records(
         if let Some(display) = display.as_ref() {
             if display.pending_parent_notice && !edge.decision_child && edge.factory.is_none() {
                 if let Some(child_dir) = child.parent() {
-                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
-                        child_dir,
-                        &display.child_id,
-                    );
+                    let reason = display
+                        .error
+                        .as_deref()
+                        .unwrap_or("Child worker exited unexpectedly");
+                    pending_notices.push((
+                        child_dir.to_path_buf(),
+                        display.child_id.clone(),
+                        super::create_rlm_child_failure_message(
+                            &display.child_id,
+                            &display.session_name,
+                            reason,
+                            super::now_ms(),
+                        ),
+                    ));
                 }
-                let reason = display
-                    .error
-                    .as_deref()
-                    .unwrap_or("Child worker exited unexpectedly");
-                pending_notices.push(super::create_rlm_child_failure_message(
-                    &display.child_id,
-                    &display.session_name,
-                    reason,
-                    super::now_ms(),
-                ));
             }
         }
     }
