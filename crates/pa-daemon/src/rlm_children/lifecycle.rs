@@ -643,10 +643,16 @@ impl SupervisorChildSessionsInner {
                 if busy {
                     continue;
                 }
-                // If an external termination notification already claimed and
-                // ran the settle tail, do not duplicate the return edge or hook.
-                if record.lock().await.notice_delivered {
-                    return;
+                // Atomically claim settle-tail ownership so `watch_child_settle`
+                // and `notify_child_terminated` never duplicate the return edge
+                // or hook, while provisional `cancel_child_run` (`notice_delivered`)
+                // still keeps the watcher alive if the abort is refused.
+                {
+                    let mut guard = record.lock().await;
+                    if guard.settle_tail_claimed {
+                        return;
+                    }
+                    guard.settle_tail_claimed = true;
                 }
                 // TS records the return before delivering the notice: the
                 // pending edge must be on the parent's ledger before the
@@ -695,6 +701,7 @@ impl SupervisorChildSessionsInner {
                     self.retire_refine_child_record(record).await;
                     return;
                 }
+                record.lock().await.settle_tail_claimed = false;
                 continue;
             }
             // Still running (a timed-out slice or a re-queued continuation):
@@ -1000,7 +1007,7 @@ impl SupervisorChildSessionsInner {
         };
         let (claimed, session_dir, resolved_child_id, is_factory, is_refine, message) = {
             let mut guard = record.lock().await;
-            if !should_mark_error(&guard) || guard.notice_delivered {
+            if !should_mark_error(&guard) || guard.notice_delivered || guard.settle_tail_claimed {
                 (
                     false,
                     pre_session_dir,
@@ -1011,6 +1018,7 @@ impl SupervisorChildSessionsInner {
                 )
             } else {
                 guard.notice_delivered = true;
+                guard.settle_tail_claimed = true;
                 if let Some(text) = exit_text {
                     if !guard.answer_captured || guard.answer_preview.is_none() {
                         guard.answer_preview = Some(compact_rlm_text(&text));

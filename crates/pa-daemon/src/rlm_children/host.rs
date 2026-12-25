@@ -318,6 +318,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     live_observation: None,
                     direct_observation: Arc::new(Mutex::new(())),
                     notice_delivered: false,
+        settle_tail_claimed: false,
                     factory: request.factory.is_some(),
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,

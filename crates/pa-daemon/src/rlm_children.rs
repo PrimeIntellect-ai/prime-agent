@@ -199,6 +199,7 @@ struct ChildRecord {
     /// The terminal notice was claimed: exactly one of the settle watcher,
     /// the delete path, or a late natural settle delivers it.
     notice_delivered: bool,
+    settle_tail_claimed: bool,
     /// A factory state's child: the factory reads its settle through
     /// collect, so no terminal notice reaches the parent conversation.
     factory: bool,
@@ -1165,6 +1166,7 @@ impl SupervisorChildSessions {
                 live_observation: None,
                 direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
+                settle_tail_claimed: false,
                 factory: false,
                 factory_task_busy: None,
                 refine_child: false,
