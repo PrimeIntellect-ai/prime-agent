@@ -622,6 +622,8 @@ impl Supervisor {
             model: display.as_ref().and_then(|entry| entry.model.clone()),
             status: "deleted".to_string(),
             created_at: display.as_ref().map_or(0, |entry| entry.created_at),
+            error: None,
+            pending_parent_notice: false,
         };
         if let Err(error) = crate::rlm_ledger::write_rlm_subagent_display(&tombstone) {
             self.log_line(&format!(

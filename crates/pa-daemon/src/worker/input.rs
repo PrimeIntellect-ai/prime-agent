@@ -362,6 +362,83 @@ impl Worker {
     /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue
     /// it on the requested lane with the `agent_message` custom row (the turn renders
     /// the collapsed card). Answers `queued` when running, else `delivered`.
+    pub(crate) fn admit_internal_child_status_notice(
+        &self,
+        message: pa_types::session::CustomMessage,
+    ) {
+        let content = match &message.content {
+            pa_types::ai::UserContent::Text(text) => text.clone(),
+            pa_types::ai::UserContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    pa_types::ai::UserContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        if content.is_empty() {
+            return;
+        }
+        let wire = serde_json::to_value(pa_types::session::AgentMessage::Custom(message))
+            .unwrap_or(Value::Null);
+        let nonce = crate::child_status_notices::mint();
+        let _ = self.handle_queue(
+            &json!({
+                "message": content,
+                "customMessage": wire,
+                "rlmNoticeNonce": nonce,
+            }),
+            Lane::FollowUp,
+        );
+    }
+
+    pub(crate) async fn handle_worker_child_terminated(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("worker_child_terminated") {
+            return response;
+        }
+        let child_id = payload
+            .get("childId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let active_session_id = payload
+            .get("activeSessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let session_name = payload
+            .get("sessionName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let kind = payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let reason = payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Child worker exited unexpectedly");
+        let notice = if let Some(children) = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.children.clone())
+        {
+            children
+                .notify_child_terminated(child_id, active_session_id, session_name, kind, reason)
+                .await
+        } else {
+            None
+        };
+        let delivered = notice.is_some();
+        if let Some(message) = notice {
+            self.admit_internal_child_status_notice(message);
+        }
+        response_success(
+            None,
+            "worker_child_terminated",
+            Some(json!({ "delivered": delivered })),
+        )
+    }
+
     pub(crate) fn handle_worker_deliver_message(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("worker_deliver_message") {
             return response;

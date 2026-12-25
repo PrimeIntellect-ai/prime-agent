@@ -471,7 +471,7 @@ impl SupervisorChildSessionsInner {
     /// `listPassiveRlmSubagents`): a restarted parent worker lists its
     /// non-deleted ledger children again, addressed by their durable
     /// session ids. Every reseeded row is settled (nothing is owed).
-    pub(super) async fn reseed_from_ledger(&self) {
+    pub(super) async fn reseed_from_ledger(&self) -> Vec<pa_types::session::CustomMessage> {
         let Some(parent_file) = self
             .identity
             .lock()
@@ -479,12 +479,12 @@ impl SupervisorChildSessionsInner {
             .session_file
             .clone()
         else {
-            return;
+            return Vec::new();
         };
         let agent_dir = self.agent_dir.clone();
         let supervisor_socket = self.link.socket_path().clone();
         let parent_file_read = parent_file.clone();
-        let records = tokio::task::spawn_blocking(move || {
+        let (records, pending_notices) = tokio::task::spawn_blocking(move || {
             ledger_child_records(&agent_dir, &supervisor_socket, Path::new(&parent_file_read))
         })
         .await
@@ -499,13 +499,14 @@ impl SupervisorChildSessionsInner {
             .as_deref()
             != Some(parent_file.as_str())
         {
-            return;
+            return Vec::new();
         }
         children.extend(
             records
                 .into_iter()
                 .map(|record| Arc::new(Mutex::new(record))),
         );
+        pending_notices
     }
 }
 
@@ -518,14 +519,14 @@ fn ledger_child_records(
     agent_dir: &Path,
     supervisor_socket: &Path,
     parent_file: &Path,
-) -> Vec<ChildRecord> {
+) -> (Vec<ChildRecord>, Vec<pa_types::session::CustomMessage>) {
     let Some(sessions_dir) = crate::descriptor::load_supervisor_config(
         &crate::descriptor::descriptor_dir(agent_dir, supervisor_socket)
             .join(crate::descriptor::SUPERVISOR_CONFIG_FILE_NAME),
         supervisor_socket,
     )
     .and_then(|config| config.default_session_dir) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let ledger =
         crate::rlm_ledger::RlmSpawnLedger::new(agent_dir, Path::new(&sessions_dir), |_| {});
@@ -536,6 +537,7 @@ fn ledger_child_records(
             Vec::new()
         });
     let mut records = Vec::new();
+    let mut pending_notices = Vec::new();
     for edge in edges {
         let child = PathBuf::from(&edge.child);
         let session_id = child
@@ -589,11 +591,11 @@ fn ledger_child_records(
             // state, not a crashed run. An ordinary child's running
             // display still reads as the crash it is.
             run: RunState::reseeded(
-                if display
-                    .as_ref()
-                    .is_some_and(|display| display.status == "running" && !edge.decision_child)
-                {
-                    RunVerdict::Error(None)
+                if display.as_ref().is_some_and(|display| {
+                    display.status == "error"
+                        || (display.status == "running" && !edge.decision_child)
+                }) {
+                    RunVerdict::Error(display.as_ref().and_then(|display| display.error.clone()))
                 } else {
                     RunVerdict::Done
                 },
@@ -623,6 +625,26 @@ fn ledger_child_records(
             outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         });
+        if let Some(display) = display.as_ref() {
+            if display.pending_parent_notice && !edge.decision_child && edge.factory.is_none() {
+                if let Some(child_dir) = child.parent() {
+                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                        child_dir,
+                        &display.child_id,
+                    );
+                }
+                let reason = display
+                    .error
+                    .as_deref()
+                    .unwrap_or("Child worker exited unexpectedly");
+                pending_notices.push(super::create_rlm_child_failure_message(
+                    &display.child_id,
+                    &display.session_name,
+                    reason,
+                    super::now_ms(),
+                ));
+            }
+        }
     }
-    records
+    (records, pending_notices)
 }

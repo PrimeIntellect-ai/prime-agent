@@ -275,7 +275,10 @@ impl Worker {
             .as_ref()
             .and_then(|engine| engine.children.clone())
         {
-            children.reseed_from_ledger().await;
+            let pending_notices = children.reseed_from_ledger().await;
+            for notice in pending_notices {
+                self.admit_internal_child_status_notice(notice);
+            }
         }
     }
 

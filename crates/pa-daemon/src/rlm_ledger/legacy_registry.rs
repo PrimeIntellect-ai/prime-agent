@@ -68,6 +68,10 @@ pub struct RlmSubagentDisplayEntry {
     pub status: String,
     #[serde(default)]
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_parent_notice: bool,
 }
 
 /// Read one child's display entry; `None` when absent, unreadable, or not
@@ -77,11 +81,50 @@ pub fn read_rlm_subagent_display(child_session_dir: &Path) -> Option<RlmSubagent
     let content = fs::read_to_string(child_session_dir.join("rlm-subagent.json")).ok()?;
     let entry: RlmSubagentDisplayEntry = serde_json::from_str(&content).ok()?;
     if entry.type_tag != "rlm_subagent"
-        || !matches!(entry.status.as_str(), "running" | "completed" | "deleted")
+        || !matches!(
+            entry.status.as_str(),
+            "running" | "completed" | "error" | "deleted"
+        )
     {
         return None;
     }
     Some(entry)
+}
+
+/// # Errors
+pub fn record_rlm_subagent_display_error(
+    child_session_dir: &Path,
+    child_id: &str,
+    error: &str,
+    pending_parent_notice: bool,
+) -> Result<bool> {
+    let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
+        return Ok(false);
+    };
+    if display.child_id != child_id || display.status == "deleted" {
+        return Ok(false);
+    }
+    display.status = "error".to_string();
+    display.error = Some(error.to_string());
+    if pending_parent_notice {
+        display.pending_parent_notice = true;
+    }
+    write_rlm_subagent_display(&display)
+}
+
+/// # Errors
+pub fn clear_rlm_subagent_pending_parent_notice(
+    child_session_dir: &Path,
+    child_id: &str,
+) -> Result<bool> {
+    let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
+        return Ok(false);
+    };
+    if display.child_id != child_id || !display.pending_parent_notice {
+        return Ok(false);
+    }
+    display.pending_parent_notice = false;
+    write_rlm_subagent_display(&display)
 }
 
 /// Atomically write one child's display entry (a tombstone refusal keeps the

@@ -1092,7 +1092,15 @@ impl Supervisor {
                     // TS's root-kill `finally`: the stop completes on a rejected or timed-out
                     // forward too; the marker-carrying child closes keep the success gate.
                     if plain_kill {
+                        let child_descriptor = resident.descriptor.lock().await.clone();
                         let _ = self.finish_plain_kill_stop(&resident, rest).await;
+                        self.notify_parent_of_child_termination(
+                            &child_descriptor,
+                            "exited",
+                            "Child worker stopped externally".to_string(),
+                            true,
+                        )
+                        .await;
                     } else if response.success {
                         // A cascade-stop failure is observable (logged) instead of silently
                         // skipping the retire/registry/passivation tail.

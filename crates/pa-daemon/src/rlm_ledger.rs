@@ -41,12 +41,13 @@ use replay::{
 mod legacy_registry;
 
 pub(crate) use legacy_registry::read_legacy_registry;
-#[cfg(test)]
-use legacy_registry::{legacy_registry_path, LEGACY_REGISTRY_HEADER_READ_MAX_BYTES};
 pub use legacy_registry::{
-    read_rlm_subagent_display, write_rlm_subagent_display, LegacyRlmSubagentEntry,
+    clear_rlm_subagent_pending_parent_notice, read_rlm_subagent_display,
+    record_rlm_subagent_display_error, write_rlm_subagent_display, LegacyRlmSubagentEntry,
     RlmSubagentDisplayEntry,
 };
+#[cfg(test)]
+use legacy_registry::{legacy_registry_path, LEGACY_REGISTRY_HEADER_READ_MAX_BYTES};
 
 /// Ledger files live under `<agent-dir>/rlm-ledger/`, one per sessions dir.
 pub const RLM_LEDGER_DIR: &str = "rlm-ledger";

@@ -901,9 +901,27 @@ impl SupervisorChildSessionsInner {
                 &error,
                 now_ms(),
             );
+            let error_for_disk = error.clone();
             record.run.apply(RunEvent::Failed(error));
-            message
+            (
+                message,
+                record.session_dir.clone(),
+                record.rlm_child_id.clone(),
+                error_for_disk,
+            )
         };
+        let (message, session_dir, child_id, error_for_disk) = message;
+        if !session_dir.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::rlm_ledger::record_rlm_subagent_display_error(
+                    Path::new(&session_dir),
+                    &child_id,
+                    &error_for_disk,
+                    false,
+                )
+            })
+            .await;
+        }
         self.emit_child_update(record).await;
         // TS records a failed child's return too (`recordChildReturned` in
         // the thrown-run arm): a child that committed requests before
@@ -929,6 +947,87 @@ impl SupervisorChildSessionsInner {
     /// refinement child's terminal outcome goes to the engine's refine
     /// terminal hook instead: the child's end is its refinement's outcome,
     /// never a conversation turn.
+    pub(super) async fn notify_child_terminated(
+        &self,
+        child_id: &str,
+        active_session_id: &str,
+        session_name: &str,
+        kind: &str,
+        reason: &str,
+    ) -> Option<CustomMessage> {
+        let record = {
+            let children = self.children.lock().await;
+            let mut found = None;
+            for candidate in children.iter() {
+                let guard = candidate.lock().await;
+                if (!child_id.is_empty() && guard.rlm_child_id == child_id)
+                    || (!active_session_id.is_empty()
+                        && guard.active_session_id == active_session_id)
+                {
+                    found = Some(Arc::clone(candidate));
+                    break;
+                }
+            }
+            found
+        };
+        let record = record?;
+        let (session_dir, resolved_child_id, message) = {
+            let mut guard = record.lock().await;
+            if !should_mark_error(&guard) || guard.notice_delivered || guard.factory {
+                return None;
+            }
+            guard.notice_delivered = true;
+            guard.run.apply(RunEvent::Failed(reason.to_string()));
+            let effective_name = if guard.session_name.is_empty() {
+                session_name
+            } else {
+                guard.session_name.as_str()
+            };
+            let message = if kind == "exited" {
+                let notice = RlmChildTerminalNotice::Cancelled {
+                    child_id: guard.rlm_child_id.clone(),
+                    session_name: effective_name.to_string(),
+                    reason: Some(reason.to_string()),
+                };
+                create_rlm_child_terminal_notice(&notice, now_ms())
+            } else {
+                create_rlm_child_failure_message(
+                    &guard.rlm_child_id,
+                    effective_name,
+                    reason,
+                    now_ms(),
+                )
+            };
+            (
+                guard.session_dir.clone(),
+                guard.rlm_child_id.clone(),
+                message,
+            )
+        };
+        if !session_dir.is_empty() {
+            let reason_owned = reason.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
+                    Path::new(&session_dir),
+                    &resolved_child_id,
+                    &reason_owned,
+                    false,
+                );
+                let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                    Path::new(&session_dir),
+                    &resolved_child_id,
+                );
+            })
+            .await;
+        }
+        self.emit_child_update(&record).await;
+        self.record_child_return(&record).await;
+        self.fire_settle_hook(&record).await;
+        self.settle_notify.notify_waiters();
+        self.retire_refine_child_record(&record).await;
+        Some(message)
+    }
+
     pub(super) async fn deliver_terminal_notice(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
