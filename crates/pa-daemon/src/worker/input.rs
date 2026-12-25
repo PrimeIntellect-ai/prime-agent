@@ -440,10 +440,21 @@ impl Worker {
         } else {
             None
         };
-        let delivered = notice.is_some();
-        if let Some(message) = notice {
-            self.admit_internal_child_status_notice(message, false);
-        }
+        let delivered = if let Some((child_dir, resolved_child_id, message)) = notice {
+            let admitted = self.admit_internal_child_status_notice(message, false);
+            if admitted && !child_dir.as_os_str().is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                        &child_dir,
+                        &resolved_child_id,
+                    );
+                })
+                .await;
+            }
+            admitted
+        } else {
+            false
+        };
         response_success(
             None,
             "worker_child_terminated",

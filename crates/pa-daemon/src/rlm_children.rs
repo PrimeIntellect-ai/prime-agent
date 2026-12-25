@@ -883,7 +883,7 @@ impl SupervisorChildSessions {
         session_name: &str,
         kind: &str,
         reason: &str,
-    ) -> Option<pa_types::session::CustomMessage> {
+    ) -> Option<(std::path::PathBuf, String, pa_types::session::CustomMessage)> {
         self.inner
             .notify_child_terminated(child_id, active_session_id, session_name, kind, reason)
             .await

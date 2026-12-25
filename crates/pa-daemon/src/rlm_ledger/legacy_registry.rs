@@ -169,6 +169,13 @@ fn write_rlm_subagent_display_locked(entry: &RlmSubagentDisplayEntry) -> Result<
     {
         return Ok(false);
     }
+    if matches!(entry.status.as_str(), "running" | "completed")
+        && current
+            .as_ref()
+            .is_some_and(|existing| existing.status == "error")
+    {
+        return Ok(false);
+    }
     let dir = Path::new(&entry.session_dir);
     fs::create_dir_all(dir)?;
     let payload = serde_json::to_string(entry)?;

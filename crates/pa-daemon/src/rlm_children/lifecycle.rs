@@ -954,7 +954,7 @@ impl SupervisorChildSessionsInner {
         session_name: &str,
         kind: &str,
         reason: &str,
-    ) -> Option<CustomMessage> {
+    ) -> Option<(std::path::PathBuf, String, CustomMessage)> {
         let record = {
             let children = self.children.lock().await;
             let mut found = None;
@@ -1052,6 +1052,9 @@ impl SupervisorChildSessionsInner {
             }
             return None;
         }
+        let keep_pending_until_admitted = message.is_some();
+        let return_dir = std::path::PathBuf::from(&session_dir);
+        let return_child_id = resolved_child_id.clone();
         if !session_dir.is_empty() {
             let reason_owned = reason.to_string();
             let _ = tokio::task::spawn_blocking(move || {
@@ -1059,12 +1062,14 @@ impl SupervisorChildSessionsInner {
                     Path::new(&session_dir),
                     &resolved_child_id,
                     &reason_owned,
-                    false,
+                    keep_pending_until_admitted,
                 );
-                let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
-                    Path::new(&session_dir),
-                    &resolved_child_id,
-                );
+                if !keep_pending_until_admitted {
+                    let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(
+                        Path::new(&session_dir),
+                        &resolved_child_id,
+                    );
+                }
             })
             .await;
         }
@@ -1076,7 +1081,7 @@ impl SupervisorChildSessionsInner {
         self.fire_settle_hook(&record).await;
         self.settle_notify.notify_waiters();
         self.retire_refine_child_record(&record).await;
-        message
+        message.map(|msg| (return_dir, return_child_id, msg))
     }
 
     pub(super) async fn deliver_terminal_notice(
