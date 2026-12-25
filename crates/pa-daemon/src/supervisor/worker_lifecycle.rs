@@ -624,6 +624,7 @@ impl Supervisor {
             created_at: display.as_ref().map_or(0, |entry| entry.created_at),
             error: None,
             pending_parent_notice: false,
+            pending_parent_notice_kind: None,
         };
         if let Err(error) = crate::rlm_ledger::write_rlm_subagent_display(&tombstone) {
             self.log_line(&format!(

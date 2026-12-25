@@ -637,15 +637,26 @@ fn ledger_child_records(
                         .error
                         .as_deref()
                         .unwrap_or("Child worker exited unexpectedly");
-                    pending_notices.push((
-                        child_dir.to_path_buf(),
-                        display.child_id.clone(),
+                    let notice = if display.pending_parent_notice_kind.as_deref() == Some("exited")
+                    {
+                        let terminal = super::RlmChildTerminalNotice::Cancelled {
+                            child_id: display.child_id.clone(),
+                            session_name: display.session_name.clone(),
+                            reason: Some(reason.to_string()),
+                        };
+                        super::create_rlm_child_terminal_notice(&terminal, super::now_ms())
+                    } else {
                         super::create_rlm_child_failure_message(
                             &display.child_id,
                             &display.session_name,
                             reason,
                             super::now_ms(),
-                        ),
+                        )
+                    };
+                    pending_notices.push((
+                        child_dir.to_path_buf(),
+                        display.child_id.clone(),
+                        notice,
                     ));
                 }
             }

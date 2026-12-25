@@ -856,6 +856,7 @@ impl Supervisor {
                 .unwrap_or_else(crate::util::now_ms),
             error: None,
             pending_parent_notice: false,
+            pending_parent_notice_kind: None,
         };
         let display_child_id = display.child_id.clone();
         let written = tokio::task::spawn_blocking(move || {

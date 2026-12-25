@@ -917,7 +917,7 @@ impl SupervisorChildSessionsInner {
                     Path::new(&session_dir),
                     &child_id,
                     &error_for_disk,
-                    false,
+                    None,
                 )
             })
             .await;
@@ -1057,12 +1057,13 @@ impl SupervisorChildSessionsInner {
         let return_child_id = resolved_child_id.clone();
         if !session_dir.is_empty() {
             let reason_owned = reason.to_string();
+            let pending_kind = keep_pending_until_admitted.then(|| kind.to_string());
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = crate::rlm_ledger::record_rlm_subagent_display_error(
                     Path::new(&session_dir),
                     &resolved_child_id,
                     &reason_owned,
-                    keep_pending_until_admitted,
+                    pending_kind.as_deref(),
                 );
                 if !keep_pending_until_admitted {
                     let _ = crate::rlm_ledger::clear_rlm_subagent_pending_parent_notice(

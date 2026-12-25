@@ -166,7 +166,7 @@ impl Supervisor {
                     std::path::Path::new(&child_dir),
                     &child_id,
                     &reason_disk,
-                    true,
+                    Some(kind),
                 );
             })
             .await;
@@ -352,6 +352,7 @@ mod tests {
             created_at: 1,
             error: None,
             pending_parent_notice: false,
+            pending_parent_notice_kind: None,
         };
         crate::rlm_ledger::write_rlm_subagent_display(&display).expect("write display");
 
@@ -412,19 +413,49 @@ mod tests {
                 .expect("second clear is no-op")
         );
 
+        // Error entries cannot be overwritten by stale completed writes.
+        let mut stale_completed = after_clear;
+        stale_completed.status = "completed".to_string();
+        stale_completed.error = None;
+        assert!(
+            !crate::rlm_ledger::write_rlm_subagent_display(&stale_completed)
+                .expect("stale completed rejected over error")
+        );
+
         // Completed children must never be overwritten as failures.
-        let mut completed = after_clear;
-        completed.status = "completed".to_string();
-        completed.error = None;
-        crate::rlm_ledger::write_rlm_subagent_display(&completed).expect("write completed");
+        let completed_dir = dir.path().join("completed-child");
+        std::fs::create_dir_all(&completed_dir).expect("completed dir");
+        let completed_entry = crate::rlm_ledger::RlmSubagentDisplayEntry {
+            type_tag: "rlm_subagent".to_string(),
+            child_id: "sub-done-1".to_string(),
+            session_name: "worker-done".to_string(),
+            session_dir: completed_dir.to_string_lossy().into_owned(),
+            session_file: completed_dir
+                .join("child.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            rlm_parent_node_id: None,
+            prompt: Some("work".to_string()),
+            spawn_code: None,
+            model: None,
+            status: "completed".to_string(),
+            created_at: 2,
+            error: None,
+            pending_parent_notice: false,
+            pending_parent_notice_kind: None,
+        };
+        assert!(
+            crate::rlm_ledger::write_rlm_subagent_display(&completed_entry)
+                .expect("write completed")
+        );
         assert!(!crate::rlm_ledger::record_rlm_subagent_display_error(
-            &child_dir,
-            "sub-crash-1",
+            &completed_dir,
+            "sub-done-1",
             "Child worker stopped externally",
-            true,
+            Some("exited"),
         )
         .expect("completed guard"));
-        let kept = crate::rlm_ledger::read_rlm_subagent_display(&child_dir).expect("read kept");
+        let kept = crate::rlm_ledger::read_rlm_subagent_display(&completed_dir).expect("read kept");
         assert_eq!(kept.status, "completed");
         assert!(kept.error.is_none());
         assert!(!kept.pending_parent_notice);

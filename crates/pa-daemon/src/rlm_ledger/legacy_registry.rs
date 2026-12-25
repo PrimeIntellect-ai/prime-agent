@@ -72,6 +72,8 @@ pub struct RlmSubagentDisplayEntry {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_parent_notice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_parent_notice_kind: Option<String>,
 }
 
 /// Read one child's display entry; `None` when absent, unreadable, or not
@@ -96,7 +98,7 @@ pub fn record_rlm_subagent_display_error(
     child_session_dir: &Path,
     child_id: &str,
     error: &str,
-    pending_parent_notice: bool,
+    pending_parent_notice_kind: Option<&str>,
 ) -> Result<bool> {
     let _lock = lock_rlm_subagent_display(child_session_dir)?;
     let Some(mut display) = read_rlm_subagent_display(child_session_dir) else {
@@ -107,8 +109,9 @@ pub fn record_rlm_subagent_display_error(
     }
     display.status = "error".to_string();
     display.error = Some(error.to_string());
-    if pending_parent_notice {
+    if let Some(kind) = pending_parent_notice_kind {
         display.pending_parent_notice = true;
+        display.pending_parent_notice_kind = Some(kind.to_string());
     }
     write_rlm_subagent_display_locked(&display)
 }
@@ -126,6 +129,7 @@ pub fn clear_rlm_subagent_pending_parent_notice(
         return Ok(false);
     }
     display.pending_parent_notice = false;
+    display.pending_parent_notice_kind = None;
     write_rlm_subagent_display_locked(&display)
 }
 
