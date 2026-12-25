@@ -52,6 +52,14 @@ impl OutboundFrame {
         }
     }
 
+    pub(crate) fn cron_jobs_changed() -> Self {
+        OutboundFrame {
+            payload: br#"{"type":"cron_jobs_changed"}"#.to_vec(),
+            outbound_type: "cron_jobs_changed",
+            seq: 0,
+        }
+    }
+
     /// `model_catalog_changed`: a background catalog refresh changed what this worker
     /// would answer for `get_model_catalog` (Rust-only extension: the picker-open
     /// refresh lands the fresh catalog through this broadcast).
