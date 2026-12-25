@@ -286,6 +286,7 @@ fn the_next_run_label_is_natural_language() {
 fn the_interval_column_is_human_readable() {
     assert_eq!(human_schedule("*/2 * * * *"), "every 2 minutes");
     assert_eq!(human_schedule("0 9 * * 1"), "Mondays 09:00 UTC");
+    assert_eq!(human_schedule("0 9 * * 3"), "Wednesdays 09:00 UTC");
     assert_eq!(human_schedule("@hourly"), "hourly");
     assert_eq!(human_schedule("0 * * * *"), "hourly");
     assert_eq!(human_schedule("0 0 * * *"), "daily 00:00 UTC");
