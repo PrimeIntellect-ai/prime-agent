@@ -651,6 +651,15 @@ impl TurnRunner {
                 // needs no core state, so it runs before SessionCore is locked
                 // to keep the core lock's scope narrow.
                 if persist_failed_seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    match &event {
+                        EngineEvent::Done(_) | EngineEvent::DoneAborted => {
+                            engine.on_turn_done();
+                        }
+                        EngineEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                            core.lock().unwrap().running_tool_calls.remove(tool_call_id);
+                        }
+                        _ => {}
+                    }
                     return false;
                 }
                 if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
@@ -846,11 +855,19 @@ impl TurnRunner {
                         .lock()
                         .unwrap()
                         .replace(error.clone());
-                    let payload = encode_session_event(
+                    let mut direct = Vec::new();
+                    if let EngineEvent::Compaction {
+                        event: compaction_event,
+                        ..
+                    } = &event
+                    {
+                        direct.push(encode_session_event(&mut core, compaction_event.clone()));
+                    }
+                    direct.push(encode_session_event(
                         &mut core,
                         json!({ "type": "turn_end", "error": error }),
-                    );
-                    turn_coalescer.send_direct(&[payload], &events);
+                    ));
+                    turn_coalescer.send_direct(&direct, &events);
                     drop(core);
                     *turn_outcome_slot.lock().unwrap() = Some(TurnSettle::Failed(error));
                     engine.abort_in_flight_turn();
@@ -1196,11 +1213,14 @@ impl TurnRunner {
                                     .lock()
                                     .unwrap()
                                     .replace(persist_error.clone());
-                                let payload = encode_session_event(
+                                let retry_end_payload =
+                                    encode_session_event(&mut core, event.clone());
+                                let turn_end_payload = encode_session_event(
                                     &mut core,
                                     json!({ "type": "turn_end", "error": persist_error }),
                                 );
-                                turn_coalescer.send_direct(&[payload], &events);
+                                turn_coalescer
+                                    .send_direct(&[retry_end_payload, turn_end_payload], &events);
                                 drop(core);
                                 *turn_outcome_slot.lock().unwrap() =
                                     Some(TurnSettle::Failed(persist_error));
@@ -1431,6 +1451,8 @@ impl TurnRunner {
                 .map(|store| store.path.clone())
                 .filter(|path| !path.as_os_str().is_empty())
         };
+        let existing_outcome = turn_outcome.lock().unwrap().take();
+        let can_surface_sync_error = matches!(existing_outcome, None | Some(TurnSettle::Completed));
         let mut sync_error: Option<String> = None;
         if !persist_failed.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(path) = session_path {
@@ -1441,12 +1463,16 @@ impl TurnRunner {
                     Ok(Err(error)) => {
                         let message = format!("Failed to sync session transcript: {error:#}");
                         eprintln!("pa-daemon: {message}");
-                        sync_error = Some(message);
+                        if can_surface_sync_error {
+                            sync_error = Some(message);
+                        }
                     }
                     Err(error) => {
                         let message = format!("Failed to sync session transcript: {error}");
                         eprintln!("pa-daemon: {message}");
-                        sync_error = Some(message);
+                        if can_surface_sync_error {
+                            sync_error = Some(message);
+                        }
                     }
                 }
             }
@@ -1468,7 +1494,7 @@ impl TurnRunner {
         // a client's next request always observes the idle session.
         let settled_outcome = match sync_error {
             Some(error) => Some(TurnSettle::Failed(error)),
-            None => turn_outcome.lock().unwrap().take(),
+            None => existing_outcome,
         };
         if let Some(result) = settled_outcome {
             for done in items_done {
