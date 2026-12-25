@@ -88,15 +88,29 @@ impl TurnRunner {
                     inbox_hold = Some(due);
                     None
                 } else if core.steering.front().is_some() {
-                    Some((
-                        Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
-                    ))
+                    let picked = self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline);
+                    if picked.len() > 1 {
+                        core.unaccepted_turn_tail = Some((
+                            Lane::Steering,
+                            crate::worker::queue::queue_item_records(&picked)
+                                .into_iter()
+                                .map(Some)
+                                .collect(),
+                        ));
+                    }
+                    Some((Lane::Steering, picked))
                 } else if core.follow_up.front().is_some() {
-                    Some((
-                        Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
-                    ))
+                    let picked = self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline);
+                    if picked.len() > 1 {
+                        core.unaccepted_turn_tail = Some((
+                            Lane::FollowUp,
+                            crate::worker::queue::queue_item_records(&picked)
+                                .into_iter()
+                                .map(Some)
+                                .collect(),
+                        ));
+                    }
+                    Some((Lane::FollowUp, picked))
                 } else {
                     core.busy = false;
                     None
@@ -511,6 +525,8 @@ impl TurnRunner {
         let events = self.events.clone();
         let turn_coalescer = Arc::clone(&coalescer);
         let herdr = std::sync::Arc::clone(&self.herdr);
+        let turn_recovery = std::sync::Arc::clone(&self.recovery);
+        let turn_core = Arc::clone(&self.core);
         let agent_dir = crate::paths::agent_dir().unwrap_or_default();
         // Own engine clone, fenced on the session identity it serviced:
         // a branch move or replacement swaps the store mid-review.
@@ -565,8 +581,9 @@ impl TurnRunner {
         // A plain prompt's accepted rows are the core's admitted user rows, so
         // a notice row emitted before admission must not take a slot. An
         // injected row or a session command's echo row is a host custom row.
-        let custom_accepted_row = request.custom_message.is_some()
-            || crate::session_commands::parse_prompt_session_command(&request.message).is_some();
+        let is_session_command =
+            crate::session_commands::parse_prompt_session_command(&request.message).is_some();
+        let custom_accepted_row = request.custom_message.is_some() || is_session_command;
         // The arrival row's accepted transcript row consumes what it shows.
         let arrival_row = items
             .iter()
@@ -770,6 +787,7 @@ impl TurnRunner {
                         );
                     }
                 }
+                let mut row_persisted = true;
                 match &event {
                     EngineEvent::ModelChange(change) => {
                         if let Some(Err(error)) = core.store.as_mut().map(|store| {
@@ -789,7 +807,15 @@ impl TurnRunner {
                     | EngineEvent::AssistantMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry("message", json!({ "message": message }));
+                            if store
+                                .persist_entry("message", json!({ "message": message }))
+                                .is_err()
+                                && !emitting_prefix_rows.get()
+                                && accepted_rows < batch_len
+                                && matches!(event, EngineEvent::UserMessage(_))
+                            {
+                                row_persisted = false;
+                            }
                         }
                     }
                     // The in-flight tool-call set, updated under the same core lock
@@ -806,15 +832,23 @@ impl TurnRunner {
                     }
                     EngineEvent::CustomMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry(
-                                "custom_message",
-                                json!({
-                                    "customType": message.get("customType").cloned().unwrap_or(Value::Null),
-                                    "content": message.get("content").cloned().unwrap_or(Value::Null),
-                                    "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
-                                    "details": message.get("details").cloned().unwrap_or(Value::Null),
-                                }),
-                            );
+                            if store
+                                .persist_entry(
+                                    "custom_message",
+                                    json!({
+                                        "customType": message.get("customType").cloned().unwrap_or(Value::Null),
+                                        "content": message.get("content").cloned().unwrap_or(Value::Null),
+                                        "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
+                                        "details": message.get("details").cloned().unwrap_or(Value::Null),
+                                    }),
+                                )
+                                .is_err()
+                                && !emitting_prefix_rows.get()
+                                && accepted_rows < batch_len
+                                && custom_accepted_row
+                            {
+                                row_persisted = false;
+                            }
                         }
                     }
                     EngineEvent::Compaction { entry, .. } => {
@@ -847,6 +881,7 @@ impl TurnRunner {
                 }
                 // The `committing`/`running` transitions ride the events that mark the moments.
                 let mut action_frame: Option<SessionActionSnapshot> = None;
+                let mut checkpoint_turn_started = false;
                 if !emitting_prefix_rows.get()
                     && accepted_rows < batch_len
                     && (matches!(event, EngineEvent::UserMessage(_))
@@ -866,6 +901,18 @@ impl TurnRunner {
                         }
                         action_frame = Some(session_snapshot(&core));
                     }
+                    if row_persisted && !is_session_command {
+                        if let Some((_, tail)) = core.unaccepted_turn_tail.as_mut() {
+                            if let Some(slot) = tail.get_mut(accepted_rows - 1) {
+                                *slot = None;
+                            }
+                            if tail.iter().all(Option::is_none) {
+                                core.unaccepted_turn_tail = None;
+                            }
+                        }
+                        core.turn_started = true;
+                        checkpoint_turn_started = true;
+                    }
                 } else if !active_running
                     && matches!(
                         event,
@@ -878,8 +925,16 @@ impl TurnRunner {
                     }
                     action_frame = Some(session_snapshot(&core));
                 }
+                let mut checkpoint_turn_settled = false;
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
+                        if core.turn_cancelled {
+                            core.unaccepted_turn_tail = None;
+                        }
+                        if core.turn_started {
+                            core.turn_started = false;
+                            checkpoint_turn_settled = true;
+                        }
                         match result {
                             Ok(()) => {
                                 core.turn_completed = true;
@@ -903,6 +958,13 @@ impl TurnRunner {
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
                     EngineEvent::DoneAborted => {
+                        if core.turn_cancelled {
+                            core.unaccepted_turn_tail = None;
+                        }
+                        if core.turn_started {
+                            core.turn_started = false;
+                            checkpoint_turn_settled = true;
+                        }
                         core.last_turn_error = None;
                         Some(TurnSettle::Aborted)
                     }
@@ -1247,6 +1309,23 @@ impl TurnRunner {
                     turn_coalescer.send_direct(&direct_payloads, &events);
                 }
                 drop(core);
+                if checkpoint_turn_started {
+                    checkpoint_queue_recovery(
+                        &turn_recovery,
+                        &turn_core,
+                        QueueCheckpoint::Admitted {
+                            operation: "turn_started",
+                        },
+                    );
+                } else if checkpoint_turn_settled {
+                    checkpoint_queue_recovery(
+                        &turn_recovery,
+                        &turn_core,
+                        QueueCheckpoint::Settle {
+                            operation: "turn_end",
+                        },
+                    );
+                }
                 // The waiting response must observe the frames'
                 // sequences and resolves only after the idle flip.
                 if let Some(result) = done_result {
@@ -1340,6 +1419,8 @@ impl TurnRunner {
                 settle_engine.clear_progress_note();
             }
             core.busy = false;
+            core.turn_started = false;
+            core.unaccepted_turn_tail = None;
             core.active_action = None;
             core.running_admission_ids.clear();
             more_queued

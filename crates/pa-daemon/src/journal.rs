@@ -271,6 +271,8 @@ pub struct WorkerQueueSnapshotRecord {
     /// queue stays parked until an explicit resume site clears it.
     #[serde(default)]
     pub suspended: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_started: bool,
     pub recorded_at: String,
 }
 
@@ -433,6 +435,10 @@ impl WorkerRecoveryJournal {
         follow_up: &[WorkerQueueItemRecord],
         suspended: bool,
     ) -> Result<()> {
+        let turn_started = self
+            .queue_snapshots
+            .get(active_session_id)
+            .is_some_and(|existing| existing.turn_started);
         let record = WorkerQueueSnapshotRecord {
             version: QUEUE_SNAPSHOT_VERSION,
             r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
@@ -440,6 +446,7 @@ impl WorkerRecoveryJournal {
             steering: steering.to_vec(),
             follow_up: follow_up.to_vec(),
             suspended,
+            turn_started,
             recorded_at: crate::util::now_iso(),
         };
         append_record(&self.path, &serde_json::to_value(&record)?)?;
@@ -456,7 +463,10 @@ impl WorkerRecoveryJournal {
     ///
     /// Returns an error when either record cannot be serialized, the
     /// batched append fails, or the all-idle compaction fails.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the atomic snapshot + recovery record fields written in one append"
+    )]
     pub fn record_queue_checkpoint(
         &mut self,
         active_session_id: &str,
@@ -467,6 +477,7 @@ impl WorkerRecoveryJournal {
         steering: &[WorkerQueueItemRecord],
         follow_up: &[WorkerQueueItemRecord],
         suspended: bool,
+        turn_started: bool,
     ) -> Result<()> {
         let snapshot = WorkerQueueSnapshotRecord {
             version: QUEUE_SNAPSHOT_VERSION,
@@ -475,6 +486,7 @@ impl WorkerRecoveryJournal {
             steering: steering.to_vec(),
             follow_up: follow_up.to_vec(),
             suspended,
+            turn_started,
             recorded_at: crate::util::now_iso(),
         };
         let verdict_unchanged = self.latest.get(active_session_id).is_some_and(|previous| {
@@ -523,6 +535,19 @@ impl WorkerRecoveryJournal {
                 record.suspended,
             )
         })
+    }
+
+    #[must_use]
+    pub fn latest_queue_snapshot_turn_started(&self, active_session_id: &str) -> bool {
+        let still_busy = self
+            .latest
+            .get(active_session_id)
+            .is_some_and(|record| record.busy);
+        still_busy
+            && self
+                .queue_snapshots
+                .get(active_session_id)
+                .is_some_and(|record| record.turn_started)
     }
 
     /// Read the latest queue snapshot for a session straight from a journal
@@ -594,6 +619,10 @@ fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, WorkerQue
             follow_up: parse_snapshot_lane(record.get("follow_up")),
             suspended: record
                 .get("suspended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            turn_started: record
+                .get("turn_started")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             recorded_at: record
@@ -742,17 +771,6 @@ mod tests {
                 std::slice::from_ref(&item),
                 &[],
                 false,
-            )
-            .unwrap();
-        batched
-            .record_queue_checkpoint(
-                "s1",
-                "sess1",
-                Some("/a.jsonl"),
-                false,
-                "turn_end",
-                &[],
-                &[],
                 false,
             )
             .unwrap();
@@ -765,6 +783,20 @@ mod tests {
                 "turn_end",
                 &[],
                 &[],
+                false,
+                false,
+            )
+            .unwrap();
+        batched
+            .record_queue_checkpoint(
+                "s1",
+                "sess1",
+                Some("/a.jsonl"),
+                false,
+                "turn_end",
+                &[],
+                &[],
+                false,
                 false,
             )
             .unwrap();
@@ -817,6 +849,7 @@ mod tests {
             "prompt_accepted",
             &[],
             &[],
+            false,
             false,
         );
         assert!(result.is_err());
@@ -892,6 +925,7 @@ mod tests {
                 std::slice::from_ref(&item),
                 &[],
                 false,
+                false,
             )
             .unwrap();
         journal
@@ -903,6 +937,7 @@ mod tests {
                 "turn_end",
                 &[],
                 &[],
+                false,
                 false,
             )
             .unwrap();
@@ -917,6 +952,7 @@ mod tests {
                 std::slice::from_ref(&item),
                 &[],
                 false,
+                false,
             )
             .unwrap();
         let after_second_admission = fs::read_to_string(&path).unwrap().lines().count();
@@ -929,6 +965,7 @@ mod tests {
                 "turn_end",
                 &[],
                 &[],
+                false,
                 false,
             )
             .unwrap();
@@ -972,14 +1009,35 @@ mod tests {
                 &[],
                 &[],
                 false,
+                false,
             )
             .unwrap();
         journal
-            .record_queue_checkpoint("s1", "sess1", None, false, "turn_end", &[], &[], false)
+            .record_queue_checkpoint(
+                "s1",
+                "sess1",
+                None,
+                false,
+                "turn_end",
+                &[],
+                &[],
+                false,
+                false,
+            )
             .unwrap();
         let lines_after_settle = fs::read_to_string(&path).unwrap().lines().count();
         journal
-            .record_queue_checkpoint("s1", "sess1", None, false, "turn_end", &[], &[], false)
+            .record_queue_checkpoint(
+                "s1",
+                "sess1",
+                None,
+                false,
+                "turn_end",
+                &[],
+                &[],
+                false,
+                false,
+            )
             .unwrap();
         let lines_after_unchanged = fs::read_to_string(&path).unwrap().lines().count();
         assert_eq!(lines_after_unchanged, lines_after_settle + 1);
@@ -1020,6 +1078,7 @@ mod tests {
                 std::slice::from_ref(&item),
                 &[],
                 /*suspended*/ false,
+                false,
             )
             .unwrap();
         let whole = serde_json::to_string(&WorkerRecoveryRecord {
