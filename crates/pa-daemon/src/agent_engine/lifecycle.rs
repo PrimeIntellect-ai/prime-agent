@@ -1052,12 +1052,11 @@ impl AgentSessionEngine {
         let transport = std::sync::Arc::clone(&self.transport);
         let stream_fn: pa_agent::stream::StreamFn =
             std::sync::Arc::new(move |model, context, mut options| {
-                let setting = transport
-                    .read()
-                    .expect("transport lock")
-                    .provider_transport();
-                if options.transport.is_none() && setting != pa_agent::types::Transport::Auto {
-                    options.transport = Some(setting);
+                if options.transport.is_none() {
+                    options.transport = transport
+                        .read()
+                        .expect("transport lock")
+                        .request_transport();
                 }
                 inner_stream_fn(model, context, options)
             });
