@@ -658,12 +658,14 @@ impl Supervisor {
         self.publish_session_closed(
             &active_id,
             crate::protocol::DaemonSessionClosedReason::Killed,
-        );
+        )
+        .await;
         if resident.worker_id != active_id {
             self.publish_session_closed(
                 &resident.worker_id,
                 crate::protocol::DaemonSessionClosedReason::Killed,
-            );
+            )
+            .await;
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so
@@ -1294,7 +1296,8 @@ mod tests {
         assert!(dir_rx.try_recv().is_err());
 
         supervisor
-            .publish_session_closed("sess-1", crate::protocol::DaemonSessionClosedReason::Killed);
+            .publish_session_closed("sess-1", crate::protocol::DaemonSessionClosedReason::Killed)
+            .await;
         let sup_frame = sup_rx
             .try_recv()
             .expect("supervisor subscriber received session_closed");

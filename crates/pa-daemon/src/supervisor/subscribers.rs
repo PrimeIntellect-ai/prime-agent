@@ -12,10 +12,16 @@ use tokio::sync::mpsc;
 /// One connection's subscription state: the session list and the bounded queue its
 /// targeted frames ride. The list leads the registry on attach and lags on detach, so
 /// disconnect cleanup always covers the registry.
+#[derive(Default)]
+struct DirectSubscriptionState {
+    retired: bool,
+    sessions: Vec<String>,
+}
+
 pub(crate) struct ClientSubscriptions {
     connection_id: String,
     sessions: Mutex<Vec<String>>,
-    direct_sessions: Mutex<Vec<String>>,
+    direct_sessions: Mutex<DirectSubscriptionState>,
     queue: mpsc::Sender<Arc<Value>>,
 }
 
@@ -24,7 +30,7 @@ impl ClientSubscriptions {
         Arc::new(Self {
             connection_id,
             sessions: Mutex::new(Vec::new()),
-            direct_sessions: Mutex::new(Vec::new()),
+            direct_sessions: Mutex::new(DirectSubscriptionState::default()),
             queue,
         })
     }
@@ -89,27 +95,23 @@ impl ClientSubscriptions {
     /// Disconnect: every list entry's registry subscription goes (the list is the
     /// superset, so an attach-in-flight cannot leak).
     pub(crate) fn attach_direct(&self, registry: &SessionSubscribers, active_session_id: &str) {
-        let previous = {
-            let mut direct = self.direct_sessions.lock().unwrap();
-            let prev = direct.clone();
-            direct.clear();
-            direct.push(active_session_id.to_string());
-            prev
-        };
-        for old in previous {
+        let mut direct = self.direct_sessions.lock().unwrap();
+        if direct.retired {
+            return;
+        }
+        for old in direct.sessions.drain(..) {
             if old != active_session_id {
                 registry.unregister(&old, &self.connection_id);
             }
         }
+        direct.sessions.push(active_session_id.to_string());
         registry.register(active_session_id, &self.connection_id, self.queue.clone());
     }
 
     pub(crate) fn detach_direct(&self, registry: &SessionSubscribers, active_session_id: &str) {
+        let mut direct = self.direct_sessions.lock().unwrap();
         registry.unregister(active_session_id, &self.connection_id);
-        self.direct_sessions
-            .lock()
-            .unwrap()
-            .retain(|id| id != active_session_id);
+        direct.sessions.retain(|id| id != active_session_id);
     }
 
     pub(crate) fn rebind_direct(
@@ -119,17 +121,22 @@ impl ClientSubscriptions {
         current: &str,
     ) {
         let mut direct = self.direct_sessions.lock().unwrap();
-        if direct.iter().any(|id| id == selector) {
+        if direct.retired {
+            return;
+        }
+        if direct.sessions.iter().any(|id| id == selector) {
             registry.move_subscription(selector, current, &self.connection_id, self.queue.clone());
-            direct.retain(|id| id != selector);
-            if !direct.iter().any(|id| id == current) {
-                direct.push(current.to_string());
+            direct.sessions.retain(|id| id != selector);
+            if !direct.sessions.iter().any(|id| id == current) {
+                direct.sessions.push(current.to_string());
             }
         }
     }
 
     pub(crate) fn detach_all_direct(&self, registry: &SessionSubscribers) {
-        for active_session_id in self.direct_sessions.lock().unwrap().clone() {
+        let mut direct = self.direct_sessions.lock().unwrap();
+        direct.retired = true;
+        for active_session_id in direct.sessions.drain(..) {
             registry.unregister(&active_session_id, &self.connection_id);
         }
     }
@@ -252,6 +259,41 @@ impl SessionSubscribers {
             sessions.remove(active_session_id);
         }
         outcome
+    }
+
+    pub(crate) async fn publish_guaranteed(
+        &self,
+        active_session_id: &str,
+        payload: &Arc<Value>,
+        timeout: std::time::Duration,
+    ) -> Vec<String> {
+        let targets: Vec<(String, mpsc::Sender<Arc<Value>>)> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions
+                .get(active_session_id)
+                .map(|subscribers| {
+                    subscribers
+                        .iter()
+                        .map(|(id, sub)| (id.clone(), sub.queue.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut timed_out = Vec::new();
+        for (connection_id, sender) in targets {
+            match sender.try_send(Arc::clone(payload)) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    if tokio::time::timeout(timeout, sender.send(frame))
+                        .await
+                        .is_err()
+                    {
+                        timed_out.push(connection_id);
+                    }
+                }
+            }
+        }
+        timed_out
     }
 }
 

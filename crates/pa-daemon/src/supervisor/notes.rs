@@ -150,11 +150,12 @@ impl Supervisor {
         }
     }
 
-    pub(crate) fn publish_session_closed(
+    pub(crate) async fn publish_session_closed(
         &self,
         active_session_id: &str,
         reason: crate::protocol::DaemonSessionClosedReason,
     ) {
+        const TERMINAL_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
         let payload = Arc::new(
             serde_json::to_value(crate::protocol::DaemonOutbound::SessionClosed {
                 active_session_id: active_session_id.to_string(),
@@ -170,14 +171,24 @@ impl Supervisor {
                 })
             }),
         );
-        self.publish_session_event(active_session_id, &payload);
+        let lagged = self
+            .session_subscribers
+            .publish_guaranteed(active_session_id, &payload, TERMINAL_DELIVERY_TIMEOUT)
+            .await;
+        if !lagged.is_empty() {
+            self.log_line(&format!(
+                "clients {} timed out receiving session_closed (session {active_session_id})",
+                lagged.join(", ")
+            ));
+        }
         let direct = self
             .direct_session_subscribers
-            .publish(active_session_id, &payload);
-        if !direct.lagged.is_empty() {
+            .publish_guaranteed(active_session_id, &payload, TERMINAL_DELIVERY_TIMEOUT)
+            .await;
+        if !direct.is_empty() {
             self.log_line(&format!(
-                "direct clients {} lagged on session_closed (session {active_session_id})",
-                direct.lagged.join(", ")
+                "direct clients {} timed out receiving session_closed (session {active_session_id})",
+                direct.join(", ")
             ));
         }
     }
