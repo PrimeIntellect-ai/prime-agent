@@ -508,6 +508,22 @@ impl<T: SandboxTransport> PrimeSandboxClient<T> {
         &self,
         labels: &[String],
     ) -> Result<Vec<SandboxCheckpoint>, SandboxError> {
+        self.list_checkpoints_in_states(labels, &[]).await
+    }
+
+    /// Checkpoints of sandboxes carrying every `label`, filtered server-side
+    /// to `states` when non-empty — all pages, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a status-mapped error for non-2xx responses and
+    /// [`crate::SandboxErrorCode::InvalidResponse`] for a malformed 200
+    /// body or a pagination that does not advance.
+    pub async fn list_checkpoints_in_states(
+        &self,
+        labels: &[String],
+        states: &[&str],
+    ) -> Result<Vec<SandboxCheckpoint>, SandboxError> {
         let mut checkpoints = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
@@ -519,6 +535,9 @@ impl<T: SandboxTransport> PrimeSandboxClient<T> {
                 query.append_pair("limit", "500");
                 for label in labels {
                     query.append_pair("labels", label);
+                }
+                for state in states {
+                    query.append_pair("state", state);
                 }
                 if let Some(team_id) = self.team_id.as_deref() {
                     query.append_pair("team_id", team_id);

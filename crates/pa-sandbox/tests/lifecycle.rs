@@ -483,6 +483,37 @@ async fn checkpoint_list_by_label_follows_every_page() {
 }
 
 #[tokio::test]
+async fn checkpoint_list_by_state_forwards_state_query_params() {
+    let transport = ScriptedTransport::new(vec![
+        ok(json!({
+            "checkpoints": [checkpoint_with_id("ckpt-1", "DURABLE", "2026-09-29T00:00:00Z")],
+            "next_cursor": "c1",
+        })),
+        ok(json!({
+            "checkpoints": [checkpoint_with_id("ckpt-2", "FAILED", "2026-09-29T00:01:00Z")],
+            "next_cursor": null,
+        })),
+    ]);
+    let client = test_client(&transport);
+    let labels = vec!["prime-agent-bot:b1".to_string()];
+    let checkpoints = client
+        .list_checkpoints_in_states(&labels, &["PENDING", "FROZEN", "DURABLE", "FAILED"])
+        .await
+        .unwrap();
+    let ids: Vec<_> = checkpoints.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["ckpt-1", "ckpt-2"]);
+
+    let urls: Vec<_> = transport.recorded().into_iter().map(|r| r.url).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://api.test/api/v1/sandbox/checkpoints?limit=500&labels=prime-agent-bot%3Ab1&state=PENDING&state=FROZEN&state=DURABLE&state=FAILED",
+            "https://api.test/api/v1/sandbox/checkpoints?limit=500&labels=prime-agent-bot%3Ab1&state=PENDING&state=FROZEN&state=DURABLE&state=FAILED&cursor=c1",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn checkpoint_list_rejects_a_repeated_cursor_and_a_malformed_body() {
     let page = json!({
         "checkpoints": [checkpoint_with_id("ckpt-1", "DURABLE", "2026-09-29T00:00:00Z")],
