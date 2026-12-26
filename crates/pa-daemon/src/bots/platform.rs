@@ -752,9 +752,10 @@ impl BotPlatform for PrimePlatform {
         &'a self,
         label: &'a str,
     ) -> BoxFuture<'a, PlatformResult<Vec<BotCheckpoint>>> {
+        const ACTIVE_CHECKPOINT_STATES: &[&str] = &["PENDING", "FROZEN", "DURABLE", "FAILED"];
         async move {
             self.client
-                .list_checkpoints(&[label.to_string()])
+                .list_checkpoints_in_states(&[label.to_string()], ACTIVE_CHECKPOINT_STATES)
                 .await
                 .map(bot_checkpoints)
                 .map_err(|error| map_error(&error))

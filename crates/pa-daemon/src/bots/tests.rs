@@ -6939,3 +6939,27 @@ async fn a_failed_newest_checkpoint_keeps_the_paused_sandbox_instead_of_rolling_
         "paused sandbox must remain intact when newest checkpoint failed"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn prune_with_pending_head_drops_already_deleted_older_checkpoint_ids() {
+    let (_dir, platform, manager) = setup();
+    let bot_id = format!("bot-{}", uuid::Uuid::new_v4().simple());
+    manager.spawn(&spec(&bot_id)).await.unwrap();
+    let sandbox_id = manager.get(&bot_id).unwrap().sandbox_id.unwrap();
+
+    let gone = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+    manager.ensure_running(&bot_id).await.unwrap();
+    platform.state().checkpoints.remove(&gone);
+    let fallback = platform.external_checkpoint(&sandbox_id, true);
+
+    platform.state().pause_checkpoints_pending = true;
+    let pending = manager.pause(&bot_id).await.unwrap().checkpoint_id.unwrap();
+
+    let rec = manager.get(&bot_id).unwrap();
+    assert_eq!(rec.checkpoint_id.as_deref(), Some(pending.as_str()));
+    assert_eq!(
+        rec.older_checkpoint_ids,
+        vec![fallback],
+        "already-deleted older checkpoint ids are dropped even while the new head is pending"
+    );
+}

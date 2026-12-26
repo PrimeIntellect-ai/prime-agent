@@ -3807,41 +3807,7 @@ impl BotManager {
                 });
                 let mut changed = false;
                 let mut stale = Vec::new();
-                if head_is_pending {
-                    let mut kept_older = Vec::new();
-                    for id in record.older_checkpoint_ids.drain(..) {
-                        let superseded = id != winner_id
-                            && listed
-                                .iter()
-                                .find(|checkpoint| checkpoint.id == id)
-                                .is_some_and(|checkpoint| {
-                                    (checkpoint.durable || checkpoint.failed)
-                                        && checkpoint_millis(checkpoint) < winner_millis
-                                });
-                        if superseded {
-                            stale.push(id);
-                            changed = true;
-                        } else {
-                            kept_older.push(id);
-                        }
-                    }
-                    if !kept_older.contains(&winner_id) {
-                        let insert_at = kept_older
-                            .iter()
-                            .position(|id| {
-                                listed
-                                    .iter()
-                                    .find(|checkpoint| checkpoint.id == *id)
-                                    .is_some_and(|checkpoint| {
-                                        checkpoint_millis(checkpoint) > winner_millis
-                                    })
-                            })
-                            .unwrap_or(kept_older.len());
-                        kept_older.insert(insert_at, winner_id.clone());
-                        changed = true;
-                    }
-                    record.older_checkpoint_ids = kept_older;
-                } else {
+                if !head_is_pending {
                     if let Some(head) = record.checkpoint_id.as_deref() {
                         if head != winner_id {
                             if let Some(listed_head) =
@@ -3859,32 +3825,49 @@ impl BotManager {
                         record.checkpoint_id = Some(winner_id.clone());
                         changed = true;
                     }
-                    let mut kept_older = Vec::new();
-                    for id in record.older_checkpoint_ids.drain(..) {
-                        if record.checkpoint_id.as_deref() == Some(id.as_str()) {
-                            changed = true;
-                            continue;
-                        }
-                        if id == winner_id {
+                }
+                let mut kept_older = Vec::new();
+                for id in record.older_checkpoint_ids.drain(..) {
+                    if record.checkpoint_id.as_deref() == Some(id.as_str()) {
+                        changed = true;
+                        continue;
+                    }
+                    if id == winner_id {
+                        kept_older.push(id);
+                        continue;
+                    }
+                    match listed.iter().find(|checkpoint| checkpoint.id == id) {
+                        Some(checkpoint)
+                            if checkpoint.is_pending()
+                                || checkpoint_millis(checkpoint) >= winner_millis =>
+                        {
                             kept_older.push(id);
-                            continue;
                         }
-                        let keep = listed
-                            .iter()
-                            .find(|checkpoint| checkpoint.id == id)
-                            .is_some_and(|checkpoint| {
-                                checkpoint.is_pending()
-                                    || checkpoint_millis(checkpoint) >= winner_millis
-                            });
-                        if keep {
-                            kept_older.push(id);
-                        } else {
+                        Some(_) => {
                             stale.push(id);
                             changed = true;
                         }
+                        None => {
+                            changed = true;
+                        }
                     }
-                    record.older_checkpoint_ids = kept_older;
                 }
+                if head_is_pending && !kept_older.contains(&winner_id) {
+                    let insert_at = kept_older
+                        .iter()
+                        .position(|id| {
+                            listed
+                                .iter()
+                                .find(|checkpoint| checkpoint.id == *id)
+                                .is_some_and(|checkpoint| {
+                                    checkpoint_millis(checkpoint) > winner_millis
+                                })
+                        })
+                        .unwrap_or(kept_older.len());
+                    kept_older.insert(insert_at, winner_id.clone());
+                    changed = true;
+                }
+                record.older_checkpoint_ids = kept_older;
                 for checkpoint in &listed {
                     if (checkpoint.durable || checkpoint.failed)
                         && checkpoint.id != winner_id
