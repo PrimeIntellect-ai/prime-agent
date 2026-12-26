@@ -667,6 +667,7 @@ impl Supervisor {
         // stop the session). The registry entries go first — no session event may
         // be enqueued for a connection whose loop has exited.
         attached.detach_all(&self.session_subscribers);
+        attached.detach_all_direct(&self.direct_session_subscribers);
         let attached_sessions = attached.session_ids();
         for active_session_id in &attached_sessions {
             if let Ok(resident) = self.registry.resolve(active_session_id).await {
@@ -1151,6 +1152,15 @@ impl Supervisor {
                 let response = self
                     .handle_get_direct_worker_transport(&command_id, &type_name, active_session_id)
                     .await;
+                if response.success {
+                    let resolved = response
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("activeSessionId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(active_session_id);
+                    attached.attach_direct(&self.direct_session_subscribers, resolved);
+                }
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::SendMessage { .. } => {

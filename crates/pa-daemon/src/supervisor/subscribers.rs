@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 pub(crate) struct ClientSubscriptions {
     connection_id: String,
     sessions: Mutex<Vec<String>>,
+    direct_sessions: Mutex<Vec<String>>,
     queue: mpsc::Sender<Arc<Value>>,
 }
 
@@ -23,6 +24,7 @@ impl ClientSubscriptions {
         Arc::new(Self {
             connection_id,
             sessions: Mutex::new(Vec::new()),
+            direct_sessions: Mutex::new(Vec::new()),
             queue,
         })
     }
@@ -86,6 +88,52 @@ impl ClientSubscriptions {
 
     /// Disconnect: every list entry's registry subscription goes (the list is the
     /// superset, so an attach-in-flight cannot leak).
+    pub(crate) fn attach_direct(&self, registry: &SessionSubscribers, active_session_id: &str) {
+        let previous = {
+            let mut direct = self.direct_sessions.lock().unwrap();
+            let prev = direct.clone();
+            direct.clear();
+            direct.push(active_session_id.to_string());
+            prev
+        };
+        for old in previous {
+            if old != active_session_id {
+                registry.unregister(&old, &self.connection_id);
+            }
+        }
+        registry.register(active_session_id, &self.connection_id, self.queue.clone());
+    }
+
+    pub(crate) fn detach_direct(&self, registry: &SessionSubscribers, active_session_id: &str) {
+        registry.unregister(active_session_id, &self.connection_id);
+        self.direct_sessions
+            .lock()
+            .unwrap()
+            .retain(|id| id != active_session_id);
+    }
+
+    pub(crate) fn rebind_direct(
+        &self,
+        registry: &SessionSubscribers,
+        selector: &str,
+        current: &str,
+    ) {
+        let mut direct = self.direct_sessions.lock().unwrap();
+        if direct.iter().any(|id| id == selector) {
+            registry.move_subscription(selector, current, &self.connection_id, self.queue.clone());
+            direct.retain(|id| id != selector);
+            if !direct.iter().any(|id| id == current) {
+                direct.push(current.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn detach_all_direct(&self, registry: &SessionSubscribers) {
+        for active_session_id in self.direct_sessions.lock().unwrap().clone() {
+            registry.unregister(&active_session_id, &self.connection_id);
+        }
+    }
+
     pub(crate) fn detach_all(&self, registry: &SessionSubscribers) {
         for active_session_id in self.sessions.lock().unwrap().clone() {
             registry.unregister(&active_session_id, &self.connection_id);

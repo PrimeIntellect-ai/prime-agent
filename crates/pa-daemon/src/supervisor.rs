@@ -163,6 +163,7 @@ pub struct Supervisor {
     /// `handleWorkerFrame` evaluates the attached set in the same pass that
     /// writes the socket). Broadcast-class events keep the ring above.
     pub(crate) session_subscribers: subscribers::SessionSubscribers,
+    pub(crate) direct_session_subscribers: subscribers::SessionSubscribers,
     /// Live client connections: connection id -> the connection's
     /// effective client id (TS `this.clients` + `protocolClientId`).
     pub(crate) client_connections:
@@ -305,6 +306,7 @@ impl Supervisor {
             registry: SessionRegistry::new(),
             events,
             session_subscribers: subscribers::SessionSubscribers::new(),
+            direct_session_subscribers: subscribers::SessionSubscribers::new(),
             client_connections: std::sync::Mutex::new(std::collections::HashMap::new()),
             roster: std::sync::Mutex::new(crate::agent_roster::AgentRoster::new(Arc::clone(
                 &usage_ledger,

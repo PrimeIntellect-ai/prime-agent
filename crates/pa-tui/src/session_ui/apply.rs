@@ -272,6 +272,9 @@ impl SessionUi {
                 reason,
             } => {
                 if active_session_id == self.active_session_id {
+                    if self.session_closed {
+                        return;
+                    }
                     self.apply_run_event(RunEvent::Ended, view);
                     self.outcome_after_compaction = None;
                     view.retry = None;
@@ -280,6 +283,12 @@ impl SessionUi {
                     // settle owes the dead surface nothing.
                     self.settled = None;
                     self.session_closed = true;
+                    if matches!(
+                        self.connection,
+                        crate::interactive::reconnect::Connection::SessionPlane(_)
+                    ) {
+                        self.connection = crate::interactive::reconnect::Connection::Connected;
+                    }
                     self.factory_list_epoch += 1;
                     self.library_overview_epoch += 1;
                     self.bash_activities = serde_json::json!({"activities": []});
@@ -310,8 +319,8 @@ impl SessionUi {
             }
             DaemonClientEvent::DirectLinkLost { active_session_id } => {
                 // A direct-transport loss is never itself a session loss — the session re-attaches
-                // through the supervisor; only the active session arms it.
-                if active_session_id == self.active_session_id {
+                // through the supervisor; only an open active session arms it.
+                if active_session_id == self.active_session_id && !self.session_closed {
                     self.connection_event(
                         ConnectionEvent::DirectLinkLost { active_session_id },
                         view,

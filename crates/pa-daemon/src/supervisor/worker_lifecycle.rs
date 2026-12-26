@@ -640,12 +640,30 @@ impl Supervisor {
         resident: &Arc<ResidentWorker>,
         rest: &Map<String, Value>,
     ) -> bool {
+        let active_id = resident
+            .descriptor
+            .lock()
+            .await
+            .root_active_session_id
+            .clone();
         if let Err(error) = self.stop_worker(resident).await {
             self.log_line(&format!(
                 "session worker {} stop after kill failed: {error:#}; the stop never durably started and stays retryable",
                 resident.worker_id
             ));
             return false;
+        }
+        // Guarantee terminal `session_closed` delivery even if the worker exited
+        // before its own fan-out task flushed to supervisor or direct clients.
+        self.publish_session_closed(
+            &active_id,
+            crate::protocol::DaemonSessionClosedReason::Killed,
+        );
+        if resident.worker_id != active_id {
+            self.publish_session_closed(
+                &resident.worker_id,
+                crate::protocol::DaemonSessionClosedReason::Killed,
+            );
         }
         // The archived-stop finalize (the plain kill's durable half): the killed tree's
         // scheduled jobs cancel durably and the root file carries the `archived` state, so
@@ -1247,5 +1265,46 @@ mod tests {
         );
         supervisor.reap_dead_worker_orphans(&resident).await;
         assert_eq!(std::fs::read(orphan_path).unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn publish_session_closed_reaches_both_supervisor_and_direct_subscribers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let supervisor = Supervisor::new(crate::supervisor::SupervisorOptions {
+            socket_path: dir.path().join("daemon.sock"),
+            agent_dir: dir.path().join("agent"),
+        })
+        .expect("supervisor");
+
+        let (sup_tx, mut sup_rx) = tokio::sync::mpsc::channel(4);
+        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::channel(4);
+        let sup_client =
+            crate::supervisor::subscribers::ClientSubscriptions::new("c-sup".into(), sup_tx);
+        let dir_client =
+            crate::supervisor::subscribers::ClientSubscriptions::new("c-dir".into(), dir_tx);
+
+        sup_client.attach(&supervisor.session_subscribers, "sess-1");
+        dir_client.attach_direct(&supervisor.direct_session_subscribers, "sess-1");
+
+        supervisor.publish_session_event(
+            "sess-1",
+            &std::sync::Arc::new(json!({ "type": "session_event" })),
+        );
+        assert!(sup_rx.try_recv().is_ok());
+        assert!(dir_rx.try_recv().is_err());
+
+        supervisor
+            .publish_session_closed("sess-1", crate::protocol::DaemonSessionClosedReason::Killed);
+        let sup_frame = sup_rx
+            .try_recv()
+            .expect("supervisor subscriber received session_closed");
+        let dir_frame = dir_rx
+            .try_recv()
+            .expect("direct subscriber received session_closed");
+        for frame in [sup_frame, dir_frame] {
+            assert_eq!(frame["type"], "session_closed");
+            assert_eq!(frame["activeSessionId"], "sess-1");
+            assert_eq!(frame["reason"], "killed");
+        }
     }
 }

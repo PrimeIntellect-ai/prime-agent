@@ -72,6 +72,7 @@ impl Supervisor {
         ));
         self.note_daemon_event("session_rebound", None);
         let was_attached = attached.rebind(&self.session_subscribers, selector, &current);
+        attached.rebind_direct(&self.direct_session_subscribers, selector, &current);
         if was_attached {
             let (session_id, session_file) = {
                 let descriptor = resident.descriptor.lock().await;
