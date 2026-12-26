@@ -267,29 +267,46 @@ impl SessionSubscribers {
         payload: &Arc<Value>,
         timeout: std::time::Duration,
     ) -> Vec<String> {
-        let targets: Vec<(String, mpsc::Sender<Arc<Value>>)> = {
-            let sessions = self.sessions.lock().unwrap();
-            sessions
-                .get(active_session_id)
-                .map(|subscribers| {
-                    subscribers
-                        .iter()
-                        .map(|(id, sub)| (id.clone(), sub.queue.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut timed_out = Vec::new();
-        for (connection_id, sender) in targets {
-            match sender.try_send(Arc::clone(payload)) {
-                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-                Err(mpsc::error::TrySendError::Full(frame)) => {
-                    if tokio::time::timeout(timeout, sender.send(frame))
-                        .await
-                        .is_err()
-                    {
-                        timed_out.push(connection_id);
+        // Run at most two passes so any client whose GetDirectWorkerTransport
+        // finished concurrently with the first pass's await also receives the close.
+        for _ in 0..2 {
+            let targets: Vec<(String, mpsc::Sender<Arc<Value>>)> = {
+                let sessions = self.sessions.lock().unwrap();
+                sessions
+                    .get(active_session_id)
+                    .map(|subscribers| {
+                        subscribers
+                            .iter()
+                            .filter(|(id, _)| !attempted.contains(id.as_str()))
+                            .map(|(id, sub)| (id.clone(), sub.queue.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if targets.is_empty() {
+                break;
+            }
+            let mut waiters = tokio::task::JoinSet::new();
+            for (connection_id, sender) in targets {
+                attempted.insert(connection_id.clone());
+                match sender.try_send(Arc::clone(payload)) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    Err(mpsc::error::TrySendError::Full(frame)) => {
+                        waiters.spawn(async move {
+                            let ok = tokio::time::timeout_at(deadline, sender.send(frame))
+                                .await
+                                .is_ok();
+                            (connection_id, ok)
+                        });
                     }
+                }
+            }
+            while let Some(joined) = waiters.join_next().await {
+                if let Ok((connection_id, false)) = joined {
+                    timed_out.push(connection_id);
                 }
             }
         }

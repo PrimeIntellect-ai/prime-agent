@@ -1278,12 +1278,16 @@ mod tests {
         })
         .expect("supervisor");
 
-        let (sup_tx, mut sup_rx) = tokio::sync::mpsc::channel(4);
-        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::channel(4);
-        let sup_client =
-            crate::supervisor::subscribers::ClientSubscriptions::new("c-sup".into(), sup_tx);
-        let dir_client =
-            crate::supervisor::subscribers::ClientSubscriptions::new("c-dir".into(), dir_tx);
+        let (sup_tx, mut sup_rx) = tokio::sync::mpsc::channel(1);
+        let (dir_tx, mut dir_rx) = tokio::sync::mpsc::channel(1);
+        let sup_client = crate::supervisor::subscribers::ClientSubscriptions::new(
+            "c-sup".into(),
+            sup_tx.clone(),
+        );
+        let dir_client = crate::supervisor::subscribers::ClientSubscriptions::new(
+            "c-dir".into(),
+            dir_tx.clone(),
+        );
 
         sup_client.attach(&supervisor.session_subscribers, "sess-1");
         dir_client.attach_direct(&supervisor.direct_session_subscribers, "sess-1");
@@ -1295,15 +1299,38 @@ mod tests {
         assert!(sup_rx.try_recv().is_ok());
         assert!(dir_rx.try_recv().is_err());
 
-        supervisor
-            .publish_session_closed("sess-1", crate::protocol::DaemonSessionClosedReason::Killed)
-            .await;
+        // Saturate both capacity-1 queues so plain try_send would drop session_closed.
+        sup_tx
+            .try_send(std::sync::Arc::new(json!({ "type": "filler" })))
+            .expect("fill supervisor queue");
+        dir_tx
+            .try_send(std::sync::Arc::new(json!({ "type": "filler" })))
+            .expect("fill direct queue");
+
+        let supervisor = std::sync::Arc::new(supervisor);
+        let publisher = {
+            let supervisor = std::sync::Arc::clone(&supervisor);
+            tokio::spawn(async move {
+                supervisor
+                    .publish_session_closed(
+                        "sess-1",
+                        crate::protocol::DaemonSessionClosedReason::Killed,
+                    )
+                    .await;
+            })
+        };
+        tokio::task::yield_now().await;
+        // Drain the filler frames so publish_guaranteed delivers session_closed without dropping it.
+        assert_eq!(sup_rx.recv().await.unwrap()["type"], "filler");
+        assert_eq!(dir_rx.recv().await.unwrap()["type"], "filler");
+        publisher.await.expect("publish_session_closed completed");
+
         let sup_frame = sup_rx
             .try_recv()
-            .expect("supervisor subscriber received session_closed");
+            .expect("supervisor subscriber received session_closed after backpressure");
         let dir_frame = dir_rx
             .try_recv()
-            .expect("direct subscriber received session_closed");
+            .expect("direct subscriber received session_closed after backpressure");
         for frame in [sup_frame, dir_frame] {
             assert_eq!(frame["type"], "session_closed");
             assert_eq!(frame["activeSessionId"], "sess-1");
