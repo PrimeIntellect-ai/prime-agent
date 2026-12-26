@@ -918,6 +918,8 @@ pub(crate) async fn build_headless_engine_with(
             )),
         )
     };
+    let stream_fn =
+        with_configured_transport(stream_fn, config.cwd.clone(), config.agent_dir.clone());
 
     // Telemetry: the CLI's env/settings opt-out decides; depth 0 only, enforced by the engine.
     // A spawned child never reports (the engine's depth gate holds anyway).
@@ -1078,6 +1080,21 @@ pub(crate) async fn build_headless_engine_with(
         api_key: resolved.api_key,
         provider_target,
         rpc_bash_wake,
+    })
+}
+
+fn with_configured_transport(
+    inner: StreamFn,
+    cwd: std::path::PathBuf,
+    agent_dir: std::path::PathBuf,
+) -> StreamFn {
+    std::sync::Arc::new(move |model, context, mut options| {
+        if options.transport.is_none() {
+            options.transport = pa_core::settings::SettingsManager::create(&cwd, &agent_dir)
+                .get_transport()
+                .request_transport();
+        }
+        inner(model, context, options)
     })
 }
 
@@ -2395,6 +2412,247 @@ mod tests {
                 .any(|service| service.service_id == "my-local"),
             "the dropped source no longer resolves"
         );
+    }
+    #[tokio::test]
+    async fn configured_transport_applies_settings_layering_and_preserves_explicit_override() {
+        use super::{with_configured_transport, LlmContext, StreamFn, StreamRequestOptions};
+        use pa_agent::types::Model as AgentModel;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path().join("project");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_inner = std::sync::Arc::clone(&observed);
+        let inner: StreamFn = std::sync::Arc::new(move |_model, _context, options| {
+            observed_inner.lock().unwrap().push(options.transport);
+            Box::pin(async { Err(anyhow::anyhow!("stop")) })
+        });
+        let wrapped = with_configured_transport(inner, cwd.clone(), agent_dir.clone());
+
+        // 1. Default (absent / auto) leaves options.transport as None.
+        let _ = wrapped(
+            AgentModel::unknown(),
+            LlmContext::default(),
+            StreamRequestOptions::default(),
+        )
+        .await;
+
+        // 2. Persisted global "sse" pins Transport::Sse.
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            serde_json::json!({ "transport": "sse" }).to_string(),
+        )
+        .unwrap();
+        let _ = wrapped(
+            AgentModel::unknown(),
+            LlmContext::default(),
+            StreamRequestOptions::default(),
+        )
+        .await;
+
+        // 3. Explicit per-request transport is never overwritten.
+        let _ = wrapped(
+            AgentModel::unknown(),
+            LlmContext::default(),
+            StreamRequestOptions {
+                transport: Some(pa_agent::types::Transport::Websocket),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // 4. Project settings override global settings (e.g. websocket-cached).
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            serde_json::json!({ "transport": "websocket-cached" }).to_string(),
+        )
+        .unwrap();
+        let _ = wrapped(
+            AgentModel::unknown(),
+            LlmContext::default(),
+            StreamRequestOptions::default(),
+        )
+        .await;
+
+        // 5. Setting project back to "auto" restores None.
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            serde_json::json!({ "transport": "auto" }).to_string(),
+        )
+        .unwrap();
+        let _ = wrapped(
+            AgentModel::unknown(),
+            LlmContext::default(),
+            StreamRequestOptions::default(),
+        )
+        .await;
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                None,
+                Some(pa_agent::types::Transport::Sse),
+                Some(pa_agent::types::Transport::Websocket),
+                Some(pa_agent::types::Transport::WebsocketCached),
+                None,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_rpc_and_daemonless_print_honor_persisted_sse_transport_over_loopback() {
+        use super::{
+            build_headless_engine_with, AppMode, HeadlessEmbedding, LlmContext, RunOptions,
+            StreamRequestOptions,
+        };
+        use crate::mode::{RuntimeConfig, SessionOptions};
+        use pa_agent::types::Model as AgentModel;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Valid dummy JWT carrying `chatgpt_account_id` required by openai-codex-responses.
+        let dummy_jwt = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF90ZXN0In19.sig";
+
+        for (mode, embedding_is_rpc) in [(AppMode::Print, false), (AppMode::Rpc, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let captured_srv = std::sync::Arc::clone(&captured);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                *captured_srv.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let sse_data = serde_json::json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_1",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "ok"}]
+                        }],
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+                    }
+                });
+                let sse = format!("event: response.completed\ndata: {sse_data}\n\n");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let cwd = dir.path().join("work");
+            let agent_dir = dir.path().join("agent");
+            std::fs::create_dir_all(&cwd).unwrap();
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                agent_dir.join("models.json"),
+                serde_json::json!({
+                    "providers": {
+                        "openai-codex": {
+                            "api": "openai-codex-responses",
+                            "baseUrl": format!("http://{addr}"),
+                            "apiKey": dummy_jwt,
+                            "models": [{
+                                "id": "codex-loopback",
+                                "name": "Codex Loopback",
+                                "contextWindow": 128_000,
+                                "maxTokens": 4096
+                            }]
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                agent_dir.join("settings.json"),
+                serde_json::json!({ "transport": "sse" }).to_string(),
+            )
+            .unwrap();
+
+            let run_options = RunOptions {
+                app_mode: mode,
+                config: RuntimeConfig {
+                    cwd: cwd.clone(),
+                    agent_dir: agent_dir.clone(),
+                    provider: Some("openai-codex".to_string()),
+                    model: Some("codex-loopback".to_string()),
+                    telemetry_disabled: true,
+                    ..Default::default()
+                },
+                session: SessionOptions {
+                    no_session: true,
+                    ..Default::default()
+                },
+                messages: Vec::new(),
+                file_args: Vec::new(),
+                daemon_socket: None,
+                a2a: crate::args::A2aArgs::default(),
+                list_models: None,
+                initial_message: None,
+                initial_images: Vec::new(),
+                verbose: false,
+                offline: false,
+                agents_view_requested: false,
+                attach_agent: None,
+            };
+
+            let session_manager = pa_core::session::manager::SessionManager::in_memory(&cwd);
+            let embedding = if embedding_is_rpc {
+                HeadlessEmbedding::Rpc {
+                    kernel_ready_gate: None,
+                }
+            } else {
+                let root_node = crate::print_rlm::root_node(&run_options, &session_manager, None);
+                HeadlessEmbedding::Root { node: root_node }
+            };
+            let built = build_headless_engine_with(
+                &run_options,
+                Some(session_manager),
+                if embedding_is_rpc { "rpc" } else { "print" },
+                &embedding,
+            )
+            .await
+            .expect("build headless engine");
+
+            let stream_fn = built
+                .engine
+                .session
+                .agent()
+                .stream_fn()
+                .expect("stream_fn wired")
+                .clone();
+            let mut stream = stream_fn(
+                AgentModel::unknown(),
+                LlmContext::default(),
+                StreamRequestOptions::default(),
+            )
+            .await
+            .expect("stream request");
+            let _ = stream.result().await;
+            server.await.unwrap();
+
+            let req = captured.lock().unwrap().clone();
+            assert!(
+                req.starts_with("POST "),
+                "mode={mode:?}: persisted transport=sse must issue HTTP POST SSE, got: {req}"
+            );
+            assert!(
+                !req.to_ascii_lowercase().contains("upgrade: websocket"),
+                "mode={mode:?}: persisted transport=sse must not dial WebSocket Upgrade, got: {req}"
+            );
+        }
     }
 }
 

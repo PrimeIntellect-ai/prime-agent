@@ -92,6 +92,15 @@ impl TransportSetting {
             Self::WebSocketCached => pa_agent::types::Transport::WebsocketCached,
         }
     }
+
+    /// Per-request transport override implied by this setting (`None` for `auto`).
+    #[must_use]
+    pub fn request_transport(self) -> Option<pa_agent::types::Transport> {
+        match self.provider_transport() {
+            pa_agent::types::Transport::Auto => None,
+            other => Some(other),
+        }
+    }
 }
 
 fn deserialize_threshold_percent<'de, D: serde::Deserializer<'de>>(

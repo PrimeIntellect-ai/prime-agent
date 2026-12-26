@@ -1,0 +1,1 @@
+- Honor the persisted `transport` setting (`sse`, `websocket`, `websocket-cached`, `auto`) in standalone `--mode rpc` and daemonless `-p` modes via shared `TransportSetting::request_transport()` in `pa-core`.
