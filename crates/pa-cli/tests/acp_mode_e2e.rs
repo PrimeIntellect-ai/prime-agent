@@ -106,6 +106,8 @@ impl AcpChild {
         std::fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
         std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
         let child = daemon_attached_command(home.path(), &socket, args)
+            .env("PRIME_AGENT_CODING_AGENT_DIR", &agent_dir)
+            .env("PI_CODING_AGENT_DIR", &agent_dir)
             .spawn()
             .expect("binary present");
         Self::wrap(child, Some(home), socket)
