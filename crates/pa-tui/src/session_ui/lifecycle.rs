@@ -1952,4 +1952,60 @@ mod backfill_tests {
         .await
         .expect("program_status test completes within ten seconds");
     }
+
+    #[tokio::test]
+    async fn duplicate_session_closed_is_idempotent_and_cancels_session_plane_reconnect() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("closed-dedup.sock");
+            let (mut session, server) = mock_session_with_capabilities(
+                &socket,
+                mpsc::unbounded_channel().0,
+                &["kernel_bash_activity"],
+            )
+            .await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            session.apply_client_event(
+                crate::daemon_client::DaemonClientEvent::DirectLinkLost {
+                    active_session_id: session.active_session_id.clone(),
+                },
+                &mut view,
+            );
+            assert!(matches!(
+                session.connection,
+                crate::interactive::reconnect::Connection::SessionPlane(_)
+            ));
+
+            close_active_session(&mut session, &mut view);
+            assert!(session.session_closed);
+            assert!(matches!(
+                session.connection,
+                crate::interactive::reconnect::Connection::Connected
+            ));
+            let rows_after_first = view.chat.len();
+            let factory_epoch = session.factory_list_epoch;
+
+            close_active_session(&mut session, &mut view);
+            assert_eq!(view.chat.len(), rows_after_first);
+            assert_eq!(session.factory_list_epoch, factory_epoch);
+
+            session.apply_client_event(
+                crate::daemon_client::DaemonClientEvent::DirectLinkLost {
+                    active_session_id: session.active_session_id.clone(),
+                },
+                &mut view,
+            );
+            assert!(matches!(
+                session.connection,
+                crate::interactive::reconnect::Connection::Connected
+            ));
+
+            server.abort();
+        })
+        .await
+        .expect("idempotent close test completes");
+    }
 }
