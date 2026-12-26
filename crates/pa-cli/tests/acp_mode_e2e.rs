@@ -94,6 +94,23 @@ impl AcpChild {
         Self::wrap(child, Some(home), socket)
     }
 
+    fn spawn_with_settings(
+        args: &[&str],
+        script: &serde_json::Value,
+        settings: &serde_json::Value,
+    ) -> AcpChild {
+        let home = tempfile::TempDir::new().unwrap();
+        let socket = home.path().join("daemon.sock");
+        let agent_dir = home.path().join(".prime/agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(agent_dir.join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+        let child = daemon_attached_command(home.path(), &socket, args)
+            .spawn()
+            .expect("binary present");
+        Self::wrap(child, Some(home), socket)
+    }
+
     /// The daemon-attached lane whose worker's kernel runs the given
     /// interpreter (the env flows ACP -> supervisor -> worker).
     fn spawn_with_kernel(
@@ -1631,7 +1648,7 @@ fn acp_failed_prompt_error_data_classifies_the_transport_failure() {
     // auto-retry attempt failing with the same connection-reset
     // disclosure, so the settled turn error is the scripted transport
     // failure.
-    let mut client = AcpChild::spawn(
+    let mut client = AcpChild::spawn_with_settings(
         &["--mode", "acp", "--no-session"],
         &json!({
             "engine": "faux",
@@ -1640,6 +1657,7 @@ fn acp_failed_prompt_error_data_classifies_the_transport_failure() {
                 { "stopReason": "error", "errorMessage": "ECONNRESET: model connection reset mid-stream" }
             ]
         }),
+        &json!({ "retry": { "maxRetries": 0 } }),
     );
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
@@ -1686,7 +1704,7 @@ fn acp_failed_prompt_error_data_marks_provider_failures_not_retryable() {
     // `retryable` covers only the model connection family, not the
     // auto-retry policy's verdicts (a host retry is a fresh prompt, not
     // an idempotent replay).
-    let mut client = AcpChild::spawn(
+    let mut client = AcpChild::spawn_with_settings(
         &["--mode", "acp", "--no-session"],
         &json!({
             "engine": "faux",
@@ -1695,6 +1713,7 @@ fn acp_failed_prompt_error_data_marks_provider_failures_not_retryable() {
                 { "stopReason": "error", "errorMessage": "401 unauthorized" }
             ]
         }),
+        &json!({ "retry": { "maxRetries": 0 } }),
     );
     let init = client.request("initialize", &initialize_params());
     let _ = client.wait_response(init, TIMEOUT);
@@ -4243,7 +4262,11 @@ fn acp_goal_continuation_failure_errors_the_prompt_instead_of_end_turn() {
             { "stopReason": "error", "errorMessage": "401 unauthorized" },
         ]
     });
-    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let mut client = AcpChild::spawn_with_settings(
+        &["--mode", "acp", "--no-session"],
+        &script,
+        &json!({ "retry": { "maxRetries": 0 } }),
+    );
     let session_id = initialize_and_new_session(&mut client);
 
     let prompt = client.request(
