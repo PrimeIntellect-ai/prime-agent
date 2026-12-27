@@ -27,6 +27,10 @@ pub enum DaemonAllowlist {
 /// scope).
 pub(crate) fn load(cwd: &Path, agent_dir: &Path) -> DaemonAllowlist {
     let settings = pa_core::settings::SettingsManager::create(cwd, agent_dir);
+    from_settings(&settings)
+}
+
+pub(crate) fn from_settings(settings: &pa_core::settings::SettingsManager) -> DaemonAllowlist {
     if let Some(error) = settings
         .errors()
         .iter()
