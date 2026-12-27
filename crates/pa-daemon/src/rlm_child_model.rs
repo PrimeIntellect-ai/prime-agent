@@ -61,8 +61,7 @@ pub fn resolve_child_model(
     Ok(model)
 }
 
-#[must_use]
-pub fn subagent_default_model(cwd: &Path, agent_dir: &Path) -> Option<String> {
+fn subagent_default_model(cwd: &Path, agent_dir: &Path) -> Option<String> {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_subagent_default_model()
 }
 
