@@ -402,13 +402,14 @@ async fn export_html(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseD
         .map_err(|error| format!("Cannot hydrate the session history: {error:#}"))?;
     // A relative export lands next to the SESSION's project, not the
     // CLI startup directory (a switched session's cwd owns its files).
+    let session_cwd = manager.get_cwd().to_path_buf();
     let output_path = match output_path {
         Some(path) => {
             let path = Path::new(&path);
             if path.is_absolute() {
                 Some(path.to_path_buf())
             } else {
-                Some(manager.get_cwd().join(path))
+                Some(session_cwd.join(path))
             }
         }
         None => None,
@@ -451,9 +452,10 @@ async fn export_html(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseD
         rendered_tools: None,
     };
     drop(handle);
-    let path = pa_core::export_html::export_session_to_html(
+    let path = pa_core::export_html::export_session_to_html_in_cwd(
         &data,
         None,
+        Some(&session_cwd),
         &state.agent_dir,
         &session_file,
         output_path

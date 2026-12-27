@@ -50,15 +50,17 @@ impl ExportCommands {
     async fn export_html_impl(&self, output_path: Option<&str>) -> Result<String> {
         // The store snapshot under the core lock: the std guard is not `Send`, so the
         // engine reads below await outside the lock.
-        let (header, entries, leaf_id, session_file, theme_name) = {
+        let (header, entries, leaf_id, session_file, cwd) = {
             let core = self.core.lock().unwrap();
             let store = core
                 .store
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Session is still initializing"))?;
-            let theme_name = self
-                .resolved_theme_name(&core)
-                .context("resolving the export theme")?;
+            let cwd = if core.cwd.is_empty() {
+                std::env::current_dir().unwrap_or_default()
+            } else {
+                PathBuf::from(&core.cwd)
+            };
             let header = serde_json::to_value(&store.header)?;
             let header = match header {
                 Value::Object(map) => {
@@ -82,7 +84,7 @@ impl ExportCommands {
                 entries,
                 store.leaf_id().map(str::to_string),
                 store.path.clone(),
-                theme_name,
+                cwd,
             )
         };
         // The tools read comes first: an absent session builds here (the TS state
@@ -97,25 +99,20 @@ impl ExportCommands {
             tools,
             rendered_tools,
         };
-        pa_core::export_html::export_session_to_html(
-            &data,
-            theme_name.as_deref(),
-            &self.agent_dir,
-            &session_file,
-            output_path,
-        )
-    }
-
-    /// The session's configured theme name (TS `settingsManager.getTheme()`)
-    /// resolved against the session's cwd and the agent dir.
-    fn resolved_theme_name(&self, core: &SessionCore) -> Result<Option<String>> {
-        let cwd = if core.cwd.is_empty() {
-            std::env::current_dir().unwrap_or_default()
-        } else {
-            PathBuf::from(&core.cwd)
-        };
-        let settings = pa_core::settings::SettingsManager::create(&cwd, &self.agent_dir);
-        Ok(settings.get_theme().map(str::to_string))
+        let agent_dir = self.agent_dir.clone();
+        let output = output_path.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            pa_core::export_html::export_session_to_html_in_cwd(
+                &data,
+                None,
+                Some(&cwd),
+                &agent_dir,
+                &session_file,
+                output.as_deref(),
+            )
+        })
+        .await
+        .context("export_html task join failed")?
     }
 
     /// `export_jsonl`: the current branch re-chained linearly into a JSONL
@@ -323,5 +320,55 @@ mod tests {
             response.error.as_deref(),
             Some("Session is still initializing")
         );
+    }
+
+    #[tokio::test]
+    async fn export_html_resolves_settings_themes_array_and_falls_back_when_missing() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::write(
+            agent_dir.join("my-dark.json"),
+            r##"{
+                "name": "my-dark",
+                "colors": { "accent": "#13579b", "text": "" },
+                "export": { "pageBg": "#0a0b0c" }
+            }"##,
+        )
+        .expect("write custom theme");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"theme": "my-dark", "themes": ["my-dark.json"]}"#,
+        )
+        .expect("write settings");
+
+        let core = Arc::new(Mutex::new(core_with_session(dir.path())));
+        let engine: Arc<dyn SessionEngine> = Arc::new(crate::engine::ScriptedEngine::default());
+        let exports = ExportCommands::new(engine, core, agent_dir.clone());
+        let out = dir.path().join("custom.html");
+        let response = exports
+            .export_html(&json!({ "outputPath": out.display().to_string() }))
+            .await;
+        assert!(response.success, "export failed: {:?}", response.error);
+        let html = std::fs::read_to_string(&out).expect("read export");
+        assert!(html.contains("--accent: #13579b;"), "custom accent missing");
+        assert!(
+            html.contains("--exportPageBg: #0a0b0c;"),
+            "custom pageBg missing"
+        );
+
+        std::fs::remove_file(agent_dir.join("my-dark.json")).expect("remove theme");
+        let fallback_out = dir.path().join("fallback.html");
+        let response = exports
+            .export_html(&json!({ "outputPath": fallback_out.display().to_string() }))
+            .await;
+        assert!(
+            response.success,
+            "fallback export failed: {:?}",
+            response.error
+        );
+        let fallback_html = std::fs::read_to_string(&fallback_out).expect("read fallback export");
+        assert!(!fallback_html.contains("--accent: #13579b;"));
+        assert!(fallback_html.contains("--exportPageBg:"));
     }
 }

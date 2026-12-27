@@ -163,16 +163,98 @@ fn css_color(color: ResolvedColor, light: bool) -> String {
     }
 }
 
-/// The theme file for `name`: a built-in, or a custom theme under
-/// `<agent-dir>/themes/<name>.json`.
-fn load_theme_json(name: &str, agent_dir: &Path) -> Result<ExportThemeJson> {
+/// Resolve enabled theme paths from global/project `settings.json` `themes` arrays,
+/// auto-discovered theme directories, and installed packages.
+#[must_use]
+pub fn resolved_theme_paths(
+    cwd: &Path,
+    agent_dir: &Path,
+    settings: crate::settings::SettingsManager,
+) -> Vec<PathBuf> {
+    let mut manager =
+        crate::packages::PackageManager::new(cwd.to_path_buf(), agent_dir.to_path_buf(), settings);
+    let Ok(resolved) =
+        manager.resolve_with_on_missing(Some(&mut |_| crate::packages::MissingSourceAction::Skip))
+    else {
+        return Vec::new();
+    };
+    resolved
+        .themes
+        .into_iter()
+        .filter(crate::packages::ResolvedResource::enabled)
+        .map(|resource| resource.path)
+        .collect()
+}
+
+fn is_safe_theme_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != "." && name != ".."
+}
+
+fn theme_name_from_file(path: &Path) -> Option<&str> {
+    path.file_stem()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn find_custom_theme_path(
+    name: &str,
+    agent_dir: &Path,
+    search_paths: &[PathBuf],
+    allow_agent_themes_dir: bool,
+) -> Option<PathBuf> {
+    for path in search_paths {
+        if path.is_file() {
+            if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
+                && theme_name_from_file(path) == Some(name)
+            {
+                return Some(path.clone());
+            }
+            continue;
+        }
+        if path.is_dir() {
+            let Ok(entries) = std::fs::read_dir(path) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|child| {
+                    child.is_file()
+                        && child.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
+                })
+                .collect();
+            children.sort();
+            for child in children {
+                if theme_name_from_file(&child) == Some(name) {
+                    return Some(child);
+                }
+            }
+        }
+    }
+    if allow_agent_themes_dir && is_safe_theme_name(name) {
+        let fallback = custom_theme_path(agent_dir, name);
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn load_theme_json_from_paths(
+    name: &str,
+    agent_dir: &Path,
+    search_paths: &[PathBuf],
+    allow_agent_themes_dir: bool,
+) -> Result<ExportThemeJson> {
     let raw = if let Some(builtin) = pa_types::themes::builtin_theme_json(name) {
         builtin.to_string()
     } else {
-        let path = custom_theme_path(agent_dir, name);
-        if !path.exists() {
+        let Some(path) =
+            find_custom_theme_path(name, agent_dir, search_paths, allow_agent_themes_dir)
+        else {
             return Err(anyhow!("Theme not found: {name}"));
-        }
+        };
         std::fs::read_to_string(&path).with_context(|| format!("read theme {name}"))?
     };
     parse_theme_json(&raw).map_err(|error| anyhow!("Invalid theme \"{name}\": {error}"))
@@ -305,14 +387,7 @@ fn derive_export_colors(base_color: &str) -> ExportBackgrounds {
     }
 }
 
-/// Resolve the export theme: every theme color plus the refinement colors as `--key: value;` lines,
-/// then the export backgrounds.
-pub(crate) fn resolve_export_theme(
-    theme_name: Option<&str>,
-    agent_dir: &Path,
-) -> Result<ExportTheme> {
-    let name = theme_name.map_or_else(default_theme_name, str::to_string);
-    let theme = load_theme_json(&name, agent_dir)?;
+fn build_export_theme(theme: &ExportThemeJson) -> Result<ExportTheme> {
     let light = theme.name == "light";
 
     // Refinement colors are the implicit base the file's colors override.
@@ -361,6 +436,68 @@ pub(crate) fn resolve_export_theme(
         container_bg,
         info_bg,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_export_theme(
+    theme_name: Option<&str>,
+    agent_dir: &Path,
+) -> Result<ExportTheme> {
+    let name = theme_name.map_or_else(default_theme_name, str::to_string);
+    let theme = load_theme_json_from_paths(&name, agent_dir, &[], true)?;
+    build_export_theme(&theme)
+}
+
+pub(crate) fn resolve_export_theme_for_export(
+    theme_name: Option<&str>,
+    cwd: Option<&Path>,
+    agent_dir: &Path,
+    extra_theme_paths: &[PathBuf],
+    include_configured_themes: bool,
+) -> Result<ExportTheme> {
+    let effective_cwd = cwd.unwrap_or(agent_dir);
+    let settings = crate::settings::SettingsManager::create(effective_cwd, agent_dir);
+    let requested = theme_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            settings
+                .get_theme()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        });
+    let Some(name) = requested else {
+        let fallback = default_theme_name();
+        let theme = load_theme_json_from_paths(&fallback, agent_dir, &[], false)?;
+        return build_export_theme(&theme);
+    };
+    if pa_types::themes::builtin_theme_json(&name).is_some() {
+        let theme = load_theme_json_from_paths(&name, agent_dir, &[], false)?;
+        return build_export_theme(&theme);
+    }
+
+    let mut search_paths = extra_theme_paths.to_vec();
+    if include_configured_themes {
+        search_paths.extend(resolved_theme_paths(effective_cwd, agent_dir, settings));
+    }
+    match load_theme_json_from_paths(&name, agent_dir, &search_paths, include_configured_themes)
+        .and_then(|theme| build_export_theme(&theme))
+    {
+        Ok(export_theme) => Ok(export_theme),
+        Err(error) => {
+            let fallback = default_theme_name();
+            tracing::warn!(
+                theme = %name,
+                fallback = %fallback,
+                error = %error,
+                "export theme could not be loaded; falling back to default theme"
+            );
+            let theme = load_theme_json_from_paths(&fallback, agent_dir, &[], false)?;
+            build_export_theme(&theme)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -503,5 +640,98 @@ mod tests {
             error.to_string().contains("Variable reference not found"),
             "unexpected: {error}"
         );
+    }
+
+    #[test]
+    fn resolves_custom_theme_from_settings_themes_array_and_project_dir() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        std::fs::write(
+            agent_dir.join("my-dark.json"),
+            r##"{
+                "name": "my-dark",
+                "vars": { "brand": "#123456" },
+                "colors": { "accent": "brand", "text": "" },
+                "export": { "pageBg": "#090a0b" }
+            }"##,
+        )
+        .expect("write custom theme");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"theme": "my-dark", "themes": ["my-dark.json"]}"#,
+        )
+        .expect("write settings");
+
+        let theme = resolve_export_theme_for_export(None, Some(&cwd), &agent_dir, &[], true)
+            .expect("resolve configured custom theme");
+        assert!(theme.theme_vars.contains("--accent: #123456;"));
+        assert_eq!(theme.body_bg, "#090a0b");
+
+        std::fs::create_dir_all(cwd.join(".prime/agent")).expect("project agent dir");
+        std::fs::write(
+            cwd.join(".prime/agent/my-dark.json"),
+            r##"{
+                "name": "my-dark",
+                "colors": { "accent": "#abcdef", "text": "" },
+                "export": { "pageBg": "#111213" }
+            }"##,
+        )
+        .expect("write project theme");
+        std::fs::write(
+            cwd.join(".prime/agent/settings.json"),
+            r#"{"theme": "my-dark", "themes": ["my-dark.json"]}"#,
+        )
+        .expect("write project settings");
+
+        let project_theme =
+            resolve_export_theme_for_export(None, Some(&cwd), &agent_dir, &[], true)
+                .expect("resolve project custom theme");
+        assert!(project_theme.theme_vars.contains("--accent: #abcdef;"));
+        assert_eq!(project_theme.body_bg, "#111213");
+    }
+
+    #[test]
+    fn missing_or_invalid_configured_theme_falls_back_to_default() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"theme": "deleted-theme", "themes": ["deleted-theme.json"]}"#,
+        )
+        .expect("write settings");
+
+        let fallback = resolve_export_theme_for_export(None, Some(&cwd), &agent_dir, &[], true)
+            .expect("missing configured theme must fall back cleanly");
+        let expected =
+            resolve_export_theme(Some(&default_theme_name()), &agent_dir).expect("default theme");
+        assert_eq!(fallback.body_bg, expected.body_bg);
+        assert_eq!(fallback.theme_vars, expected.theme_vars);
+
+        std::fs::write(agent_dir.join("deleted-theme.json"), "{not valid json").expect("corrupt");
+        let fallback_corrupt =
+            resolve_export_theme_for_export(None, Some(&cwd), &agent_dir, &[], true)
+                .expect("corrupt configured theme must fall back cleanly");
+        assert_eq!(fallback_corrupt.body_bg, expected.body_bg);
+    }
+
+    #[test]
+    fn path_traversal_theme_name_cannot_escape_themes_dir() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(agent_dir.join("themes")).expect("themes dir");
+        std::fs::write(
+            agent_dir.join("secret.json"),
+            r##"{"name": "secret", "colors": {"accent": "#ff0000"}}"##,
+        )
+        .expect("write outside themes");
+        let error = resolve_export_theme(Some("../secret"), &agent_dir)
+            .expect_err("traversal theme name must be rejected");
+        assert_eq!(error.to_string(), "Theme not found: ../secret");
     }
 }

@@ -71,22 +71,11 @@ impl CliClientSettings {
     fn resolve_theme_context(&self) -> pa_tui::theme::ThemeLoadContext {
         let mut paths = self.cli_theme_paths.clone();
         if !self.no_themes {
-            let mut manager = pa_core::packages::PackageManager::new(
-                self.cwd.clone(),
-                self.agent_dir.clone(),
+            paths.extend(pa_core::export_html::resolved_theme_paths(
+                &self.cwd,
+                &self.agent_dir,
                 self.read_manager(),
-            );
-            if let Ok(resolved) = manager.resolve_with_on_missing(Some(&mut |_| {
-                pa_core::packages::MissingSourceAction::Skip
-            })) {
-                paths.extend(
-                    resolved
-                        .themes
-                        .into_iter()
-                        .filter(pa_core::packages::ResolvedResource::enabled)
-                        .map(|resource| resource.path),
-                );
-            }
+            ));
         }
         pa_tui::theme::ThemeLoadContext::from_paths(paths)
     }
