@@ -97,10 +97,7 @@ fn target_connect_authority(uri: &http::Uri) -> Result<String, String> {
         .host()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "WebSocket URL is missing a target host".to_string())?;
-    if host
-        .bytes()
-        .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\r' || byte == b'\n')
-    {
+    if host.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
         return Err(
             "WebSocket target host contains invalid control or whitespace characters".to_string(),
         );

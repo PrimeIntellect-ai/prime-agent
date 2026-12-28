@@ -49,9 +49,7 @@ async fn read_connect_headers(stream: &mut TcpStream) -> String {
     String::from_utf8(buf).expect("UTF-8 CONNECT")
 }
 
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn codex_wss_routes_through_https_proxy_with_end_to_end_tls() {
+fn build_tls_fixture() -> (String, TlsAcceptor) {
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().expect("CA key");
@@ -74,8 +72,12 @@ async fn codex_wss_routes_through_https_proxy_with_end_to_end_tls() {
     )
     .expect("TLS config");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    (ca_cert.pem(), TlsAcceptor::from(Arc::new(config)))
+}
 
+async fn spawn_tls_origin(
+    acceptor: TlsAcceptor,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let origin_addr = origin_listener.local_addr().expect("origin addr");
     let origin_task = tokio::spawn(async move {
@@ -118,6 +120,13 @@ async fn codex_wss_routes_through_https_proxy_with_end_to_end_tls() {
         }
         let _ = ws.next().await;
     });
+    (origin_addr, origin_task)
+}
+
+#[tokio::test]
+async fn codex_wss_routes_through_https_proxy_with_end_to_end_tls() {
+    let (ca_pem, acceptor) = build_tls_fixture();
+    let (origin_addr, origin_task) = spawn_tls_origin(acceptor).await;
 
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
@@ -147,7 +156,7 @@ async fn codex_wss_routes_through_https_proxy_with_end_to_end_tls() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_file = dir.path().join("extra-ca.pem");
-    std::fs::write(&ca_file, ca_cert.pem()).expect("write CA");
+    std::fs::write(&ca_file, ca_pem).expect("write CA");
     let proxy_url = format!("http://proxyuser:proxypass@{proxy_addr}");
     let _env = set_env_vars(&[
         ("NODE_EXTRA_CA_CERTS", Some(ca_file.to_str().unwrap())),
