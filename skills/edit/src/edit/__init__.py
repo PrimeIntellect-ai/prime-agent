@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import tempfile
@@ -70,9 +71,13 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
     content.encode(encoding)
     target = _resolve_write_target(filepath)
     try:
-        mode = stat.S_IMODE(os.stat(target).st_mode)
+        st = os.stat(target)
     except FileNotFoundError:
         mode = _new_file_mode()
+    else:
+        if not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+        mode = stat.S_IMODE(st.st_mode)
     parent = target.parent
     fd, temp_name = tempfile.mkstemp(
         prefix=f".edit-{os.getpid()}-",
@@ -85,10 +90,7 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
             fd_owned = False
             stream.write(content)
             stream.flush()
-            try:
-                os.fsync(stream.fileno())
-            except OSError:
-                pass
+            os.fsync(stream.fileno())
         os.chmod(temp_name, mode)
         os.replace(temp_name, target)
     except BaseException:

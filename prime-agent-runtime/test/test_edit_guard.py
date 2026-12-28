@@ -463,5 +463,34 @@ class AtomicWriteEditSkillTest(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), original)
         self.assertEqual([p.name for p in self.tmp.iterdir()], ["midwrite.txt"])
 
+    def test_fsync_failure_preserves_original_and_cleans_up_temp_files(self) -> None:
+        target = self.tmp / "fsync-fail.txt"
+        original = "durable original\n"
+        target.write_text(original, encoding="utf-8")
+
+        with mock.patch("os.fsync", side_effect=OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(OSError):
+                self._run_edit(target, "original", "lost")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["fsync-fail.txt"])
+
+    def test_read_only_target_file_raises_permission_error(self) -> None:
+        target = self.tmp / "readonly.txt"
+        original = "do not overwrite\n"
+        target.write_text(original, encoding="utf-8")
+        if os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0:
+            os.chmod(target, 0o444)
+            try:
+                with self.assertRaises(PermissionError):
+                    self._run_edit(target, "overwrite", "touch")
+            finally:
+                os.chmod(target, 0o644)
+        else:
+            with mock.patch("os.access", return_value=False):
+                with self.assertRaises(PermissionError):
+                    self._run_edit(target, "overwrite", "touch")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["readonly.txt"])
+
 if __name__ == "__main__":
     unittest.main()
