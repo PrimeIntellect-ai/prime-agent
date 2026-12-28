@@ -303,35 +303,29 @@ fn load_skills_from_dir_internal(
     }
     state.add_ignore_rules(dir);
 
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
         return result;
     };
-    let mut names: Vec<(PathBuf, bool, bool)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name != "SKILL.md" {
-            continue;
-        }
-        let path = entry.path();
-        let meta = std::fs::metadata(&path).ok();
-        let is_file = meta.as_ref().is_some_and(std::fs::Metadata::is_file);
-        names.push((path, is_file, false));
-    }
+    let mut entries: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+
     // A loadable SKILL.md in this directory: stop after loading it. An ignored
     // or non-file SKILL.md falls through to the subdirectory walk.
-    if let Some((path, is_file, _)) = names.first() {
-        if *is_file && !state.ignores(path, false) {
-            let (skill, file_diagnostics) = load_skill_from_file(path, source);
+    if let Some(entry) = entries.iter().find(|entry| entry.file_name() == "SKILL.md") {
+        let path = entry.path();
+        let is_file = std::fs::metadata(&path)
+            .ok()
+            .as_ref()
+            .is_some_and(std::fs::Metadata::is_file);
+        if is_file && !state.ignores(&path, false) {
+            let (skill, file_diagnostics) = load_skill_from_file(&path, source);
             result.skills.extend(skill);
             result.diagnostics.extend(file_diagnostics);
             return result;
         }
     }
 
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return result;
-    };
-    for entry in entries.flatten() {
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || name == "node_modules" {
             continue;
@@ -484,5 +478,39 @@ mod tests {
         write_skill(&dir.path().join("group/visible-demo"), "visible-demo");
 
         assert_eq!(skill_names(dir.path()), vec!["visible-demo"]);
+    }
+
+    #[test]
+    fn skill_discovery_sorts_entries_deterministically_across_root_and_nested_dirs() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let root = dir.path();
+
+        let write_skill_file = |path: &std::path::Path, name: &str| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(
+                path,
+                format!("---\nname: {name}\ndescription: {name} skill\n---\n# {name}\n"),
+            )
+            .expect("write skill");
+        };
+
+        write_skill_file(&root.join("zeta.md"), "zeta");
+        write_skill_file(&root.join("nested/omega/SKILL.md"), "omega");
+        write_skill_file(&root.join("beta/SKILL.md"), "beta");
+        write_skill_file(&root.join("alpha.md"), "alpha");
+        write_skill_file(&root.join("nested/gamma/SKILL.md"), "gamma");
+        write_skill_file(&root.join("delta/SKILL.md"), "delta");
+
+        let names: Vec<String> = load_skills_from_dir(root, "user")
+            .skills
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["alpha", "beta", "delta", "gamma", "omega", "zeta"]
+        );
     }
 }
