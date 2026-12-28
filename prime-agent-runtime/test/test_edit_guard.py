@@ -519,6 +519,7 @@ class AtomicWriteEditSkillTest(unittest.TestCase):
         sub.mkdir()
         target = sub / "editable.txt"
         target.write_text("mode=before\n", encoding="utf-8")
+        before_ino = os.stat(target).st_ino
         orig_access = os.access
 
         def deny_dir_write(path: object, mode: int) -> bool:
@@ -526,9 +527,36 @@ class AtomicWriteEditSkillTest(unittest.TestCase):
                 return False
             return orig_access(path, mode)
 
-        with mock.patch("os.access", side_effect=deny_dir_write):
+        with (
+            mock.patch("os.access", side_effect=deny_dir_write),
+            mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+        ):
             self._run_edit(target, "before", "after")
+        self.assertEqual(os.stat(target).st_ino, before_ino)
         self.assertEqual(target.read_text(encoding="utf-8"), "mode=after\n")
+
+    def test_non_acl_xattr_and_foreign_owner_preserve_inode(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX xattr and uid/gid checks apply on POSIX")
+        target = self.tmp / "meta.txt"
+        target.write_text("meta=one\n", encoding="utf-8")
+        before_ino = os.stat(target).st_ino
+        if hasattr(os, "listxattr"):
+            with (
+                mock.patch("os.listxattr", return_value=["user.mime_type"]),
+                mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+            ):
+                self._run_edit(target, "one", "two")
+            self.assertEqual(os.stat(target).st_ino, before_ino)
+            self.assertEqual(target.read_text(encoding="utf-8"), "meta=two\n")
+
+        with (
+            mock.patch("os.geteuid", return_value=os.stat(target).st_uid + 1),
+            mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+        ):
+            self._run_edit(target, "two", "three")
+        self.assertEqual(os.stat(target).st_ino, before_ino)
+        self.assertEqual(target.read_text(encoding="utf-8"), "meta=three\n")
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
@@ -66,14 +68,48 @@ def _resolve_write_target(filepath: Path) -> Path:
     return filepath
 
 
-def _has_extended_acl(target: Path) -> bool:
-    listxattr = getattr(os, "listxattr", None)
-    if listxattr is None:
+def _has_macos_acl(target: str) -> bool:
+    if sys.platform != "darwin":
         return False
     try:
-        return any("acl" in attr.lower() for attr in listxattr(target))
+        libc = ctypes.CDLL(None)
+        libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.acl_get_file.restype = ctypes.c_void_p
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        libc.acl_free.restype = ctypes.c_int
+        acl = libc.acl_get_file(os.fsencode(target), 0x00000100)  # ACL_TYPE_EXTENDED
+        if acl:
+            libc.acl_free(acl)
+            return True
     except OSError:
+        return True
+    return False
+
+
+def _has_unpreserved_metadata(target: Path, st: os.stat_result) -> bool:
+    if os.name == "nt":
         return False
+    if st.st_uid != os.geteuid() or st.st_gid != os.getegid():
+        return True
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            if listxattr(target):
+                return True
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                return True
+    return _has_macos_acl(str(target))
+
+
+def _replace_file(temp_name: str, target: Path, *, target_exists: bool) -> None:
+    if os.name == "nt" and target_exists:
+        kernel32 = ctypes.windll.kernel32
+        ok = kernel32.ReplaceFileW(str(target), temp_name, None, 0, None, None)
+        if not ok:
+            raise ctypes.WinError()
+        return
+    os.replace(temp_name, target)
 
 
 def _write_in_place(target: Path, content: str, encoding: str) -> None:
@@ -92,17 +128,19 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
     content.encode(encoding)
     target = _resolve_write_target(filepath)
     parent = target.parent
+    target_exists = False
     try:
         st = os.stat(target)
     except FileNotFoundError:
         mode = _new_file_mode()
     else:
+        target_exists = True
         if not os.access(target, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
         if (
             not stat.S_ISREG(st.st_mode)
             or st.st_nlink > 1
-            or _has_extended_acl(target)
+            or _has_unpreserved_metadata(target, st)
             or not os.access(parent, os.W_OK)
         ):
             _write_in_place(target, content, encoding)
@@ -121,7 +159,7 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temp_name, mode)
-        os.replace(temp_name, target)
+        _replace_file(temp_name, target, target_exists=target_exists)
     except BaseException:
         if fd_owned:
             try:
