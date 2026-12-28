@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import errno
+import stat
+from unittest import mock
 from pathlib import Path
 
 from rlm import file_guard
@@ -375,6 +378,90 @@ class EditReadGuardReplIntegrationTest(unittest.TestCase):
             finally:
                 repl.close()
 
+
+
+class AtomicWriteEditSkillTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._dir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._dir.name)
+        self.edit_mod = _load_edit_module()
+        file_guard.reset()
+
+    def tearDown(self) -> None:
+        file_guard.reset()
+        self._dir.cleanup()
+
+    def _run_edit(self, path: Path, old: str, new: str) -> str:
+        return asyncio.run(self.edit_mod.run(str(path), old, new))
+
+    def test_edit_preserves_mode_bits(self) -> None:
+        script = self.tmp / "run.sh"
+        script.write_text("#!/bin/sh\necho before\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(script, 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(script).st_mode), 0o755)
+
+        self._run_edit(script, "before", "after")
+        self.assertEqual(script.read_text(encoding="utf-8"), "#!/bin/sh\necho after\n")
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(script).st_mode), 0o755)
+
+    def test_edit_preserves_symlinks_and_updates_target(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlink creation requires elevated privileges on Windows")
+        real_dir = self.tmp / "real"
+        link_dir = self.tmp / "links"
+        real_dir.mkdir()
+        link_dir.mkdir()
+        target = real_dir / "config.txt"
+        target.write_text("value=one\n", encoding="utf-8")
+        os.chmod(target, 0o740)
+        link = link_dir / "config.txt"
+        os.symlink(target, link)
+
+        self._run_edit(link, "one", "two")
+        self.assertTrue(link.is_symlink(), "edit must not replace symlink with regular file")
+        self.assertEqual(link.resolve(), target.resolve())
+        self.assertEqual(target.read_text(encoding="utf-8"), "value=two\n")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o740)
+
+    def test_replace_failure_preserves_original_and_cleans_up_temp_files(self) -> None:
+        target = self.tmp / "important.txt"
+        original = "original intact content\n"
+        target.write_text(original, encoding="utf-8")
+
+        def fail_replace(src: object, dst: object) -> None:
+            raise OSError("simulated replace failure")
+
+        with mock.patch("os.replace", side_effect=fail_replace):
+            with self.assertRaises(OSError):
+                self._run_edit(target, "intact", "corrupted")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["important.txt"])
+
+    def test_write_failure_mid_stream_preserves_original_and_cleans_up_temp_files(self) -> None:
+        target = self.tmp / "midwrite.txt"
+        original = "keep me safe\n"
+        target.write_text(original, encoding="utf-8")
+
+        class FailingStream:
+            def __init__(self, fd: int) -> None:
+                self._fd = fd
+
+            def __enter__(self) -> "FailingStream":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                os.close(self._fd)
+
+            def write(self, data: str) -> int:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch("os.fdopen", side_effect=lambda fd, *a, **kw: FailingStream(fd)):
+            with self.assertRaises(OSError):
+                self._run_edit(target, "safe", "lost")
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["midwrite.txt"])
 
 if __name__ == "__main__":
     unittest.main()

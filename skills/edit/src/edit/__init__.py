@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import stat
+import tempfile
 from pathlib import Path
 
 
@@ -42,11 +45,63 @@ async def run(path: str, old_str: str, new_str: str) -> str:
         )
     match_index = content.index(old_str)
     start_line = content.count("\n", 0, match_index) + 1
-    filepath.write_text(content.replace(old_str, new_str, 1), encoding="utf-8")
+    _atomic_write_text(filepath, content.replace(old_str, new_str, 1), encoding="utf-8")
     _record_written(filepath)
     resolved_path = str(filepath.resolve())
     _emit_diff(resolved_path, old_str, new_str, start_line)
     return f"Edited {resolved_path}"
+
+
+def _new_file_mode() -> int:
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+def _resolve_write_target(filepath: Path) -> Path:
+    """Follow an existing symlink so atomic replace updates its target, not the link."""
+    if filepath.is_symlink():
+        return filepath.resolve()
+    return filepath
+
+
+def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") -> None:
+    """Write ``content`` to a sibling temp file and atomically replace ``filepath``."""
+    content.encode(encoding)
+    target = _resolve_write_target(filepath)
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        mode = _new_file_mode()
+    parent = target.parent
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".edit-{os.getpid()}-",
+        suffix=".tmp",
+        dir=str(parent),
+    )
+    fd_owned = True
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as stream:
+            fd_owned = False
+            stream.write(content)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, target)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _check_before_edit(filepath: Path, display_path: str) -> None:
