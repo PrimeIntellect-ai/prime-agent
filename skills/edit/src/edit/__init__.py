@@ -66,10 +66,32 @@ def _resolve_write_target(filepath: Path) -> Path:
     return filepath
 
 
+def _has_extended_acl(target: Path) -> bool:
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is None:
+        return False
+    try:
+        return any("acl" in attr.lower() for attr in listxattr(target))
+    except OSError:
+        return False
+
+
+def _write_in_place(target: Path, content: str, encoding: str) -> None:
+    with open(target, "w", encoding=encoding) as stream:
+        stream.write(content)
+        stream.flush()
+        try:
+            os.fsync(stream.fileno())
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+
+
 def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") -> None:
     """Write ``content`` to a sibling temp file and atomically replace ``filepath``."""
     content.encode(encoding)
     target = _resolve_write_target(filepath)
+    parent = target.parent
     try:
         st = os.stat(target)
     except FileNotFoundError:
@@ -77,8 +99,15 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
     else:
         if not os.access(target, os.W_OK):
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink > 1
+            or _has_extended_acl(target)
+            or not os.access(parent, os.W_OK)
+        ):
+            _write_in_place(target, content, encoding)
+            return
         mode = stat.S_IMODE(st.st_mode)
-    parent = target.parent
     fd, temp_name = tempfile.mkstemp(
         prefix=f".edit-{os.getpid()}-",
         suffix=".tmp",

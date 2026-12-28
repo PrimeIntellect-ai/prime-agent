@@ -492,5 +492,43 @@ class AtomicWriteEditSkillTest(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), original)
         self.assertEqual([p.name for p in self.tmp.iterdir()], ["readonly.txt"])
 
+    def test_hard_linked_file_preserves_inode_and_updates_both_links(self) -> None:
+        first = self.tmp / "first.txt"
+        second = self.tmp / "second.txt"
+        first.write_text("shared=before\n", encoding="utf-8")
+        os.link(first, second)
+        before_ino = os.stat(first).st_ino
+
+        self._run_edit(first, "before", "after")
+        self.assertEqual(os.stat(first).st_ino, before_ino)
+        self.assertEqual(os.stat(second).st_ino, before_ino)
+        self.assertEqual(second.read_text(encoding="utf-8"), "shared=after\n")
+
+    def test_extended_acl_file_preserves_inode(self) -> None:
+        target = self.tmp / "acl.txt"
+        target.write_text("acl=old\n", encoding="utf-8")
+        before_ino = os.stat(target).st_ino
+        if hasattr(os, "listxattr"):
+            with mock.patch("os.listxattr", return_value=["system.posix_acl_access"]):
+                self._run_edit(target, "old", "new")
+            self.assertEqual(os.stat(target).st_ino, before_ino)
+            self.assertEqual(target.read_text(encoding="utf-8"), "acl=new\n")
+
+    def test_writable_file_in_readonly_dir_falls_back_to_in_place_write(self) -> None:
+        sub = self.tmp / "ro-dir"
+        sub.mkdir()
+        target = sub / "editable.txt"
+        target.write_text("mode=before\n", encoding="utf-8")
+        orig_access = os.access
+
+        def deny_dir_write(path: object, mode: int) -> bool:
+            if os.fspath(path) == str(sub) and mode == os.W_OK:
+                return False
+            return orig_access(path, mode)
+
+        with mock.patch("os.access", side_effect=deny_dir_write):
+            self._run_edit(target, "before", "after")
+        self.assertEqual(target.read_text(encoding="utf-8"), "mode=after\n")
+
 if __name__ == "__main__":
     unittest.main()
