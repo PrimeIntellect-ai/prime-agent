@@ -272,7 +272,6 @@ impl AgentView {
             Some(
                 ClickAction::ToggleCardExpansion(_)
                     | ClickAction::ToggleEditDiffs(_)
-                    | ClickAction::ToggleAssistantMetadata(_)
                     | ClickAction::OpenDockGroup(_)
                     | ClickAction::OpenAgentsView
             )
@@ -294,8 +293,10 @@ impl AgentView {
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
     /// that row's own expansion; a python card's edit summary and diff
-    /// rows toggle only its diff rows. Other rows (user, assistant,
-    /// status, slash, panels) are not clickable.
+    /// rows toggle only its diff rows; a finished visible assistant
+    /// message toggles only its metadata line. Other rows (user,
+    /// streaming or tool-only assistant, status, slash, panels) are
+    /// not clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
             .click
@@ -1054,6 +1055,10 @@ mod tests {
         assert_eq!(
             view.click_target_at(screen_row, 2),
             Some(ClickAction::ToggleAssistantMetadata(0)),
+        );
+        assert!(
+            !view.note_hover(screen_row, 2),
+            "hovering assistant prose does not paint a card hover highlight or queue redraws"
         );
     }
 }

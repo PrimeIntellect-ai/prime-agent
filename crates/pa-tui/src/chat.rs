@@ -390,6 +390,7 @@ pub(crate) fn render_user_block_with_style(
 
 /// One assistant message: a leading spacer when a visible body exists, markdown
 /// blocks separated by spacers, and a trailing spacer before its tool calls.
+// Carries the caller's render context (detail, theme, indent, cache, and metadata toggle).
 #[allow(clippy::too_many_arguments)]
 pub fn render_assistant(
     message: &AssistantMessage,
@@ -418,6 +419,7 @@ pub fn render_assistant(
 }
 
 /// Render with the owning view's session-local Markdown context.
+// Carries the view's pre-built MarkdownStyle, block cache, and metadata toggle context.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_assistant_with_style(
     message: &AssistantMessage,

@@ -335,8 +335,12 @@ pub fn message_model_label(message: &Value, fallback_thinking: Option<&str>) -> 
 /// omit the total). `None` when the message carries no usage.
 pub fn message_total_tokens(message: &Value) -> Option<u64> {
     let usage = message.get("usage")?;
-    if let Some(total) = usage.get("totalTokens").and_then(Value::as_u64) {
-        return (total > 0).then_some(total);
+    if let Some(total) = usage
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .filter(|&total| total > 0)
+    {
+        return Some(total);
     }
     let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
     let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);

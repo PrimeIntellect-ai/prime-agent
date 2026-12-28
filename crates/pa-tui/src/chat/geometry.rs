@@ -67,6 +67,7 @@ pub(crate) fn user_block_row_count(
     markdown_row_count(&mask.text, width.saturating_sub(4).max(1), &md).max(1) + 2
 }
 
+// Mirrors `render_assistant`'s layout parameters so row counts stay in parity.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assistant_row_count(
     message: &AssistantMessage,

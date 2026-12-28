@@ -1058,3 +1058,56 @@ fn an_assistant_growth_folds_at_its_own_slot() {
         "the paused selection keeps its content while the answer streams"
     );
 }
+
+#[test]
+fn context_window_update_invalidates_assistant_metadata_rows_and_heights() {
+    let frame_text = |frame: &[crate::Line]| -> String {
+        frame
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|span| span.content.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut view = view();
+    view.detail = Detail::All;
+    view.push_entry(ChatEntry::Assistant(Box::new(AssistantMessage {
+        blocks: vec![MessageBlock::Text("hello".into())],
+        streaming: false,
+        timestamp_ms: Some(1_767_322_245_000),
+        model: Some("claude-opus-4.7:high".into()),
+        context_tokens: Some(42_100),
+        ..Default::default()
+    })));
+    // Narrow width so bare `ctx 42k` fits on one line while `ctx 42k/200k (21%)` wraps.
+    let before = view.render_frame(62, 20);
+    let before_height = view.layout_pass(62).offsets[1] - view.layout_pass(62).offsets[0];
+    assert_eq!(
+        view.entry_heights[0][2].map(|(_, h)| h),
+        Some(before_height)
+    );
+    let before_text = frame_text(&before);
+    assert!(before_text.contains("ctx 42k"), "{before_text}");
+    assert!(!before_text.contains("200k"), "{before_text}");
+
+    view.chrome.context = Some(crate::chrome::ContextUsage {
+        tokens: 42_100,
+        context_window: 200_000,
+    });
+    let after = view.render_frame(62, 20);
+    let after_height = view.layout_pass(62).offsets[1] - view.layout_pass(62).offsets[0];
+    assert_eq!(view.entry_heights[0][2].map(|(_, h)| h), Some(after_height));
+    let after_text = frame_text(&after);
+    let flat_after = after_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat_after.contains("ctx 42k/200k (21%)"),
+        "expected updated context window in rendered strip:\n{after_text}"
+    );
+    assert!(
+        after_height > before_height,
+        "expected wrapped metadata strip to invalidate cached height ({before_height} -> {after_height})"
+    );
+}
