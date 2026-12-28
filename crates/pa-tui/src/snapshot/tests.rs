@@ -2469,6 +2469,8 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         80,
         false,
         &mut cache,
+        false,
+        None,
     );
     let count = crate::chat::assistant_row_count(
         assistant,
@@ -2478,6 +2480,8 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         80,
         false,
         &cache,
+        false,
+        None,
     );
     assert_eq!(rows.len(), count);
     assert!(rows.len() >= 2, "must render visible diagnostic row");

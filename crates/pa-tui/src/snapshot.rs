@@ -450,7 +450,7 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
 /// One message's wall-clock timestamp (unix ms): the wire's numeric
 /// `timestamp` (u64 or f64) or an ISO-8601 string. `None` when the
 /// message carries no readable time.
-fn message_timestamp_ms(message: &Value) -> Option<u64> {
+pub(crate) fn message_timestamp_ms(message: &Value) -> Option<u64> {
     match message.get("timestamp") {
         Some(Value::Number(number)) => number.as_u64().or_else(|| {
             number
@@ -560,7 +560,7 @@ mod decoder;
 pub use tool_fold::{
     apply_streamed_tool_card, apply_tool_execution_start, assistant_error_row,
     assistant_message_parts, assistant_value_to_entries, is_superseded_attempt_row,
-    settle_pending_tool_cards, AssistantErrorRow,
+    message_model_label, message_total_tokens, settle_pending_tool_cards, AssistantErrorRow,
 };
 mod tool_fold;
 

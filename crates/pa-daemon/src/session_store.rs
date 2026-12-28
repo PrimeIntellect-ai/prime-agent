@@ -279,6 +279,11 @@ pub(crate) struct SessionWindow {
     /// The model in effect at the retained-window boundary (the newest
     /// `model_change` in the discarded prefix): the per-model fold's timeline seed.
     boundary_model: Option<(String, String)>,
+    /// The thinking level in effect at the retained-window boundary (the
+    /// newest `thinking_level_change` in the discarded prefix): replay's
+    /// per-message `thinkingLevel` projection seeds the retained window
+    /// with this before the first retained `thinking_level_change` lands.
+    boundary_thinking_level: Option<String>,
     thinking_level: String,
     service_tier: Option<pa_types::ai::ServiceTier>,
     retained_ids: std::collections::HashSet<String>,

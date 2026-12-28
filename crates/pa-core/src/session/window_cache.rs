@@ -75,6 +75,12 @@ pub(super) struct Snapshot {
     pub tier_present: bool,
     pub model: Option<(String, String)>,
     pub boundary_model: Option<(String, String)>,
+    /// The thinking level in effect at the retained-window boundary (the
+    /// newest `thinking_level_change` in the discarded prefix). Older
+    /// sidecars deserialize this as `None` (the conservative default: the
+    /// retained window falls back to the leaf's level).
+    #[serde(default)]
+    pub boundary_thinking_level: Option<String>,
     pub metadata: Vec<String>,
     pub message_count: usize,
     pub compaction_count: usize,

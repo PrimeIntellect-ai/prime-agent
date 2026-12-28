@@ -917,6 +917,18 @@ impl SessionUi {
         if starts_message {
             self.streaming_index = None;
         }
+        let (timestamp_ms, context_tokens, model) = if streaming {
+            (None, None, None)
+        } else {
+            (
+                crate::snapshot::message_timestamp_ms(message).map(|ms| ms as i64),
+                crate::snapshot::message_total_tokens(message),
+                crate::snapshot::message_model_label(
+                    message,
+                    view.chrome.thinking_suffix.as_deref(),
+                ),
+            )
+        };
         match self.streaming_index {
             Some(index) => {
                 view.prepare_entry_mutation(index);
@@ -924,6 +936,11 @@ impl SessionUi {
                     open.blocks = blocks;
                     open.has_tool_calls = has_tool_calls;
                     open.streaming = streaming;
+                    if !streaming {
+                        open.timestamp_ms = timestamp_ms;
+                        open.context_tokens = context_tokens;
+                        open.model = model;
+                    }
                 }
                 view.mark_entry_stale(index);
             }
@@ -936,6 +953,9 @@ impl SessionUi {
                             streaming,
                             error: None,
                             aborted: false,
+                            timestamp_ms,
+                            context_tokens,
+                            model,
                         },
                     )));
                     self.streaming_index = Some(view.chat.len() - 1);
@@ -1037,6 +1057,7 @@ impl SessionUi {
                 streaming: false,
                 error: Some(error.text),
                 aborted: error.aborted,
+                ..Default::default()
             },
         )));
     }

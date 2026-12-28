@@ -10,6 +10,16 @@ fn get_str<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Format a model id the agents-view way: bare model id (after the last `/`)
+/// plus `:level` when a non-`"off"` thinking level is active.
+pub(crate) fn format_model_label(id: &str, thinking_level: Option<&str>) -> String {
+    let bare = id.rsplit('/').next().unwrap_or(id);
+    match thinking_level.filter(|level| !level.is_empty() && *level != "off") {
+        Some(level) => format!("{bare}:{level}"),
+        None => bare.to_string(),
+    }
+}
+
 /// The model column text: the bare model id plus `:level` when a thinking level is active
 /// ("off" reads as noise and stays bare).
 pub(crate) fn session_model(summary: &Value) -> String {
@@ -24,11 +34,7 @@ pub(crate) fn session_model(summary: &Value) -> String {
     }) else {
         return "-".to_string();
     };
-    let bare = id.rsplit('/').next().unwrap_or(id).to_string();
-    match get_str(summary, "thinkingLevel") {
-        Some(level) if level != "off" => format!("{bare}:{level}"),
-        _ => bare,
-    }
+    format_model_label(id, get_str(summary, "thinkingLevel"))
 }
 
 #[must_use]

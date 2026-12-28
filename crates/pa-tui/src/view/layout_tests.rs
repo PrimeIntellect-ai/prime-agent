@@ -112,6 +112,7 @@ fn cached_packed_rows_render_identical_to_a_fresh_layout() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     let reference = v.render_frame(37, 24);
     let replayed = v.render_frame(37, 24);
@@ -129,6 +130,7 @@ fn cached_packed_rows_render_identical_to_a_fresh_layout() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     assert_eq!(fresh.render_frame(37, 24), reference);
 }
@@ -147,6 +149,7 @@ fn windows_match_uncached_reference_with_variable_height_and_hidden_entries() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     for width in [19, 80, 37] {
@@ -245,6 +248,7 @@ fn sparse_frames_match_full_geometry_at_tail_top_and_scroll() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }));
         sparse.push_entry(entry.clone());
         full.push_entry(entry);
@@ -312,6 +316,7 @@ fn paused_detail_round_trip_restores_the_window_without_a_walk() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     view.render_frame(37, 24);
@@ -344,6 +349,7 @@ fn paused_offscreen_growth_matches_the_full_rebuild() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }));
         sparse.push_entry(entry.clone());
         full.push_entry(entry);
@@ -389,6 +395,7 @@ fn cold_variable_detail_tail_and_streaming_selection() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
@@ -468,6 +475,7 @@ fn cold_paused_detail_uses_counts_not_offscreen_lines_for_supported_entries() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     view.render_frame(80, 24);
@@ -500,6 +508,7 @@ fn mixed_100k_paused_toggle_materializes_only_viewport_entries() {
                 streaming: false,
                 error: None,
                 aborted: false,
+                ..Default::default()
             })),
             2 => ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
                 name: "other".into(),
@@ -546,6 +555,7 @@ fn height_cache_tracks_mutations_and_spacing_in_all_details() {
         streaming: true,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     view.push_entry(ChatEntry::Tool(Box::default()));
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
@@ -1016,6 +1026,7 @@ fn an_assistant_growth_folds_at_its_own_slot() {
         streaming: true,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     for index in 0..30 {
         view.push_entry(ChatEntry::Status {

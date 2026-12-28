@@ -58,6 +58,11 @@ impl SessionUi {
                 view.toggle_edit_diffs(entry);
                 self.dirty = true;
             }
+            ClickAction::ToggleAssistantMetadata(entry) => {
+                self.track_click("transcript");
+                view.toggle_assistant_metadata(entry);
+                self.dirty = true;
+            }
             ClickAction::PlaceCaret {
                 row,
                 col,
