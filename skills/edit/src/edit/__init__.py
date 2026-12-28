@@ -86,7 +86,7 @@ def _has_macos_acl(target: str) -> bool:
     return False
 
 
-def _has_unpreserved_metadata(target: Path, st: os.stat_result) -> bool:
+def _has_unpreserved_metadata(target: Path, parent: Path, st: os.stat_result) -> bool:
     if os.name == "nt":
         return False
     if st.st_uid != os.geteuid() or st.st_gid != os.getegid():
@@ -96,10 +96,12 @@ def _has_unpreserved_metadata(target: Path, st: os.stat_result) -> bool:
         try:
             if listxattr(target):
                 return True
+            if any("acl" in attr.lower() for attr in listxattr(parent)):
+                return True
         except OSError as exc:
             if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
                 return True
-    return _has_macos_acl(str(target))
+    return _has_macos_acl(str(target)) or _has_macos_acl(str(parent))
 
 
 def _replace_file(temp_name: str, target: Path, *, target_exists: bool) -> None:
@@ -140,7 +142,7 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
         if (
             not stat.S_ISREG(st.st_mode)
             or st.st_nlink > 1
-            or _has_unpreserved_metadata(target, st)
+            or _has_unpreserved_metadata(target, parent, st)
             or not os.access(parent, os.W_OK)
         ):
             _write_in_place(target, content, encoding)
@@ -160,16 +162,19 @@ def _atomic_write_text(filepath: Path, content: str, encoding: str = "utf-8") ->
             os.fsync(stream.fileno())
         os.chmod(temp_name, mode)
         _replace_file(temp_name, target, target_exists=target_exists)
-    except BaseException:
+    except BaseException as exc:
         if fd_owned:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
+        # Windows ReplaceFileW errors 1176/1177 can leave the original path
+        # removed while the new contents survive only in temp_name; keep it.
+        if getattr(exc, "winerror", None) not in (1176, 1177):
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
         raise
 
 

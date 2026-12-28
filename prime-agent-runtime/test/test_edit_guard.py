@@ -430,10 +430,10 @@ class AtomicWriteEditSkillTest(unittest.TestCase):
         original = "original intact content\n"
         target.write_text(original, encoding="utf-8")
 
-        def fail_replace(src: object, dst: object) -> None:
+        def fail_replace(*args: object, **kwargs: object) -> None:
             raise OSError("simulated replace failure")
 
-        with mock.patch("os.replace", side_effect=fail_replace):
+        with mock.patch.object(self.edit_mod, "_replace_file", side_effect=fail_replace):
             with self.assertRaises(OSError):
                 self._run_edit(target, "intact", "corrupted")
         self.assertEqual(target.read_text(encoding="utf-8"), original)
@@ -541,20 +541,36 @@ class AtomicWriteEditSkillTest(unittest.TestCase):
         target = self.tmp / "meta.txt"
         target.write_text("meta=one\n", encoding="utf-8")
         before_ino = os.stat(target).st_ino
+        current = "one"
         if hasattr(os, "listxattr"):
             with (
                 mock.patch("os.listxattr", return_value=["user.mime_type"]),
                 mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
             ):
-                self._run_edit(target, "one", "two")
+                self._run_edit(target, current, "two")
+            current = "two"
             self.assertEqual(os.stat(target).st_ino, before_ino)
             self.assertEqual(target.read_text(encoding="utf-8"), "meta=two\n")
+
+            # A parent directory default ACL must also trigger in-place write.
+            def parent_default_acl(path: object) -> list[str]:
+                if os.fspath(path) == str(self.tmp):
+                    return ["system.posix_acl_default"]
+                return []
+
+            with (
+                mock.patch("os.listxattr", side_effect=parent_default_acl),
+                mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
+            ):
+                self._run_edit(target, current, "two_b")
+            current = "two_b"
+            self.assertEqual(os.stat(target).st_ino, before_ino)
 
         with (
             mock.patch("os.geteuid", return_value=os.stat(target).st_uid + 1),
             mock.patch("tempfile.mkstemp", side_effect=AssertionError("must write in place")),
         ):
-            self._run_edit(target, "two", "three")
+            self._run_edit(target, current, "three")
         self.assertEqual(os.stat(target).st_ino, before_ino)
         self.assertEqual(target.read_text(encoding="utf-8"), "meta=three\n")
 
