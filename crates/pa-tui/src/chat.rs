@@ -532,7 +532,13 @@ fn render_metadata_rows(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
         .collect();
     crate::branch::branch_rows(styled, theme)
         .into_iter()
-        .map(|row| pad_to(row, width, Style::default()))
+        .map(|row| {
+            pad_to(
+                crate::width::truncate_line(&row, width, ""),
+                width,
+                Style::default(),
+            )
+        })
         .collect()
 }
 

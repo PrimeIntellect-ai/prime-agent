@@ -1072,19 +1072,23 @@ fn context_window_update_invalidates_assistant_metadata_rows_and_heights() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let mut view = view();
-    view.detail = Detail::All;
-    view.push_entry(ChatEntry::Assistant(Box::new(AssistantMessage {
+    let message = AssistantMessage {
         blocks: vec![MessageBlock::Text("hello".into())],
         streaming: false,
         timestamp_ms: Some(1_767_322_245_000),
         model: Some("claude-opus-4.7:high".into()),
         context_tokens: Some(42_100),
         ..Default::default()
-    })));
-    // Narrow width so bare `ctx 42k` fits on one line while `ctx 42k/200k (21%)` wraps.
-    let before = view.render_frame(62, 20);
-    let before_height = view.layout_pass(62).offsets[1] - view.layout_pass(62).offsets[0];
+    };
+    // Size the viewport exactly to the bare metadata line (+4 cols for the ` ╰─ ` gutter)
+    // so it fits on one row in any local timezone while adding `/200k (21%)` must wrap.
+    let bare = crate::chat::metadata::metadata_text(&message, None).expect("bare metadata");
+    let width = crate::width::str_width(&bare) + 4;
+    let mut view = view();
+    view.detail = Detail::All;
+    view.push_entry(ChatEntry::Assistant(Box::new(message)));
+    let before = view.render_frame(width, 20);
+    let before_height = view.layout_pass(width).offsets[1] - view.layout_pass(width).offsets[0];
     assert_eq!(
         view.entry_heights[0][2].map(|(_, h)| h),
         Some(before_height)
@@ -1097,8 +1101,8 @@ fn context_window_update_invalidates_assistant_metadata_rows_and_heights() {
         tokens: 42_100,
         context_window: 200_000,
     });
-    let after = view.render_frame(62, 20);
-    let after_height = view.layout_pass(62).offsets[1] - view.layout_pass(62).offsets[0];
+    let after = view.render_frame(width, 20);
+    let after_height = view.layout_pass(width).offsets[1] - view.layout_pass(width).offsets[0];
     assert_eq!(view.entry_heights[0][2].map(|(_, h)| h), Some(after_height));
     let after_text = frame_text(&after);
     let flat_after = after_text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1110,4 +1114,53 @@ fn context_window_update_invalidates_assistant_metadata_rows_and_heights() {
         after_height > before_height,
         "expected wrapped metadata strip to invalidate cached height ({before_height} -> {after_height})"
     );
+}
+
+#[test]
+fn assistant_metadata_rows_clip_to_ultra_narrow_width() {
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text("hi".into())],
+        streaming: false,
+        timestamp_ms: Some(1_767_322_245_000),
+        model: Some("claude-opus-4.7:high".into()),
+        context_tokens: Some(42_100),
+        ..Default::default()
+    };
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    let mut cache = crate::markdown::MarkdownBlockCache::default();
+    for width in 1..=5 {
+        let without = crate::chat::render_assistant(
+            &message,
+            Detail::All,
+            &theme,
+            "",
+            width,
+            false,
+            &mut cache,
+            false,
+            Some(200_000),
+        );
+        let with = crate::chat::render_assistant(
+            &message,
+            Detail::All,
+            &theme,
+            "",
+            width,
+            false,
+            &mut cache,
+            true,
+            Some(200_000),
+        );
+        assert!(
+            with.len() > without.len(),
+            "expected metadata rows at width {width}"
+        );
+        for row in &with[without.len()..] {
+            assert!(
+                crate::width::line_width(row) <= width,
+                "metadata row overflowed width {width}: actual {}",
+                crate::width::line_width(row)
+            );
+        }
+    }
 }
