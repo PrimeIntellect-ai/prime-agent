@@ -6,11 +6,19 @@ use crate::args::Args;
 /// Run the export and print the TS output: the written path on success
 /// (`Exported to: ...`), the error message on failure.
 pub fn run(parsed: &Args, agent_dir: &std::path::Path) -> Result<i32, String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    run_in_cwd(parsed, &cwd, agent_dir)
+}
+
+fn run_in_cwd(
+    parsed: &Args,
+    cwd: &std::path::Path,
+    agent_dir: &std::path::Path,
+) -> Result<i32, String> {
     let Some(input) = parsed.export.as_deref() else {
         return Err("--export requires a value".to_string());
     };
     let output = parsed.messages.first().map(String::as_str);
-    let cwd = std::env::current_dir().unwrap_or_default();
     let extra_theme_paths: Vec<std::path::PathBuf> = parsed
         .themes
         .iter()
@@ -26,7 +34,7 @@ pub fn run(parsed: &Args, agent_dir: &std::path::Path) -> Result<i32, String> {
     match pa_core::export_html::export_from_file_with_options(
         std::path::Path::new(input),
         output,
-        &cwd,
+        cwd,
         agent_dir,
         &extra_theme_paths,
         !parsed.no_themes,
@@ -122,7 +130,10 @@ mod tests {
 
         let out = dir.path().join("custom.html");
         let parsed = parsed_with(Some(input.to_str().unwrap()), &[out.to_str().unwrap()]);
-        assert_eq!(run(&parsed, &agent_dir).expect("custom export runs"), 0);
+        assert_eq!(
+            run_in_cwd(&parsed, dir.path(), &agent_dir).expect("custom export runs"),
+            0
+        );
         let html = std::fs::read_to_string(&out).expect("read exported html");
         assert!(html.contains("--accent: #2468ac;"), "custom accent missing");
         assert!(
@@ -137,7 +148,7 @@ mod tests {
             &[fallback_out.to_str().unwrap()],
         );
         assert_eq!(
-            run(&parsed_fb, &agent_dir).expect("fallback export runs"),
+            run_in_cwd(&parsed_fb, dir.path(), &agent_dir).expect("fallback export runs"),
             0
         );
         let fallback_html = std::fs::read_to_string(&fallback_out).expect("read fallback html");

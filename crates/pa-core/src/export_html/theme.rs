@@ -187,7 +187,59 @@ pub fn resolved_theme_paths(
 }
 
 fn is_safe_theme_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != "." && name != ".."
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name == "."
+        || name == ".."
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
+fn validate_css_var_name(name: &str) -> Result<()> {
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Ok(());
+    }
+    Err(anyhow!("unsafe CSS variable name: {name}"))
+}
+
+fn validate_css_color(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(trimmed.to_string());
+        }
+        return Err(anyhow!("invalid CSS hex color: {trimmed}"));
+    }
+    for prefix in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        if let Some(rest) = trimmed
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            if !rest.is_empty()
+                && rest.bytes().all(|byte| {
+                    byte.is_ascii_digit()
+                        || matches!(byte, b' ' | b',' | b'.' | b'%' | b'/' | b'+' | b'-')
+                })
+            {
+                return Ok(trimmed.to_string());
+            }
+            return Err(anyhow!("invalid CSS functional color: {trimmed}"));
+        }
+    }
+    if (1..=32).contains(&trimmed.len()) && trimmed.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Ok(trimmed.to_string());
+    }
+    Err(anyhow!("unsafe CSS color value: {trimmed}"))
 }
 
 fn theme_name_from_file(path: &Path) -> Option<&str> {
@@ -396,10 +448,10 @@ fn build_export_theme(theme: &ExportThemeJson) -> Result<ExportTheme> {
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
     for (key, value) in &theme.colors {
-        css_colors.insert(
-            key.clone(),
-            css_color(resolve_var_refs(value, &theme.vars)?, light),
-        );
+        validate_css_var_name(key)?;
+        let resolved =
+            validate_css_color(&css_color(resolve_var_refs(value, &theme.vars)?, light))?;
+        css_colors.insert(key.clone(), resolved);
     }
 
     let user_message_bg = css_colors
@@ -414,7 +466,7 @@ fn build_export_theme(theme: &ExportThemeJson) -> Result<ExportTheme> {
                 ResolvedColor::Ansi256(index) => Ok(ansi256_to_hex(index)),
                 // An explicit-but-empty override behaves like an absent one.
                 ResolvedColor::Css(css) if css.is_empty() => Ok(fallback.to_string()),
-                ResolvedColor::Css(css) => Ok(css),
+                ResolvedColor::Css(css) => validate_css_color(&css),
             },
         }
     };
@@ -482,7 +534,7 @@ pub(crate) fn resolve_export_theme_for_export(
     if include_configured_themes {
         search_paths.extend(resolved_theme_paths(effective_cwd, agent_dir, settings));
     }
-    match load_theme_json_from_paths(&name, agent_dir, &search_paths, include_configured_themes)
+    match load_theme_json_from_paths(&name, agent_dir, &search_paths, false)
         .and_then(|theme| build_export_theme(&theme))
     {
         Ok(export_theme) => Ok(export_theme),
@@ -733,5 +785,63 @@ mod tests {
         let error = resolve_export_theme(Some("../secret"), &agent_dir)
             .expect_err("traversal theme name must be rejected");
         assert_eq!(error.to_string(), "Theme not found: ../secret");
+    }
+
+    #[test]
+    fn disabled_agent_theme_is_not_exported_and_falls_back() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(agent_dir.join("themes")).expect("themes dir");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        std::fs::write(
+            agent_dir.join("themes/custom.json"),
+            r##"{"name": "custom", "colors": {"accent": "#224466", "text": ""}}"##,
+        )
+        .expect("write theme");
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"theme": "custom", "themes": ["!themes/custom.json"]}"#,
+        )
+        .expect("write settings");
+
+        let resolved = resolve_export_theme_for_export(None, Some(&cwd), &agent_dir, &[], true)
+            .expect("disabled theme must fall back cleanly");
+        assert!(!resolved.theme_vars.contains("--accent: #224466;"));
+    }
+
+    #[test]
+    fn rejects_windows_drive_prefix_in_theme_name() {
+        assert!(!is_safe_theme_name("C:secret"));
+        assert!(!is_safe_theme_name("C:\\secret"));
+        assert!(!is_safe_theme_name("../secret"));
+        assert!(is_safe_theme_name("my-dark"));
+    }
+
+    #[test]
+    fn rejects_css_and_html_injection_in_custom_theme_and_falls_back() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(agent_dir.join("themes")).expect("themes dir");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        std::fs::write(
+            agent_dir.join("themes/evil.json"),
+            r##"{
+                "name": "evil",
+                "colors": { "accent": "#000;}</style><script>alert(1)</script>" }
+            }"##,
+        )
+        .expect("write evil theme");
+        let error = resolve_export_theme(Some("evil"), &agent_dir)
+            .expect_err("injection payload in color value must be rejected");
+        assert!(error.to_string().contains("CSS"), "{error}");
+
+        std::fs::write(agent_dir.join("settings.json"), r#"{"theme": "evil"}"#)
+            .expect("write settings");
+        let fallback = resolve_export_theme_for_export(None, Some(&cwd), &agent_dir, &[], true)
+            .expect("malicious configured theme must fall back safely");
+        assert!(!fallback.theme_vars.contains("<script>"));
+        assert!(!fallback.theme_vars.contains("</style>"));
     }
 }
