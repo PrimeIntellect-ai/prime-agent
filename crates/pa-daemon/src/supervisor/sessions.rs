@@ -422,7 +422,7 @@ impl Supervisor {
                 &family_roots,
             )
             .await;
-            self.reconcile_families_now(&dir, family_roots).await;
+            self.reconcile_families_now(&dir, family_roots, true).await;
             let ledger_for_walk = Arc::clone(&ledger);
             let walk = tokio::task::spawn_blocking(move || {
                 crate::rlm_roster::walk_passive_rlm_children(&ledger_for_walk, &roots)
@@ -656,7 +656,7 @@ impl Supervisor {
         // Reconcile this targeted subtree synchronously before stamping its
         // passive children so grandchildren and nested expands report exact
         // rolled-up ledger totals on the first expand.
-        self.reconcile_families_now(agent_sessions_dir, vec![root_display])
+        self.reconcile_families_now(agent_sessions_dir, vec![root_display], true)
             .await;
         for info in &infos {
             let row = saved_session_row(
@@ -716,6 +716,10 @@ impl Supervisor {
                 .into_iter()
                 .map(|root| crate::lease::canonical_session_path(&root))
                 .collect();
+            let changed_roots: Vec<PathBuf> = updated_entries
+                .iter()
+                .map(|(name, _)| crate::lease::canonical_session_path(&sessions_dir.join(name)))
+                .collect();
             supervisor
                 .persist_catalog_deltas(
                     &sessions_dir,
@@ -725,8 +729,19 @@ impl Supervisor {
                     &canonical_roots,
                 )
                 .await;
+            if !changed_roots.is_empty() {
+                let mut state = supervisor
+                    .reconciled_families
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for root in &changed_roots {
+                    if matches!(state.get(root), Some(None)) {
+                        state.remove(root);
+                    }
+                }
+            }
             supervisor
-                .reconcile_families_now(&sessions_dir, canonical_roots)
+                .reconcile_families_now(&sessions_dir, canonical_roots, false)
                 .await;
         });
     }
@@ -802,126 +817,155 @@ impl Supervisor {
         .await;
     }
 
-    async fn reconcile_families_now(self: &Arc<Self>, sessions_dir: &Path, roots: Vec<PathBuf>) {
-        let canonical_roots: Vec<PathBuf> = roots
+    async fn reconcile_families_now(
+        self: &Arc<Self>,
+        sessions_dir: &Path,
+        roots: Vec<PathBuf>,
+        force: bool,
+    ) {
+        let mut pending: Vec<PathBuf> = roots
             .into_iter()
             .map(|root| crate::lease::canonical_session_path(&root))
             .collect();
-        // Partition into roots we claim now vs roots already in flight on
-        // another task. Registering `notified()` while holding the lock
-        // guarantees we never miss the completion wakeup.
-        let mut fresh: Vec<(PathBuf, Arc<tokio::sync::Notify>)> = Vec::new();
-        let mut in_flight_notifies: Vec<Arc<tokio::sync::Notify>> = Vec::new();
-        {
-            let mut state = self
-                .reconciled_families
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for root in canonical_roots {
-                match state.get(&root) {
-                    Some(None) => {}
-                    Some(Some(notify)) => {
-                        in_flight_notifies.push(Arc::clone(notify));
-                    }
-                    None => {
-                        let notify = Arc::new(tokio::sync::Notify::new());
-                        state.insert(root.clone(), Some(Arc::clone(&notify)));
-                        fresh.push((root, notify));
-                    }
-                }
-            }
-        }
-        if !fresh.is_empty() {
-            let usage = Arc::clone(&self.usage_ledger);
-            let fresh_roots: Vec<PathBuf> = fresh.iter().map(|(root, _)| root.clone()).collect();
-            let reconcile = tokio::task::spawn_blocking(move || {
-                let mut moved_all = Vec::new();
-                let mut refreshed: Vec<(
-                    PathBuf,
-                    Option<crate::session_usage::SessionUsageSummary>,
-                    Option<crate::session_usage::SessionUsageSummary>,
-                )> = Vec::new();
-                let mut failed: Vec<PathBuf> = Vec::new();
-                for root in fresh_roots {
-                    match usage.reconcile_family(&root) {
-                        Ok(moved) => {
-                            if !moved.is_empty() {
-                                moved_all.extend(moved);
-                            }
-                            let (own, total) = usage.spend_summaries(&root);
-                            refreshed.push((root, own, total));
-                        }
-                        Err(error) => {
-                            eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}");
-                            failed.push(root);
-                        }
-                    }
-                }
-                (moved_all, refreshed, failed)
-            });
-            let Ok((moved, refreshed, failed)) = reconcile.await else {
-                let mut state = self
-                    .reconciled_families
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (root, notify) in &fresh {
-                    state.remove(root);
-                    notify.notify_waiters();
-                }
-                return;
-            };
+        let mut force_remaining = force;
+        // Track roots this call already failed to reconcile so a persistent
+        // error cannot spin forever.
+        let mut failed_here: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+        while !pending.is_empty() {
+            let mut fresh: Vec<(PathBuf, Arc<tokio::sync::Notify>)> = Vec::new();
+            let mut in_flight: Vec<(PathBuf, Arc<tokio::sync::Notify>)> = Vec::new();
             {
                 let mut state = self
                     .reconciled_families
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for root in &failed {
-                    state.remove(root);
-                }
-                for (root, _, _) in &refreshed {
-                    state.insert(root.clone(), None);
-                }
-                for (_, notify) in &fresh {
-                    notify.notify_waiters();
+                for root in std::mem::take(&mut pending) {
+                    if failed_here.contains(&root) {
+                        continue;
+                    }
+                    match state.get(&root) {
+                        Some(None) if !force_remaining => {}
+                        Some(Some(notify)) => {
+                            in_flight.push((root, Arc::clone(notify)));
+                        }
+                        Some(None) | None => {
+                            let notify = Arc::new(tokio::sync::Notify::new());
+                            state.insert(root.clone(), Some(Arc::clone(&notify)));
+                            fresh.push((root, notify));
+                        }
+                    }
                 }
             }
-            self.push_spend(&moved);
-            if !refreshed.is_empty() {
-                let save_dir = sessions_dir.to_path_buf();
-                let io_lock = Arc::clone(&self.catalog_index_io);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = io_lock
+            force_remaining = false;
+
+            if !fresh.is_empty() {
+                let usage = Arc::clone(&self.usage_ledger);
+                let fresh_roots: Vec<PathBuf> =
+                    fresh.iter().map(|(root, _)| root.clone()).collect();
+                let reconcile = tokio::task::spawn_blocking(move || {
+                    let mut moved_all = Vec::new();
+                    let mut succeeded: Vec<PathBuf> = Vec::new();
+                    let mut failed: Vec<PathBuf> = Vec::new();
+                    for root in fresh_roots {
+                        match usage.reconcile_family(&root) {
+                            Ok(moved) => {
+                                if !moved.is_empty() {
+                                    moved_all.extend(moved);
+                                }
+                                succeeded.push(root);
+                            }
+                            Err(error) => {
+                                eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}");
+                                failed.push(root);
+                            }
+                        }
+                    }
+                    (moved_all, succeeded, failed)
+                });
+                let Ok((moved, succeeded, failed)) = reconcile.await else {
+                    let mut state = self
+                        .reconciled_families
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut catalog = crate::catalog_index::CatalogIndex::load(&save_dir);
-                    for (path, own, total) in refreshed {
-                        catalog.update_usage(&path, own, total);
+                    for (root, notify) in &fresh {
+                        state.remove(root);
+                        failed_here.insert(root.clone());
+                        notify.notify_waiters();
                     }
-                    if let Err(error) = catalog.save(&save_dir) {
-                        eprintln!("pa-daemon: catalog index update save failed: {error}");
+                    break;
+                };
+                {
+                    let mut state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for root in &failed {
+                        state.remove(root);
+                        failed_here.insert(root.clone());
                     }
-                })
-                .await;
+                    for root in &succeeded {
+                        state.insert(root.clone(), None);
+                    }
+                    for (_, notify) in &fresh {
+                        notify.notify_waiters();
+                    }
+                }
+                self.push_spend(&moved);
+                if !succeeded.is_empty() {
+                    let save_dir = sessions_dir.to_path_buf();
+                    let io_lock = Arc::clone(&self.catalog_index_io);
+                    let usage = Arc::clone(&self.usage_ledger);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _guard = io_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut catalog = crate::catalog_index::CatalogIndex::load(&save_dir);
+                        for path in succeeded {
+                            let (own, total) = usage.spend_summaries(&path);
+                            catalog.update_usage(&path, own, total);
+                        }
+                        if let Err(error) = catalog.save(&save_dir) {
+                            eprintln!("pa-daemon: catalog index update save failed: {error}");
+                        }
+                    })
+                    .await;
+                }
             }
-        }
-        for notify in in_flight_notifies {
-            // Re-check under the lock after registering `notified()` so a
-            // completion that landed between the initial lookup and now
-            // never blocks forever.
-            let fut = notify.notified();
-            tokio::pin!(fut);
-            fut.as_mut().enable();
-            let still_in_flight = {
-                let state = self
-                    .reconciled_families
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state
-                    .values()
-                    .any(|entry| entry.as_ref().is_some_and(|n| Arc::ptr_eq(n, &notify)))
-            };
-            if still_in_flight {
-                fut.await;
+
+            for (root, notify) in in_flight {
+                // Re-check under the lock after registering `notified()` so a
+                // completion that landed between the initial lookup and now
+                // never blocks forever.
+                let fut = notify.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                let still_in_flight = {
+                    let state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state
+                        .get(&root)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|current| Arc::ptr_eq(current, &notify))
+                };
+                if still_in_flight {
+                    fut.await;
+                }
+                // Verify the root actually reached the completed state; if the
+                // prior task failed or another caller started a retry, re-queue
+                // so we wait for completion or retry once ourselves.
+                let completed = {
+                    let state = self
+                        .reconciled_families
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    matches!(state.get(&root), Some(None))
+                };
+                if !completed {
+                    pending.push(root);
+                }
             }
         }
     }
