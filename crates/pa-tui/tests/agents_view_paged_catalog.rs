@@ -150,20 +150,32 @@ async fn the_catalog_pages_on_scroll_and_a_search_walks_the_rest() {
         "the search found the oldest session and the whole store loaded: {:?}",
         outcome.frames.last()
     );
-    let requests: Vec<(Value, Value)> = saved_requests
+    let requests: Vec<(Value, Value, Value)> = saved_requests
         .lock()
         .unwrap()
         .iter()
-        .map(|request| (request["cursor"].clone(), request["limit"].clone()))
+        .map(|request| {
+            (
+                request["cursor"].clone(),
+                request["limit"].clone(),
+                request["includePassiveChildren"].clone(),
+            )
+        })
         .collect();
     assert_eq!(
         requests,
         vec![
-            (Value::Null, json!(200)),
-            (json!("200"), json!(200)),
-            (json!("400"), Value::Null),
+            // Cold open: roots only, first page.
+            (Value::Null, json!(200), json!(false)),
+            // End-key scroll: roots only, next page.
+            (json!("200"), json!(200), json!(false)),
+            // Entering search fires one full-passive walk from the start
+            // of the store so the filter can match on passive
+            // descendants. The upsert merges rows without wiping the
+            // roots already in `mode.saved`.
+            (Value::Null, Value::Null, json!(true)),
         ],
-        "first page, scroll page, then the search's remainder"
+        "first page, scroll page, then the search's full-passive walk"
     );
     let _ = server.join();
 }

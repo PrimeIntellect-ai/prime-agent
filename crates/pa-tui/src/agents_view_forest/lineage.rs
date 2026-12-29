@@ -112,6 +112,18 @@ pub(super) fn depth_consistent_parent(daemon: &Value, parent: &UnifiedRecord) ->
     depth_consistent_binding(daemon, parent_record_file(parent), parent_depth)
 }
 
+/// The daemon-stamped `descendantCount` on a saved root (the catalog's
+/// compact RLM descendant tally, zero when absent): the rollup falls back
+/// to it when the row's own passive children have not been pulled yet.
+pub(super) fn reported_descendant_count(record: &UnifiedRecord) -> Option<usize> {
+    record
+        .saved
+        .as_ref()
+        .and_then(|saved| saved.get("descendantCount"))
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+}
+
 /// Whether `child` rolls up under `parent`: agent lineage only — a branched/forked session links
 /// to its source but is a sibling chat, so it never nests or double-books totals. Resident
 /// children carry the subagent runtime kind; saved children go by depth.
@@ -186,6 +198,14 @@ pub fn compute_rollups(records: &[UnifiedRecord]) -> HashMap<String, Rollup> {
             if !decision_child {
                 rollup.descendant_count += 1 + rollups[*child].descendant_count;
             }
+        }
+        // The cold Agents view opens with a root's passive children still
+        // unloaded: the daemon stamps `descendantCount` on each root so
+        // the badge and expand indicator render before the lazy fetch
+        // resolves. Loaded children always win (an in-flight delete can
+        // outpace the daemon's stamp).
+        if let Some(stamped) = reported_descendant_count(&records[*position]) {
+            rollup.descendant_count = rollup.descendant_count.max(stamped);
         }
         rollups[*position] = rollup;
     }

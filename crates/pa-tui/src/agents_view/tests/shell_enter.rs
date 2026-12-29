@@ -137,11 +137,14 @@ fn enter_on_a_shell_of_a_session_past_the_loaded_pages_opens_that_session() {
         mode.opened.is_none() && mode.shell_view.is_none(),
         "a partial catalog cannot prove the session deleted"
     );
-    assert_eq!(
-        mode.next_saved_fetch(),
-        Some(("page-two".to_string(), None)),
-        "the daemon walks the rest of the store"
-    );
+    let request = mode
+        .next_saved_fetch()
+        .expect("the daemon walks the rest of the store");
+    // The shell-open fires one full-passive fetch so matching subagents
+    // for the pending shell can load across every root.
+    assert!(request.cursor.is_none());
+    assert_eq!(request.limit, None);
+    assert_eq!(request.include_passive_children, Some(true));
     mode.buffer_saved_stream_item(saved_catalog_row("/x/older.jsonl", "older", "older"));
     mode.flush_saved_stream();
     let opened = mode.opened.as_ref().expect("the session opens once listed");
@@ -170,11 +173,12 @@ fn enter_after_a_failed_store_walk_retries_the_walk() {
         !mode.take_saved_fetch_rearm(),
         "the retry never refetches the first page over the loaded rows"
     );
-    assert_eq!(
-        mode.next_saved_fetch(),
-        Some(("page-two".to_string(), None)),
-        "the second Enter resumes the failed walk"
-    );
+    let request = mode
+        .next_saved_fetch()
+        .expect("the second Enter resumes the failed walk");
+    assert!(request.cursor.is_none());
+    assert_eq!(request.limit, None);
+    assert_eq!(request.include_passive_children, Some(true));
 }
 
 #[test]

@@ -513,4 +513,368 @@ mod tests {
             "retrying a cursor reads the same file slice"
         );
     }
+
+    use crate::catalog_index::{CatalogIndex, CATALOG_INDEX_FILE};
+
+    fn write_catalog_session(dir: &Path, cwd: &str, name: &str, turns: usize) -> PathBuf {
+        let mut session = SessionFile::create(cwd, None, 0);
+        session.append_session_info(name);
+        for turn in 0..turns {
+            session.append_message(&json!({
+                "role": "user", "content": format!("u-{turn}"), "timestamp": (turn + 1) as u64
+            }));
+        }
+        let path = dir.join(session_file_name(session.session_id()));
+        session.set_path(path.clone());
+        session.rewrite().unwrap();
+        path
+    }
+
+    #[test]
+    fn catalog_scan_serves_hits_without_touching_session_files() {
+        let dir = temp_dir();
+        let a = write_catalog_session(&dir, "/a", "alpha", 2);
+        let b = write_catalog_session(&dir, "/b", "beta", 3);
+        // First scan folds both files and writes the index.
+        let first = list_sessions_with_catalog(&dir, None, None, |_, _, _, _| true);
+        first.catalog.save(&dir).unwrap();
+        assert!(dir.join(CATALOG_INDEX_FILE).exists());
+
+        // Second scan must serve the same rows from the index.
+        let loaded = CatalogIndex::load(&dir);
+        let meta_a = fs::metadata(&a).unwrap();
+        let meta_b = fs::metadata(&b).unwrap();
+        assert!(loaded.hit(&a, &meta_a).is_some());
+        assert!(loaded.hit(&b, &meta_b).is_some());
+
+        let mut rows_served = Vec::new();
+        let _ = list_sessions_with_catalog(&dir, None, None, |_, _, info, _| {
+            rows_served.push(info.id.clone());
+            true
+        });
+        assert_eq!(rows_served.len(), 2, "both roots serve on the second scan");
+    }
+
+    #[test]
+    fn catalog_scan_misses_when_file_mtime_changes() {
+        let dir = temp_dir();
+        let path = write_catalog_session(&dir, "/a", "alpha", 1);
+        let first = list_sessions_with_catalog(&dir, None, None, |_, _, _, _| true);
+        first.catalog.save(&dir).unwrap();
+
+        // Grow the file; its (len, mtime_ns) now diverge from the cached entry.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut session = SessionFile::create("/a", None, 0);
+        session.set_path(path.clone());
+        // Append an extra message by reading and re-writing with one more turn.
+        session.append_session_info("alpha");
+        session.append_message(&json!({"role": "user", "content": "u-0", "timestamp": 1u64}));
+        session.append_message(&json!({"role": "user", "content": "u-1", "timestamp": 2u64}));
+        session.rewrite().unwrap();
+
+        let loaded = CatalogIndex::load(&dir);
+        let meta = fs::metadata(&path).unwrap();
+        assert!(
+            loaded.hit(&path, &meta).is_none(),
+            "a grown file invalidates its cached entry"
+        );
+
+        let second = list_sessions_with_catalog(&dir, None, None, |_, _, _, _| true);
+        assert_eq!(second.page.infos.len(), 1);
+        assert!(
+            second.catalog.hit(&path, &meta).is_some(),
+            "the miss folds the file and refills the entry"
+        );
+    }
+
+    #[test]
+    fn catalog_scan_falls_back_on_corrupt_index() {
+        let dir = temp_dir();
+        write_catalog_session(&dir, "/a", "alpha", 1);
+        std::fs::write(dir.join(CATALOG_INDEX_FILE), b"\x00not-json").unwrap();
+        let listing = list_sessions_with_catalog(&dir, None, None, |_, _, _, _| true);
+        assert_eq!(listing.page.infos.len(), 1, "a corrupt sidecar folds cold");
+    }
+
+    #[test]
+    fn catalog_scan_version_mismatch_falls_back() {
+        let dir = temp_dir();
+        write_catalog_session(&dir, "/a", "alpha", 1);
+        std::fs::write(
+            dir.join(CATALOG_INDEX_FILE),
+            br#"{"version":9999,"entries":{}}"#,
+        )
+        .unwrap();
+        let listing = list_sessions_with_catalog(&dir, None, None, |_, _, _, _| true);
+        assert_eq!(listing.page.infos.len(), 1);
+    }
+
+    #[test]
+    fn paginated_catalog_scan_preserves_entries_past_the_page_limit() {
+        let dir = temp_dir();
+        let a = write_catalog_session(&dir, "/a", "alpha", 1);
+        // Stagger mtimes so the walk order is deterministic.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let b = write_catalog_session(&dir, "/b", "beta", 1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let c = write_catalog_session(&dir, "/c", "gamma", 1);
+
+        // Full scan + save populates the catalog with all three roots.
+        let listing = list_sessions_with_catalog(&dir, None, None, |_, _, _, _| true);
+        assert!(listing.walk_covers_full_snapshot);
+        let mut catalog = listing.catalog;
+        catalog.retain_present(&listing.names_seen);
+        catalog.save(&dir).unwrap();
+        assert_eq!(CatalogIndex::load(&dir).entries.len(), 3);
+
+        // A first-page walk (limit=1) only folds one row, but the catalog
+        // sidecar must NOT shed entries for the remaining roots.
+        let listing = list_sessions_with_catalog(&dir, None, Some(1), |_, _, _, _| true);
+        assert!(!listing.walk_covers_full_snapshot);
+        assert_eq!(listing.page.infos.len(), 1);
+        assert_eq!(listing.names_seen.len(), 3);
+        // Simulate what the supervisor does: merge the walked entries
+        // into the on-disk catalog and ONLY retain_present when the walk
+        // covers the full snapshot.
+        let mut merged = CatalogIndex::load(&dir);
+        for (name, entry) in &listing.catalog.entries {
+            merged.entries.insert(name.clone(), entry.clone());
+        }
+        if listing.walk_covers_full_snapshot {
+            merged.retain_present(&listing.names_seen);
+        }
+        merged.save(&dir).unwrap();
+        let after = CatalogIndex::load(&dir);
+        assert_eq!(
+            after.entries.len(),
+            3,
+            "page-1 saves must preserve entries for files past the limit"
+        );
+        // The roots that were NOT in the walked batch still hit.
+        for path in [&a, &b, &c] {
+            let meta = fs::metadata(path).unwrap();
+            assert!(
+                after.hit(path, &meta).is_some(),
+                "entry for {} survived the paginated save",
+                path.display()
+            );
+        }
+    }
 }
+
+/// The cached own + total usage summaries for one row the catalog-aware
+/// walk emits. A hit carries whatever the index stored; a miss carries the
+/// freshly-folded own (from [`SessionInfo::usage`]) and the index's prior
+/// total when one is still on file.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CachedSpend {
+    pub own: Option<crate::session_usage::SessionUsageSummary>,
+    pub total: Option<crate::session_usage::SessionUsageSummary>,
+}
+
+/// One catalog-aware walk: for every file in mtime order, serve the cached
+/// row from the sidecar when the file's `(len, mtime_ns)` still matches, and
+/// fold the misses in parallel. The composite rows are emitted in mtime
+/// order, newest first, just like [`list_sessions_with`].
+///
+/// Returns the ordered rows, the walk continuation, the updated catalog
+/// index (callers persist it), and the file names seen this walk so a save
+/// can shed entries for deleted roots.
+/// One classified file in the catalog scan: a row that was served from
+/// the sidecar (`Hit`), a row whose fold still needs to run (`Miss`), or a
+/// stat failure (`Skip`).
+struct Classified {
+    index: usize,
+    path: PathBuf,
+    kind: ClassifyKind,
+}
+
+enum ClassifyKind {
+    Hit(Box<crate::session_store::SessionInfo>, CachedSpend),
+    Miss,
+    Skip,
+}
+
+pub(crate) fn list_sessions_with_catalog(
+    session_dir: &Path,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+    mut on_row: impl FnMut(usize, usize, &crate::session_store::SessionInfo, &CachedSpend) -> bool,
+) -> CatalogListingPage {
+    let (snapshot_id, snapshot, start) = snapshot_files(session_dir, cursor);
+    let files = &snapshot[start..];
+    let walk = limit.map_or(files.len(), |limit| limit.max(1).min(files.len()));
+    let batch: &[PathBuf] = &files[..walk];
+    let mut catalog = crate::catalog_index::CatalogIndex::load(session_dir);
+
+    // `names_seen` must cover the WHOLE snapshot (every root file in the
+    // sessions dir), not just the paginated batch - a `retain_present` on
+    // the batch alone would evict every root past the current page from
+    // the index. The caller's `walk_covers_full_snapshot` flag below
+    // tells the save path whether it is safe to run `retain_present`.
+    let mut names_seen = std::collections::HashSet::new();
+    for path in snapshot.iter() {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            names_seen.insert(name.to_string());
+        }
+    }
+    let walk_covers_full_snapshot = start == 0 && walk == files.len();
+
+    let mut classified: Vec<Classified> = Vec::with_capacity(batch.len());
+    let mut misses: Vec<(usize, PathBuf, fs::Metadata)> = Vec::new();
+    for (index, path) in batch.iter().enumerate() {
+        let Ok(meta) = fs::metadata(path) else {
+            classified.push(Classified {
+                index,
+                path: path.clone(),
+                kind: ClassifyKind::Skip,
+            });
+            continue;
+        };
+        let kind = if let Some(entry) = catalog.hit(path, &meta) {
+            let mut info = entry.info.clone();
+            info.path.clone_from(path);
+            ClassifyKind::Hit(
+                Box::new(info),
+                CachedSpend {
+                    own: entry.own.clone(),
+                    total: entry.total.clone(),
+                },
+            )
+        } else {
+            misses.push((index, path.clone(), meta));
+            ClassifyKind::Miss
+        };
+        classified.push(Classified {
+            index,
+            path: path.clone(),
+            kind,
+        });
+    }
+
+    // Stream rows progressively in mtime newest-first order while folding
+    // misses in parallel across a bounded worker pool. Workers claim misses
+    // from the front (newest first) so a giant tail file never blocks early
+    // rows from reaching the client.
+    let mut updated_entries: Vec<(String, crate::catalog_index::CatalogEntry)> = Vec::new();
+    let mut infos = Vec::new();
+    let mut walked = 0;
+    let next_work = std::sync::atomic::AtomicUsize::new(0);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker_count = CATALOG_MISS_FOLD_WORKERS.min(misses.len());
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let misses = &misses;
+            let next_work = &next_work;
+            let cancel = &cancel;
+            scope.spawn(move || {
+                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let pos = next_work.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((index, path, meta)) = misses.get(pos) else {
+                        break;
+                    };
+                    let info = roster_session_info(path);
+                    if tx.send((*index, info, meta.clone())).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut ready: std::collections::BTreeMap<
+            usize,
+            (Option<crate::session_store::SessionInfo>, fs::Metadata),
+        > = std::collections::BTreeMap::new();
+        for row in classified {
+            walked = row.index + 1;
+            let resolved = match row.kind {
+                ClassifyKind::Hit(info, spend) => Some((*info, spend)),
+                ClassifyKind::Skip => None,
+                ClassifyKind::Miss => {
+                    while !ready.contains_key(&row.index) {
+                        let Ok((idx, info, meta)) = rx.recv() else {
+                            break;
+                        };
+                        ready.insert(idx, (info, meta));
+                    }
+                    ready.remove(&row.index).and_then(|(info, meta)| {
+                        let info = info?;
+                        let own = info.usage.clone();
+                        let prior_total = path_file_name(&row.path)
+                            .and_then(|name| catalog.entries.get(&name))
+                            .and_then(|entry| entry.total.clone());
+                        let total = prior_total.or_else(|| own.clone());
+                        let spend = CachedSpend {
+                            own: own.clone(),
+                            total: total.clone(),
+                        };
+                        let entry =
+                            crate::catalog_index::catalog_entry_of(&meta, info.clone(), own, total);
+                        if let Some(name) = path_file_name(&row.path) {
+                            updated_entries.push((name, entry.clone()));
+                        }
+                        catalog.upsert(&row.path, entry);
+                        Some((info, spend))
+                    })
+                }
+            };
+            let Some((info, spend)) = resolved else {
+                continue;
+            };
+            if !on_row(row.index, walk, &info, &spend) {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            infos.push(info);
+        }
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(rx);
+    });
+    let remaining = files.len() - walked;
+    let next_cursor = (remaining > 0).then(|| {
+        let cursor = format!("snapshot:{snapshot_id}:{}", start + walked);
+        retain_snapshot(snapshot_id, session_dir, Arc::clone(&snapshot));
+        cursor
+    });
+    CatalogListingPage {
+        page: SessionPage {
+            infos,
+            remaining,
+            next_cursor,
+        },
+        catalog,
+        updated_entries,
+        names_seen,
+        walk_covers_full_snapshot,
+    }
+}
+
+/// One classified walk's product: the ordered rows, the walked catalog
+/// (callers persist it), and the file names seen this walk.
+pub(crate) struct CatalogListingPage {
+    pub page: SessionPage,
+    pub catalog: crate::catalog_index::CatalogIndex,
+    /// Newly folded miss entries from this walk: the save path merges only
+    /// these deltas under the I/O lock so untouched hits never clobber
+    /// fresher totals written by a concurrent background reconcile.
+    pub updated_entries: Vec<(String, crate::catalog_index::CatalogEntry)>,
+    pub names_seen: std::collections::HashSet<String>,
+    /// True when the walk covers every root in the snapshot (no cursor,
+    /// no limit truncation). Only then is it safe to run
+    /// `catalog.retain_present(&names_seen)`: a paginated page's walk
+    /// never sees roots past the limit, so `retain_present` on a batch
+    /// would evict every entry past the limit from the index.
+    pub walk_covers_full_snapshot: bool,
+}
+
+fn path_file_name(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+}
+
+/// Target parallelism for miss folds: capped at [`CATALOG_MISS_FOLD_WORKERS`]
+/// so a tiny batch stays single-threaded and a large one rides a bounded pool.
+const CATALOG_MISS_FOLD_WORKERS: usize = 8;
