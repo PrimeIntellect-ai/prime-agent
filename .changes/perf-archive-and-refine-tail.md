@@ -1,0 +1,1 @@
+- Improved performance on large session stores: closing a root session no longer rewrites its multi-hundred-megabyte JSONL just to append the closing row, and starting a `/refine` on a compacted session no longer reads the whole transcript into memory to produce the planner prompt.
