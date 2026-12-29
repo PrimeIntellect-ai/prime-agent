@@ -943,7 +943,12 @@ impl SessionUi {
         // Unknown usage (tokens null right after a compaction, or a
         // response without the field) clears the tray display.
         let usage = data.get("contextUsage");
-        self.context = usage.and_then(crate::chrome::ContextUsage::from_wire);
+        let next = usage.and_then(crate::chrome::ContextUsage::from_wire);
+        // Do not let an in-flight post-compaction stats reply (`tokens: null`)
+        // clobber live real provider usage that already arrived mid-turn.
+        if next.is_some() || !self.run_busy() {
+            self.context = next;
+        }
         if let Some(window) = usage.and_then(crate::chrome::ContextUsage::window_from_wire) {
             self.context_window = Some(window);
         }

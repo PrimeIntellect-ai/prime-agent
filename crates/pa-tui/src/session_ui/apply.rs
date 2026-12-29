@@ -996,6 +996,9 @@ impl SessionUi {
             tokens,
             context_window,
         });
+        // Live real usage supersedes a pending post-compaction stats refresh
+        // (which would still report `tokens: null` and hide this gauge).
+        self.compaction_settled = false;
         if self.context != next {
             self.context = next;
             view.chrome.context = next;
