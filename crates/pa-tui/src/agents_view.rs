@@ -795,12 +795,15 @@ fn spawn_saved_catalog_fetch(
         &root_session_file,
         cursor.is_some(),
         include_passive_children,
+        limit.is_none(),
     ) {
-        (Some(root_file), _, _) => SavedLoadKind::TargetedFamily {
+        (Some(root_file), _, _, _) => SavedLoadKind::TargetedFamily {
             root_session_file: root_file.clone(),
         },
-        (None, true, _) => SavedLoadKind::Continuation,
-        (None, false, Some(true)) => SavedLoadKind::FullPassive,
+        (None, true, _, _) => SavedLoadKind::Continuation,
+        // Only an exhaustive (limit=None, cursor=None) passive sweep marks
+        // `passive_children_loaded_all`; a paged scoped open stays `FullReplace`.
+        (None, false, Some(true), true) => SavedLoadKind::FullPassive,
         _ => SavedLoadKind::FullReplace,
     };
     tokio::spawn(async move {

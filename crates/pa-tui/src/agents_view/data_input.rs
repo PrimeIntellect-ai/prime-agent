@@ -478,13 +478,15 @@ impl AgentsViewMode {
     /// store when `more` is `None`).
     pub(super) fn finish_full_passive_fetch(&mut self, more: Option<SavedMore>) {
         self.full_passive_fetch_in_flight = false;
-        self.passive_children_loaded_all = true;
+        self.passive_children_loaded_all = more.is_none();
         self.full_passive_fetch_failed = false;
         self.saved_catalog_loaded = true;
-        self.loaded_lazy_roots.clear();
-        for saved in &mut self.saved {
-            if let Some(object) = saved.as_object_mut() {
-                object.remove("descendantCount");
+        if self.passive_children_loaded_all {
+            self.loaded_lazy_roots.clear();
+            for saved in &mut self.saved {
+                if let Some(object) = saved.as_object_mut() {
+                    object.remove("descendantCount");
+                }
             }
         }
         self.saved_more = more;
