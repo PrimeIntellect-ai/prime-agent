@@ -165,7 +165,16 @@ fn add_participant(list: &mut Vec<Participant>, rest: &str, actor: bool) {
         let name = decode_label(rest.trim());
         (name.clone(), name)
     };
-    if id.is_empty() || list.iter().any(|p| p.id == id) {
+    if id.is_empty() {
+        return;
+    }
+    if let Some(existing) = list.iter_mut().find(|p| p.id == id) {
+        // A later `participant`/`actor` declaration fills in the alias
+        // and actor marker that an implicit earlier sighting missed.
+        if display != id {
+            existing.display = display;
+        }
+        existing.actor = existing.actor || actor;
         return;
     }
     list.push(Participant { id, display, actor });
@@ -248,16 +257,21 @@ fn parse_frame(line: &str) -> Option<Event> {
 }
 
 fn parse_message(line: &str, participants: &mut Vec<Participant>) -> Option<Event> {
+    // The arrow sits between `from` and `to`, before any `: label`;
+    // matching it only in `head` (and picking the leftmost occurrence,
+    // longest arrow on ties) keeps a label like `: deprecated -->` from
+    // being read as the message arrow instead of the real one.
+    let (head, body) = line
+        .split_once(':')
+        .map_or((line, ""), |(a, b)| (a, b.trim()));
     let (at, arrow_text, arrow) = ARROWS
         .iter()
-        .find_map(|(text, style)| line.find(*text).map(|at| (at, *text, *style)))?;
-    let from = line[..at].trim().to_string();
-    let rest = line[at + arrow_text.len()..].trim();
-    let (to, body) = rest
-        .split_once(':')
-        .map_or((rest, ""), |(a, b)| (a.trim(), b.trim()));
-    let to = strip_activation(to).trim().to_string();
-    let from = strip_activation(&from).trim().to_string();
+        .filter_map(|(text, style)| head.find(*text).map(|at| (at, *text, *style)))
+        .min_by_key(|(at, text, _)| (*at, std::cmp::Reverse(text.len())))?;
+    let from = strip_activation(head[..at].trim()).trim().to_string();
+    let to = strip_activation(head[at + arrow_text.len()..].trim())
+        .trim()
+        .to_string();
     if from.is_empty() || to.is_empty() {
         return None;
     }
@@ -269,6 +283,22 @@ fn parse_message(line: &str, participants: &mut Vec<Participant>) -> Option<Even
         arrow,
         text: decode_label(body),
     })
+}
+
+/// Truncate `text` to at most `width` display columns, honoring multi-column
+/// characters so a `👤` or CJK glyph is not split mid-cell.
+fn clip_to_width(text: &str, width: usize) -> String {
+    let mut used = 0_usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let w = crate::width::char_width(ch);
+        if used + w > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
 }
 
 fn strip_activation(text: &str) -> &str {
@@ -568,27 +598,68 @@ fn build_layout(model: &SequenceModel, max_width: Option<usize>) -> Layout {
     }
 }
 
-/// Widen each lane so its message labels fit comfortably between adjacent
-/// lifelines without overflowing into neighboring lanes.
+/// Widen each lane so its message labels, self-message labels, and
+/// adjacent `Note` boxes fit without overflowing into neighboring
+/// lifelines.
 fn max_message_widths(model: &SequenceModel, base: &[usize], auto_prefix: usize) -> Vec<usize> {
     let mut widths = base.to_vec();
     for event in &model.events {
-        let Event::Message { from, to, text, .. } = event else {
-            continue;
-        };
-        let Some(from_idx) = model.participants.iter().position(|p| &p.id == from) else {
-            continue;
-        };
-        let Some(to_idx) = model.participants.iter().position(|p| &p.id == to) else {
-            continue;
-        };
-        let needed = crate::width::str_width(text) + auto_prefix + 6;
-        if from_idx == to_idx {
-            widths[from_idx] = widths[from_idx].max(needed);
-            continue;
+        match event {
+            Event::Message { from, to, text, .. } => {
+                let Some(from_idx) = model.participants.iter().position(|p| &p.id == from) else {
+                    continue;
+                };
+                let Some(to_idx) = model.participants.iter().position(|p| &p.id == to) else {
+                    continue;
+                };
+                let label_w = crate::width::str_width(text) + auto_prefix;
+                if from_idx == to_idx {
+                    // A self-message paints `├─╮` then the label starting at
+                    // `center + 6`; reserving `2 * (label + 6)` keeps the
+                    // label inside its own lane instead of clipping off the
+                    // right edge or bleeding into the next lane.
+                    widths[from_idx] = widths[from_idx].max(2 * (label_w + 6));
+                } else {
+                    let idx = from_idx.max(to_idx);
+                    widths[idx] = widths[idx].max(label_w + 6);
+                }
+            }
+            Event::Note { placement, text } => {
+                let text_w = crate::width::str_width(text);
+                match placement {
+                    NotePlace::Right(name) => {
+                        if let Some(idx) = model.participants.iter().position(|p| &p.id == name) {
+                            // The note anchors at `center + 2` and extends by
+                            // `label + 3`; doubling keeps the right half of
+                            // the lane large enough for it.
+                            widths[idx] = widths[idx].max(2 * (text_w + 6));
+                        }
+                    }
+                    NotePlace::Left(name) => {
+                        if let Some(idx) = model.participants.iter().position(|p| &p.id == name) {
+                            widths[idx] = widths[idx].max(2 * (text_w + 5));
+                        }
+                    }
+                    NotePlace::Over(names) => {
+                        let positions: Vec<usize> = names
+                            .iter()
+                            .filter_map(|n| model.participants.iter().position(|p| &p.id == n))
+                            .collect();
+                        if let (Some(&first), Some(&last)) =
+                            (positions.iter().min(), positions.iter().max())
+                        {
+                            // A multi-lane `Note over` relies on the gaps
+                            // between lanes to widen the span; a single-lane
+                            // `Note over` only has its own lane to grow into.
+                            if first == last {
+                                widths[first] = widths[first].max(text_w + 6);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        let idx = from_idx.max(to_idx);
-        widths[idx] = widths[idx].max(needed);
     }
     widths
 }
@@ -731,7 +802,8 @@ fn render_self_message(
     }
     top.put_char(elbow, '╮', ThemeColor::Accent);
     if !label.is_empty() && elbow + 2 < layout.total {
-        top.put_str(elbow + 2, label, ThemeColor::Text);
+        let max_w = layout.total - (elbow + 2);
+        top.put_str(elbow + 2, &clip_to_width(label, max_w), ThemeColor::Text);
     }
 
     bot.put_char(center, '│', ThemeColor::BorderMuted);
@@ -802,7 +874,12 @@ fn render_note(
         return Vec::new();
     }
     let inner = anchor_right - anchor_left - 1;
-    let left_pad = inner.saturating_sub(label_width) / 2;
+    // When the box has been clamped by a frame wall or the canvas edge,
+    // truncate the text to the inner width so it does not paint past the
+    // right border into lifelines or neighboring cells.
+    let clipped = clip_to_width(text, inner);
+    let clipped_width = crate::width::str_width(&clipped);
+    let left_pad = inner.saturating_sub(clipped_width) / 2;
 
     let mut top = RowCanvas::new(layout.total);
     let mut mid = RowCanvas::new(layout.total);
@@ -822,7 +899,7 @@ fn render_note(
     for col in (anchor_left + 1)..anchor_right {
         mid.put_char(col, ' ', ThemeColor::Text);
     }
-    mid.put_str(anchor_left + 1 + left_pad, text, ThemeColor::Text);
+    mid.put_str(anchor_left + 1 + left_pad, &clipped, ThemeColor::Text);
     mid.put_char(anchor_right, '│', ThemeColor::BorderMuted);
 
     bot.put_char(anchor_left, '╰', ThemeColor::BorderMuted);
@@ -864,7 +941,8 @@ fn render_frame_open(
         format!(" {kind}: {label} ")
     };
     if !tag.is_empty() && left + 2 < right {
-        row.put_str(left + 2, &tag, ThemeColor::Accent);
+        let max_w = right - (left + 2);
+        row.put_str(left + 2, &clip_to_width(&tag, max_w), ThemeColor::Accent);
     }
     row.into_line(theme, layout.margin)
 }
@@ -891,7 +969,8 @@ fn render_frame_else(
         format!(" {keyword}: {label} ")
     };
     if left + 2 < right {
-        row.put_str(left + 2, &tag, ThemeColor::Muted);
+        let max_w = right - (left + 2);
+        row.put_str(left + 2, &clip_to_width(&tag, max_w), ThemeColor::Muted);
     }
     row.into_line(theme, layout.margin)
 }

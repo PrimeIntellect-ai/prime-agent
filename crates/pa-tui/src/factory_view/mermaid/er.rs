@@ -66,14 +66,37 @@ pub(super) fn parse(text: &str) -> Option<ErModel> {
             relationships.push(rel);
             continue;
         }
-        if let Some((name, _)) = line.split_once('{') {
-            let name = name.trim();
-            if !name.is_empty() && name.chars().all(is_entity_name_char) {
+        if let Some((head, tail)) = line.split_once('{') {
+            let Some(name) = parse_entity_name(head.trim()) else {
+                continue;
+            };
+            // `ENTITY { attr }` on one line finishes its body on the same
+            // line; without a closing `}` here, the block stays open.
+            if let Some((body, _)) = tail.split_once('}') {
+                let mut entity = Entity {
+                    name,
+                    attributes: Vec::new(),
+                };
+                for member in body.split(';') {
+                    let member = member.trim();
+                    if member.is_empty() {
+                        continue;
+                    }
+                    if let Some(attr) = parse_attribute(member) {
+                        entity.attributes.push(attr);
+                    }
+                }
+                entities.push(entity);
+            } else {
                 open = Some(Entity {
-                    name: decode_label(name),
+                    name,
                     attributes: Vec::new(),
                 });
             }
+            continue;
+        }
+        if let Some(name) = parse_entity_name(line) {
+            ensure_entity(&mut entities, &name);
         }
     }
     if entities.is_empty() && relationships.is_empty() {
@@ -111,6 +134,25 @@ fn is_entity_name_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-')
 }
 
+/// An entity name is either a bare identifier (`CUSTOMER`) or a quoted
+/// string (`"ORDER ITEM"`). Returns the decoded name without the quotes.
+fn parse_entity_name(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(inner) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if inner.is_empty() {
+            return None;
+        }
+        return Some(decode_label(inner));
+    }
+    if text.chars().all(is_entity_name_char) {
+        return Some(decode_label(text));
+    }
+    None
+}
+
 fn parse_attribute(line: &str) -> Option<Attribute> {
     let mut parts = line.split_whitespace();
     let ty = parts.next()?.to_string();
@@ -123,28 +165,73 @@ fn parse_attribute(line: &str) -> Option<Attribute> {
     })
 }
 
+const GLYPH_CHARS: &[char] = &['|', 'o', '{', '}', '-', '.'];
+
+/// Locate the crow's-foot glyph in a relationship line body. Looks for the
+/// first `-`/`.` outside of a `"..."`-quoted name and expands to the run of
+/// surrounding glyph characters. Quoted names let the scanner skip past
+/// dashes or dots that are part of a name like `"ORDER-ITEM"`.
+fn find_relationship_glyph(body: &str) -> Option<(usize, usize)> {
+    let mut in_quote = false;
+    let mut dash: Option<usize> = None;
+    for (i, ch) in body.char_indices() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            continue;
+        }
+        if ch == '-' || ch == '.' {
+            dash = Some(i);
+            break;
+        }
+    }
+    let dash = dash?;
+    let mut start = dash;
+    for (i, ch) in body[..dash].char_indices().rev() {
+        if GLYPH_CHARS.contains(&ch) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = dash;
+    for (offset, ch) in body[dash..].char_indices() {
+        if GLYPH_CHARS.contains(&ch) {
+            end = dash + offset + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
+}
+
 /// A relationship line: `LEFT <glyph> RIGHT [: label]`. The glyph is any
 /// mix of `|`, `o`, `{`, `}` with `-` or `.` between them, and carries
 /// at least one `-` or `.` so bare tokens never read as relationships.
+/// Endpoints may be bare identifiers or `"..."`-quoted names, with or
+/// without whitespace around the glyph.
 fn parse_relationship(line: &str) -> Option<Relationship> {
     let (body, label) = line.split_once(':').map_or((line, None), |(body, label)| {
         (body, Some(decode_label(label.trim())))
     });
-    let mut parts = body.split_whitespace();
-    let left = parts.next()?.to_string();
-    let glyph = parts.next()?.to_string();
-    let right = parts.collect::<Vec<_>>().join(" ");
-    let valid_glyph = glyph
-        .chars()
-        .all(|ch| matches!(ch, '|' | 'o' | '{' | '}' | '-' | '.'))
-        && glyph.chars().any(|ch| ch == '-' || ch == '.');
-    if !valid_glyph || left.is_empty() || right.is_empty() {
+    let body = body.trim();
+    let (start, end) = find_relationship_glyph(body)?;
+    let glyph = &body[start..end];
+    // A valid ER relationship has crow's-foot cardinality markers on
+    // both sides of the dashes; without them `A-B` or `A--B` would read
+    // as a bare relationship instead of a standalone identifier.
+    let (left_part, right_part) = split_glyph(glyph);
+    if cardinality(left_part).is_empty() || cardinality(right_part).is_empty() {
         return None;
     }
+    let left = parse_entity_name(body[..start].trim())?;
+    let right = parse_entity_name(body[end..].trim())?;
     Some(Relationship {
-        left: decode_label(&left),
-        right: decode_label(right.trim()),
-        glyph,
+        left,
+        right,
+        glyph: glyph.to_string(),
         label,
     })
 }
@@ -303,7 +390,8 @@ fn render_relationship(theme: &Theme, rel: &Relationship) -> Line {
     spans
 }
 
-/// `||--o{` → "1 to 0..*"; dashed lines carry an "(optional)" note.
+/// `||--o{` → "1 to 0..*"; dashed (`..`) lines are non-identifying
+/// relationships in Mermaid ER, not optional cardinalities.
 fn decode_glyph(glyph: &str) -> String {
     let dashed = glyph.contains('.');
     let (left, right) = split_glyph(glyph);
@@ -314,7 +402,7 @@ fn decode_glyph(glyph: &str) -> String {
     }
     let mut out = format!("{left_card} to {right_card}");
     if dashed {
-        out.push_str(", optional");
+        out.push_str(", non-identifying");
     }
     out
 }

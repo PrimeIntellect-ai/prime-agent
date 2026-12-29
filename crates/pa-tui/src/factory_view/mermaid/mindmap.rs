@@ -17,6 +17,11 @@ struct Node {
     children: Vec<Node>,
 }
 
+/// A deeply nested mindmap would otherwise clone a longer ancestor path for
+/// each entry and overflow the render stack; cap the tree at a depth that
+/// comfortably fits a terminal pane.
+const MAX_MINDMAP_DEPTH: usize = 32;
+
 pub(super) fn parse(text: &str) -> Option<Mindmap> {
     let mut entries: Vec<(usize, String)> = Vec::new();
     let mut past_header = false;
@@ -51,6 +56,15 @@ pub(super) fn parse(text: &str) -> Option<Mindmap> {
         while stack.len() > 1 && indent <= stack.last().unwrap().0 {
             stack.pop();
         }
+        // The stack already holds the root; `stack.len() - 1` is the depth of
+        // the parent, so a child would sit at that depth plus one. Beyond the
+        // cap we attach the child to the deepest allowed ancestor instead of
+        // growing the tree further.
+        if stack.len() > MAX_MINDMAP_DEPTH {
+            while stack.len() > MAX_MINDMAP_DEPTH {
+                stack.pop();
+            }
+        }
         let (_, parent_path) = stack.last().unwrap().clone();
         let parent = walk_mut(&mut root, &parent_path);
         parent.children.push(Node {
@@ -73,27 +87,37 @@ fn walk_mut<'a>(node: &'a mut Node, path: &[usize]) -> &'a mut Node {
 }
 
 /// Shape wrappers (`root((X))`, `(X)`, `[X]`, `[(X)]`, `((X))`, `{{X}}`)
-/// collapse to the text label inside; the wrapper picks the deepest
-/// match first (`((X))` before `(X)`).
+/// collapse to the text label inside. The wrapper is the one whose
+/// opening character sits at the first `[`/`(`/`{` in the text so that
+/// an inner delimiter inside a quoted label (`root["Call ((foo))"]`)
+/// does not hijack the outer shape.
 fn extract_label(text: &str) -> String {
-    for (open, close) in [("((", "))"), ("[(", ")]"), ("([", "])"), ("{{", "}}")] {
-        if let Some(inner) = strip_paired(text, open, close) {
-            return decode_label(inner.trim().trim_matches('"'));
-        }
-    }
-    for (open, close) in [("[", "]"), ("(", ")"), ("{", "}")] {
-        if let Some(inner) = strip_paired(text, open, close) {
+    let Some(at) = text.find(['[', '(', '{']) else {
+        return decode_label(text.trim().trim_matches('"'));
+    };
+    let rest = &text[at..];
+    let (open, close) = if rest.starts_with("((") {
+        ("((", "))")
+    } else if rest.starts_with("[(") {
+        ("[(", ")]")
+    } else if rest.starts_with("([") {
+        ("([", "])")
+    } else if rest.starts_with("{{") {
+        ("{{", "}}")
+    } else if rest.starts_with('[') {
+        ("[", "]")
+    } else if rest.starts_with('(') {
+        ("(", ")")
+    } else {
+        ("{", "}")
+    };
+    if let Some(close_at) = rest.rfind(close) {
+        if close_at >= open.len() {
+            let inner = &rest[open.len()..close_at];
             return decode_label(inner.trim().trim_matches('"'));
         }
     }
     decode_label(text.trim().trim_matches('"'))
-}
-
-fn strip_paired(text: &str, open: &str, close: &str) -> Option<String> {
-    let at = text.find(open)?;
-    let after = &text[at + open.len()..];
-    let end = after.rfind(close)?;
-    Some(after[..end].to_string())
 }
 
 pub(super) fn render(theme: &Theme, map: &Mindmap) -> Vec<Line> {

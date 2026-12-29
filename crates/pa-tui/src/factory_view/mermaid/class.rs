@@ -58,29 +58,42 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
                 classes.push(block.take().unwrap());
                 continue;
             }
-            if let Some(stereo) = strip_stereotype(line) {
-                open.stereotype = Some(stereo);
-                continue;
-            }
-            let member = decode_label(line.trim_end_matches([';', '$', '*']));
-            if member.contains('(') {
-                open.methods.push(member);
-            } else {
-                open.fields.push(member);
-            }
+            push_member(open, line);
             continue;
         }
         if let Some(rest) = line.strip_prefix("class ") {
             let (name, rest) = split_name(rest);
             let name = decode_label(name);
-            if rest.starts_with('{') {
-                block = Some(ClassBlock {
-                    name,
-                    stereotype: None,
-                    fields: Vec::new(),
-                    methods: Vec::new(),
-                });
-            } else if !name.is_empty() {
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(body) = rest.strip_prefix('{') {
+                // `class Foo { +a; +b() }` on one line finishes its body on
+                // the same line; without a closing `}` here, the block stays
+                // open and later lines keep filling it in.
+                if let Some((inline_body, _)) = body.split_once('}') {
+                    let mut cb = ClassBlock {
+                        name,
+                        stereotype: None,
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                    };
+                    for part in inline_body.split(';') {
+                        let part = part.trim();
+                        if !part.is_empty() {
+                            push_member(&mut cb, part);
+                        }
+                    }
+                    classes.push(cb);
+                } else {
+                    block = Some(ClassBlock {
+                        name,
+                        stereotype: None,
+                        fields: Vec::new(),
+                        methods: Vec::new(),
+                    });
+                }
+            } else {
                 ensure_class(&mut classes, &name);
             }
             continue;
@@ -90,6 +103,9 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
             ensure_class(&mut classes, &rel.right);
             relationships.push(rel);
         }
+    }
+    if let Some(cb) = block.take() {
+        classes.push(cb);
     }
     // Merge duplicate class blocks (an inline `class X` or a relationship
     // may create an empty stub before the `class X { ... }` block fills
@@ -114,6 +130,25 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
         classes: unique,
         relationships,
     })
+}
+
+fn push_member(block: &mut ClassBlock, line: &str) {
+    if let Some(stereo) = strip_stereotype(line) {
+        block.stereotype = Some(stereo);
+        return;
+    }
+    // Decode first so a label ending in `#gt;` keeps its `>`: trimming
+    // delimiters on the raw text would eat the entity's terminator.
+    let decoded = decode_label(line);
+    let member = decoded.trim_end_matches([';', '$', '*']).to_string();
+    if member.is_empty() {
+        return;
+    }
+    if member.contains('(') {
+        block.methods.push(member);
+    } else {
+        block.fields.push(member);
+    }
 }
 
 fn ensure_class(classes: &mut Vec<ClassBlock>, name: &str) {
@@ -147,31 +182,33 @@ fn strip_stereotype(line: &str) -> Option<String> {
 }
 
 fn parse_relationship(line: &str) -> Option<Relationship> {
-    for arrow in ARROWS {
-        if let Some(index) = line.find(arrow) {
-            let left_side = line[..index].trim();
-            let right_side = line[index + arrow.len()..].trim();
-            let (left, left_card) = split_cardinality(left_side);
-            let (rest, label) = right_side
-                .split_once(':')
-                .map_or((right_side, None), |(a, b)| {
-                    (a.trim(), Some(decode_label(b.trim())))
-                });
-            let (right, right_card) = split_cardinality(rest);
-            if left.is_empty() || right.is_empty() {
-                return None;
-            }
-            return Some(Relationship {
-                left: decode_label(left),
-                right: decode_label(right),
-                arrow: (*arrow).to_string(),
-                left_card,
-                right_card,
-                label,
-            });
-        }
+    // The arrow sits between the two endpoints, before any `: label`.
+    // Matching the leftmost occurrence (and the longest arrow on ties)
+    // keeps a label like `: implements <|--` from being read as the
+    // arrow instead of the real one earlier in the line.
+    let (head, label_src) = line
+        .split_once(':')
+        .map_or((line, None), |(a, b)| (a, Some(b)));
+    let (index, arrow) = ARROWS
+        .iter()
+        .filter_map(|arrow| head.find(arrow).map(|at| (at, *arrow)))
+        .min_by_key(|(at, arrow)| (*at, std::cmp::Reverse(arrow.len())))?;
+    let label = label_src.map(|b| decode_label(b.trim()));
+    let left_side = head[..index].trim();
+    let right_side = head[index + arrow.len()..].trim();
+    let (left, left_card) = split_cardinality(left_side);
+    let (right, right_card) = split_cardinality(right_side);
+    if left.is_empty() || right.is_empty() {
+        return None;
     }
-    None
+    Some(Relationship {
+        left: decode_label(left),
+        right: decode_label(right),
+        arrow: arrow.to_string(),
+        left_card,
+        right_card,
+        label,
+    })
 }
 
 /// `A "1"` → (`A`, `1`): a cardinality string trails the token in its

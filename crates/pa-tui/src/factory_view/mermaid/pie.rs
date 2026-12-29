@@ -22,8 +22,13 @@ pub(super) fn parse(text: &str) -> Option<Pie> {
     let mut past_header = false;
     for line in text.lines().map(str::trim) {
         if !past_header {
-            if line.starts_with("pie") {
+            if let Some(rest) = line.strip_prefix("pie") {
                 past_header = true;
+                // Mermaid commonly writes the title on the header line
+                // (`pie title Pets adopted`); fall through if it does.
+                if let Some(rest) = rest.trim_start().strip_prefix("title") {
+                    title = Some(decode_label(rest.trim()));
+                }
             }
             continue;
         }
@@ -34,17 +39,31 @@ pub(super) fn parse(text: &str) -> Option<Pie> {
             title = Some(decode_label(rest.trim()));
             continue;
         }
-        let Some((label, value)) = line.split_once(':') else {
+        let Some((label, value)) = split_label_value(line) else {
             continue;
         };
-        let label = label.trim().trim_matches('"').trim();
-        let value: f64 = value.trim().parse().ok()?;
+        let Ok(value) = value.trim().parse::<f64>() else {
+            continue;
+        };
         if label.is_empty() || !value.is_finite() || value < 0.0 {
             continue;
         }
-        slices.push((decode_label(label), value));
+        slices.push((decode_label(&label), value));
     }
     (!slices.is_empty()).then_some(Pie { title, slices })
+}
+
+/// Split a slice row into its label and value. A quoted label can carry
+/// `:` characters of its own, so find the closing `"` before locating the
+/// value separator; an unquoted label splits on the first `:` as before.
+fn split_label_value(line: &str) -> Option<(String, &str)> {
+    if let Some(quoted) = line.strip_prefix('"') {
+        let close = quoted.find('"')?;
+        let value = quoted[close + 1..].trim_start().strip_prefix(':')?;
+        return Some((quoted[..close].trim().to_string(), value));
+    }
+    let (label, value) = line.split_once(':')?;
+    Some((label.trim().trim_matches('"').trim().to_string(), value))
 }
 
 const BAR_DEFAULT: usize = 24;
@@ -109,7 +128,10 @@ pub(super) fn render(theme: &Theme, pie: &Pie, max_width: Option<usize>) -> Vec<
 
 fn format_value(value: f64) -> String {
     if (value - value.round()).abs() < f64::EPSILON {
-        format!("{}", value as i64)
+        // Format the rounded `f64` directly: casting to `i64` would
+        // saturate at `i64::MAX` for finite values above it and print
+        // the saturation sentinel instead of the real number.
+        format!("{:.0}", value.round())
     } else {
         format!("{value}")
     }

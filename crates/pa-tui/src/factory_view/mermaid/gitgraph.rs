@@ -73,8 +73,10 @@ pub(super) fn parse(text: &str) -> Option<GitGraph> {
                     continue;
                 }
                 let from_lane = lanes.iter().position(|lane| lane == &current).unwrap_or(0);
-                let new_lane = from_lane + 1;
-                lanes.insert(new_lane, name.clone());
+                // Append new lanes so stored indices in earlier rows stay stable;
+                // inserting next to `from_lane` would shift every lane to its right.
+                let new_lane = lanes.len();
+                lanes.push(name.clone());
                 rows.push(Row::Branch {
                     from_lane,
                     new_lane,
@@ -126,8 +128,13 @@ fn parse_fields(rest: &str) -> std::collections::HashMap<String, String> {
             break;
         }
         let (value, remainder) = if let Some(after) = rest.strip_prefix('"') {
-            let end = after.find('"').unwrap_or(after.len());
-            (after[..end].to_string(), &after[end.saturating_add(1)..])
+            // `after[end + 1..]` would panic when the closing quote is missing
+            // and `end == after.len()`; stop at the end of the slice instead.
+            let (end, next) = match after.find('"') {
+                Some(e) => (e, e + 1),
+                None => (after.len(), after.len()),
+            };
+            (after[..end].to_string(), &after[next..])
         } else {
             let end = rest
                 .find(|ch: char| ch.is_whitespace())
