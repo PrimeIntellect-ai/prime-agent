@@ -41,7 +41,7 @@ enum CardStatus {
 }
 
 impl CardStatus {
-    fn of(card: &ToolCallCard, details: &IpythonDetails) -> CardStatus {
+    fn of(card: &ToolCallCard, details: &IpythonDetails<'_>) -> CardStatus {
         // An interrupted cell never renders as a success: a settled
         // straggler's kept partial can still carry a background shell
         // whose exit code reads Done, and the aborted stamp is the
@@ -62,7 +62,7 @@ impl CardStatus {
                 };
             }
         }
-        let status = details.status.as_deref();
+        let status = details.status;
         if is_error || status == Some("error") {
             return CardStatus::Error;
         }
@@ -123,7 +123,7 @@ pub(crate) fn renders_nothing(card: &ToolCallCard) -> bool {
     is_hidden_end_turn(card, code, &details)
 }
 
-fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails) -> bool {
+fn is_hidden_end_turn(card: &ToolCallCard, code: &str, details: &IpythonDetails<'_>) -> bool {
     // A failed or aborted end_turn keeps its card: the error is the news.
     is_end_turn_cell(code)
         && !matches!(
@@ -268,7 +268,7 @@ fn layout(
     // messages render no receipt rows: messaging stays out of the terminal.
     let expanded = detail.tool_output_expanded();
     let has_code = expanded && render_code(lines, code, theme, width);
-    let diff_rows = render_diffs(lines, &details.diffs, has_code, edit_diffs, theme, width);
+    let diff_rows = render_diffs(lines, details.diffs, has_code, edit_diffs, theme, width);
     render_inbox_messages(lines, &details, level, theme, width);
     render_transcript_reads(lines, &details, expanded, theme, width);
     if !expanded {
@@ -284,7 +284,7 @@ fn layout(
 /// The fixed marker + summary line (TS `collapsedLine`).
 fn collapsed_line(
     card: &ToolCallCard,
-    details: &IpythonDetails,
+    details: &IpythonDetails<'_>,
     background: Option<&BackgroundShell>,
     frame: usize,
     theme: &Theme,
@@ -329,7 +329,7 @@ fn collapsed_line(
     marker.push(Span::styled(language_label, muted));
     parts.push(marker);
     if let Some(bash) = dominant {
-        let preview = preview_bash_command(&bash.first);
+        let preview = preview_bash_command(bash.first);
         if !preview.text.is_empty() {
             preview_index = Some(parts.len());
             parts.push(vec![Span::styled(preview.text, dim)]);
@@ -369,8 +369,8 @@ fn collapsed_line(
         let error_name = details
             .error
             .as_ref()
-            .map(|e| e.ename.clone())
-            .or_else(|| details.error_ename.clone());
+            .map(|e| e.ename.to_string())
+            .or_else(|| details.error_ename.map(str::to_string));
         if let Some(ename) = error_name {
             parts.push(vec![Span::styled(ename, error)]);
         }
@@ -435,7 +435,10 @@ fn input_line_count(code: &str) -> usize {
     body.lines().filter(|line| !line.trim().is_empty()).count()
 }
 
-fn dominant_bash<'a>(details: &'a IpythonDetails, code: &str) -> Option<&'a BashCommands> {
+fn dominant_bash<'a, 'b>(
+    details: &'a IpythonDetails<'b>,
+    code: &str,
+) -> Option<&'a BashCommands<'b>> {
     details
         .bash_commands
         .as_ref()
@@ -464,21 +467,20 @@ pub(crate) fn bash_dominated_stats(card: &ToolCallCard) -> Option<BashCellStats>
 /// `\u{2191}in \u{2193}out lines` (TS `lineCounts`): non-empty input
 /// lines; output from the structured fields (edits show the diff, so
 /// count zero).
-fn line_counts(card: &ToolCallCard, details: &IpythonDetails, code: &str) -> Option<String> {
+fn line_counts(card: &ToolCallCard, details: &IpythonDetails<'_>, code: &str) -> Option<String> {
     let input = input_line_count(code);
     let has_diffs = !details.diffs.is_empty();
 
-    let result =
-        if is_agent_message_receipt(details.result.as_deref(), &details.sent_agent_messages) {
-            None
-        } else {
-            details.result.as_deref()
-        };
+    let result = if is_agent_message_receipt(details.result, details.sent_agent_messages) {
+        None
+    } else {
+        details.result
+    };
     let structured = [
-        details.stdout.as_deref(),
-        details.stderr.as_deref(),
+        details.stdout,
+        details.stderr,
         result,
-        details.background_output.as_deref(),
+        details.background_output,
     ]
     .into_iter()
     .flatten()
@@ -487,7 +489,7 @@ fn line_counts(card: &ToolCallCard, details: &IpythonDetails, code: &str) -> Opt
     .join("\n");
     let blocks_text = text_from_blocks(card);
     let fallback =
-        if is_agent_message_receipt(Some(blocks_text.as_str()), &details.sent_agent_messages) {
+        if is_agent_message_receipt(Some(blocks_text.as_str()), details.sent_agent_messages) {
             String::new()
         } else {
             blocks_text
@@ -610,14 +612,21 @@ fn render_code(lines: &mut RowOutput, code: &str, theme: &Theme, width: usize) -
 /// and its bodies follow the conversation level.
 fn render_inbox_messages(
     lines: &mut RowOutput,
-    details: &IpythonDetails,
+    details: &IpythonDetails<'_>,
     level: Detail,
     theme: &Theme,
     width: usize,
 ) {
     use crate::custom_message::{geometry, injected_prompt, render};
     let leading = level.tool_output_expanded();
-    for entry in &details.inbox_messages {
+    // The raw `inboxMessages` array is decoded here, on the paint-side path only — a card's
+    // count or collapsed pass that walks the rest of the details pays no decode.
+    let decoded: Vec<ChatEntry> = details
+        .inbox_messages
+        .iter()
+        .flat_map(super::ipython_details::inbox_message_entries)
+        .collect();
+    for entry in &decoded {
         match entry {
             ChatEntry::AgentMessage(row) => lines.rows(
                 || geometry::agent_message_row_count(row, level, theme, width, leading),
@@ -648,7 +657,7 @@ fn render_inbox_messages(
 /// view sets it off from the code.
 fn render_transcript_reads(
     lines: &mut RowOutput,
-    details: &IpythonDetails,
+    details: &IpythonDetails<'_>,
     expanded: bool,
     theme: &Theme,
     width: usize,

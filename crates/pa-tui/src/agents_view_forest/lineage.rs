@@ -94,6 +94,53 @@ fn parent_record_file(parent: &UnifiedRecord) -> Option<&str> {
         })
 }
 
+/// The set of `(normalized_session_file, rlmDepth)` facts for every record on the set, keyed by
+/// the file path a child's `parentSessionPath` compares against. A depth-consistent parent lookup
+/// resolves in O(1) against this set instead of the O(N) per-record scan
+/// [`depth_consistent_parent`] runs.
+pub(super) fn parent_depth_facts(records: &[UnifiedRecord]) -> HashSet<(String, u64)> {
+    records
+        .iter()
+        .filter_map(|record| {
+            let file = parent_record_file(record)?;
+            let depth = record
+                .daemon
+                .as_ref()
+                .and_then(|daemon| daemon.get("rlmDepth"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    record
+                        .saved
+                        .as_ref()
+                        .and_then(|saved| saved.get("rlmDepth"))
+                        .and_then(Value::as_u64)
+                })?;
+            Some((
+                crate::agents_view_state::normalize_session_file_path(file),
+                depth,
+            ))
+        })
+        .collect()
+}
+
+/// True when `daemon` carries a depth-consistent parent binding against a record in `facts` —
+/// the `records.iter().any(depth_consistent_parent)` scan rows previously ran per record.
+pub(super) fn has_depth_consistent_parent(daemon: &Value, facts: &HashSet<(String, u64)>) -> bool {
+    let depth = daemon
+        .get("rlmDepth")
+        .and_then(Value::as_u64)
+        .filter(|depth| *depth > 0);
+    let parent_path = daemon
+        .get("parentSessionPath")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty());
+    let (Some(depth), Some(parent_path)) = (depth, parent_path) else {
+        return false;
+    };
+    let normalized = crate::agents_view_state::normalize_session_file_path(parent_path);
+    facts.contains(&(normalized, depth - 1))
+}
+
 /// Whether `parent` sits exactly one level above `child`'s live summary: a fork's source binding
 /// sits at the SAME depth and is a sibling, never a parent.
 pub(super) fn depth_consistent_parent(daemon: &Value, parent: &UnifiedRecord) -> bool {
