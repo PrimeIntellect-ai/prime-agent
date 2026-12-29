@@ -1,7 +1,6 @@
 //! The lifecycle concern: the constructors, the open/fork/new/materialize/
 //! adopt arm, and the fork's branch-copy helpers.
 
-#[cfg(test)]
 use super::repair::repair_jsonl_damage;
 use super::{
     capture_git_context, create_session_id, format_iso_now, get_session_file_path,
@@ -168,6 +167,11 @@ impl SessionManager {
     }
 
     /// Open an existing session file (repair + migrate), or a fresh one.
+    ///
+    /// Full load: reads the whole file and builds a window-free manager.
+    /// Callers that only need the active context (CLI `--print`/`--continue`/
+    /// `--resume`) use [`Self::open_fast`] instead to skip the whole-file
+    /// read on normal Unix v3 sessions.
     #[must_use]
     pub fn open(cwd: &Path, session_dir: &Path, session_file: &Path) -> Self {
         Self::new_with(
@@ -176,6 +180,40 @@ impl SessionManager {
             Some(session_file.to_path_buf()),
             true,
         )
+    }
+
+    /// Open an existing session file via the windowed fast path, falling
+    /// back to [`Self::open`] on anything that can't be windowed (non-Unix,
+    /// empty, pre-v3, truncated, or unterminated tail). The returned
+    /// manager retains the active-tail window and uses `active_context`;
+    /// callers that must walk whole-file entries should use [`Self::open`].
+    #[must_use]
+    pub fn open_fast(cwd: &Path, session_dir: &Path, session_file: &Path) -> Self {
+        // Same repair step `load_entries_from_file` runs: tears only the
+        // last line, so a mid-append crash never blocks the windowed open.
+        repair_jsonl_damage(session_file);
+        let Ok(Some(window)) = super::window::WindowedSessionStore::open(session_file) else {
+            return Self::open(cwd, session_dir, session_file);
+        };
+        let session_id = match window.entries().first() {
+            Some(FileEntry::Header { header }) => {
+                // Parented/forked sessions need full-branch inspection for
+                // `fork_notice::has_notice_on_active_branch` (`get_branch(None)`)
+                // and header `rlm_depth` repair, so keep them on full open.
+                if header.parent_session.is_some() {
+                    return Self::open(cwd, session_dir, session_file);
+                }
+                header.id.clone()
+            }
+            _ => return Self::open(cwd, session_dir, session_file),
+        };
+        let mut manager = Self::in_memory(cwd);
+        manager.session_id = session_id;
+        manager.session_dir = session_dir.to_path_buf();
+        manager.session_file = Some(session_file.to_path_buf());
+        manager.persist = true;
+        manager.adopt_window(window);
+        manager
     }
 
     /// Copy a source session file into a fresh session under `target_cwd`,
