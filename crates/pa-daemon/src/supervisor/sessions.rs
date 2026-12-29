@@ -730,20 +730,34 @@ impl Supervisor {
                 )
                 .await;
             if !changed_roots.is_empty() {
-                let mut state = supervisor
-                    .reconciled_families
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for root in &changed_roots {
-                    if matches!(state.get(root), Some(None)) {
-                        state.remove(root);
-                    }
-                }
+                supervisor.invalidate_reconciled_roots(&changed_roots);
             }
             supervisor
                 .reconcile_families_now(&sessions_dir, canonical_roots, false)
                 .await;
         });
+    }
+
+    /// Mark canonical roots stale: completed (`Clean`) entries are removed so
+    /// the next pass reconciles them, and currently `InFlight` entries set
+    /// `rerun = true` so their completion does not mark them `Clean` and
+    /// triggers a fresh pass.
+    fn invalidate_reconciled_roots(&self, canonical_roots: &[PathBuf]) {
+        let mut state = self
+            .reconciled_families
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for root in canonical_roots {
+            match state.get_mut(root) {
+                Some(super::FamilyReconcileState::Clean) => {
+                    state.remove(root);
+                }
+                Some(super::FamilyReconcileState::InFlight { rerun, .. }) => {
+                    *rerun = true;
+                }
+                None => {}
+            }
+        }
     }
 
     async fn persist_catalog_deltas(
@@ -765,7 +779,7 @@ impl Supervisor {
             roots
                 .iter()
                 .map(|root| crate::lease::canonical_session_path(root))
-                .filter(|root| matches!(done.get(root), Some(None)))
+                .filter(|root| matches!(done.get(root), Some(super::FamilyReconcileState::Clean)))
                 .collect()
         };
         if updated_entries.is_empty() && !walk_covers_full_snapshot && already_reconciled.is_empty()
@@ -827,7 +841,9 @@ impl Supervisor {
             .into_iter()
             .map(|root| crate::lease::canonical_session_path(&root))
             .collect();
-        let mut force_remaining = force;
+        if force {
+            self.invalidate_reconciled_roots(&pending);
+        }
         // Track roots this call already failed to reconcile so a persistent
         // error cannot spin forever.
         let mut failed_here: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -845,19 +861,24 @@ impl Supervisor {
                         continue;
                     }
                     match state.get(&root) {
-                        Some(None) if !force_remaining => {}
-                        Some(Some(notify)) => {
+                        Some(super::FamilyReconcileState::Clean) => {}
+                        Some(super::FamilyReconcileState::InFlight { notify, .. }) => {
                             in_flight.push((root, Arc::clone(notify)));
                         }
-                        Some(None) | None => {
+                        None => {
                             let notify = Arc::new(tokio::sync::Notify::new());
-                            state.insert(root.clone(), Some(Arc::clone(&notify)));
+                            state.insert(
+                                root.clone(),
+                                super::FamilyReconcileState::InFlight {
+                                    notify: Arc::clone(&notify),
+                                    rerun: false,
+                                },
+                            );
                             fresh.push((root, notify));
                         }
                     }
                 }
             }
-            force_remaining = false;
 
             if !fresh.is_empty() {
                 let usage = Arc::clone(&self.usage_ledger);
@@ -905,7 +926,16 @@ impl Supervisor {
                         failed_here.insert(root.clone());
                     }
                     for root in &succeeded {
-                        state.insert(root.clone(), None);
+                        let needs_rerun = matches!(
+                            state.get(root),
+                            Some(super::FamilyReconcileState::InFlight { rerun: true, .. })
+                        );
+                        if needs_rerun {
+                            state.remove(root);
+                            pending.push(root.clone());
+                        } else {
+                            state.insert(root.clone(), super::FamilyReconcileState::Clean);
+                        }
                     }
                     for (_, notify) in &fresh {
                         notify.notify_waiters();
@@ -945,23 +975,25 @@ impl Supervisor {
                         .reconciled_families
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state
-                        .get(&root)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|current| Arc::ptr_eq(current, &notify))
+                    matches!(
+                        state.get(&root),
+                        Some(super::FamilyReconcileState::InFlight { notify: current, .. })
+                            if Arc::ptr_eq(current, &notify)
+                    )
                 };
                 if still_in_flight {
                     fut.await;
                 }
                 // Verify the root actually reached the completed state; if the
-                // prior task failed or another caller started a retry, re-queue
-                // so we wait for completion or retry once ourselves.
+                // prior task failed, was invalidated mid-flight (`rerun`), or
+                // another caller started a retry, re-queue so we wait for a
+                // clean completion or run the fresh pass ourselves.
                 let completed = {
                     let state = self
                         .reconciled_families
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    matches!(state.get(&root), Some(None))
+                    matches!(state.get(&root), Some(super::FamilyReconcileState::Clean))
                 };
                 if !completed {
                     pending.push(root);
@@ -1790,7 +1822,7 @@ pub(super) fn saved_session_row_with_spend(
 fn effective_root_spend(
     usage: &crate::usage_ledger::UsageLedger,
     reconciled_families: &std::sync::Mutex<
-        std::collections::HashMap<PathBuf, Option<Arc<tokio::sync::Notify>>>,
+        std::collections::HashMap<PathBuf, super::FamilyReconcileState>,
     >,
     root: &Path,
     cached: &crate::session_scan::CachedSpend,
@@ -1801,7 +1833,7 @@ fn effective_root_spend(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&canonical),
-        Some(None)
+        Some(super::FamilyReconcileState::Clean)
     );
     if is_reconciled {
         let (live_own, live_total) = usage.spend_summaries(&canonical);
