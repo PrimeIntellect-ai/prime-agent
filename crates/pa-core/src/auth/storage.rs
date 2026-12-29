@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use anyhow::Result;
 
 use super::types::AuthStorageData;
+use crate::file_read_cache::{FileIdentity, FileReadCache};
 
 /// Locked read/modify/write over the auth document. `update` returns
 /// `(result, next)`; `next: Some` writes it back atomically.
@@ -166,89 +167,25 @@ fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The stat identity a cached read is validated against: every writer renames the document in
-/// place, so a matching identity means the cached content is byte-identical to a locked read now.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    dev: u64,
-    ino: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    len: u64,
-}
-
-// The fallible non-Unix twin pins the Option shape across
-// platforms - unwrapping only this arm would split the contract.
-#[allow(clippy::unnecessary_wraps)]
-#[cfg(unix)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    Some(FileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-        mtime_sec: metadata.mtime(),
-        mtime_nsec: metadata.mtime_nsec(),
-        len: metadata.len(),
-    })
-}
-
-#[cfg(windows)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
-    let modified = metadata.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(FileIdentity {
-        dev: 0,
-        ino: 0,
-        mtime_sec: since.as_secs() as i64,
-        mtime_nsec: i64::from(since.subsec_nanos()),
-        len: metadata.len(),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
-    None
-}
-
-/// One validated document read held in the process-wide read-through cache.
-struct CachedRead {
-    identity: FileIdentity,
-    content: String,
-}
-
 /// Validated content per auth document: the read-through cache for
 /// [`FileAuthStorageBackend::read`]. A stat identity that no longer matches simply misses.
-static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRead>>> = OnceLock::new();
-
-fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
-    READ_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+static READ_CACHE: FileReadCache<String> = FileReadCache::new();
 
 impl AuthStorageBackend for FileAuthStorageBackend {
     /// On a hit, one `stat` and the cached content; on a miss, the full
     /// locked protocol cycle, which also populates the cache.
     fn read(&self) -> Result<Option<String>> {
         let _process_guard = process_lock(&self.auth_path);
-        let now_identity = fs::metadata(&self.auth_path)
-            .ok()
-            .and_then(|metadata| stat_identity(&metadata));
-        if let Some(identity) = now_identity {
-            let cache = read_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(&self.auth_path) {
-                if entry.identity == identity {
-                    return Ok(Some(entry.content.clone()));
-                }
+        if let Some(identity) = FileIdentity::from_path(&self.auth_path) {
+            if let Some(content) = READ_CACHE.get(&self.auth_path, identity) {
+                return Ok(Some(content));
             }
         }
         self.ensure_parent_dir()?;
         self.ensure_file_exists()?;
         // A read can arrive before the initializer created the document,
         // so re-stat for the identity that pairs with this read.
-        let now_identity = fs::metadata(&self.auth_path)
-            .ok()
-            .and_then(|metadata| stat_identity(&metadata));
+        let now_identity = FileIdentity::from_path(&self.auth_path);
         let guard = self.acquire_lock()?;
         // TS `withLock` reads through `readFileSync` and propagates its
         // failures (auth-storage.ts:203): an unreadable document is an
@@ -261,16 +198,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
         };
         drop(guard);
         if let (Some(identity), Some(content)) = (now_identity, content.as_deref()) {
-            read_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    self.auth_path.clone(),
-                    CachedRead {
-                        identity,
-                        content: content.to_string(),
-                    },
-                );
+            READ_CACHE.insert(self.auth_path.clone(), identity, content.to_string());
         }
         Ok(content)
     }

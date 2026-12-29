@@ -32,12 +32,23 @@ pub(crate) fn factory_lane_enabled(agent_dir: &Path) -> bool {
 /// A session's own stored factory specs: the factory entries of its local harness store, read
 /// from disk without a kernel. The global store and the runtime's shared library machines are
 /// every session's, so they never count.
+///
+/// Counts entries through [`pa_core::refinement::load_harness_state_cached`], which returns the
+/// parsed state behind a stat-identity-keyed `Arc`, so a session whose harness file did not
+/// change since the last call pays only one stat; a session with no harness file yet skips the
+/// read entirely.
 pub(crate) fn stored_factory_spec_count(session_artifact_dir: &Path) -> usize {
-    pa_core::refinement::get_local_harness_state_dir(Some(session_artifact_dir)).map_or(0, |dir| {
-        pa_core::refinement::load_harness_state(&dir, pa_core::refinement::HarnessScope::Local)
-            .entries[&pa_core::refinement::RefinementKind::Factory]
-            .len()
-    })
+    let Some(dir) = pa_core::refinement::get_local_harness_state_dir(Some(session_artifact_dir))
+    else {
+        return 0;
+    };
+    let state_path = pa_core::refinement::get_harness_state_path(&dir);
+    if !state_path.exists() {
+        return 0;
+    }
+    pa_core::refinement::load_harness_state_cached(&dir, pa_core::refinement::HarnessScope::Local)
+        .entries[&pa_core::refinement::RefinementKind::Factory]
+        .len()
 }
 
 /// The capabilities a hello advertises: the default set, minus the

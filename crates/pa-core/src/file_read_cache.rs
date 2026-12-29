@@ -1,0 +1,211 @@
+//! Process-wide stat-keyed read-through cache for small JSON documents.
+//!
+//! One shared helper used by [`crate::auth::storage`], [`crate::settings::storage`], and
+//! [`crate::refinement::load_harness_state_cached`]: every reader stats the file, compares the
+//! stat identity (`(dev, ino, mtime_sec, mtime_nsec, len)`) against the cached entry, and serves
+//! the cached value on a match. A writer that replaces the file in place (temp file + rename, or
+//! an external write) changes one of those fields, so the next stat miss re-reads the document.
+//!
+//! The cache stores `T: Clone`. Backends that serve raw bytes use `FileReadCache<String>`;
+//! backends that parse their document once use `FileReadCache<Arc<_>>` so a hit clones only the
+//! pointer.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+/// The stat identity a cached read is validated against: every known writer renames the document
+/// in place or rewrites its bytes, so a matching identity means the cached content is
+/// byte-identical to a locked read now. Nanosecond precision on Unix catches same-second writes
+/// that keep the inode (rare: `fs::write` and friends keep the file descriptor, but a temp-file
+/// rename changes `ino`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub len: u64,
+}
+
+impl FileIdentity {
+    /// The stat identity for `metadata`; `None` on platforms that cannot deliver the fields.
+    #[must_use]
+    pub fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        stat_identity(metadata)
+    }
+
+    /// Stat the path; `None` when the stat fails (missing file, permission error) or the platform
+    /// cannot deliver an identity.
+    #[must_use]
+    pub fn from_path(path: &Path) -> Option<Self> {
+        fs::metadata(path).ok().as_ref().and_then(stat_identity)
+    }
+}
+
+// The fallible non-Unix twin pins the Option shape across
+// platforms - unwrapping only this arm would split the contract.
+#[allow(clippy::unnecessary_wraps)]
+#[cfg(unix)]
+fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some(FileIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        mtime_sec: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+        len: metadata.len(),
+    })
+}
+
+#[cfg(windows)]
+fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+    let modified = metadata.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(FileIdentity {
+        dev: 0,
+        ino: 0,
+        mtime_sec: since.as_secs() as i64,
+        mtime_nsec: i64::from(since.subsec_nanos()),
+        len: metadata.len(),
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
+    None
+}
+
+struct CachedRead<T> {
+    identity: FileIdentity,
+    generation: u64,
+    value: T,
+}
+
+/// Process-wide stat-keyed read-through cache. Lazy-initialized via [`OnceLock`] so the type can
+/// sit in a `static` with no runtime initializer.
+pub struct FileReadCache<T: Clone> {
+    inner: OnceLock<Mutex<HashMap<PathBuf, CachedRead<T>>>>,
+    next_generation: AtomicU64,
+}
+
+impl<T: Clone> FileReadCache<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: OnceLock::new(),
+            next_generation: AtomicU64::new(1),
+        }
+    }
+
+    fn map(&self) -> &Mutex<HashMap<PathBuf, CachedRead<T>>> {
+        self.inner.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// The cached value for `path` when its identity matches `identity`.
+    pub fn get(&self, path: &Path, identity: FileIdentity) -> Option<T> {
+        self.get_with_generation(path, identity)
+            .map(|(value, _)| value)
+    }
+
+    /// The cached value and its monotonic generation for `path` when its identity matches
+    /// `identity`. The generation never repeats across insertions, making it ABA-safe as a
+    /// downstream memoization key.
+    pub fn get_with_generation(&self, path: &Path, identity: FileIdentity) -> Option<(T, u64)> {
+        let guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .get(path)
+            .filter(|entry| entry.identity == identity)
+            .map(|entry| (entry.value.clone(), entry.generation))
+    }
+
+    /// Store `value` keyed by `path` and `identity`; a later stat miss re-reads.
+    pub fn insert(&self, path: PathBuf, identity: FileIdentity, value: T) {
+        let _ = self.insert_with_generation(path, identity, value);
+    }
+
+    /// Store `value` keyed by `path` and `identity`, returning its unique monotonic generation.
+    pub fn insert_with_generation(&self, path: PathBuf, identity: FileIdentity, value: T) -> u64 {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.insert(
+            path,
+            CachedRead {
+                identity,
+                generation,
+                value,
+            },
+        );
+        generation
+    }
+
+    /// Forget any cached entry for `path`. Writers call this after replacing the document so a
+    /// subsequent reader cannot serve stale bytes.
+    pub fn invalidate(&self, path: &Path) {
+        let mut guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(path);
+    }
+}
+
+impl<T: Clone> Default for FileReadCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn cache_serves_hits_and_misses_on_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.json");
+        fs::write(&path, "original").unwrap();
+        let cache: FileReadCache<String> = FileReadCache::new();
+        let identity = FileIdentity::from_path(&path).unwrap();
+        assert!(cache.get(&path, identity).is_none());
+        cache.insert(path.clone(), identity, "original".to_string());
+        assert_eq!(cache.get(&path, identity).as_deref(), Some("original"));
+
+        // A different stat identity (new len) misses.
+        fs::write(&path, "rewritten").unwrap();
+        let new_identity = FileIdentity::from_path(&path).unwrap();
+        assert_ne!(new_identity, identity);
+        assert!(cache.get(&path, new_identity).is_none());
+        // The stale identity still misses because the stored entry is pinned to the old one.
+        assert!(cache.get(&path, new_identity).is_none());
+    }
+
+    #[test]
+    fn invalidate_drops_cached_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.json");
+        fs::write(&path, "v1").unwrap();
+        let cache: FileReadCache<Arc<Vec<u32>>> = FileReadCache::new();
+        let identity = FileIdentity::from_path(&path).unwrap();
+        cache.insert(path.clone(), identity, Arc::new(vec![1, 2, 3]));
+        assert!(cache.get(&path, identity).is_some());
+        cache.invalidate(&path);
+        assert!(cache.get(&path, identity).is_none());
+    }
+
+    #[test]
+    fn same_second_in_place_write_invalidates_via_nsec_or_len() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.json");
+        fs::write(&path, "aaaa").unwrap();
+        let before = FileIdentity::from_path(&path).unwrap();
+        let cache: FileReadCache<String> = FileReadCache::new();
+        cache.insert(path.clone(), before, "aaaa".to_string());
+        // Same second, different content and length: at minimum `len` differs, so the identity
+        // changes without waiting for the next clock second.
+        fs::write(&path, "bbbbbbbb").unwrap();
+        let after = FileIdentity::from_path(&path).unwrap();
+        assert_ne!(after, before);
+        assert!(cache.get(&path, after).is_none());
+    }
+}
