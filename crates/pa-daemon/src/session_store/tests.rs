@@ -1323,3 +1323,235 @@ fn fork_from_reload_and_compact_preserves_full_prior_history_without_duplicate_k
         "compacted fork keeps summary and kept tail: {after_compact}"
     );
 }
+
+/// Mid-chat effort switches: each assistant message projects the `thinkingLevel` the ancestor
+/// chain resolved, and messages outside any `thinking_level_change` carry no `thinkingLevel`.
+#[test]
+fn messages_project_thinking_level_at_each_assistant() {
+    let dir = temp_dir();
+    let mut session = SessionFile::create("/tmp", None, 0);
+    let path = dir.join(session_file_name(session.session_id()));
+    session.set_path(path.clone());
+    // low -> assistant A -> high -> assistant B -> off -> assistant C.
+    session.append_thinking_level_change("low");
+    session.append_message(&json!({"role": "user", "content": "q1"}));
+    let a_id = session.append_message(&json!({"role": "assistant", "content": "a"}));
+    session.append_thinking_level_change("high");
+    session.append_message(&json!({"role": "user", "content": "q2"}));
+    let b_id = session.append_message(&json!({"role": "assistant", "content": "b"}));
+    session.append_thinking_level_change("off");
+    session.append_message(&json!({"role": "user", "content": "q3"}));
+    let c_id = session.append_message(&json!({"role": "assistant", "content": "c"}));
+    session.rewrite().unwrap();
+
+    let reloaded = SessionFile::open(&path).unwrap();
+    let find = |messages: &[Value], id: &str| -> Value {
+        // Each assistant message rides next to a user turn; we find them by content for the test.
+        let content = match id {
+            x if x == a_id => "a",
+            x if x == b_id => "b",
+            x if x == c_id => "c",
+            _ => "",
+        };
+        messages
+            .iter()
+            .find(|message| {
+                message.get("role").and_then(Value::as_str) == Some("assistant")
+                    && message.get("content").and_then(Value::as_str) == Some(content)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("assistant message '{content}' not found"))
+    };
+    let messages = reloaded.messages();
+    assert_eq!(
+        find(&messages, &a_id).get("thinkingLevel"),
+        Some(&json!("low"))
+    );
+    assert_eq!(
+        find(&messages, &b_id).get("thinkingLevel"),
+        Some(&json!("high"))
+    );
+    assert!(
+        find(&messages, &c_id).get("thinkingLevel").is_none(),
+        "`off` suppresses the projected `thinkingLevel`"
+    );
+    // transcript_page (end_page) agrees with messages()
+    let page = reloaded
+        .transcript_page(&pa_types::daemon::TranscriptPage::End {
+            before: None,
+            limit: 50,
+        })
+        .expect("end_page returns rows");
+    assert_eq!(
+        find(&page.messages, &a_id).get("thinkingLevel"),
+        Some(&json!("low"))
+    );
+    assert_eq!(
+        find(&page.messages, &b_id).get("thinkingLevel"),
+        Some(&json!("high"))
+    );
+    assert!(find(&page.messages, &c_id).get("thinkingLevel").is_none());
+    // transcript_page (start_page) agrees too
+    let start_page = reloaded
+        .transcript_page(&pa_types::daemon::TranscriptPage::Start {
+            after: None,
+            until: None,
+            limit: 50,
+        })
+        .expect("start_page returns rows");
+    assert_eq!(
+        find(&start_page.messages, &a_id).get("thinkingLevel"),
+        Some(&json!("low"))
+    );
+    assert_eq!(
+        find(&start_page.messages, &b_id).get("thinkingLevel"),
+        Some(&json!("high"))
+    );
+    assert!(find(&start_page.messages, &c_id)
+        .get("thinkingLevel")
+        .is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Branching: an assistant on a branch whose ancestors never met a
+/// `thinking_level_change` must NOT inherit a sibling branch's level.
+#[test]
+fn branching_never_inherits_a_sibling_thinking_level_change() {
+    let dir = temp_dir();
+    let header = json!({
+        "type": "session", "version": 3, "id": "s",
+        "timestamp": "2026-12-28T00:00:00Z", "cwd": "/tmp",
+    })
+    .to_string();
+    let row = |id: &str, parent: Option<&str>, kind: &str, fields: Value| {
+        let mut object = fields.as_object().cloned().unwrap_or_default();
+        object.insert("type".into(), json!(kind));
+        object.insert("id".into(), json!(id));
+        object.insert("parentId".into(), parent.map_or(Value::Null, |p| json!(p)));
+        object.insert("timestamp".into(), json!("2026-12-28T00:00:00Z"));
+        Value::Object(object).to_string()
+    };
+    let path = dir.join("branching.jsonl");
+    // Shape:
+    //   root
+    //    └─ shared user u1
+    //        ├─ branch A: thinking_level_change(high) -> assistant a
+    //        └─ branch B: assistant b (leaf — never saw branch A's change)
+    let lines = [
+        header,
+        row(
+            "u1",
+            None,
+            "message",
+            json!({"message": {"role": "user", "content": "shared"}}),
+        ),
+        row(
+            "tlc-a",
+            Some("u1"),
+            "thinking_level_change",
+            json!({"thinkingLevel": "high"}),
+        ),
+        row(
+            "a",
+            Some("tlc-a"),
+            "message",
+            json!({"message": {"role": "assistant", "content": "a"}}),
+        ),
+        // branch B hangs off u1 directly, NOT off tlc-a. It is the LEAF.
+        row(
+            "b",
+            Some("u1"),
+            "message",
+            json!({"message": {"role": "assistant", "content": "b"}}),
+        ),
+    ];
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let reloaded = SessionFile::open(&path).unwrap();
+    // Leaf is `b` (last-in-file), and its ancestors (u1, header) hold no thinking_level_change.
+    assert_eq!(reloaded.leaf_id(), Some("b"));
+    let messages = reloaded.messages();
+    let b_message = messages
+        .iter()
+        .find(|message| message.get("content").and_then(Value::as_str) == Some("b"))
+        .expect("branch B's assistant message is on the active branch");
+    assert!(
+        b_message.get("thinkingLevel").is_none(),
+        "sibling branch's `thinking_level_change` never crosses chains: {b_message}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Windowed store: `thinking_level_change` in the discarded prefix seeds the retained window
+/// via `boundary_thinking_level`, so `window.messages() == full.messages()`.
+#[test]
+fn window_boundary_thinking_level_matches_full_history_projection() {
+    let dir = temp_dir();
+    let path = dir.join("window-thinking.jsonl");
+    let mut rows = vec![
+        json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-12-28T00:00:00Z"}),
+        json!({
+            "type":"thinking_level_change","id":"tlc","parentId":null,
+            "timestamp":"2026-12-28T00:00:00Z",
+            "thinkingLevel":"high",
+        }),
+    ];
+    let mut parent = "tlc".to_owned();
+    for i in 0..220 {
+        let id = format!("u{i}");
+        rows.push(json!({
+            "type":"message","id":id,"parentId":parent,
+            "timestamp":"2026-12-28T00:00:00Z",
+            "message":{"role":"user","content":format!("hello {i}")},
+        }));
+        parent = id;
+    }
+    // Compaction cuts the window at u210 (leaving a short retained tail).
+    rows.push(json!({
+        "type":"compaction","id":"compact","parentId":parent,
+        "timestamp":"2026-12-28T00:00:00Z",
+        "summary":"summary","firstKeptEntryId":"u210","tokensBefore":999,
+    }));
+    rows.push(json!({
+        "type":"message","id":"leaf","parentId":"compact",
+        "timestamp":"2026-12-28T00:00:00Z",
+        "message":{
+            "role":"assistant","content":"after-cut",
+            "provider":"openai","model":"gpt",
+            "usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+            "stopReason":"stop",
+            "timestamp":0,
+        },
+    }));
+    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    fs::write(&path, &body).unwrap();
+
+    let full = SessionFile::open(&path).unwrap();
+    let windowed = SessionFile::open_windowed(&path).unwrap();
+    assert!(
+        windowed.window.is_some(),
+        "the fixture produces a windowed store"
+    );
+    let full_leaf = full
+        .messages()
+        .iter()
+        .find(|message| message.get("content").and_then(Value::as_str) == Some("after-cut"))
+        .expect("full history leaf assistant exists")
+        .clone();
+    let window_leaf = windowed
+        .messages()
+        .iter()
+        .find(|message| message.get("content").and_then(Value::as_str) == Some("after-cut"))
+        .expect("windowed leaf assistant exists")
+        .clone();
+    assert_eq!(
+        full_leaf.get("thinkingLevel"),
+        Some(&json!("high")),
+        "full history projects `high`: {full_leaf}"
+    );
+    assert_eq!(
+        window_leaf.get("thinkingLevel"),
+        full_leaf.get("thinkingLevel"),
+        "windowed store inherits the boundary thinking level: {window_leaf}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -2469,6 +2469,8 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         80,
         false,
         &mut cache,
+        false,
+        None,
     );
     let count = crate::chat::assistant_row_count(
         assistant,
@@ -2478,6 +2480,8 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         80,
         false,
         &cache,
+        false,
+        None,
     );
     assert_eq!(rows.len(), count);
     assert!(rows.len() >= 2, "must render visible diagnostic row");
@@ -2553,4 +2557,29 @@ fn empty_and_reasoning_only_length_stop_surface_truncation_diagnostic() {
         ),
         "length diagnostic must survive a subsequent retry outcome: {replayed:?}"
     );
+}
+
+#[test]
+fn message_total_tokens_falls_back_to_buckets_when_total_is_zero() {
+    let msg = json!({
+        "role": "assistant",
+        "usage": {
+            "totalTokens": 0,
+            "input": 1200,
+            "output": 300,
+            "cacheRead": 500,
+            "cacheWrite": 0
+        }
+    });
+    assert_eq!(message_total_tokens(&msg), Some(2000));
+    let positive = json!({
+        "role": "assistant",
+        "usage": { "totalTokens": 4200, "input": 100 }
+    });
+    assert_eq!(message_total_tokens(&positive), Some(4200));
+    let empty = json!({
+        "role": "assistant",
+        "usage": { "totalTokens": 0, "input": 0, "output": 0 }
+    });
+    assert_eq!(message_total_tokens(&empty), None);
 }

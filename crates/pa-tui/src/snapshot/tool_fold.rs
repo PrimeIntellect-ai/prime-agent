@@ -224,6 +224,9 @@ pub fn assistant_value_to_entries(message: &Value) -> Vec<ChatEntry> {
     if blocks.is_empty() && tool_calls.is_empty() && error.is_none() {
         return Vec::new();
     }
+    let timestamp_ms = crate::snapshot::message_timestamp_ms(message).map(|ms| ms as i64);
+    let context_tokens = message_total_tokens(message);
+    let model = message_model_label(message, None);
     let mut entries = Vec::new();
     if !blocks.is_empty() || error.is_some() {
         entries.push(ChatEntry::Assistant(Box::new(AssistantMessage {
@@ -232,6 +235,9 @@ pub fn assistant_value_to_entries(message: &Value) -> Vec<ChatEntry> {
             streaming: false,
             error: error.as_ref().map(|row| row.text.clone()),
             aborted: error.as_ref().is_some_and(|row| row.aborted),
+            timestamp_ms,
+            context_tokens,
+            model,
         })));
     }
     for (id, name, args) in tool_calls {
@@ -304,4 +310,45 @@ pub fn assistant_message_parts(
         _ => {}
     }
     (blocks, tool_calls)
+}
+
+/// Model label for an assistant message, formatted like the agents view
+/// (`<bare-id>` or `<bare-id>:<effort>`). Uses the wire message's own
+/// `thinkingLevel` when present, else `fallback_thinking` (from live chrome).
+pub fn message_model_label(message: &Value, fallback_thinking: Option<&str>) -> Option<String> {
+    let model_id = message
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let thinking = message
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .filter(|level| !level.is_empty())
+        .or(fallback_thinking);
+    Some(crate::agents_view_forest::format_model_label(
+        model_id, thinking,
+    ))
+}
+
+/// Context tokens used at the time of this assistant message (the wire's
+/// `usage.totalTokens`, falling back to summed usage buckets for engines that
+/// omit the total). `None` when the message carries no usage.
+pub fn message_total_tokens(message: &Value) -> Option<u64> {
+    let usage = message.get("usage")?;
+    if let Some(total) = usage
+        .get("totalTokens")
+        .and_then(Value::as_u64)
+        .filter(|&total| total > 0)
+    {
+        return Some(total);
+    }
+    let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+    let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+    let cache_write = usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+    let total = input
+        .saturating_add(output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    (total > 0).then_some(total)
 }

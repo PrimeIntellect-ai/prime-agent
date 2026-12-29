@@ -210,6 +210,11 @@ pub struct WindowedSessionStore {
     leaf_id: String,
     settings: SessionContext,
     boundary_model: Option<(String, String)>,
+    /// The thinking level in effect at the retained-window boundary (the
+    /// newest `thinking_level_change` in the discarded prefix): replay
+    /// seeds the retained window with this exact level, so a per-message
+    /// `thinkingLevel` projection inherits it across the compaction cut.
+    boundary_thinking_level: Option<String>,
     full: bool,
     retained_whole_file: bool,
     snapshot: Snapshot,
@@ -292,6 +297,10 @@ impl WindowedSessionStore {
         // The boundary model: the usage fold seeds its timeline with this,
         // not `model` (the leaf's).
         let mut boundary_model = None;
+        // The thinking level in effect at the retained-window boundary: the
+        // newest `thinking_level_change` in the discarded prefix. The
+        // replay's per-message projection inherits this across the cut.
+        let mut boundary_thinking_level: Option<String> = None;
         let mut header = None;
         while let Some(line) = reader.next()? {
             let Ok(text) = std::str::from_utf8(&line) else {
@@ -471,8 +480,15 @@ impl WindowedSessionStore {
                     anthropic_warning_shown = entry.as_ref().is_some_and(valid_warning_shown);
                 }
                 match entry.as_ref() {
-                    Some(FileEntry::ThinkingLevelChange { payload, .. }) if thinking.is_none() => {
-                        thinking = Some(payload.thinking_level.clone());
+                    Some(FileEntry::ThinkingLevelChange { payload, .. }) => {
+                        if thinking.is_none() {
+                            thinking = Some(payload.thinking_level.clone());
+                        }
+                        // The boundary thinking level: the newest
+                        // `thinking_level_change` in the discarded prefix.
+                        if window_done && boundary_thinking_level.is_none() {
+                            boundary_thinking_level = Some(payload.thinking_level.clone());
+                        }
                     }
                     Some(FileEntry::ServiceTierChange { payload, .. }) if tier.is_none() => {
                         tier = Some(payload.service_tier);
@@ -587,6 +603,7 @@ impl WindowedSessionStore {
             tier_present,
             model: model.clone(),
             boundary_model: boundary_model.clone(),
+            boundary_thinking_level: boundary_thinking_level.clone(),
             metadata: metadata_entries.clone(),
             message_count,
             compaction_count,
@@ -620,6 +637,7 @@ impl WindowedSessionStore {
                 model,
             },
             boundary_model,
+            boundary_thinking_level,
             full: false,
             retained_whole_file: !window_done,
             snapshot,
@@ -697,6 +715,7 @@ impl WindowedSessionStore {
                 model: snapshot.model.clone(),
             },
             boundary_model: snapshot.boundary_model.clone(),
+            boundary_thinking_level: snapshot.boundary_thinking_level.clone(),
             full: false,
             retained_whole_file: snapshot.retained_whole_file,
             snapshot,
@@ -873,6 +892,17 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn boundary_model(&self) -> Option<&(String, String)> {
         self.boundary_model.as_ref()
+    }
+
+    /// The thinking level in effect at the retained-window boundary (the
+    /// newest `thinking_level_change` in the discarded prefix). The replay
+    /// projects it onto retained assistant messages until the next
+    /// `thinking_level_change` in the retained window. `None` on a
+    /// full-history load or when no `thinking_level_change` lies in the
+    /// discarded prefix.
+    #[must_use]
+    pub fn boundary_thinking_level(&self) -> Option<&str> {
+        self.boundary_thinking_level.as_deref()
     }
 
     /// Model context with settings resolved across the entire active ancestry.

@@ -67,6 +67,8 @@ pub(crate) fn user_block_row_count(
     markdown_row_count(&mask.text, width.saturating_sub(4).max(1), &md).max(1) + 2
 }
 
+// Mirrors `render_assistant`'s layout parameters so row counts stay in parity.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn assistant_row_count(
     message: &AssistantMessage,
     detail: Detail,
@@ -75,6 +77,8 @@ pub(crate) fn assistant_row_count(
     width: usize,
     preceded_by_tool_activity: bool,
     cache: &MarkdownBlockCache,
+    show_metadata: bool,
+    context_window: Option<u64>,
 ) -> usize {
     let blocks = visible_blocks(message, detail);
     let mut count = usize::from(!blocks.is_empty());
@@ -109,7 +113,16 @@ pub(crate) fn assistant_row_count(
             width,
         );
     }
+    let metadata_rows = if show_metadata && super::metadata::eligible(message) {
+        super::metadata::metadata_text(message, context_window).map_or(0, |text| {
+            crate::width::wrapped_text_count(&text, crate::branch::branch_content_width(width))
+                .max(1)
+        })
+    } else {
+        0
+    };
     count
+        + metadata_rows
         + usize::from(trailing_space(
             message,
             !blocks.is_empty(),

@@ -176,6 +176,9 @@ pub struct AgentView {
     toggled_cards: std::collections::BTreeSet<usize>,
     /// Entries whose edit diff rows a click flipped away from the level's edit-diff expansion.
     toggled_diffs: std::collections::BTreeSet<usize>,
+    /// Finished visible assistant entries whose metadata line a click
+    /// flipped away from the level default (shown only at `Detail::All`).
+    toggled_assistant_meta: std::collections::BTreeSet<usize>,
     /// Per-assistant-entry markdown block caches: a streaming message re-renders every frame, so
     /// settled blocks replay from the cache. `RefCell` because the layout pass borrows immutably.
     md_caches:
@@ -421,6 +424,7 @@ impl AgentView {
             sparse_entries: std::collections::BTreeSet::new(),
             toggled_cards: std::collections::BTreeSet::new(),
             toggled_diffs: std::collections::BTreeSet::new(),
+            toggled_assistant_meta: std::collections::BTreeSet::new(),
             md_caches: std::cell::RefCell::new(std::collections::HashMap::new()),
             layout_width: 0,
             layout_options: None,
@@ -471,6 +475,7 @@ impl AgentView {
         self.sparse_entries.remove(&index);
         self.toggled_cards.remove(&index);
         self.toggled_diffs.remove(&index);
+        self.toggled_assistant_meta.remove(&index);
         self.entry_heights.pop();
         self.entry_layout.pop();
         self.chat.pop()
@@ -656,6 +661,11 @@ impl AgentView {
             .iter()
             .filter_map(|i| shift(*i))
             .collect();
+        self.toggled_assistant_meta = self
+            .toggled_assistant_meta
+            .iter()
+            .filter_map(|i| shift(*i))
+            .collect();
         self.entry_layout.splice(
             range.clone(),
             std::iter::repeat_n([None, None, None], inserted),
@@ -685,6 +695,7 @@ impl AgentView {
         self.sparse_entries.clear();
         self.toggled_cards.clear();
         self.toggled_diffs.clear();
+        self.toggled_assistant_meta.clear();
         self.sparse_window = None;
         self.chat.clear();
         self.entry_layout.clear();
@@ -849,6 +860,7 @@ fn item_to_entry(item: TranscriptItem) -> ChatEntry {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })),
         TranscriptItem::ToolCall {
             id,
