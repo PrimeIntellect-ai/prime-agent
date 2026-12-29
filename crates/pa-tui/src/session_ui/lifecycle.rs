@@ -266,6 +266,7 @@ impl SessionUi {
             pending_queue: None,
             queue_selection: crate::queued::QueueSelection::default(),
             context: None,
+            context_window: None,
             list_rows: Vec::new(),
             run_state: RunState::Idle,
             pending_run_streaming: None,
@@ -620,6 +621,7 @@ impl SessionUi {
         // or compaction settles): the rebuild below re-syncs it into the
         // chrome exactly like the other reconstructed session fields.
         self.context = reconstructed.context_usage;
+        self.context_window = reconstructed.context_window;
         self.last_assistant_text = last_assistant_text_of(&reconstructed.chat);
         self.pending_queue = Some(reconstructed.queued);
         self.pending_snapshot = Some(reconstructed.chat);
@@ -940,9 +942,11 @@ impl SessionUi {
     pub(super) fn apply_session_stats(&mut self, data: &Value) {
         // Unknown usage (tokens null right after a compaction, or a
         // response without the field) clears the tray display.
-        self.context = data
-            .get("contextUsage")
-            .and_then(crate::chrome::ContextUsage::from_wire);
+        let usage = data.get("contextUsage");
+        self.context = usage.and_then(crate::chrome::ContextUsage::from_wire);
+        if let Some(window) = usage.and_then(crate::chrome::ContextUsage::window_from_wire) {
+            self.context_window = Some(window);
+        }
         self.dirty = true;
     }
 
@@ -1951,5 +1955,139 @@ mod backfill_tests {
         })
         .await
         .expect("program_status test completes within ten seconds");
+    }
+
+    /// Real provider usage on streaming `message_update` and settled `message_end`
+    /// updates the tray context gauge immediately mid-turn (even right after a
+    /// compaction cleared it), while zero/error/aborted frames never fabricate an
+    /// estimate or overwrite it.
+    #[tokio::test]
+    async fn live_assistant_usage_updates_tray_context_mid_turn_after_compaction() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("live-ctx.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+            // Seed pre-compaction context via stats.
+            session.apply_session_stats(&serde_json::json!({
+                "contextUsage": { "tokens": 180_000, "contextWindow": 1_000_000, "percent": 18.0 }
+            }));
+            session.rebuild_tray(&mut view);
+            assert_eq!(
+                view.chrome.context,
+                Some(crate::chrome::ContextUsage {
+                    tokens: 180_000,
+                    context_window: 1_000_000,
+                })
+            );
+
+            // Compaction hides context immediately while preserving context_window.
+            session.apply_update(
+                crate::snapshot::TurnUpdate::CompactionEnd {
+                    reason: "manual".to_string(),
+                    result: Some(serde_json::json!({
+                        "summary": "compacted",
+                        "tokensBefore": 180_000
+                    })),
+                    custom_instructions: None,
+                    aborted: false,
+                    error_message: None,
+                    error_severity: None,
+                    will_retry: false,
+                },
+                &mut view,
+            );
+            assert_eq!(view.chrome.context, None);
+            assert_eq!(session.context_window, Some(1_000_000));
+
+            // Streaming update with zero usage keeps tray hidden (no estimate).
+            session.apply_update(
+                crate::snapshot::TurnUpdate::AssistantMessage {
+                    message: serde_json::json!({
+                        "role": "assistant",
+                        "content": [{ "type": "thinking", "thinking": "hmm" }],
+                        "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0 }
+                    }),
+                    streaming: true,
+                    stream_event: Some(serde_json::json!({ "type": "thinking_start" })),
+                },
+                &mut view,
+            );
+            assert_eq!(view.chrome.context, None);
+
+            // First streaming update carrying real provider usage (e.g. Anthropic message_start)
+            // populates the tray immediately mid-turn.
+            session.apply_update(
+                crate::snapshot::TurnUpdate::AssistantMessage {
+                    message: serde_json::json!({
+                        "role": "assistant",
+                        "content": [{ "type": "thinking", "thinking": "checking" }],
+                        "usage": { "input": 1_200, "output": 1, "cacheRead": 42_000, "cacheWrite": 800, "totalTokens": 44_001 }
+                    }),
+                    streaming: true,
+                    stream_event: Some(serde_json::json!({ "type": "thinking_delta" })),
+                },
+                &mut view,
+            );
+            assert_eq!(
+                view.chrome.context,
+                Some(crate::chrome::ContextUsage {
+                    tokens: 44_001,
+                    context_window: 1_000_000,
+                })
+            );
+
+            // First settled tool-call assistant message updates tray to final step usage.
+            session.apply_update(
+                crate::snapshot::TurnUpdate::AssistantMessage {
+                    message: serde_json::json!({
+                        "role": "assistant",
+                        "stopReason": "toolUse",
+                        "content": [{ "type": "toolCall", "id": "t1", "name": "python_repl", "arguments": { "code": "1" } }],
+                        "usage": { "input": 1_200, "output": 350, "cacheRead": 42_000, "cacheWrite": 800, "totalTokens": 44_350 }
+                    }),
+                    streaming: false,
+                    stream_event: None,
+                },
+                &mut view,
+            );
+            assert_eq!(
+                view.chrome.context,
+                Some(crate::chrome::ContextUsage {
+                    tokens: 44_350,
+                    context_window: 1_000_000,
+                })
+            );
+
+            // An error/aborted assistant message must not clobber the valid tray usage.
+            session.apply_update(
+                crate::snapshot::TurnUpdate::AssistantMessage {
+                    message: serde_json::json!({
+                        "role": "assistant",
+                        "stopReason": "error",
+                        "content": [],
+                        "usage": { "totalTokens": 1 }
+                    }),
+                    streaming: false,
+                    stream_event: None,
+                },
+                &mut view,
+            );
+            assert_eq!(
+                view.chrome.context,
+                Some(crate::chrome::ContextUsage {
+                    tokens: 44_350,
+                    context_window: 1_000_000,
+                })
+            );
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("live context test completes within ten seconds");
     }
 }
