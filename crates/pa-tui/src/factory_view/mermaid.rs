@@ -373,6 +373,13 @@ pub(super) fn mermaid_block_lines(theme: &Theme, text: &str) -> Vec<Line> {
     }
 }
 
+/// Upper bounds for inline chat Mermaid diagrams: graphs above these limits
+/// cannot fit a terminal width cleanly anyway, and rejecting them before
+/// `block_diagram` prevents O(layers * segments) layout work from stalling the
+/// TUI on adversarial or huge LLM fences.
+const MAX_CHAT_MERMAID_STATES: usize = 48;
+const MAX_CHAT_MERMAID_TRANSITIONS: usize = 96;
+
 /// Chat-markdown mermaid: the SAME parse + block renderer the factory view
 /// uses, returning `Some(lines)` only when the fence parses to a supported
 /// graph, the renderer paints at least one line, and every line fits in
@@ -388,6 +395,12 @@ pub(crate) fn chat_mermaid_lines(theme: &Theme, text: &str, width: usize) -> Opt
     else {
         return None;
     };
+    if states.is_empty()
+        || states.len() > MAX_CHAT_MERMAID_STATES
+        || transitions.len() > MAX_CHAT_MERMAID_TRANSITIONS
+    {
+        return None;
+    }
     let lines = block_diagram(theme, &states, &transitions, None, None).lines;
     if lines.is_empty() {
         return None;
@@ -514,5 +527,16 @@ mod tests {
             "decode took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn oversized_chat_mermaid_graph_returns_none_before_layout() {
+        use std::fmt::Write;
+        let mut src = String::from("flowchart TD\n");
+        for i in 0..80 {
+            let _ = writeln!(src, "    n{i} --> n{}", i + 1);
+        }
+        let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+        assert!(super::chat_mermaid_lines(&theme, &src, 500).is_none());
     }
 }
