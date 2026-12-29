@@ -1,6 +1,6 @@
 //! The usage math: the model registry resolution the create path shares, the TS
-//! `Usage` wire shape (`empty_usage`), the add/subtract folds, and the own/total +
-//! by-model attribution computations.
+//! `Usage` wire shape (`empty_usage`), the typed add/subtract folds, and the
+//! own/total + by-model attribution computations.
 use super::{json, ModelRegistry, Value};
 
 /// The worker's model registry (auth storage + `models.json`).
@@ -27,60 +27,160 @@ pub(crate) fn empty_usage() -> Value {
     })
 }
 
-/// A typed usage block in the wire shape the folds below add.
-fn usage_value(usage: &pa_types::ai::Usage) -> Value {
-    serde_json::to_value(usage).unwrap_or_else(|_| empty_usage())
+/// Integer-token + float-cost accumulator used by the Value folds below.
+///
+/// The TS `addAssistantUsage`/`subtractAssistantUsage` folds boxed one
+/// `Number` per field per entry through `serde_json::Value`; the typed
+/// accumulator reads fields from the inputs with `.get()` and only converts
+/// to `Value` once at the end. `folded` preserves the wire quirk where
+/// `empty_usage()` serializes costs as integer `0` while a touched total
+/// serializes them as the folded `f64`.
+#[derive(Default, Clone, Copy)]
+struct UsageTotals {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    total_tokens: u64,
+    cost_input: f64,
+    cost_output: f64,
+    cost_cache_read: f64,
+    cost_cache_write: f64,
+    cost_total: f64,
+    folded: bool,
 }
 
-/// TS `addAssistantUsage`: fold one usage block into a running total.
-fn add_usage(total: &mut Value, usage: &Value) {
-    let add_field = |total: &mut Value, field: &str, usage: &Value| {
-        let current = total.get(field).and_then(Value::as_u64).unwrap_or(0);
-        let add = usage.get(field).and_then(Value::as_u64).unwrap_or(0);
-        total[field] = json!(current + add);
-    };
-    for field in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
-        add_field(total, field, usage);
-    }
-    for field in ["input", "output", "cacheRead", "cacheWrite", "total"] {
-        let cost = total
-            .get_mut("cost")
-            .and_then(Value::as_object_mut)
-            .expect("usage totals always carry the cost block");
-        // The running total is a float after the first add (TS costs are
-        // floats); reading it as u64 dropped everything already banked.
-        let current = cost.get(field).and_then(Value::as_f64).unwrap_or(0.0);
-        let add = usage
-            .get("cost")
-            .and_then(|cost| cost.get(field))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        cost.insert(field.to_string(), json!(current + add));
-    }
+fn u64_field(value: &Value, field: &str) -> u64 {
+    value.get(field).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// TS `subtractAssistantUsage`: remove one usage block, clamping at zero.
-fn subtract_usage(total: &mut Value, usage: &Value) {
-    let sub_field = |total: &mut Value, field: &str, usage: &Value| {
-        let current = total.get(field).and_then(Value::as_u64).unwrap_or(0);
-        let sub = usage.get(field).and_then(Value::as_u64).unwrap_or(0);
-        total[field] = json!(current.saturating_sub(sub));
-    };
-    for field in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
-        sub_field(total, field, usage);
+fn cost_field(usage: &Value, field: &str) -> f64 {
+    usage
+        .get("cost")
+        .and_then(|cost| cost.get(field))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+}
+
+impl UsageTotals {
+    /// Parse a `Value`-shaped usage block into the typed accumulator; used
+    /// by the by-model reconciliation to compare against the already-emitted
+    /// own-usage value.
+    fn from_value(usage: &Value) -> Self {
+        Self {
+            input: u64_field(usage, "input"),
+            output: u64_field(usage, "output"),
+            cache_read: u64_field(usage, "cacheRead"),
+            cache_write: u64_field(usage, "cacheWrite"),
+            total_tokens: u64_field(usage, "totalTokens"),
+            cost_input: cost_field(usage, "input"),
+            cost_output: cost_field(usage, "output"),
+            cost_cache_read: cost_field(usage, "cacheRead"),
+            cost_cache_write: cost_field(usage, "cacheWrite"),
+            cost_total: cost_field(usage, "total"),
+            folded: true,
+        }
     }
-    for field in ["input", "output", "cacheRead", "cacheWrite", "total"] {
-        let cost = total
-            .get_mut("cost")
-            .and_then(Value::as_object_mut)
-            .expect("usage totals always carry the cost block");
-        let current = cost.get(field).and_then(Value::as_f64).unwrap_or(0.0);
-        let sub = usage
-            .get("cost")
-            .and_then(|cost| cost.get(field))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        cost.insert(field.to_string(), json!((current - sub).max(0.0)));
+
+    /// TS `addAssistantUsage`: fold one `Value`-shaped usage block in.
+    fn add_value(&mut self, usage: &Value) {
+        self.folded = true;
+        self.input = self.input.saturating_add(u64_field(usage, "input"));
+        self.output = self.output.saturating_add(u64_field(usage, "output"));
+        self.cache_read = self
+            .cache_read
+            .saturating_add(u64_field(usage, "cacheRead"));
+        self.cache_write = self
+            .cache_write
+            .saturating_add(u64_field(usage, "cacheWrite"));
+        self.total_tokens = self
+            .total_tokens
+            .saturating_add(u64_field(usage, "totalTokens"));
+        self.cost_input += cost_field(usage, "input");
+        self.cost_output += cost_field(usage, "output");
+        self.cost_cache_read += cost_field(usage, "cacheRead");
+        self.cost_cache_write += cost_field(usage, "cacheWrite");
+        self.cost_total += cost_field(usage, "total");
+    }
+
+    /// Fold a typed `Usage` block in; used for the billed-row path so the
+    /// typed row never round-trips through a `Value` just to be re-parsed.
+    fn add_typed(&mut self, usage: &pa_types::ai::Usage) {
+        self.folded = true;
+        self.input = self.input.saturating_add(usage.input);
+        self.output = self.output.saturating_add(usage.output);
+        self.cache_read = self.cache_read.saturating_add(usage.cache_read);
+        self.cache_write = self.cache_write.saturating_add(usage.cache_write);
+        self.total_tokens = self.total_tokens.saturating_add(usage.total_tokens);
+        self.cost_input += usage.cost.input.as_f64();
+        self.cost_output += usage.cost.output.as_f64();
+        self.cost_cache_read += usage.cost.cache_read.as_f64();
+        self.cost_cache_write += usage.cost.cache_write.as_f64();
+        self.cost_total += usage.cost.total.as_f64();
+    }
+
+    /// TS `subtractAssistantUsage`: remove one `Value`-shaped usage block,
+    /// clamping at zero (absorbs attribution drift).
+    fn subtract_value(&mut self, usage: &Value) {
+        self.folded = true;
+        self.input = self.input.saturating_sub(u64_field(usage, "input"));
+        self.output = self.output.saturating_sub(u64_field(usage, "output"));
+        self.cache_read = self
+            .cache_read
+            .saturating_sub(u64_field(usage, "cacheRead"));
+        self.cache_write = self
+            .cache_write
+            .saturating_sub(u64_field(usage, "cacheWrite"));
+        self.total_tokens = self
+            .total_tokens
+            .saturating_sub(u64_field(usage, "totalTokens"));
+        self.cost_input = (self.cost_input - cost_field(usage, "input")).max(0.0);
+        self.cost_output = (self.cost_output - cost_field(usage, "output")).max(0.0);
+        self.cost_cache_read = (self.cost_cache_read - cost_field(usage, "cacheRead")).max(0.0);
+        self.cost_cache_write = (self.cost_cache_write - cost_field(usage, "cacheWrite")).max(0.0);
+        self.cost_total = (self.cost_total - cost_field(usage, "total")).max(0.0);
+    }
+
+    /// Fold another accumulator into this one (the by-model reconciliation's
+    /// sum of its bucket totals).
+    fn add_totals(&mut self, other: &UsageTotals) {
+        if !other.folded {
+            return;
+        }
+        self.folded = true;
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cost_input += other.cost_input;
+        self.cost_output += other.cost_output;
+        self.cost_cache_read += other.cost_cache_read;
+        self.cost_cache_write += other.cost_cache_write;
+        self.cost_total += other.cost_total;
+    }
+
+    /// Convert to the TS `Usage` wire shape: an unfolded total serializes
+    /// its costs as integer `0` (`empty_usage()`); any fold emits them as
+    /// their `f64` running value.
+    fn to_value(self) -> Value {
+        if !self.folded {
+            return empty_usage();
+        }
+        json!({
+            "input": self.input,
+            "output": self.output,
+            "cacheRead": self.cache_read,
+            "cacheWrite": self.cache_write,
+            "totalTokens": self.total_tokens,
+            "cost": {
+                "input": self.cost_input,
+                "output": self.cost_output,
+                "cacheRead": self.cost_cache_read,
+                "cacheWrite": self.cost_cache_write,
+                "total": self.cost_total,
+            },
+        })
     }
 }
 
@@ -105,7 +205,7 @@ pub(crate) fn compute_own_and_total_usage(
     branch: &[&crate::session_store::SessionEntry],
     all_entries: &[crate::session_store::SessionEntry],
 ) -> (Value, Value) {
-    let mut total = empty_usage();
+    let mut total = UsageTotals::default();
     let mut branch_assistant_ids = std::collections::HashSet::new();
     for entry in branch {
         if entry.type_ == "message" {
@@ -115,25 +215,25 @@ pub(crate) fn compute_own_and_total_usage(
             if message.get("role").and_then(Value::as_str) == Some("assistant") {
                 branch_assistant_ids.insert(entry.id.clone());
                 if let Some(usage) = message.get("usage") {
-                    add_usage(&mut total, usage);
+                    total.add_value(usage);
                 }
             }
         } else if let Some(row) = crate::session_usage::billed_store_row(entry) {
-            add_usage(&mut total, &usage_value(&row.usage));
+            total.add_typed(&row.usage);
         }
     }
-    let mut own = total.clone();
+    let mut own = total;
     for entry in unique_attribution_rows(all_entries) {
         let Some(target_id) = entry.fields.get("targetId").and_then(Value::as_str) else {
             continue;
         };
         if branch_assistant_ids.contains(target_id) {
             if let Some(child_usage) = entry.fields.get("childUsage") {
-                subtract_usage(&mut own, child_usage);
+                own.subtract_value(child_usage);
             }
         }
     }
-    (own, total)
+    (own.to_value(), total.to_value())
 }
 
 /// The branch's own usage broken down by serving model. Assistant rows fold on
@@ -153,7 +253,7 @@ pub(crate) fn compute_own_usage_by_model(
     let mut order: Vec<(String, String)> = Vec::new();
     let mut position: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
-    let mut buckets: Vec<Value> = Vec::new();
+    let mut buckets: Vec<UsageTotals> = Vec::new();
     // The branch's model timeline seeded with the retained-window boundary's
     // model on a windowed load (a full history keeps `None` so a foreign file
     // omits the breakdown), plus the assistant id -> bucket map.
@@ -162,11 +262,11 @@ pub(crate) fn compute_own_usage_by_model(
         std::collections::HashMap::new();
     let mut unresolved = false;
     let mut bucket_for =
-        |key: Option<(String, String)>, buckets: &mut Vec<Value>| -> Option<usize> {
+        |key: Option<(String, String)>, buckets: &mut Vec<UsageTotals>| -> Option<usize> {
             let key = key?;
             let at = *position.entry(key.clone()).or_insert_with(|| {
                 order.push(key);
-                buckets.push(empty_usage());
+                buckets.push(UsageTotals::default());
                 buckets.len() - 1
             });
             Some(at)
@@ -215,7 +315,7 @@ pub(crate) fn compute_own_usage_by_model(
                     .or(current.clone());
                 match bucket_for(key, &mut buckets) {
                     Some(at) => {
-                        add_usage(&mut buckets[at], usage.expect("checked"));
+                        buckets[at].add_value(usage.expect("checked"));
                         assistant_buckets.insert(entry.id.as_str(), at);
                     }
                     None => unresolved = true,
@@ -228,7 +328,7 @@ pub(crate) fn compute_own_usage_by_model(
                 // A billed row's recorded serving model (TS #2411's auxiliary routing)
                 // outranks the timeline: the timeline names the current model, not the one billed.
                 match bucket_for(row.model.or_else(|| current.clone()), &mut buckets) {
-                    Some(at) => add_usage(&mut buckets[at], &usage_value(&row.usage)),
+                    Some(at) => buckets[at].add_typed(&row.usage),
                     None => unresolved = true,
                 }
             }
@@ -247,33 +347,40 @@ pub(crate) fn compute_own_usage_by_model(
         ) else {
             continue;
         };
-        subtract_usage(&mut buckets[at], child_usage);
+        buckets[at].subtract_value(child_usage);
     }
     // Reconciliation: the buckets must sum to the node's own usage (tokens
     // exactly, costs last-ulp drift). An attribution larger than its target
     // row's bucket would overstate the buckets — omit the breakdown then.
-    let mut summed = empty_usage();
+    let mut summed = UsageTotals::default();
     for bucket in &buckets {
-        add_usage(&mut summed, bucket);
+        summed.add_totals(bucket);
     }
-    for field in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
-        if summed[field] != own_usage[field] {
-            return None;
-        }
+    let own_parsed = UsageTotals::from_value(own_usage);
+    if summed.input != own_parsed.input
+        || summed.output != own_parsed.output
+        || summed.cache_read != own_parsed.cache_read
+        || summed.cache_write != own_parsed.cache_write
+        || summed.total_tokens != own_parsed.total_tokens
+    {
+        return None;
     }
-    for field in ["input", "output", "cacheRead", "cacheWrite", "total"] {
-        let summed_cost = summed["cost"][field].as_f64().unwrap_or_default();
-        let own_cost = own_usage["cost"][field].as_f64().unwrap_or_default();
-        if (summed_cost - own_cost).abs() > 1e-9 * (1.0 + summed_cost.max(own_cost)) {
-            return None;
-        }
+    let cost_drift =
+        |summed: f64, own: f64| -> bool { (summed - own).abs() > 1e-9 * (1.0 + summed.max(own)) };
+    if cost_drift(summed.cost_input, own_parsed.cost_input)
+        || cost_drift(summed.cost_output, own_parsed.cost_output)
+        || cost_drift(summed.cost_cache_read, own_parsed.cost_cache_read)
+        || cost_drift(summed.cost_cache_write, own_parsed.cost_cache_write)
+        || cost_drift(summed.cost_total, own_parsed.cost_total)
+    {
+        return None;
     }
     Some(
         order
             .into_iter()
             .zip(buckets)
-            .map(|((provider, model_id), own_usage)| {
-                json!({ "provider": provider, "id": model_id, "ownUsage": own_usage })
+            .map(|((provider, model_id), bucket)| {
+                json!({ "provider": provider, "id": model_id, "ownUsage": bucket.to_value() })
             })
             .collect(),
     )

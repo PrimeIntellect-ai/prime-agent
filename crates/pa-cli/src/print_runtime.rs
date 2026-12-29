@@ -1660,7 +1660,10 @@ fn open_session_file(
     explicit_cwd_override: Option<&std::path::Path>,
 ) -> Result<pa_core::session::manager::SessionManager, String> {
     let session_cwd = stored_session_cwd(path, fallback_cwd, explicit_cwd_override)?;
-    Ok(pa_core::session::manager::SessionManager::open(
+    // Windowed fast path: `--print`/`--continue`/`--resume` only need the
+    // active context, so the whole-file read is skipped on normal Unix v3
+    // sessions (and falls back to a full read on non-windowable files).
+    Ok(pa_core::session::manager::SessionManager::open_fast(
         &session_cwd,
         session_dir,
         path,

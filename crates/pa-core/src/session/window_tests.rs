@@ -522,6 +522,53 @@ async fn manager_opens_window_and_appends_without_hydration() {
     );
 }
 
+/// `SessionManager::open_fast` picks up the windowed fast path on a
+/// normal Unix v3 session, reading only the active tail — the manager
+/// stays windowed (`is_full_history()` is false) and its active context
+/// matches an explicit `open_windowed`.
+#[cfg(unix)]
+#[tokio::test]
+async fn open_fast_takes_the_windowed_fast_path_on_a_normal_v3_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("manager.jsonl");
+    std::fs::write(&path, fixture()).unwrap();
+    let fast = super::super::manager::SessionManager::open_fast(dir.path(), dir.path(), &path);
+    assert!(
+        !fast.is_full_history(),
+        "the windowed fast path keeps the window attached"
+    );
+    let windowed =
+        super::super::manager::SessionManager::open_windowed(dir.path(), dir.path(), &path)
+            .await
+            .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&fast.active_context().messages).unwrap(),
+        serde_json::to_vec(&windowed.active_context().messages).unwrap()
+    );
+}
+
+/// A header-only session file has no leaf for the window to anchor on, so
+/// `open_fast` falls back to the full loader — the reopened manager carries
+/// no window and its entries match an explicit `SessionManager::open`.
+#[test]
+fn open_fast_falls_back_to_full_load_on_a_header_only_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("header-only.jsonl");
+    let body = r#"{"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}
+"#;
+    std::fs::write(&path, body).unwrap();
+    let opened = super::super::manager::SessionManager::open_fast(dir.path(), dir.path(), &path);
+    assert!(
+        opened.is_full_history(),
+        "the fallback adopts the full history"
+    );
+    let full = super::super::manager::SessionManager::open(dir.path(), dir.path(), &path);
+    assert_eq!(
+        serde_json::to_vec(opened.get_all_entries()).unwrap(),
+        serde_json::to_vec(full.get_all_entries()).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn failed_window_append_returns_error_without_id_or_listener() {
     let dir = tempfile::tempdir().unwrap();
