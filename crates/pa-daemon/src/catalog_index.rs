@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +30,7 @@ pub(crate) const CATALOG_INDEX_FILE: &str = "catalog-index.json";
 /// schema change in [`SessionInfo`] or [`SessionUsageSummary`], or a new
 /// field expected on every served row). Older/newer versions are ignored:
 /// the scan falls back to the cold path, exactly as with no sidecar at all.
-const CATALOG_INDEX_VERSION: u32 = 1;
+const CATALOG_INDEX_VERSION: u32 = 2;
 
 /// One cached entry: the file-identity gate plus the display row and its
 /// last-observed own + rolled-up total usage.
@@ -38,8 +38,10 @@ const CATALOG_INDEX_VERSION: u32 = 1;
 pub(crate) struct CatalogEntry {
     /// The file's size when the entry was cached.
     pub len: u64,
-    /// The file's modification time (`st_mtime_nsec`) when cached.
-    pub mtime_ns: i64,
+    /// Whole seconds since Unix epoch of the file's modification time.
+    pub mtime_secs: i64,
+    /// Sub-second nanosecond component (`0..1_000_000_000`) of the modification time.
+    pub mtime_nanos: i64,
     /// The display fields served without reopening the file.
     pub info: SessionInfo,
     /// The cached own-usage summary (own + 0): matches `SessionInfo.usage`
@@ -83,14 +85,15 @@ impl CatalogIndex {
         index
     }
 
-    /// Serve a cached row for `path` when the file's `(len, mtime_ns)` still
-    /// matches what the entry was certified at.
+    /// Serve a cached row for `path` when the file's `(len, mtime_secs, mtime_nanos)`
+    /// still matches what the entry was certified at.
     #[must_use]
     pub(crate) fn hit(&self, path: &Path, meta: &fs::Metadata) -> Option<&CatalogEntry> {
         let name = path.file_name()?.to_str()?;
         let entry = self.entries.get(name)?;
-        let (len, mtime_ns) = file_identity(meta);
-        (entry.len == len && entry.mtime_ns == mtime_ns).then_some(entry)
+        let (len, mtime_secs, mtime_nanos) = file_identity(meta);
+        (entry.len == len && entry.mtime_secs == mtime_secs && entry.mtime_nanos == mtime_nanos)
+            .then_some(entry)
     }
 
     /// The entry a file name points at, regardless of `(len, mtime_ns)`.
@@ -161,22 +164,24 @@ impl CatalogIndex {
     }
 }
 
-/// The scan's identity gate on one file: `(len, mtime_ns)`.
+/// The scan's identity gate on one file: `(len, mtime_secs, mtime_nanos)`.
 #[must_use]
-pub(crate) fn file_identity(meta: &fs::Metadata) -> (u64, i64) {
+pub(crate) fn file_identity(meta: &fs::Metadata) -> (u64, i64, i64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (meta.len(), meta.mtime_nsec())
+        (meta.len(), meta.mtime(), meta.mtime_nsec())
     }
     #[cfg(not(unix))]
     {
-        let secs = meta
+        let (secs, nanos) = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i64);
-        (meta.len(), secs)
+            .map_or((0, 0), |d| {
+                (d.as_secs() as i64, i64::from(d.subsec_nanos()))
+            });
+        (meta.len(), secs, nanos)
     }
 }
 
@@ -189,26 +194,22 @@ pub(crate) fn catalog_entry_of(
     own: Option<SessionUsageSummary>,
     total: Option<SessionUsageSummary>,
 ) -> CatalogEntry {
-    let (len, mtime_ns) = file_identity(meta);
+    let (len, mtime_secs, mtime_nanos) = file_identity(meta);
     CatalogEntry {
         len,
-        mtime_ns,
+        mtime_secs,
+        mtime_nanos,
         info,
         own,
         total,
     }
 }
 
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn catalog_index_path(sessions_dir: &Path) -> PathBuf {
-    sessions_dir.join(CATALOG_INDEX_FILE)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pa-catalog-idx-{}", uuid::Uuid::new_v4()));
@@ -289,6 +290,39 @@ mod tests {
         fs::write(&file, b"placeholder-grew").unwrap();
         let fresh = fs::metadata(&file).unwrap();
         assert!(index.hit(&file, &fresh).is_none());
+    }
+
+    #[test]
+    fn same_size_different_whole_second_mtime_misses() {
+        let dir = temp_dir();
+        let file = dir.join("abc.jsonl");
+        fs::write(&file, b"same-length").unwrap();
+        let t1 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_001);
+        let t2 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_002);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+        let meta1 = fs::metadata(&file).unwrap();
+        let mut index = CatalogIndex::empty();
+        index.upsert(
+            &file,
+            catalog_entry_of(&meta1, stub_info("abc"), None, None),
+        );
+        assert!(index.hit(&file, &meta1).is_some());
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        let meta2 = fs::metadata(&file).unwrap();
+        assert!(
+            index.hit(&file, &meta2).is_none(),
+            "whole-second mtime change with identical length and zero subsec nanos must miss"
+        );
     }
 
     #[test]

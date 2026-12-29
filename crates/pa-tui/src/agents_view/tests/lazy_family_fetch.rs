@@ -120,5 +120,40 @@ fn entering_search_fires_one_full_passive_fetch_whether_or_not_more_is_some() {
         // (and any queued lazy root fetch is absorbed into the global
         // "all passive loaded" marker).
         assert!(mode.next_saved_fetch().is_none());
+        assert!(
+            mode.saved_catalog_loaded,
+            "successful FullPassive fetch must mark the saved catalog loaded"
+        );
     }
+}
+
+#[test]
+fn targeted_fetch_clears_stamped_descendant_count_so_deleted_children_recount() {
+    let mut mode = mode_with_anchor(None, Vec::new());
+    let mut row = saved_catalog_row("/x/a.jsonl", "a", "root A");
+    row.as_object_mut()
+        .unwrap()
+        .insert("descendantCount".to_string(), serde_json::json!(3));
+    mode.apply_saved_loaded(vec![row]);
+    mode.rebuild_rows();
+    assert_eq!(mode.rows[0].descendant_count, 3);
+
+    // Targeted fetch returns empty (children deleted): clearing the daemon's
+    // pre-load stamp lets compute_rollups settle to the true count (0).
+    mode.finish_targeted_fetch("/x/a.jsonl");
+    mode.rebuild_rows();
+    assert_eq!(mode.rows[0].descendant_count, 0);
+}
+
+#[test]
+fn pending_shell_open_retries_after_full_passive_fetch_failure() {
+    let mut mode = mode_with_anchor(None, Vec::new());
+    mode.apply_saved_loaded(vec![saved_catalog_row("/x/a.jsonl", "a", "root A")]);
+    mode.full_passive_fetch_failed = true;
+    mode.pending_shell_open = Some("sh-1".to_string());
+    let req = mode
+        .next_saved_fetch()
+        .expect("explicit pending shell open must retry after a prior FullPassive failure");
+    assert_eq!(req.include_passive_children, Some(true));
+    assert!(req.cursor.is_none());
 }

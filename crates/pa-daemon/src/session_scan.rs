@@ -689,10 +689,9 @@ struct Classified {
     kind: ClassifyKind,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum ClassifyKind {
-    Hit(crate::session_store::SessionInfo, CachedSpend),
-    Miss(fs::Metadata),
+    Hit(Box<crate::session_store::SessionInfo>, CachedSpend),
+    Miss,
     Skip,
 }
 
@@ -722,6 +721,7 @@ pub(crate) fn list_sessions_with_catalog(
     let walk_covers_full_snapshot = start == 0 && walk == files.len();
 
     let mut classified: Vec<Classified> = Vec::with_capacity(batch.len());
+    let mut misses: Vec<(usize, PathBuf, fs::Metadata)> = Vec::new();
     for (index, path) in batch.iter().enumerate() {
         let Ok(meta) = fs::metadata(path) else {
             classified.push(Classified {
@@ -732,15 +732,18 @@ pub(crate) fn list_sessions_with_catalog(
             continue;
         };
         let kind = if let Some(entry) = catalog.hit(path, &meta) {
+            let mut info = entry.info.clone();
+            info.path.clone_from(path);
             ClassifyKind::Hit(
-                entry.info.clone(),
+                Box::new(info),
                 CachedSpend {
                     own: entry.own.clone(),
                     total: entry.total.clone(),
                 },
             )
         } else {
-            ClassifyKind::Miss(meta)
+            misses.push((index, path.clone(), meta));
+            ClassifyKind::Miss
         };
         classified.push(Classified {
             index,
@@ -749,63 +752,86 @@ pub(crate) fn list_sessions_with_catalog(
         });
     }
 
-    // Parallel fold over the misses only, bounded to a small worker pool;
-    // the ordinary roster gate runs inside each worker (`roster_session_info`),
-    // so a misfiled first record still skips the row.
-    let misses: Vec<(usize, PathBuf, fs::Metadata)> = classified
-        .iter_mut()
-        .filter_map(
-            |row| match std::mem::replace(&mut row.kind, ClassifyKind::Skip) {
-                ClassifyKind::Miss(meta) => Some((row.index, row.path.clone(), meta)),
-                other => {
-                    row.kind = other;
-                    None
-                }
-            },
-        )
-        .collect();
-    let folded = parallel_fold_misses(&misses);
-    // Fold results back into classified by index.
-    let mut folded_by_index: HashMap<usize, (crate::session_store::SessionInfo, fs::Metadata)> =
-        HashMap::new();
-    for (index, info, meta) in folded {
-        folded_by_index.insert(index, (info, meta));
-    }
+    // Stream rows progressively in mtime newest-first order while folding
+    // misses in parallel across a bounded worker pool. Workers claim misses
+    // from the front (newest first) so a giant tail file never blocks early
+    // rows from reaching the client.
     let mut updated_entries: Vec<(String, crate::catalog_index::CatalogEntry)> = Vec::new();
-    for row in &mut classified {
-        if matches!(row.kind, ClassifyKind::Skip) {
-            if let Some((info, meta)) = folded_by_index.remove(&row.index) {
-                let own = info.usage.clone();
-                let prior_total = path_file_name(&row.path)
-                    .and_then(|name| catalog.entries.get(&name))
-                    .and_then(|entry| entry.total.clone());
-                let total = prior_total.or_else(|| own.clone());
-                let spend = CachedSpend {
-                    own: own.clone(),
-                    total: total.clone(),
-                };
-                let entry = crate::catalog_index::catalog_entry_of(&meta, info.clone(), own, total);
-                if let Some(name) = path_file_name(&row.path) {
-                    updated_entries.push((name, entry.clone()));
-                }
-                catalog.upsert(&row.path, entry);
-                row.kind = ClassifyKind::Hit(info, spend);
-            }
-        }
-    }
-
     let mut infos = Vec::new();
     let mut walked = 0;
-    for row in &classified {
-        walked = row.index + 1;
-        let ClassifyKind::Hit(info, spend) = &row.kind else {
-            continue;
-        };
-        if !on_row(row.index, walk, info, spend) {
-            break;
+    let next_work = std::sync::atomic::AtomicUsize::new(0);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker_count = CATALOG_MISS_FOLD_WORKERS.min(misses.len());
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let misses = &misses;
+            let next_work = &next_work;
+            let cancel = &cancel;
+            scope.spawn(move || {
+                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    let pos = next_work.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((index, path, meta)) = misses.get(pos) else {
+                        break;
+                    };
+                    let info = roster_session_info(path);
+                    if tx.send((*index, info, meta.clone())).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        infos.push(info.clone());
-    }
+        drop(tx);
+        let mut ready: std::collections::BTreeMap<
+            usize,
+            (Option<crate::session_store::SessionInfo>, fs::Metadata),
+        > = std::collections::BTreeMap::new();
+        for row in classified {
+            walked = row.index + 1;
+            let resolved = match row.kind {
+                ClassifyKind::Hit(info, spend) => Some((*info, spend)),
+                ClassifyKind::Skip => None,
+                ClassifyKind::Miss => {
+                    while !ready.contains_key(&row.index) {
+                        let Ok((idx, info, meta)) = rx.recv() else {
+                            break;
+                        };
+                        ready.insert(idx, (info, meta));
+                    }
+                    ready.remove(&row.index).and_then(|(info, meta)| {
+                        let info = info?;
+                        let own = info.usage.clone();
+                        let prior_total = path_file_name(&row.path)
+                            .and_then(|name| catalog.entries.get(&name))
+                            .and_then(|entry| entry.total.clone());
+                        let total = prior_total.or_else(|| own.clone());
+                        let spend = CachedSpend {
+                            own: own.clone(),
+                            total: total.clone(),
+                        };
+                        let entry =
+                            crate::catalog_index::catalog_entry_of(&meta, info.clone(), own, total);
+                        if let Some(name) = path_file_name(&row.path) {
+                            updated_entries.push((name, entry.clone()));
+                        }
+                        catalog.upsert(&row.path, entry);
+                        Some((info, spend))
+                    })
+                }
+            };
+            let Some((info, spend)) = resolved else {
+                continue;
+            };
+            if !on_row(row.index, walk, &info, &spend) {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            infos.push(info);
+        }
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(rx);
+    });
     let remaining = files.len() - walked;
     let next_cursor = (remaining > 0).then(|| {
         let cursor = format!("snapshot:{snapshot_id}:{}", start + walked);
@@ -852,49 +878,3 @@ fn path_file_name(path: &Path) -> Option<String> {
 /// Target parallelism for miss folds: capped at [`CATALOG_MISS_FOLD_WORKERS`]
 /// so a tiny batch stays single-threaded and a large one rides a bounded pool.
 const CATALOG_MISS_FOLD_WORKERS: usize = 8;
-
-fn parallel_fold_misses(
-    misses: &[(usize, PathBuf, fs::Metadata)],
-) -> Vec<(usize, crate::session_store::SessionInfo, fs::Metadata)> {
-    if misses.is_empty() {
-        return Vec::new();
-    }
-    let workers = CATALOG_MISS_FOLD_WORKERS.min(misses.len()).max(1);
-    if workers == 1 {
-        return misses
-            .iter()
-            .filter_map(|(index, path, meta)| {
-                roster_session_info(path).map(|info| (*index, info, meta.clone()))
-            })
-            .collect();
-    }
-    let queue = Arc::new(Mutex::new(misses.to_vec()));
-    let results = Arc::new(Mutex::new(Vec::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let queue = Arc::clone(&queue);
-            let results = Arc::clone(&results);
-            scope.spawn(move || loop {
-                let next = {
-                    queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .pop()
-                };
-                let Some((index, path, meta)) = next else {
-                    break;
-                };
-                if let Some(info) = roster_session_info(&path) {
-                    results
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((index, info, meta));
-                }
-            });
-        }
-    });
-    Arc::try_unwrap(results)
-        .expect("results arc has only one strong ref after scope")
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}

@@ -207,6 +207,11 @@ pub struct Supervisor {
     /// daemon process: the saved-catalog cold path schedules the fold
     /// once per root (the subsequent response serves from cached totals).
     pub(crate) reconciled_families: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// Canonical root session files whose `reconcile_family` pass has
+    /// completed in this daemon process. Only roots in this set consult
+    /// `usage_ledger.spend_summaries` on the listing path, avoiding shard
+    /// disk reads and partial pre-reconcile totals on cold start.
+    pub(crate) reconciled_completed: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     /// Serializes catalog-index.json load/save cycles so a listing's
     /// post-scan save and a background reconcile's usage-only update
     /// never clobber each other.
@@ -329,6 +334,7 @@ impl Supervisor {
             rlm_ledger: tokio::sync::Mutex::new(Some(rlm_ledger)),
             usage_ledger,
             reconciled_families: std::sync::Mutex::new(std::collections::HashSet::new()),
+            reconciled_completed: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             catalog_index_io: Arc::new(std::sync::Mutex::new(())),
             update_prepare: PrepareCoordinator::new(),
             mutation_drain: MutationDrainLatch::new(),

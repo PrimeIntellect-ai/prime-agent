@@ -367,12 +367,15 @@ impl AgentsViewMode {
         // and the fetch is retired.
         let needs_passive_scope =
             !self.query.trim().is_empty() || self.pending_shell_open.is_some();
+        let blocked_by_failure =
+            self.full_passive_fetch_failed && self.pending_shell_open.is_none();
         if needs_passive_scope
             && !self.passive_children_loaded_all
             && !self.full_passive_fetch_in_flight
-            && !self.full_passive_fetch_failed
+            && !blocked_by_failure
         {
             self.full_passive_fetch_in_flight = true;
+            self.full_passive_fetch_failed = false;
             return Some(SavedCatalogRequest {
                 cursor: None,
                 limit: None,
@@ -426,9 +429,22 @@ impl AgentsViewMode {
     }
 
     /// A targeted family fetch landed: mark the root as loaded so a
-    /// second expand does not re-fire the walk.
+    /// second expand does not re-fire the walk, and clear the daemon's
+    /// pre-load `descendantCount` stamp so rollups reflect the loaded subtree.
     pub(super) fn finish_targeted_fetch(&mut self, root_session_file: &str) {
         self.loaded_lazy_roots.insert(root_session_file.to_string());
+        for saved in &mut self.saved {
+            let matches = saved
+                .get("path")
+                .or_else(|| saved.get("sessionFile"))
+                .and_then(Value::as_str)
+                == Some(root_session_file);
+            if matches {
+                if let Some(object) = saved.as_object_mut() {
+                    object.remove("descendantCount");
+                }
+            }
+        }
     }
 
     /// The one-shot full-passive fetch landed: subsequent searches skip
@@ -439,9 +455,16 @@ impl AgentsViewMode {
         self.full_passive_fetch_in_flight = false;
         self.passive_children_loaded_all = true;
         self.full_passive_fetch_failed = false;
+        self.saved_catalog_loaded = true;
         self.loaded_lazy_roots.clear();
+        for saved in &mut self.saved {
+            if let Some(object) = saved.as_object_mut() {
+                object.remove("descendantCount");
+            }
+        }
         self.saved_more = more;
         self.saved_fetch_failed = false;
+        self.rebuild_rows();
         self.settle_carried_anchor();
         self.settle_pending_shell_open();
     }

@@ -1204,15 +1204,16 @@ async fn run_agents_view_surface(
                     {
                         mode.status = None;
                     }
-                    mode.rebuild_rows();
                     // Pagination state belongs to the root scan: a targeted
                     // family fetch keeps the existing cursor in place.
                     match kind {
                         SavedLoadKind::FullReplace | SavedLoadKind::Continuation => {
+                            mode.rebuild_rows();
                             mode.finish_saved_page(more);
                         }
                         SavedLoadKind::TargetedFamily { root_session_file } => {
                             mode.finish_targeted_fetch(&root_session_file);
+                            mode.rebuild_rows();
                         }
                         SavedLoadKind::FullPassive => {
                             mode.finish_full_passive_fetch(more);

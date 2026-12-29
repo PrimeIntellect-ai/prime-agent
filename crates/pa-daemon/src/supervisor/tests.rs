@@ -3295,7 +3295,7 @@ async fn saved_session_listing_targeted_root_fetch_returns_only_that_family() {
 /// yet-to-run `reconcile_family` does not overwrite the cached value.
 #[tokio::test]
 async fn cold_terminal_response_preserves_cached_total_usage_from_catalog_index() {
-    use crate::catalog_index::{catalog_entry_of, CatalogEntry, CatalogIndex};
+    use crate::catalog_index::{catalog_entry_of, CatalogIndex};
     let root = std::env::temp_dir().join(format!("pa-cold-cached-{}", uuid::Uuid::new_v4()));
     let agent = root.join("agent");
     let sessions = agent.join("sessions");
@@ -3331,14 +3331,6 @@ async fn cold_terminal_response_preserves_cached_total_usage_from_catalog_index(
     // Sanity: the entry round-trips through load/save.
     index.save(&sessions).unwrap();
     let _ = CatalogIndex::load(&sessions);
-    // Suppress dead_code on `CatalogEntry` fields in this test context.
-    let _ = CatalogEntry {
-        len: 0,
-        mtime_ns: 0,
-        info: crate::session_store::read_session_info(&path).unwrap(),
-        own: None,
-        total: None,
-    };
 
     let supervisor = Arc::new(
         Supervisor::new(SupervisorOptions {

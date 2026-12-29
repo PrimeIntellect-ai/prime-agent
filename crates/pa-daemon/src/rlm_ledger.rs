@@ -399,7 +399,12 @@ pub(crate) struct DescendantCountIndex {
 impl DescendantCountIndex {
     #[must_use]
     pub(crate) fn count_for(&self, root: &Path) -> usize {
-        let Some(root_stem) = root.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+        let canonical = canonical_session_path(root);
+        let Some(root_stem) = canonical
+            .file_stem()
+            .or_else(|| root.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+        else {
             return 0;
         };
         if !self.children_by_parent.contains_key(&root_stem) {

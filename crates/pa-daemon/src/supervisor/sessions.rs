@@ -261,6 +261,7 @@ impl Supervisor {
         let limit = limit.map(|limit| limit as usize);
         let scan_ledger = Arc::clone(&ledger);
         let scan_usage = Arc::clone(&self.usage_ledger);
+        let scan_completed = Arc::clone(&self.reconciled_completed);
         let scan = tokio::task::spawn_blocking(move || {
             let persistent_shells =
                 crate::persistent_shells::live_shell_rows_by_session(&agent_dir);
@@ -283,7 +284,8 @@ impl Supervisor {
                     if factory_lane {
                         count_factory_specs(info, &mut factory_specs);
                     }
-                    let effective = effective_root_spend(&scan_usage, &info.path, spend);
+                    let effective =
+                        effective_root_spend(&scan_usage, &scan_completed, &info.path, spend);
                     let mut row = saved_session_row_with_spend(
                         info,
                         &persistent_shells,
@@ -388,37 +390,15 @@ impl Supervisor {
         // both run under the catalog I/O lock so a concurrent request
         // and a reconcile update never clobber each other.
         let catalog_shared = Arc::new(catalog);
-        if !updated_entries.is_empty() || walk_covers_full_snapshot {
-            let save_dir = dir.clone();
-            let io_lock = Arc::clone(&self.catalog_index_io);
-            tokio::task::spawn_blocking(move || {
-                let _guard = io_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut merged = crate::catalog_index::CatalogIndex::load(&save_dir);
-                let mut dirty = !updated_entries.is_empty();
-                for (name, entry) in updated_entries {
-                    merged.entries.insert(name, entry);
-                }
-                if walk_covers_full_snapshot {
-                    let before = merged.entries.len();
-                    merged.retain_present(&names_seen);
-                    dirty |= merged.entries.len() != before;
-                }
-                if dirty {
-                    if let Err(error) = merged.save(&save_dir) {
-                        eprintln!("pa-daemon: catalog index save failed: {error}");
-                    }
-                }
-            });
-        }
-
-        // Schedule the family reconcile for each root we have not yet
-        // reconciled this process: it folds in the background and pushes
-        // any resident-visible total via `push_spend`. The result lands
-        // off the catalog response's critical path.
-        self.schedule_family_reconcile(
+        // Sequence the catalog miss-save strictly before background family
+        // reconciliation inside one task so `update_usage` always sees the
+        // freshly written entries and a miss-save can never overwrite newer
+        // reconciled totals.
+        self.persist_catalog_and_reconcile(
             dir.clone(),
+            updated_entries,
+            names_seen,
+            walk_covers_full_snapshot,
             infos.iter().map(|info| info.path.clone()).collect(),
         );
 
@@ -473,7 +453,7 @@ impl Supervisor {
                 }
             }
             for info in &merged {
-                let row = saved_session_row(
+                let row = passive_child_row(
                     info,
                     &persistent_shells,
                     &factory_specs,
@@ -523,7 +503,12 @@ impl Supervisor {
                             total: entry.total.clone(),
                         })
                         .unwrap_or_default();
-                    let effective = effective_root_spend(&self.usage_ledger, &info.path, &spend);
+                    let effective = effective_root_spend(
+                        &self.usage_ledger,
+                        &self.reconciled_completed,
+                        &info.path,
+                        &spend,
+                    );
                     let mut row = saved_session_row_with_spend(
                         info,
                         &persistent_shells,
@@ -540,7 +525,7 @@ impl Supervisor {
                     // Passive-child rows read their spend from the usage
                     // ledger (ledger-authoritative: children never land
                     // in the catalog index).
-                    saved_session_row(
+                    passive_child_row(
                         info,
                         &persistent_shells,
                         &factory_specs,
@@ -657,7 +642,7 @@ impl Supervisor {
         // sessions-dir catalog sidecar afterwards.
         self.schedule_family_reconcile(agent_sessions_dir.to_path_buf(), vec![root_display]);
         for info in &infos {
-            let row = saved_session_row(
+            let row = passive_child_row(
                 info,
                 &persistent_shells,
                 &factory_specs,
@@ -678,7 +663,7 @@ impl Supervisor {
         let sessions: Vec<Value> = infos
             .iter()
             .map(|info| {
-                saved_session_row(
+                passive_child_row(
                     info,
                     &persistent_shells,
                     &factory_specs,
@@ -703,11 +688,65 @@ impl Supervisor {
         sessions_dir: PathBuf,
         roots: Vec<PathBuf>,
     ) {
-        if roots.is_empty() {
+        self.persist_catalog_and_reconcile(
+            sessions_dir,
+            Vec::new(),
+            std::collections::HashSet::new(),
+            false,
+            roots,
+        );
+    }
+
+    /// Persist newly folded catalog miss entries and then run background
+    /// family reconciliation in sequence so miss saves never clobber
+    /// reconciled totals and `update_usage` always sees newly folded roots.
+    fn persist_catalog_and_reconcile(
+        self: &Arc<Self>,
+        sessions_dir: PathBuf,
+        updated_entries: Vec<(String, crate::catalog_index::CatalogEntry)>,
+        names_seen: std::collections::HashSet<String>,
+        walk_covers_full_snapshot: bool,
+        roots: Vec<PathBuf>,
+    ) {
+        if updated_entries.is_empty() && !walk_covers_full_snapshot && roots.is_empty() {
             return;
         }
         let supervisor = Arc::clone(self);
         tokio::spawn(async move {
+            if !updated_entries.is_empty() || walk_covers_full_snapshot {
+                let save_dir = sessions_dir.clone();
+                let io_lock = Arc::clone(&supervisor.catalog_index_io);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = io_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut merged = crate::catalog_index::CatalogIndex::load(&save_dir);
+                    let mut dirty = !updated_entries.is_empty();
+                    for (name, mut entry) in updated_entries {
+                        if let Some(existing) = merged.entries.get(&name) {
+                            if existing.len == entry.len
+                                && existing.mtime_secs == entry.mtime_secs
+                                && existing.mtime_nanos == entry.mtime_nanos
+                                && existing.total.is_some()
+                            {
+                                entry.total.clone_from(&existing.total);
+                            }
+                        }
+                        merged.entries.insert(name, entry);
+                    }
+                    if walk_covers_full_snapshot {
+                        let before = merged.entries.len();
+                        merged.retain_present(&names_seen);
+                        dirty |= merged.entries.len() != before;
+                    }
+                    if dirty {
+                        if let Err(error) = merged.save(&save_dir) {
+                            eprintln!("pa-daemon: catalog index save failed: {error}");
+                        }
+                    }
+                })
+                .await;
+            }
             let fresh: Vec<PathBuf> = {
                 let mut seen = supervisor
                     .reconciled_families
@@ -715,6 +754,7 @@ impl Supervisor {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 roots
                     .into_iter()
+                    .map(|root| crate::lease::canonical_session_path(&root))
                     .filter(|root| seen.insert(root.clone()))
                     .collect()
             };
@@ -762,6 +802,15 @@ impl Supervisor {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for root in &failed {
                     seen.remove(root);
+                }
+            }
+            if !refreshed.is_empty() {
+                let mut done = supervisor
+                    .reconciled_completed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (root, _, _) in &refreshed {
+                    done.insert(root.clone());
                 }
             }
             supervisor.push_spend(&moved);
@@ -1596,22 +1645,55 @@ pub(super) fn saved_session_row_with_spend(
     row
 }
 
-/// Prefer live/reconciled spend already held in `usage_ledger` (in-memory
-/// lookup, zero disk I/O), falling back to the catalog index's cached spend
-/// on a cold daemon before background reconciliation finishes.
+/// Prefer live/reconciled spend from `usage_ledger` ONLY after this daemon
+/// has completed `reconcile_family` for `root`. Before reconciliation
+/// completes, return the catalog index's cached spend directly so cold
+/// listings never read usage shards or undercount with partial shard totals.
 fn effective_root_spend(
     usage: &crate::usage_ledger::UsageLedger,
+    reconciled_completed: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     root: &Path,
     cached: &crate::session_scan::CachedSpend,
 ) -> crate::session_scan::CachedSpend {
-    let (live_own, live_total) = usage.spend_summaries(root);
-    if live_total.is_some() {
-        return crate::session_scan::CachedSpend {
-            own: live_own.or_else(|| cached.own.clone()),
-            total: live_total,
-        };
+    let canonical = crate::lease::canonical_session_path(root);
+    let is_reconciled = reconciled_completed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&canonical);
+    if is_reconciled {
+        let (live_own, live_total) = usage.spend_summaries(&canonical);
+        if live_total.is_some() {
+            return crate::session_scan::CachedSpend {
+                own: live_own.or_else(|| cached.own.clone()),
+                total: live_total,
+            };
+        }
     }
     cached.clone()
+}
+
+/// Build one passive-child saved row: stamps ledger spend when the usage
+/// ledger already holds it, and falls back to the child's folded transcript
+/// `info.usage` before background family reconciliation finishes.
+fn passive_child_row(
+    info: &crate::session_store::SessionInfo,
+    persistent_shells: &std::collections::HashMap<String, Vec<Value>>,
+    factory_specs: &std::collections::HashMap<String, usize>,
+    usage: &crate::usage_ledger::UsageLedger,
+    models: &pa_core::models::ModelRegistry,
+) -> Value {
+    let mut row = saved_session_row(info, persistent_shells, factory_specs, usage, models);
+    if let Some(folded) = info.usage.as_ref() {
+        if let Some(object) = row.as_object_mut() {
+            if !object.contains_key("usage") {
+                object.insert("usage".to_string(), json!(folded));
+            }
+            if !object.contains_key("totalUsage") {
+                object.insert("totalUsage".to_string(), json!(folded));
+            }
+        }
+    }
+    row
 }
 
 #[cfg(test)]
