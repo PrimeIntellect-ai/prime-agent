@@ -68,7 +68,7 @@ pub(super) fn parse(text: &str) -> Option<GitGraph> {
                 commit_seq += 1;
             }
             "branch" => {
-                let name = strip_quotes(rest.split_whitespace().next().unwrap_or("")).to_string();
+                let (name, _) = parse_branch_token(rest);
                 if name.is_empty() || lanes.iter().any(|lane| lane == &name) {
                     continue;
                 }
@@ -84,20 +84,19 @@ pub(super) fn parse(text: &str) -> Option<GitGraph> {
                 current = name;
             }
             "checkout" | "switch" => {
-                let name = strip_quotes(rest.split_whitespace().next().unwrap_or(""));
-                if lanes.iter().any(|lane| lane == name) {
-                    current = name.to_string();
+                let (name, _) = parse_branch_token(rest);
+                if lanes.iter().any(|lane| lane == &name) {
+                    current = name;
                 }
             }
             "merge" => {
-                let name = strip_quotes(rest.split_whitespace().next().unwrap_or(""));
-                let Some(from_lane) = lanes.iter().position(|lane| lane == name) else {
+                let (name, attrs) = parse_branch_token(rest);
+                let Some(from_lane) = lanes.iter().position(|lane| lane == &name) else {
                     continue;
                 };
                 let into_lane = lanes.iter().position(|lane| lane == &current).unwrap_or(0);
                 // `merge release id: "r1" tag: "v1"` carries the same attributes as
                 // `commit`; without parsing them the explicit id and tag are lost.
-                let attrs = rest.split_once(char::is_whitespace).map_or("", |(_, a)| a);
                 let fields = parse_fields(attrs);
                 let id = fields
                     .get("id")
@@ -114,6 +113,9 @@ pub(super) fn parse(text: &str) -> Option<GitGraph> {
                 });
                 commit_seq += 1;
             }
+            // Unsupported history mutation: fall back to raw Mermaid source
+            // rather than silently omitting the cherry-picked commit.
+            "cherry-pick" => return None,
             _ => {}
         }
     }
@@ -123,8 +125,39 @@ pub(super) fn parse(text: &str) -> Option<GitGraph> {
     (has_commit).then_some(GitGraph { lanes, rows })
 }
 
-fn strip_quotes(text: &str) -> &str {
-    text.trim_matches('"').trim()
+/// Parse a branch name token at the start of `rest`, supporting both bare
+/// tokens (`feature`) and double-quoted names with spaces or escaped quotes
+/// (`"feature one"`), returning `(name, remaining_attrs)`.
+fn parse_branch_token(rest: &str) -> (String, &str) {
+    let rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix('"') {
+        let (value, tail) = take_quoted(after);
+        (decode_label(value.trim()), tail)
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        (decode_label(rest[..end].trim()), &rest[end..])
+    }
+}
+
+/// Consume characters after an opening `"` up to the first unescaped `"`,
+/// decoding `\"` and `\\` escapes; stops cleanly at EOL if unterminated.
+fn take_quoted(after: &str) -> (String, &str) {
+    let mut out = String::new();
+    let mut chars = after.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, escaped)) = chars.next() {
+                out.push(escaped);
+            } else {
+                out.push('\\');
+            }
+        } else if ch == '"' {
+            return (out, &after[idx + 1..]);
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, "")
 }
 
 /// Parse `key: value` fragments separated by whitespace (`id: "init"
@@ -139,13 +172,7 @@ fn parse_fields(rest: &str) -> std::collections::HashMap<String, String> {
             break;
         }
         let (value, remainder) = if let Some(after) = rest.strip_prefix('"') {
-            // `after[end + 1..]` would panic when the closing quote is missing
-            // and `end == after.len()`; stop at the end of the slice instead.
-            let (end, next) = match after.find('"') {
-                Some(e) => (e, e + 1),
-                None => (after.len(), after.len()),
-            };
-            (after[..end].to_string(), &after[next..])
+            take_quoted(after)
         } else {
             let end = rest
                 .find(|ch: char| ch.is_whitespace())

@@ -203,27 +203,39 @@ fn find_relationship_glyph(body: &str) -> Option<(usize, usize)> {
 }
 
 fn valid_glyph_span(body: &str, start: usize, end: usize) -> Option<(usize, usize)> {
-    let mut s = start;
-    let mut e = end;
-    while s < e {
-        let glyph = &body[s..e];
-        if glyph.contains(['-', '.']) {
+    // In compact relationships (`photo||--||user`, `A o|--|| order`), an
+    // entity name ending or starting with `'o'` can merge into the glyph run.
+    // Try trimming leading and/or trailing `'o'` bytes in both orders (keeping
+    // the longest valid glyph first) so a valid leading `'o'` cardinality is
+    // never peeled before trying a trailing `'o'` trim.
+    let leading_o = body[start..end].bytes().take_while(|&b| b == b'o').count();
+    let trailing_o = body[start..end]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'o')
+        .count();
+    let mut best: Option<(usize, usize)> = None;
+    for l in 0..=leading_o {
+        for r in 0..=trailing_o {
+            let s = start + l;
+            let e = end.saturating_sub(r);
+            if s >= e {
+                continue;
+            }
+            let glyph = &body[s..e];
+            if !glyph.contains(['-', '.']) {
+                continue;
+            }
             let (left, right) = split_glyph(glyph);
-            if !cardinality(left).is_empty() && !cardinality(right).is_empty() {
-                return Some((s, e));
+            if !cardinality(left).is_empty()
+                && !cardinality(right).is_empty()
+                && best.is_none_or(|(bs, be)| (e - s) > (be - bs))
+            {
+                best = Some((s, e));
             }
         }
-        let first = glyph.chars().next()?;
-        let last = glyph.chars().next_back()?;
-        if first == 'o' {
-            s += first.len_utf8();
-        } else if last == 'o' {
-            e -= last.len_utf8();
-        } else {
-            return None;
-        }
     }
-    None
+    best
 }
 
 /// A relationship line: `LEFT <glyph> RIGHT [: label]`. The glyph is any

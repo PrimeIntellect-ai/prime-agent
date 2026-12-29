@@ -67,7 +67,7 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
             // relationship and skips the quadratic-feeling ARROWS scan.
             let maybe_arrow = line.contains(['-', '.']);
             if line.starts_with("class ")
-                || line.starts_with("<<")
+                || parse_annotation_line(line).is_some()
                 || (maybe_arrow && parse_relationship(line).is_some())
             {
                 classes.push(block.take().unwrap());
@@ -137,12 +137,33 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
         }
         // `BankAccount : +balance` is a standalone member declaration: attach
         // the member to the named class (creating an empty stub if needed).
+        // Require a single-token identifier on the left so directives like
+        // `style Foo fill:#fff`, `click Foo "..."`, or `note for Foo "..."`
+        // never invent bogus classes.
         if !line.contains(':') {
             continue;
         }
         let (name_part, member_part) = split_label(line);
         if let Some(member) = member_part {
-            let name = decode_label(name_part.trim());
+            let raw_name = name_part.trim();
+            if raw_name.is_empty()
+                || raw_name.contains(char::is_whitespace)
+                || matches!(
+                    raw_name,
+                    "style"
+                        | "classDef"
+                        | "click"
+                        | "note"
+                        | "link"
+                        | "cssClass"
+                        | "callback"
+                        | "direction"
+                        | "namespace"
+                )
+            {
+                continue;
+            }
+            let name = decode_label(raw_name);
             let member = member.trim();
             if !name.is_empty() && !member.is_empty() {
                 ensure_class(&mut classes, &name);
@@ -164,12 +185,8 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
             if existing.stereotype.is_none() {
                 existing.stereotype = block.stereotype;
             }
-            if existing.fields.is_empty() {
-                existing.fields = block.fields;
-            }
-            if existing.methods.is_empty() {
-                existing.methods = block.methods;
-            }
+            existing.fields.extend(block.fields);
+            existing.methods.extend(block.methods);
         } else {
             unique.push(block);
         }

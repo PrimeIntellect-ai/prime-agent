@@ -50,7 +50,8 @@ pub(super) fn parse(text: &str) -> Option<Pie> {
         }
         slices.push((decode_label(&label), value));
     }
-    (!slices.is_empty()).then_some(Pie { title, slices })
+    let total: f64 = slices.iter().map(|(_, value)| *value).sum();
+    (!slices.is_empty() && total.is_finite() && total > 0.0).then_some(Pie { title, slices })
 }
 
 /// Split a slice row into its label and value. A quoted label can carry

@@ -666,3 +666,65 @@ fn sequence_quoted_colon_in_participant_id_does_not_drop_message() {
         "quoted participant id missing:\n{out}"
     );
 }
+
+#[test]
+fn class_body_stereotype_stays_in_block_and_merges_duplicate_classes() {
+    let src = "classDiagram\n\
+               class Shape {\n\
+                 <<interface>>\n\
+                 +color: str\n\
+                 +area()\n\
+               }\n\
+               class Shape {\n\
+                 +border: int\n\
+                 +draw()\n\
+               }\n\
+               style Shape fill:#fff\n\
+               note for Shape \"has: colon\"";
+    let rendered = render_block(src, 80);
+    assert!(rendered.contains("interface"), "{rendered}");
+    assert!(rendered.contains("+color: str"), "{rendered}");
+    assert!(rendered.contains("+border: int"), "{rendered}");
+    assert!(rendered.contains("+area()"), "{rendered}");
+    assert!(rendered.contains("+draw()"), "{rendered}");
+    assert!(!rendered.contains("style"), "{rendered}");
+    assert!(!rendered.contains("note"), "{rendered}");
+}
+
+#[test]
+fn er_compact_leading_o_and_trailing_o_entity_name_parses() {
+    let src = "erDiagram\n\
+               A o|--||order : links";
+    let rendered = render_block(src, 80);
+    assert!(rendered.contains('A'), "{rendered}");
+    assert!(rendered.contains("order"), "{rendered}");
+    assert!(rendered.contains("0..1"), "{rendered}");
+    assert!(rendered.contains("links"), "{rendered}");
+}
+
+#[test]
+fn pie_rejects_overflowing_slice_sum() {
+    let src = "pie\n\
+               \"A\" : 1e308\n\
+               \"B\" : 1e308";
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    assert!(super::chat_mermaid_lines(&theme, src, 80).is_none());
+}
+
+#[test]
+fn gitgraph_quoted_branches_escaped_ids_and_cherry_pick_fallback() {
+    let src = "gitGraph\n\
+               commit id: \"fix \\\"parser\\\"\" tag: \"v1\"\n\
+               branch \"feature one\"\n\
+               commit id: \"f1\"\n\
+               checkout main\n\
+               merge \"feature one\" id: \"m1\" tag: \"v2\"";
+    let rendered = render_block(src, 80);
+    assert!(rendered.contains("feature one"), "{rendered}");
+    assert!(rendered.contains("fix \"parser\"  [tag: v1]"), "{rendered}");
+    assert!(rendered.contains("m1  [tag: v2]"), "{rendered}");
+
+    let cp = "gitGraph\ncommit id: \"a\"\ncherry-pick id: \"a\"";
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    assert!(super::chat_mermaid_lines(&theme, cp, 80).is_none());
+}
