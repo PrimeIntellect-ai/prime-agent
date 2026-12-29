@@ -462,7 +462,9 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                             })??,
                         )
                     };
-                    let manager = open_session_file(session_path, &session_dir, &cwd, None)?;
+                    // RPC sessions serve `get_session_stats` via synchronous
+                    // `get_branch(None)`, which requires a full (unwindowed) manager.
+                    let manager = open_session_file(session_path, &session_dir, &cwd, None, false)?;
                     // The replacement ADOPTS the opened session's own cwd: tools,
                     // settings, and file work run against the session's repository.
                     options.config.cwd = manager.get_cwd().to_path_buf();
@@ -1553,8 +1555,14 @@ fn build_session_manager_with_lease(
             let lease = session_open_guard(options.daemon_socket.as_deref(), &path)?;
             // A failed open's early return drops the lease (released),
             // never leaving an orphaned hold behind.
-            let manager =
-                open_session_file(&path, &session_dir, &cwd, explicit_cwd_override(options))?;
+            let allow_windowed = !matches!(options.app_mode, AppMode::Rpc);
+            let manager = open_session_file(
+                &path,
+                &session_dir,
+                &cwd,
+                explicit_cwd_override(options),
+                allow_windowed,
+            )?;
             Ok((manager, Some(lease)))
         }
         HeadlessSession::Fresh => Ok(fresh_session_with_lease(&cwd, &session_dir)),
@@ -1658,16 +1666,25 @@ fn open_session_file(
     session_dir: &std::path::Path,
     fallback_cwd: &std::path::Path,
     explicit_cwd_override: Option<&std::path::Path>,
+    allow_windowed: bool,
 ) -> Result<pa_core::session::manager::SessionManager, String> {
     let session_cwd = stored_session_cwd(path, fallback_cwd, explicit_cwd_override)?;
-    // Windowed fast path: `--print`/`--continue`/`--resume` only need the
-    // active context, so the whole-file read is skipped on normal Unix v3
-    // sessions (and falls back to a full read on non-windowable files).
-    Ok(pa_core::session::manager::SessionManager::open_fast(
-        &session_cwd,
-        session_dir,
-        path,
-    ))
+    // Windowed fast path for non-RPC headless runs (`--print`/`--continue`/
+    // `--resume`): skips the whole-file read on normal Unix v3 root sessions
+    // and falls back to a full read on non-windowable or parented files.
+    if allow_windowed {
+        Ok(pa_core::session::manager::SessionManager::open_fast(
+            &session_cwd,
+            session_dir,
+            path,
+        ))
+    } else {
+        Ok(pa_core::session::manager::SessionManager::open(
+            &session_cwd,
+            session_dir,
+            path,
+        ))
+    }
 }
 
 /// The cwd an opened session runs in: the explicit override (main.ts

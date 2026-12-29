@@ -196,7 +196,15 @@ impl SessionManager {
             return Self::open(cwd, session_dir, session_file);
         };
         let session_id = match window.entries().first() {
-            Some(FileEntry::Header { header }) => header.id.clone(),
+            Some(FileEntry::Header { header }) => {
+                // Parented/forked sessions need full-branch inspection for
+                // `fork_notice::has_notice_on_active_branch` (`get_branch(None)`)
+                // and header `rlm_depth` repair, so keep them on full open.
+                if header.parent_session.is_some() {
+                    return Self::open(cwd, session_dir, session_file);
+                }
+                header.id.clone()
+            }
             _ => return Self::open(cwd, session_dir, session_file),
         };
         let mut manager = Self::in_memory(cwd);

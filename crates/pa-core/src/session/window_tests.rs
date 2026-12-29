@@ -1016,3 +1016,29 @@ fn append_cached_bounds_an_unterminated_tail() {
         "the header and the appended row parse on their own lines; the torn row alone stays skipped:\n{text}"
     );
 }
+
+#[test]
+fn open_fast_falls_back_to_full_load_on_parented_fork_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("forked.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"session","version":3,"id":"fork-1","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp","parentSession":"/tmp/parent.jsonl"}"#,
+            "\n",
+            r#"{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}"#,
+            "\n",
+            r#"{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-01-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"api":"anthropic-messages","provider":"anthropic","model":"claude","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"stopReason":"stop","timestamp":2}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let manager = super::super::manager::SessionManager::open_fast(dir.path(), dir.path(), &path);
+    // `get_branch(None)` asserts that no window is attached, proving full-load fallback.
+    assert_eq!(manager.get_branch(None).len(), 2);
+    assert_eq!(
+        manager.get_header().and_then(|h| h.rlm_depth),
+        Some(0),
+        "invalid parented rlm_depth must be repaired to 0"
+    );
+}
