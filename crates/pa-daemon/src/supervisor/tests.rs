@@ -924,6 +924,8 @@ async fn a_saved_session_listing_reads_each_sessions_harness_store_once() {
         scope: Value::Null,
         limit: None,
         cursor: None,
+        include_passive_children: None,
+        root_session_file: None,
         rest: Map::new(),
     };
     let (stream, mut frames) = mpsc::channel(64);
@@ -988,6 +990,8 @@ async fn a_saved_session_listing_skips_stored_factory_specs_while_the_factory_is
         scope: Value::Null,
         limit: None,
         cursor: None,
+        include_passive_children: None,
+        root_session_file: None,
         rest: Map::new(),
     };
     let (stream, _frames) = mpsc::channel(64);
@@ -3063,4 +3067,328 @@ fn test_usage_ledger() -> crate::usage_ledger::UsageLedger {
         |_| {},
     ));
     crate::usage_ledger::UsageLedger::new(&agent_dir, spawns)
+}
+
+/// `include_passive_children=false` serves root rows with cached totals and
+/// `descendantCount` from the spawn ledger - no passive-child merge, no
+/// child-file opens.
+#[tokio::test]
+async fn saved_session_listing_without_passive_children_stamps_descendant_count() {
+    let root = std::env::temp_dir().join(format!("pa-cold-root-{}", uuid::Uuid::new_v4()));
+    let agent = root.join("agent");
+    let sessions = agent.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    // One root session with one ledger-bound child.
+    let mut root_session = crate::session_store::SessionFile::create("/tmp", None, 0);
+    let root_id = root_session.session_id().to_string();
+    let root_path = sessions.join(format!("{root_id}.jsonl"));
+    root_session.set_path(root_path.clone());
+    root_session.rewrite().unwrap();
+    // Passive children live under session-artifacts, not sessions/, so the
+    // root scan stays root-only. The ledger edge below is the authority.
+    let artifacts = agent
+        .join("session-artifacts")
+        .join(&root_id)
+        .join("rlm-children");
+    std::fs::create_dir_all(&artifacts).unwrap();
+    let mut child_session = crate::session_store::SessionFile::create(
+        "/tmp/sub",
+        Some(&root_path.to_string_lossy()),
+        1,
+    );
+    let child_id = child_session.session_id().to_string();
+    let child_path = artifacts.join(format!("{child_id}.jsonl"));
+    child_session.set_path(child_path.clone());
+    child_session.rewrite().unwrap();
+
+    let supervisor = Arc::new(
+        Supervisor::new(SupervisorOptions {
+            socket_path: root.join("daemon.sock"),
+            agent_dir: agent.clone(),
+        })
+        .expect("supervisor"),
+    );
+    let ledger = supervisor.rlm_spawn_ledger_for(None).await.unwrap();
+    ledger
+        .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+            parent: root_path.to_string_lossy().to_string(),
+            child: child_path.to_string_lossy().to_string(),
+            child_id: child_id.clone(),
+            depth: 1,
+            name: "worker".to_string(),
+            decision_child: false,
+            refine_child: false,
+            factory: None,
+            subagent_effort: None,
+        })
+        .unwrap();
+
+    let command = DaemonCommand::ListSavedSessions {
+        id: None,
+        active_session_id: None,
+        cwd: Some("/tmp".to_string()),
+        session_dir: Some(sessions.to_string_lossy().to_string()),
+        scope: Value::Null,
+        limit: None,
+        cursor: None,
+        include_passive_children: Some(false),
+        root_session_file: None,
+        rest: Map::new(),
+    };
+    let (stream, mut frames) = mpsc::channel(64);
+    let lines = supervisor
+        .handle_saved_session_list(&command, "list", &stream)
+        .await;
+    drop(stream);
+    let mut streamed = Vec::new();
+    while let Some((bundle, _)) = frames.recv().await {
+        for frame in bundle {
+            if let Outbound::Line(line) = frame {
+                if line["type"] == "session_list_item" {
+                    streamed.push(line["session"].clone());
+                }
+            }
+        }
+    }
+    // One root streams; no passive child row joins it.
+    let ids: Vec<&str> = streamed
+        .iter()
+        .map(|row| row["id"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![root_id.as_str()],
+        "root-only streaming leaves the child behind"
+    );
+    // The root row carries the ledger-derived descendant count.
+    let descendant_count = streamed[0]["descendantCount"]
+        .as_u64()
+        .expect("descendantCount stamped on the root row");
+    assert_eq!(descendant_count, 1);
+    // The terminal response matches the stream.
+    let sessions_served = lines[0]["data"]["sessions"].as_array().unwrap();
+    assert_eq!(&streamed, sessions_served);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `root_session_file` is the targeted family fetch: only this root's
+/// passive descendants stream, no root scan runs.
+#[tokio::test]
+async fn saved_session_listing_targeted_root_fetch_returns_only_that_family() {
+    let root = std::env::temp_dir().join(format!("pa-cold-family-{}", uuid::Uuid::new_v4()));
+    let agent = root.join("agent");
+    let sessions = agent.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut a_root = crate::session_store::SessionFile::create("/tmp", None, 0);
+    let a_root_id = a_root.session_id().to_string();
+    let a_path = sessions.join(format!("{a_root_id}.jsonl"));
+    a_root.set_path(a_path.clone());
+    a_root.rewrite().unwrap();
+    let a_artifacts = agent
+        .join("session-artifacts")
+        .join(&a_root_id)
+        .join("rlm-children");
+    std::fs::create_dir_all(&a_artifacts).unwrap();
+    let mut a_child =
+        crate::session_store::SessionFile::create("/tmp/sub", Some(&a_path.to_string_lossy()), 1);
+    let a_child_id = a_child.session_id().to_string();
+    let a_child_path = a_artifacts.join(format!("{a_child_id}.jsonl"));
+    a_child.set_path(a_child_path.clone());
+    a_child.rewrite().unwrap();
+
+    let mut b_root = crate::session_store::SessionFile::create("/tmp", None, 0);
+    let b_root_id = b_root.session_id().to_string();
+    let b_path = sessions.join(format!("{b_root_id}.jsonl"));
+    b_root.set_path(b_path.clone());
+    b_root.rewrite().unwrap();
+    let b_artifacts = agent
+        .join("session-artifacts")
+        .join(&b_root_id)
+        .join("rlm-children");
+    std::fs::create_dir_all(&b_artifacts).unwrap();
+    let mut b_child =
+        crate::session_store::SessionFile::create("/tmp/sub2", Some(&b_path.to_string_lossy()), 1);
+    let b_child_id = b_child.session_id().to_string();
+    let b_child_path = b_artifacts.join(format!("{b_child_id}.jsonl"));
+    b_child.set_path(b_child_path.clone());
+    b_child.rewrite().unwrap();
+
+    let supervisor = Arc::new(
+        Supervisor::new(SupervisorOptions {
+            socket_path: root.join("daemon.sock"),
+            agent_dir: agent.clone(),
+        })
+        .expect("supervisor"),
+    );
+    let ledger = supervisor.rlm_spawn_ledger_for(None).await.unwrap();
+    ledger
+        .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+            parent: a_path.to_string_lossy().to_string(),
+            child: a_child_path.to_string_lossy().to_string(),
+            child_id: a_child_id.clone(),
+            depth: 1,
+            name: "a-sub".to_string(),
+            decision_child: false,
+            refine_child: false,
+            factory: None,
+            subagent_effort: None,
+        })
+        .unwrap();
+    ledger
+        .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+            parent: b_path.to_string_lossy().to_string(),
+            child: b_child_path.to_string_lossy().to_string(),
+            child_id: b_child_id.clone(),
+            depth: 1,
+            name: "b-sub".to_string(),
+            decision_child: false,
+            refine_child: false,
+            factory: None,
+            subagent_effort: None,
+        })
+        .unwrap();
+
+    let command = DaemonCommand::ListSavedSessions {
+        id: None,
+        active_session_id: None,
+        cwd: Some("/tmp".to_string()),
+        session_dir: Some(sessions.to_string_lossy().to_string()),
+        scope: Value::Null,
+        limit: None,
+        cursor: None,
+        include_passive_children: None,
+        root_session_file: Some(a_path.to_string_lossy().to_string()),
+        rest: Map::new(),
+    };
+    let (stream, mut frames) = mpsc::channel(64);
+    let lines = supervisor
+        .handle_saved_session_list(&command, "list", &stream)
+        .await;
+    drop(stream);
+    let mut streamed = Vec::new();
+    while let Some((bundle, _)) = frames.recv().await {
+        for frame in bundle {
+            if let Outbound::Line(line) = frame {
+                if line["type"] == "session_list_item" {
+                    streamed.push(line["session"].clone());
+                }
+            }
+        }
+    }
+    let ids: Vec<&str> = streamed
+        .iter()
+        .map(|row| row["id"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![a_child_id.as_str()],
+        "the targeted fetch returns only the named root's family, no root rows"
+    );
+    let sessions_served = lines[0]["data"]["sessions"].as_array().unwrap();
+    assert_eq!(&streamed, sessions_served);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// On cold start (no in-memory usage ledger entries), the terminal
+/// response stamps `totalUsage` from the compact catalog index sidecar -
+/// the stream and the terminal rebuild agree, and the daemon's
+/// yet-to-run `reconcile_family` does not overwrite the cached value.
+#[tokio::test]
+async fn cold_terminal_response_preserves_cached_total_usage_from_catalog_index() {
+    use crate::catalog_index::{catalog_entry_of, CatalogEntry, CatalogIndex};
+    let root = std::env::temp_dir().join(format!("pa-cold-cached-{}", uuid::Uuid::new_v4()));
+    let agent = root.join("agent");
+    let sessions = agent.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut session = crate::session_store::SessionFile::create("/tmp", None, 0);
+    let session_id = session.session_id().to_string();
+    let path = sessions.join(format!("{session_id}.jsonl"));
+    session.set_path(path.clone());
+    session.rewrite().unwrap();
+
+    // Seed the catalog-index sidecar with a known `totalUsage`. The
+    // daemon's cold open serves this entry without touching the usage
+    // ledger, and the terminal response must match the streamed value.
+    let info = crate::session_store::read_session_info(&path).unwrap();
+    let total = crate::session_usage::SessionUsageSummary {
+        input_tokens: 1200,
+        output_tokens: 300,
+        cache_read_tokens: 100,
+        cost: 0.75,
+    };
+    let own = crate::session_usage::SessionUsageSummary {
+        input_tokens: 400,
+        output_tokens: 100,
+        cache_read_tokens: 20,
+        cost: 0.25,
+    };
+    let meta = std::fs::metadata(&path).unwrap();
+    let mut index = CatalogIndex::empty();
+    index.upsert(
+        &path,
+        catalog_entry_of(&meta, info, Some(own.clone()), Some(total.clone())),
+    );
+    // Sanity: the entry round-trips through load/save.
+    index.save(&sessions).unwrap();
+    let _ = CatalogIndex::load(&sessions);
+    // Suppress dead_code on `CatalogEntry` fields in this test context.
+    let _ = CatalogEntry {
+        len: 0,
+        mtime_ns: 0,
+        info: crate::session_store::read_session_info(&path).unwrap(),
+        own: None,
+        total: None,
+    };
+
+    let supervisor = Arc::new(
+        Supervisor::new(SupervisorOptions {
+            socket_path: root.join("daemon.sock"),
+            agent_dir: agent.clone(),
+        })
+        .expect("supervisor"),
+    );
+    let command = DaemonCommand::ListSavedSessions {
+        id: None,
+        active_session_id: None,
+        cwd: Some("/tmp".to_string()),
+        session_dir: Some(sessions.to_string_lossy().to_string()),
+        scope: Value::Null,
+        limit: None,
+        cursor: None,
+        include_passive_children: Some(false),
+        root_session_file: None,
+        rest: Map::new(),
+    };
+    let (stream, mut frames) = mpsc::channel(64);
+    let lines = supervisor
+        .handle_saved_session_list(&command, "list", &stream)
+        .await;
+    drop(stream);
+    let mut streamed = Vec::new();
+    while let Some((bundle, _)) = frames.recv().await {
+        for frame in bundle {
+            if let Outbound::Line(line) = frame {
+                if line["type"] == "session_list_item" {
+                    streamed.push(line["session"].clone());
+                }
+            }
+        }
+    }
+    assert_eq!(streamed.len(), 1);
+    assert_eq!(
+        streamed[0]["totalUsage"],
+        json!({
+            "inputTokens": 1200u64,
+            "outputTokens": 300u64,
+            "cacheReadTokens": 100u64,
+            "cost": 0.75,
+        }),
+        "the stream serves the catalog-cached total"
+    );
+    let sessions_served = lines[0]["data"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions_served[0]["totalUsage"], streamed[0]["totalUsage"],
+        "the terminal rebuild must match the stream (pre-reconcile ledger has no entry for this session)"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
 }

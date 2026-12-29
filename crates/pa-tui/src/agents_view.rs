@@ -217,12 +217,43 @@ struct SavedMore {
     cursor: String,
 }
 
+/// One queued saved-catalog fetch: the pagination cursor, the page cap, and
+/// the scope toggles (lazy root expand, in-band passive children for search).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SavedCatalogRequest {
+    pub cursor: Option<String>,
+    pub limit: Option<u64>,
+    pub include_passive_children: Option<bool>,
+    pub root_session_file: Option<String>,
+}
+
+/// How a `list_saved_sessions` response reaches the catalog state:
+/// `FullReplace` is the cold open's single page (the whole catalog), a
+/// `Continuation` resumes a cursor (upsert into the existing catalog),
+/// `TargetedFamily` is one root's lazy-expand/search passive-child merge
+/// (never replaces the catalog or touches pagination), and `FullPassive`
+/// is the one-shot search fetch that loads passive descendants across every
+/// root (so the search's filter matches on them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SavedLoadKind {
+    FullReplace,
+    Continuation,
+    TargetedFamily { root_session_file: String },
+    FullPassive,
+}
+
 /// The saved catalog a view run holds; the handoff link carries it to the flow's next run.
 #[derive(Default)]
 struct SavedCatalog {
     sessions: Vec<Value>,
     loaded: bool,
     more: Option<SavedMore>,
+    /// Roots whose passive descendants have landed through a targeted
+    /// family fetch (or the full-passive sweep) - re-opening the view
+    /// carries the marker so a second expand does not re-fetch.
+    loaded_lazy_roots: std::collections::HashSet<String>,
+    /// True once a full-passive sweep has drained the store.
+    passive_children_loaded_all: bool,
 }
 
 /// The transient status hint while the entry anchor still waits on its row.
@@ -252,16 +283,21 @@ enum UiInput {
     Resize,
     Settled,
     Done,
-    /// The saved-catalog fetch landed: the Inactive section rebuilds from these rows. A
-    /// `continued` fetch (one that resumed a cursor) adds its rows to the catalog.
+    /// The saved-catalog fetch landed: the Inactive section rebuilds from these rows.
+    /// `kind` tells the loop apart: a full replace (cold open), a cursor-driven
+    /// continuation (`upsert_saved` into the existing catalog), or a targeted
+    /// family fetch (merge one root's passive children without touching `saved_more`).
     SavedLoaded {
         sessions: Vec<Value>,
         more: Option<SavedMore>,
-        continued: bool,
+        kind: SavedLoadKind,
     },
     /// The saved-catalog fetch failed; the status line reports it.
+    /// `kind` tells the loop what the fetch was so a targeted failure
+    /// does not re-arm the root pagination's retry.
     SavedFailed {
         error: String,
+        kind: SavedLoadKind,
     },
     /// One stop-or-delete dispatch landed: the status line reports the outcome in the
     /// tone the dispatch classified it with.
@@ -486,6 +522,28 @@ struct AgentsViewMode {
     /// fetches them.
     saved_more: Option<SavedMore>,
     saved_page_requested: bool,
+    /// FIFO of root session file paths whose passive children the user
+    /// asked to load (an expand on a collapsed, yet-to-load root). Each
+    /// entry fires a targeted `list_saved_sessions` with `root_session_file`.
+    lazy_root_fetches: Vec<String>,
+    /// Session files whose passive descendants have already been fetched
+    /// (either by a resolved targeted fetch or by the full-passive search
+    /// fetch). Prevents re-fetching on a second expand of the same root.
+    pub(super) loaded_lazy_roots: std::collections::HashSet<String>,
+    /// True once a `include_passive_children: Some(true)` walk has drained
+    /// the whole store (the search fetch). The TUI then skips queuing
+    /// another full-passive fetch and skips targeted fetches, since every
+    /// root's passive descendants already landed.
+    pub(super) passive_children_loaded_all: bool,
+    /// The one in-flight full-passive search fetch guard: a second query
+    /// keystroke must not re-fire the walk while the first is still
+    /// in flight.
+    pub(super) full_passive_fetch_in_flight: bool,
+    /// The last full-passive search fetch terminated with a failure;
+    /// the TUI gives up on passive search instead of looping. Cleared
+    /// by any of the user actions that could clear search state (e.g.
+    /// query change on a non-empty retype; search clear).
+    pub(super) full_passive_fetch_failed: bool,
     /// The screen rows of the rendered session rows, in frame order — exactly the rows the last
     /// frame painted (a plain left click opens the row under it). Rebuilt on every render.
     click_rows: Vec<(usize, usize)>,
@@ -625,6 +683,11 @@ impl AgentsViewMode {
             saved_catalog_loaded: false,
             saved_more: None,
             saved_page_requested: false,
+            lazy_root_fetches: Vec::new(),
+            loaded_lazy_roots: std::collections::HashSet::new(),
+            passive_children_loaded_all: false,
+            full_passive_fetch_in_flight: false,
+            full_passive_fetch_failed: false,
             incident_notice_state,
             click_rows: Vec::new(),
             hover_row: None,
@@ -702,6 +765,10 @@ async fn open_roster_link(
 /// the scan's events ride the fetch's request id — the id the loop compares. A terminal
 /// failure re-arms on the next query change. `cursor` resumes a previous page's walk; `limit`
 /// caps the files it folds (`None` walks the rest of the store).
+// Nine arguments is the full fetch shape (socket + request body): the
+// alternative is a one-off builder that each call site would construct, which
+// adds friction without hiding anything, so the inline list stays.
+#[allow(clippy::too_many_arguments)]
 fn spawn_saved_catalog_fetch(
     client: &DaemonClient,
     ui_tx: mpsc::UnboundedSender<UiInput>,
@@ -709,6 +776,8 @@ fn spawn_saved_catalog_fetch(
     session_dir: Option<PathBuf>,
     cursor: Option<String>,
     limit: Option<u64>,
+    include_passive_children: Option<bool>,
+    root_session_file: Option<String>,
 ) -> String {
     static CATALOG_FETCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let client = client.clone();
@@ -719,6 +788,21 @@ fn spawn_saved_catalog_fetch(
         CATALOG_FETCH_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
     );
     let request_id = id.clone();
+    // Classify the fetch once (before the command body moves the fields
+    // into the request): the reply uses this to dispatch to the right
+    // catalog-state update on both success and failure.
+    let kind = match (
+        &root_session_file,
+        cursor.is_some(),
+        include_passive_children,
+    ) {
+        (Some(root_file), _, _) => SavedLoadKind::TargetedFamily {
+            root_session_file: root_file.clone(),
+        },
+        (None, true, _) => SavedLoadKind::Continuation,
+        (None, false, Some(true)) => SavedLoadKind::FullPassive,
+        _ => SavedLoadKind::FullReplace,
+    };
     tokio::spawn(async move {
         let saved = client
             .request_supervisor_with_id(
@@ -730,6 +814,8 @@ fn spawn_saved_catalog_fetch(
                     scope: Value::Null,
                     limit,
                     cursor: cursor.clone(),
+                    include_passive_children,
+                    root_session_file,
                     rest: serde_json::Map::default(),
                 },
                 &request_id,
@@ -755,14 +841,16 @@ fn spawn_saved_catalog_fetch(
                                 .unwrap_or_default(),
                             cursor: next.to_string(),
                         }),
-                    continued: cursor.is_some(),
+                    kind,
                 }
             }
             Ok(response) => UiInput::SavedFailed {
                 error: response.error.unwrap_or_else(|| "unknown error".into()),
+                kind,
             },
             Err(error) => UiInput::SavedFailed {
                 error: error.to_string(),
+                kind,
             },
         };
         let _ = ui_tx.send(input);
@@ -846,6 +934,8 @@ async fn run_agents_view_surface(
     mode.saved = saved.sessions;
     mode.saved_catalog_loaded = saved.loaded;
     mode.saved_more = saved.more;
+    mode.loaded_lazy_roots = saved.loaded_lazy_roots;
+    mode.passive_children_loaded_all = saved.passive_children_loaded_all;
     mode.session_activity = session_activity;
     mode.persistent_shells = persistent_shells;
     mode.content_search.supported = client.supports_server_capability(content_search::CAPABILITY);
@@ -887,6 +977,8 @@ async fn run_agents_view_surface(
     // A loaded catalog never re-fetches; a first run - or one whose previous fetch failed - arms
     // the fetch below.
     let mut catalog_request = (!mode.saved_catalog_loaded).then(|| {
+        // Cold open streams roots only; passive children load lazily on
+        // expand or when the user enters search.
         spawn_saved_catalog_fetch(
             &client,
             ui_tx.clone(),
@@ -894,6 +986,8 @@ async fn run_agents_view_surface(
             session_dir.clone(),
             None,
             Some(SAVED_CATALOG_PAGE_FILES),
+            Some(false),
+            None,
         )
     });
     // The heartbeat catalog feeds the rows' `◷ N` badges: the same
@@ -1089,17 +1183,18 @@ async fn run_agents_view_surface(
                 UiInput::SavedLoaded {
                     sessions,
                     more,
-                    continued,
+                    kind,
                 } => {
                     // The final response is the authoritative array: a late frame must not upsert
                     // its un-enriched row over the catalog the response just settled.
                     mode.drop_saved_stream();
                     saved_flush = None;
                     catalog_request = None;
-                    if continued {
-                        mode.upsert_saved(sessions);
-                    } else {
-                        mode.apply_saved_loaded(sessions);
+                    match &kind {
+                        SavedLoadKind::FullReplace => mode.apply_saved_loaded(sessions),
+                        SavedLoadKind::Continuation
+                        | SavedLoadKind::TargetedFamily { .. }
+                        | SavedLoadKind::FullPassive => mode.upsert_saved(sessions),
                     }
                     // The catalog's success retires the failure status (never keep reporting an
                     // unavailable catalog after it loaded).
@@ -1110,20 +1205,62 @@ async fn run_agents_view_surface(
                         mode.status = None;
                     }
                     mode.rebuild_rows();
-                    mode.finish_saved_page(more);
+                    // Pagination state belongs to the root scan: a targeted
+                    // family fetch keeps the existing cursor in place.
+                    match kind {
+                        SavedLoadKind::FullReplace | SavedLoadKind::Continuation => {
+                            mode.finish_saved_page(more);
+                        }
+                        SavedLoadKind::TargetedFamily { root_session_file } => {
+                            mode.finish_targeted_fetch(&root_session_file);
+                        }
+                        SavedLoadKind::FullPassive => {
+                            mode.finish_full_passive_fetch(more);
+                        }
+                    }
                 }
-                UiInput::SavedFailed { error } => {
+                UiInput::SavedFailed { error, kind } => {
                     // The catalog settled on a terminal failure: the anchor's wait ends with it,
                     // the failure keeps the last good rows, and a late frame must not upsert.
-                    mode.drop_saved_stream();
                     saved_flush = None;
                     catalog_request = None;
-                    mode.settle_anchor_wait_on_saved_failure();
-                    mode.saved_fetch_failed = true;
-                    mode.set_status_tone(
-                        &format!("Saved sessions unavailable: {error}"),
-                        StatusTone::Error,
-                    );
+                    match kind {
+                        SavedLoadKind::FullReplace | SavedLoadKind::Continuation => {
+                            mode.drop_saved_stream();
+                            mode.settle_anchor_wait_on_saved_failure();
+                            mode.saved_fetch_failed = true;
+                            mode.set_status_tone(
+                                &format!("Saved sessions unavailable: {error}"),
+                                StatusTone::Error,
+                            );
+                        }
+                        SavedLoadKind::TargetedFamily { .. } => {
+                            // A targeted fetch failure does not wipe the
+                            // root pagination: the user can expand again
+                            // to retry; the status line reports the loss.
+                            mode.drop_saved_stream();
+                            mode.set_status_tone(
+                                &format!("Expand failed: {error}"),
+                                StatusTone::Error,
+                            );
+                        }
+                        SavedLoadKind::FullPassive => {
+                            // The search's passive fetch failed:
+                            // release the in-flight guard but gate the
+                            // retry so the next keystroke does not
+                            // loop the fetch on a down daemon. The
+                            // existing pagination cursor stays; the
+                            // search still filters the loaded roots.
+                            mode.drop_saved_stream();
+                            mode.full_passive_fetch_in_flight = false;
+                            mode.full_passive_fetch_failed = true;
+                            mode.pending_shell_open = None;
+                            mode.set_status_tone(
+                                &format!("Subagent search unavailable: {error}"),
+                                StatusTone::Error,
+                            );
+                        }
+                    }
                 }
                 // Only the newest fetch applies (TS
                 // `heartbeatCatalogGeneration`): responses can reorder.
@@ -1400,6 +1537,8 @@ async fn run_agents_view_surface(
                 session_dir.clone(),
                 None,
                 Some(SAVED_CATALOG_PAGE_FILES),
+                Some(false),
+                None,
             ));
             // A superseded fetch's stream stops applying: the new fetch owns the
             // catalog.
@@ -1409,15 +1548,17 @@ async fn run_agents_view_surface(
         // The unfolded rest of the store: a scroll near the list's end fetches the next page, a
         // search fetches all of it (its rows stream in as they fold).
         if catalog_request.is_none() {
-            if let Some((cursor, limit)) = mode.next_saved_fetch() {
+            if let Some(request) = mode.next_saved_fetch() {
                 mode.saved_page_requested = false;
                 catalog_request = Some(spawn_saved_catalog_fetch(
                     &client,
                     ui_tx.clone(),
                     cwd.clone(),
                     session_dir.clone(),
-                    Some(cursor),
-                    limit,
+                    request.cursor,
+                    request.limit,
+                    request.include_passive_children,
+                    request.root_session_file,
                 ));
             }
         }
@@ -1521,6 +1662,8 @@ async fn run_agents_view_surface(
                 sessions: mode.saved.clone(),
                 loaded: mode.saved_catalog_loaded,
                 more: mode.saved_more.clone(),
+                loaded_lazy_roots: std::mem::take(&mut mode.loaded_lazy_roots),
+                passive_children_loaded_all: mode.passive_children_loaded_all,
             },
             session_activity: std::mem::take(&mut mode.session_activity),
             persistent_shells: std::mem::take(&mut mode.persistent_shells),

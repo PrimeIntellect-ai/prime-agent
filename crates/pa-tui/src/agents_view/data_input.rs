@@ -6,8 +6,8 @@ use super::{
     filter_unified_sessions, parse_search_query, reconcile_unified_sessions, resolve_selection,
     scope_ancestors, scope_root, scope_to_subtree, subtree_contains, AgentsDetailMode,
     AgentsViewMode, AgentsViewRow, AgentsViewScope, Composer, OpenedRow, PathBuf,
-    PressedMouseClick, RowKind, SavedMore, ScopeRoot, SelectionEdge, SelectionKey,
-    SessionSelection, Value, ANCHOR_LOADING_HINT, SAVED_CATALOG_PAGE_FILES,
+    PressedMouseClick, RowKind, SavedCatalogRequest, SavedMore, ScopeRoot, SelectionEdge,
+    SelectionKey, SessionSelection, Value, ANCHOR_LOADING_HINT, SAVED_CATALOG_PAGE_FILES,
 };
 
 impl AgentsViewMode {
@@ -358,16 +358,56 @@ impl AgentsViewMode {
     /// The next fetch of the unfolded store, as its cursor and file limit: a search wants the
     /// whole rest, a selection within a page step of the list's end wants the next page. A
     /// failed fetch waits for the query-change retry.
-    pub(super) fn next_saved_fetch(&self) -> Option<(String, Option<u64>)> {
+    pub(super) fn next_saved_fetch(&mut self) -> Option<SavedCatalogRequest> {
+        // The search fetch runs once per view: a non-empty query (or a
+        // scoped shell open) that has not yet pulled passive descendants
+        // across every root queues one bulk fetch. The guard prevents a
+        // second keystroke from firing the walk twice. Once drained
+        // (`passive_children_loaded_all`), the full catalog is in hand
+        // and the fetch is retired.
+        let needs_passive_scope =
+            !self.query.trim().is_empty() || self.pending_shell_open.is_some();
+        if needs_passive_scope
+            && !self.passive_children_loaded_all
+            && !self.full_passive_fetch_in_flight
+            && !self.full_passive_fetch_failed
+        {
+            self.full_passive_fetch_in_flight = true;
+            return Some(SavedCatalogRequest {
+                cursor: None,
+                limit: None,
+                include_passive_children: Some(true),
+                root_session_file: None,
+            });
+        }
+        // Lazy fetches the Agents view queues on expand run before any
+        // cursor walk. A root whose passive children already loaded (via
+        // a previous targeted fetch or the full-passive search fetch)
+        // skips the queue below.
+        while let Some(root_file) = self.lazy_root_fetches.first() {
+            if self.passive_children_loaded_all || self.loaded_lazy_roots.contains(root_file) {
+                self.lazy_root_fetches.remove(0);
+                continue;
+            }
+            let root_file = self.lazy_root_fetches.remove(0);
+            return Some(SavedCatalogRequest {
+                cursor: None,
+                limit: None,
+                include_passive_children: None,
+                root_session_file: Some(root_file),
+            });
+        }
         let more = self
             .saved_more
             .as_ref()
             .filter(|_| !self.saved_fetch_failed)?;
-        if !self.query.trim().is_empty() || self.pending_shell_open.is_some() {
-            return Some((more.cursor.clone(), None));
-        }
         if self.anchor_selection_pending {
-            return Some((more.cursor.clone(), Some(SAVED_CATALOG_PAGE_FILES)));
+            return Some(SavedCatalogRequest {
+                cursor: Some(more.cursor.clone()),
+                limit: Some(SAVED_CATALOG_PAGE_FILES),
+                include_passive_children: Some(false),
+                root_session_file: None,
+            });
         }
         if !self.saved_page_requested {
             return None;
@@ -377,8 +417,33 @@ impl AgentsViewMode {
             .iter()
             .rposition(AgentsViewRow::selectable)
             .unwrap_or(0);
-        (self.selected + self.page_step() >= last)
-            .then(|| (more.cursor.clone(), Some(SAVED_CATALOG_PAGE_FILES)))
+        (self.selected + self.page_step() >= last).then(|| SavedCatalogRequest {
+            cursor: Some(more.cursor.clone()),
+            limit: Some(SAVED_CATALOG_PAGE_FILES),
+            include_passive_children: Some(false),
+            root_session_file: None,
+        })
+    }
+
+    /// A targeted family fetch landed: mark the root as loaded so a
+    /// second expand does not re-fire the walk.
+    pub(super) fn finish_targeted_fetch(&mut self, root_session_file: &str) {
+        self.loaded_lazy_roots.insert(root_session_file.to_string());
+    }
+
+    /// The one-shot full-passive fetch landed: subsequent searches skip
+    /// the walk, already-loaded root markers absorb into it, and the
+    /// response's `more` replaces the paged cursor (the walk drained the
+    /// store when `more` is `None`).
+    pub(super) fn finish_full_passive_fetch(&mut self, more: Option<SavedMore>) {
+        self.full_passive_fetch_in_flight = false;
+        self.passive_children_loaded_all = true;
+        self.full_passive_fetch_failed = false;
+        self.loaded_lazy_roots.clear();
+        self.saved_more = more;
+        self.saved_fetch_failed = false;
+        self.settle_carried_anchor();
+        self.settle_pending_shell_open();
     }
 
     pub(super) fn settle_carried_anchor(&mut self) {
@@ -427,6 +492,9 @@ impl AgentsViewMode {
         self.content_search
             .arm(self.query.trim(), tokio::time::Instant::now());
         self.saved_query_rearm = self.saved_fetch_failed;
+        // Any explicit query change rearms the full-passive fetch
+        // (a previously-failed fetch retries on the next search).
+        self.full_passive_fetch_failed = false;
         self.end_anchor_wait();
         if was_empty {
             self.search_return = self
@@ -472,7 +540,14 @@ impl AgentsViewMode {
         if rearm {
             self.saved_fetch_failed = false;
         }
-        rearm && self.saved_more.is_none()
+        // The search's full-passive fetch (fired below via
+        // `next_saved_fetch` when the query goes non-empty) supersedes
+        // the cold-open retry: the one walk loads roots and passive
+        // descendants together, so a separate rearm would run twice.
+        let full_passive_pending = (!self.query.trim().is_empty()
+            || self.pending_shell_open.is_some())
+            && !self.passive_children_loaded_all;
+        rearm && self.saved_more.is_none() && !full_passive_pending
     }
 
     /// The loading hint belongs to the wait alone: ending the wait by either arm drops it, so the

@@ -20,6 +20,7 @@ mod heartbeat_badge;
 mod hints_render;
 mod hover_band;
 mod key_bindings;
+mod lazy_family_fetch;
 mod notices;
 mod origin_return;
 mod progress_note;

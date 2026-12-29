@@ -38,6 +38,7 @@ pub(crate) mod bash_notices;
 pub mod board_mentions;
 pub(crate) mod boot_reap;
 pub mod branch_navigation;
+pub(crate) mod catalog_index;
 pub(crate) mod child_status_notices;
 mod compact_autorefine;
 pub mod compaction;

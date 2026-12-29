@@ -50,6 +50,27 @@ impl AgentsViewMode {
         };
         if !self.expanded_parents.remove(&target) {
             self.expanded_parents.insert(target);
+            // Expanding a collapsed root that still has unloaded passive
+            // children arms a targeted family fetch: the cold Agents view
+            // opens with roots-only rows, so this is where the subtree lands.
+            // A root whose passive descendants already loaded (a previous
+            // targeted fetch, or the search's full-passive sweep) skips
+            // the queue below.
+            if row.kind != RowKind::SubagentSummary && !self.passive_children_loaded_all {
+                if let Some(path) = row
+                    .summary
+                    .get("sessionFile")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|path| !path.is_empty())
+                {
+                    if row.descendant_count > 0
+                        && !self.loaded_lazy_roots.contains(path)
+                        && !self.lazy_root_fetches.iter().any(|queued| queued == path)
+                    {
+                        self.lazy_root_fetches.push(path.to_string());
+                    }
+                }
+            }
         }
         self.rebuild_rows();
     }

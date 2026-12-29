@@ -20,7 +20,7 @@ use pa_core::session_engine::compaction_exec::{add_assistant_usage, subtract_ass
 /// `Eq` is manual: `cost` is the f64 under `JsNumber`, and JSON numbers are
 /// always finite (a NaN never round-trips `serde_json`), so equality is
 /// total.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUsageSummary {
     pub input_tokens: u64,

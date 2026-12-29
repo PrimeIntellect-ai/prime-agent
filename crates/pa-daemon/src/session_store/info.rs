@@ -9,7 +9,8 @@ use super::{
 };
 
 /// The durable metadata the daemon list surfaces for one session file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub path: PathBuf,
     pub id: String,
