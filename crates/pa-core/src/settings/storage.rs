@@ -9,6 +9,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::file_read_cache::{FileIdentity, FileReadCache};
+
 pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
 /// Upper bound on a project settings document, which comes from the checkout.
@@ -182,64 +184,9 @@ fn process_lock(path: &Path) -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The stat identity a cached read is validated against: device, inode, mtime
-/// (nanoseconds), and length — every known writer changes one, so a match means
-/// the cached content is byte-identical to a locked read right now.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    dev: u64,
-    ino: u64,
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    len: u64,
-}
-
-// The fallible non-Unix twin pins the Option shape across
-// platforms - unwrapping only this arm would split the contract.
-#[allow(clippy::unnecessary_wraps)]
-#[cfg(unix)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    Some(FileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-        mtime_sec: metadata.mtime(),
-        mtime_nsec: metadata.mtime_nsec(),
-        len: metadata.len(),
-    })
-}
-
-#[cfg(windows)]
-fn stat_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
-    let modified = metadata.modified().ok()?;
-    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(FileIdentity {
-        dev: 0,
-        ino: 0,
-        mtime_sec: since.as_secs() as i64,
-        mtime_nsec: i64::from(since.subsec_nanos()),
-        len: metadata.len(),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn stat_identity(_metadata: &fs::Metadata) -> Option<FileIdentity> {
-    None
-}
-
-/// One validated document read held in the process-wide read-through cache.
-struct CachedRead {
-    identity: FileIdentity,
-    content: String,
-}
-
 /// Validated content per settings document, process-wide: the read-through cache
 /// for [`FileSettingsStorage::read`]; a stale stat identity simply misses and re-reads.
-static READ_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedRead>>> = OnceLock::new();
-
-fn read_cache() -> &'static Mutex<HashMap<PathBuf, CachedRead>> {
-    READ_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+static READ_CACHE: FileReadCache<String> = FileReadCache::new();
 
 impl SettingsStorage for FileSettingsStorage {
     /// The consolidated read arm: on a cache hit, one `stat` and the cached content;
@@ -248,37 +195,18 @@ impl SettingsStorage for FileSettingsStorage {
     fn read(&self, scope: SettingsScope) -> Result<Option<String>> {
         let path = &self.target(scope)?;
         let _process_guard = process_lock(path);
-        let now_identity = fs::metadata(path)
-            .ok()
-            .and_then(|metadata| stat_identity(&metadata));
         // No file: `with_lock`'s read arm delivers `None` without a lock
         // protocol, and so does this.
-        let Some(identity) = now_identity else {
+        let Some(identity) = FileIdentity::from_path(path) else {
             return Ok(None);
         };
-        {
-            let cache = read_cache()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(path) {
-                if entry.identity == identity {
-                    return Ok(Some(entry.content.clone()));
-                }
-            }
+        if let Some(content) = READ_CACHE.get(path, identity) {
+            return Ok(Some(content));
         }
         let guard = Self::acquire_lock(path)?;
         let content = read_document(scope, path)?;
         drop(guard);
-        read_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                path.clone(),
-                CachedRead {
-                    identity,
-                    content: content.clone(),
-                },
-            );
+        READ_CACHE.insert(path.clone(), identity, content.clone());
         Ok(Some(content))
     }
 
