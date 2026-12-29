@@ -61,6 +61,7 @@ impl AgentView {
                 // Settled blocks replay from the entry's render cache.
                 let caches = self.md_caches.borrow();
                 let empty = crate::markdown::MarkdownBlockCache::default();
+                let link_base_url = url::Url::from_directory_path(&self.chrome.cwd).ok();
                 crate::chat::assistant_row_count(
                     message,
                     detail,
@@ -68,6 +69,10 @@ impl AgentView {
                     &self.code_block_indent,
                     width,
                     preceded_by_tool,
+                    self.show_images,
+                    self.image_protocol,
+                    self.image_cell_px,
+                    link_base_url.as_ref(),
                     caches.get(&index).unwrap_or(&empty),
                 )
             }

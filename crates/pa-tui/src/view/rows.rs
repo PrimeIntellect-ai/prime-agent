@@ -172,6 +172,10 @@ impl AgentView {
                 let mut md = crate::markdown::MarkdownStyle::from_theme(&self.theme);
                 md.code_block_indent.clone_from(&self.code_block_indent);
                 md.link_base_url = url::Url::from_directory_path(&self.chrome.cwd).ok();
+                md.show_images = self.show_images;
+                md.image_protocol = Some(self.image_protocol);
+                md.image_cell_px = self.image_cell_px;
+                md.enable_image_blocks = true;
                 // The per-entry block cache (TS's per-component `blockCache`): a streaming
                 // message's settled blocks replay per frame; a settled message drops the copy.
                 if message.streaming {

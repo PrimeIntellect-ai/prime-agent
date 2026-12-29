@@ -19,15 +19,40 @@ impl AgentView {
         if self.terminal_rows != height as u16 {
             self.set_terminal_rows(height as u16);
         }
-        // The fullscreen compose forces image components to their textual fallback: re-emitting
-        // an image placement each repaint would corrupt the display.
-        let frame = crate::image_component::with_fullscreen_image_fallback(|| {
+        // Real pixel Markdown images paint through the renderer's post-draw pass when a
+        // Kitty/iTerm2 protocol is active; the fullscreen fallback guard stays in place for
+        // the no-protocol path so the frame rows match the text-only paint 1:1. Headless and
+        // scrollback-flush callers set `image_protocol = None` and never enter pixel mode.
+        let frame = if matches!(
+            self.image_protocol,
+            crate::terminal_image::ImageProtocol::None
+        ) {
+            crate::image_component::with_fullscreen_image_fallback(|| {
+                self.render_frame_inner(width, height)
+            })
+        } else {
             self.render_frame_inner(width, height)
-        });
+        };
+        // Pixel placements landing inside the chat viewport (top bar excluded, dock excluded)
+        // are recorded for the renderer; any open overlay suppresses placements so images
+        // never float on top of /settings, /agents, or pickers.
+        self.frame_image_placements = if self.overlay.is_some() {
+            Vec::new()
+        } else {
+            collect_frame_image_placements(&frame, &self.window_range())
+        };
         // The composed frame is the click surface (TS `hyperlinkAt` reads the last painted
         // frame's OSC 8 sequences): one scan serves every pane.
         self.frame_links = crate::hyperlinks::frame_link_ranges(&frame);
         frame
+    }
+
+    /// The viewport rows the chat window occupies within the frame
+    /// (top bar above, dock below). Rows outside this range cannot
+    /// host a pixel image placement without clipping.
+    fn window_range(&self) -> std::ops::Range<usize> {
+        let start = crate::selection::HEADER_ROWS;
+        start..start + self.window_rows
     }
 
     fn render_frame_inner(&mut self, width: usize, height: usize) -> Vec<Line> {
@@ -390,4 +415,77 @@ pub(super) fn composite_follow_hint(row: &Line, label: &str, width: usize) -> Li
         true,
     ));
     out
+}
+
+/// Scan `frame` for pixel image placement markers and resolve each
+/// one to its screen coordinates, keeping only placements whose
+/// ENTIRE vertical span (minus the dim caption) sits inside the chat
+/// viewport. The caption's row can fall outside the window (the
+/// caller clips frame rows to the window in the paint pass).
+fn collect_frame_image_placements(
+    frame: &[crate::Line],
+    chat_window: &std::ops::Range<usize>,
+) -> Vec<crate::terminal_image::ScreenImagePlacement> {
+    let mut out = Vec::new();
+    for (row_idx, line) in frame.iter().enumerate() {
+        let Some(placement) = crate::terminal_image::line_placement(line) else {
+            continue;
+        };
+        let rows = placement.rows as usize;
+        // The marker sits on the first image row; `row_idx + rows` is
+        // one past the last pixel row (the caption lives one row below).
+        if row_idx < chat_window.start || row_idx + rows > chat_window.end {
+            continue;
+        }
+        out.push(crate::terminal_image::ScreenImagePlacement {
+            path: placement.path,
+            identity: placement.identity,
+            mime_type: placement.mime_type,
+            cols: placement.cols,
+            rows: placement.rows,
+            #[allow(clippy::cast_possible_truncation)]
+            screen_y: row_idx as u16,
+            screen_x: 0,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod image_placement_tests {
+    use super::*;
+    use crate::terminal_image::{encode_placement_marker, ImageIdentity, PendingImagePlacement};
+
+    fn make_image_frame(total_rows: u16, start_row: usize, frame_len: usize) -> Vec<Line> {
+        let mut frame: Vec<Line> = (0..frame_len).map(|_| vec![Span::raw("text")]).collect();
+        if start_row < frame_len {
+            let p = PendingImagePlacement {
+                path: std::path::PathBuf::from("/tmp/plot.png"),
+                identity: ImageIdentity {
+                    len: 100,
+                    mtime_secs: 1,
+                    mtime_nanos: 0,
+                },
+                mime_type: "image/png",
+                cols: 40,
+                rows: total_rows,
+            };
+            frame[start_row] = vec![Span::raw(encode_placement_marker(&p)), Span::raw(" ")];
+        }
+        frame
+    }
+
+    #[test]
+    fn collect_keeps_only_placements_fully_inside_the_chat_window() {
+        let frame = make_image_frame(10, 2, 20);
+        // Top scrolled out (window starts at 5) -> skipped.
+        assert!(collect_frame_image_placements(&frame, &(5..15)).is_empty());
+        // Bottom clipped (window ends at 8) -> skipped.
+        assert!(collect_frame_image_placements(&frame, &(1..8)).is_empty());
+        // Fully inside 1..15 -> emitted at screen_y 2.
+        let full = collect_frame_image_placements(&frame, &(1..15));
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].screen_y, 2);
+        assert_eq!(full[0].rows, 10);
+    }
 }

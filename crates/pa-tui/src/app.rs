@@ -331,6 +331,18 @@ pub(crate) fn draw(
     // Always release the terminal's pending update, including on paint errors.
     crossterm::execute!(stdout(), terminal::EndSynchronizedUpdate)?;
     painted?;
+    // Pixel image placements paint AFTER the ratatui frame — the Kitty / iTerm2 escapes
+    // land on cells ratatui has just blanked, so they stay visible until a later paint
+    // writes over them. The diff against the last cycle skips re-emission when nothing
+    // moved (ratatui keeps the blank cells blank, Kitty keeps the image shown).
+    let current_placements = view.frame_image_placements().to_vec();
+    let previous_placements = std::mem::take(&mut view.last_painted_placements);
+    let painted_placements = crate::terminal_image::paint_image_placements(
+        view.image_protocol,
+        &previous_placements,
+        &current_placements,
+    )?;
+    view.last_painted_placements = painted_placements;
     if mounting {
         // Mode setup flushes stdout, so it must follow the completed first paint.
         crate::enhanced_keys::enable(&mut stdout())?;

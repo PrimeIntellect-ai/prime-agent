@@ -207,12 +207,15 @@ pub(crate) fn highlight_line(line: &Line, from: usize, to: usize) -> Line {
     out
 }
 
-/// Plain text of a rendered row: styling, OSC zone markers, and hyperlinks stripped, spans joined.
+/// Plain text of a rendered row: styling, OSC zone markers,
+/// hyperlinks, and any residual escape sequences (the pixel image
+/// placement APC marker among them) stripped, spans joined.
 fn row_text(line: &[Span]) -> String {
     let mut stripped = line.to_vec();
     crate::osc133::strip(&mut stripped);
     crate::hyperlinks::strip_osc8(&mut stripped);
-    stripped.iter().map(|s| s.content.as_str()).collect()
+    let joined: String = stripped.iter().map(|s| s.content.as_str()).collect();
+    crate::ansi::strip_ansi(&joined)
 }
 
 /// Slice plain text by visible column (the text counterpart of

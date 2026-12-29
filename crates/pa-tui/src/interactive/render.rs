@@ -322,6 +322,10 @@ impl Renderer {
     fn suspend(&mut self, view: &mut AgentView) -> Result<()> {
         match self {
             Renderer::Terminal { .. } => {
+                // Any active Kitty placements stand down BEFORE the terminal is handed back
+                // to the shell; a leftover placement would hover over the suspended command.
+                let _ = crate::terminal_image::clear_image_placements(view.image_protocol);
+                view.last_painted_placements.clear();
                 let _ = crate::mouse_tracking::disable(&mut std::io::stdout());
                 // The raw-mode bracket takes the enhanced-key modes with it; `resume` re-enables
                 // both.
@@ -478,6 +482,10 @@ impl Renderer {
         // next surface's probe — never released here.
         if !preserve_alt_screen && self.is_terminal() {
             crate::enhanced_keys::release_for_exit();
+            // Clear any live Kitty placements so the parent shell does not inherit a
+            // hovering image after the TUI exits.
+            let _ = crate::terminal_image::clear_image_placements(view.image_protocol);
+            view.last_painted_placements.clear();
         }
         // The surface's input reader stands down FIRST: the drain below reads the tty through
         // crossterm's global event-reader lock, and a parked reader would hold it — the wake makes

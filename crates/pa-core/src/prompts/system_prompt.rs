@@ -314,6 +314,12 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
     } else {
         "Image input: this model cannot see images; `attach_image` errors for it.".to_string()
     });
+    if options.settings.get_show_images() {
+        lines.push(
+            "Inline images: write a standalone Markdown image line (`![caption](/path/to/image.png)`) in a reply to render a local PNG inline in chat on supported terminals (other terminals show a metadata line)."
+                .to_string(),
+        );
+    }
     lines.join("\n")
 }
 
@@ -809,6 +815,16 @@ mod tests {
         let prompt = build_system_prompt(&options);
         assert!(prompt.contains("Image input: images are disabled by settings"));
         assert!(!prompt.contains("this model can see images"));
+    }
+
+    #[test]
+    fn inline_images_line_follows_show_images_setting() {
+        let mut fixture = Fixture::new();
+        let default_prompt = build_system_prompt(&fixture.options());
+        assert!(default_prompt.contains("Inline images: write a standalone Markdown image line"));
+        fixture.settings.set_show_images(false).unwrap();
+        let hidden_prompt = build_system_prompt(&fixture.options());
+        assert!(!hidden_prompt.contains("Inline images:"));
     }
 
     #[test]

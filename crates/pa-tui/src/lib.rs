@@ -109,7 +109,7 @@ pub mod side_question;
 pub mod snapshot;
 pub mod subagents;
 mod suspend;
-mod terminal_image;
+pub mod terminal_image;
 pub mod theme;
 pub mod toast;
 pub mod tool_card;

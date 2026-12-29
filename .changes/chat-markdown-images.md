@@ -1,0 +1,1 @@
+- Render standalone local Markdown images (`![alt](path)`) inline in chat via Kitty graphics and iTerm2 inline images on supported terminals, falling back to a one-line metadata placeholder on unsupported terminals or when `showImages` is disabled.

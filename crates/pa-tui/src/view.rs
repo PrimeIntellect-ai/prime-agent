@@ -128,6 +128,15 @@ pub struct AgentView {
     /// The `terminal.showImages` setting (default true): image blocks
     /// render metadata rows when set, `[Image: ...]` placeholders otherwise.
     pub show_images: bool,
+    /// The host terminal's inline image protocol — set once by the
+    /// interactive renderer so assistant-block Markdown images paint
+    /// as real pixels instead of a one-line placeholder. Headless and
+    /// scrollback-flush paths keep the `None` default.
+    pub image_protocol: crate::terminal_image::ImageProtocol,
+    /// Reported pixel size of one terminal cell at the current
+    /// window, refreshed once per interactive mount so the pixel
+    /// layout math never queries the TTY mid-paint.
+    pub image_cell_px: (u16, u16),
     /// The `showHardwareCursor` setting (TS default false): frame paints
     /// never drag a visible cursor across the pane.
     pub show_hardware_cursor: bool,
@@ -191,6 +200,16 @@ pub struct AgentView {
     /// The last composed frame's clickable link ranges: the click
     /// dispatch resolves a screen cell to its URL through these.
     pub(crate) frame_links: Vec<crate::hyperlinks::LinkRange>,
+    /// Pixel image placements emitted by the last `render_frame` pass
+    /// that fit cleanly inside the chat viewport (top bar and dock
+    /// excluded). The interactive renderer reads these right after
+    /// `term.draw` to drive its Kitty / iTerm2 placement emission.
+    pub(crate) frame_image_placements: Vec<crate::terminal_image::ScreenImagePlacement>,
+    /// Placements emitted by the LAST paint cycle — the diff base so
+    /// repeated paints with an unchanged image list skip the Kitty /
+    /// iTerm2 escape bytes (the terminal keeps the image visible as
+    /// long as the cells stay blank).
+    pub(crate) last_painted_placements: Vec<crate::terminal_image::ScreenImagePlacement>,
     /// In-app mouse text selection state: anchor/head points, the mode,
     /// and the frame snapshot.
     pub(crate) selection: crate::selection::SelectionState,
@@ -401,6 +420,8 @@ impl AgentView {
             overlay: None,
             side_pane: None,
             show_images: true,
+            image_protocol: crate::terminal_image::ImageProtocol::None,
+            image_cell_px: (10, 20),
             show_hardware_cursor: false,
             splash_suppressed: false,
             older_history_loading: false,
@@ -427,6 +448,8 @@ impl AgentView {
             flushed_frame: Vec::new(),
             frame_rows: 0,
             frame_links: Vec::new(),
+            frame_image_placements: Vec::new(),
+            last_painted_placements: Vec::new(),
             selection: crate::selection::SelectionState::default(),
             selection_restyle: restyle::SelectionRestyle::default(),
             sparse_mutation: None,
@@ -442,6 +465,39 @@ impl AgentView {
 
     pub fn set_terminal_rows(&mut self, rows: u16) {
         self.terminal_rows = rows;
+    }
+
+    /// Configure the host terminal's inline image protocol and pixel
+    /// cell size (the interactive renderer sets these once at mount
+    /// and on a resize). Setting the protocol invalidates the layout
+    /// cache so cached rows do not mix fallback and pixel sizes.
+    pub fn set_image_surface(
+        &mut self,
+        protocol: crate::terminal_image::ImageProtocol,
+        cell_px: (u16, u16),
+    ) {
+        if self.image_protocol == protocol && self.image_cell_px == cell_px {
+            return;
+        }
+        self.image_protocol = protocol;
+        self.image_cell_px = cell_px;
+        self.invalidate_image_layout();
+    }
+
+    /// Drop cached layout state so the next `prepare_layout` reseeds
+    /// entry rows with the new image geometry: the layout-options
+    /// mismatch there already covers entry heights, markdown caches,
+    /// and sparse bookkeeping.
+    fn invalidate_image_layout(&mut self) {
+        self.layout_options = None;
+    }
+
+    /// The pixel image placements the last `render_frame` recorded —
+    /// whole-image-fits-in-viewport only (the compose pass skips rows
+    /// that would clip over the top bar or editor dock).
+    #[must_use]
+    pub fn frame_image_placements(&self) -> &[crate::terminal_image::ScreenImagePlacement] {
+        &self.frame_image_placements
     }
 
     /// Append one chat component (no cached layout yet). A paused window

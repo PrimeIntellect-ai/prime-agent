@@ -37,6 +37,9 @@ pub(super) const THINKING_CACHE_TAG: &str = "dim";
 
 pub(super) fn thinking_style(md: &MarkdownStyle, theme: &Theme) -> MarkdownStyle {
     let mut md = md.clone();
+    // Thinking blocks never render inline Markdown images: they fall
+    // back to the normal inline text just like user messages.
+    md.enable_image_blocks = false;
     let dim = theme.fg_style(ThemeColor::Dim);
     // TS `getThinkingMarkdownTheme` replaces `highlightCode` with uniform
     // dim lines: the thinking code blocks never highlight.
@@ -67,6 +70,10 @@ pub(crate) fn user_block_row_count(
     markdown_row_count(&mask.text, width.saturating_sub(4).max(1), &md).max(1) + 2
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "every input the markdown style assembly needs: theme + indent, width, surrounding tool activity, image settings, and the block cache"
+)]
 pub(crate) fn assistant_row_count(
     message: &AssistantMessage,
     detail: Detail,
@@ -74,12 +81,21 @@ pub(crate) fn assistant_row_count(
     code_block_indent: &str,
     width: usize,
     preceded_by_tool_activity: bool,
+    show_images: bool,
+    image_protocol: crate::terminal_image::ImageProtocol,
+    image_cell_px: (u16, u16),
+    link_base_url: Option<&url::Url>,
     cache: &MarkdownBlockCache,
 ) -> usize {
     let blocks = visible_blocks(message, detail);
     let mut count = usize::from(!blocks.is_empty());
     let mut md = MarkdownStyle::from_theme(theme);
     code_block_indent.clone_into(&mut md.code_block_indent);
+    md.show_images = show_images;
+    md.image_protocol = Some(image_protocol);
+    md.image_cell_px = image_cell_px;
+    md.link_base_url = link_base_url.cloned();
+    md.enable_image_blocks = true;
     let content_width = width.saturating_sub(2).max(1);
     for (index, block) in blocks.iter().enumerate() {
         match block {
