@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::lineage::{depth_consistent_parent, is_subagent_descendant};
+use super::lineage::{has_depth_consistent_parent, is_subagent_descendant, parent_depth_facts};
 use super::{
     session_model, session_title, ActivityCounts, AgentsViewRow, AgentsViewScope, Rollup, RowKind,
     RowTokens, SessionActivity, SUMMARY_ROW_PREFIX,
@@ -52,18 +52,25 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
     anchor: Option<&str>,
 ) -> Vec<AgentsViewRow> {
     let now = now_ms();
+    // The summary clone and the O(N²) parent scan each row previously paid
+    // (`summary_for_record` clones the daemon summary and enriches saved fields; the agent-kind
+    // check scanned every record) are hoisted to one pre-pass: `summaries` caches the enrich
+    // and `parent_facts` turns the inner scan into an O(1) lookup.
+    let summaries: Vec<Value> = records.iter().map(summary_for_record).collect();
+    let parent_facts = parent_depth_facts(records);
     // The scope root's keys, used to lift its direct children to top-level rows.
     let scope_root = scope.and_then(|scope| {
         records
             .iter()
-            .position(|record| {
-                let summary = summary_for_record(record);
+            .enumerate()
+            .find(|(index, _)| {
+                let summary = &summaries[*index];
                 let session = summary.get("sessionId").and_then(Value::as_str);
                 let active = summary.get("activeSessionId").and_then(Value::as_str);
                 scope.session_id.as_deref() == session
                     || scope.active_session_id.as_deref() == active
             })
-            .map(|root| (root, records[root].aliases.clone()))
+            .map(|(root, _)| (root, records[root].aliases.clone()))
     });
     let is_direct_scope_child = |summary: &Value| {
         scope_root.as_ref().is_some_and(|(_, keys)| {
@@ -74,18 +81,15 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
     };
     let mut base: Vec<BaseRow> = Vec::with_capacity(records.len());
     for (position, record) in records.iter().enumerate() {
-        let summary = summary_for_record(record);
+        let summary = &summaries[position];
         // The Decision API child (`decisionChild`): a System 1 server the
         // user never interacts with — no row renders, while its record
         // stays in the rollups so the parent's spend still covers it.
-        if is_decision_child_summary(&summary) {
+        if is_decision_child_summary(summary) {
             continue;
         }
-        let kind = if !is_direct_scope_child(&summary)
-            && (is_subagent_summary(&summary)
-                || records
-                    .iter()
-                    .any(|parent| depth_consistent_parent(&summary, parent)))
+        let kind = if !is_direct_scope_child(summary)
+            && (is_subagent_summary(summary) || has_depth_consistent_parent(summary, &parent_facts))
         {
             RowKind::Subagent
         } else {
@@ -110,7 +114,7 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
             now,
         );
         let rollup = rollups.get(&record.identity).copied().unwrap_or_default();
-        let model = session_model(&summary);
+        let model = session_model(summary);
         let live = match summary.get("activeSessionId").and_then(Value::as_str) {
             Some(active) => activity.live.get(active).copied().unwrap_or_default(),
             // Without a live kernel, the catalog row's stored factory specs.
@@ -143,13 +147,12 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
             section: record.section,
             search_score: record.search_score,
             identity: record.identity.clone(),
-            title: session_title(&summary),
+            title: session_title(summary),
             model,
             age,
-            total_cost: summary_cost(&summary, "totalUsage"),
-            descendant_cost: (summary_cost(&summary, "totalUsage")
-                - summary_cost(&summary, "usage"))
-            .max(0.0),
+            total_cost: summary_cost(summary, "totalUsage"),
+            descendant_cost: (summary_cost(summary, "totalUsage") - summary_cost(summary, "usage"))
+                .max(0.0),
             total_tokens: summary.get("totalUsage").map(RowTokens::of),
             descendant_tokens: summary.get("totalUsage").and_then(|total| {
                 let own = summary.get("usage").map(RowTokens::of).unwrap_or_default();
@@ -158,7 +161,7 @@ pub(crate) fn build_rows<S: std::hash::BuildHasher + Default>(
             descendant_count: rollup.descendant_count,
             running_subagent_count: 0,
             activity,
-            summary,
+            summary: summary.clone(),
             record: position,
         });
     }

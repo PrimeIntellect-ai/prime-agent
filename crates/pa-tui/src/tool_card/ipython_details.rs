@@ -8,43 +8,47 @@ use serde_json::{json, Value};
 
 use crate::chat::ChatEntry;
 
-/// Parsed `details` of one ipython execution result.
-pub(crate) struct IpythonDetails {
+/// Parsed `details` of one ipython execution result. The parse borrows from the source
+/// `Value`: cards render twice per frame (count + paint), and cloning the full stdout/stderr/
+/// result strings and the diff and sent-agent-message arrays per call grew with the cell's
+/// output size. `inbox_messages` keeps the raw array so the transcript rows decode lazily, only
+/// on the paint path that actually renders them.
+pub(crate) struct IpythonDetails<'a> {
     pub(crate) duration_ms: Option<f64>,
-    pub(crate) status: Option<String>,
-    pub(crate) error_ename: Option<String>,
-    pub(crate) stdout: Option<String>,
-    pub(crate) stderr: Option<String>,
-    pub(crate) result: Option<String>,
-    pub(crate) background_output: Option<String>,
-    pub(crate) error: Option<IpythonError>,
-    pub(crate) diffs: Vec<Value>,
-    pub(crate) sent_agent_messages: Vec<Value>,
-    pub(crate) bash_commands: Option<BashCommands>,
-    pub(crate) transcript_reads: Vec<TranscriptRead>,
-    /// The messages the cell's `rlm.inbox.read` calls returned, decoded as
-    /// the transcript rows they replaced.
-    pub(crate) inbox_messages: Vec<ChatEntry>,
+    pub(crate) status: Option<&'a str>,
+    pub(crate) error_ename: Option<&'a str>,
+    pub(crate) stdout: Option<&'a str>,
+    pub(crate) stderr: Option<&'a str>,
+    pub(crate) result: Option<&'a str>,
+    pub(crate) background_output: Option<&'a str>,
+    pub(crate) error: Option<IpythonError<'a>>,
+    pub(crate) diffs: &'a [Value],
+    pub(crate) sent_agent_messages: &'a [Value],
+    pub(crate) bash_commands: Option<BashCommands<'a>>,
+    pub(crate) transcript_reads: Vec<TranscriptRead<'a>>,
+    /// The raw `inboxMessages` array; [`inbox_message_entries`] turns each entry into the
+    /// transcript row it replaced, on the render path only.
+    pub(crate) inbox_messages: &'a [Value],
 }
 
-pub(crate) struct IpythonError {
-    pub(crate) ename: String,
-    pub(crate) evalue: String,
-    pub(crate) traceback: Vec<String>,
+pub(crate) struct IpythonError<'a> {
+    pub(crate) ename: &'a str,
+    pub(crate) evalue: &'a str,
+    pub(crate) traceback: Vec<&'a str>,
 }
 
 /// The `bashCommands` details field: the first executed `bash()` command,
 /// how many ran, and their summed non-blank line count.
-pub(crate) struct BashCommands {
-    pub(crate) first: String,
+pub(crate) struct BashCommands<'a> {
+    pub(crate) first: &'a str,
     pub(crate) count: usize,
     pub(crate) lines: usize,
 }
 
-fn read_bash_commands(value: &Value) -> Option<BashCommands> {
+fn read_bash_commands(value: &Value) -> Option<BashCommands<'_>> {
     let record = value.as_object()?;
     Some(BashCommands {
-        first: record.get("first")?.as_str()?.to_string(),
+        first: record.get("first")?.as_str()?,
         count: record
             .get("count")?
             .as_u64()
@@ -57,17 +61,17 @@ fn read_bash_commands(value: &Value) -> Option<BashCommands> {
 }
 
 /// One `transcriptReads` record: what one `rlm.session.messages` read returned.
-pub(crate) struct TranscriptRead {
+pub(crate) struct TranscriptRead<'a> {
     returned: u64,
     first: Option<u64>,
     total: u64,
-    roles: Vec<String>,
+    roles: Vec<&'a str>,
     /// The family member whose transcript was read; `None` for the session's own.
-    agent: Option<String>,
+    agent: Option<&'a str>,
 }
 
-impl TranscriptRead {
-    fn parse(value: &Value) -> Option<TranscriptRead> {
+impl<'a> TranscriptRead<'a> {
+    fn parse(value: &'a Value) -> Option<TranscriptRead<'a>> {
         Some(TranscriptRead {
             returned: value.get("returned")?.as_u64()?,
             first: value.get("first").and_then(Value::as_u64),
@@ -77,12 +81,8 @@ impl TranscriptRead {
                 .as_array()?
                 .iter()
                 .filter_map(Value::as_str)
-                .map(str::to_string)
                 .collect(),
-            agent: value
-                .get("agent")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            agent: value.get("agent").and_then(Value::as_str),
         })
     }
 }
@@ -90,17 +90,18 @@ impl TranscriptRead {
 /// The card row for a cell's reads: `read 5 messages (role user) #12–#16 of 17`
 /// for one read, `read 13 messages in 3 reads` for several. Reads of one family
 /// member's transcript name it: `read 10 messages from worker-a #0–#9 of 40`.
-pub(crate) fn transcript_reads_summary(reads: &[TranscriptRead]) -> Option<String> {
+pub(crate) fn transcript_reads_summary(reads: &[TranscriptRead<'_>]) -> Option<String> {
     let plural =
         |count: u64, noun: &str| format!("{count} {noun}{}", if count == 1 { "" } else { "s" });
-    let agent = reads.first()?.agent.as_deref();
+    let agent = reads.first()?.agent;
     let from = agent
-        .filter(|_| reads.iter().all(|read| read.agent.as_deref() == agent))
+        .filter(|_| reads.iter().all(|read| read.agent == agent))
         .map(|agent| format!(" from {agent}"))
         .unwrap_or_default();
     match reads {
         [read] => {
-            let roles = (read.roles != ["*"]).then(|| format!(" (role {})", read.roles.join("|")));
+            let roles = (read.roles.as_slice() != ["*"])
+                .then(|| format!(" (role {})", read.roles.join("|")));
             let range = read.first.filter(|_| read.returned > 0).map(|first| {
                 let last = first + read.returned - 1;
                 if first == last {
@@ -125,31 +126,25 @@ pub(crate) fn transcript_reads_summary(reads: &[TranscriptRead]) -> Option<Strin
     }
 }
 
-pub(crate) fn read_error_details(value: &Value) -> Option<IpythonError> {
+pub(crate) fn read_error_details(value: &Value) -> Option<IpythonError<'_>> {
     let record = value.as_object()?;
-    let ename = record.get("ename")?.as_str()?.to_string();
+    let ename = record.get("ename")?.as_str()?;
     Some(IpythonError {
         ename,
         evalue: record
             .get("evalue")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+            .unwrap_or_default(),
         traceback: record
             .get("traceback")
             .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|rows| rows.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default(),
     })
 }
 
-impl IpythonDetails {
-    pub(crate) fn parse(details: &Value) -> IpythonDetails {
+impl<'a> IpythonDetails<'a> {
+    pub(crate) fn parse(details: &'a Value) -> IpythonDetails<'a> {
         let empty = IpythonDetails {
             duration_ms: None,
             status: None,
@@ -159,55 +154,37 @@ impl IpythonDetails {
             result: None,
             background_output: None,
             error: None,
-            diffs: Vec::new(),
-            sent_agent_messages: Vec::new(),
+            diffs: &[],
+            sent_agent_messages: &[],
             bash_commands: None,
             transcript_reads: Vec::new(),
-            inbox_messages: Vec::new(),
+            inbox_messages: &[],
         };
         let Some(record) = details.as_object() else {
             return empty;
         };
         let error = record.get("error").and_then(read_error_details);
+        let error_ename = error
+            .as_ref()
+            .map(|e| e.ename)
+            .or_else(|| record.get("errorEname").and_then(Value::as_str));
         IpythonDetails {
             duration_ms: record.get("durationMs").and_then(Value::as_f64),
-            status: record
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            error_ename: error.as_ref().map(|e| e.ename.clone()).or_else(|| {
-                record
-                    .get("errorEname")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }),
-            stdout: record
-                .get("stdout")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            stderr: record
-                .get("stderr")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            result: record
-                .get("result")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            background_output: record
-                .get("backgroundOutput")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            status: record.get("status").and_then(Value::as_str),
+            error_ename,
+            stdout: record.get("stdout").and_then(Value::as_str),
+            stderr: record.get("stderr").and_then(Value::as_str),
+            result: record.get("result").and_then(Value::as_str),
+            background_output: record.get("backgroundOutput").and_then(Value::as_str),
             error,
             diffs: record
                 .get("diffs")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+                .map_or(&[], Vec::as_slice),
             sent_agent_messages: record
                 .get("sentAgentMessages")
                 .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+                .map_or(&[], Vec::as_slice),
             bash_commands: record.get("bashCommands").and_then(read_bash_commands),
             transcript_reads: record
                 .get("transcriptReads")
@@ -217,8 +194,7 @@ impl IpythonDetails {
             inbox_messages: record
                 .get("inboxMessages")
                 .and_then(Value::as_array)
-                .map(|messages| messages.iter().flat_map(inbox_message_entries).collect())
-                .unwrap_or_default(),
+                .map_or(&[], Vec::as_slice),
         }
     }
 }
@@ -226,8 +202,10 @@ impl IpythonDetails {
 /// One `rlm.inbox.read` message as the custom row it replaced in the
 /// transcript, decoded by the transcript's own dispatch. A class the
 /// shared class table does not know renders the generic panel under its
-/// class name.
-fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
+/// class name. The decode runs on the paint path only: a card's count
+/// pass walks [`IpythonDetails::inbox_messages`] raw, while the render
+/// pass decodes each entry just-in-time.
+pub(crate) fn inbox_message_entries(message: &Value) -> Vec<ChatEntry> {
     let class = message.get("class").and_then(Value::as_str).unwrap_or("");
     let text = message.get("text").and_then(Value::as_str).unwrap_or("");
     let mut details = message

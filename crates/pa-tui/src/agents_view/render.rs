@@ -9,6 +9,25 @@ use super::{
 use crate::agents_view_state::{context_percent, metrics_cell, pad_start, MetricsColumn};
 
 impl AgentsViewMode {
+    /// The `(running, idle, inactive)` agent-kind counts in one pass over the current rows.
+    /// Called once per render frame and threaded through the inner list, replacing the previous
+    /// three-to-five separate filter loops per render.
+    fn compute_section_counts(rows: &[AgentsViewRow]) -> [usize; 3] {
+        let mut counts = [0usize; 3];
+        for row in rows {
+            if row.kind != RowKind::Agent {
+                continue;
+            }
+            let slot = match row.section {
+                Section::Running => 0,
+                Section::Idle => 1,
+                Section::Inactive => 2,
+            };
+            counts[slot] += 1;
+        }
+        counts
+    }
+
     pub(super) fn render_frame(
         &mut self,
         width: usize,
@@ -26,18 +45,11 @@ impl AgentsViewMode {
         }
         let mut lines: Vec<Line> = Vec::new();
         // The splash counts agent-kind rows only — nested subagent and summary rows never
-        // inflate the header.
-        let count_agents = |section: Section| {
-            self.rows
-                .iter()
-                .filter(|row| row.kind == RowKind::Agent && row.section == section)
-                .count()
-        };
-        let (running, idle, inactive) = (
-            count_agents(Section::Running),
-            count_agents(Section::Idle),
-            count_agents(Section::Inactive),
-        );
+        // inflate the header. The one walk below replaces the previous three-loop scan for
+        // the splash and feeds `render_list` through `section_counts` so the inner list no
+        // longer re-walks `self.rows` per section.
+        let section_counts = Self::compute_section_counts(&self.rows);
+        let [running, idle, inactive] = section_counts;
         let mut extra_metadata = vec![(
             "agents".to_string(),
             format!("{running} running, {idle} idle, {inactive} inactive"),
@@ -123,7 +135,12 @@ impl AgentsViewMode {
         let list_rows = height
             .saturating_sub(lines.len() + 1 + notice_height + usize::from(unloaded.is_some()));
         let list_frame_row = lines.len();
-        lines.extend(self.render_list(width, list_rows, list_frame_row));
+        lines.extend(self.render_list_with_counts(
+            width,
+            list_rows,
+            list_frame_row,
+            section_counts,
+        ));
         lines.extend(unloaded);
         if let Some(panel) = notice_panel {
             lines.extend(panel);
@@ -278,11 +295,23 @@ impl AgentsViewMode {
 
     /// The sectioned session list: the viewport centers the slice on the selected row, so a
     /// roster rebuild never scrolls the user's position off-screen.
+    #[cfg(test)]
     pub(super) fn render_list(
         &mut self,
         width: usize,
         max_rows: usize,
         frame_row: usize,
+    ) -> Vec<Line> {
+        let section_counts = Self::compute_section_counts(&self.rows);
+        self.render_list_with_counts(width, max_rows, frame_row, section_counts)
+    }
+
+    pub(super) fn render_list_with_counts(
+        &mut self,
+        width: usize,
+        max_rows: usize,
+        frame_row: usize,
+        section_counts: [usize; 3],
     ) -> Vec<Line> {
         /// One rendered display entry: the spacer between section blocks, a section heading,
         /// or one row (carrying its `self.rows` index — the click surface's row identity).
@@ -325,21 +354,14 @@ impl AgentsViewMode {
             .get(self.selected)
             .map(|row| self.render_note_details(row, width))
             .filter(|details| !details.is_empty());
-        // Each non-empty section contributes a spacer (when not first), its heading, then its rows.
-        let counts: Vec<(Section, usize)> = [Section::Running, Section::Idle, Section::Inactive]
-            .into_iter()
-            .map(|section| {
-                (
-                    section,
-                    self.rows
-                        .iter()
-                        .filter(|row| {
-                            row.depth == 0 && row.kind == RowKind::Agent && row.section == section
-                        })
-                        .count(),
-                )
-            })
-            .collect();
+        // Each non-empty section contributes a spacer (when not first), its heading, then
+        // its rows. `section_counts` was computed by `render_frame` with a single pass over
+        // `self.rows`; the inner list no longer re-walks it per section.
+        let counts: [(Section, usize); 3] = [
+            (Section::Running, section_counts[0]),
+            (Section::Idle, section_counts[1]),
+            (Section::Inactive, section_counts[2]),
+        ];
         let mut display: Vec<DisplayItem> = Vec::new();
         // While a query is active the list is a ranked picker: one flat, relevance-ordered run
         // of hits (per-row icons carry the status), not status section blocks.
