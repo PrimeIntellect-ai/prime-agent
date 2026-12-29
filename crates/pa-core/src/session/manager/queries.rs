@@ -73,12 +73,13 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Errors when the historical read fails ([`Self::history_snapshot`]);
-    /// the retained arms cannot fail.
+    /// Errors when the historical read fails; the retained arms cannot fail.
     ///
-    /// # Panics
-    ///
-    /// The read arm's `expect` cannot fire: it runs only when the retained arms did not.
+    /// The compacted read arm does not materialize the whole on-disk JSONL.
+    /// It serves retained messages directly, reverse-reads the file only far
+    /// enough to cover the refinement planner's tail-cap plus a safety
+    /// margin, and byte-line-scans the file for refinement audit rows
+    /// without JSON-parsing unrelated lines.
     pub fn refine_transcript_parts(
         &self,
     ) -> impl std::future::Future<Output = anyhow::Result<RefineTranscriptParts>> + Send + 'static
@@ -89,42 +90,47 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(super::window::WindowedSessionStore::retained_whole_file)
                 && self.append_ownership == super::window::AppendOwnership::SessionLeaseHeld);
-        let parts = retained_serves.then(|| RefineTranscriptParts {
-            messages: self
-                .file_entries
+        let fast_retained = retained_serves.then(|| self.file_entries.clone());
+        // Capture only entries whose durable disk write failed (tracked in
+        // `self.unpersisted_ids`), so failed writes before a later successful
+        // persist are preserved while older persisted rows are never replayed
+        // after newer disk rows on an unleased session.
+        let unpersisted: Vec<FileEntry> = if retained_serves || self.unpersisted_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.file_entries
                 .iter()
-                .filter_map(|entry| match entry {
-                    FileEntry::Message { message, .. } => Some(message.clone()),
-                    _ => None,
+                .filter(|entry| {
+                    entry
+                        .id()
+                        .is_some_and(|id| self.unpersisted_ids.contains(id))
                 })
-                .collect(),
-            refinement_history: crate::session_engine::refine::session_refinement_history(
-                &self.file_entries,
-            ),
-        });
-        // Only the read arm pays `history_snapshot`'s capture (its eager
-        // retained clone feeds the unpersisted-rows merge).
-        let snapshot = (!retained_serves).then(|| self.history_snapshot());
+                .cloned()
+                .collect()
+        };
+        let path = self
+            .window
+            .as_ref()
+            .map(|window| window.source_path().to_owned());
         async move {
-            if let Some(parts) = parts {
-                return Ok(parts);
+            if let Some(retained) = fast_retained {
+                return Ok(build_parts_from_retained(&retained));
             }
-            let entries = snapshot
-                .expect("the read arm always carries its snapshot")
-                .await?;
-            let refinement_history =
-                crate::session_engine::refine::session_refinement_history(&entries);
-            let messages = entries
-                .into_iter()
-                .filter_map(|entry| match entry {
-                    FileEntry::Message { message, .. } => Some(message),
-                    _ => None,
+            let Some(path) = path else {
+                return Ok(build_parts_from_retained(&unpersisted));
+            };
+            let (file_messages, file_refinement_entries) =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let messages = read_message_tail(&path, REFINE_MESSAGE_TAIL_CHAR_CAP)?;
+                    let refinements = read_refinement_entries(&path)?;
+                    Ok((messages, refinements))
                 })
-                .collect();
-            Ok(RefineTranscriptParts {
-                messages,
-                refinement_history,
-            })
+                .await??;
+            Ok(merge_refine_transcript_parts(
+                file_messages,
+                file_refinement_entries,
+                &unpersisted,
+            ))
         }
     }
 
@@ -535,5 +541,384 @@ impl SessionManager {
             "hydrate full session history before this operation"
         );
         self.label_timestamps_by_id.get(target_id).cloned()
+    }
+}
+
+/// The refine prompt's tail-cap ([`crate::refinement::executor::planner_request`]
+/// serializes `80_000` chars; the review path serializes `40_000`); this budget
+/// leaves generous headroom for the tail trim to find its cap-length window.
+const REFINE_MESSAGE_TAIL_CHAR_CAP: usize = 160_000;
+
+/// Produce `RefineTranscriptParts` from retained rows (the fast arm's shape):
+/// the caller gates this path on `retained_serves` or an absent on-disk source.
+fn build_parts_from_retained(retained: &[FileEntry]) -> RefineTranscriptParts {
+    RefineTranscriptParts {
+        messages: retained
+            .iter()
+            .filter_map(|entry| match entry {
+                FileEntry::Message { message, .. } => Some(message.clone()),
+                _ => None,
+            })
+            .collect(),
+        refinement_history: crate::session_engine::refine::session_refinement_history(retained),
+    }
+}
+
+/// Merge the file's tail message rows and refinement audit rows with entries
+/// whose durable disk write failed (`unpersisted`). Disk rows come first in
+/// file order; unpersisted entries whose ids did not appear on disk follow in
+/// append order.
+fn merge_refine_transcript_parts(
+    file_messages: Vec<FileEntry>,
+    file_refinement_entries: Vec<FileEntry>,
+    unpersisted: &[FileEntry],
+) -> RefineTranscriptParts {
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in file_messages.iter().chain(file_refinement_entries.iter()) {
+        if let Some(id) = entry.id() {
+            seen_ids.insert(id.to_owned());
+        }
+    }
+    let mut messages: Vec<pa_types::session::AgentMessage> = file_messages
+        .into_iter()
+        .filter_map(|entry| match entry {
+            FileEntry::Message { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let mut refinement_entries = file_refinement_entries;
+    for entry in unpersisted {
+        let Some(id) = entry.id() else { continue };
+        if !seen_ids.insert(id.to_owned()) {
+            continue;
+        }
+        match entry {
+            FileEntry::Message { message, .. } => messages.push(message.clone()),
+            FileEntry::Custom { payload, base }
+                if payload.custom_type
+                    == crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE =>
+            {
+                refinement_entries.push(FileEntry::Custom {
+                    payload: payload.clone(),
+                    base: base.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    let refinement_history =
+        crate::session_engine::refine::session_refinement_history(&refinement_entries);
+    RefineTranscriptParts {
+        messages,
+        refinement_history,
+    }
+}
+
+/// Reverse-read the JSONL and collect message rows (parsing only lines
+/// that look like a `message` entry) until their aggregate serialized
+/// text reaches `cap` characters. The retained tail trim in
+/// [`crate::refinement::executor::conversation_text`] produces the final
+/// planner-visible slice.
+/// Maximum extra messages scanned past `cap` to pull in the matching
+/// assistant `ToolCall` for any `ToolResult` already inside the tail so
+/// tool results keep distinct `#N` call labels.
+const MAX_UNRESOLVED_TOOL_LOOKBACK: usize = 32;
+
+fn read_message_tail(path: &Path, cap: usize) -> std::io::Result<Vec<FileEntry>> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let size = file.seek(SeekFrom::End(0))?;
+    let mut reader = super::super::window::ReverseLines {
+        file,
+        position: size,
+        pending: Vec::new(),
+        line_start: 0,
+        reads: super::super::window::WindowReadStats::default(),
+    };
+    let mut messages_newest_first: Vec<FileEntry> = Vec::new();
+    let mut tool_call_indices: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut tool_call_index: usize = 0;
+    let mut accumulated_chars: usize = 0;
+    let mut unresolved_tool_calls: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut extra_lookback: usize = 0;
+    while let Some(line) = reader.next()? {
+        if !line_is_message_entry(&line) {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<FileEntry>(&line) else {
+            continue;
+        };
+        if let FileEntry::Message { message, .. } = &entry {
+            match message {
+                pa_types::session::AgentMessage::ToolResult(result) => {
+                    unresolved_tool_calls.insert(result.tool_call_id.clone());
+                }
+                pa_types::session::AgentMessage::Assistant(assistant) => {
+                    for block in &assistant.content {
+                        if let pa_types::ai::AssistantContentBlock::ToolCall(call) = block {
+                            unresolved_tool_calls.remove(&call.id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut parts: Vec<String> = Vec::new();
+            crate::session_engine::compaction_utils::append_message_parts(
+                message,
+                &mut parts,
+                &mut tool_call_indices,
+                &mut tool_call_index,
+            );
+            for part in &parts {
+                accumulated_chars = accumulated_chars.saturating_add(part.chars().count());
+            }
+            if !parts.is_empty() {
+                // "\n\n" separator between produced parts.
+                accumulated_chars =
+                    accumulated_chars.saturating_add(parts.len().saturating_sub(1) * 2);
+                // The inter-message separator for the next-newer message.
+                if !messages_newest_first.is_empty() {
+                    accumulated_chars = accumulated_chars.saturating_add(2);
+                }
+            }
+            messages_newest_first.push(entry);
+            if accumulated_chars >= cap {
+                if unresolved_tool_calls.is_empty()
+                    || extra_lookback >= MAX_UNRESOLVED_TOOL_LOOKBACK
+                {
+                    break;
+                }
+                extra_lookback += 1;
+            }
+        }
+    }
+    messages_newest_first.reverse();
+    Ok(messages_newest_first)
+}
+
+/// Forward buffered line scan for refinement audit custom rows
+/// ([`crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE`]).
+/// Uses a 256 KiB `BufReader` and stdlib SIMD Two-Way `str::contains` so
+/// non-matching lines are never JSON-parsed, arbitrarily long audit rows
+/// (>1 MiB) and multibyte UTF-8 characters are never truncated or split, and
+/// each matching line is parsed at most once even if the tag text recurs in
+/// its payload.
+fn read_refinement_entries(path: &Path) -> std::io::Result<Vec<FileEntry>> {
+    use std::io::{BufRead, BufReader};
+
+    const BUFFER_BYTES: usize = 256 * 1024;
+
+    let needle = crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE;
+    let mut reader = BufReader::with_capacity(BUFFER_BYTES, std::fs::File::open(path)?);
+    let mut entries: Vec<FileEntry> = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let Ok(text) = std::str::from_utf8(trimmed) else {
+            continue;
+        };
+        if !text.contains(needle) {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<FileEntry>(text) {
+            if let FileEntry::Custom { payload, .. } = &entry {
+                if payload.custom_type == needle {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Whether a JSONL line declares the `message` entry type. The
+/// canonical writer emits `"type":"message"` as the first field, so the
+/// byte prefix almost always settles the question; externally produced
+/// lines with arbitrary JSON whitespace or reordered fields fall back to
+/// probing the `type` field via serde without allocating.
+fn line_is_message_entry(line: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct TypeProbe<'a> {
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+    }
+
+    if line.starts_with(b"{\"type\":\"message\"") {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    if !text.contains("\"message\"") {
+        return false;
+    }
+    serde_json::from_str::<TypeProbe<'_>>(text).is_ok_and(|probe| probe.kind == Some("message"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pa_types::ai::{UserContent, UserMessage};
+    use pa_types::session::{AgentMessage, CustomEntry, EntryBase, FileEntry};
+
+    fn user_entry(id: &str, text: &str) -> FileEntry {
+        FileEntry::Message {
+            message: AgentMessage::User(UserMessage {
+                content: UserContent::Text(text.to_string()),
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            }),
+            base: EntryBase {
+                id: Some(id.to_string()),
+                parent_id: None,
+                timestamp: Some("1970-01-01T00:00:00.000Z".to_string()),
+                rest: serde_json::Map::default(),
+            },
+        }
+    }
+
+    fn refinement_entry(id: &str) -> FileEntry {
+        FileEntry::Custom {
+            payload: CustomEntry {
+                custom_type: crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE
+                    .to_string(),
+                data: Some(serde_json::json!({
+                    "id": id,
+                    "summary": "summary",
+                    "rationale": "rationale",
+                    "expectedOutcome": "outcome",
+                    "appliedEdits": [],
+                    "harnessStatePath": "/tmp/harness",
+                })),
+            },
+            base: EntryBase {
+                id: Some(id.to_string()),
+                parent_id: None,
+                timestamp: Some("1970-01-01T00:00:00.000Z".to_string()),
+                rest: serde_json::Map::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn merge_appends_only_unseen_rows_after_the_file_tail() {
+        // Only entries explicitly tracked as unpersisted (failed durable writes)
+        // feed the merge: an earlier failed write `u1` survives even when a later
+        // write `m4` persisted, and already-persisted pre-tail rows are never
+        // replayed.
+        let file_tail = vec![user_entry("m3", "three"), user_entry("m4", "four")];
+        let file_refinements: Vec<FileEntry> = Vec::new();
+        let unpersisted = vec![
+            user_entry("u1", "unpersisted-before-m4"),
+            user_entry("m4", "four"),
+            user_entry("u2", "unpersisted-after-m4"),
+        ];
+        let parts = merge_refine_transcript_parts(file_tail, file_refinements, &unpersisted);
+        let texts: Vec<String> = parts
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                AgentMessage::User(user) => match &user.content {
+                    UserContent::Text(text) => Some(text.clone()),
+                    UserContent::Blocks(_) => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "three",
+                "four",
+                "unpersisted-before-m4",
+                "unpersisted-after-m4"
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_collects_refinement_audit_rows_from_disk_and_appends() {
+        let file_tail: Vec<FileEntry> = Vec::new();
+        let file_refinements = vec![refinement_entry("r1"), refinement_entry("r2")];
+        // A post-adoption refinement that has not yet been written to
+        // disk, plus a duplicate that already rode in from the file scan.
+        let appends = vec![refinement_entry("r2"), refinement_entry("r3")];
+        let parts = merge_refine_transcript_parts(file_tail, file_refinements, &appends);
+        let ids: Vec<String> = parts
+            .refinement_history
+            .iter()
+            .map(|result| result.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["r1", "r2", "r3"]);
+    }
+
+    #[test]
+    fn line_is_message_entry_accepts_canonical_and_spaced_tags() {
+        assert!(line_is_message_entry(
+            b"{\"type\":\"message\",\"id\":\"a\"}"
+        ));
+        assert!(line_is_message_entry(
+            b"{\"id\":\"a\",\"type\": \"message\"}"
+        ));
+        assert!(line_is_message_entry(
+            b"{\"id\":\"a\",\"type\" : \"message\"}"
+        ));
+        // Reordered field past 256 bytes is still detected.
+        let long_reordered = format!(
+            "{{\"payload\":\"{}\",\"type\":\"message\"}}",
+            "x".repeat(400)
+        );
+        assert!(line_is_message_entry(long_reordered.as_bytes()));
+        assert!(!line_is_message_entry(b"{\"type\":\"custom\"}"));
+        assert!(!line_is_message_entry(b"not json"));
+    }
+
+    #[test]
+    fn read_refinement_entries_handles_repeated_tags_and_large_multibyte_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        // Row 1: >1.1 MiB line with multibyte UTF-8 characters (unrelated message).
+        let big_unrelated = format!(
+            "{{\"type\":\"message\",\"id\":\"m1\",\"padding\":\"{}\"}}\n",
+            "é".repeat(600_000)
+        );
+        // Row 2: refinement audit row >1.1 MiB whose summary repeats the customType string.
+        let big_summary = format!(
+            "mentions prime-agent.refinement twice prime-agent.refinement {}",
+            "a".repeat(1_200_000)
+        );
+        let audit_row = serde_json::json!({
+            "type": "custom",
+            "id": "r1",
+            "parentId": null,
+            "timestamp": "1970-01-01T00:00:00.000Z",
+            "customType": crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE,
+            "data": {
+                "id": "r1",
+                "summary": big_summary,
+                "rationale": "rationale",
+                "expectedOutcome": "outcome",
+                "appliedEdits": [],
+                "harnessStatePath": "/tmp/harness"
+            }
+        });
+        let content = format!("{big_unrelated}{audit_row}\n");
+        std::fs::write(&path, content).unwrap();
+        let entries = read_refinement_entries(&path).unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "audit row parsed exactly once despite repeated tag and >1 MiB size"
+        );
+        assert_eq!(entries[0].id(), Some("r1"));
     }
 }

@@ -82,6 +82,9 @@ impl SessionManager {
         self.file_entries.push(FileEntry::Message { message, base });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
+        if write_error.is_some() && !id.is_empty() {
+            self.unpersisted_ids.insert(id.clone());
+        }
         let entry = self.file_entries[index].clone();
         if let Some(window) = &mut self.window {
             window.append_entry(entry.clone());
@@ -247,6 +250,9 @@ impl SessionManager {
         });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
+        if write_error.is_some() && !id.is_empty() {
+            self.unpersisted_ids.insert(id.clone());
+        }
         let entry = self.file_entries[index].clone();
         if let Some(window) = &mut self.window {
             window.append_entry(entry.clone());
@@ -308,6 +314,9 @@ impl SessionManager {
         });
         let index = self.file_entries.len() - 1;
         let write_error = self.persist_entry(index).err();
+        if write_error.is_some() && !id.is_empty() {
+            self.unpersisted_ids.insert(id.clone());
+        }
         let entry = self.file_entries[index].clone();
         if let Some(window) = &mut self.window {
             window.append_entry(entry.clone());

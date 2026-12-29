@@ -22,16 +22,16 @@ pub struct WindowReadStats {
     pub cache_hit: bool,
 }
 
-struct ReverseLines {
-    file: std::fs::File,
-    position: u64,
-    pending: Vec<u8>,
-    reads: WindowReadStats,
-    line_start: u64,
+pub(crate) struct ReverseLines {
+    pub(crate) file: std::fs::File,
+    pub(crate) position: u64,
+    pub(crate) pending: Vec<u8>,
+    pub(crate) reads: WindowReadStats,
+    pub(crate) line_start: u64,
 }
 
 impl ReverseLines {
-    fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut pieces = Vec::new();
         loop {
             if let Some(index) = self.pending.iter().rposition(|byte| *byte == b'\n') {
