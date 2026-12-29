@@ -743,16 +743,25 @@ fn read_refinement_entries(path: &Path) -> std::io::Result<Vec<FileEntry>> {
 /// Whether a JSONL line declares the `message` entry type. The
 /// canonical writer emits `"type":"message"` as the first field, so the
 /// byte prefix almost always settles the question; externally produced
-/// lines with reordered or spaced fields fall back to a full-line
-/// `str::contains` check.
+/// lines with arbitrary JSON whitespace or reordered fields fall back to
+/// probing the `type` field via serde without allocating.
 fn line_is_message_entry(line: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct TypeProbe<'a> {
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+    }
+
     if line.starts_with(b"{\"type\":\"message\"") {
         return true;
     }
-    match std::str::from_utf8(line) {
-        Ok(text) => text.contains("\"type\":\"message\"") || text.contains("\"type\": \"message\""),
-        Err(_) => false,
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    if !text.contains("\"message\"") {
+        return false;
     }
+    serde_json::from_str::<TypeProbe<'_>>(text).is_ok_and(|probe| probe.kind == Some("message"))
 }
 
 #[cfg(test)]
@@ -859,6 +868,9 @@ mod tests {
         ));
         assert!(line_is_message_entry(
             b"{\"id\":\"a\",\"type\": \"message\"}"
+        ));
+        assert!(line_is_message_entry(
+            b"{\"id\":\"a\",\"type\" : \"message\"}"
         ));
         // Reordered field past 256 bytes is still detected.
         let long_reordered = format!(
