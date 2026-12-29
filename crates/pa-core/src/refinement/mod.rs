@@ -256,8 +256,10 @@ fn parse_harness_state(raw: &str, scope: HarnessScope) -> HarnessState {
 
 /// Per-scope process-wide caches of parsed harness states so loading the same directory under
 /// `Global` vs `Local` can never cross-contaminate default entry scopes.
+/// `LOCAL_HARNESS_STATE_CACHE` is bounded because saved-session enumeration probes many
+/// per-session local harness files over a daemon's lifetime.
 static GLOBAL_HARNESS_STATE_CACHE: FileReadCache<Arc<HarnessState>> = FileReadCache::new();
-static LOCAL_HARNESS_STATE_CACHE: FileReadCache<Arc<HarnessState>> = FileReadCache::new();
+static LOCAL_HARNESS_STATE_CACHE: FileReadCache<Arc<HarnessState>> = FileReadCache::bounded(64);
 
 fn harness_cache_for_scope(scope: HarnessScope) -> &'static FileReadCache<Arc<HarnessState>> {
     match scope {
@@ -320,21 +322,25 @@ pub(crate) fn load_harness_state_cached_with_generation(
             return cached;
         }
     }
-    // Read directly from one open descriptor so `fd_identity` matches the exact
-    // bytes read, and so readable files whose platform stat fails still load
-    // instead of degrading to empty.
-    let Ok(mut file) = std::fs::File::open(&state_path) else {
-        return (shared_empty_harness_state(), 0);
+    // Read directly from one open descriptor and close it immediately before
+    // parsing or re-stating, so Windows concurrent renames never hit a held
+    // reader handle while still matching `fd_identity` to the exact bytes read.
+    let (raw, fd_identity) = {
+        let Ok(mut file) = std::fs::File::open(&state_path) else {
+            cache.invalidate(&state_path);
+            return (shared_empty_harness_state(), 0);
+        };
+        let fd_identity = file
+            .metadata()
+            .ok()
+            .as_ref()
+            .and_then(FileIdentity::from_metadata);
+        let mut raw = String::new();
+        if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
+            return (shared_empty_harness_state(), 0);
+        }
+        (raw, fd_identity)
     };
-    let fd_identity = file
-        .metadata()
-        .ok()
-        .as_ref()
-        .and_then(FileIdentity::from_metadata);
-    let mut raw = String::new();
-    if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
-        return (shared_empty_harness_state(), 0);
-    }
     let parsed = Arc::new(parse_harness_state(&raw, scope));
     // Only cache when the path still points to the same file we read, so an
     // in-flight reader cannot reinsert an older snapshot after a concurrent save.
@@ -1121,5 +1127,38 @@ mod tests {
         save_harness_state(&dir, &state).unwrap();
         let second = load_harness_state_cached(&dir, HarnessScope::Global);
         assert_eq!(second.entries[&RefinementKind::Memory]["m1"].content, "v2");
+    }
+
+    #[test]
+    fn try_update_harness_state_ignores_stale_cached_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = get_harness_state_path(dir.path());
+        let mut on_disk = empty_harness_state();
+        on_disk
+            .entries
+            .get_mut(&RefinementKind::Memory)
+            .unwrap()
+            .insert(
+                "real".to_string(),
+                entry(
+                    "real",
+                    RefinementKind::Memory,
+                    HarnessScope::Local,
+                    "from disk",
+                ),
+            );
+        save_harness_state(dir.path(), &on_disk).unwrap();
+
+        // Poison the local cache with an empty snapshot stamped with the real file's identity.
+        let id = FileIdentity::from_path(&state_path).unwrap();
+        LOCAL_HARNESS_STATE_CACHE.insert(state_path, id, Arc::new(empty_harness_state()));
+        // A locked update must reload directly from disk, preserving `"real"`.
+        let (count, _) = try_update_harness_state(dir.path(), HarnessScope::Local, |state| {
+            Ok(state.entries[&RefinementKind::Memory].len())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        let reloaded = load_harness_state(dir.path(), HarnessScope::Local);
+        assert!(reloaded.entries[&RefinementKind::Memory].contains_key("real"));
     }
 }

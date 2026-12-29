@@ -89,6 +89,7 @@ struct CachedRead<T> {
 pub(crate) struct FileReadCache<T: Clone> {
     inner: OnceLock<Mutex<HashMap<PathBuf, CachedRead<T>>>>,
     next_generation: AtomicU64,
+    max_entries: Option<usize>,
 }
 
 impl<T: Clone> FileReadCache<T> {
@@ -97,6 +98,19 @@ impl<T: Clone> FileReadCache<T> {
         Self {
             inner: OnceLock::new(),
             next_generation: AtomicU64::new(1),
+            max_entries: None,
+        }
+    }
+
+    /// Like [`Self::new`], bounding the cached path count so callers that scan
+    /// many transient files (such as per-session local harness stores) never
+    /// retain unbounded memory.
+    #[must_use]
+    pub(crate) const fn bounded(max_entries: usize) -> Self {
+        Self {
+            inner: OnceLock::new(),
+            next_generation: AtomicU64::new(1),
+            max_entries: Some(max_entries),
         }
     }
 
@@ -139,6 +153,18 @@ impl<T: Clone> FileReadCache<T> {
     ) -> u64 {
         let generation = self.fresh_generation();
         let mut guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(limit) = self.max_entries {
+            if limit > 0 && !guard.contains_key(&path) && guard.len() >= limit {
+                // Evict the oldest-generation entry so memory stays bounded.
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.generation)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
         guard.insert(
             path,
             CachedRead {
@@ -222,5 +248,26 @@ mod tests {
         let after = FileIdentity::from_path(&path).unwrap();
         assert_ne!(after, before);
         assert!(cache.get(&path, after).is_none());
+    }
+
+    #[test]
+    fn bounded_cache_evicts_oldest_entry_at_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache: FileReadCache<String> = FileReadCache::bounded(2);
+        let p1 = dir.path().join("a.json");
+        let p2 = dir.path().join("b.json");
+        let p3 = dir.path().join("c.json");
+        fs::write(&p1, "1").unwrap();
+        fs::write(&p2, "2").unwrap();
+        fs::write(&p3, "3").unwrap();
+        let id1 = FileIdentity::from_path(&p1).unwrap();
+        let id2 = FileIdentity::from_path(&p2).unwrap();
+        let id3 = FileIdentity::from_path(&p3).unwrap();
+        cache.insert(p1.clone(), id1, "1".to_string());
+        cache.insert(p2.clone(), id2, "2".to_string());
+        cache.insert(p3.clone(), id3, "3".to_string());
+        assert!(cache.get(&p1, id1).is_none(), "oldest entry evicted");
+        assert_eq!(cache.get(&p2, id2).as_deref(), Some("2"));
+        assert_eq!(cache.get(&p3, id3).as_deref(), Some("3"));
     }
 }
