@@ -977,8 +977,10 @@ async fn run_agents_view_surface(
     // A loaded catalog never re-fetches; a first run - or one whose previous fetch failed - arms
     // the fetch below.
     let mut catalog_request = (!mode.saved_catalog_loaded).then(|| {
-        // Cold open streams roots only; passive children load lazily on
-        // expand or when the user enters search.
+        // Unscoped cold open streams roots only (passive children load
+        // lazily on expand or search); scoped views hide the scope root,
+        // so they need its passive descendants eagerly.
+        let include_passive = mode.options.scope.is_some();
         spawn_saved_catalog_fetch(
             &client,
             ui_tx.clone(),
@@ -986,7 +988,7 @@ async fn run_agents_view_surface(
             session_dir.clone(),
             None,
             Some(SAVED_CATALOG_PAGE_FILES),
-            Some(false),
+            Some(include_passive),
             None,
         )
     });
@@ -1531,6 +1533,7 @@ async fn run_agents_view_surface(
         // A failed saved-catalog fetch re-arms on the next query change or deferred shell open
         // (a key, a paste, or a click): one honest retry behind a terminal failure.
         if mode.take_saved_fetch_rearm() {
+            let include_passive = mode.options.scope.is_some();
             catalog_request = Some(spawn_saved_catalog_fetch(
                 &client,
                 ui_tx.clone(),
@@ -1538,7 +1541,7 @@ async fn run_agents_view_surface(
                 session_dir.clone(),
                 None,
                 Some(SAVED_CATALOG_PAGE_FILES),
-                Some(false),
+                Some(include_passive),
                 None,
             ));
             // A superseded fetch's stream stops applying: the new fetch owns the

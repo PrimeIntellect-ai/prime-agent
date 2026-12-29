@@ -433,13 +433,38 @@ impl AgentsViewMode {
     /// pre-load `descendantCount` stamp so rollups reflect the loaded subtree.
     pub(super) fn finish_targeted_fetch(&mut self, root_session_file: &str) {
         self.loaded_lazy_roots.insert(root_session_file.to_string());
+        let target_norm = crate::agents_view_state::normalize_session_file_path(root_session_file);
+        let target_canon = std::fs::canonicalize(root_session_file).ok();
+        // A resident root's `sessionFile` can spell the path differently from
+        // the saved catalog row's `path`; match its durable `sessionId` too.
+        let target_session_id: Option<String> = self
+            .roster
+            .iter()
+            .find(|entry| {
+                entry
+                    .get("sessionFile")
+                    .and_then(Value::as_str)
+                    .is_some_and(|file| {
+                        crate::agents_view_state::normalize_session_file_path(file) == target_norm
+                    })
+            })
+            .and_then(|entry| entry.get("sessionId").and_then(Value::as_str))
+            .map(str::to_string);
         for saved in &mut self.saved {
-            let matches = saved
+            let path_matches = saved
                 .get("path")
                 .or_else(|| saved.get("sessionFile"))
                 .and_then(Value::as_str)
-                == Some(root_session_file);
-            if matches {
+                .is_some_and(|path| {
+                    crate::agents_view_state::normalize_session_file_path(path) == target_norm
+                        || target_canon.as_ref().is_some_and(|canon| {
+                            std::fs::canonicalize(path).ok().as_ref() == Some(canon)
+                        })
+                });
+            let id_matches = target_session_id
+                .as_deref()
+                .is_some_and(|id| saved.get("id").and_then(Value::as_str) == Some(id));
+            if path_matches || id_matches {
                 if let Some(object) = saved.as_object_mut() {
                     object.remove("descendantCount");
                 }

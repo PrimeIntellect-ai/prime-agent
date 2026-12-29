@@ -157,3 +157,33 @@ fn pending_shell_open_retries_after_full_passive_fetch_failure() {
     assert_eq!(req.include_passive_children, Some(true));
     assert!(req.cursor.is_none());
 }
+
+#[test]
+fn targeted_fetch_clears_stamped_count_for_resident_root_with_alias_path() {
+    let mut mode = mode_with_anchor(None, Vec::new());
+    let mut saved = saved_catalog_row("/real/sessions/root.jsonl", "root-id", "root");
+    saved
+        .as_object_mut()
+        .unwrap()
+        .insert("descendantCount".to_string(), serde_json::json!(2));
+    mode.apply_saved_loaded(vec![saved]);
+    // Live resident row points at the same session via a differently spelled alias path.
+    mode.roster = vec![serde_json::json!({
+        "activeSessionId": "live-root",
+        "sessionId": "root-id",
+        "sessionFile": "/alias/sessions/root.jsonl",
+        "sessionName": "root",
+        "status": "idle",
+        "cwd": "/x",
+        "rlmDepth": 0,
+    })];
+    mode.rebuild_rows();
+    assert_eq!(mode.rows[0].descendant_count, 2);
+
+    mode.finish_targeted_fetch("/alias/sessions/root.jsonl");
+    mode.rebuild_rows();
+    assert_eq!(
+        mode.rows[0].descendant_count, 0,
+        "clearing by resident sessionId must drop the stale stamp even when paths differ"
+    );
+}

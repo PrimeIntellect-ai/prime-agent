@@ -402,6 +402,7 @@ impl Supervisor {
             infos.iter().map(|info| info.path.clone()).collect(),
         );
 
+        let mut reconciled_passive_children = std::collections::HashSet::new();
         if include_passive {
             let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
                 .iter()
@@ -439,6 +440,8 @@ impl Supervisor {
                 .map(crate::rlm_roster::passive_child_info)
                 .filter(|info| !scope_current || info.cwd == cwd)
                 .collect();
+            reconciled_passive_children =
+                reconciled_passive_set(&passive, &self.reconciled_completed);
             if factory_lane {
                 match stored_factory_specs(merged.clone()).await {
                     Ok(specs) => factory_specs.extend(specs),
@@ -453,12 +456,14 @@ impl Supervisor {
                 }
             }
             for info in &merged {
+                let family_reconciled = reconciled_passive_children.contains(&info.path);
                 let row = passive_child_row(
                     info,
                     &persistent_shells,
                     &factory_specs,
                     &self.usage_ledger,
                     &models,
+                    family_reconciled,
                 );
                 let mut item = json!({
                     "id": command_id,
@@ -523,14 +528,16 @@ impl Supervisor {
                     row
                 } else {
                     // Passive-child rows read their spend from the usage
-                    // ledger (ledger-authoritative: children never land
-                    // in the catalog index).
+                    // ledger only after their family has reconciled; before
+                    // then they stamp folded transcript usage directly.
+                    let family_reconciled = reconciled_passive_children.contains(&info.path);
                     passive_child_row(
                         info,
                         &persistent_shells,
                         &factory_specs,
                         &self.usage_ledger,
                         &models,
+                        family_reconciled,
                     )
                 };
                 let _ = &mut row;
@@ -640,6 +647,11 @@ impl Supervisor {
         // Reconcile this root's family in the background once; the
         // scheduled task refreshes the root's cached total in the
         // sessions-dir catalog sidecar afterwards.
+        let family_reconciled = self
+            .reconciled_completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&root_display);
         self.schedule_family_reconcile(agent_sessions_dir.to_path_buf(), vec![root_display]);
         for info in &infos {
             let row = passive_child_row(
@@ -648,6 +660,7 @@ impl Supervisor {
                 &factory_specs,
                 &self.usage_ledger,
                 &models,
+                family_reconciled,
             );
             let mut item = json!({
                 "id": command_id,
@@ -669,6 +682,7 @@ impl Supervisor {
                     &factory_specs,
                     &self.usage_ledger,
                     &models,
+                    family_reconciled,
                 )
             })
             .collect();
@@ -713,9 +727,31 @@ impl Supervisor {
         }
         let supervisor = Arc::clone(self);
         tokio::spawn(async move {
-            if !updated_entries.is_empty() || walk_covers_full_snapshot {
+            let canonical_roots: Vec<PathBuf> = roots
+                .into_iter()
+                .map(|root| crate::lease::canonical_session_path(&root))
+                .collect();
+            // Refresh cached totals in `catalog-index.json` for roots that
+            // already completed reconciliation earlier in this daemon process
+            // so live spend growth persists across the next cold restart.
+            let already_reconciled: Vec<PathBuf> = {
+                let done = supervisor
+                    .reconciled_completed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                canonical_roots
+                    .iter()
+                    .filter(|root| done.contains(*root))
+                    .cloned()
+                    .collect()
+            };
+            if !updated_entries.is_empty()
+                || walk_covers_full_snapshot
+                || !already_reconciled.is_empty()
+            {
                 let save_dir = sessions_dir.clone();
                 let io_lock = Arc::clone(&supervisor.catalog_index_io);
+                let usage = Arc::clone(&supervisor.usage_ledger);
                 let _ = tokio::task::spawn_blocking(move || {
                     let _guard = io_lock
                         .lock()
@@ -733,6 +769,15 @@ impl Supervisor {
                             }
                         }
                         merged.entries.insert(name, entry);
+                    }
+                    for root in already_reconciled {
+                        let (own, total) = usage.spend_summaries(&root);
+                        if let Some(existing) = merged.entry(&root) {
+                            if existing.own != own || existing.total != total {
+                                merged.update_usage(&root, own, total);
+                                dirty = true;
+                            }
+                        }
                     }
                     if walk_covers_full_snapshot {
                         let before = merged.entries.len();
@@ -752,9 +797,8 @@ impl Supervisor {
                     .reconciled_families
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                roots
+                canonical_roots
                     .into_iter()
-                    .map(|root| crate::lease::canonical_session_path(&root))
                     .filter(|root| seen.insert(root.clone()))
                     .collect()
             };
@@ -1672,28 +1716,65 @@ fn effective_root_spend(
     cached.clone()
 }
 
-/// Build one passive-child saved row: stamps ledger spend when the usage
-/// ledger already holds it, and falls back to the child's folded transcript
-/// `info.usage` before background family reconciliation finishes.
+/// Identify which passive child paths belong to a root whose family has
+/// completed `reconcile_family` in this daemon process.
+fn reconciled_passive_set(
+    passive: &[crate::rlm_roster::PassiveRlmChild],
+    reconciled_completed: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+) -> std::collections::HashSet<PathBuf> {
+    let done = reconciled_completed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if done.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let parent_by_child: std::collections::HashMap<PathBuf, PathBuf> = passive
+        .iter()
+        .map(|child| {
+            (
+                crate::lease::canonical_session_path(Path::new(&child.edge.child)),
+                crate::lease::canonical_session_path(Path::new(&child.edge.parent)),
+            )
+        })
+        .collect();
+    let mut out = std::collections::HashSet::new();
+    for child in passive {
+        let mut cursor = crate::lease::canonical_session_path(Path::new(&child.edge.parent));
+        let mut visited = std::collections::HashSet::new();
+        while visited.insert(cursor.clone()) {
+            if done.contains(&cursor) {
+                out.insert(child.info.path.clone());
+                break;
+            }
+            let Some(next) = parent_by_child.get(&cursor) else {
+                break;
+            };
+            cursor = next.clone();
+        }
+    }
+    out
+}
+
+/// Build one passive-child saved row: consults `usage_ledger` only when the
+/// child's root family has completed reconciliation; otherwise stamps folded
+/// transcript `info.usage` directly so partial pre-reconcile shards never
+/// undercount spend or incur cold shard disk reads.
 fn passive_child_row(
     info: &crate::session_store::SessionInfo,
     persistent_shells: &std::collections::HashMap<String, Vec<Value>>,
     factory_specs: &std::collections::HashMap<String, usize>,
     usage: &crate::usage_ledger::UsageLedger,
     models: &pa_core::models::ModelRegistry,
+    family_reconciled: bool,
 ) -> Value {
-    let mut row = saved_session_row(info, persistent_shells, factory_specs, usage, models);
-    if let Some(folded) = info.usage.as_ref() {
-        if let Some(object) = row.as_object_mut() {
-            if !object.contains_key("usage") {
-                object.insert("usage".to_string(), json!(folded));
-            }
-            if !object.contains_key("totalUsage") {
-                object.insert("totalUsage".to_string(), json!(folded));
-            }
-        }
+    if family_reconciled {
+        return saved_session_row(info, persistent_shells, factory_specs, usage, models);
     }
-    row
+    let spend = crate::session_scan::CachedSpend {
+        own: info.usage.clone(),
+        total: info.usage.clone(),
+    };
+    saved_session_row_with_spend(info, persistent_shells, factory_specs, models, &spend)
 }
 
 #[cfg(test)]
