@@ -123,6 +123,7 @@ impl SessionManager {
             file_entries: Vec::new(),
             window: None,
             by_id: HashMap::new(),
+            unpersisted_ids: std::collections::HashSet::new(),
             labels_by_id: HashMap::new(),
             label_timestamps_by_id: HashMap::new(),
             leaf_id: None,
@@ -295,6 +296,7 @@ impl SessionManager {
         // `active_context` walks `file_entries` with the window's settings overlay.
         let (entries, _raw_entries) = window.take_retained();
         self.file_entries = entries;
+        self.unpersisted_ids.clear();
         self.build_index();
         self.leaf_id = Some(window.leaf_id().to_owned());
         self.has_assistant_entry = true;
@@ -350,6 +352,7 @@ impl SessionManager {
                 }
             }
             self.file_entries = entries;
+            self.unpersisted_ids.clear();
             if should_rewrite {
                 self.rewrite_file();
             }
@@ -422,6 +425,7 @@ impl SessionManager {
         self.window = None;
         self.has_assistant_entry = false;
         self.by_id.clear();
+        self.unpersisted_ids.clear();
         self.labels_by_id.clear();
         self.label_timestamps_by_id.clear();
         self.leaf_id = None;

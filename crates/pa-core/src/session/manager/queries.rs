@@ -90,20 +90,34 @@ impl SessionManager {
                 .as_ref()
                 .is_some_and(super::window::WindowedSessionStore::retained_whole_file)
                 && self.append_ownership == super::window::AppendOwnership::SessionLeaseHeld);
-        // Capture the manager's retained rows (`self.file_entries`) rather than
-        // `window.entries()` (which `adopt_window` detaches) so rows retained
-        // after a failed durable write are never lost.
-        let retained = self.file_entries.clone();
+        let fast_retained = retained_serves.then(|| self.file_entries.clone());
+        // Capture only entries whose durable disk write failed (tracked in
+        // `self.unpersisted_ids`), so failed writes before a later successful
+        // persist are preserved while older persisted rows are never replayed
+        // after newer disk rows on an unleased session.
+        let unpersisted: Vec<FileEntry> = if retained_serves || self.unpersisted_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.file_entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .id()
+                        .is_some_and(|id| self.unpersisted_ids.contains(id))
+                })
+                .cloned()
+                .collect()
+        };
         let path = self
             .window
             .as_ref()
             .map(|window| window.source_path().to_owned());
         async move {
-            if retained_serves {
+            if let Some(retained) = fast_retained {
                 return Ok(build_parts_from_retained(&retained));
             }
             let Some(path) = path else {
-                return Ok(build_parts_from_retained(&retained));
+                return Ok(build_parts_from_retained(&unpersisted));
             };
             let (file_messages, file_refinement_entries) =
                 tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -115,7 +129,7 @@ impl SessionManager {
             Ok(merge_refine_transcript_parts(
                 file_messages,
                 file_refinement_entries,
-                &retained,
+                &unpersisted,
             ))
         }
     }
@@ -550,33 +564,19 @@ fn build_parts_from_retained(retained: &[FileEntry]) -> RefineTranscriptParts {
     }
 }
 
-/// Merge the file's tail message rows and refinement audit rows with any
-/// unpersisted trailing rows from `retained` (`self.file_entries`).
-///
-/// Because `read_message_tail` stops at its character cap, older retained rows
-/// that sit *before* the file tail are absent from `file_message_ids` even
-/// though they are already on disk. Finding the last entry in `retained` whose
-/// id appears in `file_messages` splits `retained` cleanly: entries at or
-/// before that index are already on disk (or precede the tail), and only
-/// entries strictly *after* it are unpersisted appends. For refinement audit
-/// rows, `file_refinement_entries` covers the entire file, so id dedup alone
-/// identifies unpersisted audit entries.
+/// Merge the file's tail message rows and refinement audit rows with entries
+/// whose durable disk write failed (`unpersisted`). Disk rows come first in
+/// file order; unpersisted entries whose ids did not appear on disk follow in
+/// append order.
 fn merge_refine_transcript_parts(
     file_messages: Vec<FileEntry>,
     file_refinement_entries: Vec<FileEntry>,
-    retained: &[FileEntry],
+    unpersisted: &[FileEntry],
 ) -> RefineTranscriptParts {
-    let mut file_message_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for entry in &file_messages {
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in file_messages.iter().chain(file_refinement_entries.iter()) {
         if let Some(id) = entry.id() {
-            file_message_ids.insert(id.to_owned());
-        }
-    }
-    let mut file_refinement_ids: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
-    for entry in &file_refinement_entries {
-        if let Some(id) = entry.id() {
-            file_refinement_ids.insert(id.to_owned());
+            seen_ids.insert(id.to_owned());
         }
     }
     let mut messages: Vec<pa_types::session::AgentMessage> = file_messages
@@ -586,39 +586,24 @@ fn merge_refine_transcript_parts(
             _ => None,
         })
         .collect();
-    let unpersisted_message_slice = if file_message_ids.is_empty() {
-        retained
-    } else if let Some(last_persisted_idx) = retained
-        .iter()
-        .rposition(|entry| entry.id().is_some_and(|id| file_message_ids.contains(id)))
-    {
-        &retained[last_persisted_idx + 1..]
-    } else {
-        // None of `retained`'s messages appeared in the disk tail (e.g. every
-        // message appended in memory failed to persist after a compaction).
-        retained
-    };
-    for entry in unpersisted_message_slice {
-        if let FileEntry::Message { message, .. } = entry {
-            if entry.id().is_none_or(|id| !file_message_ids.contains(id)) {
-                messages.push(message.clone());
-            }
-        }
-    }
     let mut refinement_entries = file_refinement_entries;
-    for entry in retained {
+    for entry in unpersisted {
         let Some(id) = entry.id() else { continue };
-        if file_refinement_ids.contains(id) {
+        if !seen_ids.insert(id.to_owned()) {
             continue;
         }
-        if let FileEntry::Custom { payload, base } = entry {
-            if payload.custom_type == crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE {
-                file_refinement_ids.insert(id.to_owned());
+        match entry {
+            FileEntry::Message { message, .. } => messages.push(message.clone()),
+            FileEntry::Custom { payload, base }
+                if payload.custom_type
+                    == crate::session_engine::refine::REFINEMENT_AUDIT_CUSTOM_TYPE =>
+            {
                 refinement_entries.push(FileEntry::Custom {
                     payload: payload.clone(),
                     base: base.clone(),
                 });
             }
+            _ => {}
         }
     }
     let refinement_history =
@@ -634,6 +619,11 @@ fn merge_refine_transcript_parts(
 /// text reaches `cap` characters. The retained tail trim in
 /// [`crate::refinement::executor::conversation_text`] produces the final
 /// planner-visible slice.
+/// Maximum extra messages scanned past `cap` to pull in the matching
+/// assistant `ToolCall` for any `ToolResult` already inside the tail so
+/// tool results keep distinct `#N` call labels.
+const MAX_UNRESOLVED_TOOL_LOOKBACK: usize = 32;
+
 fn read_message_tail(path: &Path, cap: usize) -> std::io::Result<Vec<FileEntry>> {
     use std::io::{Seek, SeekFrom};
 
@@ -651,6 +641,9 @@ fn read_message_tail(path: &Path, cap: usize) -> std::io::Result<Vec<FileEntry>>
         std::collections::HashMap::new();
     let mut tool_call_index: usize = 0;
     let mut accumulated_chars: usize = 0;
+    let mut unresolved_tool_calls: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut extra_lookback: usize = 0;
     while let Some(line) = reader.next()? {
         if !line_is_message_entry(&line) {
             continue;
@@ -659,6 +652,19 @@ fn read_message_tail(path: &Path, cap: usize) -> std::io::Result<Vec<FileEntry>>
             continue;
         };
         if let FileEntry::Message { message, .. } = &entry {
+            match message {
+                pa_types::session::AgentMessage::ToolResult(result) => {
+                    unresolved_tool_calls.insert(result.tool_call_id.clone());
+                }
+                pa_types::session::AgentMessage::Assistant(assistant) => {
+                    for block in &assistant.content {
+                        if let pa_types::ai::AssistantContentBlock::ToolCall(call) = block {
+                            unresolved_tool_calls.remove(&call.id);
+                        }
+                    }
+                }
+                _ => {}
+            }
             let mut parts: Vec<String> = Vec::new();
             crate::session_engine::compaction_utils::append_message_parts(
                 message,
@@ -680,7 +686,12 @@ fn read_message_tail(path: &Path, cap: usize) -> std::io::Result<Vec<FileEntry>>
             }
             messages_newest_first.push(entry);
             if accumulated_chars >= cap {
-                break;
+                if unresolved_tool_calls.is_empty()
+                    || extra_lookback >= MAX_UNRESOLVED_TOOL_LOOKBACK
+                {
+                    break;
+                }
+                extra_lookback += 1;
             }
         }
     }
@@ -791,20 +802,18 @@ mod tests {
 
     #[test]
     fn merge_appends_only_unseen_rows_after_the_file_tail() {
-        // The file tail reader only captured the newest two file messages
-        // (m3, m4), while `retained` still holds older on-disk rows (m1, m2)
-        // plus an unpersisted row (u1) written after a failed durable save.
-        // The merge must skip pre-tail m1/m2 and still keep unpersisted u1.
+        // Only entries explicitly tracked as unpersisted (failed durable writes)
+        // feed the merge: an earlier failed write `u1` survives even when a later
+        // write `m4` persisted, and already-persisted pre-tail rows are never
+        // replayed.
         let file_tail = vec![user_entry("m3", "three"), user_entry("m4", "four")];
         let file_refinements: Vec<FileEntry> = Vec::new();
-        let retained = vec![
-            user_entry("m1", "one"),
-            user_entry("m2", "two"),
-            user_entry("m3", "three"),
+        let unpersisted = vec![
+            user_entry("u1", "unpersisted-before-m4"),
             user_entry("m4", "four"),
-            user_entry("u1", "unpersisted"),
+            user_entry("u2", "unpersisted-after-m4"),
         ];
-        let parts = merge_refine_transcript_parts(file_tail, file_refinements, &retained);
+        let parts = merge_refine_transcript_parts(file_tail, file_refinements, &unpersisted);
         let texts: Vec<String> = parts
             .messages
             .iter()
@@ -816,7 +825,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(texts, vec!["three", "four", "unpersisted"]);
+        assert_eq!(
+            texts,
+            vec![
+                "three",
+                "four",
+                "unpersisted-before-m4",
+                "unpersisted-after-m4"
+            ]
+        );
     }
 
     #[test]
