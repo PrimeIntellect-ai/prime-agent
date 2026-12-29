@@ -2091,11 +2091,15 @@ fn attach_snapshot_carries_the_tray_context_usage() {
         .expect("state")["contextUsage"] =
         json!({ "tokens": null, "contextWindow": 128_000, "percent": null });
     let data = attach_data_from_response(attach).unwrap();
-    assert_eq!(reconstruct(&data).context_usage, None);
+    let reconstructed = reconstruct(&data);
+    assert_eq!(reconstructed.context_usage, None);
+    assert_eq!(reconstructed.context_window, Some(128_000));
 
     // A state without the field (a model-less session) stays `None`.
     let data = attach_data_from_response(slim_attach()).unwrap();
-    assert_eq!(reconstruct(&data).context_usage, None);
+    let reconstructed = reconstruct(&data);
+    assert_eq!(reconstructed.context_usage, None);
+    assert_eq!(reconstructed.context_window, None);
 }
 
 /// A `role: "toolResult"` message with one 500KB image payload block
