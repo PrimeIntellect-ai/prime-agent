@@ -167,44 +167,63 @@ fn parse_attribute(line: &str) -> Option<Attribute> {
 
 const GLYPH_CHARS: &[char] = &['|', 'o', '{', '}', '-', '.'];
 
-/// Locate the crow's-foot glyph in a relationship line body. Looks for the
-/// first `-`/`.` outside of a `"..."`-quoted name and expands to the run of
-/// surrounding glyph characters. Quoted names let the scanner skip past
-/// dashes or dots that are part of a name like `"ORDER-ITEM"`.
+/// Locate the crow's-foot glyph in a relationship line body. Scans every
+/// maximal run of glyph characters outside `"..."`-quoted spans, and for
+/// each run returns the first sub-span whose cardinality parses on both
+/// sides. Among the glyph characters only lowercase `o` doubles as a name
+/// character in standard identifiers, so an ambiguous leading or trailing
+/// `o` may belong to an unquoted entity name (`photo||--||user`) rather
+/// than to the glyph; shrinking from that side resolves the ambiguity.
 fn find_relationship_glyph(body: &str) -> Option<(usize, usize)> {
     let mut in_quote = false;
-    let mut dash: Option<usize> = None;
-    for (i, ch) in body.char_indices() {
+    let mut iter = body.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
         if ch == '"' {
             in_quote = !in_quote;
             continue;
         }
-        if in_quote {
+        if in_quote || !GLYPH_CHARS.contains(&ch) {
             continue;
         }
-        if ch == '-' || ch == '.' {
-            dash = Some(i);
-            break;
+        let start = i;
+        let mut end = i + ch.len_utf8();
+        while let Some(&(j, nc)) = iter.peek() {
+            if GLYPH_CHARS.contains(&nc) {
+                end = j + nc.len_utf8();
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        if let Some(span) = valid_glyph_span(body, start, end) {
+            return Some(span);
         }
     }
-    let dash = dash?;
-    let mut start = dash;
-    for (i, ch) in body[..dash].char_indices().rev() {
-        if GLYPH_CHARS.contains(&ch) {
-            start = i;
+    None
+}
+
+fn valid_glyph_span(body: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let mut s = start;
+    let mut e = end;
+    while s < e {
+        let glyph = &body[s..e];
+        if glyph.contains(['-', '.']) {
+            let (left, right) = split_glyph(glyph);
+            if !cardinality(left).is_empty() && !cardinality(right).is_empty() {
+                return Some((s, e));
+            }
+        }
+        let first = glyph.chars().next()?;
+        let last = glyph.chars().next_back()?;
+        if first == 'o' {
+            s += first.len_utf8();
+        } else if last == 'o' {
+            e -= last.len_utf8();
         } else {
-            break;
+            return None;
         }
     }
-    let mut end = dash;
-    for (offset, ch) in body[dash..].char_indices() {
-        if GLYPH_CHARS.contains(&ch) {
-            end = dash + offset + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    Some((start, end))
+    None
 }
 
 /// A relationship line: `LEFT <glyph> RIGHT [: label]`. The glyph is any
@@ -219,13 +238,6 @@ fn parse_relationship(line: &str) -> Option<Relationship> {
     let body = body.trim();
     let (start, end) = find_relationship_glyph(body)?;
     let glyph = &body[start..end];
-    // A valid ER relationship has crow's-foot cardinality markers on
-    // both sides of the dashes; without them `A-B` or `A--B` would read
-    // as a bare relationship instead of a standalone identifier.
-    let (left_part, right_part) = split_glyph(glyph);
-    if cardinality(left_part).is_empty() || cardinality(right_part).is_empty() {
-        return None;
-    }
     let left = parse_entity_name(body[..start].trim())?;
     let right = parse_entity_name(body[end..].trim())?;
     Some(Relationship {

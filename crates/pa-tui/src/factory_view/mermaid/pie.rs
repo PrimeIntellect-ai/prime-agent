@@ -127,11 +127,13 @@ pub(super) fn render(theme: &Theme, pie: &Pie, max_width: Option<usize>) -> Vec<
 }
 
 fn format_value(value: f64) -> String {
-    if (value - value.round()).abs() < f64::EPSILON {
+    if value.fract() == 0.0 {
         // Format the rounded `f64` directly: casting to `i64` would
         // saturate at `i64::MAX` for finite values above it and print
-        // the saturation sentinel instead of the real number.
-        format!("{:.0}", value.round())
+        // the saturation sentinel instead of the real number. Checking
+        // `fract` rather than an absolute epsilon avoids rounding a
+        // tiny nonzero slice (e.g. `0.000001`) to `0`.
+        format!("{value:.0}")
     } else {
         format!("{value}")
     }

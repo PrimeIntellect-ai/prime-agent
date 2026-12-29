@@ -421,3 +421,248 @@ fn sequence_note_text_is_never_painted_past_its_box_border() {
         );
     }
 }
+
+// ─── Focused regression tests for the PR #4753 round-2 review threads ───
+
+#[test]
+fn pie_tiny_nonzero_value_does_not_print_as_zero() {
+    // Round-2 #1: a nonzero slice smaller than `f64::EPSILON` must keep its
+    // value in the rendered row instead of being rounded to `0`.
+    let text = "pie\n\"tiny\" : 0.0000001\n\"big\" : 10\n";
+    let out = render_block(text, 80);
+    assert!(
+        out.contains("0.0000001"),
+        "tiny slice rendered as zero:\n{out}"
+    );
+}
+
+#[test]
+fn mermaid_gitgraph_header_accepts_trailing_colon() {
+    // Round-2 #2: `gitGraph:` is valid Mermaid and must dispatch to the
+    // gitgraph parser instead of falling back to the `Unsupported` arm.
+    let text = "gitGraph:\ncommit id: \"a\"\nbranch feat\ncheckout feat\ncommit\n";
+    match super::parse_mermaid(text) {
+        Some(super::Mermaid::GitGraph(_)) => {}
+        other => panic!("expected GitGraph, got {other:?}"),
+    }
+}
+
+#[test]
+fn gitgraph_branch_row_does_not_cross_unopened_lanes() {
+    // Round-2 #3: before a later `branch c` appears, the first `branch b`
+    // row must not paint `─` in the still-closed `c` lane; unopened lanes
+    // outside the connector interval render as spaces.
+    let text =
+        "gitGraph\ncommit id: \"m0\"\nbranch b\ncommit id: \"on-b\"\ncheckout main\nbranch c\n";
+    let out = render_block(text, 120);
+    // Lanes order: main, b, c -> glyph columns 2, 6, 10.
+    // The first branch row (`branch b`) is the second content row after the
+    // header and lifeline-after-main row; its c-column (col 10) must be a
+    // space, not a dash.
+    let rows: Vec<&str> = out.lines().collect();
+    // Find the first branch-row (empty label but with `╮` or `╭`).
+    let branch_b_row = rows
+        .iter()
+        .find(|r| r.contains('╮') && !r.contains("merge"))
+        .expect("first branch row not found");
+    let col10 = branch_b_row.chars().nth(10);
+    assert!(
+        matches!(col10, Some(' ') | None),
+        "col 10 before `branch c` should be space, got {col10:?}:\n{out}"
+    );
+}
+
+#[test]
+fn gitgraph_branch_row_marks_crossing_open_lanes() {
+    // Round-2 #17: a later `branch c` from `main` must mark the intervening
+    // open `b` lane with `┼` (crossing) instead of overwriting it with `─`,
+    // so `b` no longer looks joined into the new connector.
+    let text =
+        "gitGraph\ncommit id: \"m0\"\nbranch b\ncommit id: \"on-b\"\ncheckout main\nbranch c\n";
+    let out = render_block(text, 120);
+    // The last branch row is `branch c` from main: glyph line contains `├`
+    // at main's column and `╮` at c's column, with `┼` in b's column.
+    let rows: Vec<&str> = out.lines().collect();
+    let crossing_row = rows
+        .iter()
+        .rev()
+        .find(|r| r.contains('├') && r.contains('╮'))
+        .expect("branch c row not found");
+    assert!(
+        crossing_row.contains('┼'),
+        "intervening open lane should render ┼:\n{out}\nrow: {crossing_row:?}"
+    );
+}
+
+#[test]
+fn er_hyphenated_entity_names_keep_their_relationship() {
+    // Round-2 #4 and #12: `ORDER-ITEM ||--o{ ITEM : contains` must render the
+    // crow's-foot relationship; the dash inside `ORDER-ITEM` must not be
+    // read as the glyph.
+    let text = "erDiagram\nORDER-ITEM ||--o{ ITEM : contains\n";
+    let out = render_block(text, 140);
+    assert!(out.contains("ORDER-ITEM"), "left entity missing:\n{out}");
+    assert!(out.contains("ITEM"), "right entity missing:\n{out}");
+    assert!(out.contains("||--o{"), "glyph missing:\n{out}");
+    assert!(out.contains("contains"), "label missing:\n{out}");
+}
+
+#[test]
+fn er_compact_glyph_does_not_absorb_name_letters() {
+    // Round-2 #13: `photo||--||user` must not absorb the `o` in `photo` or
+    // the `o` at the start of a right-hand name into the glyph.
+    let text = "erDiagram\nphoto||--||user : owns\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("photo"), "left entity missing:\n{out}");
+    assert!(out.contains("user"), "right entity missing:\n{out}");
+    assert!(out.contains("||--||"), "glyph missing:\n{out}");
+    assert!(out.contains("owns"), "label missing:\n{out}");
+}
+
+#[test]
+fn gitgraph_merge_preserves_id_and_tag_attributes() {
+    // Round-2 #5: `merge release id: "r1" tag: "v1"` must render both the
+    // explicit id and tag, not just `merge release`.
+    let text =
+        "gitGraph\ncommit\nbranch release\ncommit\ncheckout main\nmerge release id: \"r1\" tag: \"v1\"\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("r1"), "merge id missing:\n{out}");
+    assert!(out.contains("[tag: v1]"), "merge tag missing:\n{out}");
+}
+
+#[test]
+fn class_inline_member_keeps_entities_across_split() {
+    // Round-2 #6: `+value: #lt;T#gt;` on one inline body must survive the
+    // `;` split and decode to `+value: <T>` instead of three fragments.
+    let text = "classDiagram\nclass Box { +value: #lt;T#gt; }\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("+value: <T>"), "entity split broke:\n{out}");
+}
+
+#[test]
+fn class_bidirectional_inheritance_arrow_matches_whole() {
+    // Round-2 #7: `Animal <|--|> Zebra` must match the full `<|--|>` arrow
+    // and leave a clean `Animal -> Zebra` relationship.
+    let text = "classDiagram\nAnimal <|--|> Zebra\n";
+    let out = render_block(text, 120);
+    assert!(
+        out.contains("<|--|>"),
+        "bidirectional arrow missing:\n{out}"
+    );
+    assert!(
+        out.contains("Animal") && out.contains("Zebra"),
+        "endpoints missing:\n{out}"
+    );
+    // The buggy pre-fix created a spurious `|> Zebra` class; the fix
+    // leaves only two class boxes (Animal and Zebra).
+    let class_boxes = out.matches('┌').count();
+    assert_eq!(class_boxes, 2, "expected two class boxes:\n{out}");
+}
+
+#[test]
+fn class_annotation_suffix_on_class_declaration_attaches_stereotype() {
+    // Round-2 #8: `class Shape <<interface>>` must render Shape with its
+    // stereotype, not as an ordinary class.
+    let text = "classDiagram\nclass Shape <<interface>>\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("Shape"), "Shape missing:\n{out}");
+    assert!(out.contains("«interface»"), "stereotype missing:\n{out}");
+}
+
+#[test]
+fn class_standalone_annotation_line_attaches_stereotype() {
+    // Round-2 #8 part two: `<<interface>> Shape` outside any block must
+    // still attach the stereotype to Shape.
+    let text = "classDiagram\n<<interface>> Shape\nclass Shape\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("«interface»"), "stereotype missing:\n{out}");
+}
+
+#[test]
+fn class_colon_member_shorthand_declares_fields() {
+    // Round-2 #9: `BankAccount : +balance` must declare a member on
+    // BankAccount instead of being silently dropped.
+    let text =
+        "classDiagram\nclass BankAccount\nBankAccount : +balance\nBankAccount : +deposit()\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("+balance"), "field missing:\n{out}");
+    assert!(out.contains("+deposit()"), "method missing:\n{out}");
+}
+
+#[test]
+fn class_quoted_cardinality_does_not_hijack_arrow() {
+    // Round-2 #10: `Student "0..1" --> Course` must not pick the `..` inside
+    // the quoted cardinality as the arrow.
+    let text = "classDiagram\nStudent \"0..1\" --> Course\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("-->"), "arrow missing:\n{out}");
+    assert!(
+        out.contains("Student") && out.contains("Course"),
+        "endpoints missing:\n{out}"
+    );
+    assert!(out.contains("0..1"), "cardinality lost:\n{out}");
+}
+
+#[test]
+fn factory_mermaid_block_too_large_falls_back_to_notice() {
+    // Round-2 #11: the Factory path must not render a gigantic Mermaid
+    // fence; it rejects early with a one-line notice instead of allocating
+    // gigabytes of padding.
+    use std::fmt::Write as _;
+    let mut src = String::from("classDiagram\nclass X {\n");
+    let _ = writeln!(src, "  +field: {}", "a".repeat(32 * 1024));
+    src.push_str("}\n");
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    let lines = super::mermaid_block_lines(&theme, &src);
+    assert_eq!(lines.len(), 1, "expected a single-line notice");
+    let text: String = lines[0].iter().map(|s| s.content.clone()).collect();
+    assert!(text.contains("too large"), "notice wrong: {text:?}");
+}
+
+#[test]
+fn class_arrow_inside_name_does_not_hijack_parse() {
+    // Round-2 #14: `Order--Item --> Customer` must find the real `-->` arrow
+    // despite the `--` inside the unquoted left name.
+    let text = "classDiagram\nOrder--Item --> Customer\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("-->"), "arrow missing:\n{out}");
+    assert!(out.contains("Order--Item"), "left name lost:\n{out}");
+    assert!(out.contains("Customer"), "right name lost:\n{out}");
+}
+
+#[test]
+fn class_unclosed_block_does_not_swallow_later_declarations() {
+    // Round-2 #15: a missing `}` before the next `class` must not store
+    // that declaration as a member of the previous class.
+    let text = "classDiagram\nclass A {\n  +field: T\nclass B\nA --> B\n";
+    let out = render_block(text, 120);
+    // Both classes render as their own boxes.
+    assert!(out.contains('A'), "A missing:\n{out}");
+    assert!(out.contains('B'), "B missing:\n{out}");
+    // The relationship connects them instead of being stored as a member.
+    assert!(out.contains("-->"), "relationship arrow missing:\n{out}");
+}
+
+#[test]
+fn class_decoded_classifier_entity_is_preserved() {
+    // Round-2 #16: a member whose content ends with `#36;` (encoded `$`)
+    // must keep that `$` after decode, not lose it to the classifier trim.
+    let text = "classDiagram\nclass M {\n  +price: #36;\n}\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("+price: $"), "decoded $ lost:\n{out}");
+}
+
+#[test]
+fn sequence_quoted_colon_in_participant_id_does_not_drop_message() {
+    // Round-2 #18: `"user:1"->>API: ping` must be parsed as a message from
+    // the quoted participant to API with body `ping`, not dropped because
+    // the `:` inside the quotes was mistaken for the label separator.
+    let text = "sequenceDiagram\n\"user:1\"->>API: ping\n";
+    let out = render_block(text, 120);
+    assert!(out.contains("ping"), "message label missing:\n{out}");
+    assert!(out.contains("API"), "API participant missing:\n{out}");
+    assert!(
+        out.contains("user:1"),
+        "quoted participant id missing:\n{out}"
+    );
+}

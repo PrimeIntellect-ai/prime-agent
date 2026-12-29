@@ -73,7 +73,7 @@ pub(crate) fn parse_mermaid(text: &str) -> Option<Mermaid> {
         "mindmap" => mindmap::parse(text).map(Mermaid::Mindmap),
         "pie" => pie::parse(text).map(Mermaid::Pie),
         "timeline" => timeline::parse(text).map(Mermaid::Timeline),
-        "gitGraph" => gitgraph::parse(text).map(Mermaid::GitGraph),
+        "gitGraph" | "gitGraph:" => gitgraph::parse(text).map(Mermaid::GitGraph),
         _ => return Some(Mermaid::Unsupported(kind.to_string())),
     };
     // A supported family with no parseable body answers `None` so chat
@@ -104,6 +104,12 @@ fn render(theme: &Theme, mermaid: &Mermaid, max_width: Option<usize>) -> Vec<Lin
 /// renderer does not draw, and nothing for a block with no graph.
 /// Mermaid source text never reaches the rows.
 pub(super) fn mermaid_block_lines(theme: &Theme, text: &str) -> Vec<Line> {
+    if text.len() > MAX_MERMAID_SOURCE_BYTES {
+        return vec![vec![
+            Span::raw("  "),
+            theme.fg_span(ThemeColor::Muted, "[mermaid block too large]".to_string()),
+        ]];
+    }
     match parse_mermaid(text) {
         Some(Mermaid::Unsupported(kind)) => vec![vec![
             Span::raw("  "),
@@ -114,10 +120,11 @@ pub(super) fn mermaid_block_lines(theme: &Theme, text: &str) -> Vec<Line> {
     }
 }
 
-/// Upper bounds for inline chat Mermaid diagrams so oversized or adversarial
-/// LLM fences fall back to the raw code block immediately without stalling the
-/// TUI.
-const MAX_CHAT_MERMAID_SOURCE_BYTES: usize = 16 * 1024;
+/// Upper bounds for Mermaid diagrams so oversized or adversarial LLM fences
+/// cannot allocate gigabytes of padding before per-line truncation runs. The
+/// chat path falls back to the raw code block; the Factory path shows a
+/// one-line notice.
+const MAX_MERMAID_SOURCE_BYTES: usize = 16 * 1024;
 const MAX_CHAT_MERMAID_STATES: usize = 48;
 const MAX_CHAT_MERMAID_TRANSITIONS: usize = 96;
 
@@ -130,7 +137,7 @@ const MAX_CHAT_MERMAID_TRANSITIONS: usize = 96;
 /// renders the raw code block instead of the factory view's
 /// `[mermaid ... not rendered]` placeholder.
 pub(crate) fn chat_mermaid_lines(theme: &Theme, text: &str, width: usize) -> Option<Vec<Line>> {
-    if text.len() > MAX_CHAT_MERMAID_SOURCE_BYTES {
+    if text.len() > MAX_MERMAID_SOURCE_BYTES {
         return None;
     }
     let mermaid = parse_mermaid(text)?;

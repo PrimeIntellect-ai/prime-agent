@@ -95,7 +95,18 @@ pub(super) fn parse(text: &str) -> Option<GitGraph> {
                     continue;
                 };
                 let into_lane = lanes.iter().position(|lane| lane == &current).unwrap_or(0);
-                let label = format!("merge {name}");
+                // `merge release id: "r1" tag: "v1"` carries the same attributes as
+                // `commit`; without parsing them the explicit id and tag are lost.
+                let attrs = rest.split_once(char::is_whitespace).map_or("", |(_, a)| a);
+                let fields = parse_fields(attrs);
+                let id = fields
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| format!("merge {name}"));
+                let label = match fields.get("tag") {
+                    Some(tag) => format!("{id}  [tag: {tag}]"),
+                    None => id,
+                };
                 rows.push(Row::Merge {
                     into_lane,
                     from_lane,
@@ -227,6 +238,7 @@ fn branch_row(open: &[bool], from_lane: usize, new_lane: usize) -> String {
     let (left, right) = (from_lane.min(new_lane), from_lane.max(new_lane));
     let mut out = String::new();
     for i in 0..open.len() {
+        let inside = i > left && i < right;
         let glyph = if i == from_lane {
             '├'
         } else if i == new_lane {
@@ -235,10 +247,17 @@ fn branch_row(open: &[bool], from_lane: usize, new_lane: usize) -> String {
             } else {
                 '╭'
             }
-        } else if open[i] && (i < left || i > right) {
+        } else if inside && open[i] {
+            // An earlier branch lane crossed by this connector stays visible
+            // instead of being overwritten with `─`, so unrelated branches no
+            // longer look joined.
+            '┼'
+        } else if inside {
+            '─'
+        } else if open[i] {
             '│'
         } else {
-            '─'
+            ' '
         };
         out.push(glyph);
         if i + 1 < open.len() {
@@ -256,6 +275,7 @@ fn merge_row(open: &[bool], into_lane: usize, from_lane: usize) -> String {
     let (left, right) = (into_lane.min(from_lane), into_lane.max(from_lane));
     let mut out = String::new();
     for i in 0..open.len() {
+        let inside = i > left && i < right;
         let glyph = if i == into_lane {
             '●'
         } else if i == from_lane {
@@ -264,10 +284,14 @@ fn merge_row(open: &[bool], into_lane: usize, from_lane: usize) -> String {
             } else {
                 '╰'
             }
-        } else if open[i] && (i < left || i > right) {
+        } else if inside && open[i] {
+            '┼'
+        } else if inside {
+            '─'
+        } else if open[i] {
             '│'
         } else {
-            '─'
+            ' '
         };
         out.push(glyph);
         if i + 1 < open.len() {

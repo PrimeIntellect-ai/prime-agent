@@ -33,8 +33,8 @@ struct Relationship {
 }
 
 const ARROWS: &[&str] = &[
-    "<|--", "--|>", "<|..", "..|>", "*--", "--*", "o--", "--o", "<--", "-->", "<..", "..>", "..",
-    "--",
+    "<|--|>", "<|..|>", "<-->", "<|--", "--|>", "<|..", "..|>", "*--", "--*", "o--", "--o", "<--",
+    "-->", "<..", "..>", "..", "--",
 ];
 
 pub(super) fn parse(text: &str) -> Option<ClassModel> {
@@ -58,14 +58,37 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
                 classes.push(block.take().unwrap());
                 continue;
             }
-            push_member(open, line);
-            continue;
+            // An unclosed block that sees a new top-level statement (another
+            // `class`, a `<<stereotype>>` line, or a relationship) is treated
+            // as implicitly closed so later declarations are not stored as
+            // members of the previous class. The `contains(['-', '.'])` check
+            // is a cheap fast-reject: every arrow in `ARROWS` has at least one
+            // dash or dot, so a member line without either cannot be a
+            // relationship and skips the quadratic-feeling ARROWS scan.
+            let maybe_arrow = line.contains(['-', '.']);
+            if line.starts_with("class ")
+                || line.starts_with("<<")
+                || (maybe_arrow && parse_relationship(line).is_some())
+            {
+                classes.push(block.take().unwrap());
+                // fall through to top-level handling below
+            } else {
+                push_member(open, line);
+                continue;
+            }
         }
         if let Some(rest) = line.strip_prefix("class ") {
             let (name, rest) = split_name(rest);
             let name = decode_label(name);
             if name.is_empty() {
                 continue;
+            }
+            // `class Shape <<interface>>` attaches the stereotype to the class
+            // without a `{ ... }` body; the inline-body branch also supports
+            // `class Shape <<interface>> { ... }`.
+            let (stereotype, rest) = take_stereotype_suffix(rest);
+            if let Some(stereo) = &stereotype {
+                set_stereotype(&mut classes, &name, stereo.clone());
             }
             if let Some(body) = rest.strip_prefix('{') {
                 // `class Foo { +a; +b() }` on one line finishes its body on
@@ -78,7 +101,7 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
                         fields: Vec::new(),
                         methods: Vec::new(),
                     };
-                    for part in inline_body.split(';') {
+                    for part in split_members(inline_body) {
                         let part = part.trim();
                         if !part.is_empty() {
                             push_member(&mut cb, part);
@@ -98,10 +121,35 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
             }
             continue;
         }
-        if let Some(rel) = parse_relationship(line) {
-            ensure_class(&mut classes, &rel.left);
-            ensure_class(&mut classes, &rel.right);
-            relationships.push(rel);
+        if let Some((stereo, name)) = parse_annotation_line(line) {
+            if !name.is_empty() {
+                set_stereotype(&mut classes, &name, stereo);
+            }
+            continue;
+        }
+        if line.contains(['-', '.']) {
+            if let Some(rel) = parse_relationship(line) {
+                ensure_class(&mut classes, &rel.left);
+                ensure_class(&mut classes, &rel.right);
+                relationships.push(rel);
+                continue;
+            }
+        }
+        // `BankAccount : +balance` is a standalone member declaration: attach
+        // the member to the named class (creating an empty stub if needed).
+        if !line.contains(':') {
+            continue;
+        }
+        let (name_part, member_part) = split_label(line);
+        if let Some(member) = member_part {
+            let name = decode_label(name_part.trim());
+            let member = member.trim();
+            if !name.is_empty() && !member.is_empty() {
+                ensure_class(&mut classes, &name);
+                if let Some(block) = classes.iter_mut().find(|b| b.name == name) {
+                    push_member(block, member);
+                }
+            }
         }
     }
     if let Some(cb) = block.take() {
@@ -132,15 +180,46 @@ pub(super) fn parse(text: &str) -> Option<ClassModel> {
     })
 }
 
+/// Split an inline class body on `;` separators that are NOT the closing
+/// `;` of a Mermaid HTML-style entity (`#lt;`, `#34;`, `#x22;`), so a
+/// member like `+value: #lt;T#gt;` survives the split as one piece.
+fn split_members(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0_usize;
+    for (i, ch) in body.char_indices() {
+        if ch != ';' {
+            continue;
+        }
+        if ends_with_entity(&body[start..=i]) {
+            continue;
+        }
+        out.push(&body[start..i]);
+        start = i + 1;
+    }
+    if start < body.len() {
+        out.push(&body[start..]);
+    }
+    out
+}
+
 fn push_member(block: &mut ClassBlock, line: &str) {
     if let Some(stereo) = strip_stereotype(line) {
         block.stereotype = Some(stereo);
         return;
     }
-    // Decode first so a label ending in `#gt;` keeps its `>`: trimming
-    // delimiters on the raw text would eat the entity's terminator.
-    let decoded = decode_label(line);
-    let member = decoded.trim_end_matches([';', '$', '*']).to_string();
+    // Trim classifier suffixes (`$` static, `*` abstract) and a terminating
+    // `;` on the raw text, then decode. Checking entity shape on the final
+    // `;` keeps a label ending in `#gt;` from losing its `>` to the trim,
+    // and trimming raw classifiers avoids stripping a decoded `$` the author
+    // wrote as `#36;`.
+    let mut raw = line;
+    if ends_with_entity(raw) {
+        // Keep the entity terminator; classifier trim then doesn't apply.
+    } else {
+        raw = raw.trim_end_matches(';');
+        raw = raw.trim_end_matches(['$', '*']);
+    }
+    let member = decode_label(raw);
     if member.is_empty() {
         return;
     }
@@ -148,6 +227,29 @@ fn push_member(block: &mut ClassBlock, line: &str) {
         block.methods.push(member);
     } else {
         block.fields.push(member);
+    }
+}
+
+/// `text` ends with a Mermaid HTML-style entity `#...;` (named, numeric, or
+/// hex): the final `;` belongs to the entity rather than being a statement
+/// terminator the trim should strip.
+fn ends_with_entity(text: &str) -> bool {
+    let Some(stripped) = text.strip_suffix(';') else {
+        return false;
+    };
+    let Some(hash) = stripped.rfind('#') else {
+        return false;
+    };
+    let code = &stripped[hash + 1..];
+    if code.is_empty() || code.contains('#') {
+        return false;
+    }
+    if let Some(hex) = code.strip_prefix(['x', 'X']) {
+        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+    } else if code.chars().all(|c| c.is_ascii_digit()) {
+        true
+    } else {
+        matches!(code, "quot" | "amp" | "lt" | "gt" | "nbsp")
     }
 }
 
@@ -181,17 +283,122 @@ fn strip_stereotype(line: &str) -> Option<String> {
     Some(decode_label(&rest[..end]))
 }
 
+/// Peel a trailing `<<stereotype>>` off a `class Name <<stereo>> ...`
+/// declaration; returns the stereotype (if any) and the remaining tail
+/// (typically empty or an opening `{` for an inline body).
+fn take_stereotype_suffix(rest: &str) -> (Option<String>, &str) {
+    let rest = rest.trim_start();
+    let Some(after) = rest.strip_prefix("<<") else {
+        return (None, rest);
+    };
+    let Some(end) = after.find(">>") else {
+        return (None, rest);
+    };
+    let stereo = decode_label(&after[..end]);
+    (Some(stereo), after[end + 2..].trim_start())
+}
+
+/// A standalone annotation line `<<stereotype>> Name`: picks the stereotype
+/// out and returns the following class name, so `<<interface>> Shape`
+/// attaches the stereotype to the named class.
+fn parse_annotation_line(line: &str) -> Option<(String, String)> {
+    let after = line.strip_prefix("<<")?;
+    let end = after.find(">>")?;
+    let stereo = decode_label(&after[..end]);
+    let tail = after[end + 2..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    let (name, _) = split_name(tail);
+    Some((stereo, decode_label(name)))
+}
+
+fn set_stereotype(classes: &mut Vec<ClassBlock>, name: &str, stereo: String) {
+    ensure_class(classes, name);
+    if let Some(block) = classes.iter_mut().find(|b| b.name == name) {
+        if block.stereotype.is_none() {
+            block.stereotype = Some(stereo);
+        }
+    }
+}
+
+/// Split `line` into `(head, label)` at the first `:` outside a `"..."`
+/// quoted cardinality so a label separator inside quotes is not mistaken
+/// for the real one.
+fn split_label(line: &str) -> (&str, Option<&str>) {
+    let mut in_quote = false;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            ':' if !in_quote => return (&line[..i], Some(&line[i + 1..])),
+            _ => {}
+        }
+    }
+    (line, None)
+}
+
+/// Half-open byte ranges inside `text` covered by `"..."` strings.
+fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut open: Option<usize> = None;
+    for (i, ch) in text.char_indices() {
+        if ch != '"' {
+            continue;
+        }
+        match open {
+            Some(start) => {
+                spans.push((start, i + ch.len_utf8()));
+                open = None;
+            }
+            None => open = Some(i),
+        }
+    }
+    if let Some(start) = open {
+        spans.push((start, text.len()));
+    }
+    spans
+}
+
+fn in_quoted(spans: &[(usize, usize)], pos: usize) -> bool {
+    spans.iter().any(|(s, e)| pos >= *s && pos < *e)
+}
+
+/// Find the leftmost occurrence of `arrow` in `head` that sits outside any
+/// quoted span and has whitespace (or the start/end of `head`) on both
+/// sides. Mermaid requires whitespace around relationship arrows, and the
+/// boundary check keeps a class name containing `--` from hijacking the
+/// scan.
+fn find_arrow_in_head(head: &str, arrow: &str, quoted: &[(usize, usize)]) -> Option<usize> {
+    let mut search_from = 0;
+    while let Some(rel) = head[search_from..].find(arrow) {
+        let at = search_from + rel;
+        let end = at + arrow.len();
+        let before_ok = at == 0
+            || head[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let after_ok =
+            end == head.len() || head[end..].chars().next().is_some_and(char::is_whitespace);
+        if before_ok && after_ok && !in_quoted(quoted, at) {
+            return Some(at);
+        }
+        search_from = at + arrow.chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
 fn parse_relationship(line: &str) -> Option<Relationship> {
     // The arrow sits between the two endpoints, before any `: label`.
-    // Matching the leftmost occurrence (and the longest arrow on ties)
-    // keeps a label like `: implements <|--` from being read as the
-    // arrow instead of the real one earlier in the line.
-    let (head, label_src) = line
-        .split_once(':')
-        .map_or((line, None), |(a, b)| (a, Some(b)));
+    // Matching the leftmost whitespace-bounded occurrence (and the longest
+    // arrow on ties) keeps `: implements <|--` from being read as the arrow,
+    // skips `..` inside a quoted cardinality like `"0..1"`, and avoids
+    // matching `--` inside a class name such as `Order--Item --> Customer`.
+    let (head, label_src) = split_label(line);
+    let quoted = quoted_spans(head);
     let (index, arrow) = ARROWS
         .iter()
-        .filter_map(|arrow| head.find(arrow).map(|at| (at, *arrow)))
+        .filter_map(|arrow| find_arrow_in_head(head, arrow, &quoted).map(|at| (at, *arrow)))
         .min_by_key(|(at, arrow)| (*at, std::cmp::Reverse(arrow.len())))?;
     let label = label_src.map(|b| decode_label(b.trim()));
     let left_side = head[..index].trim();

@@ -256,14 +256,29 @@ fn parse_frame(line: &str) -> Option<Event> {
     None
 }
 
+/// Split a message line into `(head, label)` at the first `:` that is not
+/// inside a `"..."` quoted participant id. The trimmed label is returned as
+/// the body; a line without a label gives an empty body.
+fn split_label_outside_quotes(line: &str) -> (&str, &str) {
+    let mut in_quote = false;
+    for (i, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            ':' if !in_quote => return (&line[..i], line[i + 1..].trim()),
+            _ => {}
+        }
+    }
+    (line, "")
+}
+
 fn parse_message(line: &str, participants: &mut Vec<Participant>) -> Option<Event> {
     // The arrow sits between `from` and `to`, before any `: label`;
     // matching it only in `head` (and picking the leftmost occurrence,
     // longest arrow on ties) keeps a label like `: deprecated -->` from
-    // being read as the message arrow instead of the real one.
-    let (head, body) = line
-        .split_once(':')
-        .map_or((line, ""), |(a, b)| (a, b.trim()));
+    // being read as the message arrow instead of the real one. The
+    // split skips `:` inside a `"..."`-quoted participant id so an id
+    // like `"user:1"` is not cut in two.
+    let (head, body) = split_label_outside_quotes(line);
     let (at, arrow_text, arrow) = ARROWS
         .iter()
         .filter_map(|(text, style)| head.find(*text).map(|at| (at, *text, *style)))
