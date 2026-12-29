@@ -47,7 +47,7 @@ pub mod auth;
 pub mod autonomous;
 pub mod cron;
 pub mod export_html;
-pub mod file_read_cache;
+pub(crate) mod file_read_cache;
 pub mod goals;
 pub mod kernel;
 pub mod mcp;

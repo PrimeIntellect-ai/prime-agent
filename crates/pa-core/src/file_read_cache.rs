@@ -22,25 +22,25 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 /// that keep the inode (rare: `fs::write` and friends keep the file descriptor, but a temp-file
 /// rename changes `ino`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FileIdentity {
-    pub dev: u64,
-    pub ino: u64,
-    pub mtime_sec: i64,
-    pub mtime_nsec: i64,
-    pub len: u64,
+pub(crate) struct FileIdentity {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) len: u64,
 }
 
 impl FileIdentity {
     /// The stat identity for `metadata`; `None` on platforms that cannot deliver the fields.
     #[must_use]
-    pub fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
         stat_identity(metadata)
     }
 
     /// Stat the path; `None` when the stat fails (missing file, permission error) or the platform
     /// cannot deliver an identity.
     #[must_use]
-    pub fn from_path(path: &Path) -> Option<Self> {
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
         fs::metadata(path).ok().as_ref().and_then(stat_identity)
     }
 }
@@ -86,14 +86,14 @@ struct CachedRead<T> {
 
 /// Process-wide stat-keyed read-through cache. Lazy-initialized via [`OnceLock`] so the type can
 /// sit in a `static` with no runtime initializer.
-pub struct FileReadCache<T: Clone> {
+pub(crate) struct FileReadCache<T: Clone> {
     inner: OnceLock<Mutex<HashMap<PathBuf, CachedRead<T>>>>,
     next_generation: AtomicU64,
 }
 
 impl<T: Clone> FileReadCache<T> {
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             inner: OnceLock::new(),
             next_generation: AtomicU64::new(1),
@@ -105,7 +105,7 @@ impl<T: Clone> FileReadCache<T> {
     }
 
     /// The cached value for `path` when its identity matches `identity`.
-    pub fn get(&self, path: &Path, identity: FileIdentity) -> Option<T> {
+    pub(crate) fn get(&self, path: &Path, identity: FileIdentity) -> Option<T> {
         self.get_with_generation(path, identity)
             .map(|(value, _)| value)
     }
@@ -113,7 +113,11 @@ impl<T: Clone> FileReadCache<T> {
     /// The cached value and its monotonic generation for `path` when its identity matches
     /// `identity`. The generation never repeats across insertions, making it ABA-safe as a
     /// downstream memoization key.
-    pub fn get_with_generation(&self, path: &Path, identity: FileIdentity) -> Option<(T, u64)> {
+    pub(crate) fn get_with_generation(
+        &self,
+        path: &Path,
+        identity: FileIdentity,
+    ) -> Option<(T, u64)> {
         let guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .get(path)
@@ -122,13 +126,18 @@ impl<T: Clone> FileReadCache<T> {
     }
 
     /// Store `value` keyed by `path` and `identity`; a later stat miss re-reads.
-    pub fn insert(&self, path: PathBuf, identity: FileIdentity, value: T) {
+    pub(crate) fn insert(&self, path: PathBuf, identity: FileIdentity, value: T) {
         let _ = self.insert_with_generation(path, identity, value);
     }
 
     /// Store `value` keyed by `path` and `identity`, returning its unique monotonic generation.
-    pub fn insert_with_generation(&self, path: PathBuf, identity: FileIdentity, value: T) -> u64 {
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn insert_with_generation(
+        &self,
+        path: PathBuf,
+        identity: FileIdentity,
+        value: T,
+    ) -> u64 {
+        let generation = self.fresh_generation();
         let mut guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
         guard.insert(
             path,
@@ -141,9 +150,15 @@ impl<T: Clone> FileReadCache<T> {
         generation
     }
 
+    /// Mint a unique non-zero generation for an uncached read so downstream memoization never
+    /// aliases it with the empty state (`0`) or a prior cached snapshot.
+    pub(crate) fn fresh_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Forget any cached entry for `path`. Writers call this after replacing the document so a
     /// subsequent reader cannot serve stale bytes.
-    pub fn invalidate(&self, path: &Path) {
+    pub(crate) fn invalidate(&self, path: &Path) {
         let mut guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
         guard.remove(path);
     }

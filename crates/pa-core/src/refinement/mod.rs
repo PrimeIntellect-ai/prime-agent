@@ -294,6 +294,18 @@ pub fn load_harness_state_cached(
     load_harness_state_cached_with_generation(harness_state_dir, scope).0
 }
 
+/// Load harness state directly from disk without consulting the stat cache.
+/// Used inside locked read-modify-write paths (`try_update_harness_state`) so a
+/// concurrent writer on coarse-timestamp filesystems can never be overwritten by
+/// a stale cached snapshot.
+fn load_harness_state_uncached(harness_state_dir: &Path, scope: HarnessScope) -> HarnessState {
+    let state_path = get_harness_state_path(harness_state_dir);
+    let Ok(raw) = std::fs::read_to_string(&state_path) else {
+        return empty_harness_state();
+    };
+    parse_harness_state(&raw, scope)
+}
+
 /// Same as [`load_harness_state_cached`], returning an ABA-safe monotonic generation (`0` for the
 /// shared empty state when no file exists) suitable for downstream memoization keys.
 #[must_use]
@@ -307,15 +319,32 @@ pub(crate) fn load_harness_state_cached_with_generation(
         if let Some(cached) = cache.get_with_generation(&state_path, identity) {
             return cached;
         }
-        let Ok(raw) = std::fs::read_to_string(&state_path) else {
-            return (shared_empty_harness_state(), 0);
-        };
-        let parsed = Arc::new(parse_harness_state(&raw, scope));
-        let generation = cache.insert_with_generation(state_path, identity, parsed.clone());
-        return (parsed, generation);
     }
-    // No file: an unreadable or absent document degrades to the empty state.
-    (shared_empty_harness_state(), 0)
+    // Read directly from one open descriptor so `fd_identity` matches the exact
+    // bytes read, and so readable files whose platform stat fails still load
+    // instead of degrading to empty.
+    let Ok(mut file) = std::fs::File::open(&state_path) else {
+        return (shared_empty_harness_state(), 0);
+    };
+    let fd_identity = file
+        .metadata()
+        .ok()
+        .as_ref()
+        .and_then(FileIdentity::from_metadata);
+    let mut raw = String::new();
+    if std::io::Read::read_to_string(&mut file, &mut raw).is_err() {
+        return (shared_empty_harness_state(), 0);
+    }
+    let parsed = Arc::new(parse_harness_state(&raw, scope));
+    // Only cache when the path still points to the same file we read, so an
+    // in-flight reader cannot reinsert an older snapshot after a concurrent save.
+    if let Some(identity) = fd_identity {
+        if FileIdentity::from_path(&state_path) == Some(identity) {
+            let generation = cache.insert_with_generation(state_path, identity, parsed.clone());
+            return (parsed, generation);
+        }
+    }
+    (parsed, cache.fresh_generation())
 }
 
 /// Merge global + local states: local ids conflict-prefixed with their scope.
@@ -431,7 +460,7 @@ pub(crate) fn try_update_harness_state<R>(
         50,
         std::time::Duration::from_millis(20),
     )?;
-    let mut state = load_harness_state(harness_state_dir, scope);
+    let mut state = load_harness_state_uncached(harness_state_dir, scope);
     let result = update(&mut state)?;
     lock.ensure_owned()?;
     let written = save_harness_state(harness_state_dir, &state)?;
