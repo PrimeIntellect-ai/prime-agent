@@ -209,6 +209,37 @@ impl AgentView {
         }
         // The hover affordance (operator directive 2026-09-26): the hovered card row brightens,
         // revalidated against THIS frame's click surface.
+        // A paused viewport carries the follow hint over the last window row — only when
+        // following would actually scroll (operator directive 2026-09-26).
+        if !self.following && !self.window_shows_tail && window_height > 0 {
+            let hint_row = top_rows + window_height - 1;
+            if let Some(row) = frame.get_mut(hint_row) {
+                let key = self
+                    .editor
+                    .keybindings()
+                    .first_key("tui.viewport.follow")
+                    .unwrap_or_else(|| "ctrl+shift+down".to_string());
+                let label = format!(" {key} to follow ");
+                let label_width = str_width(&label);
+                let col = width.saturating_sub(label_width) / 2;
+                let end_col = col.saturating_add(label_width).min(width);
+                if col < end_col {
+                    self.click.record_follow_hint(click::FollowHintRegion {
+                        screen_row: hint_row,
+                        cols: col..end_col,
+                    });
+                }
+                let hovered = self.hover_pos.is_some_and(|(hover_row, hover_col)| {
+                    hover_row == hint_row && hover_col >= col && hover_col < end_col
+                });
+                let pill_style = if hovered {
+                    self.theme.hover_row_style()
+                } else {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                };
+                *row = composite_follow_hint_with_style(row, &label, width, pill_style);
+            }
+        }
         if let Some((row, col)) = self.hover_pos {
             match self.click_target_at(row, col) {
                 Some(
@@ -229,22 +260,8 @@ impl AgentView {
                         }
                     }
                 }
+                Some(click::ClickAction::FollowViewport) => {}
                 _ => self.hover_pos = None,
-            }
-        }
-        // A paused viewport carries the follow hint over the last window row — only when
-        // following would actually scroll (operator directive 2026-09-26).
-        if !self.following && !self.window_shows_tail {
-            if let Some(row) = frame.get_mut(window_height) {
-                let key = self
-                    .editor
-                    .keybindings()
-                    .first_key("tui.viewport.follow")
-                    .unwrap_or_else(|| "ctrl+shift+down".to_string());
-                let label = format!(" {key} to follow ");
-                *row = composite_follow_hint(row, &label, width);
-                // The hint's row never reads as the content beneath it.
-                self.click.mask_rows(window_height, window_height + 1);
             }
         }
         self.frame_rows = frame.len();
@@ -371,18 +388,28 @@ pub(super) fn pad_row(line: Line, width: usize) -> Line {
 
 /// Composite the follow hint over one frame row (TS `renderFullscreen`: reversed, centered).
 /// Leading OSC-133 zone markers stay at the row head so the marker plan keeps flagging.
+#[cfg(test)]
 pub(super) fn composite_follow_hint(row: &Line, label: &str, width: usize) -> Line {
+    composite_follow_hint_with_style(
+        row,
+        label,
+        width,
+        Style::default().add_modifier(Modifier::REVERSED),
+    )
+}
+
+fn composite_follow_hint_with_style(row: &Line, label: &str, width: usize, style: Style) -> Line {
     let label_width = str_width(label);
     let (markers, rest) = crate::osc133::split_leading_markers(row);
     let col = width.saturating_sub(label_width) / 2;
     let mut out: Line = markers;
-    out.extend(crate::width::slice_line_by_column_strict(
-        &rest, 0, col, true,
-    ));
-    out.push(Span::styled(
-        label.to_string(),
-        Style::default().add_modifier(Modifier::REVERSED),
-    ));
+    let left = crate::width::slice_line_by_column_strict(&rest, 0, col, true);
+    let left_width: usize = left.iter().map(|span| str_width(&span.content)).sum();
+    out.extend(left);
+    if left_width < col {
+        out.push(Span::raw(" ".repeat(col - left_width)));
+    }
+    out.push(Span::styled(label.to_string(), style));
     out.extend(crate::width::slice_line_by_column_strict(
         &rest,
         col.saturating_add(label_width),

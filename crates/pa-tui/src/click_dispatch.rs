@@ -103,6 +103,10 @@ impl SessionUi {
                     self.open_agents_view_from_hint(view);
                 }
             }
+            ClickAction::FollowViewport => {
+                self.track_click("hint");
+                self.follow_viewport(view);
+            }
         }
         true
     }
