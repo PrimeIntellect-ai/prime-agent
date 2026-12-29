@@ -1,0 +1,134 @@
+//! `pie` — a title and `"label" : value` slices. Renders as a horizontal
+//! bar per slice, sized by share, with the label, raw value, and
+//! percentage. The widest bar is at most 24 columns, so a chat width of
+//! around 60 columns comfortably fits.
+
+use super::label::decode_label;
+use crate::theme::{Theme, ThemeColor};
+use crate::{Line, Span};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pie {
+    title: Option<String>,
+    slices: Vec<(String, f64)>,
+}
+
+/// `pie`: a `title` line and `"label" : value` rows. The `showData`
+/// directive is accepted and ignored; the renderer always shows raw
+/// values and percentages.
+pub(super) fn parse(text: &str) -> Option<Pie> {
+    let mut title = None;
+    let mut slices = Vec::new();
+    let mut past_header = false;
+    for line in text.lines().map(str::trim) {
+        if !past_header {
+            if line.starts_with("pie") {
+                past_header = true;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("title ") {
+            title = Some(decode_label(rest.trim()));
+            continue;
+        }
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        let label = label.trim().trim_matches('"').trim();
+        let value: f64 = value.trim().parse().ok()?;
+        if label.is_empty() || !value.is_finite() || value < 0.0 {
+            continue;
+        }
+        slices.push((decode_label(label), value));
+    }
+    (!slices.is_empty()).then_some(Pie { title, slices })
+}
+
+const BAR_DEFAULT: usize = 24;
+const BAR_MIN: usize = 12;
+const BAR_MAX: usize = 48;
+
+pub(super) fn render(theme: &Theme, pie: &Pie, max_width: Option<usize>) -> Vec<Line> {
+    let total: f64 = pie.slices.iter().map(|(_, value)| value).sum();
+    if total <= 0.0 {
+        return Vec::new();
+    }
+    let label_width = pie
+        .slices
+        .iter()
+        .map(|(label, _)| crate::width::str_width(label))
+        .max()
+        .unwrap_or(0);
+    let value_width = pie
+        .slices
+        .iter()
+        .map(|(_, value)| format_value(*value).len())
+        .max()
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    if let Some(title) = &pie.title {
+        lines.push(vec![
+            Span::raw("  "),
+            theme.fg_span(ThemeColor::Accent, title.clone()),
+            theme.fg_span(
+                ThemeColor::Muted,
+                format!("  (total {})", format_value(total)),
+            ),
+        ]);
+        lines.push(Vec::new());
+    }
+    // Fixed columns: 2 (indent) + label + 2 + value + 2 + bar + 2 + 6 (percent).
+    let fixed_cols = 2 + label_width + 2 + value_width + 2 + 2 + 6;
+    let bar_max = max_width.map_or(BAR_DEFAULT, |avail| {
+        avail.saturating_sub(fixed_cols).clamp(BAR_MIN, BAR_MAX)
+    });
+    for (label, value) in &pie.slices {
+        let share = value / total;
+        let bar_len = (share * bar_max as f64).round() as usize;
+        let percent = format!("{:>5.1}%", share * 100.0);
+        let bar: String = "█".repeat(bar_len.max(usize::from(*value > 0.0)));
+        lines.push(vec![
+            Span::raw("  "),
+            theme.fg_span(ThemeColor::Text, pad_right(label, label_width)),
+            Span::raw("  "),
+            theme.fg_span(
+                ThemeColor::Muted,
+                pad_left(&format_value(*value), value_width),
+            ),
+            Span::raw("  "),
+            theme.fg_span(ThemeColor::Accent, bar),
+            Span::raw("  "),
+            theme.fg_span(ThemeColor::Muted, percent),
+        ]);
+    }
+    lines
+}
+
+fn format_value(value: f64) -> String {
+    if (value - value.round()).abs() < f64::EPSILON {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+fn pad_right(text: &str, width: usize) -> String {
+    let w = crate::width::str_width(text);
+    if w >= width {
+        text.to_string()
+    } else {
+        format!("{text}{}", " ".repeat(width - w))
+    }
+}
+
+fn pad_left(text: &str, width: usize) -> String {
+    let w = crate::width::str_width(text);
+    if w >= width {
+        text.to_string()
+    } else {
+        format!("{}{text}", " ".repeat(width - w))
+    }
+}

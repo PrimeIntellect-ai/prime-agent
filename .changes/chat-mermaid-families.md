@@ -1,0 +1,1 @@
+- Added pure-Rust Unicode renderers for `sequenceDiagram`, `classDiagram`, `erDiagram`, `mindmap`, `pie`, `timeline`, and `gitGraph` Mermaid blocks in chat and Factory Markdown views.
