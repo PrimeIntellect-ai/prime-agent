@@ -36,7 +36,7 @@ use crate::{Line, Span};
 mod blocks;
 mod diagram;
 mod library;
-mod mermaid;
+pub(crate) mod mermaid;
 pub(crate) mod node;
 #[cfg(test)]
 mod tests;

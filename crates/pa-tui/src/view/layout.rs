@@ -8,7 +8,14 @@ use crate::chrome::render_splash;
 use crate::Line;
 
 /// Inputs shared by local entry caches and cross-view handoffs.
-pub(super) type LayoutOptions = (crate::theme::Theme, String, bool, bool, Option<url::Url>);
+pub(super) type LayoutOptions = (
+    crate::theme::Theme,
+    String,
+    bool,
+    bool,
+    Option<url::Url>,
+    crate::markdown::MermaidMode,
+);
 
 #[cfg(test)]
 thread_local! {
@@ -340,6 +347,7 @@ impl AgentView {
             self.show_images,
             crate::image_component::fullscreen_image_fallback_active(),
             url::Url::from_directory_path(&self.chrome.cwd).ok(),
+            self.mermaid_mode,
         );
         if self.layout_width != width || self.layout_options.as_ref() != Some(&options) {
             self.entry_heights.clear();

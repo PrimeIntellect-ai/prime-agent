@@ -338,6 +338,10 @@ pub struct InteractiveOptions {
     pub theme: String,
     /// The chat markdown fenced-code indent (`markdown.codeBlockIndent`, default two spaces).
     pub code_block_indent: String,
+    /// `markdown.mermaid` (`off`/`final`/`streaming`, default `streaming`):
+    /// the chat markdown mermaid rendering mode the assistant text blocks
+    /// render under on startup/attach.
+    pub mermaid_mode: crate::markdown::MermaidMode,
     /// The `/tree` selector's initial filter mode (the `treeFilterMode` setting, default view).
     pub tree_filter_mode: String,
     /// The `branchSummary.skipPrompt` setting: `/tree` navigation skips the "Summarize branch?"
@@ -403,6 +407,7 @@ impl std::fmt::Debug for InteractiveOptions {
             .field("initial_message", &self.initial_message)
             .field("theme", &self.theme)
             .field("code_block_indent", &self.code_block_indent)
+            .field("mermaid_mode", &self.mermaid_mode)
             .field("version", &self.version)
             .field("onboarding", &self.onboarding)
             .field("telemetry_disabled", &self.telemetry_disabled)
