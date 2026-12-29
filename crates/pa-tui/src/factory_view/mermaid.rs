@@ -159,11 +159,6 @@ pub(crate) fn chat_mermaid_lines(theme: &Theme, text: &str, width: usize) -> Opt
     if lines.is_empty() {
         return None;
     }
-    let diagram = block_diagram(theme, &states, &transitions, None, None);
-    if diagram.too_large || diagram.lines.is_empty() {
-        return None;
-    }
-    let lines = diagram.lines;
     if lines
         .iter()
         .any(|line| crate::width::line_width(line) > width)
