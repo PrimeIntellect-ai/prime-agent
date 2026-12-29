@@ -375,8 +375,10 @@ pub(super) fn mermaid_block_lines(theme: &Theme, text: &str) -> Vec<Line> {
 
 /// Upper bounds for inline chat Mermaid diagrams: graphs above these limits
 /// cannot fit a terminal width cleanly anyway, and rejecting them before
-/// `block_diagram` prevents O(layers * segments) layout work from stalling the
-/// TUI on adversarial or huge LLM fences.
+/// parsing or `block_diagram` prevents quadratic ID scans and O(layers *
+/// segments) layout work from stalling the TUI on adversarial or huge LLM
+/// fences.
+const MAX_CHAT_MERMAID_SOURCE_BYTES: usize = 16 * 1024;
 const MAX_CHAT_MERMAID_STATES: usize = 48;
 const MAX_CHAT_MERMAID_TRANSITIONS: usize = 96;
 
@@ -388,6 +390,9 @@ const MAX_CHAT_MERMAID_TRANSITIONS: usize = 96;
 /// empty fences answer `None` so chat renders the raw code block instead
 /// of the factory view's `[mermaid ... not rendered]` placeholder.
 pub(crate) fn chat_mermaid_lines(theme: &Theme, text: &str, width: usize) -> Option<Vec<Line>> {
+    if text.len() > MAX_CHAT_MERMAID_SOURCE_BYTES {
+        return None;
+    }
     let Mermaid::Diagram {
         states,
         transitions,
@@ -401,10 +406,11 @@ pub(crate) fn chat_mermaid_lines(theme: &Theme, text: &str, width: usize) -> Opt
     {
         return None;
     }
-    let lines = block_diagram(theme, &states, &transitions, None, None).lines;
-    if lines.is_empty() {
+    let diagram = block_diagram(theme, &states, &transitions, None, None);
+    if diagram.too_large || diagram.lines.is_empty() {
         return None;
     }
+    let lines = diagram.lines;
     if lines
         .iter()
         .any(|line| crate::width::line_width(line) > width)
@@ -538,5 +544,8 @@ mod tests {
         }
         let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
         assert!(super::chat_mermaid_lines(&theme, &src, 500).is_none());
+
+        let huge = format!("flowchart TD\n    a --> b\n{}", " ".repeat(20_000));
+        assert!(super::chat_mermaid_lines(&theme, &huge, 500).is_none());
     }
 }
