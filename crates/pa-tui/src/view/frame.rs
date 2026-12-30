@@ -47,7 +47,7 @@ impl AgentView {
             if !self.following && !self.window_shows_tail {
                 range.end = range.end.saturating_sub(1);
             }
-            collect_frame_image_placements(&frame, &range)
+            collect_frame_image_placements(&frame, &range, self.image_protocol)
         };
         // The composed frame is the click surface (TS `hyperlinkAt` reads the last painted
         // frame's OSC 8 sequences): one scan serves every pane.
@@ -426,43 +426,97 @@ pub(super) fn composite_follow_hint(row: &Line, label: &str, width: usize) -> Li
 }
 
 /// Scan `frame` for pixel image placement markers and resolve each
-/// one to its screen coordinates, keeping only placements whose
-/// ENTIRE vertical span (minus the dim caption) sits inside the chat
-/// viewport. The caption's row can fall outside the window (the
-/// caller clips frame rows to the window in the paint pass).
+/// one to its on-screen placement. Each image row carries its own
+/// zero-width marker (see `pixel_image_rows`): the first marker row
+/// inside `chat_window` identifies the image AND the clip offset, so
+/// a tall image scrolling off the top or bottom still emits a single
+/// correctly-cropped placement.
+///
+/// On Kitty, partial top and/or bottom clipping is allowed (the
+/// protocol's `x`/`y`/`w`/`h` carries a source-pixel crop). On iTerm2
+/// the protocol has no crop escape, so only fully-visible placements
+/// are emitted and partial placements are skipped.
 fn collect_frame_image_placements(
     frame: &[crate::Line],
     chat_window: &std::ops::Range<usize>,
+    protocol: crate::terminal_image::ImageProtocol,
 ) -> Vec<crate::terminal_image::ScreenImagePlacement> {
+    use crate::terminal_image::{ImageCrop, ImageProtocol, ScreenImagePlacement};
     let mut out = Vec::new();
+    let mut covered_until: usize = chat_window.start;
+    let mut placement_id: u32 = 1;
     for (row_idx, line) in frame.iter().enumerate() {
+        if row_idx < chat_window.start || row_idx >= chat_window.end {
+            continue;
+        }
+        if row_idx < covered_until {
+            continue;
+        }
         let Some((span_idx, placement)) = crate::terminal_image::line_placement_at(line) else {
             continue;
         };
-        let rows = placement.rows as usize;
-        // The marker sits on the first image row; `row_idx + rows` is
-        // one past the last pixel row (the caption lives one row below).
-        if row_idx < chat_window.start || row_idx + rows > chat_window.end {
+        let total_rows = placement.rows as usize;
+        let clip_top = placement.row_offset as usize;
+        // `row_idx` already sits at `clip_top` rows into the image; compute
+        // `image_bottom` via `remaining_rows` instead of `row_idx - clip_top`
+        // so scrolling past `chat_window.start` (`clip_top > row_idx`) never
+        // underflows and inflates `vis_rows` into a vertically stretched crop.
+        let remaining_rows = total_rows.saturating_sub(clip_top);
+        let image_bottom = row_idx + remaining_rows;
+        let vis_start = row_idx;
+        let vis_end = image_bottom.min(chat_window.end);
+        let vis_rows = vis_end.saturating_sub(vis_start);
+        if vis_rows == 0 {
             continue;
         }
         // Assistant Markdown rows carry a one-column left margin before
-        // the image's blank cells (see `render_markdown_block`). The paint
-        // uses the visible width of spans before the marker as the
-        // image's column, so the image aligns with its reserved cells
-        // instead of overwriting the margin at column 0.
+        // the image's blank cells; the paint column follows the
+        // visible width of every span before the marker so a scrolled
+        // first row keeps the same horizontal origin as row 0.
         let screen_x: usize = line[..span_idx]
             .iter()
             .map(|span| str_width(&span.content))
             .sum();
-        out.push(crate::terminal_image::ScreenImagePlacement {
+        let clip_bottom = total_rows - clip_top - vis_rows;
+        if matches!(protocol, ImageProtocol::ITerm2) && (clip_top > 0 || clip_bottom > 0) {
+            // iTerm2 has no source-crop parameter; a partly-visible
+            // image falls back to text until it fully fits again.
+            covered_until = image_bottom;
+            continue;
+        }
+        let crop = if clip_top == 0 && vis_rows == total_rows {
+            None
+        } else {
+            let height_px = u64::from(placement.height_px);
+            let total_rows_u64 = total_rows as u64;
+            let src_y0 = ((clip_top as u64 * height_px) / total_rows_u64) as u32;
+            let src_y1 = (((clip_top + vis_rows) as u64 * height_px) / total_rows_u64) as u32;
+            let src_h = src_y1
+                .saturating_sub(src_y0)
+                .max(1)
+                .min(placement.height_px.saturating_sub(src_y0));
+            Some(ImageCrop {
+                x: 0,
+                y: src_y0,
+                w: placement.width_px,
+                h: src_h,
+            })
+        };
+        out.push(ScreenImagePlacement {
             path: placement.path,
             identity: placement.identity,
             mime_type: placement.mime_type,
             cols: placement.cols,
-            rows: placement.rows,
+            rows: u16::try_from(vis_rows).unwrap_or(u16::MAX),
+            width_px: placement.width_px,
+            height_px: placement.height_px,
             screen_y: u16::try_from(row_idx).unwrap_or(u16::MAX),
             screen_x: u16::try_from(screen_x).unwrap_or(u16::MAX),
+            placement_id,
+            crop,
         });
+        placement_id = placement_id.saturating_add(1);
+        covered_until = image_bottom;
     }
     out
 }
@@ -470,11 +524,181 @@ fn collect_frame_image_placements(
 #[cfg(test)]
 mod image_placement_tests {
     use super::*;
-    use crate::terminal_image::{encode_placement_marker, ImageIdentity, PendingImagePlacement};
+    use crate::terminal_image::{
+        encode_placement_marker, ImageIdentity, ImageProtocol, PendingImagePlacement,
+    };
 
-    fn make_image_frame(total_rows: u16, start_row: usize, frame_len: usize) -> Vec<Line> {
+    const CELL_HEIGHT_PX: u32 = 20;
+
+    fn build_image_rows(
+        path: &str,
+        total_rows: u16,
+        cols: u16,
+        height_px: u32,
+        leading_margin: usize,
+    ) -> Vec<Line> {
+        (0..total_rows)
+            .map(|row| {
+                let marker = encode_placement_marker(&PendingImagePlacement {
+                    path: std::path::PathBuf::from(path),
+                    identity: ImageIdentity {
+                        len: 100,
+                        mtime_secs: 1,
+                        mtime_nanos: 0,
+                    },
+                    mime_type: "image/png",
+                    cols,
+                    rows: total_rows,
+                    row_offset: row,
+                    width_px: u32::from(cols) * 10,
+                    height_px,
+                });
+                let mut line: Line = Vec::new();
+                if leading_margin > 0 {
+                    line.push(Span::raw(" ".repeat(leading_margin)));
+                }
+                line.push(Span::raw(marker));
+                line.push(Span::raw(" ".repeat(usize::from(cols))));
+                line
+            })
+            .collect()
+    }
+
+    fn frame_with_image(
+        image_start: usize,
+        total_rows: u16,
+        frame_len: usize,
+        leading_margin: usize,
+    ) -> Vec<Line> {
+        let height_px = u32::from(total_rows) * CELL_HEIGHT_PX;
         let mut frame: Vec<Line> = (0..frame_len).map(|_| vec![Span::raw("text")]).collect();
-        if start_row < frame_len {
+        let image = build_image_rows("/tmp/plot.png", total_rows, 40, height_px, leading_margin);
+        let end = (image_start + image.len()).min(frame_len);
+        frame[image_start..end].clone_from_slice(&image[..end - image_start]);
+        frame
+    }
+
+    #[test]
+    fn collect_emits_a_full_placement_when_the_image_fully_fits() {
+        // total_rows=10 at image_start=2, window 1..15 -> fully visible.
+        let frame = frame_with_image(2, 10, 20, 0);
+        let out = collect_frame_image_placements(&frame, &(1..15), ImageProtocol::Kitty);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.screen_y, 2);
+        assert_eq!(p.rows, 10);
+        assert_eq!(p.crop, None);
+        assert_eq!(p.placement_id, 1);
+    }
+
+    #[test]
+    fn collect_crops_the_top_when_image_scrolled_above_the_window() {
+        // Window starts at row 5, image occupies rows 2..12 -> top 3 rows clipped.
+        let frame = frame_with_image(2, 10, 20, 0);
+        let out = collect_frame_image_placements(&frame, &(5..15), ImageProtocol::Kitty);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.screen_y, 5);
+        assert_eq!(p.rows, 7);
+        let crop = p.crop.expect("cropped placement");
+        // src_y0 = 3 * (10*20) / 10 = 60; src_y1 = 10 * 200 / 10 = 200.
+        assert_eq!(crop.y, 60);
+        assert_eq!(crop.h, 140);
+        assert_eq!(crop.x, 0);
+        assert_eq!(crop.w, p.width_px);
+    }
+
+    #[test]
+    fn collect_crops_the_bottom_when_image_runs_past_the_window() {
+        // Window 0..5, image at rows 0..10 -> bottom 5 rows clipped.
+        let frame = frame_with_image(0, 10, 20, 0);
+        let out = collect_frame_image_placements(&frame, &(0..5), ImageProtocol::Kitty);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.screen_y, 0);
+        assert_eq!(p.rows, 5);
+        let crop = p.crop.expect("cropped placement");
+        assert_eq!(crop.y, 0);
+        assert_eq!(crop.h, 100); // 5 rows * 20 px per cell
+    }
+
+    #[test]
+    fn collect_crops_both_ends_when_image_overflows_viewport_each_way() {
+        // Window 3..7, image at rows 0..10 -> top 3 and bottom 3 clipped.
+        let frame = frame_with_image(0, 10, 20, 0);
+        let out = collect_frame_image_placements(&frame, &(3..7), ImageProtocol::Kitty);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.screen_y, 3);
+        assert_eq!(p.rows, 4);
+        let crop = p.crop.expect("cropped placement");
+        assert_eq!(crop.y, 60);
+        assert_eq!(crop.h, 80);
+    }
+
+    #[test]
+    fn collect_preserves_screen_x_on_clipped_first_visible_row() {
+        // Assistant left-margin is one space; the paint column must
+        // match row 0 even when row 3 is the first visible row.
+        let frame = frame_with_image(0, 10, 20, 1);
+        let full = collect_frame_image_placements(&frame, &(0..20), ImageProtocol::Kitty);
+        let scrolled = collect_frame_image_placements(&frame, &(3..7), ImageProtocol::Kitty);
+        assert_eq!(full.len(), 1);
+        assert_eq!(scrolled.len(), 1);
+        assert_eq!(scrolled[0].screen_x, full[0].screen_x);
+    }
+
+    #[test]
+    fn collect_skips_images_fully_off_screen() {
+        let frame = frame_with_image(2, 10, 20, 0);
+        assert!(collect_frame_image_placements(&frame, &(20..30), ImageProtocol::Kitty).is_empty());
+        assert!(collect_frame_image_placements(&frame, &(15..20), ImageProtocol::Kitty).is_empty());
+    }
+
+    #[test]
+    fn collect_iterm2_keeps_only_fully_visible_images() {
+        let frame = frame_with_image(2, 10, 20, 0);
+        // Fully visible on iTerm2: emitted uncropped.
+        let full = collect_frame_image_placements(&frame, &(1..15), ImageProtocol::ITerm2);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].crop, None);
+        // Partly visible on iTerm2: skipped.
+        assert!(collect_frame_image_placements(&frame, &(5..15), ImageProtocol::ITerm2).is_empty());
+        assert!(collect_frame_image_placements(&frame, &(0..5), ImageProtocol::ITerm2).is_empty());
+    }
+
+    #[test]
+    fn collect_emits_distinct_placement_ids_for_two_images_in_the_window() {
+        let mut frame: Vec<Line> = (0..30).map(|_| vec![Span::raw("text")]).collect();
+        let rows_a = build_image_rows("/tmp/a.png", 5, 40, 100, 0);
+        let rows_b = build_image_rows("/tmp/b.png", 5, 40, 100, 0);
+        frame[1..6].clone_from_slice(&rows_a);
+        frame[10..15].clone_from_slice(&rows_b);
+        let out = collect_frame_image_placements(&frame, &(0..30), ImageProtocol::Kitty);
+        assert_eq!(out.len(), 2);
+        assert_ne!(out[0].placement_id, out[1].placement_id);
+    }
+
+    #[test]
+    fn collect_excludes_rows_the_follow_hint_claims() {
+        // `render_frame` trims the range to exclude the follow hint
+        // row; a top-clip range that ends at the pixel row AFTER the
+        // image still reads as "image ends inside the window".
+        let frame = frame_with_image(2, 10, 20, 0);
+        let out = collect_frame_image_placements(&frame, &(1..11), ImageProtocol::Kitty);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!(p.rows, 9);
+    }
+
+    #[test]
+    fn collect_top_crop_past_header_row_keeps_exact_remaining_rows() {
+        // Real terminal layout: header is 1 row (`chat_window = 1..20`), and an
+        // 18-row image has scrolled 10 rows off the top (`clip_top = 10 > row_idx = 1`).
+        // Only the remaining 8 rows (frame rows 1..9) may be claimed, never 17.
+        let mut frame: Vec<Line> = (0..22).map(|_| vec![Span::raw("text")]).collect();
+        for offset in 10u16..18u16 {
+            let row = 1 + (offset - 10) as usize;
             let p = PendingImagePlacement {
                 path: std::path::PathBuf::from("/tmp/plot.png"),
                 identity: ImageIdentity {
@@ -483,25 +707,30 @@ mod image_placement_tests {
                     mtime_nanos: 0,
                 },
                 mime_type: "image/png",
-                cols: 40,
-                rows: total_rows,
+                cols: 60,
+                rows: 18,
+                row_offset: offset,
+                width_px: 720,
+                height_px: 480,
             };
-            frame[start_row] = vec![Span::raw(encode_placement_marker(&p)), Span::raw(" ")];
+            frame[row] = vec![
+                Span::raw(" "),
+                Span::raw(encode_placement_marker(&p)),
+                Span::raw(" "),
+            ];
         }
-        frame
-    }
-
-    #[test]
-    fn collect_keeps_only_placements_fully_inside_the_chat_window() {
-        let frame = make_image_frame(10, 2, 20);
-        // Top scrolled out (window starts at 5) -> skipped.
-        assert!(collect_frame_image_placements(&frame, &(5..15)).is_empty());
-        // Bottom clipped (window ends at 8) -> skipped.
-        assert!(collect_frame_image_placements(&frame, &(1..8)).is_empty());
-        // Fully inside 1..15 -> emitted at screen_y 2.
-        let full = collect_frame_image_placements(&frame, &(1..15));
-        assert_eq!(full.len(), 1);
-        assert_eq!(full[0].screen_y, 2);
-        assert_eq!(full[0].rows, 10);
+        let placements = collect_frame_image_placements(&frame, &(1..20), ImageProtocol::Kitty);
+        assert_eq!(placements.len(), 1);
+        assert_eq!(placements[0].screen_y, 1);
+        assert_eq!(placements[0].rows, 8);
+        assert_eq!(
+            placements[0].crop,
+            Some(crate::terminal_image::ImageCrop {
+                x: 0,
+                y: 266,
+                w: 720,
+                h: 214,
+            })
+        );
     }
 }

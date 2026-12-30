@@ -1,0 +1,1 @@
+- Scroll inline Kitty Markdown images in chat row-by-row with zero re-upload: assistant images upload once per `(path, identity)` and every frame emits a ~65-byte `a=p` placement inside the same synchronized-update bracket as the text draw, so fast trackpad scroll stays smooth and never flickers.

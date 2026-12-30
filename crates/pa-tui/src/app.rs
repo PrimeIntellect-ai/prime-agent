@@ -318,8 +318,21 @@ pub(crate) fn draw(
             }
         }
     });
-    // The hidden case still positions: IME candidates anchor at the caret whether or not it
-    // is visible. The bare MoveTo rides the same sync bracket, after the paint.
+    // Pixel image placements ride the SAME synchronized-update bracket as the
+    // ratatui text draw: Kitty's `a=d,d=a` clear and the ~65-byte `a=p`
+    // placements land in one atomic frame on `libghostty`/Kitty/Ghostty/WezTerm,
+    // so a fast trackpad scroll never flickers through an intermediate
+    // "text updated, image stale" state.
+    let current_placements = view.frame_image_placements().to_vec();
+    let paint_placements_result = crate::terminal_image::paint_image_placements(
+        view.image_protocol,
+        &mut view.kitty_image_cache,
+        &view.last_painted_placements,
+        &current_placements,
+    );
+    // The hardware-cursor restore rides the same sync bracket, AFTER any image
+    // placement moves, so the editor caret lands at the input position and not
+    // at the last image origin regardless of showHardwareCursor.
     if !show_hardware_cursor {
         if let Some((row, col)) = cursor {
             if row < height && col < width {
@@ -331,27 +344,12 @@ pub(crate) fn draw(
     // Always release the terminal's pending update, including on paint errors.
     crossterm::execute!(stdout(), terminal::EndSynchronizedUpdate)?;
     painted?;
-    // Pixel image placements paint AFTER the ratatui frame — the Kitty / iTerm2 escapes
-    // land on cells ratatui has just blanked, so they stay visible until a later paint
-    // writes over them. The diff against the last cycle skips re-emission when nothing
-    // moved (ratatui keeps the blank cells blank, Kitty keeps the image shown).
-    let current_placements = view.frame_image_placements().to_vec();
-    // Pass the cached list by reference so a paint error leaves it in
-    // place — the next successful paint can still diff against what the
-    // terminal actually shows, otherwise an intermittent error would
-    // skip a repaint that moved placements.
-    let painted_placements = crate::terminal_image::paint_image_placements(
-        view.image_protocol,
-        &view.last_painted_placements,
-        &current_placements,
-    )?;
-    // `paint_image_placements` moves the terminal cursor to each image
-    // when placements actually change. Restore the editor caret so
-    // `showHardwareCursor` and IME composition anchor at the input
-    // position, not the last image origin.
-    let placements_changed = painted_placements != view.last_painted_placements;
-    view.last_painted_placements = painted_placements;
-    if placements_changed {
+    let painted_placements = paint_placements_result?;
+    if show_hardware_cursor && painted_placements != view.last_painted_placements {
+        // ratatui's `terminal.draw` placed the hardware cursor at the caret
+        // inside the sync bracket, but the image placements may have moved
+        // the terminal's cursor since. Reposition it now that the bracket
+        // has closed so IME composition still anchors at the input position.
         if let Some((row, col)) = cursor {
             if row < height && col < width {
                 use crossterm::cursor::MoveTo;
@@ -362,6 +360,7 @@ pub(crate) fn draw(
             }
         }
     }
+    view.last_painted_placements = painted_placements;
     if mounting {
         // Mode setup flushes stdout, so it must follow the completed first paint.
         crate::enhanced_keys::enable(&mut stdout())?;

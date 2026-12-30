@@ -340,6 +340,9 @@ pub(crate) fn placement_for(
         mime_type: info.mime_type,
         cols,
         rows,
+        row_offset: 0,
+        width_px: dims.width_px,
+        height_px: dims.height_px,
     })
 }
 
@@ -355,12 +358,19 @@ pub(crate) fn pixel_image_rows(
 ) -> Vec<Line> {
     let mut rows = Vec::with_capacity(placement.rows as usize + 1);
     let pad = " ".repeat(placement.cols as usize);
+    // Every image row carries its own zero-width APC marker with the
+    // row offset baked in. A partly-scrolled viewport reads the FIRST
+    // visible marker row to recover `clip_top` without having to find
+    // a top row that has already scrolled off.
     for row in 0..placement.rows {
-        let mut line: Line = Vec::new();
-        if row == 0 {
-            line.push(Span::raw(encode_placement_marker(placement)));
-        }
-        line.push(Span::raw(pad.clone()));
+        let per_row = PendingImagePlacement {
+            row_offset: row,
+            ..placement.clone()
+        };
+        let line: Line = vec![
+            Span::raw(encode_placement_marker(&per_row)),
+            Span::raw(pad.clone()),
+        ];
         rows.push(line);
     }
     rows.push(vec![Span::styled(

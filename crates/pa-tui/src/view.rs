@@ -220,6 +220,10 @@ pub struct AgentView {
     /// iTerm2 escape bytes (the terminal keeps the image visible as
     /// long as the cells stay blank).
     pub(crate) last_painted_placements: Vec<crate::terminal_image::ScreenImagePlacement>,
+    /// Upload-once GPU image registry: `(canonical_path, identity)` ->
+    /// Kitty image id (and an LRU eviction queue so the terminal's
+    /// GPU store cannot grow past `KITTY_IMAGE_CACHE_CAPACITY`).
+    pub(crate) kitty_image_cache: crate::terminal_image::KittyImageCache,
     /// In-app mouse text selection state: anchor/head points, the mode,
     /// and the frame snapshot.
     pub(crate) selection: crate::selection::SelectionState,
@@ -462,6 +466,7 @@ impl AgentView {
             frame_links: Vec::new(),
             frame_image_placements: Vec::new(),
             last_painted_placements: Vec::new(),
+            kitty_image_cache: crate::terminal_image::KittyImageCache::default(),
             selection: crate::selection::SelectionState::default(),
             selection_restyle: restyle::SelectionRestyle::default(),
             sparse_mutation: None,
@@ -490,6 +495,13 @@ impl AgentView {
     ) {
         if self.image_protocol == protocol && self.image_cell_px == cell_px {
             return;
+        }
+        // A protocol change invalidates every uploaded id (the new
+        // protocol owns a different image store); drop the cache so
+        // the first paint on the new protocol re-uploads cleanly.
+        if self.image_protocol != protocol {
+            self.kitty_image_cache.clear();
+            self.last_painted_placements.clear();
         }
         self.image_protocol = protocol;
         self.image_cell_px = cell_px;
