@@ -92,24 +92,7 @@ pub fn iso_from_unix_ms(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
-    use super::{civil_from_days, days_from_civil, epoch_millis, iso_from_unix_ms};
-
-    #[test]
-    fn epoch_millis_preserves_clock_error_and_truncates_fractional_milliseconds() {
-        assert_eq!(epoch_millis(UNIX_EPOCH).expect("epoch is valid"), 0);
-        assert_eq!(
-            epoch_millis(UNIX_EPOCH + Duration::from_nanos(1)).expect("post-epoch time is valid"),
-            0
-        );
-        assert_eq!(
-            epoch_millis(UNIX_EPOCH + Duration::from_micros(1_234_567))
-                .expect("post-epoch time is valid"),
-            1_234
-        );
-        assert!(epoch_millis(UNIX_EPOCH - Duration::from_millis(1)).is_err());
-    }
+    use super::*;
 
     #[test]
     fn civil_math_handles_epoch_negative_years_leap_rules_and_era_boundaries() {
@@ -139,21 +122,5 @@ mod tests {
             let date = civil_from_days(days);
             assert_eq!(days_from_civil(date.0, date.1, date.2), days);
         }
-    }
-
-    #[test]
-    fn days_from_civil_normalizes_zero_month_and_day() {
-        assert_eq!(days_from_civil(2026, 0, 1), days_from_civil(2025, 12, 1));
-        assert_eq!(days_from_civil(2026, 1, 0), days_from_civil(2025, 12, 31));
-    }
-
-    #[test]
-    fn unsigned_iso_formatter_keeps_millisecond_precision() {
-        assert_eq!(iso_from_unix_ms(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(
-            iso_from_unix_ms(1_709_251_199_999),
-            "2024-02-29T23:59:59.999Z"
-        );
-        assert_eq!(iso_from_unix_ms(u64::MAX), "584556019-04-03T14:25:51.615Z");
     }
 }

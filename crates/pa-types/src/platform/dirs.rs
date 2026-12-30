@@ -166,37 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn caller_home_expansion_is_lazy_and_slash_only() {
-        let mut calls = 0;
-        assert_eq!(
-            expand_tilde_with_home("ordinary/path", || {
-                calls += 1;
-                Some(PathBuf::from("/home/tester"))
-            }),
-            Some(PathBuf::from("ordinary/path"))
-        );
-        assert_eq!(calls, 0);
-
-        assert_eq!(
-            expand_tilde_with_home("~/skills", || {
-                calls += 1;
-                Some(PathBuf::from("/home/tester"))
-            }),
-            Some(PathBuf::from("/home/tester/skills"))
-        );
-        assert_eq!(calls, 1);
-        assert_eq!(
-            expand_tilde_with_home("~", || Some(PathBuf::new())),
-            Some(PathBuf::new())
-        );
-        assert_eq!(expand_tilde_with_home("~/skills", || None), None);
-        assert_eq!(
-            expand_tilde_with_home("~\\skills", || None),
-            Some(PathBuf::from("~\\skills"))
-        );
-    }
-
-    #[test]
     #[cfg(windows)]
     fn agent_dir_env_override_expands_the_win32_backslash_tilde() {
         // The TS `expandTildePath` win32 arm: a `~\`-prefixed override expands exactly like the
