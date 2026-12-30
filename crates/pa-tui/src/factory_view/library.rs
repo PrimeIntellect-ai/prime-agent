@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::{format_duration, parse_run, run_state_color, FactoryRunSnapshot};
-use crate::keybindings::{format_key_text, KeybindingsManager};
+use crate::keybindings::KeybindingsManager;
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{str_width, truncate_line, truncate_to_width};
 use crate::{Line, Span};
@@ -1163,15 +1163,11 @@ impl LibraryView {
 
 /// The list's key hint: the arrows, the open keys, and the close keys.
 fn list_hint(kb: &KeybindingsManager) -> String {
-    let key = |binding: &str, fallback: &str| {
-        kb.first_key(binding)
-            .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-    };
     let (open, close) = super::drill_keys(kb);
     format!(
         "{}/{} move · {open} open · {close} close",
-        key("tui.select.up", "\u{2191}"),
-        key("tui.select.down", "\u{2193}"),
+        kb.display_or("tui.select.up", "\u{2191}"),
+        kb.display_or("tui.select.down", "\u{2193}"),
     )
 }
 

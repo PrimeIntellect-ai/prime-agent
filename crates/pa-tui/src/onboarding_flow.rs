@@ -10,6 +10,7 @@ use crate::onboarding::{highlight_wash, wrap_words, OnboardingDecision};
 use crate::onboarding_choice::OnboardingChoice;
 use crate::search_input::SearchInput;
 use crate::theme::{Theme, ThemeColor};
+use crate::width::pad_line as pad_to;
 use crate::{Line, Span};
 use ratatui::style::Modifier;
 use tokio::sync::oneshot;
@@ -177,8 +178,7 @@ impl ProviderPicker {
     pub fn render(&self, theme: &Theme, width: usize) -> Vec<Line> {
         let width = width.max(1);
         let filtered = self.filtered();
-        let max_scroll = filtered.len().saturating_sub(VISIBLE_ROWS);
-        let scroll_top = self.scroll_top.min(max_scroll);
+        let scroll_top = crate::view::clamp_scroll(filtered.len(), VISIBLE_ROWS, self.scroll_top);
         let row_width = self.row_width(width);
         let mut lines: Vec<Line> = vec![padded(width)];
         lines.push(indented(theme, width, self.prompt(), ThemeColor::Text));
@@ -509,14 +509,6 @@ fn indented(theme: &Theme, width: usize, text: &str, tone: ThemeColor) -> Line {
 
 fn padded(width: usize) -> Line {
     pad_to(Vec::new(), width)
-}
-
-fn pad_to(mut line: Line, width: usize) -> Line {
-    let used = crate::width::spans_width(&line);
-    if used < width {
-        line.push(Span::raw(" ".repeat(width - used)));
-    }
-    line
 }
 
 #[cfg(test)]

@@ -28,10 +28,11 @@ impl TreeList {
             return lines;
         }
         let max = self.max_visible_lines;
-        let start = self
-            .selected
-            .saturating_sub(max / 2)
-            .min(self.filtered.len().saturating_sub(max));
+        let start = crate::view::clamp_scroll(
+            self.filtered.len(),
+            max,
+            self.selected.saturating_sub(max / 2),
+        );
         let end = (start + max).min(self.filtered.len());
         let selected_bg = theme.bg_style(ThemeBg::SelectedBg);
         for position in start..end {

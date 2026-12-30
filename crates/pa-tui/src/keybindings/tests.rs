@@ -472,3 +472,14 @@ fn formats_alt_label_per_platform() {
         "Option+O/Ctrl+O"
     );
 }
+
+#[test]
+fn display_or_formats_bound_keys_and_keeps_fallback_verbatim() {
+    let kb = KeybindingsManager::with_user_bindings(cfg(&[
+        ("tui.select.confirm", &["ctrl+x", "enter"]),
+        ("app.clear", &[]),
+    ]));
+    assert_eq!(kb.display_or("tui.select.confirm", "Enter"), "Ctrl+X");
+    assert_eq!(kb.display_or("app.clear", "ctrl+c"), "ctrl+c");
+    assert_eq!(kb.display_or("unknown.binding", ""), "");
+}

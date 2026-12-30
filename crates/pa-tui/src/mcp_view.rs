@@ -11,7 +11,7 @@
 //! overflow the terminal (the detail line drops when the viewport is too
 //! short, never the search field).
 
-use crate::keybindings::{format_key_text, KeybindingsManager};
+use crate::keybindings::KeybindingsManager;
 use crate::menu_panel::{menu_list_layout, search_field_lines};
 use crate::search_input::SearchInput;
 use crate::theme::{Theme, ThemeColor};
@@ -511,9 +511,11 @@ impl McpView {
         }
         let max_visible = self.visible_items;
         let selected = self.selected.min(self.filtered.len().saturating_sub(1));
-        let start = selected
-            .saturating_sub(max_visible / 2)
-            .min(self.filtered.len().saturating_sub(max_visible));
+        let start = crate::view::clamp_scroll(
+            self.filtered.len(),
+            max_visible,
+            selected.saturating_sub(max_visible / 2),
+        );
         let end = (start + max_visible).min(self.filtered.len());
         (start, end)
     }
@@ -637,22 +639,16 @@ fn trailing_menu_row(
 /// The trailing key hint (TS the shortcuts row): navigate · Enter <action> · close — the action
 /// segment appears only when a row is selected (TS renders no `Enter select` filler).
 fn hint_line(theme: &Theme, width: usize, kb: &KeybindingsManager, action: Option<&str>) -> Line {
-    let select_key = kb
-        .first_key("tui.select.confirm")
-        .map_or_else(|| "Enter".to_string(), |key| format_key_text(&key));
-    let close_key = kb
-        .first_key("tui.select.cancel")
-        .map_or_else(|| "Esc".to_string(), |key| format_key_text(&key));
+    let select_key = kb.display_or("tui.select.confirm", "Enter");
+    let close_key = kb.display_or("tui.select.cancel", "Esc");
     let action_segment = action
         .map(|action| format!("{select_key} {action} \u{b7} "))
         .unwrap_or_default();
     let hint = if width >= 70 {
         let navigation = format!(
             "{}/{} navigate \u{b7} ",
-            kb.first_key("tui.select.up")
-                .map_or_else(|| "\u{2191}".to_string(), |key| format_key_text(&key)),
-            kb.first_key("tui.select.down")
-                .map_or_else(|| "\u{2193}".to_string(), |key| format_key_text(&key))
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}")
         );
         format!("{navigation}{action_segment}{close_key} close")
     } else {

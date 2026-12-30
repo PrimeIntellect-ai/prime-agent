@@ -500,6 +500,12 @@ impl KeybindingsManager {
         self.get_keys(keybinding).into_iter().next()
     }
 
+    #[must_use]
+    pub(crate) fn display_or(&self, keybinding: &str, fallback: &str) -> String {
+        self.first_key(keybinding)
+            .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
+    }
+
     /// TS `keyText(keybinding)`: every key of the binding formatted and joined with "/"
     /// ("Esc/Ctrl+C"); an unbound id renders empty.
     #[must_use]

@@ -399,12 +399,216 @@ fn base_char_width(c: char) -> usize {
 
 /// Pad a line with plain spaces to exactly `width` visible columns.
 #[must_use]
-pub fn pad_line(mut line: Line, width: usize) -> Line {
+pub fn pad_line(line: Line, width: usize) -> Line {
+    pad_line_with(line, width, ratatui::style::Style::default())
+}
+
+/// Pad an owned line with one span in `base` without changing existing spans.
+pub(crate) fn pad_line_with(mut line: Line, width: usize, base: ratatui::style::Style) -> Line {
     let w = line_width(&line);
     if w < width {
-        line.push(Span::raw(" ".repeat(width - w)));
+        line.push(Span::styled(" ".repeat(width - w), base));
     }
     line
+}
+
+/// Left-pad plain text to a display width without truncating overwide input.
+pub(crate) fn pad_start(text: &str, width: usize) -> String {
+    format!(
+        "{}{text}",
+        " ".repeat(width.saturating_sub(str_width(text)))
+    )
+}
+
+/// Right-pad plain text to a display width without truncating overwide input.
+pub(crate) fn pad_end(text: &str, width: usize) -> String {
+    format!(
+        "{text}{}",
+        " ".repeat(width.saturating_sub(str_width(text)))
+    )
+}
+
+/// Agent-table truncation: scalar walk with a running display-column sum.
+pub(crate) fn truncate_scalar_width(value: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in value.chars() {
+        let ch_width = char_width(ch);
+        if used + ch_width > width {
+            break;
+        }
+        out.push(ch);
+        used += ch_width;
+    }
+    out
+}
+
+/// Agent-table cell construction: scalar truncation followed by right padding.
+pub(crate) fn pad_scalar_cell(value: &str, width: usize) -> String {
+    let truncated = truncate_scalar_width(value, width);
+    format!(
+        "{truncated}{}",
+        " ".repeat(width.saturating_sub(str_width(&truncated)))
+    )
+}
+
+/// Flatten a line and return the first wrapped plain row, retaining the width-zero-to-one rule.
+pub(crate) fn first_wrapped_plain_line(line: &Line, width: usize) -> Line {
+    let text = line.iter().map(|s| s.content.as_str()).collect::<String>();
+    wrap_text(&text, width.max(1))
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// Apply the styled line truncator to one raw span and flatten its result.
+pub(crate) fn truncate_plain_with_styled_rules(text: &str, width: usize, ellipsis: &str) -> String {
+    let line: Line = vec![Span::raw(text.to_string())];
+    truncate_styled_line(&line, width, ellipsis)
+        .iter()
+        .map(|s| s.content.as_str())
+        .collect::<String>()
+}
+
+/// Chrome's scalar prefix policy appends the marker outside the width budget.
+pub(crate) fn truncate_prefix_append_marker(
+    value: &str,
+    max_width: usize,
+    ellipsis: &str,
+) -> String {
+    if str_width(value) <= max_width {
+        return value.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in value.chars() {
+        if str_width(&out) + char_width(ch) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    format!("{out}{ellipsis}")
+}
+
+/// Context-tree prefix policy: remeasure each scalar and reserve a three-dot marker.
+pub(crate) fn truncate_prefix_with_dots(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if str_width(text) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "...";
+    if str_width(ellipsis) >= max_width {
+        let mut out = String::new();
+        for c in ellipsis.chars() {
+            if str_width(&out) + char_width(c) > max_width {
+                break;
+            }
+            out.push(c);
+        }
+        return out;
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if str_width(&out) + char_width(c) + str_width(ellipsis) > max_width {
+            break;
+        }
+        out.push(c);
+    }
+    format!("{out}{ellipsis}")
+}
+
+/// Clip the factory canvas's scalar-count labels, preserving its scalar coordinate policy.
+pub(crate) fn truncate_scalar_count_with_ellipsis(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Styled dock truncation, including its span-boundary marker placement and style rules.
+pub(crate) fn truncate_spans_with_ellipsis(spans: &[Span], width: usize) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    let mut remaining = width;
+    for (index, span) in spans.iter().enumerate() {
+        if remaining == 0 {
+            if content_follows(spans, index) {
+                land_marker(&mut out, width);
+            }
+            break;
+        }
+        let mut text = String::new();
+        let mut consumed = 0usize;
+        for ch in span.content.chars() {
+            let char_width = char_width(ch);
+            if consumed + char_width > remaining {
+                break;
+            }
+            text.push(ch);
+            consumed += char_width;
+        }
+        if text.is_empty() {
+            if content_follows(spans, index) {
+                land_marker(&mut out, width);
+            }
+            break;
+        }
+        if consumed < str_width(&span.content) {
+            let ellipsis = char_width('…');
+            while consumed + ellipsis > remaining {
+                match text.pop() {
+                    Some(dropped) => consumed -= char_width(dropped),
+                    None => break,
+                }
+            }
+            text.push('…');
+            let mut piece = span.clone();
+            piece.content = text;
+            out.push(piece);
+            break;
+        }
+        let mut piece = span.clone();
+        piece.content = text;
+        out.push(piece);
+        remaining -= consumed;
+    }
+    out
+}
+
+fn content_follows(spans: &[Span], index: usize) -> bool {
+    spans[index..].iter().any(|span| !span.content.is_empty())
+}
+
+fn land_marker(out: &mut Vec<Span>, width: usize) {
+    let ellipsis = char_width('…');
+    let row_width = |out: &Vec<Span>| {
+        out.iter()
+            .map(|piece| str_width(&piece.content))
+            .sum::<usize>()
+    };
+    while row_width(out) + ellipsis > width {
+        match out.last_mut() {
+            Some(piece) => {
+                if piece.content.pop().is_none() {
+                    out.pop();
+                }
+            }
+            None => break,
+        }
+    }
+    match out.last_mut() {
+        Some(piece) => piece.content.push('…'),
+        None => {
+            if ellipsis <= width {
+                out.push(Span::raw('…'.to_string()));
+            }
+        }
+    }
 }
 
 /// Truncate a line to `max_width` visible columns, appending `ellipsis` (also measured) when
@@ -455,6 +659,8 @@ pub fn truncate_line(line: &Line, max_width: usize, ellipsis: &str) -> Line {
 fn ellipsis_span_style(line: &Line) -> ratatui::style::Style {
     line.last().map(|s| s.style).unwrap_or_default()
 }
+
+pub(crate) use self::truncate_line as truncate_styled_line;
 
 fn push_char(out: &mut Line, style: ratatui::style::Style, c: char) {
     if let Some(last) = out.last_mut() {
@@ -579,6 +785,50 @@ mod tests {
         assert_eq!(char_width('\u{FF9E}'), 1);
         assert_eq!(char_width('\u{FF9F}'), 1);
         assert_eq!(str_width("a\u{FF9E}b"), 3);
+    }
+
+    #[test]
+    fn moved_width_policies_keep_distinct_outputs_and_styles() {
+        use ratatui::style::{Color, Style};
+
+        let kept_style = Style::default().fg(Color::Green);
+        let trailing_style = Style::default().fg(Color::Red);
+        let line = vec![
+            Span::styled("abc", kept_style),
+            Span::styled("", trailing_style),
+        ];
+        assert_eq!(
+            truncate_styled_line(&line, 2, "…"),
+            vec![
+                Span::styled("a", kept_style),
+                Span::styled("…", trailing_style),
+            ]
+        );
+        assert_eq!(truncate_prefix_append_marker("abcdef", 3, "…"), "abc…");
+        assert_eq!(truncate_prefix_with_dots("abcdef", 2), "..");
+        assert_eq!(truncate_prefix_with_dots("abcdef", 4), "a...");
+        assert_eq!(
+            first_wrapped_plain_line(&vec![Span::raw("ab cd")], 4),
+            vec![Span::raw("ab")]
+        );
+        assert_eq!(truncate_scalar_count_with_ellipsis("abc", 0), "…");
+        assert_eq!(truncate_plain_with_styled_rules("abcdef", 2, "..."), "...");
+    }
+
+    #[test]
+    fn shared_padding_preserves_spans_and_scalar_cells() {
+        use ratatui::style::{Color, Style};
+
+        let base = Style::default().bg(Color::Blue);
+        let original = vec![Span::styled("x", Style::default().fg(Color::Red))];
+        assert_eq!(
+            pad_line_with(original.clone(), 3, base),
+            vec![original[0].clone(), Span::styled("  ", base)]
+        );
+        assert_eq!(pad_scalar_cell("界x", 2), "界");
+        assert_eq!(pad_scalar_cell("x", 2), "x ");
+        assert_eq!(pad_start("wide", 2), "wide");
+        assert_eq!(pad_end("x", 3), "x  ");
     }
 
     #[test]

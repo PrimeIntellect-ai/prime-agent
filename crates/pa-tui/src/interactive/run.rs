@@ -2,12 +2,13 @@
 //! reconnect and settle gates, and the loop's timing constants.
 
 use super::{
-    apply_startup_chrome, check_tmux_keyboard_setup, mpsc, run_onboarding_phase,
-    spawn_session_reader, AgentView, Connection, ConnectionEffect, ConnectionEvent, DaemonClient,
-    Duration, ExitGuard, HeadlessSettle, Instant, InteractiveOptions, InteractiveOutcome,
-    PaneDrive, ReconnectConnect, Renderer, Result, SelectionOrigin, SessionPanel, SessionSelection,
-    SessionUi, TerminalHandoff, UiInput, UiMode, VecDeque, ACTIVITY_POLL_INTERVAL,
-    SESSION_RECONNECT_ATTEMPT_TIMEOUT_S, TELEMETRY_EXIT_TIMEOUT_MS,
+    apply_startup_chrome, check_tmux_keyboard_setup, finish_renderer, mpsc, render_headless,
+    run_onboarding_phase, setup_renderer, spawn_session_reader, AgentView, Connection,
+    ConnectionEffect, ConnectionEvent, DaemonClient, Duration, ExitGuard, HeadlessSettle, Instant,
+    InteractiveOptions, InteractiveOutcome, PaneDrive, ReconnectConnect, Renderer, Result,
+    SelectionOrigin, SessionPanel, SessionSelection, SessionUi, TerminalHandoff, UiInput, UiMode,
+    VecDeque, ACTIVITY_POLL_INTERVAL, SESSION_RECONNECT_ATTEMPT_TIMEOUT_S,
+    TELEMETRY_EXIT_TIMEOUT_MS,
 };
 use crate::suspend::SuspendTerminal;
 use anyhow::Context;
@@ -305,7 +306,7 @@ async fn run_interactive_surface(
     // back whole: the unwind guard fires the one exit restore (a set_hook cannot — tokio catches
     // task panics).
     let _surface_restore = crate::exit_restore::SurfaceRestore::armed();
-    let mut renderer = Renderer::setup(
+    let mut renderer = setup_renderer(
         ui,
         ui_tx,
         exit_guard.clone(),
@@ -337,7 +338,7 @@ async fn run_interactive_surface(
             SessionSelection::New | SessionSelection::NewChild { .. }
         );
     if opening_paints {
-        if let Some(renderer) = renderer.is_terminal_mut() {
+        if let Some(renderer) = renderer.terminal_mut() {
             crate::app::draw(renderer, &mut view)?;
         }
     }
@@ -546,7 +547,7 @@ async fn run_interactive_surface(
                                     if renderer.is_terminal() {
                                         crate::program_resume::Target::Clear.report();
                                     }
-                                    renderer.finish(&mut view, false);
+                                    finish_renderer(renderer, &mut view, false);
                                     return Ok(InteractiveOutcome {
                                         frames: Vec::new(),
                                         ..Default::default()
@@ -626,7 +627,7 @@ async fn run_interactive_surface(
                     if last_render_at
                         .is_none_or(|at| now.duration_since(at) >= MIN_RENDER_INTERVAL)
                     {
-                        if let Some(renderer) = renderer.is_terminal_mut() {
+                        if let Some(renderer) = renderer.terminal_mut() {
                             crate::app::draw(renderer, &mut view)?;
                         }
                         last_render_at = Some(now);
@@ -649,7 +650,7 @@ async fn run_interactive_surface(
                 }
             }, if render_deadline.is_some() => {
                 render_deadline = None;
-                if let Some(renderer) = renderer.is_terminal_mut() {
+                if let Some(renderer) = renderer.terminal_mut() {
                     crate::app::draw(renderer, &mut view)?;
                 }
                 last_render_at = Some(Instant::now());
@@ -677,7 +678,7 @@ async fn run_interactive_surface(
                 if unknown_session_refusal(selector) {
                     // The handoff keeps the process alive: disarm the double-Ctrl+C watchdog.
                     exit_guard.cancel();
-                    let frames = renderer.finish(&mut view, true);
+                    let frames = finish_renderer(renderer, &mut view, true);
                     return Ok(InteractiveOutcome {
                         return_to_agents_view: true,
                         agents_view_notice: Some(format!(
@@ -694,7 +695,7 @@ async fn run_interactive_surface(
             // directive 2026-09-24).
             if crate::daemon_client::is_daemon_timeout(&error) {
                 exit_guard.cancel();
-                let frames = renderer.finish(&mut view, true);
+                let frames = finish_renderer(renderer, &mut view, true);
                 return Ok(InteractiveOutcome {
                     return_to_agents_view: true,
                     agents_view_notice: Some(format!("{error:#} — pick a session to continue.")),
@@ -705,7 +706,7 @@ async fn run_interactive_surface(
             // Any other daemon refusal gets the same session-picker fallback.
             if crate::daemon_client::is_daemon_rejection(&error) {
                 exit_guard.cancel();
-                let frames = renderer.finish(&mut view, true);
+                let frames = finish_renderer(renderer, &mut view, true);
                 return Ok(InteractiveOutcome {
                     return_to_agents_view: true,
                     agents_view_notice: Some(format!("{error:#}")),
@@ -717,7 +718,7 @@ async fn run_interactive_surface(
             // on the view the user came from.
             if crate::update_restart_wait::is_update_restart_deadline_error(&error) {
                 exit_guard.cancel();
-                let frames = renderer.finish(&mut view, true);
+                let frames = finish_renderer(renderer, &mut view, true);
                 return Ok(InteractiveOutcome {
                     return_to_agents_view: true,
                     agents_view_notice: Some(format!("{error:#}")),
@@ -729,7 +730,7 @@ async fn run_interactive_surface(
             if renderer.is_terminal() {
                 exit_guard.arm_for_exit();
             }
-            renderer.finish(&mut view, false);
+            finish_renderer(renderer, &mut view, false);
             return Err(error);
         }
     };
@@ -837,7 +838,7 @@ async fn run_interactive_surface(
                 crate::program_resume::Target::Clear.report();
             }
             // The user quit at the onboarding screen: still hand the terminal back.
-            renderer.finish(&mut view, false);
+            finish_renderer(renderer, &mut view, false);
             return Ok(InteractiveOutcome {
                 active_session_id: session.active_session_id.clone(),
                 session_id: session.session_id.clone(),
@@ -871,10 +872,10 @@ async fn run_interactive_surface(
     // queued inputs would paint only their own deltas over a state the
     // verifier never saw rendered.
     if !pending.is_empty() && session.dirty {
-        if let Some(renderer) = renderer.is_terminal_mut() {
+        if let Some(renderer) = renderer.terminal_mut() {
             crate::app::draw(renderer, &mut view)?;
         } else {
-            renderer.render_headless(&mut session, &mut view);
+            render_headless(&mut renderer, &mut session, &mut view);
         }
         session.dirty = false;
     }
@@ -1154,7 +1155,7 @@ async fn run_interactive_surface(
                         if session.pending_traces_login() {
                             session.run_traces_login(&mut view);
                         }
-                        if session.take_suspend_request() && renderer.is_terminal_mut().is_some() {
+                        if session.take_suspend_request() && renderer.terminal_mut().is_some() {
                             match crate::suspend::suspend_cycle(
                                 &mut crate::suspend::ProcessSignals,
                                 &mut TerminalHandoff {
@@ -1168,7 +1169,7 @@ async fn run_interactive_surface(
                                     session.error_row(&format!("{error:#}"), &mut view);
                                     // Try to take the terminal back so the run stays usable; if
                                     // that also fails, the draw below surfaces the broken frame.
-                                    let _ = renderer.resume();
+                                    let _ = renderer.resume_session();
                                 }
                             }
                         }
@@ -1177,9 +1178,9 @@ async fn run_interactive_surface(
                         // resume.
                         if let Some(command) = session.take_external_editor_request() {
                             let reader = match &renderer {
-                                Renderer::Terminal {
-                                    ui_tx, exit_guard, ..
-                                } => Some((ui_tx.clone(), exit_guard.clone())),
+                                Renderer::Terminal { context, .. } => {
+                                    Some((context.ui_tx.clone(), context.exit_guard.clone()))
+                                }
                                 Renderer::Headless { .. } => None,
                             };
                             if let Some((ui_tx, exit_guard)) = reader {
@@ -1297,7 +1298,7 @@ async fn run_interactive_surface(
                 // out its 50ms tick before the next draw, felt as keystroke-to-render lag. A
                 // handoff paints nothing: the next surface owns the pane.
                 if let Some(renderer) = renderer
-                    .is_terminal_mut()
+                    .terminal_mut()
                     .filter(|_| !chunk_end || session.dirty)
                 {
                     if !session.open_agents_view && session.pending_selection.is_none() {
@@ -1919,7 +1920,7 @@ async fn run_interactive_surface(
         // tick), and a dirty state waits for the deadline arm above instead of burning a render
         // now.
         if session.dirty {
-            if let Some(renderer) = renderer.is_terminal_mut() {
+            if let Some(renderer) = renderer.terminal_mut() {
                 let interval_elapsed =
                     last_render_at.is_none_or(|at| at.elapsed() >= MIN_RENDER_INTERVAL);
                 if interval_elapsed {
@@ -1944,7 +1945,7 @@ async fn run_interactive_surface(
                 // satisfied the armed deadline, and the pre-select
                 // inventory re-arms every wake still pending, so the
                 // harness runs the terminal's wake path.
-                renderer.render_headless(&mut session, &mut view);
+                render_headless(&mut renderer, &mut session, &mut view);
                 session.dirty = false;
                 last_pulse_phase = view.pulse_frame;
                 render_deadline = None;
@@ -2045,7 +2046,7 @@ async fn run_interactive_surface(
         session_id: session.session_id.clone(),
         resume_hint,
         last_assistant_text: session.last_assistant_text.clone(),
-        frames: renderer.finish(&mut view, preserve_alt_screen),
+        frames: finish_renderer(renderer, &mut view, preserve_alt_screen),
         // The headless OSC 52 capture (terminal runs wrote the sequences to stdout as they
         // happened).
         clipboard_emissions: session.take_osc_emissions(),

@@ -316,9 +316,11 @@ impl ModelPicker {
     pub(crate) fn filtered_window(&self) -> (usize, usize) {
         let max_visible = self.visible_items.max(1);
         let selected_index = self.selected.min(self.filtered.len().saturating_sub(1));
-        let start = selected_index
-            .saturating_sub(max_visible / 2)
-            .min(self.filtered.len().saturating_sub(max_visible));
+        let start = crate::view::clamp_scroll(
+            self.filtered.len(),
+            max_visible,
+            selected_index.saturating_sub(max_visible / 2),
+        );
         let end = (start + max_visible).min(self.filtered.len());
         (start, end)
     }

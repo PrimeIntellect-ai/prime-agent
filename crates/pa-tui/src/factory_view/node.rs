@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::cell::Cell;
 use std::fmt::Write as _;
 
-use crate::keybindings::{format_key_text, KeybindingsManager};
+use crate::keybindings::KeybindingsManager;
 use crate::markdown::{render_markdown, MarkdownStyle};
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{truncate_line, wrap_line};
@@ -656,7 +656,7 @@ impl NodeView {
                 return false;
             };
             let max_scroll = total.saturating_sub(visible);
-            self.files_scroll = self.files_scroll.min(max_scroll);
+            self.files_scroll = crate::view::clamp_scroll(total, visible, self.files_scroll);
             self.files_scroll =
                 (self.files_scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
             return true;
@@ -695,12 +695,11 @@ impl NodeView {
                 .max(1);
             let total = self.document_lines(Some(&theme), width).len();
             let visible = visible_rows(viewport_rows, self.error.is_some());
-            let max_scroll = total.saturating_sub(visible);
-            self.scroll = self.scroll.min(max_scroll);
+            self.scroll = crate::view::clamp_scroll(total, visible, self.scroll);
             self.scroll = if page_up {
                 self.scroll.saturating_sub(visible)
             } else {
-                self.scroll.saturating_add(visible).min(max_scroll)
+                crate::view::clamp_scroll(total, visible, self.scroll.saturating_add(visible))
             };
             return true;
         }
@@ -981,7 +980,7 @@ impl NodeView {
         };
         let error_rows = usize::from(error.is_some());
         let visible = visible_rows(viewport_rows, error.is_some());
-        let scroll = scroll.min(document.len().saturating_sub(visible));
+        let scroll = crate::view::clamp_scroll(document.len(), visible, scroll);
         rows.extend(document.into_iter().skip(scroll).take(visible));
         while rows.len() < viewport_rows.saturating_sub(2 + error_rows) {
             rows.push(vec![]);
@@ -1004,19 +1003,15 @@ impl NodeView {
 
     /// The bottom hint line.
     fn hint(&self, kb: &KeybindingsManager) -> String {
-        let key = |binding: &str, fallback: &str| {
-            kb.first_key(binding)
-                .map_or_else(|| fallback.to_string(), |key| format_key_text(&key))
-        };
         let arrows = format!(
             "{}/{}",
-            key("tui.select.up", "\u{2191}"),
-            key("tui.select.down", "\u{2193}")
+            kb.display_or("tui.select.up", "\u{2191}"),
+            kb.display_or("tui.select.down", "\u{2193}")
         );
         let pages = format!(
             "{}/{}",
-            key("tui.select.pageUp", "PgUp"),
-            key("tui.select.pageDown", "PgDn")
+            kb.display_or("tui.select.pageUp", "PgUp"),
+            kb.display_or("tui.select.pageDown", "PgDn")
         );
         let (open, back) = super::drill_keys(kb);
         if self.files_open {
