@@ -913,6 +913,17 @@ class FactorySettingReadTest(unittest.TestCase):
     def write_settings(self, document: Any) -> None:
         self.settings_path.write_text(json.dumps(document), encoding="utf-8")
 
+    def test_resolution_uses_the_shared_paths_helper(self) -> None:
+        agent_dir = self.settings_path.parent / "shared-paths-agent"
+        agent_dir.mkdir()
+        (agent_dir / "settings.json").write_text(
+            json.dumps({"factory": {"enabled": True}}), encoding="utf-8"
+        )
+        paths_module = importlib.import_module("rlm.paths")
+
+        with patch.object(paths_module, "_agent_dir", return_value=agent_dir):
+            self.assertTrue(factory_module.factory_enabled())
+
     def test_round_trips_the_real_settings_document_shape(self) -> None:
         # A settings file as the daemon writes it: flat camelCase keys and
         # nested feature objects (agentTraces/telemetry/terminal); the

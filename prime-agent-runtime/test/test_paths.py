@@ -49,3 +49,34 @@ class AgentDirectoryTest(unittest.TestCase):
                 self.assertEqual(
                     mcp_base._agent_dir(), (root / ".prime" / "agent").resolve()
                 )
+
+    def test_relative_override_is_resolved_against_the_current_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "PRIME_AGENT_CODING_AGENT_DIR": "relative-agent",
+                        "PI_CODING_AGENT_DIR": "",
+                    },
+                ):
+                    self.assertEqual(harness._agent_dir(), root / "relative-agent")
+            finally:
+                os.chdir(previous_cwd)
+
+    def test_tilde_override_expands_from_the_home_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PRIME_AGENT_CODING_AGENT_DIR": "~/tilde-agent",
+                    "PI_CODING_AGENT_DIR": "",
+                    "HOME": str(root),
+                    "USERPROFILE": str(root),
+                },
+            ):
+                self.assertEqual(mcp_base._agent_dir(), root / "tilde-agent")

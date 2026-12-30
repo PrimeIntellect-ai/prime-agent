@@ -3830,6 +3830,10 @@ class ProtocolFrameAtomicityTest(unittest.TestCase):
 
 
 class BashActivityFrameCapTest(unittest.TestCase):
+    def setUp(self) -> None:
+        if SRC not in sys.path:
+            sys.path.insert(0, SRC)
+
     def test_activity_row_cap_keeps_exact_json_boundary_and_running_floor(self):
         from rlm.bash import _cap_activity_rows
 
@@ -3880,8 +3884,6 @@ class BashActivityFrameCapTest(unittest.TestCase):
         self.assertEqual(_cap_tail_text(frame, tail, cap=overhead + 1), "")
 
     def test_cap_bash_activity_frame_bounded_dumps_and_exact_priority(self):
-        if SRC not in sys.path:
-            sys.path.insert(0, SRC)
         from rlm import repl as repl_module
 
         live_indices = {0, 40, 199}
@@ -3930,8 +3932,6 @@ class BashActivityFrameCapTest(unittest.TestCase):
         )
 
     def test_cap_bash_activity_frame_tail_bounded_dumps_and_oversized_metadata(self):
-        if SRC not in sys.path:
-            sys.path.insert(0, SRC)
         from rlm import repl as repl_module
 
         real_dumps = json.dumps
@@ -3967,8 +3967,6 @@ class BashActivityFrameCapTest(unittest.TestCase):
         self.assertEqual(huge_meta["tail"], "")
 
     def test_cap_bash_activity_frame_drops_oldest_running_when_all_rows_running(self):
-        if SRC not in sys.path:
-            sys.path.insert(0, SRC)
         from rlm import repl as repl_module
 
         rows = [

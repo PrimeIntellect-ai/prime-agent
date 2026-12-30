@@ -6608,8 +6608,8 @@ def factory_enabled() -> bool:
     ``off`` -- moves the stat key, so the next call re-reads the new
     document; the cache holds no verdict across an observable change.
     """
-    # paths.py owns resolution; keep this lazy harness import to avoid the import cycle.
-    from .harness import _agent_dir
+    # Resolve through the shared helper at call time.
+    from .paths import _agent_dir
 
     path = _agent_dir() / _SETTINGS_FILE_NAME
     try:
