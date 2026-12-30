@@ -8,11 +8,15 @@ use std::path::PathBuf;
 use pa_agent::types::{AgentMessage, Message, UserContent, UserPart};
 use pa_types::session::{AgentMessage as SessionAgentMessage, FileEntry};
 
+use std::sync::{Mutex, OnceLock, PoisonError};
+
 use crate::refinement::ranking::{
     format_harness_state_for_prompt, harness_digest_fingerprint, harness_query_terms,
     HarnessDigestRenderFlags, HarnessQueryTerms, HarnessStatePromptOptions,
 };
-use crate::refinement::{load_harness_state, merge_harness_states, HarnessScope};
+use crate::refinement::{
+    load_harness_state_cached_with_generation, merge_harness_states, HarnessScope, HarnessState,
+};
 
 use super::messages::{HARNESS_DIGEST_PREFIX, HARNESS_DIGEST_SUFFIX};
 
@@ -82,12 +86,17 @@ fn render_digest_with_fingerprint(
     context: &HarnessDigestContext,
     query_terms: HarnessQueryTerms,
 ) -> HarnessDigestRender {
-    let global = load_harness_state(&context.global_dir, HarnessScope::Global);
-    let local = context
+    let (global, global_gen) =
+        load_harness_state_cached_with_generation(&context.global_dir, HarnessScope::Global);
+    let (local, local_gen) = match context
         .local_dir
         .as_ref()
-        .map(|dir| load_harness_state(dir, HarnessScope::Local));
-    let merged = merge_harness_states(&global, local.as_ref());
+        .map(|dir| load_harness_state_cached_with_generation(dir, HarnessScope::Local))
+    {
+        Some((state, generation)) => (Some(state), generation),
+        None => (None, 0),
+    };
+    let merged = merge_harness_states(&global, local.as_deref());
     let render_flags = HarnessDigestRenderFlags {
         include_ipython_examples: context.include_ipython,
         include_shell_examples: context.include_shell_examples,
@@ -103,12 +112,79 @@ fn render_digest_with_fingerprint(
             ..Default::default()
         },
     );
-    let state_fingerprint = harness_digest_fingerprint(&merged, render_flags);
+    // Query terms do not affect the fingerprint, so a caller that probes the same boundary with
+    // a different query but unchanged state files reuses the cached fingerprint: monotonic
+    // generations from `FileReadCache` never repeat across updates (ABA-safe).
+    let state_fingerprint = cached_fingerprint(global_gen, local_gen, &merged, render_flags);
     HarnessDigestRender {
         digest,
         state_fingerprint,
     }
 }
+
+/// Memoize [`harness_digest_fingerprint`] across boundary probes keyed on the ABA-safe monotonic
+/// cache generations of the global and local harness states plus render flags.
+fn cached_fingerprint(
+    global_gen: u64,
+    local_gen: u64,
+    merged: &HarnessState,
+    flags: HarnessDigestRenderFlags,
+) -> String {
+    let key = FingerprintKey {
+        global_gen,
+        local_gen,
+        flags,
+    };
+    if let Some(hex) = FINGERPRINT_CACHE.get(&key) {
+        return hex;
+    }
+    let hex = harness_digest_fingerprint(merged, flags);
+    FINGERPRINT_CACHE.insert(key, hex.clone());
+    hex
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FingerprintKey {
+    global_gen: u64,
+    local_gen: u64,
+    flags: HarnessDigestRenderFlags,
+}
+
+struct FingerprintCache {
+    inner: OnceLock<Mutex<std::collections::HashMap<FingerprintKey, String>>>,
+}
+
+impl FingerprintCache {
+    const fn new() -> Self {
+        Self {
+            inner: OnceLock::new(),
+        }
+    }
+
+    fn map(&self) -> &Mutex<std::collections::HashMap<FingerprintKey, String>> {
+        self.inner
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn get(&self, key: &FingerprintKey) -> Option<String> {
+        let guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(key).cloned()
+    }
+
+    fn insert(&self, key: FingerprintKey, hex: String) {
+        let mut guard = self.map().lock().unwrap_or_else(PoisonError::into_inner);
+        // The cache grows only with distinct (file-identity, flags) tuples; a stat-identity miss
+        // in `load_harness_state_cached` replaces the Arc so its pointer changes and old keys
+        // never resurface. Bound the map so a very long-running process cannot accumulate stale
+        // tuples past a modest ceiling.
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, hex);
+    }
+}
+
+static FINGERPRINT_CACHE: FingerprintCache = FingerprintCache::new();
 
 /// Digest inputs captured from the live session; the disk read happens at
 /// render time, so a render at the compaction commit reads mid-run state.

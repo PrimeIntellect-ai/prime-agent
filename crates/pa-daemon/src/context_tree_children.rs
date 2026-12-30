@@ -169,6 +169,14 @@ pub(crate) fn load_context_tree_child_with_path(
 ) -> Option<(PathBuf, Value)> {
     // The newest VALID session file: artifact dirs carry sibling `.jsonl`
     // files that are not sessions, so candidates are tried newest-first.
+    //
+    // Full load: the branch-based `compute_own_and_total_usage` must see
+    // pre-compaction assistant rows through the parent chain, and the
+    // windowed store's retained-only `by_id` would stop the walk at the
+    // compaction boundary. `older_path_stats` substitutes attribution
+    // aggregates for assistant rows (session-stats' cumulative view) and
+    // therefore cannot reconstruct the branch fold's exact pre-compaction
+    // totals; the typed usage fold below still cuts the per-entry cost.
     let store = newest_session_files(child_dir)
         .iter()
         .find_map(|file| SessionFile::open(file).ok())?;

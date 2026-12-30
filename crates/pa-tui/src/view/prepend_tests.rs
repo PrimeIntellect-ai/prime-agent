@@ -13,6 +13,7 @@ fn assistant_entry(text: &str) -> ChatEntry {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     }))
 }
 

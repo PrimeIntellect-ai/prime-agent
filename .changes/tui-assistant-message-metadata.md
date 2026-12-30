@@ -1,0 +1,1 @@
+- Added click-to-toggle metadata (`╰─ <local time> · <model[:effort]> · ctx <used>/<window> (<pct>%)`) below finished, visible assistant messages in the TUI. Hidden by default outside Expanded (`Ctrl+O` → `all`) mode, does not trigger when clearing a text highlight, and projects per-message effort levels on replay from `thinking_level_change` entries.

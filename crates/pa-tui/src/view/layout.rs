@@ -17,6 +17,7 @@ pub(super) type LayoutOptions = (
     crate::terminal_image::ImageProtocol,
     (u16, u16),
     u16,
+    Option<u64>,
 );
 
 #[cfg(test)]
@@ -352,8 +353,16 @@ impl AgentView {
             self.image_protocol,
             self.image_cell_px,
             self.image_max_rows(),
+            self.chrome.context.map(|context| context.context_window),
         );
-        if self.layout_width != width || self.layout_options.as_ref() != Some(&options) {
+        // Width-only changes invalidate the width-shaped row caches (entry heights, entry
+        // layout) but not the markdown block cache: `BlockKey` already includes the width,
+        // so an oscillating or temporarily-narrow pane re-reads its old hits from the cache
+        // instead of re-laying every settled block. Theme, indent, image fallback, and
+        // link-base changes affect the markdown output itself, so those still wipe it.
+        let width_changed = self.layout_width != width;
+        let options_changed = self.layout_options.as_ref() != Some(&options);
+        if width_changed || options_changed {
             self.entry_heights.clear();
             self.layout_width = width;
             self.layout_options = Some(options);
@@ -367,7 +376,9 @@ impl AgentView {
                     .iter_mut()
                     .for_each(|slot| *slot = [None, None, None]);
             }
-            self.md_caches.borrow_mut().clear();
+            if options_changed {
+                self.md_caches.borrow_mut().clear();
+            }
         }
         self.entry_layout
             .resize_with(self.chat.len(), || [None, None, None]);

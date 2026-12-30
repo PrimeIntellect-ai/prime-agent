@@ -112,6 +112,7 @@ fn cached_packed_rows_render_identical_to_a_fresh_layout() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     let reference = v.render_frame(37, 24);
     let replayed = v.render_frame(37, 24);
@@ -129,6 +130,7 @@ fn cached_packed_rows_render_identical_to_a_fresh_layout() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     assert_eq!(fresh.render_frame(37, 24), reference);
 }
@@ -147,6 +149,7 @@ fn windows_match_uncached_reference_with_variable_height_and_hidden_entries() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     for width in [19, 80, 37] {
@@ -245,6 +248,7 @@ fn sparse_frames_match_full_geometry_at_tail_top_and_scroll() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }));
         sparse.push_entry(entry.clone());
         full.push_entry(entry);
@@ -312,6 +316,7 @@ fn paused_detail_round_trip_restores_the_window_without_a_walk() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     view.render_frame(37, 24);
@@ -344,6 +349,7 @@ fn paused_offscreen_growth_matches_the_full_rebuild() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         }));
         sparse.push_entry(entry.clone());
         full.push_entry(entry);
@@ -389,6 +395,7 @@ fn cold_variable_detail_tail_and_streaming_selection() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
@@ -468,6 +475,7 @@ fn cold_paused_detail_uses_counts_not_offscreen_lines_for_supported_entries() {
             streaming: false,
             error: None,
             aborted: false,
+            ..Default::default()
         })));
     }
     view.render_frame(80, 24);
@@ -500,6 +508,7 @@ fn mixed_100k_paused_toggle_materializes_only_viewport_entries() {
                 streaming: false,
                 error: None,
                 aborted: false,
+                ..Default::default()
             })),
             2 => ChatEntry::Tool(Box::new(crate::chat::ToolCallCard {
                 name: "other".into(),
@@ -546,6 +555,7 @@ fn height_cache_tracks_mutations_and_spacing_in_all_details() {
         streaming: true,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     view.push_entry(ChatEntry::Tool(Box::default()));
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
@@ -1016,6 +1026,7 @@ fn an_assistant_growth_folds_at_its_own_slot() {
         streaming: true,
         error: None,
         aborted: false,
+        ..Default::default()
     })));
     for index in 0..30 {
         view.push_entry(ChatEntry::Status {
@@ -1072,6 +1083,7 @@ fn entry_image_fingerprint_changes_when_referenced_file_is_overwritten() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let entry = ChatEntry::Assistant(Box::new(message));
     let base = url::Url::from_directory_path(dir.path()).ok();
@@ -1096,6 +1108,63 @@ fn entry_image_fingerprint_changes_when_referenced_file_is_overwritten() {
 }
 
 #[test]
+fn context_window_update_invalidates_assistant_metadata_rows_and_heights() {
+    let frame_text = |frame: &[crate::Line]| -> String {
+        frame
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|span| span.content.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text("hello".into())],
+        streaming: false,
+        timestamp_ms: Some(1_767_322_245_000),
+        model: Some("claude-opus-4.7:high".into()),
+        context_tokens: Some(42_100),
+        ..Default::default()
+    };
+    // Size the viewport exactly to the bare metadata line (+4 cols for the ` ╰─ ` gutter)
+    // so it fits on one row in any local timezone while adding `/200k (21%)` must wrap.
+    let bare = crate::chat::metadata::metadata_text(&message, None).expect("bare metadata");
+    let width = crate::width::str_width(&bare) + 4;
+    let mut view = view();
+    view.detail = Detail::All;
+    view.push_entry(ChatEntry::Assistant(Box::new(message)));
+    let before = view.render_frame(width, 20);
+    let before_height = view.layout_pass(width).offsets[1] - view.layout_pass(width).offsets[0];
+    assert_eq!(
+        view.entry_heights[0][2].map(|(_, h)| h),
+        Some(before_height)
+    );
+    let before_text = frame_text(&before);
+    assert!(before_text.contains("ctx 42k"), "{before_text}");
+    assert!(!before_text.contains("200k"), "{before_text}");
+
+    view.chrome.context = Some(crate::chrome::ContextUsage {
+        tokens: 42_100,
+        context_window: 200_000,
+    });
+    let after = view.render_frame(width, 20);
+    let after_height = view.layout_pass(width).offsets[1] - view.layout_pass(width).offsets[0];
+    assert_eq!(view.entry_heights[0][2].map(|(_, h)| h), Some(after_height));
+    let after_text = frame_text(&after);
+    let flat_after = after_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat_after.contains("ctx 42k/200k (21%)"),
+        "expected updated context window in rendered strip:\n{after_text}"
+    );
+    assert!(
+        after_height > before_height,
+        "expected wrapped metadata strip to invalidate cached height ({before_height} -> {after_height})"
+    );
+}
+
+#[test]
 fn entry_image_fingerprint_is_zero_for_entries_without_image_syntax() {
     let message = AssistantMessage {
         blocks: vec![MessageBlock::Text("just text, no images here".into())],
@@ -1103,7 +1172,57 @@ fn entry_image_fingerprint_is_zero_for_entries_without_image_syntax() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let entry = ChatEntry::Assistant(Box::new(message));
     assert_eq!(entry_image_fingerprint(&entry, None), 0);
+}
+
+#[test]
+fn assistant_metadata_rows_clip_to_ultra_narrow_width() {
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text("hi".into())],
+        streaming: false,
+        timestamp_ms: Some(1_767_322_245_000),
+        model: Some("claude-opus-4.7:high".into()),
+        context_tokens: Some(42_100),
+        ..Default::default()
+    };
+    let theme = crate::theme::Theme::builtin("prime", crate::theme::ColorMode::TrueColor);
+    let mut cache = crate::markdown::MarkdownBlockCache::default();
+    for width in 1..=5 {
+        let without = crate::chat::render_assistant(
+            &message,
+            Detail::All,
+            &theme,
+            "",
+            width,
+            false,
+            &mut cache,
+            false,
+            Some(200_000),
+        );
+        let with = crate::chat::render_assistant(
+            &message,
+            Detail::All,
+            &theme,
+            "",
+            width,
+            false,
+            &mut cache,
+            true,
+            Some(200_000),
+        );
+        assert!(
+            with.len() > without.len(),
+            "expected metadata rows at width {width}"
+        );
+        for row in &with[without.len()..] {
+            assert!(
+                crate::width::line_width(row) <= width,
+                "metadata row overflowed width {width}: actual {}",
+                crate::width::line_width(row)
+            );
+        }
+    }
 }

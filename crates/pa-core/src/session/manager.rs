@@ -69,6 +69,10 @@ pub struct SessionManager {
     file_entries: Vec<FileEntry>,
     window: Option<super::window::WindowedSessionStore>,
     by_id: HashMap<String, usize>,
+    /// Ids of entries in `file_entries` whose durable disk write failed (kept
+    /// in memory by `append_*_retained`), cleared whenever a full rewrite
+    /// succeeds or the manager reloads from disk.
+    unpersisted_ids: std::collections::HashSet<String>,
     labels_by_id: HashMap<String, String>,
     label_timestamps_by_id: HashMap<String, String>,
     leaf_id: Option<String>,

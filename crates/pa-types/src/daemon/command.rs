@@ -166,6 +166,19 @@ pub enum DaemonCommand {
         /// A previous response's `nextCursor`: the walk resumes after that file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
+        /// Whether the response merges passive (non-resident) RLM descendants:
+        /// `None`/`true` keeps every caller's existing behavior (CLI `sessions --all`,
+        /// older TUIs). `Some(false)` streams roots only - the TUI's cold Agents
+        /// view then fetches a root's descendants lazily, by passing
+        /// [`Self::root_session_file`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_passive_children: Option<bool>,
+        /// Scope the walk to one root's family: no roots stream, just the
+        /// passive descendants of this root (lazy expand / search). Ignored
+        /// when `include_passive_children` is `Some(false)` AND this is
+        /// absent (a root-only listing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_session_file: Option<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },

@@ -75,6 +75,8 @@ impl AgentView {
                     self.image_max_rows(),
                     link_base_url.as_ref(),
                     caches.get(&index).unwrap_or(&empty),
+                    self.entry_assistant_metadata_shown(index),
+                    self.chrome.context.map(|c| c.context_window),
                 )
             }
             ChatEntry::SlashCommand { text } => {
@@ -253,6 +255,7 @@ mod tests {
                     streaming,
                     error,
                     aborted,
+                    ..Default::default()
                 }
             })
     }

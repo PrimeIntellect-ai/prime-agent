@@ -1067,3 +1067,59 @@ fn the_collapsed_shells_segment_counts_persistent_shells() {
     assert_eq!(render(1), "▸ 2 shells · 1 persistent");
     assert_eq!(render(0), "▸ 2 shells");
 }
+
+#[test]
+fn context_usage_reads_window_without_tokens_and_real_assistant_usage() {
+    let post_compact = serde_json::json!({
+        "tokens": null,
+        "contextWindow": 1_000_000,
+        "percent": null
+    });
+    assert_eq!(ContextUsage::from_wire(&post_compact), None);
+    assert_eq!(
+        ContextUsage::window_from_wire(&post_compact),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        ContextUsage::window_from_wire(&serde_json::json!({ "contextWindow": 0 })),
+        None
+    );
+
+    assert_eq!(
+        ContextUsage::tokens_from_assistant_message(&serde_json::json!({
+            "role": "assistant",
+            "usage": { "input": 100, "output": 1, "cacheRead": 40_000, "cacheWrite": 500, "totalTokens": 40_601 }
+        })),
+        Some(40_601)
+    );
+    assert_eq!(
+        ContextUsage::tokens_from_assistant_message(&serde_json::json!({
+            "role": "assistant",
+            "usage": { "input": 1_200, "output": 0, "cacheRead": 8_000, "cacheWrite": 0, "totalTokens": 0 }
+        })),
+        Some(9_200)
+    );
+    assert_eq!(
+        ContextUsage::tokens_from_assistant_message(&serde_json::json!({
+            "role": "assistant",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0 }
+        })),
+        None
+    );
+    assert_eq!(
+        ContextUsage::tokens_from_assistant_message(&serde_json::json!({
+            "role": "assistant",
+            "stopReason": "error",
+            "usage": { "totalTokens": 50_000 }
+        })),
+        None
+    );
+    assert_eq!(
+        ContextUsage::tokens_from_assistant_message(&serde_json::json!({
+            "role": "assistant",
+            "stopReason": "aborted",
+            "usage": { "totalTokens": 50_000 }
+        })),
+        None
+    );
+}

@@ -52,6 +52,10 @@ pub struct Reconstructed {
     /// feeds the first frame's tray row without a stats round-trip.
     /// `None` clears the tray display.
     pub context_usage: Option<crate::chrome::ContextUsage>,
+    /// Active model's context window from `state.contextUsage.contextWindow`
+    /// (falling back to `state.model.contextWindow`), preserved even when
+    /// `context_usage` is `None` right after compaction.
+    pub context_window: Option<u64>,
     pub session_name: Option<String>,
     /// Session id of the persisted session file.
     pub session_id: String,
@@ -337,6 +341,16 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
     let context_usage = state
         .and_then(|state| state.get("contextUsage"))
         .and_then(crate::chrome::ContextUsage::from_wire);
+    let context_window = state
+        .and_then(|state| state.get("contextUsage"))
+        .and_then(crate::chrome::ContextUsage::window_from_wire)
+        .or_else(|| {
+            state
+                .and_then(|state| state.get("model"))
+                .and_then(|model| model.get("contextWindow"))
+                .and_then(Value::as_u64)
+                .filter(|&window| window > 0)
+        });
     let session_name = state
         .and_then(|state| state.get("sessionName"))
         .and_then(Value::as_str)
@@ -432,6 +446,7 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
         model_provider,
         thinking_suffix,
         context_usage,
+        context_window,
         session_name,
         session_id,
         event_generation,
@@ -450,7 +465,7 @@ pub fn reconstruct(attach: &AttachData) -> Reconstructed {
 /// One message's wall-clock timestamp (unix ms): the wire's numeric
 /// `timestamp` (u64 or f64) or an ISO-8601 string. `None` when the
 /// message carries no readable time.
-fn message_timestamp_ms(message: &Value) -> Option<u64> {
+pub(crate) fn message_timestamp_ms(message: &Value) -> Option<u64> {
     match message.get("timestamp") {
         Some(Value::Number(number)) => number.as_u64().or_else(|| {
             number
@@ -560,7 +575,7 @@ mod decoder;
 pub use tool_fold::{
     apply_streamed_tool_card, apply_tool_execution_start, assistant_error_row,
     assistant_message_parts, assistant_value_to_entries, is_superseded_attempt_row,
-    settle_pending_tool_cards, AssistantErrorRow,
+    message_model_label, message_total_tokens, settle_pending_tool_cards, AssistantErrorRow,
 };
 mod tool_fold;
 

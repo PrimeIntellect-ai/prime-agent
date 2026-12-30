@@ -54,7 +54,7 @@ impl Generation {
 /// snapshot's `WindowStats` already folds the child usage attributions and
 /// the older path's billed rows, and unread keys are ignored on load (no
 /// `deny_unknown_fields`).
-pub(super) const SNAPSHOT_VERSION: u32 = 9;
+pub(super) const SNAPSHOT_VERSION: u32 = 10;
 // `retained_whole_file` is `#[serde(default)]` false: older sidecars
 // deserialize it as false and skip the full-history fast paths until the
 // next walk rewrites the sidecar (a version bump would force a re-walk).
@@ -75,6 +75,11 @@ pub(super) struct Snapshot {
     pub tier_present: bool,
     pub model: Option<(String, String)>,
     pub boundary_model: Option<(String, String)>,
+    /// The thinking level in effect at the retained-window boundary (the
+    /// newest `thinking_level_change` in the discarded prefix), or `None`
+    /// when no `thinking_level_change` precedes the retained window.
+    #[serde(default)]
+    pub boundary_thinking_level: Option<String>,
     pub metadata: Vec<String>,
     pub message_count: usize,
     pub compaction_count: usize,

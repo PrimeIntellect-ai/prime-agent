@@ -238,6 +238,47 @@ impl ContextUsage {
         })
     }
 
+    /// Context window carried by a `contextUsage` wire object, preserved even
+    /// when `tokens` is `null` (right after compaction).
+    #[must_use]
+    pub fn window_from_wire(usage: &Value) -> Option<u64> {
+        usage
+            .get("contextWindow")
+            .and_then(Value::as_u64)
+            .filter(|&window| window > 0)
+    }
+
+    /// Real provider-reported context tokens carried on a live assistant
+    /// `message_update` or `message_end` frame. Rejects `error`/`aborted`
+    /// stop reasons and returns `None` when the provider has not reported
+    /// non-zero usage yet (never estimates).
+    #[must_use]
+    pub fn tokens_from_assistant_message(message: &Value) -> Option<u64> {
+        if matches!(
+            message.get("stopReason").and_then(Value::as_str),
+            Some("error" | "aborted")
+        ) {
+            return None;
+        }
+        let usage = message.get("usage")?;
+        if let Some(total) = usage
+            .get("totalTokens")
+            .and_then(Value::as_u64)
+            .filter(|&total| total > 0)
+        {
+            return Some(total);
+        }
+        let input = usage.get("input").and_then(Value::as_u64).unwrap_or(0);
+        let output = usage.get("output").and_then(Value::as_u64).unwrap_or(0);
+        let cache_read = usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+        let cache_write = usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+        let total = input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write);
+        (total > 0).then_some(total)
+    }
+
     #[must_use]
     pub fn percent(&self) -> f64 {
         if self.context_window == 0 {

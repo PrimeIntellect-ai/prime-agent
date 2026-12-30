@@ -98,6 +98,8 @@ async fn saved_sessions(
             scope: Value::Null,
             limit,
             cursor: cursor.map(str::to_string),
+            include_passive_children: None,
+            root_session_file: None,
             rest: Map::default(),
         })
         .await?;

@@ -341,6 +341,7 @@ fn assistant_markers_skip_tool_call_messages() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &plain,
@@ -350,6 +351,8 @@ fn assistant_markers_skip_tool_call_messages() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert!(crate::osc133::row_markers(&rows[0]).start);
     assert!(crate::osc133::row_markers(rows.last().unwrap()).end);
@@ -360,6 +363,7 @@ fn assistant_markers_skip_tool_call_messages() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &with_tools,
@@ -369,6 +373,8 @@ fn assistant_markers_skip_tool_call_messages() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert_eq!(crate::osc133::row_markers(&rows[0]), RowMarkers::default());
 }
@@ -385,6 +391,7 @@ fn code_block_indent_rides_the_render_calls() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let strip_markers = |row: &str| {
         row.replace(crate::osc133::ZONE_END_PREFIX, "")
@@ -400,6 +407,8 @@ fn code_block_indent_rides_the_render_calls() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -419,6 +428,8 @@ fn code_block_indent_rides_the_render_calls() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -474,6 +485,7 @@ fn assistant_error_row_and_spacers() {
         streaming: false,
         error: Some("Error: request failed after retries".into()),
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -483,6 +495,8 @@ fn assistant_error_row_and_spacers() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -502,6 +516,7 @@ fn assistant_error_row_and_spacers() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -511,6 +526,8 @@ fn assistant_error_row_and_spacers() {
         60,
         true,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert_eq!(rows.last().unwrap().len(), 0, "trailing spacer");
     let message = AssistantMessage {
@@ -519,6 +536,7 @@ fn assistant_error_row_and_spacers() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -528,6 +546,8 @@ fn assistant_error_row_and_spacers() {
         60,
         true,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert!(rows.is_empty(), "got: {rows:?}");
 }
@@ -544,6 +564,7 @@ fn login_recovery_error_renders_one_merged_inline_line() {
         streaming: false,
         error: Some("Auth failed. \n\nRun /login to update credentials.".into()),
         aborted: false,
+        ..Default::default()
     };
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
         let rows = render_assistant(
@@ -554,6 +575,8 @@ fn login_recovery_error_renders_one_merged_inline_line() {
             60,
             false,
             &mut crate::markdown::MarkdownBlockCache::default(),
+            false,
+            None,
         );
         assert_eq!(
             rows,
@@ -588,6 +611,7 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
                 .into(),
         ),
         aborted: false,
+    ..Default::default()
     };
     let merged = "Authentication failed for \"prime-inference\". Credentials may have expired or network is unavailable. · Run /login to update credentials.";
     let rows = render_assistant(
@@ -598,6 +622,8 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
         140,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert_eq!(
         rows,
@@ -620,6 +646,8 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -658,6 +686,7 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
                 streaming: false,
                 error: Some(error.to_string()),
                 aborted: false,
+                ..Default::default()
             },
             detail,
             &theme,
@@ -665,6 +694,8 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
             60,
             false,
             &mut crate::markdown::MarkdownBlockCache::default(),
+            false,
+            None,
         )
     };
     assert_eq!(
@@ -732,6 +763,7 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         streaming: false,
         error: Some("Operation aborted".into()),
         aborted: true,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -741,6 +773,8 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         60,
         true,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let abort_row_index = rows
         .iter()
@@ -780,6 +814,7 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         streaming: false,
         error: Some("aborted by the user".into()),
         aborted: true,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -789,6 +824,8 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert!(
         rows.iter().any(|line| {
@@ -914,6 +951,7 @@ fn assistant_text(text: &str) -> AssistantMessage {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     }
 }
 
@@ -978,6 +1016,8 @@ fn render_with_protocol_cap(
         width,
         false,
         &mut cache,
+        false,
+        None,
     );
     let count = assistant_row_count(
         message,
@@ -992,6 +1032,8 @@ fn render_with_protocol_cap(
         image_max_rows,
         url::Url::from_directory_path(cwd).ok().as_ref(),
         &cache,
+        false,
+        None,
     );
     (rows, count)
 }
@@ -1115,6 +1157,7 @@ fn thinking_blocks_and_user_messages_never_render_image_placeholders() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let (rows, count) = render_with_cwd(&thinking, dir.path(), 80, true);
     assert_eq!(rows.len(), count);

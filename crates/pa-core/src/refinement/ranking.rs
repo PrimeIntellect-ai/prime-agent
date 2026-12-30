@@ -174,8 +174,83 @@ pub fn score_harness_entry_for_query(
     score
 }
 
-fn entry_sort_key(entry: &HarnessEntry) -> String {
-    format!("{}\0{}\0{}", entry.path, entry.title, entry.id)
+/// A borrowed harness entry with its lowered scoring fields and sort key cached once. The format
+/// renderer builds one per entry per kind (O(N)) and sorts them (O(N log N)) without re-lowering
+/// title/content/identifier inside the comparator.
+struct RankedEntry<'a> {
+    entry: &'a HarnessEntry,
+    title_lower: String,
+    content_lower: String,
+    identifier_lower: String,
+    score: f64,
+}
+
+impl<'a> RankedEntry<'a> {
+    fn from_entry(entry: &'a HarnessEntry) -> Self {
+        Self {
+            title_lower: entry.title.to_lowercase(),
+            content_lower: entry.content.to_lowercase(),
+            identifier_lower: format!("{} {}", entry.path.to_lowercase(), entry.id.to_lowercase()),
+            entry,
+            score: 0.0,
+        }
+    }
+
+    fn score_for(&self, terms: &HarnessQueryTerms, idf: &HarnessQueryTerms) -> f64 {
+        let mut score = 0.0;
+        for (term, weight) in terms {
+            let term_str = term.as_str();
+            let mut fields = 0;
+            if self.title_lower.contains(term_str) {
+                fields += 1;
+            }
+            if self.content_lower.contains(term_str) {
+                fields += 1;
+            }
+            if self.identifier_lower.contains(term_str) {
+                fields += 1;
+            }
+            if fields > 0 {
+                let term_idf = idf.get(term_str).copied().unwrap_or(1.0);
+                score += weight * term_idf * (1.0 + f64::from(fields - 1) * 0.5);
+            }
+        }
+        score
+    }
+
+    fn sort_key_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.entry
+            .path
+            .cmp(&other.entry.path)
+            .then_with(|| self.entry.title.cmp(&other.entry.title))
+            .then_with(|| self.entry.id.cmp(&other.entry.id))
+    }
+}
+
+fn idf_for_prepared(entries: &[RankedEntry<'_>], terms: &HarnessQueryTerms) -> HarnessQueryTerms {
+    let mut idf = HarnessQueryTerms::new();
+    if terms.is_empty() {
+        return idf;
+    }
+    let mut matches: HashMap<&str, usize> = HashMap::new();
+    for item in entries {
+        for term in terms.keys() {
+            let term_str = term.as_str();
+            if item.title_lower.contains(term_str)
+                || item.content_lower.contains(term_str)
+                || item.identifier_lower.contains(term_str)
+            {
+                *matches.entry(term_str).or_insert(0) += 1;
+            }
+        }
+    }
+    for (term, document_frequency) in matches {
+        idf.insert(
+            term.to_string(),
+            (1.0 + entries.len() as f64 / document_frequency as f64).ln(),
+        );
+    }
+    idf
 }
 
 #[derive(Debug, Default)]
@@ -233,54 +308,67 @@ pub fn format_harness_state_for_prompt(
     ];
 
     let query_terms = &options.query_terms;
+    let active_terms = query_terms.as_ref().filter(|terms| !terms.is_empty());
     let mut total_entries = 0usize;
     for kind in REFINEMENT_KINDS {
-        let entries = state
-            .entries
-            .get(&kind_for(kind))
-            .cloned()
-            .unwrap_or_default();
         // The ranked corpus is the kind's own entries: they compete for the
         // same top-k slots, so document frequency discounts terms ubiquitous
-        // within the kind rather than across unrelated kinds.
-        let mut entries: Vec<HarnessEntry> = entries.into_values().collect();
-        let ranked_idf = match query_terms.as_ref() {
-            Some(terms) if !terms.is_empty() => Some(harness_query_term_idf(&entries, terms)),
-            _ => None,
-        };
-        entries.sort_by(|a, b| match (query_terms.as_ref(), ranked_idf.as_ref()) {
-            (Some(terms), idf) if !terms.is_empty() => {
-                let left = score_harness_entry_for_query(b, terms, idf)
-                    .partial_cmp(&score_harness_entry_for_query(a, terms, idf))
-                    .unwrap_or(std::cmp::Ordering::Equal);
-                if left != std::cmp::Ordering::Equal {
-                    return left;
-                }
-                entry_sort_key(a).cmp(&entry_sort_key(b))
+        // within the kind rather than across unrelated kinds. Precompute
+        // lowered title/content/identifier and the per-entry score ONCE per
+        // entry (O(N)), then sort by the precomputed score (O(N log N) comparisons,
+        // no new allocations in the comparator).
+        let ordered: Vec<&HarnessEntry> = if let Some(terms) = active_terms {
+            let mut ranked: Vec<RankedEntry<'_>> = state
+                .entries
+                .get(&kind_for(kind))
+                .into_iter()
+                .flat_map(|records| records.values())
+                .map(RankedEntry::from_entry)
+                .collect();
+            let idf = idf_for_prepared(&ranked, terms);
+            for item in &mut ranked {
+                item.score = item.score_for(terms, &idf);
             }
-            _ => entry_sort_key(a).cmp(&entry_sort_key(b)),
-        });
-        total_entries += entries.len();
+            ranked.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.sort_key_cmp(b))
+            });
+            ranked.into_iter().map(|item| item.entry).collect()
+        } else {
+            let mut entries: Vec<&HarnessEntry> = state
+                .entries
+                .get(&kind_for(kind))
+                .into_iter()
+                .flat_map(|records| records.values())
+                .collect();
+            entries.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then_with(|| a.title.cmp(&b.title))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            entries
+        };
+        total_entries += ordered.len();
         let kind_name = kind;
-        if kind_name == "subagent" && !entries.is_empty() && include_ipython {
-            lines.push(format!("{kind_name}: {} (invoke a spec by turning it into a concise task prompt and spawning with `await rlm.spawn('<task>', name='<worker>')`; admission returns a child handle, never the answer)", entries.len()));
-        } else if kind_name == "factory" && !entries.is_empty() && include_ipython {
+        if kind_name == "subagent" && !ordered.is_empty() && include_ipython {
+            lines.push(format!("{kind_name}: {} (invoke a spec by turning it into a concise task prompt and spawning with `await rlm.spawn('<task>', name='<worker>')`; admission returns a child handle, never the answer)", ordered.len()));
+        } else if kind_name == "factory" && !ordered.is_empty() && include_ipython {
             lines.push(format!(
                 "{kind_name}: {} (state-machine workflow specs; run one with `await rlm.factory.run('<id>')`; watch with `await rlm.factory.status(run_id)`, stop with `await rlm.factory.stop(run_id)`, resume a paused run with `await rlm.factory.resume(run_id)`)",
-                entries.len()
+                ordered.len()
             ));
         } else {
-            lines.push(format!("{kind_name}: {}", entries.len()));
+            lines.push(format!("{kind_name}: {}", ordered.len()));
         }
-        if let Some(terms) = query_terms.as_ref() {
-            if !terms.is_empty() && entries.len() > max_entries_per_kind {
-                lines.push(
-                    "(entries ranked by relevance to the current task; see harness.search)"
-                        .to_string(),
-                );
-            }
+        if active_terms.is_some() && ordered.len() > max_entries_per_kind {
+            lines.push(
+                "(entries ranked by relevance to the current task; see harness.search)".to_string(),
+            );
         }
-        for entry in entries.iter().take(max_entries_per_kind) {
+        for entry in ordered.iter().take(max_entries_per_kind) {
             let arguments_text =
                 if entry.kind == RefinementKind::Skill && !entry.arguments.is_empty() {
                     format!(
@@ -321,7 +409,7 @@ pub fn format_harness_state_for_prompt(
                 compact_harness_text(&entry.content, max_content_length)
             ));
         }
-        let overflow = entries.len().saturating_sub(max_entries_per_kind);
+        let overflow = ordered.len().saturating_sub(max_entries_per_kind);
         if overflow > 0 {
             lines.push(format!("- +{overflow} more {kind_name} entries"));
         }
@@ -376,7 +464,7 @@ pub const HARNESS_DIGEST_FINGERPRINT_VERSION: u32 = 1;
 
 /// The render flags the digest actually reads: the relevance query terms
 /// are excluded — the digest stays frozen per delivery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HarnessDigestRenderFlags {
     pub include_ipython_examples: bool,
     pub include_shell_examples: bool,
@@ -404,6 +492,17 @@ fn refinement_kind_name(kind: RefinementKind) -> &'static str {
 /// `harnessDigestFingerprint`): equal states produce equal fingerprints,
 /// so cold boundaries skip re-delivery with a state comparison instead of
 /// a rendered-text comparison that query-term relevance keeps invalidating.
+///
+/// The on-disk hex is byte-for-byte compatible with the previous implementation: the serialized
+/// JSON material has the same keys in the same order and feeds the same SHA-256; the difference
+/// is that it streams directly into the hasher through an [`std::io::Write`] adapter instead of
+/// cloning every entry into a `serde_json::Value` tree and allocating the full ~800 KB JSON
+/// string.
+///
+/// # Panics
+///
+/// The `serde_json::to_writer` call cannot fail against a hasher that returns `Ok(buf.len())`
+/// for every write and never errors on flush.
 #[must_use]
 pub fn harness_digest_fingerprint(
     state: &HarnessState,
@@ -422,50 +521,8 @@ pub fn harness_digest_fingerprint(
         })
         .collect();
     entries.sort_by(|(a_kind, a), (b_kind, b)| {
-        format!("{}\0{}\0{}", scope_name(a), a_kind, a.id).cmp(&format!(
-            "{}\0{}\0{}",
-            scope_name(b),
-            b_kind,
-            b.id
-        ))
+        (scope_name(a), *a_kind, a.id.as_str()).cmp(&(scope_name(b), *b_kind, b.id.as_str()))
     });
-    let entry_material = |kind: &'static str, entry: &HarnessEntry| {
-        let mut material = serde_json::Map::new();
-        material.insert("scope".to_string(), serde_json::json!(scope_name(entry)));
-        material.insert("kind".to_string(), serde_json::json!(kind));
-        material.insert("id".to_string(), serde_json::json!(entry.id));
-        material.insert("title".to_string(), serde_json::json!(entry.title));
-        material.insert("path".to_string(), serde_json::json!(entry.path));
-        material.insert("version".to_string(), serde_json::json!(entry.version));
-        material.insert("content".to_string(), serde_json::json!(entry.content));
-        // Only skills render the kernel call contract, so another kind can
-        // change these fields without changing a single digest byte.
-        if entry.kind == RefinementKind::Skill {
-            material.insert(
-                "reference".to_string(),
-                serde_json::Value::Object(entry.reference.clone().into_iter().collect()),
-            );
-            material.insert(
-                "arguments".to_string(),
-                serde_json::Value::Object(entry.arguments.clone().into_iter().collect()),
-            );
-        }
-        serde_json::Value::Object(material)
-    };
-    // Refinements keep their stored order: the formatter renders the newest
-    // tail, so an order-only change renders differently.
-    let refinement_material = state
-        .refinements
-        .iter()
-        .map(|event| {
-            let mut material = serde_json::Map::new();
-            material.insert("id".to_string(), serde_json::json!(event.id));
-            material.insert("trigger".to_string(), serde_json::json!(event.trigger));
-            material.insert("changes".to_string(), serde_json::json!(event.changes));
-            material.insert("outcome".to_string(), serde_json::json!(event.outcome));
-            serde_json::Value::Object(material)
-        })
-        .collect::<Vec<_>>();
     // The shell call-contract renders only when IPython examples are
     // absent: fingerprint only the flags the render reads.
     let effective_shell_examples = if render_flags.include_ipython_examples {
@@ -473,49 +530,123 @@ pub fn harness_digest_fingerprint(
     } else {
         render_flags.include_shell_examples
     };
-    let mut flags_material = serde_json::Map::new();
-    flags_material.insert(
-        "includeIpythonExamples".to_string(),
-        serde_json::json!(render_flags.include_ipython_examples),
-    );
-    flags_material.insert(
-        "includeShellExamples".to_string(),
-        serde_json::json!(effective_shell_examples),
-    );
-    flags_material.insert(
-        "includeRefineExamples".to_string(),
-        serde_json::json!(render_flags.include_refine_examples),
-    );
-    let mut material = serde_json::Map::new();
-    material.insert(
-        "version".to_string(),
-        serde_json::json!(HARNESS_DIGEST_FINGERPRINT_VERSION),
-    );
-    material.insert(
-        "renderFlags".to_string(),
-        serde_json::Value::Object(flags_material),
-    );
-    material.insert(
-        "entries".to_string(),
-        serde_json::Value::Array(
-            entries
-                .iter()
-                .map(|(kind, entry)| entry_material(kind, entry))
-                .collect(),
-        ),
-    );
-    material.insert(
-        "refinements".to_string(),
-        serde_json::Value::Array(refinement_material),
-    );
-    let serialized =
-        serde_json::to_string(&serde_json::Value::Object(material)).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(serialized.as_bytes());
+    let material = FingerprintMaterial {
+        version: HARNESS_DIGEST_FINGERPRINT_VERSION,
+        render_flags: FingerprintFlags {
+            include_ipython_examples: render_flags.include_ipython_examples,
+            include_shell_examples: effective_shell_examples,
+            include_refine_examples: render_flags.include_refine_examples,
+        },
+        entries: entries
+            .iter()
+            .map(|&(kind, entry)| FingerprintEntry {
+                scope: scope_name(entry),
+                kind,
+                entry,
+            })
+            .collect(),
+        refinements: state
+            .refinements
+            .iter()
+            .map(FingerprintRefinement::from_event)
+            .collect(),
+    };
+    let mut hasher = HasherWriter(Sha256::new());
+    // Serde-JSON serialization cannot fail against an infallible writer.
+    serde_json::to_writer(&mut hasher, &material).expect("sha256 writer is infallible");
     hasher
+        .0
         .finalize()
         .iter()
-        .fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// A writer that forwards every byte into a [`Sha256`] hasher; the fingerprint streams the
+/// canonical JSON into this adapter instead of first allocating the full serialized string.
+struct HasherWriter(Sha256);
+
+impl std::io::Write for HasherWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct FingerprintMaterial<'a> {
+    version: u32,
+    #[serde(rename = "renderFlags")]
+    render_flags: FingerprintFlags,
+    entries: Vec<FingerprintEntry<'a>>,
+    refinements: Vec<FingerprintRefinement<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct FingerprintFlags {
+    #[serde(rename = "includeIpythonExamples")]
+    include_ipython_examples: bool,
+    #[serde(rename = "includeShellExamples")]
+    include_shell_examples: bool,
+    #[serde(rename = "includeRefineExamples")]
+    include_refine_examples: bool,
+}
+
+struct FingerprintEntry<'a> {
+    scope: &'static str,
+    kind: &'static str,
+    entry: &'a HarnessEntry,
+}
+
+impl serde::Serialize for FingerprintEntry<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let is_skill = self.entry.kind == RefinementKind::Skill;
+        let len = if is_skill { 9 } else { 7 };
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("scope", self.scope)?;
+        map.serialize_entry("kind", self.kind)?;
+        map.serialize_entry("id", &self.entry.id)?;
+        map.serialize_entry("title", &self.entry.title)?;
+        map.serialize_entry("path", &self.entry.path)?;
+        map.serialize_entry("version", &self.entry.version)?;
+        map.serialize_entry("content", &self.entry.content)?;
+        if is_skill {
+            // Only skills render the kernel call contract, so another kind can change these
+            // fields without changing a single digest byte. The stored `serde_json::Map` keeps
+            // insertion order (the `preserve_order` feature is on workspace-wide), so these
+            // serialize exactly like the previous `Value::Object(entry.reference.clone()...)`.
+            map.serialize_entry("reference", &self.entry.reference)?;
+            map.serialize_entry("arguments", &self.entry.arguments)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct FingerprintRefinement<'a> {
+    id: &'a str,
+    trigger: &'a str,
+    changes: &'a [String],
+    outcome: &'a str,
+}
+
+impl<'a> FingerprintRefinement<'a> {
+    fn from_event(event: &'a super::HarnessRefinementEvent) -> Self {
+        Self {
+            id: &event.id,
+            trigger: &event.trigger,
+            changes: &event.changes,
+            outcome: &event.outcome,
+        }
+    }
 }
 
 fn kind_for(name: &str) -> RefinementKind {

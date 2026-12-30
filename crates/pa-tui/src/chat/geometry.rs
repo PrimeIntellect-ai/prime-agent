@@ -87,6 +87,8 @@ pub(crate) fn assistant_row_count(
     image_max_rows: u16,
     link_base_url: Option<&url::Url>,
     cache: &MarkdownBlockCache,
+    show_metadata: bool,
+    context_window: Option<u64>,
 ) -> usize {
     let blocks = visible_blocks(message, detail);
     let mut count = usize::from(!blocks.is_empty());
@@ -127,7 +129,16 @@ pub(crate) fn assistant_row_count(
             width,
         );
     }
+    let metadata_rows = if show_metadata && super::metadata::eligible(message) {
+        super::metadata::metadata_text(message, context_window).map_or(0, |text| {
+            crate::width::wrapped_text_count(&text, crate::branch::branch_content_width(width))
+                .max(1)
+        })
+    } else {
+        0
+    };
     count
+        + metadata_rows
         + usize::from(trailing_space(
             message,
             !blocks.is_empty(),

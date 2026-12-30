@@ -99,11 +99,21 @@ fn the_two_stored_row_shapes_render_their_channels_faithfully() {
     );
     leak_view.detail = crate::chat::Detail::All;
     let leak_expanded = frame_text(&mut leak_view);
-    // The prompt-context strip carries the detail label (the only frame
-    // element that changes with the level), so the strip filters it.
+    // The prompt-context strip carries the detail label, and the `All`
+    // level renders the assistant metadata gutter row (`\u{2570}\u{2500} <model>`): both
+    // are level-gated chrome; the invariant below filters them (and the
+    // trailing blank padding that shifts when a row leaves) so the
+    // message body stays comparable.
+    // Normalize: drop the level-gated chrome and every blank-padding row
+    // (the gutter leaves fewer blanks under the message in `All`, so
+    // comparing a blank-free sequence keeps the non-chrome rows aligned).
     let strip_label = |rows: &[String]| -> Vec<String> {
         rows.iter()
-            .filter(|row| !row.contains(" mode ("))
+            .filter(|row| {
+                !row.contains(" mode (")
+                    && !row.contains("\u{2570}\u{2500} ")
+                    && !row.trim().is_empty()
+            })
             .cloned()
             .collect()
     };
