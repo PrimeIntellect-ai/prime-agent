@@ -253,9 +253,7 @@ impl RegistrationTask {
             "command": command,
         });
         let mut envelope_line = serde_json::to_string(&envelope)?;
-        envelope_line.push('\n');
-        writer
-            .write_all(envelope_line.as_bytes())
+        crate::framing::write_json_line(writer, &mut envelope_line)
             .await
             .context("write registration")?;
         writer.flush().await?;

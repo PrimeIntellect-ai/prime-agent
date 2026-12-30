@@ -24,13 +24,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pa_types::daemon::{
-    DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType, DaemonProtocolInfo,
-    DaemonResponse, DaemonSessionLifecycle, DAEMON_PROTOCOL_NAME, DAEMON_PROTOCOL_VERSION,
-};
+use pa_types::daemon::{DaemonCommand, DaemonSessionLifecycle};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::Mutex;
 
 use super::jsonrpc::{self, Incoming};
 use super::meta::{self, PrimeAgentEventPhase, PrimeAgentOutcome, PrimeAgentSessionMeta};
@@ -41,278 +38,8 @@ use super::wire_config::{
     handle_set_config_option, picker_options_from_state, refresh_wire_config, HostedConfig,
 };
 use super::wire_events::{self, WireMappingState};
-
-/// Response timeout for session-scoped commands.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// One frame the link's reader classified, in wire order.
-enum ReadFrame {
-    Response(DaemonResponse),
-    Frame(LinkFrame),
-}
-
-/// A frame for the link's consumer (responses go to their waiters).
-pub(crate) enum LinkFrame {
-    Event(Value),
-    /// The daemon-global heartbeat-catalog broadcast the supervisor
-    /// re-broadcasts to every client (`heartbeats_changed`).
-    HeartbeatsChanged,
-    /// A worker re-host moved an attached session to a new active id
-    /// (`session_binding`).
-    SessionBinding(Value),
-}
-
-/// A client connection to the supervisor socket: JSONL command envelopes
-/// out, responses matched by id, session events forwarded raw.
-pub(crate) struct DaemonLink {
-    writer: mpsc::UnboundedSender<String>,
-    pending: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<DaemonResponse>>>>,
-    /// Set once the frame channel ends (the socket closed and every
-    /// frame the reader read is delivered): every new request fails
-    /// fast instead of waiting for a response no one will send.
-    closed: Arc<std::sync::atomic::AtomicBool>,
-    frames: Mutex<mpsc::UnboundedReceiver<ReadFrame>>,
-    protocol_version: u64,
-    /// The daemon hello's advertised server capabilities: the gate for
-    /// capability-scoped worker commands.
-    server_capabilities: Vec<String>,
-    next_request_id: std::sync::atomic::AtomicU64,
-    /// The mode name that prefixes request and client ids (`acp`, `a2a`).
-    label: &'static str,
-}
-
-impl DaemonLink {
-    pub(crate) async fn connect(socket_path: &Path, label: &'static str) -> anyhow::Result<Self> {
-        let stream = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            pa_types::platform::transport::connect_transport(socket_path),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out connecting to the daemon socket"))??;
-        let (reader_half, writer_half) = stream.split();
-        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-        let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ReadFrame>();
-        let (hello_tx, hello_rx) = oneshot::channel::<Value>();
-        let pending: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<DaemonResponse>>>> =
-            Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let closed: Arc<std::sync::atomic::AtomicBool> =
-            Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        tokio::spawn(async move {
-            let mut writer = writer_half;
-            while let Some(line) = line_rx.recv().await {
-                let mut payload = line.into_bytes();
-                payload.push(b'\n');
-                if writer.write_all(&payload).await.is_err() {
-                    break;
-                }
-            }
-            let _ = writer.shutdown().await;
-        });
-        // The reader only classifies frames; the consumer loop below owns
-        // the ordering, so a turn's chunks always precede its boundary
-        // frames.
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(reader_half);
-            let mut line = String::new();
-            let mut hello_tx = Some(hello_tx);
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                match value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                {
-                    "daemon_hello" => {
-                        if let Some(tx) = hello_tx.take() {
-                            let _ = tx.send(value);
-                        }
-                    }
-                    "response" => {
-                        let Ok(response) = serde_json::from_value::<DaemonResponse>(value.clone())
-                        else {
-                            continue;
-                        };
-                        let _ = frame_tx.send(ReadFrame::Response(response));
-                    }
-                    "session_event" => {
-                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::Event(value)));
-                    }
-                    "heartbeats_changed" => {
-                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::HeartbeatsChanged));
-                    }
-                    "session_binding" => {
-                        let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::SessionBinding(value)));
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        let hello = tokio::time::timeout(std::time::Duration::from_secs(3), hello_rx)
-            .await
-            .map_err(|_| anyhow::anyhow!("the daemon did not send its handshake"))?
-            .map_err(|_| anyhow::anyhow!("the daemon connection closed before the handshake"))?;
-        let protocol = hello
-            .get("protocol")
-            .cloned()
-            .and_then(|p| serde_json::from_value::<DaemonProtocolInfo>(p).ok())
-            .unwrap_or(DaemonProtocolInfo {
-                name: DAEMON_PROTOCOL_NAME.to_string(),
-                version: DAEMON_PROTOCOL_VERSION,
-            });
-        let version = protocol.version.min(DAEMON_PROTOCOL_VERSION);
-        let server_capabilities = hello
-            .get("serverCapabilities")
-            .and_then(Value::as_array)
-            .map(|capabilities| {
-                capabilities
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<String>>()
-            })
-            .unwrap_or_default();
-        Ok(DaemonLink {
-            writer: line_tx,
-            pending,
-            closed,
-            frames: Mutex::new(frame_rx),
-            protocol_version: version,
-            server_capabilities,
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label,
-        })
-    }
-
-    /// The next event or broadcast frame, in wire order. Responses are
-    /// handed to their waiters on the way, so every event the daemon sent
-    /// before a response is returned before that response resolves. `None`
-    /// once the socket closed: the pending requests fail and later requests
-    /// fail fast. One consumer task calls this.
-    pub(crate) async fn next_frame(&self) -> Option<LinkFrame> {
-        let mut frames = self.frames.lock().await;
-        loop {
-            match frames.recv().await {
-                Some(ReadFrame::Response(response)) => {
-                    let id = response.id.clone().unwrap_or_default();
-                    if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
-                        let _ = tx.send(response);
-                    }
-                }
-                Some(ReadFrame::Frame(frame)) => return Some(frame),
-                None => {
-                    // The flag goes up before the clear; `dispatch` covers
-                    // the race.
-                    self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    self.pending.lock().unwrap().clear();
-                    return None;
-                }
-            }
-        }
-    }
-
-    /// Send one command envelope and wait for the matching response
-    /// under the session-scoped response timeout.
-    pub(crate) async fn request(&self, command: DaemonCommand) -> anyhow::Result<DaemonResponse> {
-        self.exchange(command, Some(REQUEST_TIMEOUT)).await
-    }
-
-    /// Whether the linked daemon advertised `capability` in its hello: the
-    /// gate for capability-scoped worker commands.
-    pub(crate) fn supports_server_capability(&self, capability: &str) -> bool {
-        self.server_capabilities
-            .iter()
-            .any(|entry| entry == capability)
-    }
-
-    pub(crate) async fn request_ok(&self, command: DaemonCommand) -> anyhow::Result<()> {
-        let response = self.request(command).await?;
-        if !response.success {
-            anyhow::bail!(response
-                .error
-                .unwrap_or_else(|| "unknown error".to_string()));
-        }
-        Ok(())
-    }
-
-    /// Send one command envelope with no fixed cap: the response or the
-    /// link close ends the wait (turn-long commands — declared
-    /// divergence, TS caps them at 24 h; the link-close signal is the
-    /// liveness bound here, not a timer).
-    async fn request_until_close(&self, command: DaemonCommand) -> anyhow::Result<DaemonResponse> {
-        self.exchange(command, None).await
-    }
-
-    /// One exchange: send the envelope, then wait for the answer.
-    async fn exchange(
-        &self,
-        command: DaemonCommand,
-        timeout: Option<std::time::Duration>,
-    ) -> anyhow::Result<DaemonResponse> {
-        let (id, rx) = self.dispatch(command)?;
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
-                self.pending.lock().unwrap().remove(&id);
-                anyhow::anyhow!("timed out waiting for the daemon response")
-            })?,
-            None => rx.await,
-        }
-        .map_err(|_| anyhow::anyhow!("the daemon connection closed mid-request"))
-    }
-
-    /// Register the response slot and queue the envelope on the writer,
-    /// synchronously: commands dispatched one after another reach the
-    /// socket in that order. The receiver answers once the response
-    /// arrives; it fails when the link closes first.
-    pub(crate) fn dispatch(
-        &self,
-        command: DaemonCommand,
-    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
-        use std::sync::atomic::Ordering;
-        let id = format!(
-            "{}-{}",
-            self.label,
-            self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
-        );
-        let envelope = DaemonCommandEnvelope {
-            frame_type: DaemonCommandFrameType::Command,
-            id: id.clone(),
-            protocol: DaemonProtocolInfo {
-                name: DAEMON_PROTOCOL_NAME.to_string(),
-                version: self.protocol_version,
-            },
-            client_id: Some(format!("{}:{}", self.label, std::process::id())),
-            command,
-        };
-        let line = serde_json::to_string(&envelope)?;
-        let (tx, rx) = oneshot::channel::<DaemonResponse>();
-        self.pending.lock().unwrap().insert(id.clone(), tx);
-        // A request that races the close loses either way: the flag
-        // fails it here, or the pending clear already dropped its
-        // sender. The flag is stored before the clear, so no request
-        // parks unnoticed.
-        if self.closed.load(Ordering::SeqCst) {
-            self.pending.lock().unwrap().remove(&id);
-            anyhow::bail!("the daemon connection is closed");
-        }
-        if self.writer.send(line).is_err() {
-            // A closed writer leaves the pending slot behind otherwise; a
-            // link that never answers again would grow one entry per
-            // request.
-            self.pending.lock().unwrap().remove(&id);
-            anyhow::bail!("the daemon connection is closed");
-        }
-        Ok((id, rx))
-    }
-}
+use crate::daemon_link::{DaemonLink, LinkFrame};
+use crate::summary::summary_str;
 
 #[derive(Clone)]
 pub struct DaemonAcpOptions {
@@ -422,8 +149,10 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
             let Ok(mut line) = serde_json::to_string(&frame) else {
                 continue;
             };
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() {
+            if crate::framing::write_json_line(&mut stdout, &mut line)
+                .await
+                .is_err()
+            {
                 break;
             }
             if stdout.flush().await.is_err() {
@@ -868,8 +597,8 @@ async fn bind_daemon_session(
     );
     let summary = create_daemon_session(link, options.create.clone()).await?;
     let binding = DaemonBinding {
-        active_session_id: summary_str(&summary, "activeSessionId"),
-        session_id: summary_str(&summary, "sessionId"),
+        active_session_id: summary_str(&summary, "activeSessionId").to_string(),
+        session_id: summary_str(&summary, "sessionId").to_string(),
         cwd: options.actual_cwd.clone(),
         client_owned,
         mcp_owner_id: uuid::Uuid::new_v4().to_string(),
@@ -880,14 +609,6 @@ async fn bind_daemon_session(
         return Err(error);
     }
     Ok(())
-}
-
-pub(crate) fn summary_str(summary: &Value, key: &str) -> String {
-    summary
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// Send one `create` and return the session summary it answers.
@@ -1920,14 +1641,8 @@ pub(crate) fn resolve_session_mcp_servers(
     servers: &[Value],
     cwd: &Path,
 ) -> Result<Vec<pa_core::mcp::AcpMcpServerConfig>, Value> {
-    let resolved = super::mcp::resolve_acp_mcp_servers(servers, cwd).map_err(|reason| {
-        jsonrpc::error_response(
-            id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&json!({ "reason": reason })),
-        )
-    })?;
+    let resolved = super::mcp::resolve_acp_mcp_servers(servers, cwd)
+        .map_err(|reason| jsonrpc::invalid_params(id, &reason))?;
     super::mcp::acp_mcp_tool_names(&resolved)
         .map_err(|details| super::internal_error(id, &details))?;
     Ok(resolved)
@@ -1976,11 +1691,9 @@ async fn handle_session_rename(
         .filter(|title| !title.is_empty())
         .map(str::to_string)
     else {
-        let _ = tx.send(jsonrpc::error_response(
+        let _ = tx.send(jsonrpc::invalid_params(
             &id,
-            jsonrpc::INVALID_PARAMS,
-            "Invalid params",
-            Some(&json!({ "reason": "_session/rename requires a non-empty title" })),
+            "_session/rename requires a non-empty title",
         ));
         return;
     };
@@ -2053,7 +1766,7 @@ async fn handle_session_steering(
     let request = match types::SteeringParams::parse(&params) {
         Ok(request) => request,
         Err(reason) => {
-            let _ = tx.send(invalid_params(&id, reason));
+            let _ = tx.send(jsonrpc::invalid_params(&id, reason));
             return;
         }
     };
@@ -2080,7 +1793,7 @@ async fn handle_session_steering(
         let reply = if *text == request.text {
             jsonrpc::response(&id, &json!({ "outcome": "injected" }))
         } else {
-            invalid_params(&id, "messageId was already used with different content")
+            jsonrpc::invalid_params(&id, "messageId was already used with different content")
         };
         let _ = tx.send(reply);
         return;
@@ -2162,15 +1875,6 @@ async fn steer_running_turn(
         == Some(true))
 }
 
-fn invalid_params(id: &Value, reason: &str) -> Value {
-    jsonrpc::error_response(
-        id,
-        jsonrpc::INVALID_PARAMS,
-        "Invalid params",
-        Some(&json!({ "reason": reason })),
-    )
-}
-
 /// Release this prompt's turn slot, after its stop sequence if it was
 /// cancelled. A slot holding another prompt's turn (close + new while
 /// this prompt ran) is left alone.
@@ -2227,7 +1931,7 @@ fn cancelled_response(id: &Value) -> Value {
 /// SDK validates the request schema; the Rust port validates the blocks it
 /// actually reads.
 fn prompt_block_error(id: &Value, error: &types::PromptBlockError) -> Value {
-    invalid_params(id, &error.to_string())
+    jsonrpc::invalid_params(id, &error.to_string())
 }
 
 /// Run one admitted prompt turn and return its reply frame.
@@ -2948,6 +2652,9 @@ async fn teardown(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon_link::test_support::{fake_link, fake_link_with_capabilities};
+    use pa_types::daemon::{DaemonCommandEnvelope, DaemonResponse};
+    use tokio::sync::mpsc;
 
     fn hosted_session() -> HostedSession {
         let (sink, _drain) = mpsc::unbounded_channel();
@@ -3031,19 +2738,10 @@ mod tests {
 
     #[tokio::test]
     async fn lost_replace_and_clear_ack_retries_clear_before_an_empty_session() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let pending = Arc::clone(&fake.pending);
+        let mut commands = fake.take_commands();
         let worker = tokio::spawn(async move {
             let mut replacements = Vec::new();
             let mut installed = Vec::<String>::new();
@@ -3113,6 +2811,7 @@ mod tests {
         assert!(responses.recv().await.unwrap().get("result").is_some());
         assert!(state.lock().await.mcp_server_names.is_empty());
         drop(link);
+        drop(fake.link);
         let (replacements, installed) = worker.await.unwrap();
         assert_eq!(replacements, vec![vec!["example"], vec![], vec![]]);
         assert!(installed.is_empty());
@@ -3180,19 +2879,10 @@ mod tests {
 
     #[tokio::test]
     async fn steering_reaches_only_a_running_turn_and_dedupes_by_message_id() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let pending = Arc::clone(&fake.pending);
+        let mut commands = fake.take_commands();
         let worker = tokio::spawn(async move {
             let mut steers = Vec::new();
             while let Some(line) = commands.recv().await {
@@ -3265,6 +2955,7 @@ mod tests {
         );
 
         drop(link);
+        drop(fake.link);
         assert_eq!(
             worker.await.unwrap(),
             vec![("one\ntwo".to_string(), Some(true))],
@@ -3335,18 +3026,9 @@ mod tests {
     /// it remains the worker's resume site for the post-abort suspension.
     #[tokio::test]
     async fn an_acp_user_prompt_admits_on_the_steering_lane() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let mut commands = fake.take_commands();
         // The admission owns the turn slot (prompt_turn treats a missing or
         // mismatched slot as cancelled and never reaches the link).
         let mut with_turn = state(Some(hosted_session()));
@@ -3397,19 +3079,10 @@ mod tests {
         let CancelOrder::IdleBackgroundCell { daemon_session_id } = order else {
             panic!("an idle cancel orders the scoped stop");
         };
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: vec!["background_cell_abort".to_string()],
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link_with_capabilities(&["background_cell_abort"]);
+        let link = Arc::clone(&fake.link);
+        let pending = Arc::clone(&fake.pending);
+        let mut commands = fake.take_commands();
         let abort = tokio::spawn({
             let link = Arc::clone(&link);
             async move { run_background_cell_abort(daemon_session_id, &link).await }
@@ -3459,18 +3132,9 @@ mod tests {
     /// sends nothing (a bare abort would mutate the queues).
     #[tokio::test]
     async fn an_idle_cancel_without_the_capability_sends_nothing() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let mut commands = fake.take_commands();
         run_background_cell_abort("daemon-1".to_string(), &link).await;
         assert!(
             commands.try_recv().is_err(),
@@ -3509,19 +3173,10 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_semantic_edges_meta_wraps_edges_and_degrades_on_empty_or_error() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let pending = Arc::clone(&fake.pending);
+        let mut commands = fake.take_commands();
         let task = tokio::spawn({
             let link = Arc::clone(&link);
             async move {
@@ -3596,19 +3251,10 @@ mod tests {
 
     #[tokio::test]
     async fn session_cost_reads_the_session_stats_cost() {
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let pending = Arc::clone(&fake.pending);
+        let mut commands = fake.take_commands();
         let task = tokio::spawn({
             let link = Arc::clone(&link);
             async move { fetch_session_cost(&link, "daemon-1").await }
@@ -3652,19 +3298,10 @@ mod tests {
             cancelled: false,
         });
         let state = Arc::new(Mutex::new(state(Some(hosted))));
-        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
-        let (_frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::clone(&pending),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let pending = Arc::clone(&fake.pending);
+        let mut commands = fake.take_commands();
 
         let task = tokio::spawn({
             let link = Arc::clone(&link);
@@ -3753,68 +3390,6 @@ mod tests {
             .unwrap();
         assert_eq!(frame["id"], json!(42));
         assert_eq!(frame["result"]["stopReason"], json!("cancelled"));
-    }
-
-    struct FakeLink {
-        link: Arc<DaemonLink>,
-        commands: mpsc::UnboundedReceiver<String>,
-        _frames_tx: mpsc::UnboundedSender<ReadFrame>,
-    }
-
-    fn fake_link_with_capabilities(capabilities: &[&str]) -> FakeLink {
-        let mut fake = fake_link();
-        let link = Arc::get_mut(&mut fake.link).expect("the test owns the link");
-        link.server_capabilities = capabilities
-            .iter()
-            .map(|capability| (*capability).to_string())
-            .collect();
-        fake
-    }
-
-    fn fake_link() -> FakeLink {
-        let (writer, commands) = mpsc::unbounded_channel::<String>();
-        let (frames_tx, frames) = mpsc::unbounded_channel();
-        let link = Arc::new(DaemonLink {
-            writer,
-            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            frames: Mutex::new(frames),
-            protocol_version: DAEMON_PROTOCOL_VERSION,
-            server_capabilities: Vec::new(),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-        });
-        FakeLink {
-            link,
-            commands,
-            _frames_tx: frames_tx,
-        }
-    }
-
-    impl FakeLink {
-        async fn expect(
-            &mut self,
-            respond: impl Fn(DaemonCommand) -> Option<DaemonResponse>,
-        ) -> DaemonCommand {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(2), self.commands.recv())
-                    .await
-                    .expect("a command arrives")
-                    .expect("the link stays open");
-            let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
-            let id = envelope.id.clone();
-            if let Some(response) = respond(envelope.command.clone()) {
-                self.link
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .remove(&id)
-                    .expect("the round trip is pending")
-                    .send(response)
-                    .expect("the answer lands");
-            }
-            envelope.command
-        }
     }
 
     fn daemon_response(command: &str, data: Option<Value>) -> DaemonResponse {
@@ -4234,8 +3809,7 @@ mod tests {
         );
 
         // Completing `attach` unblocks `PromptAndWait` targeting the replacement worker.
-        fake.link
-            .pending
+        fake.pending
             .lock()
             .unwrap()
             .remove(&attach_envelope.id)
