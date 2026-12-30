@@ -236,3 +236,50 @@ fn diagram_page_keys_move_and_reverse_without_changing_node_selection() {
         "PageUp restores the window and selected-node rendering"
     );
 }
+
+#[test]
+fn list_page_down_counts_visible_identities_not_wrapped_lines() {
+    let mut view = LibraryView::new(Vec::new(), Vec::new(), 12);
+    // Long run names + narrow width force every run row to wrap onto multiple
+    // body lines, alongside section/spacer lines, so rendered body lines exceed
+    // the number of selectable identities shown in one viewport.
+    let overview = json!({
+        "runs": (0..10)
+            .map(|i| {
+                overview_row(
+                    &format!("run-{i:02}"),
+                    &format!("very-long-wrapped-spec-name-for-paging-{i:02}"),
+                    "running",
+                    "sess-1",
+                    "session-owner-alpha",
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    view.apply_overview(parse_overview_runs(&overview), Vec::new());
+    let rendered = view.render(&theme(), 34, &kb());
+    let body_budget = rendered.len().saturating_sub(4);
+    let page_rows = view.last_list_page_rows.get();
+    assert!(
+        page_rows < body_budget,
+        "wrapped run rows + headers must yield fewer visible identities ({page_rows}) than body lines ({body_budget})"
+    );
+    assert_eq!(
+        view.selected,
+        Some(RowKey::Run {
+            owner: "sess-1".to_string(),
+            run_id: "run-00".to_string(),
+        })
+    );
+
+    assert_eq!(view.handle_key("pageDown", &kb()), LibraryViewAction::None);
+    let expected = format!("run-{page_rows:02}");
+    assert_eq!(
+        view.selected,
+        Some(RowKey::Run {
+            owner: "sess-1".to_string(),
+            run_id: expected,
+        }),
+        "PageDown must advance by visible selectable rows, never skipping unseen wrapped rows"
+    );
+}
