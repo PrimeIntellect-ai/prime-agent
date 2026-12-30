@@ -129,7 +129,7 @@ impl WireConfigError {
                 id,
                 jsonrpc::INTERNAL_ERROR,
                 "Internal error",
-                Some(&json!({ "details": details })),
+                Some(json!({ "details": details })),
             ),
         }
     }

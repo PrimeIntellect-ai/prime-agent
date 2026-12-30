@@ -20,7 +20,7 @@ fn internal_error(id: &Value, details: &str) -> Value {
         id,
         jsonrpc::INTERNAL_ERROR,
         "Internal error",
-        Some(&json!({ "details": details })),
+        Some(json!({ "details": details })),
     )
 }
 
@@ -55,7 +55,7 @@ fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
         id,
         jsonrpc::INTERNAL_ERROR,
         "Internal error",
-        Some(&json!({
+        Some(json!({
             "details": details,
             "kind": kind,
             "category": category,

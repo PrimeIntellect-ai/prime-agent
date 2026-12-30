@@ -7,7 +7,8 @@
 use serde_json::{json, Value};
 
 pub use crate::jsonrpc::{
-    response, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    error_response, response, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
+    PARSE_ERROR,
 };
 
 /// One incoming frame off the stdio stream.
@@ -66,18 +67,13 @@ pub fn parse_line(line: &str) -> Result<Incoming, Value> {
     }
 }
 
-/// An error response frame. `data` rides under the error object.
-pub fn error_response(id: &Value, code: i64, message: &str, data: Option<&Value>) -> Value {
-    crate::jsonrpc::error_response(id, code, message, data.cloned())
-}
-
 /// The ACP invalid-params error with a reason detail.
 pub(super) fn invalid_params(id: &Value, reason: &str) -> Value {
     error_response(
         id,
         INVALID_PARAMS,
         "Invalid params",
-        Some(&json!({ "reason": reason })),
+        Some(json!({ "reason": reason })),
     )
 }
 
@@ -130,7 +126,7 @@ mod tests {
                 &json!(2),
                 INVALID_PARAMS,
                 "Invalid params",
-                Some(&json!({"details": "x"}))
+                Some(json!({"details": "x"}))
             ),
             json!({"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params","data":{"details":"x"}}})
         );
@@ -138,5 +134,17 @@ mod tests {
             notification("session/update", &json!({"sessionId": "s"})),
             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s"}})
         );
+    }
+
+    #[test]
+    fn error_response_moves_owned_data() {
+        let data = json!({"nested": {"payload": "owned"}});
+        let payload_ptr = data["nested"]["payload"].as_str().unwrap().as_ptr() as usize;
+        let response = error_response(&Value::Null, INVALID_PARAMS, "Invalid params", Some(data));
+        let response_ptr = response["error"]["data"]["nested"]["payload"]
+            .as_str()
+            .unwrap()
+            .as_ptr() as usize;
+        assert_eq!(response_ptr, payload_ptr);
     }
 }

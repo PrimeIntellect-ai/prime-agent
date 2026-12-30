@@ -700,6 +700,40 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_vanishes_during_qualification_is_omitted() {
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert!(
+            crate::lease::get_process_start_id(pid).is_some(),
+            "the child has a readable start id before the scan"
+        );
+        let mut child = ReapOnDrop(Some(child));
+        let mut predicate_ran = false;
+        let targets = scan_matching_procs(
+            |_| false,
+            |candidate| {
+                if candidate != pid {
+                    return None;
+                }
+                predicate_ran = true;
+                let mut child = child.0.take().expect("the child is still owned");
+                child.kill().expect("kill the child during qualification");
+                child.wait().expect("reap the child during qualification");
+                Some((ReapKind::Worker, None))
+            },
+        );
+        assert!(predicate_ran, "the scan qualified the spawned child");
+        assert!(
+            targets.iter().all(|target| target.pid != pid),
+            "a vanished process must not survive the post-qualification identity check"
+        );
+    }
+
     /// Kills and reaps the child on any exit path (a failed assertion in
     /// between would otherwise leak the `sleep` into the test machine: the
     /// std child kills nothing on drop).

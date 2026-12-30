@@ -39,7 +39,27 @@ async fn read_client_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
 ) -> std::io::Result<usize> {
-    crate::framing::read_line_with_limit(reader, line, MAX_CLIENT_LINE_BYTES).await
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let eof = available.is_empty();
+        let (newline, used) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (true, index + 1),
+            None => (false, available.len()),
+        };
+        let remaining = MAX_CLIENT_LINE_BYTES
+            .saturating_add(1)
+            .saturating_sub(line.len());
+        let used = used.min(remaining);
+        line.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if newline || eof || line.len() > MAX_CLIENT_LINE_BYTES {
+            return Ok(line.len());
+        }
+    }
 }
 
 /// Best-effort request id for an over-limit line: the read stopped at
@@ -1835,6 +1855,7 @@ mod tests {
             retry_response.contains("Unknown daemon command"),
             "the retry response: {retry_response}"
         );
+        drop(reader);
         drop(writer);
         served.await.expect("the serve loop exited cleanly");
     }
@@ -1914,6 +1935,7 @@ mod tests {
             retry_response.contains("\"id\":\"retry-3\""),
             "the retry response: {retry_response}"
         );
+        drop(reader);
         drop(writer);
         served.await.expect("the serve loop exited cleanly");
     }

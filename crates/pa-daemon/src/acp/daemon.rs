@@ -1156,7 +1156,7 @@ async fn handle_incoming(
                 &id,
                 jsonrpc::METHOD_NOT_FOUND,
                 &format!("\"Method not found\": {other}"),
-                Some(&json!({ "method": other })),
+                Some(json!({ "method": other })),
             ));
         }
     }
@@ -1180,7 +1180,7 @@ fn validate_initialize(id: &Value, params: &Value) -> std::result::Result<(), Va
             id,
             jsonrpc::INVALID_PARAMS,
             "Invalid params",
-            Some(&json!({
+            Some(json!({
                 "_errors": [],
                 "protocolVersion": {
                     "_errors": [format!("Invalid input: expected number, received {received}")]
