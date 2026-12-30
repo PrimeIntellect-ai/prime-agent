@@ -15,7 +15,7 @@ pub(crate) fn expand_home(path: &str) -> PathBuf {
 }
 
 pub(super) fn home_dir() -> PathBuf {
-    pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    pa_types::platform::dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// Directory of the kernel venv, honoring `PRIME_AGENT_KERNEL_VENV`.

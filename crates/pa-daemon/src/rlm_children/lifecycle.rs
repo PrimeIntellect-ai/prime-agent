@@ -1267,10 +1267,12 @@ pub(super) mod exit_capture_tests {
         // String content (the scripted engine's row shape) reads like blocks.
         let string_row =
             r#"{"type":"message","message":{"role":"assistant","content":"the final say"}}"#;
+        let empty_assistant_row =
+            r#"{"type":"message","message":{"role":"assistant","content":""}}"#;
         std::fs::write(
             &file,
             format!(
-                "{user_row}\n{}\n{string_row}\n",
+                "{user_row}\n{}\n{string_row}\n{empty_assistant_row}\n{{malformed trailing row\n",
                 assistant_row("an earlier turn's say"),
             ),
         )

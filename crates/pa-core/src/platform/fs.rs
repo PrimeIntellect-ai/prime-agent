@@ -1,4 +1,4 @@
-//! Plain-fsync durability for append-only row writes.
+//! Atomic file writes and explicit file/directory durability.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -60,6 +60,20 @@ pub(crate) fn atomic_write(
     content: &str,
     durability: AtomicWriteDurability,
 ) -> io::Result<()> {
+    atomic_write_with_syncs(path, content, durability, File::sync_all, sync_directory)
+}
+
+fn atomic_write_with_syncs<SyncFile, SyncDirectory>(
+    path: &Path,
+    content: &str,
+    durability: AtomicWriteDurability,
+    sync_file: SyncFile,
+    sync_directory: SyncDirectory,
+) -> io::Result<()>
+where
+    SyncFile: FnOnce(&File) -> io::Result<()>,
+    SyncDirectory: FnOnce(&Path) -> io::Result<()>,
+{
     let temp = PathBuf::from(format!("{}.tmp{}", path.display(), std::process::id()));
     {
         let mut options = std::fs::OpenOptions::new();
@@ -70,9 +84,9 @@ pub(crate) fn atomic_write(
         match durability {
             AtomicWriteDurability::Unsynced => {}
             AtomicWriteDurability::File | AtomicWriteDurability::FileAndDirectory => {
+                sync_file(&file)?;
                 #[cfg(test)]
                 record_file_sync(durability == AtomicWriteDurability::FileAndDirectory);
-                file.sync_all()?;
             }
         }
     }
@@ -80,9 +94,9 @@ pub(crate) fn atomic_write(
     match durability {
         AtomicWriteDurability::Unsynced | AtomicWriteDurability::File => {}
         AtomicWriteDurability::FileAndDirectory => {
+            sync_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
             #[cfg(test)]
             record_directory_sync();
-            sync_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
         }
     }
     Ok(())
@@ -137,12 +151,11 @@ pub fn fsync(file: &File) -> io::Result<()> {
     file.sync_data()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod atomic_write_tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn atomic_write_failures_preserve_targets_and_temp_files() {
         let root = tempfile::tempdir().unwrap();
         let blocked_parent = root.path().join("blocked-parent");
@@ -173,5 +186,139 @@ mod atomic_write_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn atomic_write_durability_calls_match_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        for (durability, file_calls, directory_calls, settings_opt_in_calls) in [
+            (AtomicWriteDurability::Unsynced, 0, 0, 0),
+            (AtomicWriteDurability::File, 1, 0, 0),
+            (AtomicWriteDurability::FileAndDirectory, 1, 1, 1),
+        ] {
+            let path = dir.path().join(format!("state-{durability:?}.json"));
+            let before = atomic_write_sync_calls();
+            atomic_write(&path, "durable bytes", durability).unwrap();
+            let after = atomic_write_sync_calls();
+            assert_eq!(after.file - before.file, file_calls, "{durability:?}");
+            assert_eq!(
+                after.directory - before.directory,
+                directory_calls,
+                "{durability:?}"
+            );
+            assert_eq!(
+                after.settings_opt_in - before.settings_opt_in,
+                settings_opt_in_calls,
+                "{durability:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_with_syncs_calls_only_the_selected_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        for (durability, expected_file, expected_directory) in [
+            (AtomicWriteDurability::Unsynced, 0, 0),
+            (AtomicWriteDurability::File, 1, 0),
+            (AtomicWriteDurability::FileAndDirectory, 1, 1),
+        ] {
+            let file_calls = std::cell::Cell::new(0);
+            let directory_calls = std::cell::Cell::new(0);
+            let path = dir.path().join(format!("injected-{durability:?}.json"));
+            atomic_write_with_syncs(
+                &path,
+                "bytes",
+                durability,
+                |_| {
+                    file_calls.set(file_calls.get() + 1);
+                    Ok(())
+                },
+                |_| {
+                    directory_calls.set(directory_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(file_calls.get(), expected_file, "{durability:?}");
+            assert_eq!(directory_calls.get(), expected_directory, "{durability:?}");
+        }
+    }
+
+    #[test]
+    fn atomic_write_with_syncs_propagates_errors_at_the_sync_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_sync_target = dir.path().join("file-sync-target");
+        std::fs::write(&file_sync_target, "old bytes").unwrap();
+        let calls_before_file_error = atomic_write_sync_calls();
+        let file_sync_error = atomic_write_with_syncs(
+            &file_sync_target,
+            "new bytes",
+            AtomicWriteDurability::File,
+            |_| Err(io::Error::other("file sync failed")),
+            |_| panic!("directory sync must not run for file-only durability"),
+        )
+        .unwrap_err();
+        assert_eq!(file_sync_error.to_string(), "file sync failed");
+        assert_eq!(atomic_write_sync_calls(), calls_before_file_error);
+        assert_eq!(
+            std::fs::read_to_string(&file_sync_target).unwrap(),
+            "old bytes"
+        );
+        let file_sync_temp = PathBuf::from(format!(
+            "{}.tmp{}",
+            file_sync_target.display(),
+            std::process::id()
+        ));
+        assert_eq!(
+            std::fs::read_to_string(file_sync_temp).unwrap(),
+            "new bytes"
+        );
+
+        let directory_sync_target = dir.path().join("directory-sync-target");
+        std::fs::write(&directory_sync_target, "old bytes").unwrap();
+        let calls_before_directory_error = atomic_write_sync_calls();
+        let file_calls = std::cell::Cell::new(0);
+        let directory_calls = std::cell::Cell::new(0);
+        let directory_sync_error = atomic_write_with_syncs(
+            &directory_sync_target,
+            "new bytes",
+            AtomicWriteDurability::FileAndDirectory,
+            |_| {
+                file_calls.set(file_calls.get() + 1);
+                Ok(())
+            },
+            |_| {
+                directory_calls.set(directory_calls.get() + 1);
+                Err(io::Error::other("directory sync failed"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(directory_sync_error.to_string(), "directory sync failed");
+        assert_eq!(file_calls.get(), 1);
+        assert_eq!(directory_calls.get(), 1);
+        let calls_after_directory_error = atomic_write_sync_calls();
+        assert_eq!(
+            calls_after_directory_error.file - calls_before_directory_error.file,
+            1
+        );
+        assert_eq!(
+            calls_after_directory_error.settings_opt_in
+                - calls_before_directory_error.settings_opt_in,
+            1
+        );
+        assert_eq!(
+            calls_after_directory_error.directory - calls_before_directory_error.directory,
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(&directory_sync_target).unwrap(),
+            "new bytes"
+        );
+        let directory_sync_temp = PathBuf::from(format!(
+            "{}.tmp{}",
+            directory_sync_target.display(),
+            std::process::id()
+        ));
+        assert!(!directory_sync_temp.exists());
     }
 }

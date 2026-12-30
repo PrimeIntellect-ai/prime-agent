@@ -98,8 +98,8 @@ One owned area per crate; `pa-types` is the only shared vocabulary crate. Depend
 
 | Crate | Purpose | Direct workspace dependencies |
 | --- | --- | --- |
-| `pa-types` | Shared wire and domain types | none |
-| `pa-telemetry` | Events, sinks, and shared time conversion | `pa-types` |
+| `pa-types` | Shared wire and domain types, time, and platform helpers | none |
+| `pa-telemetry` | Events and sinks | `pa-types` |
 | `pa-agent` | Provider-independent agent loop | `pa-types` |
 | `pa-factory` | Factory machine directory format: loader, type checker, validator, compiler | none |
 | `pa-ai` | Providers, model registry, streaming | `pa-types` |

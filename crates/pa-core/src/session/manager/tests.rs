@@ -91,6 +91,7 @@ fn persist_appends_after_first_assistant() {
     let after_syncs = crate::platform::fs::atomic_write_sync_calls();
     assert_eq!(after_syncs.file, before_syncs.file + 1);
     assert_eq!(after_syncs.directory, before_syncs.directory);
+    assert_eq!(after_syncs.settings_opt_in, before_syncs.settings_opt_in);
     let file = manager.get_session_file().unwrap().to_path_buf();
     assert!(file.exists());
     // The assistant append rewrote the whole file, including the earlier entry.
