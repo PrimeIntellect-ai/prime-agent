@@ -40,6 +40,12 @@ pub fn message_role(message: &Value) -> Option<&str> {
     message.get("role").and_then(Value::as_str)
 }
 
+pub(crate) fn non_empty_assistant_text(message: &Value) -> Option<String> {
+    (message_role(message) == Some("assistant"))
+        .then(|| message_text(message))
+        .filter(|text| !text.is_empty())
+}
+
 pub fn message_timestamp_ms(message: &Value) -> Option<u64> {
     message.get("timestamp").and_then(Value::as_u64)
 }
@@ -302,6 +308,43 @@ mod tests {
         });
         assert_eq!(message_text(&message), "hello  world");
         assert_eq!(message_role(&message), Some("user"));
+    }
+
+    #[test]
+    fn non_empty_assistant_text_keeps_permissive_value_projection() {
+        let cases = [
+            (
+                json!({"role":"assistant", "content":"answer"}),
+                Some("answer"),
+            ),
+            (
+                json!({"role":"assistant", "content":[
+                    {"type":"text", "text":"first"},
+                    {"type":"image"},
+                    {"type":"text", "text":"last"}
+                ]}),
+                Some("first last"),
+            ),
+            (json!({"role":"assistant", "content":{"text":"bad"}}), None),
+            (
+                json!({"role":"assistant", "content":[{"type":"text", "text":""}]}),
+                None,
+            ),
+            (
+                json!({"role":"assistant", "content":[
+                    {"type":"text", "text":""}, {"type":"text", "text":""}
+                ]}),
+                Some(" "),
+            ),
+            (json!({"role":"user", "content":"answer"}), None),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(
+                non_empty_assistant_text(&message).as_deref(),
+                expected,
+                "{message}"
+            );
+        }
     }
 
     #[test]

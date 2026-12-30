@@ -1053,9 +1053,7 @@ pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String
     content.lines().rev().find_map(|line| {
         let row: Value = serde_json::from_str(line.trim()).ok()?;
         let message = row.get("message").filter(|_| row["type"] == "message")?;
-        (crate::types::message_role(message) == Some("assistant"))
-            .then(|| crate::types::message_text(message))
-            .filter(|text| !text.is_empty())
+        crate::types::non_empty_assistant_text(message)
     })
 }
 

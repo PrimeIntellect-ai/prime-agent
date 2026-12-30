@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use pa_types::session::CustomMessage;
+use pa_types::time::now_ms as now_millis;
 
 use crate::autonomous::{
     autonomous_status, set_autonomous_enabled, set_autonomous_limits, AutonomousRuntimeState,
@@ -80,13 +81,6 @@ impl SessionCommandExecution {
     fn push_message(&mut self, message: CustomMessage) {
         self.messages.push(message);
     }
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 /// The durable command echo row. Public for the host transports that

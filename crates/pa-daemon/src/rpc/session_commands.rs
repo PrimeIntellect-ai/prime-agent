@@ -610,16 +610,54 @@ async fn get_commands(state: &Arc<RpcState>) -> Result<ResponseData, String> {
 /// The concatenated text blocks of one assistant message.
 fn assistant_text(message: &pa_types::session::AgentMessage) -> Option<String> {
     match message {
-        pa_types::session::AgentMessage::Assistant(assistant) => Some(
-            assistant
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    pa_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                    _ => None,
-                })
-                .collect::<String>(),
-        ),
+        pa_types::session::AgentMessage::Assistant(assistant) => {
+            Some(pa_types::ai::assistant_message_text(assistant))
+        }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn assistant_text_keeps_empty_selected_assistant_distinct_from_no_assistant() {
+        let empty_assistant = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [],
+            "api": "openai-completions",
+            "provider": "openai",
+            "model": "model",
+            "usage": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 0,
+                "cost": {
+                    "input": 0,
+                    "output": 0,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "total": 0,
+                },
+            },
+            "stopReason": "stop",
+            "timestamp": 0,
+        }))
+        .expect("empty assistant message parses");
+        assert_eq!(assistant_text(&empty_assistant), Some(String::new()));
+
+        let custom = serde_json::from_value(json!({
+            "role": "custom",
+            "customType": "notice",
+            "content": "text",
+            "display": false,
+            "timestamp": 0,
+        }))
+        .expect("custom message parses");
+        assert_eq!(assistant_text(&custom), None);
     }
 }

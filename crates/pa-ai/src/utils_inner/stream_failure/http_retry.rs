@@ -85,11 +85,25 @@ fn parse_http_date(raw: &str) -> Option<i64> {
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let month = u32::try_from(m).expect("month name maps to 1..=12");
+    pa_types::time::days_from_civil(y, month, 1) + d - 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_date;
+
+    #[test]
+    fn http_date_keeps_signed_day_normalization() {
+        let valid = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").expect("date parses");
+        assert_eq!(valid, 784_111_777_000);
+        assert_eq!(
+            parse_http_date("Sun, 00 Nov 1994 08:49:37 GMT"),
+            Some(valid - 6 * 86_400_000)
+        );
+        assert_eq!(
+            parse_http_date("Sun, -1 Nov 1994 08:49:37 GMT"),
+            Some(valid - 7 * 86_400_000)
+        );
+    }
 }

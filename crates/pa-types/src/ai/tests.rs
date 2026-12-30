@@ -182,3 +182,58 @@ fn bare_block_payload_views() {
     assert_eq!(blocks[2].text(), None);
     assert_eq!(blocks[2].image(), None);
 }
+
+#[test]
+fn assistant_message_text_concatenates_only_text_blocks() {
+    let message = AssistantMessage {
+        content: vec![
+            AssistantContentBlock::Text(TextContent {
+                text: " hello".to_string(),
+                text_signature: None,
+                rest: JsonMap::default(),
+            }),
+            AssistantContentBlock::Thinking(ThinkingContent {
+                thinking: "hidden".to_string(),
+                thinking_signature: None,
+                redacted: None,
+                rest: JsonMap::default(),
+            }),
+            AssistantContentBlock::Text(TextContent {
+                text: " world ".to_string(),
+                text_signature: None,
+                rest: JsonMap::default(),
+            }),
+            AssistantContentBlock::ToolCall(ToolCall {
+                id: "call".to_string(),
+                name: "tool".to_string(),
+                arguments: JsonMap::default(),
+                thought_signature: None,
+                rest: JsonMap::default(),
+            }),
+        ],
+        api: "openai-completions".to_string(),
+        provider: "openai".to_string(),
+        model: "model".to_string(),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        stop_reason_raw: None,
+        error_message: None,
+        timestamp: 0,
+        rest: JsonMap::default(),
+    };
+    assert_eq!(assistant_message_text(&message), " hello world ");
+
+    let textless = AssistantMessage {
+        content: vec![AssistantContentBlock::Thinking(ThinkingContent {
+            thinking: "hidden".to_string(),
+            thinking_signature: None,
+            redacted: None,
+            rest: JsonMap::default(),
+        })],
+        ..message
+    };
+    assert_eq!(assistant_message_text(&textless), "");
+}
